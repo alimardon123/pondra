@@ -213,7 +213,7 @@ mod tests {
     #[test]
     #[ignore]
     fn engine_column_helpers_time() {
-        use crate::store::{json, tests::{small_entries, wide_entry}, TableMeta};
+        use crate::store::{json, small_entries, wide_entry, TableMeta};
         let best = |rounds: u32, f: &mut dyn FnMut()| {
             (0..5)
                 .map(|_| {

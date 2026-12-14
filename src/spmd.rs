@@ -25,6 +25,7 @@ use crate::node_state::NodeState;
 use crate::spill::{Fill, Spill};
 use crate::store::*;
 use crate::guard::{Look, Why};
+use crate::needs::{lacking, lacking_on_every, Need};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -50,31 +51,102 @@ fn broadcast_bytes() -> u64 { crate::skew::broadcast_bytes() }
 fn mb(var: &str) -> u64 { crate::env::value::<u64>(var) << 20 }
 
 /// The members a statement may spread over: the live ones that make this member's plans (`Members::alike`: they run its
-/// release), and how many are live. A statement worth spreading that leaves some out says so (`fewer`).
+/// release) and offer the facts it calls for (`needs`), and how many are live. A statement worth spreading that leaves some
+/// out says so (`fewer`).
+#[derive(Debug, PartialEq)]
 pub struct Over {
     pub nodes: Vec<String>,
     pub live: usize,
+    /// The members that make its plans but lack a need it calls (`Over::of`), left out for it, and that need (`fewer`).
+    pub for_needs: usize,
+    pub need: Option<Need>,
+}
+
+/// What a statement calls (`Mentioned::functions`), by the parse it made of its text: `tree`'s, or else its text's own
+/// (`Mentioned::of_text`, kept in its context). None where its text doesn't parse. Its own text only: a view's calls aren't
+/// seen here, and its view keeps the path it had.
+pub fn calls_made(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<crate::mentioned::Mentioned> {
+    match tree.map(|t| &**t) {
+        Some(Ok(statements)) => crate::mentioned::Mentioned::of_statements(sql, statements.iter().cloned(), true),
+        Some(Err(_)) => None,
+        None => crate::mentioned::Mentioned::of_text(sql, true),
+    }
+}
+
+/// The members of `nodes` that offer every fact the functions `sql` (or `tree`, its parse) calls need (`engine::needs`), in
+/// their order, and those needs: this member by its own facts as it runs (`NodeState::reported`), every other by what its
+/// leader keeps of it (`Members::offers`). All of `nodes`, and no needs, where it calls no such function (its calls parsed only
+/// where the lake has one and asks for it by name). A statement spreads over these (`Over::of`); a view's run is handed
+/// whole (`views::placed`) or split by key (`rerun::split`) only to these. And the first need some member of `nodes` lacks
+/// (None: each offers every one), which `Over::fewer` names.
+pub async fn offering(members: &dyn crate::members::Members, lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>, mut nodes: Vec<String>) -> Result<(Vec<String>, Vec<(String, Need)>, Option<Need>)> {
+    let calls = std::sync::OnceLock::new();
+    let named = |f: &str| calls.get_or_init(|| calls_made(sql, tree)).as_ref().is_some_and(|m: &crate::mentioned::Mentioned| m.functions.contains(&f.to_lowercase()));
+    let needs = crate::engine::needs(lake, &named).await?;
+    let mut lacked = None;
+    if !needs.is_empty() {
+        let (offers, me, mine) = (members.offers(), members.me(), lake.node.reported());
+        let offered = |n: &String, want: &Need| match n == me {
+            true => mine.contains(want),
+            false => offers.get(n).is_some_and(|o| o.contains(want)),
+        };
+        lacked = needs.iter().map(|(_, w)| *w).find(|w| nodes.iter().any(|n| !offered(n, w)));
+        nodes.retain(|n| needs.iter().all(|(_, want)| offered(n, want)));
+    }
+    Ok((nodes, needs, lacked))
 }
 
 impl Over {
-    pub fn of(members: &dyn crate::members::Members) -> Over {
+    /// The members a statement over `lake`'s members spreads over (`sql`, or `tree`, its parse). Of two or more live members, a
+    /// statement that calls a function which needs a fact (`engine::needs`) spreads only over the members that offer it: where
+    /// this member lacks it, or no live member offers it, it is refused by name before any work starts, and nothing runs.
+    pub async fn of(members: &dyn crate::members::Members, lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>) -> Result<Over> {
         let live = members.nodes(); // (one look: the members alike are some of these)
-        Over { live: live.len(), nodes: members.alike(live) }
+        let count = live.len();
+        let alike = members.alike(live);
+        if count < 2 {
+            return Ok(Over { live: count, nodes: alike, for_needs: 0, need: None });
+        }
+        let all = alike.len();
+        let (nodes, needs, need) = offering(members, lake, sql, tree, alike).await?;
+        if !needs.is_empty() {
+            // (where this member lacks a need its statement calls, refused by name before any work starts)
+            let mine = lake.node.reported();
+            if let Some((what, want)) = needs.iter().find(|(_, w)| !mine.contains(w)) {
+                let (offers, me) = (members.offers(), members.me());
+                let elsewhere = offers.iter().any(|(a, o)| a != me && o.contains(want));
+                return Err(if elsewhere { lacking(what, *want) } else { lacking_on_every(what, *want) });
+            }
+        }
+        Ok(Over { live: count, for_needs: all - nodes.len(), nodes, need })
     }
 
     /// Here alone: a statement that isn't spread.
-    pub fn here() -> Over { Over { nodes: vec![], live: 0 } }
+    pub fn here() -> Over { Over { nodes: vec![], live: 0, for_needs: 0, need: None } }
 
-    /// Does it leave out a live member, for its release (another one, or none on record)? Counted then (`pondra_spread_fewer_total{reason="release"}`), and
-    /// said in the statement's trace: a rolling upgrade's big queries run on the members that make the same plans, not
-    /// quietly on one node.
+    /// Does it leave out a live member, for its release (another one, or none on record) or for a need it calls? Counted then
+    /// (`pondra_spread_fewer_total{reason="release"}` or `"needs"`), and said in the statement's trace: a rolling upgrade's big
+    /// queries run on the members that make the same plans, not quietly on one node.
     fn fewer(&self, lake: &Lake) -> bool {
-        let out = self.live.saturating_sub(self.nodes.len());
-        if out > 0 {
+        let release = self.live.saturating_sub(self.nodes.len() + self.for_needs);
+        if release > 0 {
             crate::metrics::add(&lake.node.metrics.fewer_release, 1);
-            crate::history::span(format!("{out} of {} live members left out: they run another or an unknown release", self.live), "", crate::clock::Instant::now());
+            crate::history::span(format!("{release} of {} live members left out: they run another or an unknown release", self.live), "", crate::clock::Instant::now());
         }
-        out > 0
+        if self.for_needs > 0 {
+            crate::metrics::add(&lake.node.metrics.fewer_needs, 1);
+            crate::history::span(format!("{} of {} live members left out: they lack {}", self.for_needs, self.live, self.need.map_or("what it needs", Need::word)), "", crate::clock::Instant::now());
+        }
+        release + self.for_needs > 0
+    }
+
+    /// Why a statement that leaves members out runs here (`check`, `writers`, `shuffled_insert`): for a need, where no release
+    /// left one out too, `NoOtherOffers`; else `OtherRelease`.
+    pub fn why_fewer(&self) -> Why {
+        match self.for_needs > 0 && self.live == self.nodes.len() + self.for_needs {
+            true => Why::NoOtherOffers,
+            false => Why::OtherRelease,
+        }
     }
 }
 
@@ -82,8 +154,10 @@ impl Over {
 /// it is weighed by with what it reads (`guard`), and whether it is to spread anyway (`forced`).
 pub struct Ready { main: Main, guard: Option<(crate::guard::Link, u64)>, forced: bool }
 
-/// Where a query runs (`App::choose`): here, for why; or over `Over`'s members, once `ready` has found what it needs.
-pub enum Chosen { Here(Why), May(Over, Ready) }
+/// Where a query runs (`App::choose`): here, for why; or over `Over`'s members, once `ready` has found what it needs; or
+/// refused by name, before any work (`Over::of`: a function it calls needs a fact no member here has). A refusal is not a
+/// run here: it is the statement's error.
+pub enum Chosen { Here(Why), May(Over, Ready), Refused(anyhow::Error) }
 
 /// One table's share on one node: manifests and files, and maybe the log tail (after..=upto).
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -410,7 +484,7 @@ async fn check(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&crat
         Look::Explain => over.live > nodes.len() && nodes.len() < 2,
     };
     if left_out {
-        return Ok(Err(Why::OtherRelease));
+        return Ok(Err(over.why_fewer()));
     }
     // Whether it pays (`guard.rs`), unless it is to spread anyway: the slowest link, what it reads. Said, not measured,
     // for EXPLAIN: a link not measured recently is no link.
@@ -523,7 +597,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
-        return Ok(refused(Why::OtherRelease));
+        return Ok(refused(over.why_fewer()));
     }
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -666,7 +740,7 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
     };
     let nodes = &over.nodes[..];
     if over.fewer(lake) && nodes.len() < 2 {
-        return Ok(refused(Why::OtherRelease));
+        return Ok(refused(over.why_fewer()));
     }
     let guard = match forced {
         true => None,
@@ -4355,14 +4429,14 @@ mod tests {
             let scope = crate::rights::Scope::everything();
             crate::context::scope(ready(lake, over, "a:1", sql, None, false, Look::Explain, &scope)).await
         }
-        let two = Over { nodes: vec!["a:1".into(), "b:1".into()], live: 2 };
+        let two = Over { nodes: vec!["a:1".into(), "b:1".into()], live: 2, ..Over::here() };
         let sql = "SELECT count(*) FROM t";
         assert!(matches!(ask(&lake, &two, "EXPLAIN SELECT 1").await?, Err(Why::NotOneQuery)));
         match ask(&lake, &two, sql).await? {
             Err(Why::TooSmall { table, files, bytes }) => assert_eq!((table.as_str(), files, bytes), ("t", 0, 0)),
             _ => panic!("an empty table is too small"),
         }
-        assert!(matches!(ask(&lake, &Over { nodes: vec!["a:1".into()], live: 1 }, sql).await?, Err(Why::OneNode)));
+        assert!(matches!(ask(&lake, &Over { nodes: vec!["a:1".into()], live: 1, ..Over::here() }, sql).await?, Err(Why::OneNode)));
         crate::guard::ran_here(&lake, sql, 0, std::time::Duration::from_millis(100));
         crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(300));
         crate::guard::ran_spread(&lake, sql, std::time::Duration::from_millis(250));

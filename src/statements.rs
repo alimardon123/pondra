@@ -263,7 +263,7 @@ pub(crate) fn rows(r: &Registry) -> Vec<Value> {
         Right::FromStmt => "what it names", // (`rights::asks`, from what the statement says)
     };
     let taken = r.find::<Statements>().into_iter().flat_map(|s| s.all.iter()).map(|s| {
-        let needs: Vec<String> = s.needs.iter().map(|n| format!("{n:?}").to_lowercase()).collect();
+        let needs: Vec<&str> = s.needs.iter().map(|n| n.word()).collect();
         serde_json::json!({"statement": words(s.words), "extension": s.extension, "about": s.about, "right": right(&s.right), "needs": needs, "refused": null, "example": null, "code": null})
     });
     let taken_words = |w: &[&str]| r.find::<Statements>().is_some_and(|s| s.all.iter().any(|t| t.words == w)); // (taken: the refusal is gone)

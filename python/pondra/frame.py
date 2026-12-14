@@ -144,6 +144,8 @@ class Expr:
 
     def is_in(self, values):
         if isinstance(values, Frame):
+            if values._params or values._sent:  # (as JavaScript's isIn: nothing would bind its $names in the outer query)
+                raise ValueError("is_in takes a frame without parameters: its SQL goes inside an expression, which carries none")
             return Expr(f"({self.sql} IN ({values.sql}))", self.name)
         return Expr(f"({self.sql} IN ({', '.join(_literal(v) for v in values)}))", self.name) if values else lit(False).alias(self.name)
 

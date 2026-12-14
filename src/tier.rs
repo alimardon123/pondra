@@ -827,6 +827,7 @@ pub struct Rounds {
     next: AtomicUsize,
     floors: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>>,
     swept: std::sync::Mutex<(u64, std::collections::HashMap<String, u64>)>,
+    upkeep: std::sync::Mutex<Vec<(String, String)>>, // (I9g: the live own tables, and their folders, the orphan sweep's last hourly turn found: `own_upkeeps` keeps them up outside the lake's lock)
     being_merged: std::sync::Mutex<std::collections::HashSet<String>>, // (`BeingMerged`)
 }
 
@@ -1403,12 +1404,18 @@ pub async fn refresh(lake: &Lake, tables: &tokio::sync::Mutex<Tables>) -> Result
 
 /// Retention: drop log segments that every table and every streaming task has consumed, and
 /// files replaced by compaction, once older than `grace_ms` (readers holding an older snapshot
-/// may still use them). Catalog first, then the objects: a crash leaves only unreferenced objects.
+/// may still use them). Catalog first, then the objects: a crash leaves only unreferenced objects (but an own table's folder,
+/// at its drop's expiry: objects first, while its entry still keeps the folder, `expire_with`).
 /// Over every table's entry: `expire_with` over a round's briefs reads only those with garbage due.
 #[cfg(test)]
 pub async fn expire(lake: &Lake, grace_ms: u64) -> Result<()> {
-    let tables: Tables = lake.cat.scan::<TableMeta>("t/", "t0").await?.iter().map(|(k, m)| (k[2..].to_string(), Brief::of(m))).collect();
-    expire_with(lake, grace_ms, &tables, None).await
+    expire_with(lake, grace_ms, &briefs(lake).await?, None).await
+}
+
+/// Every table's brief, from every table's entry read at once (a round's are `refresh`'s, a page at a time).
+#[cfg(test)]
+async fn briefs(lake: &Lake) -> Result<Tables> {
+    Ok(TABLES.all(&lake.cat).await?.into_iter().map(|(name, m)| (name, Brief::of(&m))).collect())
 }
 
 /// `expire`, over the tables as a round knows them (`tier::refresh`): their marks hold the log, and of their entries it
@@ -1480,9 +1487,9 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     let mut dead: Vec<String> = segs.iter().filter(|(_, s)| !s.path.is_empty()).map(|(_, s)| s.path.clone()).collect();
     let mut deletes: Vec<String> = segs.iter().map(|(k, _)| k.clone()).collect();
     deletes.extend(segs.iter().filter(|(_, s)| s.path.is_empty()).map(|(k, _)| data_key(k[2..].parse().unwrap_or(0))));
-    // Dropped tables kept past their time (ADR-043) go: their files are then orphans, swept a day on.
+    // Dropped tables kept past their time (ADR-043) go: their files are then orphans, swept a day on. An own table's folder goes whole first (below, I9e).
     #[derive(serde::Deserialize)]
-    struct Kept { at_ms: u64, keep_ms: u64, meta: TableMeta }
+    struct Kept { at_ms: u64, keep_ms: u64, meta: TableMeta, #[serde(default)] given: bool }
     let now = crate::log::now_ms();
     // (one dropped since a reader started stays: a branch may read its files)
     let dropped = lake.cat.scan::<Kept>("dt/", "dt0").await?;
@@ -1494,8 +1501,21 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     // entry, for the folders in use: only when a kept drop expired.)
     let folder = |k: &str, m: &TableMeta| m.folder.clone().unwrap_or_else(|| k[3..].rsplit_once('/').map_or(k[3..].to_string(), |(n, _)| n.to_string()));
     if dropped.iter().any(|(_, d)| expired(d)) {
-        let live = lake.cat.scan::<TableMeta>("t/", "t0").await?;
-        let used: std::collections::HashSet<String> = live.iter().filter(|(k, _)| !let_gone.contains(&k[2..])).map(|(k, m)| m.folder(&k[2..]).to_string()).chain(dropped.iter().filter(|(_, d)| !expired(d)).map(|(k, d)| folder(k, &d.meta))).collect();
+        let live = TABLES.all(&lake.cat).await?;
+        let used: std::collections::HashSet<String> = live.iter().filter(|(n, _)| !let_gone.contains(n.as_str())).map(|(n, m)| m.folder(n).to_string()).chain(dropped.iter().filter(|(_, d)| !expired(d)).map(|(k, d)| folder(k, &d.meta))).collect();
+        // (I9e) An own table's folder (`TableMeta::kept_by`) holds files only its format's metadata names, which no sweep can
+        // tell in use: it goes whole here, before this round's commit deletes the entry, which until then keeps the folder from
+        // a new table (`ddl::free_folder`). UNDROP no longer takes a drop past its time (`ddl::undrop`). A folder that fails to go
+        // keeps its entry, and is tried again next round.
+        let mut stays: Vec<String> = vec![];
+        // (I12b: what a give-out kept aside is in its table's folder, its format's: once nothing uses the folder, it goes whole too)
+        for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && (d.meta.kept_by().is_some() || d.given)) {
+            let f = folder(k, &d.meta);
+            if !used.contains(&f) && own_folder_gone(lake, &f, d.at_ms.saturating_add(d.keep_ms)).await.is_err() { // (R4: only what was there by the drop's end)
+                stays.push(k.clone());
+            }
+        }
+        deletes.retain(|k| !stays.contains(k));
         let mut let_go: Vec<String> = dropped.iter().filter(|(_, d)| expired(d)).map(|(k, d)| folder(k, &d.meta)).filter(|f| !used.contains(f)).collect();
         let_go.sort();
         let_go.dedup();
@@ -1547,6 +1567,172 @@ pub async fn expire_with(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opti
     collect_orphans(lake).await
 }
 
+/// Every object in an own table's folder (`data/{folder}/`, I9e: CREATE TABLE … USING iceberg): its data files, manifests,
+/// manifest lists and metadata, which only its format's metadata names. Listed whole first, then deleted in batches
+/// (`delete_stream`, as `ddl::delete_lake` deletes a lake) through the lake's own client: nothing outside the folder. Only
+/// objects last written by `ends_ms` (the drop's end): a writer that lost the lake mid-round and still runs this can't delete
+/// a later table's, which took the folder once the entry went (an object written within the bucket's clock skew of the end
+/// stays, a leftover as a stray write's).
+async fn own_folder_gone(lake: &Lake, folder: &str, ends_ms: u64) -> Result<()> {
+    use futures::TryStreamExt;
+    let at = object_store::path::Path::from(format!("data/{folder}"));
+    let listed: Vec<object_store::path::Path> = lake.store.list(Some(&at))
+        .try_filter(|o| std::future::ready(o.last_modified.timestamp_millis() <= ends_ms as i64))
+        .map_ok(|o| o.location).try_collect().await?;
+    lake.store.delete_stream(futures::stream::iter(listed.into_iter().map(Ok)).boxed()).try_collect::<Vec<_>>().await?;
+    Ok(())
+}
+
+/// (I9g) The live own tables (CREATE TABLE … USING iceberg), with their folders, that `own_upkeeps` keeps up next: those the orphan
+/// sweep's hourly turn found (`collect_orphans`, under the lake's lock, which their upkeep doesn't hold while it reads), never a dropped
+/// table's (its folder goes whole when its drop expires, `expire_with`; a drop is kept for the table's retention, its snapshots' span).
+pub(crate) fn queue_upkeeps(lake: &Lake, tables: Vec<(String, String)>) -> Result<()> {
+    *lake.state::<Rounds>()?.upkeep.lock().unwrap() = tables;
+    Ok(())
+}
+
+/// (I9g) The own tables the last hourly turn queued (`queue_upkeeps`), each kept up as of now (`own_upkeep`), from the compaction step
+/// before it takes the lake's lock (`App::compact_step`), so their reads of lists and manifests stall no writer: each takes `lock` only
+/// for its move. `grace_ms`: the lake's (`App::retain_ms`). One whose upkeep fails is named and counted (`background_failures_total`,
+/// `job="tiering"`, as the round it runs in), and the others go on. Its folder's orphans once a day (`own_orphans`, I9g-2).
+pub async fn own_upkeeps(lake: &Lake, lock: &crate::lake_lock::LakeLock, grace_ms: u64) {
+    let Ok(rounds) = lake.state::<Rounds>() else { return };
+    let tables = std::mem::take(&mut *rounds.upkeep.lock().unwrap());
+    if tables.is_empty() {
+        return;
+    }
+    let (now, held) = match crate::pins::held(lake).await {
+        Ok(held) => (crate::log::now_ms(), held),
+        Err(e) => {
+            eprintln!("upkeep of own tables: {e:#}");
+            lake.node.metrics.job_failed("tiering");
+            return;
+        }
+    };
+    const DAY: u64 = 24 * 3_600_000;
+    for (name, folder) in tables {
+        // (its folder's orphans once a day, as the sweep looks at each of its parts)
+        let part = object_store::path::Path::from(format!("data/{folder}")).to_string();
+        let last = rounds.swept.lock().unwrap().1.get(&part).copied().unwrap_or(0);
+        let orphans = now.saturating_sub(last) >= DAY;
+        match own_upkeep(lake, &name, now, grace_ms, held, orphans, lock).await {
+            Ok(()) if orphans => {
+                rounds.swept.lock().unwrap().1.insert(part, now);
+            }
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("upkeep of {name}: {e:#}");
+                lake.node.metrics.job_failed("tiering");
+            }
+        }
+    }
+}
+
+/// (I9g) An own table's upkeep as of `now`, as an INSERT into it is written: its format's work outside the lake's lock (`own_read`),
+/// then its move under `lock` (`own_point`). A move another write beat (an INSERT landed while it read) is read and written again, three
+/// times at most this turn, else the next hourly turn goes again; a file it wrote and didn't point at is left for the orphan pass.
+/// `held`: `pins::held`'s. `orphans`: its format says too what its kept chain names, and its folder's orphans go (`own_orphans`, I9g-2).
+pub(crate) async fn own_upkeep(lake: &Lake, name: &str, now: u64, grace_ms: u64, held: Option<(u64, u64)>, orphans: bool, lock: &crate::lake_lock::LakeLock) -> Result<()> {
+    for _ in 0..3 {
+        let Some((from, up)) = own_read(lake, name, now, grace_ms, held, orphans).await? else { return Ok(()) };
+        if own_point(lake, lock, name, &from, &up).await? {
+            if orphans {
+                own_orphans(lake, name, &up.named, held).await?; // (I9g-2: after its move, outside the lock)
+            }
+            return Ok(());
+        }
+    }
+    Ok(()) // (beaten each time: the next hourly turn goes again)
+}
+
+/// (I9g) `own_upkeep`'s reads, outside the lake's lock: the pointer its entry has (`from`), and its format's upkeep there
+/// (`TableFormat::upkeep`), which lets go of the snapshots no longer current by its retention's start (its `retention`, else
+/// `ddl::KEEP_MS`, at least the lake's grace `grace_ms`) or by the oldest pinned moment (`held`) if that is earlier, though not before the
+/// table was made (a reader older than it reads none of it); and of its past metadata current only before the grace. None: no such
+/// table, or one its format keeps none up of.
+pub(crate) async fn own_read(lake: &Lake, name: &str, now: u64, grace_ms: u64, held: Option<(u64, u64)>, orphans: bool) -> Result<Option<(String, crate::table_formats::Upkept)>> {
+    let Some(meta) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(None) };
+    let Some(upkeep) = meta.kept_by().and_then(crate::table_formats::named).and_then(|f| f.upkeep) else { return Ok(None) };
+    let Some(from) = meta.ext.as_ref().and_then(|s| s.urls.first()).cloned() else { return Ok(None) };
+    let pinned = held.map_or(u64::MAX, |p| p.0).max(meta.made.map_or(0, |m| m.1)); // (a reader older than the table reads none of it)
+    let keep = crate::table_formats::Keep {
+        snapshots_from: now.saturating_sub(keep_ms(&meta).max(grace_ms)).min(pinned),
+        metadata_from: now.saturating_sub(grace_ms).min(pinned),
+        named: orphans,
+    };
+    Ok(Some((from, upkeep(lake, name, &meta, keep).await?)))
+}
+
+/// (I9g) `own_upkeep`'s move, under the lake's `lock` (as `App::record_pointer`'s is, and its check: `write::record_pointer`): the entry
+/// read again, and pointed at the file its format wrote (`Upkept::to`) only if it still points at `from` (false: another write moved
+/// it, or the table went, meanwhile: read again). In the same commit, its past kept from its oldest snapshot kept (`past_from`:
+/// `past::own_then` refuses a moment before it; its versions are snapshot ids, so only the time is read, the version is the log's end
+/// now), and what only the snapshots let go named put in its garbage as of now: `expire_with` deletes them once the lake's grace has
+/// passed and no statement that began before this still runs (`readings.rs`), as a Pondra table's replaced files. True: moved, or
+/// nothing to move.
+pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, name: &str, from: &str, up: &crate::table_formats::Upkept) -> Result<bool> {
+    let Some(to) = &up.to else { return Ok(true) };
+    let key = table_key(name);
+    let _guard = lock.lock().await;
+    let Some(mut entry) = lake.cat.get::<TableMeta>(&key).await? else { return Ok(false) };
+    match entry.ext.as_mut().and_then(|s| s.urls.first_mut()) {
+        Some(at) if at.as_str() == from => *at = to.clone(),
+        _ => return Ok(false),
+    }
+    crate::table_formats::own_folder(name, &entry, to)?; // (a metadata file in its folder, as every move is: `write::record_pointer`)
+    if let Some(ms) = up.past_from_ms {
+        let v = lake.visible();
+        entry.past_from = Some(entry.past_from.map_or((v, ms), |(a, b)| (a.max(v), b.max(ms))));
+    }
+    let at = crate::log::now_ms();
+    entry.garbage.extend(up.gone.iter().map(|p| (p.clone(), at)));
+    lake.cat.commit(vec![(key, json(&entry))], &[]).await?;
+    crate::table_formats::hint_own(lake, name);
+    Ok(true)
+}
+
+/// (I9g-2) The objects in an own table's folder (`data/{folder}`, a path segment: never a sibling's) that neither its kept chain names
+/// (`named`, its format's upkeep's) nor its entry's garbage holds (let go of, deleted once past the grace: `own_point`), a day old by the
+/// bucket's clock (as `collect_orphans` judges them: a bulk INSERT writes its files long before it commits them) and written after the
+/// newest pinned moment (a reader may read one nothing names): what a lost race, a killed writer or an upkeep beaten to its move left
+/// (I9d). Outside the lake's lock: a write landing meanwhile names only objects younger than that, or ones `named` has. A chain that
+/// names nothing sweeps nothing.
+async fn own_orphans(lake: &Lake, name: &str, named: &std::collections::HashSet<String>, held: Option<(u64, u64)>) -> Result<()> {
+    use futures::TryStreamExt;
+    use object_store::path::Path;
+    const DAY: i64 = 24 * 3_600_000;
+    let Some(entry) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(()) };
+    if named.is_empty() {
+        return Ok(());
+    }
+    let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64;
+    let pinned = held.map_or(0, |p| p.1) as i64;
+    // (as the store lists a path)
+    let mut named: std::collections::HashSet<String> = named.iter().chain(entry.garbage.iter().map(|(p, _)| p)).map(|p| Path::from(p.as_str()).to_string()).collect();
+    if let Some((hint, _)) = crate::table_formats::hint_of(&entry, name) {
+        named.insert(Path::from(hint).to_string()); // (the hint readers of the folder read: `table_formats::hint_own`)
+    }
+    // (I12b) What the table had before ALTER TABLE … SET USING gave it to its format, kept aside while a moment before reads it (`ddl::give_out`,
+    // `past::table`), and what those it took the place of had (`in_place_of`): named while kept, as the orphan sweep names a kept drop's
+    // (`in_use`). Once one expires, what only it named goes here a day on.
+    let mut aside = entry.in_place_of.clone();
+    while let Some(key) = aside {
+        let Some(d) = lake.cat.get::<crate::ddl::Dropped>(&key).await? else { break };
+        let was = crate::ddl::aside_name(&key).unwrap_or(name).to_string();
+        in_use(lake, &was, &d.meta, &mut |p: &str| _ = named.insert(Path::from(p).to_string())).await?;
+        aside = d.meta.in_place_of.clone();
+    }
+    let folder = format!("data/{}", entry.folder(name));
+    let objects: Vec<object_store::ObjectMeta> = lake.store.list(Some(&Path::from(folder))).try_collect().await?;
+    for o in objects {
+        let at = o.last_modified.timestamp_millis();
+        if bucket_now - at > DAY && at > pinned && !named.contains(o.location.as_ref()) {
+            let _ = object_store::ObjectStoreExt::delete(&lake.store, &o.location).await; // (by the listed path itself)
+        }
+    }
+    Ok(())
+}
+
 /// The position-delete files the table's files name: a replaced file's stay while another names
 /// them, and go with the last (the orphan sweep's).
 async fn named_deletes(lake: &Lake, meta: &TableMeta) -> Result<std::collections::HashSet<String>> {
@@ -1557,12 +1743,35 @@ async fn named_deletes(lake: &Lake, meta: &TableMeta) -> Result<std::collections
     Ok(named)
 }
 
+/// (I12b) What entry `m` of table `name` has in use, each object handed to `add` (lake-relative): what an outside view of it keeps
+/// (`outside::View::in_use`), its manifests and the files and delete files they name, its sealed list, its inline and history files with
+/// theirs, its garbage. The orphan sweep's for every table and kept drop of a folder (`collect_orphans`), and an own table's for the entries
+/// its give-out kept aside (`own_orphans`). False: an outside view's couldn't be read (the sweep keeps its derived objects then).
+async fn in_use(lake: &Lake, name: &str, m: &TableMeta, add: &mut (dyn FnMut(&str) + Send)) -> Result<bool> {
+    let named = |f: &DataFile| std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect::<Vec<_>>();
+    let mut read = true;
+    for view in crate::outside::all() {
+        match (view.in_use)(lake, name, m).await {
+            Ok(objects) => objects.iter().for_each(|p| add(p.as_str())),
+            Err(_) => read = false,
+        }
+    }
+    for manifest in crate::manifest::list(lake, m).await? {
+        crate::manifest::files(lake, &manifest).await?.iter().flat_map(named).for_each(|p| add(p.as_str()));
+        add(manifest.path.as_str());
+    }
+    m.sealed.iter().for_each(|s| add(s.list.as_str()));
+    m.files.iter().chain(&m.versions).flat_map(named).for_each(|p| add(p.as_str()));
+    m.garbage.iter().chain(&m.garbage_deletes).for_each(|(p, _)| add(p.as_str()));
+    Ok(read)
+}
+
 /// Delete objects that no catalog entry points to and that are a day old: segments a node wrote
 /// whose commit never happened, Parquet files from crashed tiering or insert jobs. (A day, because
 /// a huge bulk insert writes its files long before it commits them.) One part of the lake at a
 /// time, never the whole bucket at once (C5): `log/`, each table's folder, and the folders of
 /// tables gone, each looked at once a day at most, and in each hourly round only as many as a day
-/// of rounds needs to cover them all.
+/// of rounds needs to cover them all. Hourly, first, it hands the live own tables to their upkeep, which runs outside the lake's lock (`queue_upkeeps`, I9g).
 async fn collect_orphans(lake: &Lake) -> Result<()> {
     use futures::TryStreamExt;
     const HOUR: u64 = 3_600_000;
@@ -1593,16 +1802,17 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
         let _ = object_store::ObjectStoreExt::delete(&lake.store, &f).await;
     }
     let key = |raw: &str| Path::from(raw).to_string(); // (a path as the store lists it: a few characters escaped)
-    let mut tables = lake.cat.scan::<TableMeta>("t/", "t0").await?;
+    let mut tables = TABLES.all(&lake.cat).await?;
+    queue_upkeeps(lake, tables.iter().filter(|(_, m)| m.kept_by().is_some()).map(|(n, m)| (n.clone(), m.folder(n).to_string())).collect())?; // (I9g: the live own tables, before the dropped ones join `tables`: a dropped one's folder goes whole when its drop expires)
     for (n, d) in crate::ddl::dropped(lake).await? {
-        tables.push((format!("t/{n}"), d.meta)); // (kept to be undropped: its files are in use)
-        tables.extend(d.deleted.map(|m| (format!("t/{}", crate::sys::deleted(&n)), m)));
+        tables.push((n.clone(), d.meta)); // (kept to be undropped: its files are in use)
+        tables.extend(d.deleted.map(|m| (crate::sys::deleted(&n), m)));
     }
     // (a folder's files are listed by its table, a table kept under its old name's, and its clones)
     let mut folders: std::collections::HashMap<String, Vec<(&str, &TableMeta)>> = Default::default();
-    for (k, m) in &tables {
-        for f in std::iter::once(m.folder(&k[2..])).chain(m.shares.iter().map(String::as_str)) {
-            folders.entry(key(&format!("data/{f}"))).or_default().push((&k[2..], m));
+    for (n, m) in &tables {
+        for f in std::iter::once(m.folder(n)).chain(m.shares.iter().map(String::as_str)) {
+            folders.entry(key(&format!("data/{f}"))).or_default().push((n.as_str(), m));
         }
     }
     let listed = lake.store.list_with_delimiter(Some(&Path::from("data"))).await?; // (one request a thousand folders)
@@ -1618,7 +1828,6 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
     };
     for part in due {
         // A Bloom filter of the paths in use there, sized for them (a few megabytes for a million files: ADR-013).
-        let named = |f: &DataFile| std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect::<Vec<_>>();
         // (an outside format's objects a table not published in it has in use, `outside::View::in_use`: Iceberg's that a
         // load of a table served from its record wrote, `d-…` under its metadata/; those of versions before the current one
         // go, as anything else not in use does; none while that fails)
@@ -1633,19 +1842,9 @@ async fn collect_orphans(lake: &Lake) -> Result<()> {
             (_, Some(all)) => {
                 let mut used = Seen::of(all.iter().map(|(_, m)| m.files.len() + m.versions.len() + m.garbage.len() + m.garbage_deletes.len() + m.sealed.as_ref().map_or(0, |s| s.files as usize) + 64).sum());
                 for (name, m) in all {
-                    for view in crate::outside::all() {
-                        match (view.in_use)(lake, name, m).await {
-                            Ok(objects) => objects.iter().for_each(|p| used.add(&key(p))),
-                            Err(_) => derived_kept = true,
-                        }
+                    if !in_use(lake, name, m, &mut |p: &str| used.add(&key(p))).await? {
+                        derived_kept = true;
                     }
-                    for manifest in crate::manifest::list(lake, m).await? {
-                        crate::manifest::files(lake, &manifest).await?.iter().flat_map(named).for_each(|p| used.add(&key(&p)));
-                        used.add(&key(&manifest.path));
-                    }
-                    m.sealed.iter().for_each(|s| used.add(&key(&s.list)));
-                    m.files.iter().chain(&m.versions).flat_map(named).for_each(|p| used.add(&key(&p)));
-                    m.garbage.iter().chain(&m.garbage_deletes).for_each(|(p, _)| used.add(&key(p)));
                 }
                 used
             }
@@ -2311,8 +2510,7 @@ mod tests {
         for i in 0..1000 {
             crate::write::create_table(&lake, &format!("t{i}"), r#"{"columns": [["x", "Int64"]]}"#).await?;
         }
-        let briefs = || async { anyhow::Ok(lake.cat.scan::<TableMeta>("t/", "t0").await?.iter().map(|(k, m)| (k[2..].to_string(), Brief::of(m))).collect::<Tables>()) };
-        expire_with(&lake, 0, &briefs().await?, None).await?; // (the first round sweeps for orphans, an hour's: every table's entry)
+        expire_with(&lake, 0, &briefs(&lake).await?, None).await?; // (the first round sweeps for orphans, an hour's: every table's entry)
         let from = lake.visible();
         // (written now: a replaced file stays while a segment kept from before it was let go may name it)
         let seg = Segment { parts: BTreeMap::from([("t0".to_string(), vec![(0, 0, 1)])]), ts_ms: crate::log::now_ms(), ..Default::default() };
@@ -2321,7 +2519,7 @@ mod tests {
         let mut t5 = lake.cat.get::<TableMeta>(&table_key("t5")).await?.unwrap();
         t5.garbage = vec![("data/t5/gone.parquet".into(), 1)]; // (let go long ago: past any grace)
         lake.cat.commit(vec![(table_key("t5"), json(&t5))], &[]).await?;
-        let briefs = briefs().await?;
+        let briefs = briefs(&lake).await?;
         let (reads, writes) = (|| lake.node.metrics.catalog_reads.load(Relaxed), || lake.node.metrics.catalog_writes.load(Relaxed));
         let (r, w) = (reads(), writes());
         expire_with(&lake, 0, &briefs, None).await?;

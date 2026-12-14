@@ -156,6 +156,26 @@ impl Tail {
         out.into_iter().unzip()
     }
 
+    /// Its rows of segments (`after`, `u`] (`kept_tail`).
+    fn between(&self, after: u64, u: u64) -> Vec<RecordBatch> {
+        let upto = |m: u64| self.ends.iter().take_while(|(n, _)| *n <= m).last().map_or(0, |e| e.1);
+        let (mut skip, mut left) = (upto(after), upto(u).saturating_sub(upto(after)));
+        let mut out = vec![];
+        for b in &self.rows {
+            if left == 0 {
+                break;
+            }
+            if skip >= b.num_rows() {
+                skip -= b.num_rows();
+                continue;
+            }
+            let k = left.min(b.num_rows() - skip);
+            out.push(b.slice(skip, k));
+            (skip, left) = (0, left - k);
+        }
+        out
+    }
+
     fn add(&mut self, segs: Vec<(u64, Vec<RecordBatch>)>, s: &SchemaRef) -> Result<()> {
         let schema = self.rows.first().map_or_else(|| s.clone(), |b| b.schema());
         let (mut new, mut total) = (vec![], self.ends.last().map_or(0, |e| e.1));
@@ -196,6 +216,23 @@ impl Tail {
 /// as `sources` reads them, through the table's kept `Tail`.
 async fn tail_rows(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef) -> Result<Vec<RecordBatch>> {
     Ok(tail_bounded(lake, table, after, upto, keyed, sys, s).await?.0)
+}
+
+/// Table `name`'s log rows that commits (`after`, `upto`] wrote past its files' mark, from its kept `Tail` in the form a
+/// query of it reads (`sources`, `plain_scan`): in its stored names, a keyed table's with `_ord`, and the system columns
+/// where `meta` has them. None where this node keeps none through `upto` (past `TAILS`, or not read yet): no row is read.
+/// A GROUP BY over joins' weighing spans its change's log part so (`rerun::by_steps`, J8 P9).
+pub(crate) fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
+    let meta = &*meta.reading();
+    let (schema, keyed) = (meta.read_schema()?, !meta.key.is_empty());
+    let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
+    let mut fields = schema.fields().to_vec();
+    if keyed {
+        fields.push(Arc::new(Field::new("_ord", DataType::UInt64, false)));
+    }
+    let s = Schema::new(fields);
+    let of = (meta.tiered, format!("{keyed} {sys} {:?}", s.fields()));
+    Ok(tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of && t.through >= upto).map(|t| t.between(after, upto))))
 }
 
 /// `tail_rows`' rows, with each whole batch's lazy bounds (`kept_by_bounds`).
@@ -868,6 +905,10 @@ pub fn names_deleted(text: &str) -> bool { text.to_lowercase().split(|c: char| !
 /// is now, until its versions are kept too (I9b's decision: piece 11).
 #[allow(clippy::too_many_arguments)]
 async fn table_read(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, upto: Option<u64>, held: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+    if let (Some(_), Some(f)) = (held, meta.kept_by()) {
+        // (said, not only here, until its versions are kept too: I9b's piece 11, 12-13 audit L13)
+        crate::routines::heard(crate::answer::Notice::notice(crate::store::TableMeta::kept_elsewhere(name, f, "this transaction reads it as it is now, not as of its snapshot (REPEATABLE READ)").to_string()));
+    }
     match held.filter(|n| meta.kept_by().is_none() && (meta.rows_at > *n || meta.purged() > *n)) {
         Some(n) => crate::past::in_snapshot(lake, ctx, name, meta, n, sys, scope).await,
         None => table_view(lake, ctx, name, meta, sys, upto, scope).await,
@@ -2325,7 +2366,8 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
     // (a match's spec carries its DEFINEs as text (`pondra_match`, `pondra_open`): a function only a DEFINE calls is in no parse,
     // and the matcher plans the DEFINE that reads the match with the session's functions, so it needs every one: a Python
     // one there is refused by name, 0A000, not as unknown)
-    let matched = crate::pattern::wanted(&text) || calls("pondra_match") || calls("pondra_open");
+    let matching = crate::views::Matchings::get();
+    let matched = matching.is_some_and(|m| (m.wanted)(&text)) || calls("pondra_match") || calls("pondra_open");
     // (and Postgres's `pg_proc`, which lists them too: `pg_catalog::Functions`)
     let lists = |t: &datafusion::common::TableReference| t.schema().is_some_and(|s| s.eq_ignore_ascii_case("information_schema")) || t.table().eq_ignore_ascii_case("pg_proc");
     let every = listing || matched || !lake.attached.read().unwrap().is_empty() || mentioned.as_ref().is_none_or(|m| !m.reads || m.tables.iter().any(lists));
@@ -2334,7 +2376,9 @@ async fn session_reading(lake: &Lake, sql: &str, parse: Option<&std::sync::OnceL
         add(lake, &ctx, &wanted).await?;
     }
     if matched {
-        crate::matcher::register(&ctx); // (again, last: a DEFINE's glue sees the session's every function, the lake's own and Python ones too)
+        if let Some(m) = matching {
+            (m.register)(&ctx); // (again, last: a DEFINE's glue sees the session's every function, the lake's own and Python ones too)
+        }
     }
     // (a system column named: the tables get theirs; `_deleted` named: a keyed table's deleted rows are read too. What the
     // statement and its views name, `mentioned.rs`; a listing's or an unparsed text's, from its words)
@@ -3125,6 +3169,29 @@ pub async fn deleted_rows(lake: &Lake, seg: &Segment, table: &str) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
+
+    /// A kept tail's rows of segments (`after`, `u`] (`Tail::between`, what a weighing spans, J8 P9): `after` inside the tail
+    /// skips the rows of the segments up to it, a segment with no rows of the table counts none, and past the tail's last
+    /// segment nothing more comes.
+    #[test]
+    fn a_tails_rows_between_two_segments_are_theirs_alone() {
+        use datafusion::arrow::array::{AsArray, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch = |v: Vec<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(v))]).unwrap();
+        let mut t = super::Tail { of: (3, String::new()), through: 9, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
+        // (segments 4, 6 and 9 with rows of it, 7 with none; 6's in two batches)
+        t.add(vec![(4, vec![batch(vec![1, 2])]), (6, vec![batch(vec![3]), batch(vec![4, 5])]), (7, vec![]), (9, vec![batch(vec![6])])], &schema).unwrap();
+        let values = |bs: Vec<RecordBatch>| bs.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<i64>>();
+        assert_eq!(values(t.between(3, 9)), [1, 2, 3, 4, 5, 6], "the whole tail");
+        assert_eq!(values(t.between(4, 9)), [3, 4, 5, 6], "after 4");
+        assert_eq!(values(t.between(5, 6)), [3, 4, 5], "6 alone: 5 has none");
+        assert_eq!(values(t.between(6, 7)), Vec::<i64>::new(), "7 has none");
+        assert_eq!(values(t.between(7, 20)), [6], "past its last segment, nothing more");
+        assert_eq!(values(t.between(9, 20)), Vec::<i64>::new());
+    }
 
     /// A light plan's partitions run on the runtime its query runs on, where they start at once, and so do the tasks they
     /// spawn; a plan that may hold a thread long (a join, scans over `LIGHT_ROWS` rows or `LIGHT_BYTES`) has its partitions

@@ -228,6 +228,8 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_ack_copies` | gauge | the copies of a write its acknowledgement waits for now, the leader's among them: 1 is the bucket's alone (`--ack durable`, or `auto` in a lake of fewer than 3 nodes), 2 or more that many nodes, the bucket a moment later (`replicated`); its label is the node's `--ack` |
 | `pondra_ai_requests_total` | counter | requests ai_complete and ai_embed made to the model's endpoint from this process: answered, failed for good (their rows NULL), tried again |
 | `pondra_background_failures_total` | counter | background jobs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes) that failed; a rising count is a stall to look at |
+| `pondra_background_run_seconds_total` | counter | the time background jobs' runs took (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
+| `pondra_background_runs_total` | counter | background jobs' runs (tiering, publishing, emission, tasks, checkpoints, the monitors' sweep, the telemetry pushes), failed or not |
 | `pondra_background_seconds_total` | counter | time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE |
 | `pondra_bucket_turns` | gauge | requests this process may have at once at a bucket (every lake in it shares them), or at another lake in it it reads (a branch's base: a quarter) |
 | `pondra_bucket_turns_most` | gauge | the most requests it had at once there so far |
@@ -268,7 +270,7 @@ cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
 | `pondra_shuffled_queries_total` | counter | queries run across the cluster from here with a shuffle |
 | `pondra_skew_splits_total` | counter | hot partitions of shuffled joins shared out over the nodes |
 | `pondra_spans_dropped_total` | counter | spans not sent: the queue was full (OTEL_BSP_MAX_QUEUE_SIZE), or the collector refused or could not be reached |
-| `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `planned`, a shuffle whose members planned it apart, run here instead |
+| `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `needs`, members lacking a fact the statement's functions need left out (a Python function, on a member without Python); `planned`, a shuffle whose members planned it apart, run here instead |
 | `pondra_spread_queries_total` | counter | queries run across the cluster from here |
 | `pondra_view_runs_away_total` | counter | views' runs (windows, sessions, and views kept by key or run whole, which the leader then commits) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader |
 | `pondra_visible_segment` | gauge | newest log segment readable here |

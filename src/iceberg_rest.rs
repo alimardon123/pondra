@@ -503,7 +503,7 @@ fn aligned(schema: &Value) -> bool {
 async fn replaced(app: &crate::statement::App, who: &crate::auth::Principal, target: &str, lake: &std::sync::Arc<Lake>, name: &str, table: &str, current: &Value, asked: &Value) -> Reply {
     let meta = &current["metadata"];
     let uuid: Vec<Value> = asked["requirements"].as_array().into_iter().flatten().filter(|r| r["type"] == "assert-table-uuid").cloned().collect();
-    requirements(meta, &json!({"requirements": uuid})).map_err(door)?;
+    requirements(name, meta, &json!({"requirements": uuid})).map_err(door)?;
     let publish = crate::iceberg::publishes(lake, name).await;
     let request = replacement(table, asked, meta, &publish);
     let sql = create_sql(target, &request).map_err(|e| bad(crate::codes::said(&e)))?.replacen("CREATE TABLE", "CREATE OR REPLACE TABLE", 1);
@@ -618,7 +618,27 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
         }
         options.push(format!("cluster_by = '{}'", cols.join(",")));
     }
-    Ok(format!("CREATE TABLE {name} ({}) WITH ({})", columns.join(", "), options.join(", ")))
+    // (Pondra's own format, published as Iceberg, whatever the schema's default: the engine asks the catalog for an Iceberg
+    // table, which a Pondra table published so is, its key too; an own table takes neither key nor publish, audit 12-13 M3)
+    Ok(format!("CREATE TABLE {name} ({}) USING pondra WITH ({})", columns.join(", "), options.join(", ")))
+}
+
+/// The door's commit as a test asks it (`update`).
+#[cfg(test)]
+pub(crate) async fn update_as(app: &crate::statement::App, who: &crate::auth::Principal, ns: &str, table: &str, asked: &Value) -> Reply {
+    update(axum::extract::State(app.clone()), axum::Extension(who.clone()), axum::extract::Path((ns.to_string(), table.to_string())), bytes::Bytes::from(asked.to_string())).await
+}
+
+/// The door's transaction as a test asks it (`transaction`).
+#[cfg(test)]
+pub(crate) async fn transaction_as(app: &crate::statement::App, who: &crate::auth::Principal, asked: &Value) -> Result<axum::http::StatusCode, Refusal> {
+    transaction(axum::extract::State(app.clone()), axum::Extension(who.clone()), bytes::Bytes::from(asked.to_string())).await
+}
+
+/// The door's create as a test asks it (`create`).
+#[cfg(test)]
+pub(crate) async fn create_as(app: &crate::statement::App, who: &crate::auth::Principal, ns: &str, asked: &Value) -> Reply {
+    create(axum::extract::State(app.clone()), axum::Extension(who.clone()), axum::extract::Path(ns.to_string()), bytes::Bytes::from(asked.to_string())).await
 }
 
 /// A commit's table properties (`set-properties`, `remove-properties`: Spark's `ALTER TABLE … SET
@@ -626,7 +646,7 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
 /// off by a removal), and the other keys go into one `ALTER TABLE … SET TBLPROPERTIES` that keeps them for other engines,
 /// '' taking one out. The ones Pondra writes itself (its name mapping) are its own.
 fn properties_sql(name: &str, updates: &[Value]) -> Vec<String> {
-    let own = |k: &str| ["schema.name-mapping.default", "written-by"].contains(&k);
+    let own = |k: &str| crate::iceberg::pondras_property(k) || k == "schema.name-mapping.default"; // (its name mapping is Pondra's too here: it writes one)
     let q = |v: &str| format!("'{}'", v.replace('\'', "''"));
     let (mut set, mut out) = (vec![], vec![]);
     for u in updates {
@@ -780,7 +800,11 @@ async fn load(axum::extract::State(app): axum::extract::State<crate::statement::
     let served = crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms, history).await;
     // (a table it doesn't serve from its record, refused saying why: `iceberg::unserved`)
     let mut out = served.map_err(|e| e.downcast_ref::<crate::iceberg::Unserved>().map_or_else(no_table, |u| bad(u.0.clone())))?;
-    signing(&mut out, &lake, &ns, &table);
+    // (an own table's files aren't signed for yet: its engines read them with their own keys until the signer reads its
+    // snapshots' files, I9 piece 10's fold-in 4)
+    if crate::iceberg_own::own(&lake, &crate::text::join(&schema, &table)).await.is_none() {
+        signing(&mut out, &lake, &ns, &table);
+    }
     Ok(axum::Json(out))
 }
 
@@ -812,7 +836,7 @@ async fn exists(axum::extract::State(app): axum::extract::State<crate::statement
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
     let name = crate::text::join(&schema, &table);
     may_read(&name)?;
-    let served = crate::iceberg::is_published(&lake, &name).await.unwrap_or(false) || lake.table_meta_if(&name).await.ok().flatten().is_some_and(|m| crate::iceberg::unserved(&m).is_none());
+    let served = crate::iceberg::is_published(&lake, &name).await.unwrap_or(false) || lake.table_meta_if(&name).await.ok().flatten().is_some_and(|m| crate::iceberg::unserved(&m).is_none() || crate::iceberg_own::is_own(&m));
     served.then_some(axum::http::StatusCode::NO_CONTENT).ok_or_else(no_table)
 }
 
@@ -863,8 +887,12 @@ async fn scanned(app: &crate::statement::App, who: &crate::auth::Principal, ns: 
 async fn update(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     let name = crate::text::join(&schema, &table);
-    crate::writer::may_commit(None, &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
+    crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the commit: {e}")))?;
+    if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
+        // (a table this lake keeps in Iceberg: its own metadata, committed as it asks, I9 piece 10)
+        return crate::iceberg_own::commit(&app, &name, &meta, &asked, &who).await.map(axum::Json).map_err(door);
+    }
     let creates = asked["requirements"].as_array().into_iter().flatten().any(|r| r["type"] == "assert-create");
     let current = match loaded(&lake, &name).await {
         // (a staged create's commit sent again, its table made: its files still to take, or taken once)
@@ -879,16 +907,15 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         return replaced(&app, &who, &sql_name(&app, &parts, &lake, &schema, &table), &lake, &name, &table, &current, &asked).await;
     }
     instead(&name, &asked).map_err(door)?;
-    let nothing = |u: &Value| u["action"] == "remove-snapshots" && u["snapshot-ids"].as_array().is_none_or(|ids| ids.is_empty());
-    if asked["updates"].as_array().is_none_or(|u| u.iter().all(nothing)) {
+    if asked["updates"].as_array().is_none_or(|u| u.iter().all(crate::iceberg::changes_nothing)) {
         // (a commit that changes nothing, as an expiry sends when no snapshot is old enough: Spark's has no update, PyIceberg's
         // removes none. Checked, and answered as the table is)
-        requirements(&current["metadata"], &asked).map_err(door)?;
+        requirements(&name, &current["metadata"], &asked).map_err(door)?;
         return Ok(axum::Json(current));
     }
     if let Some(to) = rollback(&current["metadata"], &asked) {
         let (id, back) = to.map_err(door)?;
-        requirements(&current["metadata"], &asked).map_err(door)?;
+        requirements(&name, &current["metadata"], &asked).map_err(door)?;
         if current["metadata"]["current-snapshot-id"].as_i64() == Some(id) {
             return Ok(axum::Json(current)); // (main is there already)
         }
@@ -902,17 +929,32 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
     let updates = asked["updates"].as_array().cloned().unwrap_or_default();
     let alters = |a: &str| ["add-schema", "set-properties", "remove-properties", "add-sort-order", "set-default-sort-order"].contains(&a);
     if updates.iter().any(|u| alters(u["action"].as_str().unwrap_or_default())) && !updates.iter().any(|u| u["action"] == "add-snapshot") {
-        requirements(&current["metadata"], &asked).map_err(door)?;
+        // (one engine's change of a table's definition at a time, the cluster over: its requirements are checked against
+        // the table as it is once the lock is held, so two changes made from one version can't both pass, audit 12-13 L8)
+        let wait = std::time::Duration::from_secs(10);
+        let held = crate::iceberg::defining(&app, &lake, &name, wait).await.map_err(|e| match crate::codes::of(&e) {
+            "55P03" => conflict(format!("{name}: another engine's change of its definition held it for {}s: send this one again", wait.as_secs())),
+            code => exception(code, crate::codes::said(&e), Doing::Commit),
+        })?;
+        let current = loaded(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
+        requirements(&name, &current["metadata"], &asked).map_err(door)?;
         let target = sql_name(&app, &parts, &lake, &schema, &table);
-        let mut sql = match updates.iter().any(|u| u["action"] == "add-schema") {
+        // (every statement worked out before any runs, each refusal its own; then the properties first, whose values
+        // Pondra's SET reads, and the order by the columns as they are named now, ahead of the schema's change: a refusal
+        // comes before anything is changed. Each needs DEFINE alone, so the first one's rights are every one's)
+        let columns = match updates.iter().any(|u| u["action"] == "add-schema") {
             true => schema_sql(&target, &current["metadata"], &asked).map_err(|e| bad(crate::codes::said(&e)))?,
             false => vec![],
         };
-        sql.extend(properties_sql(&target, &updates));
-        sql.extend(order_sql(&target, &current["metadata"], &updates).map_err(|e| bad(crate::codes::said(&e)))?);
+        let order = order_sql(&target, &current["metadata"], &updates).map_err(|e| bad(crate::codes::said(&e)))?;
+        let (comments, mut sql): (Vec<String>, Vec<String>) = properties_sql(&target, &updates).into_iter().partition(|s| s.starts_with("COMMENT ON "));
+        sql.extend(order);
+        sql.extend(columns);
         // (a comment changes no table's version: only another statement does, which `published` waits for)
-        let changed = sql.iter().any(|s| !s.starts_with("COMMENT ON "));
+        let changed = !sql.is_empty();
+        sql.extend(comments);
         for s in &sql {
+            held.renewed();
             as_caller(&app, &who, s, Doing::Commit).await?;
         }
         return published(&lake, &name, &current, changed).await;
@@ -938,10 +980,20 @@ async fn published(lake: &Lake, name: &str, current: &Value, changed: bool) -> R
 
 /// `POST /v1/transactions/commit`: another engine's changes to several tables of a database, as
 /// one commit (ADR-029 §7): all of them, or none. Each is taken as a table's own commit is
-/// (`update`); a schema change goes on its own.
+/// (`update`); a schema change goes on its own. Own tables' changes (I9 piece 10) are one move of their pointers
+/// (`iceberg_own::moved`); a transaction over own tables and Pondra's is refused in 1.0.
 async fn transaction(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, body: bytes::Bytes) -> Result<axum::http::StatusCode, Refusal> {
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the transaction: {e}")))?;
     let (mut commits, mut at) = (vec![], None::<std::sync::Arc<Lake>>);
+    let (mut ready, mut kinds, mut done, mut adds) = (vec![], std::collections::BTreeSet::new(), 0, false);
+    for change in asked["table-changes"].as_array().into_iter().flatten() {
+        let ns: Vec<&str> = change["identifier"]["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
+        let (_, lake, schema) = space(&app, &ns.join("\u{1f}"), &who.scope).await?;
+        kinds.insert(crate::iceberg_own::own(&lake, &crate::text::join(&schema, change["identifier"]["name"].as_str().unwrap_or_default())).await.is_some());
+    }
+    if kinds.len() > 1 {
+        return Err(bad("a transaction over tables this lake keeps in Iceberg and Pondra's own: commit each kind alone, in 1.0".into()));
+    }
     for change in asked["table-changes"].as_array().into_iter().flatten() {
         let id = &change["identifier"];
         let ns: Vec<&str> = id["namespace"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
@@ -951,7 +1003,19 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
         }
         let table = id["name"].as_str().unwrap_or_default();
         let name = crate::text::join(&schema, table);
-        crate::writer::may_commit(None, &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
+        crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
+        if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
+            match crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
+                crate::iceberg_own::Prepared::Ready(r) => {
+                    adds |= change["updates"].as_array().is_some_and(|us| us.iter().any(|u| u["action"] == "add-snapshot"));
+                    ready.push(r)
+                }
+                crate::iceberg_own::Prepared::Done(_) => done += 1,
+                crate::iceberg_own::Prepared::Unchanged(_) => {}
+            }
+            at = Some(lake);
+            continue;
+        }
         let current = match loaded(&lake, &name).await {
             Ok(current) => current,
             Err(_) => return Err(unpublished(&lake, &name, &format!("{}.{table}", ns.join("."))).await),
@@ -961,6 +1025,16 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
             commits.push(c);
         }
         at = Some(lake);
+    }
+    // (a transaction's tables move together: some of its snapshots in already and others not is another commit's, as the
+    // leader says of such a batch, `write::record_pointer`. A change with no snapshot beside snapshots in already is the
+    // same transaction sent again, its answer lost: its job hashes the pointer its own move changed, so it reads as new,
+    // and goes in again as it did, 12-13 L1 M1)
+    if done > 0 && adds {
+        return Err(conflict(format!("some of the transaction's tables have its changes in already and others don't, so it isn't the one that went in: {CONFLICT}")));
+    }
+    if !ready.is_empty() {
+        crate::iceberg_own::moved(&app, ready).await.map_err(door)?;
     }
     if let (Some(lake), false) = (at, commits.is_empty()) {
         commit(&app, &lake, commits).await?;
@@ -1054,7 +1128,37 @@ mod tests {
     fn a_default_sort_order_requirement_is_checked() {
         let meta = serde_json::json!({"default-sort-order-id": 1});
         let asked = |id: i64| serde_json::json!({"requirements": [{"type": "assert-default-sort-order-id", "default-sort-order-id": id}]});
-        assert!(crate::iceberg::requirements(&meta, &asked(1)).is_ok());
-        assert!(crate::iceberg::requirements(&meta, &asked(0)).is_err());
+        assert!(crate::iceberg::requirements("t", &meta, &asked(1)).is_ok());
+        assert!(crate::iceberg::requirements("t", &meta, &asked(0)).is_err());
+    }
+
+    /// A commit's requirements, one check for a published table's and an own table's (`iceberg::requirements`): each kind
+    /// Iceberg has, against the metadata, a 409 where one no longer holds; main's snapshot as its ref names it, none where
+    /// it has none; a ref other than main refused by name (400); `assert-create` a 409, the table being there.
+    #[test]
+    fn a_commits_requirements_are_checked_against_its_tables_metadata() {
+        use serde_json::json;
+        let meta = json!({"table-uuid": "u", "current-schema-id": 0, "default-spec-id": 0, "last-partition-id": 999, "last-column-id": 2,
+                          "default-sort-order-id": 0, "current-snapshot-id": 5, "refs": {"main": {"snapshot-id": 5, "type": "branch"}}});
+        let empty = json!({"table-uuid": "u", "current-snapshot-id": -1, "refs": {}});
+        let check = |meta: &serde_json::Value, r: serde_json::Value| crate::iceberg::requirements("t", meta, &json!({"requirements": [r]})).map_err(|(s, body)| (s.as_u16(), body["error"]["message"].as_str().unwrap_or_default().to_string()));
+        for (r, holds) in [
+            (json!({"type": "assert-table-uuid", "uuid": "u"}), true),
+            (json!({"type": "assert-table-uuid", "uuid": "v"}), false),
+            (json!({"type": "assert-current-schema-id", "current-schema-id": 0}), true),
+            (json!({"type": "assert-default-spec-id", "default-spec-id": 1}), false),
+            (json!({"type": "assert-last-assigned-partition-id", "last-assigned-partition-id": 999}), true),
+            (json!({"type": "assert-last-assigned-field-id", "last-assigned-field-id": 3}), false),
+            (json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 5}), true),
+            (json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 4}), false),
+        ] {
+            assert_eq!(check(&meta, r.clone()).map_err(|e| e.0), if holds { Ok(()) } else { Err(409) }, "{r}");
+        }
+        assert_eq!(check(&empty, json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null})), Ok(()), "no snapshot: none");
+        assert_eq!(check(&empty, json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": 5})).map_err(|e| e.0), Err(409));
+        let (status, said) = check(&meta, json!({"type": "assert-ref-snapshot-id", "ref": "b1", "snapshot-id": 5})).unwrap_err();
+        assert_eq!((status, said.contains("main alone")), (400, true), "{said}");
+        assert_eq!(check(&meta, json!({"type": "assert-create"})).map_err(|e| e.0), Err(409));
+        assert_eq!(check(&meta, json!({"type": "assert-something"})).map_err(|e| e.0), Err(400));
     }
 }

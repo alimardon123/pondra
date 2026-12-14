@@ -16,9 +16,9 @@ use serde_json::{json as j, Value};
 use object_store::ObjectStoreExt;
 use std::collections::BTreeMap;
 
-/// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`make`); `apply::bind` binds it.
+/// The database's identity (`Identity`): bound by its first apply, never changed; a clone never copies it (`make`); `applies::bind` binds it.
 pub(crate) const IDENTITY: &str = "z/identity";
-/// The environment every branch sends (`project::section`; `apply::bind`): a branch's own database is `dev`'s.
+/// The environment every branch sends (`project::section`; `applies::bind`): a branch's own database is `dev`'s.
 pub(crate) const BRANCH_ENV: &str = "dev";
 
 /// Which environment a database is, and the ones it may never be. Its id is random and made with the record.
@@ -826,6 +826,11 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     let defs = definitions(puts.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
     let me = Bases { base: m.base.clone(), at_ms: crate::log::now_ms(), me: m.me.clone(), lakes: m.lakes.clone(), schemas: m.schemas.clone(), data: m.data, owner: m.owner_name.clone(), agent: m.agent.clone(), made: Some(MadeWith { n, defs }) };
     puts.push((BASES.into(), json(&me)));
+    // (the base's entries are written for its format: the branch starts there, or is refused while a node from before runs, 12-13 audit L11)
+    let at = snap.get("format").and_then(|v| serde_json::from_slice::<crate::format::Stamp>(v).ok()).map_or(0, |s| s.format);
+    if at > crate::format::of(&lake.cat).await?.format {
+        crate::format::require(lake, at, &format!("a branch of a database at format {at}")).await?;
+    }
     if m.lakes.values().any(|b| b.sealed.is_some()) || m.secrets.iter().any(|(_, s)| s.lent) {
         // (a release before it finds no key in a base, and can't renew its pin; and would let a statement use a lent key)
         crate::format::require(lake, crate::users::SEALED, "a branch's keys, sealed and lent").await?;

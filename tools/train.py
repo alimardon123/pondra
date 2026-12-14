@@ -162,13 +162,13 @@ def pointed(log):
             test = m[1]
             parts = test.split("::tests::")[0].split("::") if "::tests::" in test else test.split("::")[:-1]
             for i in range(len(parts), 0, -1):
-                # (a module of another crate is that crate's folder's, a flat file: `base/src/x.rs`, `platform/src/x.rs`)
+                # (a module of another crate is that crate's folder's, a flat file: `base/src/x.rs`, `platform/src/x.rs`, `catalog/src/x.rs`)
                 files |= {f"{folder}{'/'.join(parts[:i])}.rs" for folder in SHOWN.values()} | {f"src/{'/'.join(parts[:i])}/mod.rs"}
         elif line == "failures:":
             test = None
         if line.startswith("##[error]"):
-            files |= set(re.findall(r"\(((?:base/|platform/)?(?:src|tools|tests|web|docs)/[\w./-]+)\)", line))
-        where = re.search(r"(-->|panicked at) ((?:base/|platform/)?(?:src|tools|tests|web)/[\w./-]+\.rs):\d", line)
+            files |= set(re.findall(r"\(((?:base/|platform/|catalog/)?(?:src|tools|tests|web|docs)/[\w./-]+)\)", line))
+        where = re.search(r"(-->|panicked at) ((?:base/|platform/|catalog/)?(?:src|tools|tests|web)/[\w./-]+\.rs):\d", line)
         if where and (block == "error" if where[1] == "-->" else test is not None):
             files.add(where[2])
     return files
