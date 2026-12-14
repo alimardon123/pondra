@@ -606,11 +606,24 @@ impl Tokens {
 /// `sql`'s tokens (None: the tokenizer refuses it, an unclosed string), tokenized once in the statement's context
 /// (`context::tokens`): the front's passes over one statement, and the looks after them, share them.
 pub fn tokens(sql: &str) -> Option<std::sync::Arc<Tokens>> {
-    if sql.len() > crate::parsed::LONGEST {
-        return tokenized(sql).map(std::sync::Arc::new); // (a bulk INSERT's rows: tokenized each time, as they are parsed)
+    use crate::parsed::{LONGEST, MOST_TOKENS, SHORT};
+    if sql.len() <= SHORT {
+        return crate::context::tokens(sql, |sql| tokenized(sql).map(std::sync::Arc::new));
     }
-    crate::context::tokens(sql, |sql| tokenized(sql).map(std::sync::Arc::new))
+    if let Some(kept) = crate::context::tokens_already(sql) {
+        return kept;
+    }
+    // (a longer text's are kept up to LONGEST and MOST_TOKENS, which bound what it holds: a bulk INSERT's rows are tokenized
+    // each time, as they are parsed, `parsed::keeps`)
+    let made = tokenized(sql).map(std::sync::Arc::new);
+    if sql.len() <= LONGEST && made.as_ref().is_some_and(|t| t.toks.len() <= MOST_TOKENS) {
+        crate::context::keep_tokens(sql, made.clone());
+    }
+    made
 }
+
+/// Whether the running statement keeps `sql`'s tokens (`tokens`), asked of its context only: nothing is tokenized here.
+pub(crate) fn kept_tokens(sql: &str) -> bool { crate::context::tokens_already(sql).is_some_and(|t| t.is_some()) }
 
 /// Where MySQL's executable comment `/*! … */` starts in `sql`, when the tokenizer reads one. sqlparser reads its words as
 /// code (`supports_multiline_comment_hints`), Postgres and DuckDB as a comment, so a text with one would run otherwise
