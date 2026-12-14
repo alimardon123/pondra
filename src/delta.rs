@@ -14,7 +14,7 @@
 //! versions of a key between compactions, so they are published whenever a single file holds
 //! exactly one row per key: after each compaction (at most 8 tiering rounds apart).
 use crate::store::*;
-use crate::outside::{columns, file_ranges, publishable, Column, Parts};
+use crate::outside::{columns, decimal, file_ranges, publishable, Column, Parts};
 use crate::write_delta::stat_json;
 use anyhow::Result;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
@@ -98,12 +98,6 @@ fn forget(lake: &Lake, folder: &str) {
 
 /// Delta's logs: open-format files Pondra writes but never reads (`store::Published`).
 pub fn delta_log(path: &str) -> bool { path.contains("/_delta_log/") }
-
-/// A Decimal128(p, s) column's precision and scale.
-pub fn decimal(t: &str) -> Option<(u8, i8)> {
-    let (p, s) = t.strip_prefix("Decimal128(")?.strip_suffix(')')?.split_once(',')?;
-    Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
-}
 
 /// Delta's log as an outside format (`outside::View`).
 pub static VIEW: crate::outside::View = crate::outside::View {
