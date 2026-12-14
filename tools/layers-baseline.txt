@@ -9,7 +9,6 @@ codes -> wasm32  2
 console -> tls  1
 copy -> crypto  1
 crypto -> wasm32  4
-delta -> write_outside  1
 env -> wasm32  1
 ext -> crypto  8
 extension -> wasm32  1
@@ -18,8 +17,6 @@ fetch -> wasm32  15
 flight -> tls  4
 git -> crypto  1
 hot -> unsafe  3
-iceberg -> delta  2
-iceberg -> write_outside  1
 jemalloc -> unsafe  4
 kafka -> sso  1
 kafka -> tls  3
@@ -38,7 +35,6 @@ pg -> sso  3
 pg -> tls  6
 python -> unsafe  1
 python -> wasm32  13
-read_iceberg -> write_outside  1
 registry -> unsafe  2
 runs -> crypto  2
 scan -> wasm32  2
@@ -63,9 +59,3 @@ vend -> crypto  1
 wasm -> unsafe  1
 workspace -> python  4
 write -> crypto  1
-write_outside -> avro  3
-write_outside -> catalogs  1
-write_outside -> delta  3
-write_outside -> iceberg  4
-write_outside -> read_delta  1
-write_outside -> read_iceberg  7

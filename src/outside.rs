@@ -5,6 +5,8 @@
 //! DuckLake) come the same way.
 use crate::store::{json, table_key, DataFile, Lake, TableMeta};
 use anyhow::Result;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::ScalarValue;
 use futures::future::BoxFuture;
 use object_store::path::Path;
 
@@ -320,6 +322,49 @@ pub fn left_out(name: &str, meta: &TableMeta) -> Option<String> {
     let (formats, mut whys): (Vec<String>, Vec<String>) = no.into_iter().unzip();
     whys.dedup(); // (a view's reason is the same for both)
     (!formats.is_empty()).then(|| format!("{name} isn't published as {}, though --publish asks for it: {}", formats.join(" or "), whys.join("; ")))
+}
+
+/// A Decimal128(p, s) column's precision and scale.
+pub(crate) fn decimal(t: &str) -> Option<(u8, i8)> {
+    let (p, s) = t.strip_prefix("Decimal128(")?.strip_suffix(')')?.split_once(',')?;
+    Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
+}
+
+/// A table column as the open formats publish it: its place among the stored columns (Iceberg's
+/// field id is that place + 1), its stored name (the key of Delta's statistics) and its type.
+pub(crate) struct Column {
+    pub i: usize,
+    pub name: String,
+    pub t: DataType,
+}
+
+/// A file's range in one column: its min and max (None when the text doesn't parse as the column's
+/// type, so that bound is left out), and whether the file holds no NULL in the column.
+pub(crate) struct Range {
+    pub i: usize,
+    pub name: String,
+    pub lo: Option<ScalarValue>,
+    pub hi: Option<ScalarValue>,
+    pub no_nulls: bool,
+}
+
+/// The table's columns the formats publish, worked out once per publish. Each keeps its place
+/// among ALL the stored columns, counted before the dropped and marker columns are skipped: after a
+/// DROP COLUMN, a later column's Iceberg field id must not land on another column's.
+/// A column whose type doesn't parse is left out: its files then publish no ranges for it, and the table is still published.
+pub(crate) fn columns(meta: &TableMeta) -> Vec<Column> {
+    let list = meta.column_list();
+    let published = list.stored_order().filter(|c| !meta.marker(&c.stored));
+    published.filter_map(|c| Some(Column { i: c.id as usize - 1, name: c.stored.clone(), t: crate::answer::dtype(&c.dtype).ok()? })).collect()
+}
+
+/// A file's ranges, for the columns `cols` has a range for in the file's statistics. Both open
+/// formats publish these, so a file's bounds are the same in each.
+pub(crate) fn file_ranges(cols: &[Column], f: &DataFile) -> Vec<Range> {
+    cols.iter().filter_map(|c| {
+        let (lo, hi) = crate::bounds::Ranged::range(f, &c.name, &c.t)?;
+        Some(Range { i: c.i, name: c.name.clone(), lo: Some(lo), hi: Some(hi), no_nulls: f.nulls.as_ref().is_some_and(|n| !n.contains(&c.name)) })
+    }).collect()
 }
 
 #[cfg(test)]
