@@ -13259,6 +13259,97 @@ mod tests {
         .await
     }
 
+    /// An engine's table in `data/{name}/`, as the register test makes one: made here with `rows`, its entry taken out of the
+    /// catalog, its metadata copied to a Hadoop-named file (`metadata/v7.metadata.json`), the path a CREATE TABLE … FROM registers,
+    /// its snapshots' summaries an engine's (no `pondra.` key, which register refuses).
+    async fn engine_table(app: &crate::app::App, name: &str, rows: &str) -> String {
+        let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+        run_sql(app, &node, &format!("CREATE TABLE {name} (id BIGINT, name TEXT) USING iceberg")).await.unwrap();
+        run_sql(app, &node, &format!("INSERT INTO {name} VALUES {rows}")).await.unwrap();
+        let (_, mut v) = own_metadata(app, name).await;
+        for s in v["snapshots"].as_array_mut().unwrap() {
+            s["summary"] = serde_json::json!({"operation": "append"});
+        }
+        lake.cat.commit(vec![], &[crate::store::table_key(name)]).await.unwrap();
+        let hadoop = format!("data/{name}/metadata/v7.metadata.json");
+        lake.put(&hadoop, serde_json::to_vec(&v).unwrap()).await.unwrap();
+        hadoop
+    }
+
+    /// M5: a registered table's DROP without PURGE hands its folder back (`rf/`, `ddl::RELEASED`): its files stay through the expiry
+    /// and the sweep a day on, a new table of the folder's name takes another folder, and a register of its newest metadata takes the
+    /// folder again (its `rf/` record goes). A DROP … PURGE deletes the folder whole, as an own table's drop does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registered_tables_drop_hands_its_folder_back_and_purge_deletes_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let hadoop = engine_table(&app, "ev", "(1, 'a'), (2, 'b'), (3, 'c')").await;
+            run_sql(&app, &node, &format!("CREATE TABLE r USING iceberg FROM '{hadoop}'")).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO r VALUES (4, 'd')").await.unwrap();
+            let (newest, _) = own_metadata(&app, "r").await;
+            let before = under(&app, "data/ev").await;
+            put_x(&app, "data/pondra$audit/x.parquet").await; // (an unlisted object of the next folder a round sweeps, by name: with `data/ev`, one that would take it first)
+            run_sql(&app, &node, "DROP TABLE r").await.unwrap();
+            sleep3().await;
+            drop_past_its_time(&app, "r").await;
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old: this round's sweep takes them)
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 0);
+            let kept = under(&app, "data/ev").await;
+            assert!(before.iter().all(|f| kept.contains(f)), "a registered table's files stay: {before:?} then {kept:?}");
+            assert!(!under(&app, "data/pondra$audit").await.iter().any(|f| f.ends_with("/x.parquet")), "the sweep ran: an unlisted object a day old goes");
+            let released = lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key("ev")).await.unwrap();
+            assert_eq!(released.map(|d| d.name), Some("r".to_string()), "its folder is handed back");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::RELEASED, "the lake is at that format");
+            run_sql(&app, &node, "CREATE TABLE ev (id BIGINT)").await.unwrap();
+            let ev = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("ev")).await.unwrap().unwrap();
+            assert_eq!(ev.folder("ev"), "ev__2", "a new table takes another folder than the one handed back");
+            run_sql(&app, &node, &format!("CREATE TABLE r USING iceberg FROM '{newest}'")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM r").await.unwrap(), "4", "the register reads its rows, the one Pondra wrote too");
+            assert!(lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key("ev")).await.unwrap().is_none(), "taken again: its record goes with the entry");
+            let hadoop = engine_table(&app, "ew", "(1, 'z')").await;
+            run_sql(&app, &node, &format!("CREATE TABLE s USING iceberg FROM '{hadoop}'")).await.unwrap();
+            run_sql(&app, &node, "DROP TABLE s PURGE").await.unwrap();
+            sleep3().await;
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert!(under(&app, "data/ew").await.is_empty(), "a PURGE deletes its registered table's folder whole");
+            assert!(lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key("ew")).await.unwrap().is_none(), "and hands nothing back");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// M5: the REST drop (`DELETE …/tables/{table}`, Iceberg's) hands a registered table's folder back, unless `purgeRequested=true`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rest_drop_hands_a_registered_tables_folder_back_unless_purge_is_requested() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let (kept, purged) = (engine_table(&app, "ej", "(1, 'a')").await, engine_table(&app, "ek", "(2, 'b')").await);
+            run_sql(&app, &node, &format!("CREATE TABLE rj USING iceberg FROM '{kept}'")).await.unwrap();
+            run_sql(&app, &node, &format!("CREATE TABLE rk USING iceberg FROM '{purged}'")).await.unwrap();
+            let delete = |table: &str, purge: bool| {
+                let q: std::collections::HashMap<String, String> = if purge { [("purgeRequested".to_string(), "true".to_string())].into() } else { Default::default() };
+                let (app, node, table) = (app.clone(), node.clone(), table.to_string());
+                async move { crate::iceberg_rest::drop_table(axum::extract::State(app), axum::Extension(node), axum::extract::Path(("default".to_string(), table)), axum::extract::Query(q)).await.is_ok() }
+            };
+            assert!(delete("rj", false).await && delete("rk", true).await, "both DELETEs answer");
+            sleep3().await;
+            for t in ["rj", "rk"] {
+                drop_past_its_time(&app, t).await;
+            }
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert!(!under(&app, "data/ej").await.is_empty(), "a DELETE without purgeRequested keeps the registered table's files");
+            assert!(lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key("ej")).await.unwrap().is_some(), "its folder is handed back");
+            assert!(under(&app, "data/ek").await.is_empty(), "a DELETE with purgeRequested=true deletes its folder whole");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I9c: what a CREATE TABLE … USING iceberg can't yet make (its metadata doesn't hold it, or it is a transaction, a temporary
     /// table, a CLONE or a replace) is refused (0A000) before the lake is raised, and makes no table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

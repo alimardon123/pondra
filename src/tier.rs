@@ -1513,7 +1513,7 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
     deletes.extend(segs.iter().filter(|(_, s)| s.path.is_empty()).map(|(k, _)| data_key(k[2..].parse().unwrap_or(0))));
     // Dropped tables kept past their time (ADR-043) go: their files are then orphans, swept a day on. An own table's folder goes whole first (below, I9e).
     #[derive(serde::Deserialize)]
-    struct Kept { at_ms: u64, keep_ms: u64, meta: TableMeta, #[serde(default)] given: bool }
+    struct Kept { at_ms: u64, keep_ms: u64, meta: TableMeta, #[serde(default)] given: bool, #[serde(default)] purge: bool }
     let now = crate::log::now_ms();
     // (one dropped since a reader started stays: a branch may read its files)
     let dropped = lake.cat.scan::<Kept>("dt/", "dt0").await?;
@@ -1524,6 +1524,8 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
     // The loads of a folder let go (copy.rs) with its last table: one no live table or kept drop uses. (Every table's
     // entry, for the folders in use: only when a kept drop expired.)
     let folder = |k: &str, m: &TableMeta| m.folder.clone().unwrap_or_else(|| k[3..].rsplit_once('/').map_or(k[3..].to_string(), |(n, _)| n.to_string()));
+    // (a registered table's folder its DROP without PURGE hands back, `rf/` (`RELEASED`), written with this round's commit)
+    let mut handed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     if dropped.iter().any(|(_, d)| expired(d)) {
         let live = TABLES.all(&lake.cat).await?;
         let used: std::collections::HashSet<String> = live.iter().filter(|(n, _)| !let_gone.contains(n.as_str())).map(|(n, m)| m.folder(n).to_string()).chain(dropped.iter().filter(|(_, d)| !expired(d)).map(|(k, d)| folder(k, &d.meta))).collect();
@@ -1532,8 +1534,18 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
         // a new table (`ddl::free_folder`). UNDROP no longer takes a drop past its time (`ddl::undrop`). A folder that fails to go
         // keeps its entry, and is tried again next round.
         let mut stays: Vec<String> = vec![];
+        for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && d.meta.registered && !d.purge) {
+            let f = folder(k, &d.meta);
+            if !used.contains(&f) {
+                if handed.is_empty() {
+                    crate::format::require(lake, crate::format::RELEASED, "a registered table's folder handed back by its DROP").await?;
+                }
+                let name = crate::ddl::aside_name(k).unwrap_or_default().to_string();
+                handed.insert(crate::ddl::released_key(&f), crate::store::json(&crate::ddl::Released { name, at_ms: now }));
+            }
+        }
         // (I12b: what a give-out kept aside is in its table's folder, its format's: once nothing uses the folder, it goes whole too)
-        for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && (d.meta.kept_by().is_some() || d.given)) {
+        for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && (d.meta.kept_by().is_some() || d.given) && !(d.meta.registered && !d.purge)) {
             let f = folder(k, &d.meta);
             if !used.contains(&f) && own_folder_gone(lake, &f, d.at_ms.saturating_add(d.keep_ms)).await.is_err() { // (R4: only what was there by the drop's end)
                 stays.push(k.clone());
@@ -1565,7 +1577,7 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
             shared.extend(d.meta.shares.iter().chain(d.deleted.iter().flat_map(|m| &m.shares)).map(|f| format!("data/{f}/")));
         }
     }
-    let mut puts = vec![];
+    let mut puts: Vec<(String, Vec<u8>)> = handed.into_iter().collect();
     for (key, mut meta) in due {
         let (old, keep): (Vec<_>, Vec<_>) = meta.garbage.drain(..).partition(|(_, ts)| *ts < files_cutoff);
         let (deletes, kept): (Vec<_>, Vec<_>) = meta.garbage_deletes.drain(..).partition(|(_, ts)| *ts < files_cutoff);
@@ -1732,8 +1744,8 @@ async fn own_orphans(lake: &Lake, name: &str, named: &std::collections::HashSet<
     use object_store::path::Path;
     const DAY: i64 = 24 * 3_600_000;
     let Some(entry) = lake.cat.get::<TableMeta>(&table_key(name)).await? else { return Ok(()) };
-    if named.is_empty() {
-        return Ok(());
+    if named.is_empty() || lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key(entry.folder(name))).await?.is_some() {
+        return Ok(()); // (a folder handed back by a registered table's DROP: another engine's files, none of ours to sweep)
     }
     let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64;
     let pinned = held.map_or(0, |p| p.1) as i64;
@@ -1851,10 +1863,13 @@ async fn collect_orphans_body(lake: &Lake) -> Result<()> {
             folders.entry(key(&format!("data/{f}"))).or_default().push((n.as_str(), m));
         }
     }
+    // (a folder a registered table's DROP handed back, `rf/`: another engine's files, used until a register takes it: neither gone nor ours)
+    let released: std::collections::HashSet<String> = crate::ddl::RELEASED_FOLDERS.all(&lake.cat).await?
+        .into_iter().map(|(part, _)| key(&format!("data/{}", crate::ddl::folder_unpart(&part)))).collect();
     let listed = lake.store.list_with_delimiter(Some(&Path::from("data"))).await?; // (one request a thousand folders)
-    let gone = listed.common_prefixes.iter().map(|p| p.to_string()).filter(|p| !folders.contains_key(p));
+    let gone = listed.common_prefixes.iter().map(|p| p.to_string()).filter(|p| !folders.contains_key(p) && !released.contains(p));
     // (a folder of a table another format keeps is that format's: never swept, its objects listed by that format (I9))
-    let ours = folders.iter().filter(|(_, all)| !all.iter().any(|(_, m)| m.kept_by().is_some())).map(|(p, _)| p.clone());
+    let ours = folders.iter().filter(|(p, all)| !all.iter().any(|(_, m)| m.kept_by().is_some()) && !released.contains(*p)).map(|(p, _)| p.clone());
     let parts: Vec<String> = std::iter::once("log".to_string()).chain(ours).chain(gone).collect();
     let due: Vec<String> = {
         let swept = &rounds.swept.lock().unwrap().1;

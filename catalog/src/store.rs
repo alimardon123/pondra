@@ -958,6 +958,10 @@ pub struct TableMeta {
     /// has no files and no log rows of its own (`kept_by`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<crate::table_record::Spec>,
+    /// Made on another engine's metadata file (`write::kept_registered`): its DROP without PURGE hands its folder back
+    /// (`ddl::RELEASED`), its files stay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registered: bool,
     /// Another engine's table (`scan.rs`): what matches its files' columns to its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside: Option<crate::scan::Table>,
