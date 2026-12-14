@@ -9,10 +9,23 @@ use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// A longer text (a bulk INSERT's rows) is parsed each time it is asked for: keeping its tree would hold its rows twice. A tree is
-/// kept per statement in flight (its context), a few times its text, so 1 MB bounds what each holds at about 4 MB; at 64 KB a 100-row
-/// upsert's 124 KB text was parsed three or four times for its looks (12-14: 7.5% of its instructions).
+/// The longest text a statement keeps the parse and tokens of for its looks (`keeps`): a longer one (a bulk INSERT's rows) is
+/// parsed and tokenized each time it is asked for, as keeping its tree would hold its rows several times over. (12-14: kept up
+/// to 64 KB only, a 100-row upsert's 124 KB text was parsed three or four times for its looks, 7.5% of its instructions.)
 pub const LONGEST: usize = 1 << 20;
+
+/// A text up to 64 KB is always kept: its tokens and tree, however dense, are about 11 MB at most.
+pub const SHORT: usize = 64 << 10;
+
+/// The most tokens a text past `SHORT` is kept with (`text::tokens`): 64K, about 4.6 MB of tokens and about twice that of tree,
+/// so a kept text holds about 15 MB at most however its bytes go. Its bytes don't say: a 100-row upsert of 122 KB is 835 tokens
+/// (0.6 MB of tokens and tree), a dense 1.1 MB VALUES 825K (186 MB: L6's review of #1765).
+pub const MOST_TOKENS: usize = 64 << 10;
+
+/// Whether the running statement keeps `sql`'s parse for its looks: a text up to `SHORT` always; one up to `LONGEST` once its
+/// tokens are kept (`text::tokens` keeps them when they are at most `MOST_TOKENS`), asked of its context only, never tokenized
+/// here; a longer or denser one never. What is kept is kept per statement in flight (its context), for its life.
+pub fn keeps(sql: &str) -> bool { sql.len() <= SHORT || (sql.len() <= LONGEST && crate::text::kept_tokens(sql)) }
 
 type Parsed = crate::context::Parsed;
 
@@ -26,7 +39,7 @@ pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
 /// `generic`'s parse of `sql`, kept as `generic` keeps it and not copied: for a caller that hands it on as it is (a door's
 /// query: `engine::handed_query`) or copies it only to change it (`sys::planned_front`).
 pub fn shared(sql: &str) -> Parsed {
-    if sql.len() > LONGEST {
+    if !keeps(sql) {
         return Arc::new(Parser::parse_sql(&GenericDialect {}, sql).map(signed_all));
     }
     kept_generic(sql)
@@ -35,9 +48,9 @@ pub fn shared(sql: &str) -> Parsed {
 /// Whether GenericDialect refuses `sql`: `generic`'s parse, kept as it keeps it, without a copy of its statements (a
 /// hook's trigger fired, `passes::Wants`).
 pub fn refuses(sql: &str) -> bool {
-    match sql.len() > LONGEST {
-        true => Parser::parse_sql(&GenericDialect {}, sql).is_err(),
-        false => kept_generic(sql).is_err(),
+    match keeps(sql) {
+        false => Parser::parse_sql(&GenericDialect {}, sql).is_err(),
+        true => kept_generic(sql).is_err(),
     }
 }
 
@@ -180,7 +193,7 @@ pub fn already(sql: &str) -> Option<Parsed> { crate::context::already(sql) }
 /// `Display`). Under the one-parse check (`checked`) each tree kept is held to the text's own parse here, and the one the
 /// engine plans from to DataFusion's parse of the text too (`engine::datafusions_parse`).
 pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
-    if sql.len() > LONGEST {
+    if !keeps(sql) {
         return;
     }
     held(sql, &stmts);
@@ -189,9 +202,9 @@ pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
 
 /// Under the one-parse check (`checked`), that `stmts` is `sql`'s own parse: a tree kept as its text's (`keep`), or handed
 /// down as a value with the text that the nodes a query spreads to are sent (`text::text_held`), is the tree they plan.
-/// A text past `LONGEST` is neither kept nor held.
+/// A text the statement doesn't keep (`keeps`) is neither kept nor held.
 pub(crate) fn held(sql: &str, stmts: &[Statement]) {
-    if checked() && sql.len() <= LONGEST {
+    if checked() && keeps(sql) {
         let theirs = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
         // (a panic: a request's is answered as an error, so a gate's run names the text; neither caller says anything back)
         assert!(theirs.as_deref().is_ok_and(|t| t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");
@@ -222,6 +235,30 @@ mod tests {
         assert_eq!(generic("SELECT 0"), Parser::parse_sql(&GenericDialect {}, "SELECT 0"));
         let long = format!("SELECT '{}'", "x".repeat(LONGEST));
         assert_eq!(generic(&long), Parser::parse_sql(&GenericDialect {}, &long), "a text past LONGEST is parsed, not kept");
+    }
+
+    /// A text past `SHORT` is kept by its tokens, not its bytes (L6's review of #1765): 200 KB of rows with long strings, few
+    /// tokens, keeps its tokens and its parse for the statement's looks; a dense VALUES of the same order of bytes, past
+    /// `MOST_TOKENS`, keeps neither (each look tokenizes and parses it again, as one past `LONGEST`), and parses as it parses.
+    #[test]
+    fn a_long_text_is_kept_by_its_tokens_not_its_bytes() {
+        let strings = format!("INSERT INTO t VALUES {}", (0..100).map(|i| format!("({i}, '{}')", "x".repeat(2000))).collect::<Vec<_>>().join(", "));
+        let dense = format!("INSERT INTO t VALUES {}", (0..40_000).map(|i| format!("({i},{i})")).collect::<Vec<_>>().join(","));
+        assert!([&strings, &dense].iter().all(|t| t.len() > SHORT && t.len() <= LONGEST));
+        crate::context::sync_scope(|| {
+            assert!(!keeps(&strings), "its tokens not asked yet: nothing kept, none tokenized to say");
+            let t = crate::text::tokens(&strings).expect("tokenized");
+            assert!(t.toks.len() <= MOST_TOKENS, "{}", t.toks.len());
+            assert!(Arc::ptr_eq(&t, &crate::text::tokens(&strings).expect("kept")), "its tokens kept");
+            assert!(keeps(&strings));
+            assert!(Arc::ptr_eq(&shared(&strings), &shared(&strings)), "and its parse");
+            let d = crate::text::tokens(&dense).expect("tokenized");
+            assert!(d.toks.len() > MOST_TOKENS, "{}", d.toks.len());
+            assert!(!Arc::ptr_eq(&d, &crate::text::tokens(&dense).expect("tokenized again")), "a dense text's tokens: made each time");
+            assert!(!keeps(&dense));
+            assert!(!Arc::ptr_eq(&shared(&dense), &shared(&dense)), "and its parse");
+            assert_eq!(generic(&dense), Parser::parse_sql(&GenericDialect {}, &dense).map(signed_all), "parsed as it parses");
+        });
     }
 
     /// The random queries' texts (`tools/random_sql.py --texts`, the nightly run's generator: its `(- -3)` was one) each
