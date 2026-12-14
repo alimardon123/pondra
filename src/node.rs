@@ -7173,7 +7173,8 @@ mod tests {
             let findings = "SELECT table_name, column_name, kind, observed FROM anomalies ORDER BY table_name, column_name";
             crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
             // (a pondra$monitors made before its rows named columns by stored name: the sweep gives it the column it lacks)
-            let old: Vec<(String, String)> = crate::monitors::columns().into_iter().filter(|(c, _)| c != "stored").collect();
+            // (the columns before `stored`: a table that old has none of the later ones, `note` either)
+            let old: Vec<(String, String)> = crate::monitors::columns().into_iter().take_while(|(c, _)| c != "stored").collect();
             let mut old_meta = crate::store::TableMeta::with_columns(old);
             (old_meta.ttl, old_meta.tiered) = (Some(("at".into(), 90 * 86400)), lake.visible());
             lake.cat.commit(vec![(crate::store::table_key(crate::monitors::TABLE), crate::store::json(&old_meta))], &[]).await.unwrap();
