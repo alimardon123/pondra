@@ -208,43 +208,105 @@ pub async fn listed_in(lake: &Lake, scope: &crate::rights::Scope, attached: bool
         // (what COMMENT ON TABLE or VIEW says of each: an agent reads a table's meaning there)
         let about: std::collections::HashMap<String, String> =
             l.cat.scan::<String>("cm/relation/", "cm/relation0").await?.into_iter().map(|(k, v)| (k["cm/relation/".len()..].to_string(), v)).collect();
-        let mut materialized: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for (k, v) in l.cat.scan::<Value>("v/", "v0").await? {
-            let sql = crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default());
-            // (and the table it keeps beside its own, `views::kept_table`: a window view's `_final`, an EMIT FINAL view's groups. A
-            // table named `{v}_final` beside a view that keeps none is a table of its own. Read as `Value` first, as today: an
-            // attached lake's record this build can't read still lists, as a view keeping none)
-            let kept = serde_json::from_value::<crate::views::View>(v).ok().and_then(|view| crate::views::kept_table(&k[2..], &view));
-            materialized.extend(kept.map(|kept| (kept, sql.clone())));
-            materialized.insert(k[2..].to_string(), sql);
-        }
-        materialized.extend(crate::objects::kept_views(&l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
+        let materialized = materialized_in(&l).await?;
         for (name, m) in crate::store::TABLES.all(&l.cat).await? {
             if crate::sys::hidden(&name) {
                 continue;
             }
             let (schema, table) = split(&name);
-            let found = materialized.get(&name).or_else(|| materialized.get(&crate::once::open(&name)));
-            let kind = if found.is_some() { "materialized view" } else { "table" };
-            let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
-            let m = Arc::new(m);
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about: about.get(&name).cloned(), columns_about: Default::default(), own: m.about.clone() });
+            all.push(table_item(&catalog, schema, table, &name, Arc::new(m), &materialized, about.get(&name).cloned(), scope));
         }
         for (name, v) in QUERIES.all(&l.cat).await? {
             let (schema, view) = split(&name);
-            let about = about.get(&name).cloned();
-            all.push(Listed { lake: catalog.clone(), schema: schema.into(), name: view.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about, own: v.own });
+            all.push(view_item(&catalog, schema, view, &v, about.get(&name).cloned(), scope));
         }
     }
     if !scope.whole() {
         let here = lake_name(lake);
         all.retain_mut(|o| match seen(scope, (o.lake != here).then_some(o.lake.as_str()), &o.schema, &o.name) {
             Some(s) => {
-                (o.shown, o.whole, o.filtered) = (s.shown, s.whole, s.filtered);
+                seen_on(o, &s);
                 true
             }
             None => false,
         });
+    }
+    Ok(all)
+}
+
+/// A table's item in a listing (`listed_in`, `listed_named`): `kind` is `materialized view` when `materialized` keeps it,
+/// its SQL where the asker may see code, and what it means (`about`) as `COMMENT ON TABLE` says it.
+fn table_item(here: &str, schema: &str, table: &str, name: &str, m: Arc<TableMeta>, materialized: &std::collections::HashMap<String, String>, about: Option<String>, scope: &crate::rights::Scope) -> Listed {
+    let found = materialized.get(name).or_else(|| materialized.get(&crate::once::open(name)));
+    let kind = if found.is_some() { "materialized view" } else { "table" };
+    let sql = scope.shows_code().then(|| found.filter(|s| !s.is_empty()).cloned()).flatten();
+    Listed { lake: here.into(), schema: schema.into(), name: table.into(), kind, meta: Some(m.described()), entry: Some(m.clone()), sql, shown: None, whole: true, filtered: false, about, columns_about: Default::default(), own: m.about.clone() }
+}
+
+/// A view's item in a listing (`listed_in`, `listed_named`): `external table` for a view of files, else `view`; its SQL
+/// where the asker may see code; its columns' and its own meaning.
+fn view_item(here: &str, schema: &str, table: &str, v: &StoredView, about: Option<String>, scope: &crate::rights::Scope) -> Listed {
+    Listed { lake: here.into(), schema: schema.into(), name: table.into(), kind: if v.external { "external table" } else { "view" }, meta: None, entry: None, sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), shown: None, whole: true, filtered: false, about, columns_about: v.about.clone(), own: v.own.clone() }
+}
+
+/// Sets `item`'s `shown`, `whole` and `filtered` to what `s` says the asker sees of it (`seen`).
+fn seen_on(item: &mut Listed, s: &Seen) { (item.shown, item.whole, item.filtered) = (s.shown.clone(), s.whole, s.filtered); }
+
+/// The materialized views of `l` by name, and their kept tables (a window view's `_final`, an EMIT FINAL view's groups, a
+/// once view's `into`, and the kept views of other kinds), each with the SQL that keeps it: what `listed_in` tells a table is one.
+async fn materialized_in(l: &Lake) -> Result<std::collections::HashMap<String, String>> {
+    let mut materialized: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (k, v) in l.cat.scan::<Value>("v/", "v0").await? {
+        let sql = crate::views::shown(v["written"].as_str().or(v["sql"].as_str()).unwrap_or_default());
+        // (and the table it keeps beside its own, `views::kept_table`: a window view's `_final`, an EMIT FINAL view's groups. A
+        // table named `{v}_final` beside a view that keeps none is a table of its own. Read as `Value` first, as today: an
+        // attached lake's record this build can't read still lists, as a view keeping none)
+        let kept = serde_json::from_value::<crate::views::View>(v).ok().and_then(|view| crate::views::kept_table(&k[2..], &view));
+        materialized.extend(kept.map(|kept| (kept, sql.clone())));
+        materialized.insert(k[2..].to_string(), sql);
+    }
+    materialized.extend(crate::objects::kept_views(l).await?.into_iter().filter_map(|(n, k)| Some((n, k.written("")?.1)))); // (one kept by another record: a topic's feed)
+    Ok(materialized)
+}
+
+/// `listed_for`, or the items of this lake for the names `wanted` lists (None: every one). A name is looked up on its own:
+/// its table's record and its view's, its comment and its rights (`seen`), so a query that names one table reads that table's
+/// records alone (`materialized_in` still reads the views' records, a kept table's name being in its view's). Gives what
+/// `listed_for` gives for those names: the same items, as parity is tested.
+pub async fn listed_named(lake: &Lake, scope: &crate::rights::Scope, wanted: Option<&std::collections::HashSet<String>>) -> Result<Vec<Listed>> {
+    let Some(wanted) = wanted else { return listed_for(lake, scope).await };
+    let mut names: Vec<&String> = wanted.iter().collect();
+    names.sort();
+    let mut all = vec![];
+    if names.is_empty() {
+        return Ok(all); // (no name, nothing listed: no `IN ()` either)
+    }
+    let (here, materialized) = (lake_name(lake), materialized_in(lake).await?);
+    for name in names {
+        let (schema, table) = split(name);
+        let rights = match scope.whole() {
+            true => None,
+            false => match seen(scope, None, schema, table) {
+                Some(s) => Some(s),
+                None => continue, // (none of it is the asker's to see)
+            },
+        };
+        let about = lake.cat.get::<String>(&format!("cm/relation/{name}")).await?;
+        let mut items = vec![];
+        if !crate::sys::hidden(name) {
+            if let Some(m) = lake.cat.meta(&crate::store::table_key(name)).await? {
+                items.push(table_item(&here, schema, table, name, m, &materialized, about.clone(), scope));
+            }
+        }
+        if let Some(v) = lake.cat.get::<StoredView>(&query_key(name)).await? {
+            items.push(view_item(&here, schema, table, &v, about, scope));
+        }
+        for mut o in items {
+            if let Some(s) = &rights {
+                seen_on(&mut o, s);
+            }
+            all.push(o);
+        }
     }
     Ok(all)
 }
