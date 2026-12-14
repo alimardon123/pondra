@@ -1254,6 +1254,34 @@ fn objects_diff(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> S
     if lines.is_empty() { "Objects: the same.\n\n".to_string() } else { format!("Objects:\n\n{}\n", lines.concat()) }
 }
 
+/// The objects `b` changed or dropped against `a` (`~` and `-` in `objects_diff`), by name (`table_of`).
+fn changed_names(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> Vec<String> {
+    a.iter().filter(|(p, x)| p.starts_with("objects/") && b.get(*p) != Some(*x)).filter_map(|(p, _)| table_of(p)).collect()
+}
+
+/// The workspace files `node`'s lake says use one of `names` (`pondra.lineage`'s `file` rows, `file_uses.rs`), each to the
+/// names it uses of them.
+async fn file_users(node: &Node, names: &[String]) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>> {
+    let mut out: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let Value::Array(found) = node.sql("SELECT DISTINCT source, target FROM pondra.lineage WHERE how = 'file'").await? else { return Ok(out) };
+    for r in &found {
+        let (Some(source), Some(file)) = (r["source"].as_str(), r["target"].as_str()) else { continue };
+        if names.iter().any(|n| n.eq_ignore_ascii_case(source)) {
+            out.entry(file.to_string()).or_default().insert(source.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// `diff`'s files part: each file that uses what changed, and the names it uses.
+fn files_said(users: &BTreeMap<String, std::collections::BTreeSet<String>>) -> String {
+    if users.is_empty() {
+        return "Files: none uses what changed.\n\n".to_string();
+    }
+    let lines: String = users.iter().map(|(file, names)| format!("- `{file}` uses {}\n", names.iter().cloned().collect::<Vec<_>>().join(", "))).collect();
+    format!("Files that use what changed:\n\n{lines}\n")
+}
+
 /// The rows each table has changed against `against`, as Markdown rows: inserted, changed, deleted, asked of
 /// `node` as `pondra.diff('{against}.t', '{mine}t')`. The first table `against` can't be read from there stops it.
 async fn row_diffs(node: &Node, against: &str, mine: &str, tables: &[String]) -> Result<Vec<String>> {
@@ -1279,17 +1307,37 @@ async fn diff(at: &Where, against: Option<String>) -> Result<(String, bool)> {
     let against = against.unwrap_or_else(|| clone_of(&toml, &env).unwrap_or_else(|| "prod".into()));
     let mine = node(at, &toml, &env).await?;
     let b = exported(&mine).await?;
-    // (against on another server is read where it is attached: env's server's own database, ADR-058)
-    let there = across(at, &toml, &env, &against).map(|server| node_at(at, server));
-    let theirs = match &there {
-        Some(n) => n.get(&format!("/export?database={}", database(&against))).await.and_then(|v| Ok(serde_json::from_value(v)?)),
-        None => exported(&node(&Where { env: Some(against.clone()), url: None, lake: None, ..at.clone() }, &toml, &against).await?).await,
+    // (against on another server is read where it is attached: env's server's own database, ADR-058; else at its own node)
+    let (there, direct) = match across(at, &toml, &env, &against) {
+        Some(server) => (Some(node_at(at, server)), None),
+        None => (None, Some(node(&Where { env: Some(against.clone()), url: None, lake: None, ..at.clone() }, &toml, &against).await?)),
+    };
+    let theirs = match (&there, &direct) {
+        (Some(n), _) => n.get(&format!("/export?database={}", database(&against))).await.and_then(|v| Ok(serde_json::from_value(v)?)),
+        (None, n) => exported(n.as_ref().expect("against's own node, when not across")).await,
     };
     let mut out = format!("{head}### {} against {}\n\n", database(&env), database(&against));
     match &theirs {
         Ok(a) => out.push_str(&objects_diff(a, &b)),
         Err(e) => out.push_str(&format!("Objects: {against} can't be read from here ({}).\n\n", first_line(e))),
     }
+    // (the workspace files that use an object changed or dropped here: this database's, made with its base's files and
+    // their uses, and against's own when its node is reached)
+    let changed = theirs.as_ref().map(|a| changed_names(a, &b)).unwrap_or_default();
+    if !changed.is_empty() {
+        let users = match (file_users(&mine, &changed).await, &direct) {
+            (Ok(mut u), Some(n)) => file_users(n, &changed).await.map(|theirs| {
+                theirs.into_iter().for_each(|(f, names)| u.entry(f).or_default().extend(names));
+                u
+            }),
+            (users, _) => users,
+        };
+        out.push_str(&match users {
+            Ok(users) => files_said(&users),
+            Err(e) => format!("Files: not compared from here ({}).\n\n", first_line(&e)),
+        });
+    }
+    drop(direct); // (against's own node, a lake's started for the command, stops before the rows are read through this one)
     // (a table both sides define; when the other can't be read, every table here)
     let tables: Vec<String> = b.iter().filter(|(p, t)| is_table(t) && theirs.as_ref().ok().is_none_or(|a| a.get(*p).is_some_and(|x| is_table(x)))).filter_map(|(p, _)| table_of(p)).collect();
     let rows = match &there {
@@ -1320,6 +1368,17 @@ mod tests {
         assert_eq!(database("123"), "_123");
         assert_eq!(table_of("objects/sales/orders.sql").as_deref(), Some("sales.orders"));
         assert_eq!(table_of("objects/k.sql").as_deref(), Some("k"));
+    }
+
+    #[test]
+    fn the_files_that_use_what_a_branch_changed() {
+        let export = |files: &[(&str, &str)]| files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect::<BTreeMap<_, _>>();
+        let prod = export(&[("objects/sales/big.sql", "v1"), ("objects/sales/gone.sql", "g"), ("objects/sales/same.sql", "s"), ("pondra.toml", "a")]);
+        let mine = export(&[("objects/sales/big.sql", "v2"), ("objects/sales/same.sql", "s"), ("objects/sales/new.sql", "n"), ("pondra.toml", "b")]);
+        assert_eq!(changed_names(&prod, &mine), ["sales.big", "sales.gone"], "changed and dropped; a new one no file of the base can use");
+        assert_eq!(files_said(&BTreeMap::new()), "Files: none uses what changed.\n\n");
+        let users = BTreeMap::from([("files/skills/big/SKILL.md".to_string(), ["sales.big".to_string(), "sales.gone".to_string()].into())]);
+        assert_eq!(files_said(&users), "Files that use what changed:\n\n- `files/skills/big/SKILL.md` uses sales.big, sales.gone\n\n");
     }
 
     #[test]
