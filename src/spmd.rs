@@ -63,8 +63,8 @@ pub struct Over {
 }
 
 /// What a statement calls (`Mentioned::functions`), by the parse it made of its text: `tree`'s, or else its text's own
-/// (`Mentioned::of_text`, kept in its context). None where its text doesn't parse. Its own text only: a view's calls aren't
-/// seen here, and its view keeps the path it had.
+/// (`Mentioned::of_text`, kept in its context). None where its text doesn't parse. Its own text only: `offering` reads its
+/// views' too, where a need may hide in one.
 pub fn calls_made(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<crate::mentioned::Mentioned> {
     match tree.map(|t| &**t) {
         Some(Ok(statements)) => crate::mentioned::Mentioned::of_statements(sql, statements.iter().cloned(), true),
@@ -80,9 +80,24 @@ pub fn calls_made(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<cr
 /// whole (`views::placed`) or split by key (`rerun::split`) only to these. And the first need some member of `nodes` lacks
 /// (None: each offers every one), which `Over::fewer` names.
 pub async fn offering(members: &dyn crate::members::Members, lake: &Lake, sql: &str, tree: Option<&crate::context::Parsed>, mut nodes: Vec<String>) -> Result<(Vec<String>, Vec<(String, Need)>, Option<Need>)> {
-    let calls = std::sync::OnceLock::new();
-    let named = |f: &str| calls.get_or_init(|| calls_made(sql, tree)).as_ref().is_some_and(|m: &crate::mentioned::Mentioned| m.functions.contains(&f.to_lowercase()));
-    let needs = crate::engine::needs(lake, &named).await?;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let (calls, asked) = (std::sync::OnceLock::new(), AtomicBool::new(false));
+    let named = |f: &str| {
+        asked.store(true, Relaxed); // (the lake has a function a need goes with: `needs` asks only then)
+        calls.get_or_init(|| calls_made(sql, tree)).as_ref().is_some_and(|m: &crate::mentioned::Mentioned| m.functions.contains(&f.to_lowercase()))
+    };
+    let mut needs = crate::engine::needs(lake, &named).await?;
+    if asked.load(Relaxed) {
+        // (and the calls of each view it reads, or one in that, as its plan makes them: a need may be in one, 12-14 audit L1)
+        let mut all = std::collections::BTreeSet::new();
+        for (_, view) in views_read(lake, sql).await? {
+            all.extend(crate::mentioned::Mentioned::of_text(&view, true).into_iter().flat_map(|m| m.functions));
+        }
+        if !all.is_empty() {
+            all.extend(calls.get().into_iter().flatten().flat_map(|m| m.functions.iter().cloned())); // (its own, read above)
+            needs = crate::engine::needs(lake, &|f: &str| all.contains(&f.to_lowercase())).await?;
+        }
+    }
     let mut lacked = None;
     if !needs.is_empty() {
         let (offers, me, mine) = (members.offers(), members.me(), lake.node.reported());
@@ -3705,12 +3720,16 @@ pub(crate) async fn read(lake: &Lake, sql: &str, tree: Option<&crate::context::P
     };
     let Some(named) = named else { return Ok(None) };
     let mut out = vec![];
-    for (_, v) in crate::query::stored_views(lake, sql, false, &crate::auth::Principal::node().scope).await? { // (the node's own, as `shared`: names, never rows)
+    for (_, v) in views_read(lake, sql).await? {
         out.extend(tables(&v).unwrap_or_default());
     }
     let mut seen = std::collections::HashSet::new();
     Ok(Some(named.into_iter().chain(out).filter_map(|t| crate::ddl::local(lake, &t)).filter(|t| seen.insert(t.clone())).collect()))
 }
+
+/// The stored views a query reads, one in another too (`query::stored_views`), as the node's own, as `shared` reads them: their
+/// names and texts, never their rows. `read` takes their tables from them, `offering` their calls.
+async fn views_read(lake: &Lake, sql: &str) -> Result<Vec<(String, String)>> { crate::query::stored_views(lake, sql, false, &crate::auth::Principal::node().scope).await }
 
 /// Every table a single query reads, anywhere in it — joins, subqueries, CTEs, unions — once
 /// each, CTE names left out. None for anything that isn't one query. Whether the query can be
