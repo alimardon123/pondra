@@ -529,7 +529,8 @@ pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<Stri
 /// parameters or its graph's values, bound as it runs, never as it is made.
 pub fn makes_code(sql: &str) -> bool {
     static HEAD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:task|pipeline|procedure|function|macro)\b").expect("a regex"));
-    HEAD.is_match(crate::text::first_word(sql))
+    let head = crate::text::first_word(sql);
+    head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("create")) && HEAD.is_match(head) // (every statement bound asks)
 }
 
 /// A token of a statement's tail: its kind, its bytes in the statement, and whether it stands outside any parens.
@@ -741,7 +742,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
                     let name = p.trim_start_matches('$');
                     match values.get(name) {
                         _ if !bound(p) => {}
-                        Some(to) => *e = Expr::Nested(Box::new(to.clone())),
+                        Some(to) => *e = put(to),
                         None if !missing.contains(p) => missing.push(p.clone()),
                         None => {}
                     }
@@ -765,6 +766,45 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
         return Err(unbound(&missing, None));
     }
     Ok(crate::text::text_kept(stmts))
+}
+
+/// A value as it goes in a placeholder's place: a literal as it is, as a statement sent with its values written in has it
+/// (`aid = '1'` is a key's write, `aid = ('1')` none, `write::parse`); anything else, a negative number too, in
+/// parentheses, its precedence kept. Both ways of binding into a text put it so (`bind_as`, `bind_numbered`).
+fn put(to: &Expr) -> Expr {
+    match bare(to) {
+        true => to.clone(),
+        false => Expr::Nested(Box::new(to.clone())),
+    }
+}
+
+/// Whether `put` puts `to` in as it is: a literal but a negative number (the one literal whose print starts with a minus),
+/// or what is in parentheses already.
+fn bare(to: &Expr) -> bool {
+    match to {
+        Expr::Value(v) => !matches!(&v.value, ast::Value::Number(n, _) if n.starts_with('-')),
+        Expr::Nested(_) => true,
+        _ => false,
+    }
+}
+
+/// `sql`'s numbered values written into its text where each `$n` stands (`text::numbered`: not in a string, a quoted
+/// name or a comment), each as `bind_as` puts it (`put`) and prints it (`text::print`), with no parse of `sql` and no
+/// print of its tree: the run then parses the text once,
+/// as it would one sent with its values in it. For a statement whose select lists' columns nobody reads by name (a
+/// write's: `bind_as` names those as written, `named_as_written`), and a text that uses no variable or language's
+/// function and that `bind_as` reads no other way (`makes_code`, a MySQL hint). None for any other, or a value missing.
+pub(crate) fn bind_numbered(sql: &str, params: &HashMap<String, Value>) -> Option<String> {
+    if crate::vars::uses(sql) || crate::languages::calls(sql) || makes_code(sql) || crate::text::hint(sql).is_some() {
+        return None;
+    }
+    let value = |n: usize| {
+        let to = literal(params.get(&n.to_string())?).ok()?;
+        let text = crate::text::print(&to); // (a value holding `''` or `\'` written to read back as itself, as bind_as's is)
+        Some(if bare(&to) { text } else { format!("({text})") }) // (`put`'s parentheses, as they print)
+    };
+    let edits = crate::text::numbered(sql).into_iter().map(|(r, n)| Some((r.start, r.end, value(n)?))).collect::<Option<Vec<_>>>()?;
+    (!edits.is_empty()).then(|| crate::text::spliced(sql, edits)).flatten()
 }
 
 /// A select's columns that use a parameter or a variable, and have no name, named as written
@@ -807,6 +847,23 @@ pub fn data_type(t: &str) -> Result<ast::DataType> {
 /// A parameter's value as SQL: JSON's strings, numbers, booleans, null and lists as literals;
 /// `{"sql": "DATE '2026-09-27'"}` as the expression it is.
 pub fn literal(v: &Value) -> Result<Expr> {
+    // (a plain value's literal made as its parse would make it, with no parse: a statement's every value is one, each run)
+    let plain = |v: ast::Value| Ok(Expr::Value(v.into()));
+    let digits = |s: &str| s.bytes().next().is_some_and(|b| b.is_ascii_digit()) && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') && s.bytes().filter(|b| *b == b'.').count() < 2;
+    match v {
+        Value::Null => return plain(ast::Value::Null),
+        Value::Bool(b) => return plain(ast::Value::Boolean(*b)),
+        Value::String(s) => return plain(ast::Value::SingleQuotedString(s.clone())),
+        Value::Number(n) => match n.to_string() {
+            n if digits(&n) => return plain(ast::Value::Number(n, false)),
+            _ => {} // (a negative one, an exponent's: parsed, `-5` a unary minus)
+        },
+        Value::Object(o) => match o.get("sql").and_then(Value::as_str) {
+            Some(sql) if digits(sql) => return plain(ast::Value::Number(sql.to_string(), false)), // (an untyped number the Postgres door read)
+            _ => {}
+        },
+        Value::Array(_) => {}
+    }
     parse_expr(&match v {
         Value::Null => "NULL".into(),
         Value::Bool(b) => b.to_string().to_uppercase(),
@@ -2383,6 +2440,49 @@ mod tests {
         assert!(refused("f(day => 1, DAY => 2)").contains("day given twice"));
     }
 
+    /// A literal is bound as it is, as a statement sent with its values written in has it (a key's write reads `k = '1'`,
+    /// not `k = ('1')`); an expression, and a negative number, in parentheses, their precedence kept.
+    #[test]
+    fn a_literal_is_bound_as_it_is_an_expression_in_parentheses() {
+        let given = HashMap::from([
+            ("1".to_string(), serde_json::json!("a")),
+            ("2".to_string(), serde_json::json!(-5)),
+            ("3".to_string(), serde_json::json!({"sql": "1 + 2"})),
+            ("4".to_string(), serde_json::json!({"sql": "(-4.5)"})),
+            ("5".to_string(), serde_json::json!(7)),
+            ("6".to_string(), serde_json::json!({"sql": "12.5"})),
+            ("7".to_string(), serde_json::json!(null)),
+            ("8".to_string(), serde_json::json!(true)),
+            ("9".to_string(), serde_json::json!("it's \\n")),
+        ]);
+        let bound = bind("UPDATE t SET n = n - $2 * $3 WHERE k = $1 AND m = $5 AND f = $4 AND g = $6 AND h IS NOT DISTINCT FROM $7 AND b = $8 AND s = $9", &given).unwrap();
+        let reads = "UPDATE t SET n = n - (-5) * (1 + 2) WHERE k = 'a' AND m = 7 AND f = (-4.5) AND g = 12.5 AND h IS NOT DISTINCT FROM NULL AND b = true AND s = 'it''s \\n'";
+        assert_eq!(crate::parsed::generic(&bound), crate::parsed::generic(reads), "bound as {bound}");
+    }
+
+    /// A write's values written in where each `$n` stands answer as the tree binding's (`bind`): the same values, put the
+    /// same way; a `$1` in a string stays; a text with a variable, or a value missing, is left to the tree binding.
+    #[test]
+    fn a_writes_values_written_in_by_place_read_as_the_tree_binding() {
+        let given = HashMap::from([
+            ("1".to_string(), serde_json::json!("a")),
+            ("2".to_string(), serde_json::json!(-5)),
+            ("3".to_string(), serde_json::json!({"sql": "1 + 2"})),
+            ("4".to_string(), serde_json::json!({"sql": "12"})),
+        ]);
+        let sql = "UPDATE t SET n = n - $2 * $3, note = '$1' WHERE k = $1 AND m = $4";
+        let spliced = bind_numbered(sql, &given).expect("bound by place");
+        assert_eq!(spliced, "UPDATE t SET n = n - (-5) * (1 + 2), note = '$1' WHERE k = 'a' AND m = 12");
+        assert_eq!(crate::parsed::generic(&spliced), crate::parsed::generic(&bind(sql, &given).unwrap()), "as the tree binding reads");
+        assert_eq!(bind_numbered("UPDATE t SET n = $day WHERE k = $1", &given), None, "a variable: the tree binding's");
+        assert_eq!(bind_numbered("UPDATE t SET n = $5", &given), None, "a value missing: the tree binding says so");
+        // (a value holding `''` or `\'`, which sqlparser's print keeps as they are and would read back as another value)
+        let quoted = HashMap::from([("1".to_string(), serde_json::json!(r"it''s \' x"))]);
+        let spliced = bind_numbered("UPDATE t SET note = $1", &quoted).expect("bound by place");
+        assert_eq!(spliced, r"UPDATE t SET note = 'it''''s \'' x'");
+        assert_eq!(crate::parsed::generic(&spliced), crate::parsed::generic(&bind("UPDATE t SET note = $1", &quoted).unwrap()), "as the tree binding reads");
+    }
+
     /// The binder reads a text as the front reads it (`parsed::read`), so a `$name` inside DuckDB's forms that only the
     /// fallback dialect reads is bound (11-08 audit M3), and a text with MySQL's `/*! … */` is refused where binding would
     /// print it back without the comment (11-08 audit M1).
@@ -2390,8 +2490,8 @@ mod tests {
     fn the_binder_reads_what_the_front_reads() {
         let k = HashMap::from([("k".to_string(), serde_json::json!(2))]);
         for (sql, reads) in [
-            ("SELECT [x * $k FOR x IN l] AS v FROM t", "SELECT array_transform((l), x -> (x * (2))) AS v FROM t"),
-            ("SELECT list_transform(l, LAMBDA x: x * $k) AS v FROM t", "SELECT list_transform(l, x -> x * (2)) AS v FROM t"), // (a value bound in parentheses, as `literal` writes it)
+            ("SELECT [x * $k FOR x IN l] AS v FROM t", "SELECT array_transform((l), x -> (x * 2)) AS v FROM t"),
+            ("SELECT list_transform(l, LAMBDA x: x * $k) AS v FROM t", "SELECT list_transform(l, x -> x * 2) AS v FROM t"), // (a literal bound as it is)
         ] {
             let bound = bind(sql, &k).unwrap();
             assert_eq!(crate::parsed::generic(&bound), crate::parsed::generic(reads), "{sql} bound as {bound}");
