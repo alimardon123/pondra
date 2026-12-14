@@ -274,7 +274,8 @@ pub(crate) fn guarded<S: Stream>(flag: Arc<AtomicBool>, s: S) -> impl Stream<Ite
     })
 }
 
-/// An error a door says: an error of its own kind (`code`: Postgres's SQLSTATE).
+/// An error a door says: an error of its own kind (`code`: Postgres's SQLSTATE). Flight's statements fail as `anyhow::Error`s,
+/// whose code `flight::Worded::status` turns into the gRPC code and `x-pondra-sqlstate`.
 pub trait Refusal {
     fn refusal(code: &'static str, message: String) -> Self;
     /// The SQLSTATE of an error a statement failed with, for its span (`telemetry::statement_ended`); None where it has none.
@@ -296,12 +297,6 @@ impl Refusal for pgwire::error::PgWireError {
             _ => None,
         }
     }
-}
-
-#[cfg(feature = "doors")]
-impl Refusal for tonic::Status {
-    fn refusal(_: &'static str, message: String) -> Self { tonic::Status::resource_exhausted(message) }
-    fn sqlstate(&self) -> Option<String> { None }
 }
 
 /// A statement dropped before it ended, its client gone (a Stop, a closed tab, a timeout): a row of

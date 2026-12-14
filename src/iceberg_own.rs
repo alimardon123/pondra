@@ -106,7 +106,7 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
     let written = crate::ext::in_kept_folder(folder, crate::read_iceberg::commit_file(lake, name, &at, &next, &who.scope)).await.map_err(failed)?;
     let to = written.ok_or_else(|| conflict(format!("{name}: another writer's metadata came first: {CONFLICT}")))?;
     let to_path = lake.inside(&to).ok_or_else(|| failed(anyhow::anyhow!("{name}: its metadata {to} isn't in the lake")))?;
-    let pointer = crate::adopt::Pointer { table: name.to_string(), job, from: pointer.to_string(), to: to_path, columns };
+    let pointer = crate::adopt::Pointer { table: name.to_string(), job, from: pointer.to_string(), to: to_path, columns, rows: None };
     Ok(Prepared::Ready(Ready { pointer, at: to, next }))
 }
 
