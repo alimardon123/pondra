@@ -161,7 +161,7 @@ static CORE: &[Metric] = &[
             by("op", [("write", get(&m.object_writes)), ("list", get(&m.object_lists)), ("delete", get(&m.object_deletes)), ("read", get(&m.object_reads))])
         },
     ),
-    counter("background_seconds_total", (crate::pace::KINDS.len() * 2) as u16, "time its merges and compactions ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later merges waited it out), by kind; see PONDRA_BACKGROUND_SHARE", |l| {
+    counter("background_seconds_total", (crate::pace::KINDS.len() * 2) as u16, "time its merges, compactions and key counts ran (`ran`), and the rest they owed after running beside its statements and writes (`rested`: later ones waited it out), by kind; see PONDRA_BACKGROUND_SHARE", |l| {
         l.node.pacer.times().into_iter().flat_map(|(kind, ran, rested)| [(vec![("kind", kind.to_string()), ("spent", "ran".to_string())], ran), (vec![("kind", kind.to_string()), ("spent", "rested".to_string())], rested)]).collect()
     }),
     counter("merges_total", 3, "merges and compactions by how they met the lake's writes: run outside its lock and `swapped` in, or `let_go` because a file they read changed meanwhile (a purge's deletes, another merge) and done again by a later round; or run `under_lock`, writers waiting (a table with struct ids to check, a CHECKPOINT's). A `let_go` that keeps rising is a table whose upkeep never lands", |l| {
