@@ -3081,9 +3081,9 @@ pub(crate) fn view_label(r: &str) -> Option<(&'static str, &str)> {
 }
 
 /// The 2BP01 refusal (dependent_objects_still_exist) for a drop that `readers` (`how`: read, followed, called) stand in the way
-/// of: the links among them are said as `referenced by`, the workspace files that say they use it (`file_uses.rs`) as `named
-/// in the uses of`. `cascade` names the statement that drops them too; it is offered only when every reader is a view, a
-/// materialized view or a link. A file is never dropped for it: its uses are its text, changed by saving it again.
+/// of: the links among them are said as `referenced by`, the workspace files that list it upstream (`file_uses.rs`) as `listed
+/// in the upstream of`. `cascade` names the statement that drops them too; it is offered only when every reader is a view, a
+/// materialized view or a link. A file is never dropped for it: its upstream is its text, changed by saving it again.
 pub(crate) fn still_used(name: &str, how: &str, readers: &[String], cascade: Option<String>) -> anyhow::Error {
     let (links, rest): (Vec<String>, Vec<String>) = readers.iter().cloned().partition(|r| link_of(r).is_some());
     let (files, rest): (Vec<String>, Vec<String>) = rest.into_iter().partition(|r| file_label(r));
@@ -3095,13 +3095,13 @@ pub(crate) fn still_used(name: &str, how: &str, readers: &[String], cascade: Opt
         said.push(format!("referenced by {}", links.join(", ")));
     }
     if !files.is_empty() {
-        said.push(format!("named in the uses of {}", files.join(", ")));
+        said.push(format!("listed in the upstream of {}", files.join(", ")));
     }
     let hint = match (cascade, files.is_empty()) {
         (Some(c), true) if readers.iter().all(|r| view_label(r).is_some() || link_of(r).is_some()) => format!("{c} drops them too, or drop them first"),
         (_, true) => "drop them first".to_string(),
-        (_, false) if rest.is_empty() && links.is_empty() => format!("take {name} out of the files' uses (their front matter) first"),
-        (_, false) => format!("drop them, and take {name} out of the files' uses (their front matter), first"),
+        (_, false) if rest.is_empty() && links.is_empty() => format!("take {name} out of the files' upstream (their front matter) first"),
+        (_, false) => format!("drop them, and take {name} out of the files' upstream (their front matter), first"),
     };
     crate::codes::coded("2BP01", format!("{name} is {}: {hint}", said.join(" and ")))
 }
@@ -3862,7 +3862,7 @@ async fn carried_readers_body(lake: &Lake, renames: &[(&str, &str)], said: &[(&s
         return Err(crate::codes::coded("55006", format!("{renamed_names} is followed by {}, still reading its newest rows: rename it again in a moment", shown(&reading))));
     }
     if !files.is_empty() {
-        return Err(crate::codes::coded("2BP01", format!("{renamed_names} is named in the uses of {}, whose text a rename doesn't change: save them with the new name in their uses (their front matter) first", shown(&files))));
+        return Err(crate::codes::coded("2BP01", format!("{renamed_names} is listed in the upstream of {}, whose text a rename doesn't change: save them with the new name in their upstream (their front matter) first", shown(&files))));
     }
     let mv_labels = named_as(&carried);
     let mut stars: std::collections::BTreeMap<&str, Vec<(String, String)>> = Default::default();

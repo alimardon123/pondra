@@ -331,8 +331,8 @@ where it goes (`target`), with no store of its own:
   (`INSERT … SELECT`, `MERGE`, `CREATE TABLE … AS`), one row per object read, table written and user.
 - **Measures**: a measure defined from other measures of its view
   ([measures](/pondra/guides/measures/)), so a metric's tree is read from its definitions.
-- **Files**: a skill, prompt or notebook in the workspace that says in its front matter which tables, views
-  and measures it uses ([files that say what they use](/pondra/guides/workspace/#files-that-say-what-they-use)).
+- **Files**: a skill, prompt or notebook in the workspace that lists in its front matter's `upstream` the
+  tables, views and measures it uses ([files that say what they use](/pondra/guides/workspace/#files-that-say-what-they-use)).
 
 | Column | Meaning |
 |---|---|
