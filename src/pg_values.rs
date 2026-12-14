@@ -1,5 +1,6 @@
 //! A Postgres wire value as a SQL literal: the parameters the port substitutes into a statement
-//! (`pg::bind`), and the TIME and INTERVAL text Postgres prints (`pg::PgTime`, `pg::PgInterval`).
+//! (`pg::bind`), a value as a request's parameter (`param`), and the TIME and INTERVAL text Postgres prints
+//! (`pg::PgTime`, `pg::PgInterval`).
 //! Pure, with no portal and no pgwire encoder, so the unit tests at the end run alone.
 
 use pgwire::api::Type;
@@ -18,39 +19,82 @@ use crate::pg_text::{interval_text, time_text};
 /// Parameter `raw` (None: NULL) of type `t` as a SQL literal, read as text or, binary, by its type.
 pub(crate) fn value(t: &Type, raw: Option<&[u8]>, binary: bool) -> anyhow::Result<Option<String>> {
     let Some(raw) = raw else { return Ok(None) };
-    let text = match binary {
-        true => binary_text(t, raw)?,
-        false => utf8(raw)?,
-    };
+    let text = text_of(t, raw, binary)?;
     literal(t, &text).map(Some)
+}
+
+/// Parameter `raw` (None: NULL) of type `t` as the value a client sends `POST /sql` for it (`routines::Request::params`),
+/// so the run binds it as it binds that one, typed in the plan where it can (`routines::typed`): NULL `null`; a text
+/// (`Read::Text`: a string type, JSON, an enum, a UUID, UNKNOWN's non-number, or any type with no literal of its own
+/// here, an integer or a boolean `literal` quotes) a JSON string, which binds as the same
+/// untyped `'…'` its literal is; any other its literal as an expression, `{"sql": …}` (a float's CAST, `DATE '…'`, a
+/// number bare). Read as `value` reads it, text or binary.
+#[cfg_attr(not(test), allow(dead_code))] // (the door's Bind's, step 10 piece 5a-2)
+pub(crate) fn param(t: &Type, raw: Option<&[u8]>, binary: bool) -> anyhow::Result<serde_json::Value> {
+    let Some(raw) = raw else { return Ok(serde_json::Value::Null) };
+    let text = text_of(t, raw, binary)?;
+    Ok(match read(t, &text)? {
+        Read::Text(s) => serde_json::Value::String(s),
+        Read::Sql(s) => serde_json::json!({"sql": s}),
+    })
+}
+
+/// Parameter `raw` of type `t` as the text it is read from: binary decoded by its type, text as it is.
+fn text_of(t: &Type, raw: &[u8], binary: bool) -> anyhow::Result<String> {
+    match binary {
+        true => binary_text(t, raw),
+        false => utf8(raw),
+    }
 }
 
 fn utf8(raw: &[u8]) -> anyhow::Result<String> {
     crate::pg_bytea::utf8(raw).map_err(|e| crate::codes::coded(e.code, e.message))
 }
 
+/// A value read as its type (`read`): a text, whose literal is a quoted string, or a literal of its own.
+enum Read {
+    Text(String),
+    Sql(String),
+}
+
+impl Read {
+    /// As a SQL literal: a text quoted (`quoted`).
+    fn sql(self) -> String {
+        match self {
+            Read::Text(t) => quoted(&t),
+            Read::Sql(s) => s,
+        }
+    }
+}
+
 /// The SQL literal of `text`, a value of type `t` as Postgres writes it. A typed value that doesn't
 /// read as its type is refused by name; anything else is a quoted string.
 fn literal(t: &Type, text: &str) -> anyhow::Result<String> {
+    read(t, text).map(Read::sql)
+}
+
+/// The value `text` of type `t` reads as: a text (quoted in its literal) or a literal of its own, as Postgres writes it.
+/// A typed value that doesn't read as its type is refused by name; anything else is a text.
+fn read(t: &Type, text: &str) -> anyhow::Result<Read> {
     let bad = |what: &str, code: &'static str| crate::codes::coded(code, format!("invalid input syntax for type {what}: \"{text}\""));
     Ok(match *t {
-        Type::NUMERIC => sql_number(text).ok_or_else(|| bad("numeric", "22P02"))?,
-        Type::UNKNOWN => sql_number(text).unwrap_or_else(|| quoted(text)), // (a number bare, anything else quoted)
-        Type::BYTEA => pg_bytea::sql(&pg_bytea::parse(text).map_err(|e| crate::codes::coded(e.code, e.message))?),
-        Type::DATE => format!("DATE '{}'", date_of(text).ok_or_else(|| bad("date", "22007"))?.format("%Y-%m-%d")),
-        Type::TIME => format!("TIME '{}'", time_of(text).ok_or_else(|| bad("time", "22007"))?.format("%H:%M:%S%.f")),
-        Type::TIMESTAMP => format!("TIMESTAMP '{}'", timestamp_of(text).ok_or_else(|| bad("timestamp", "22007"))?.format("%Y-%m-%d %H:%M:%S%.f")),
-        Type::TIMESTAMPTZ => format!("TIMESTAMPTZ '{}'", instant_of(text).ok_or_else(|| bad("timestamp with time zone", "22007"))?.format("%Y-%m-%dT%H:%M:%S%.fZ")),
-        Type::FLOAT4 | Type::FLOAT8 => float_literal(text, t)?,
-        Type::UUID => format!("'{}'", uuid::Uuid::parse_str(text).map_err(|_| bad("uuid", "22P02"))?.hyphenated()),
+        Type::NUMERIC => Read::Sql(sql_number(text).ok_or_else(|| bad("numeric", "22P02"))?),
+        Type::UNKNOWN => sql_number(text).map_or_else(|| Read::Text(text.to_string()), Read::Sql), // (a number bare, anything else a text)
+        Type::BYTEA => Read::Sql(pg_bytea::sql(&pg_bytea::parse(text).map_err(|e| crate::codes::coded(e.code, e.message))?)),
+        Type::DATE => Read::Sql(format!("DATE '{}'", date_of(text).ok_or_else(|| bad("date", "22007"))?.format("%Y-%m-%d"))),
+        Type::TIME => Read::Sql(format!("TIME '{}'", time_of(text).ok_or_else(|| bad("time", "22007"))?.format("%H:%M:%S%.f"))),
+        Type::TIMESTAMP => Read::Sql(format!("TIMESTAMP '{}'", timestamp_of(text).ok_or_else(|| bad("timestamp", "22007"))?.format("%Y-%m-%d %H:%M:%S%.f"))),
+        Type::TIMESTAMPTZ => Read::Sql(format!("TIMESTAMPTZ '{}'", instant_of(text).ok_or_else(|| bad("timestamp with time zone", "22007"))?.format("%Y-%m-%dT%H:%M:%S%.fZ"))),
+        Type::FLOAT4 | Type::FLOAT8 => Read::Sql(float_literal(text, t)?),
+        Type::UUID => Read::Text(uuid::Uuid::parse_str(text).map_err(|_| bad("uuid", "22P02"))?.hyphenated().to_string()),
         // (read here, so a bad one is refused at its Bind in Postgres's words; sent on as the INET it is, typed where nothing beside it says)
-        Type::INET => format!("CAST('{}' AS INET)", crate::column_types::inet::text(&crate::column_types::inet::bytes(text)?)),
+        Type::INET => Read::Sql(format!("CAST('{}' AS INET)", crate::column_types::inet::text(&crate::column_types::inet::bytes(text)?))),
         Type::INTERVAL => {
             let (months, days, micros) = interval_of(text).ok_or_else(|| bad("interval", "22007"))?;
-            format!("INTERVAL '{months} months {days} days {micros} microseconds'")
+            Read::Sql(format!("INTERVAL '{months} months {days} days {micros} microseconds'"))
         }
-        ref t if t.oid() == VECTOR => vector_literal(text)?,
-        _ => quoted(text),
+        ref t if t.oid() == VECTOR => Read::Sql(vector_literal(text)?),
+        _ => Read::Text(text.to_string()),
     })
 }
 
@@ -591,5 +635,44 @@ mod tests {
         let ten: Vec<String> = (1..=10).map(|i| format!("{i}")).collect();
         assert_eq!(substitute("SELECT $10 + $1", &ten), "SELECT 10 + 1");
         assert_eq!(substitute("SELECT $3, $0, $x, $", &ten[..2]), "SELECT $3, $0, $x, $");
+    }
+
+    #[test]
+    fn a_parameter_is_the_json_a_client_sends_for_it() {
+        fn par(t: Type, text: &str) -> serde_json::Value { param(&t, Some(text.as_bytes()), false).unwrap() }
+        assert_eq!(param(&Type::TEXT, None, false).unwrap(), serde_json::Value::Null);
+        assert_eq!(par(Type::TEXT, "it's"), "it's");
+        assert_eq!(par(Type::VARCHAR, "it's"), "it's");
+        assert_eq!(par(Type::BPCHAR, "it's"), "it's");
+        assert_eq!(par(Type::NAME, "it's"), "it's");
+        assert_eq!(par(Type::JSON, "{\"a\": 1}"), "{\"a\": 1}");
+        assert_eq!(par(Type::JSONB, "{\"a\": 1}"), "{\"a\": 1}");
+        let mood = Type::new("mood".into(), 90001, postgres_types::Kind::Enum(vec!["ok".into()]), "public".into());
+        assert_eq!(par(mood, "ok"), "ok");
+        assert_eq!(par(Type::UUID, "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"), "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
+        let bad = param(&Type::UUID, Some(b"nope"), false).unwrap_err();
+        assert_eq!(crate::codes::of(&bad), "22P02");
+        assert_eq!(par(Type::INT8, "42"), "42");
+        assert_eq!(par(Type::BOOL, "t"), "t");
+        assert_eq!(par(Type::UNKNOWN, "abc"), "abc");
+        assert_eq!(par(Type::UNKNOWN, "12"), serde_json::json!({"sql": lit(Type::UNKNOWN, "12")}));
+        assert_eq!(par(Type::UNKNOWN, "-3"), serde_json::json!({"sql": lit(Type::UNKNOWN, "-3")}));
+        for (t, text) in [
+            (Type::NUMERIC, "1.5"),
+            (Type::FLOAT8, "2.5"),
+            (Type::FLOAT4, "2.5"),
+            (Type::DATE, "2026-01-02"),
+            (Type::TIMESTAMP, "2026-01-02 03:04:05"),
+            (Type::TIMESTAMPTZ, "2026-01-02 03:04:05+00"),
+            (Type::INTERVAL, "1 day"),
+            (Type::BYTEA, "\\x0102"),
+            (Type::INET, "10.0.0.1"),
+        ] {
+            assert_eq!(par(t.clone(), text), serde_json::json!({"sql": lit(t, text)}));
+        }
+        let id = uuid::Uuid::parse_str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap();
+        assert_eq!(param(&Type::UUID, Some(id.as_bytes()), true).unwrap(), "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
+        assert_eq!(lit(Type::TEXT, "it's"), "'it''s'");
+        assert_eq!(lit(Type::UUID, "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"), "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'");
     }
 }
