@@ -364,21 +364,29 @@ pub fn distance(a: &str, b: &str) -> usize {
     d[a.len()][b.len()]
 }
 
-/// Does `hay` hold `needle`, whatever its case? (A byte scan: a query is not lower-cased to ask.)
+/// Does `hay` hold `needle`, whatever its case (ASCII's)?
 pub fn contains_ci(hay: &str, needle: &str) -> bool { contains_any_ci(hay, &[needle]) }
 
-/// Does `hay` hold one of `needles`, whatever its case (ASCII's)? A short text is read byte by byte, a needle at a time. A
-/// long one (a bulk INSERT's rows, past `SCANNED_BY_BYTES`) is read once for all of them by an automaton that skips to the
-/// bytes a needle may start with: byte by byte, a 124 KB upsert's text cost about 4 instructions a byte a needle, and the
-/// front asks of it some 20 needles a statement.
+/// Does `hay` hold one of `needles`, whatever its case (ASCII's)? A short text is lowered once and each needle found in it as
+/// `str::contains` finds one: read byte by byte, a needle at a time, a 75-byte SELECT cost some 20 instructions a byte a
+/// needle, about 2.4x the time of a lowered copy's search for one needle and 4x for twelve. A long one (a bulk INSERT's
+/// rows, past `SCANNED_BY_BYTES`) is read once for all of them by an automaton that skips to the bytes a needle may start
+/// with: byte by byte, a 124 KB upsert's text cost about 4 instructions a byte a needle, and the front asks of it some 20
+/// needles a statement.
 pub fn contains_any_ci(hay: &str, needles: &[&str]) -> bool {
-    let by_bytes = || needles.iter().any(|n| n.is_empty() || hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n.as_bytes())));
+    let lowered = || {
+        let hay = hay.to_ascii_lowercase();
+        needles.iter().any(|n| match n.bytes().any(|b| b.is_ascii_uppercase()) {
+            true => hay.contains(&*n.to_ascii_lowercase()),
+            false => hay.contains(n),
+        })
+    };
     if hay.len() <= SCANNED_BY_BYTES {
-        return by_bytes();
+        return lowered();
     }
     match aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(needles) {
-        Ok(ac) => ac.is_match(hay), // (an empty needle matches anywhere, as it does byte by byte)
-        Err(_) => by_bytes(), // (an automaton too big to build: byte by byte)
+        Ok(ac) => ac.is_match(hay), // (an empty needle matches anywhere, as `contains` finds it)
+        Err(_) => lowered(), // (an automaton too big to build)
     }
 }
 
@@ -398,7 +406,8 @@ pub fn has_word_ci(hay: &str, words: &[&str]) -> bool {
     }
 }
 
-/// The longest text `contains_any_ci` reads byte by byte: building its automaton costs about what reading this much does.
+/// The longest text `contains_any_ci` and `has_word_ci` read without an automaton: building one costs about what reading
+/// this much byte by byte does.
 const SCANNED_BY_BYTES: usize = 4 << 10;
 
 /// The word of the write a query makes (`WITH … INSERT`, `… UPDATE`, `… DELETE`, `… MERGE`), or None for one that only
@@ -1148,19 +1157,23 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?} for 40K strings on one line", started.elapsed());
     }
 
-    /// A long text is read by one automaton for every needle, a short one byte by byte: they answer alike, ASCII case
-    /// aside, an empty needle found anywhere and no needle nowhere.
+    /// A long text is read by one automaton for every needle, a short one lowered once: they answer alike, ASCII case
+    /// aside (not another letter's), an empty needle found anywhere and no needle nowhere.
     #[test]
     fn a_long_text_is_searched_as_a_short_one() {
         let rows = "(1, 'abc', NULL), ".repeat(1000);
         assert!(rows.len() > SCANNED_BY_BYTES);
-        let cases: [(String, &[&str], bool); 6] = [
+        let cases: [(String, &[&str], bool); 10] = [
             (format!("{rows} Current_Date"), &["current_date", "now"], true),
             (format!("CURRENT_DATE {rows}"), &["current_date"], true),
             (rows.clone(), &["current_date", "now"], false),
             (rows.clone(), &["now", ""], true),
             (rows.clone(), &[], false),
             ("SELECT now()".to_string(), &["NOW"], true),
+            ("SELECT 'Über' AS x".to_string(), &["'ÜBER'"], true),
+            ("SELECT 'über' AS x".to_string(), &["'ÜBER'"], false),
+            ("SELECT 1".to_string(), &[""], true),
+            (String::new(), &["a"], false),
         ];
         for (hay, needles, found) in cases {
             assert_eq!(contains_any_ci(&hay, needles), found, "{needles:?}");

@@ -139,7 +139,7 @@ async fn ask_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<datafusion::pre
 /// An extension's own table function, written as its rows where SQL comes in, as the front's own are (`find`,
 /// `describe`): each call of it replaced by a subquery of VALUES (`pondra.parameters('etl/orders.sql')`,
 /// `pondra.git_status('sales')`), or the text as it was.
-pub type TableCall = for<'a> fn(&'a Lake, &'a str) -> futures::future::BoxFuture<'a, Result<String>>;
+pub type TableCall = for<'a> fn(&'a Lake, &'a str) -> futures::future::BoxFuture<'a, Result<Option<String>>>;
 
 /// The registry's table calls, run in `own` in the order added.
 #[derive(Default)]
@@ -162,15 +162,25 @@ fn own<'a>(lake: &'a Lake, sql: &'a str, scope: &'a Scope) -> futures::future::B
 
 /// `own`'s body, as its box polls it.
 async fn own_body(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
-    let sql = &crate::find::functions_in(lake, sql, scope).await?; // (`pondra.find('revenue')`: the catalog searched, as rows)
-    let sql = &crate::describe::functions_in(lake, sql, scope).await?; // (`pondra.describe('sales.revenue')`: all that is known of it, as rows)
+    // (each call's rows written in where it has one, the text as it was where it has none: a bulk INSERT's text is copied
+    // once, as it goes on, not once a look)
+    let mut sql = std::borrow::Cow::Borrowed(sql);
+    if let Some(s) = crate::find::functions_in(lake, &sql, scope).await? {
+        sql = std::borrow::Cow::Owned(s); // (`pondra.find('revenue')`: the catalog searched, as rows)
+    }
+    if let Some(s) = crate::describe::functions_in(lake, &sql, scope).await? {
+        sql = std::borrow::Cow::Owned(s); // (`pondra.describe('sales.revenue')`: all that is known of it, as rows)
+    }
     // (an extension's own table functions, as rows: `pondra.parameters('etl/orders.sql')`, a file's parameters; `pondra.git_status('sales')`, a Git folder's local changes)
-    let mut sql = std::borrow::Cow::Borrowed(sql.as_str());
     for f in crate::registry::get().find::<TableCalls>().map(|s| s.0.as_slice()).unwrap_or_default() {
-        sql = std::borrow::Cow::Owned(f(lake, &sql).await?);
+        if let Some(s) = f(lake, &sql).await? {
+            sql = std::borrow::Cow::Owned(s);
+        }
+    }
+    if let Some(s) = crate::view_check::calls_in(lake, &sql).await? {
+        sql = std::borrow::Cow::Owned(s); // (`view_check('v')`: where a materialized view and its query differ, M3)
     }
     let sql = &*sql;
-    let sql = &crate::view_check::calls_in(lake, sql).await?; // (`view_check('v')`: where a materialized view and its query differ, M3)
     if let Some(q) = crate::routines::show(sql) {
         return Ok(Own::Answer(q));
     }
@@ -183,8 +193,8 @@ async fn own_body(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
     if let Some(q) = crate::objects::show_create(lake, sql, scope).await? {
         return Ok(Own::Answer(q)); // (`SHOW CREATE TABLE t`: the statements that make it again)
     }
-    let sql = &crate::past::restore(lake, sql).await?.unwrap_or_else(|| sql.to_string()); // (`RESTORE TABLE t TO VERSION AS OF n`: a MERGE, ADR-043)
-    Ok(Own::Go(sql.to_string()))
+    let sql = crate::past::restore(lake, sql).await?.unwrap_or_else(|| sql.to_string()); // (`RESTORE TABLE t TO VERSION AS OF n`: a MERGE, ADR-043)
+    Ok(Own::Go(sql))
 }
 
 // The lake's views with measures: what `measure_views` answers.

@@ -12,14 +12,19 @@ use anyhow::Result;
 
 const SHAPE: &str = "view_check('v'): a materialized view's name, in quotes (view_check('dim.customers'))";
 
-/// `sql` with each `view_check('v')` (or `pondra.view_check('v')`) written as the diff that answers it.
-pub async fn calls_in(lake: &Lake, sql: &str) -> Result<String> {
+/// `sql` with each `view_check('v')` (or `pondra.view_check('v')`) written as the diff that answers it. None: `sql` has
+/// none, and is as it was (a bulk INSERT's text isn't copied).
+pub async fn calls_in(lake: &Lake, sql: &str) -> Result<Option<String>> {
     use datafusion::sql::sqlparser::tokenizer::Token;
-    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"view_check")) {
-        return Ok(sql.to_string());
+    if !crate::text::contains_ci(sql, "view_check") {
+        return Ok(None);
+    }
+    let calls = crate::find::calls_of_either(sql, "view_check");
+    if calls.is_empty() {
+        return Ok(None);
     }
     let (mut out, mut last) = (String::new(), 0);
-    for (at, args) in crate::find::calls_of_either(sql, "view_check") {
+    for (at, args) in calls {
         let name = match &args[..] {
             [Token::SingleQuotedString(name)] => name.clone(),
             words => dotted(words).ok_or_else(|| coded("42601", SHAPE))?,
@@ -29,7 +34,7 @@ pub async fn calls_in(lake: &Lake, sql: &str) -> Result<String> {
         last = at.end;
     }
     out.push_str(&sql[last..]);
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// The name unquoted words joined by periods make (`dim.customers`), or None for any other tokens.
@@ -90,9 +95,10 @@ mod tests {
         let v: View = serde_json::from_value(serde_json::json!({"source": "orders", "sql": sql}))?;
         lake.cat.commit(vec![(view_key("totals"), crate::store::json(&v))], &[]).await?;
         let out = calls_in(&lake, "SELECT count(*) FROM view_check('totals') WHERE _change_type <> 'x'").await?;
-        assert_eq!(out, format!("SELECT count(*) FROM pondra.diff('totals', ({sql})) WHERE _change_type <> 'x'"));
-        assert_eq!(calls_in(&lake, "SELECT * FROM pondra.view_check(totals)").await?, format!("SELECT * FROM pondra.diff('totals', ({sql}))"));
-        assert_eq!(calls_in(&lake, "SELECT 1").await?, "SELECT 1");
+        assert_eq!(out, Some(format!("SELECT count(*) FROM pondra.diff('totals', ({sql})) WHERE _change_type <> 'x'")));
+        assert_eq!(calls_in(&lake, "SELECT * FROM pondra.view_check(totals)").await?, Some(format!("SELECT * FROM pondra.diff('totals', ({sql}))")));
+        assert_eq!(calls_in(&lake, "SELECT 1").await?, None, "a text with none is as it was");
+        assert_eq!(calls_in(&lake, "SELECT 'view_check(x)' AS s").await?, None, "nor one in a string");
         let said = |sql: &'static str| { let lake = lake.clone(); async move { format!("{:#}", calls_in(&lake, sql).await.unwrap_err()) } };
         assert!(said("SELECT * FROM view_check('nope')").await.contains("no materialized view nope"));
         assert!(said("SELECT * FROM view_check(1)").await.contains("in quotes"));
