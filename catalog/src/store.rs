@@ -2835,9 +2835,7 @@ impl Lake {
         torn?;
         let cat = cat?;
         let format = crate::format::check(&cat, &url, writer).await?; // (a lake a newer Pondra wrote: refused before its tables are read, ADR-039)
-        if format.made {
-            cat.made_at.store(crate::format::first(), Relaxed); // (its entries' ids from its first write: `alone` or `raise` stamps it a moment later)
-        }
+        cat.made_at.store(format.starts(), Relaxed); // (a lake made here: its entries' ids from its first write, `alone` or `raise` stamps it a moment later)
         let hwm = watch::Sender::new(cat.get::<u64>("n").await?.unwrap_or(1) - 1);
         cat.frozen.store(cat.get::<serde_json::Value>(crate::frozen::KEY).await?.is_some(), Relaxed); // (a backup: ADR-070)
         let lake = Arc::new_cyclic(|me| Lake { url, store, cat, hwm, backlog: Default::default(), rt, tail: Default::default(), kept, disk, manifests: crate::manifest::kept(), format, log: Default::default(), states: Default::default(), attached: Default::default(), ids: Default::default(), cached: cached_store, caught: watch::channel(true).0, refused: Default::default(), to: Default::default(), owner_key: Default::default(), bases: Default::default(), sessions: Default::default(), me: me.clone(), node });

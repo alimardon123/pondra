@@ -317,6 +317,10 @@ type Streams = Arc<std::sync::Mutex<std::collections::BTreeMap<u32, usize>>>;
 pub fn made(lake: &Lake) -> bool { lake.format.made }
 
 impl Held {
+    /// The format a lake this process made starts at (`first`), which what it writes may take as the lake's before its stamp
+    /// says so (`store::Catalog::at_least`); 0 for a lake made before.
+    pub(crate) fn starts(&self) -> u32 { if self.made { first() } else { 0 } }
+
     /// The oldest format a node streaming the lake's commits knows (`Streamed`), if one streams them now.
     pub fn streamed(&self) -> Option<u32> { self.streams.lock().unwrap().keys().next().copied() }
 }
@@ -528,7 +532,7 @@ pub fn raise(lake: Arc<Lake>, members: Arc<dyn Members>) {
 /// The format a lake this build makes starts at: its files' typed ranges (`BOUNDS`, and with them its tables' column lists)
 /// at once, since no release older than this build has read it (the mark alone, `BASE`, for a test posing as a build from
 /// before the lists).
-pub(crate) fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
+fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
 
 /// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `OBJECT_IDS` once every node
 /// knows it, `TOLD` once they know that, `STAMPS` once they know that, else `BOUNDS` at most. The formats between move only by
