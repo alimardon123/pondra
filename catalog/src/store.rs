@@ -5981,17 +5981,17 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A writer's catalog in memory, for the keyed changes' tests (`write_with`).
-    async fn in_memory_writer() -> Result<Catalog> {
-        let store: Store = Arc::new(object_store::memory::InMemory::new());
-        let node = NodeState::unhosted();
-        Catalog::writer(kv::writer(store, "memory://t", None, true, node.clone()).await?, Instant::now(), &node).await
+    /// A lake in memory that writes, for the keyed changes' tests (`write_with`): opened, so its commits run and a write's
+    /// receiver fires once it is durable.
+    async fn in_memory_writer() -> Result<Arc<Lake>> {
+        Lake::open(&format!("memory://amend-{}", uuid::Uuid::new_v4().simple()), true, false, NodeState::unhosted()).await
     }
 
     /// `amend` reads a write still in flight: the value the write order holds, not the one committed before it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn amend_reads_a_write_still_in_flight() -> Result<()> {
-        let cat = in_memory_writer().await?;
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
         let _in_flight = cat.write(vec![("x/a".into(), b"1".to_vec())], &[]).await?; // (not awaited)
         assert!(cat.amend("x/a", |old| {
             assert_eq!(old, Some(&b"1"[..]), "the write still in flight");
@@ -6004,7 +6004,8 @@ pub(crate) mod tests {
     /// A change giving None writes nothing: no id is taken in the write order, and the record is as it was.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_change_giving_none_writes_nothing() -> Result<()> {
-        let cat = in_memory_writer().await?;
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
         cat.write(vec![("x/a".into(), b"1".to_vec())], &[]).await?.await?;
         let order = *cat.order.lock().await;
         assert!(!cat.amend("x/a", |_| Ok(None)).await?);
@@ -6016,7 +6017,8 @@ pub(crate) mod tests {
     /// With no record, a change gets None, and it can make one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn with_no_record_a_change_gets_none_and_can_make_one() -> Result<()> {
-        let cat = in_memory_writer().await?;
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
         assert!(!cat.amend("x/none", |old| {
             assert!(old.is_none(), "no record");
             Ok(None)
@@ -6032,7 +6034,8 @@ pub(crate) mod tests {
     /// Two changes of different fields of one JSON record, made at once, keep both fields.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_changes_of_one_record_keep_both_fields() -> Result<()> {
-        let cat = in_memory_writer().await?;
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
         cat.write(vec![("x/j".into(), br#"{"a":1,"b":1}"#.to_vec())], &[]).await?.await?;
         let (one, two) = tokio::join!(
             cat.amend("x/j", |old| {
