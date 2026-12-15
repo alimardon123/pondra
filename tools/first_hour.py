@@ -366,14 +366,14 @@ def server(a):
                                           "WHERE id = 1 ORDER BY __start_at")
             initial = model[1]["city"]
             prev = model[1]
-            for city in ("rome", "oslo"):
+            for versions, city in ((2, "rome"), (3, "oslo")):
                 after = {"id": 1, "name": prev["name"], "city": city}
                 producer.produce("customers", key=json.dumps({"id": 1}), value=dbz("u", prev, after))
                 if producer.flush(30):
                     raise RuntimeError("the Kafka door did not take a move within 30 s")
-                time.sleep(0.3)
+                # (each move seen as a version before the next is sent: two in one commit would be one version)
+                wait_for(lambda: len(history()) >= versions, 30, f"{versions} versions of id 1")
                 prev = after
-            wait_for(lambda: len(history()) >= 3, 30, "three versions of id 1")
             rows = history()
             seen = [(r["city"], r["current"]) for r in rows]
             want_h = [(initial, False), ("rome", False), ("oslo", True)]
@@ -407,16 +407,16 @@ def summary(res, m):
     mine_install = f"{install['ms'] / 1000:.1f} s" if install["ms"] is not None else "given --bin"
     lab_build = f"{LAB['first_build_min'][0]}-{LAB['first_build_min'][1]} min"
     rows = [
-        ("first followed row", f"{first / 1000:.2f} s from install", "-"),
+        ("first followed row", f"{first / 1000:.2f} s from " + ("install" if install["ms"] is not None else "the script's start"), "-"),
         ("install", mine_install, f"first build {lab_build}"),
         ("peak memory", f"{m['peak_rss_mb']} MB", f"{LAB['memory_gb']} GB"),
         ("processes", f"{m['processes']} (pondra: {m['pondra_processes']})", f"{LAB['services']} services"),
         ("disk", f"{m['disk_mb']} MB", f"{LAB['disk_gb']} GB"),
     ]
     print()
-    print(f"{'summary':<20}{'this run':<30}the lab's stated setup")
+    print(f"{'summary':<20}{'this run':<36}the lab's stated setup")
     for name, mine, theirs in rows:
-        print(f"{name:<20}{mine:<30}{theirs}")
+        print(f"{name:<20}{mine:<36}{theirs}")
     print(f"lab: {LAB['source']}")
 
 
