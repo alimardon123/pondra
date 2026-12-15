@@ -553,7 +553,7 @@ fn batch(app: &App, lines: &[Line]) -> Result<RecordBatch> {
     let int = |f: &dyn Fn(&Line) -> Option<i64>| Arc::new(lines.iter().map(f).collect::<Int64Array>()) as ArrayRef;
     let node = app.members.me().to_string();
     let history = app.lake.state::<History>().ok();
-    let (prints, touched): (Vec<Option<(String, String)>>, Vec<(Option<Vec<String>>, Wrote)>) = lines.iter().map(|l| looked(l, history.as_deref())).unzip();
+    let (prints, looks): (Vec<Option<(String, String)>>, Vec<(Option<Vec<String>>, Wrote)>) = lines.iter().map(|l| looked(l, history.as_deref())).unzip();
     let arrays = vec![
         Arc::new(lines.iter().map(|l| Some(l.at as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef,
         text(&|l| Some(l.id.clone())),
@@ -575,7 +575,7 @@ fn batch(app: &App, lines: &[Line]) -> Result<RecordBatch> {
         text(&|l| l.note.plan_id.clone()),
         int(&|l| l.note.version.map(|v| v as i64)),
     ];
-    let [reads, writes] = touched(app, &touched);
+    let [reads, writes] = touched(app, &looks);
     let local = |n: &String| crate::ddl::local(&app.lake, n).unwrap_or_else(|| n.clone());
     let learned = text(&|l| (!l.note.learned.is_empty()).then(|| {
         let facts: Vec<_> = l.note.learned.iter().map(|f| crate::learned::Fact { object: local(&f.object), ..f.clone() }).collect();
