@@ -41,6 +41,17 @@ CRATE_DIRS = list(SHOWN.values())
 
 MAX_AGE_DAYS = 4
 
+# The most harness parts a run deals the sections into, side by side (build.yml's `suite`, by their measured times:
+# harness.py `shard`): a whole run's, the train's and main's, takes them all; a pull request's as many as its sections
+# fill, about `--part-secs` each. Six, from 12-15: five parts took 601-649 s of sections each (12-14) and six about 515;
+# the frames, console and docs part beside them takes 8-10 minutes.
+PARTS = 6
+
+
+def shards(n, **only):
+    """`n` harness parts as build.yml's suite matrix names and deals them: part k of n, its `--shard k/n`."""
+    return [{"part": f"harness, {k} of {n}", "shard": f"{k}/{n}", **only} for k in range(1, n + 1)]
+
 # The checks besides the harness's sections, by unit: the scripts each runs (a change to one runs the unit). The suite's
 # part without a shard (build.yml `suite`), upgrade.yml's steps and resilience.yml's parts.
 PART = ["node_check", "frames", "brand", "console", "docs", "failover", "isolate"]
@@ -934,7 +945,7 @@ def plan(a):
     why = "; ".join(p.get("why") or [])
     out = {
         "every": p["every"],
-        "harness": [{"part": f"harness, {k} of {n}", "shard": f"{k}/{n}", **only} for k in range(1, n + 1)],
+        "harness": shards(n, **only),
         "part": " ".join(part),
         "upgrade_legs": [leg for leg, us in UPGRADE.items() if any(u in ups for u in us)],
         "upgrade_units": " ".join(ups),
@@ -965,6 +976,7 @@ if __name__ == "__main__":
     s.add_argument("--head", default="HEAD")
     pl = sub.add_parser("plan", help="select's JSON, from stdin, as build.yml's plan outputs")
     pl.add_argument("--part-secs", type=int, default=300, help="about how long a harness part's sections take")
-    pl.add_argument("--parts", type=int, default=5, help="the most harness parts")
+    pl.add_argument("--parts", type=int, default=PARTS, help="the most harness parts")
+    sub.add_parser("parts", help="a whole run's harness parts, as build.yml's suite matrix takes them (JSON)")
     a = ap.parse_args()
-    {"collect": collect, "select": select, "plan": plan}[a.cmd](a)
+    {"collect": collect, "select": select, "plan": plan, "parts": lambda a: print(json.dumps(shards(PARTS)))}[a.cmd](a)
