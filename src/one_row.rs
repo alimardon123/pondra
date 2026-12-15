@@ -18,6 +18,7 @@
 //!   Only one that reads the outer row: one that doesn't is worked out once a statement, and `(SELECT random())` must
 //!   give every row one value. One whose outer columns aren't all in its step's inputs (read two levels out) is left as
 //!   it is, and one inside another's expression is taken with it, once its columns are in scope (`inlined`).
+//!   `EXISTS (SELECT … [WHERE p])` with no FROM is `p IS TRUE` (true with no WHERE), and `NOT EXISTS` its negation.
 //!
 //! A subquery that reads no outer row, or is aggregated, or gives at most one row by its shape, is DataFusion's as before.
 //! So is one that compares the outer row by other than `=` (`c.day <= p.day`): DataFusion joins on equalities only, and
@@ -47,9 +48,23 @@ pub const MANY: &str = "more than one row returned by a subquery used as an expr
 #[derive(Debug)]
 pub struct OneRow;
 
-/// Whether an expression is a scalar subquery `OneRow` rewrites (its look, and the rule's skip).
+/// Whether an expression is a subquery `OneRow` rewrites (its look, and the rule's skip).
 fn finds(e: &Expr) -> bool {
-    matches!(e, Expr::ScalarSubquery(s) if shape(s).is_some() || fromless(s).is_some_and(|(v, p)| reads_outer(&v) || p.as_ref().is_some_and(reads_outer)))
+    matches!(e, Expr::ScalarSubquery(s) if shape(s).is_some()) || outer_fromless(e).is_some()
+}
+
+/// The subquery of a scalar subquery or an EXISTS.
+fn sub(e: &Expr) -> Option<&Subquery> {
+    match e {
+        Expr::ScalarSubquery(s) => Some(s),
+        Expr::Exists(x) => Some(&x.subquery),
+        _ => None,
+    }
+}
+
+/// `e`'s FROM-less subquery (`fromless`), scalar or EXISTS, when it reads the outer row.
+fn outer_fromless(e: &Expr) -> Option<(Expr, Option<Expr>)> {
+    fromless(sub(e)?).filter(|(v, p)| reads_outer(v) || p.as_ref().is_some_and(reads_outer))
 }
 
 impl Looks for OneRow {
@@ -153,10 +168,9 @@ fn fromless(s: &Subquery) -> Option<(Expr, Option<Expr>)> {
     let v = x.expr[0].clone().unalias();
     let plain = |e: &Expr| {
         !e.exists(|e| {
-            Ok(match e {
-                Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::Exists(_) | Expr::InSubquery(_) => true,
-                Expr::ScalarSubquery(n) => fromless(n).is_none(),
-                _ => false,
+            Ok(match sub(e) {
+                Some(n) => fromless(n).is_none(),
+                None => matches!(e, Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::InSubquery(_)),
             })
         })
         .unwrap_or(true)
@@ -167,25 +181,18 @@ fn fromless(s: &Subquery) -> Option<(Expr, Option<Expr>)> {
 /// Does `e` read the outer row: an outer column of its own, or of a FROM-less subquery inside it (`fromless`'s, which
 /// `inlined` takes with it).
 fn reads_outer(e: &Expr) -> bool {
-    e.exists(|e| {
-        Ok(match e {
-            Expr::OuterReferenceColumn(..) => true,
-            Expr::ScalarSubquery(n) => fromless(n).is_some_and(|(v, p)| reads_outer(&v) || p.as_ref().is_some_and(reads_outer)),
-            _ => false,
-        })
-    })
-    .unwrap_or(false)
+    e.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..)) || outer_fromless(e).is_some())).unwrap_or(false)
 }
 
 /// `e` with each FROM-less subquery that reads the outer row (`fromless`, `reads_outer`) written in place: its expression,
 /// each outer column of its own a column of the step that holds it, under `CASE WHEN p THEN … END` for a WHERE p (no row:
-/// NULL). One whose own outer columns aren't all in `scope` (the step's inputs' schemas: a column read two levels out) is
-/// left as it is. What is written in place is looked at again, `depth` more times: a FROM-less subquery inside its
-/// expression reads the outer row too, and its columns are in scope now.
+/// NULL); an EXISTS as `p IS TRUE` (true with no WHERE), negated for NOT EXISTS. One whose own outer columns aren't all
+/// in `scope` (the step's inputs' schemas: a column read two levels out) is left as it is. What is written in place is
+/// looked at again, `depth` more times: a FROM-less subquery inside its expression reads the outer row too, and its
+/// columns are in scope now.
 fn inlined(e: Expr, scope: &[DFSchemaRef], depth: usize) -> Result<Transformed<Expr>> {
     e.transform_up(|e| {
-        let Expr::ScalarSubquery(s) = &e else { return Ok(Transformed::no(e)) };
-        let Some((v, p)) = fromless(s).filter(|(v, p)| reads_outer(v) || p.as_ref().is_some_and(reads_outer)) else { return Ok(Transformed::no(e)) };
+        let Some((v, p)) = outer_fromless(&e) else { return Ok(Transformed::no(e)) };
         let mut own = vec![]; // (its own outer columns: those of a subquery inside it are that one's)
         for x in std::iter::once(&v).chain(p.as_ref()) {
             x.apply(|x| {
@@ -202,10 +209,12 @@ fn inlined(e: Expr, scope: &[DFSchemaRef], depth: usize) -> Result<Transformed<E
             Expr::OuterReferenceColumn(_, c) => Ok(Transformed::yes(Expr::Column(c))),
             x => Ok(Transformed::no(x)),
         }).data();
-        let v = here(v)?;
-        let one = match p {
-            None => v,
-            Some(p) => when(here(p)?, v).end()?,
+        let one = match (&e, p) {
+            (Expr::Exists(x), None) => lit(!x.negated),
+            (Expr::Exists(x), Some(p)) if x.negated => here(p)?.is_not_true(),
+            (Expr::Exists(_), Some(p)) => here(p)?.is_true(),
+            (_, None) => here(v)?,
+            (_, Some(p)) => when(here(p)?, here(v)?).end()?,
         };
         Ok(Transformed::yes(match depth {
             0 => one,
@@ -411,6 +420,16 @@ mod tests {
         assert_eq!(rows(&ctx, "SELECT z.n, (SELECT [z.n]) AS a FROM (VALUES (1), (2)) AS z(n)").await, want(&["1,[1]", "2,[2]"]));
         assert_eq!(rows(&ctx, "SELECT p.product_id, (SELECT p.list_price + c.day) AS a FROM products p JOIN changes c ON c.product_id = p.product_id WHERE p.product_id = 2").await, want(&["2,21", "2,22"]));
         assert_eq!(rows(&ctx, "SELECT count(DISTINCT r) AS n FROM (SELECT (SELECT random()) AS r FROM generate_series(1, 3)) t").await, want(&["1"]));
+        // (EXISTS with no FROM: true with no WHERE, its WHERE IS TRUE with one, negated by NOT)
+        for (sql, want_rows) in [
+            ("SELECT z.n, EXISTS (SELECT z.n) AS a", &[",true", "1,true", "2,true"][..]),
+            ("SELECT z.n, EXISTS (SELECT 1 WHERE z.n > 1) AS a", &[",false", "1,false", "2,true"]),
+            ("SELECT z.n, NOT EXISTS (SELECT 1 WHERE z.n > 1) AS a", &[",true", "1,true", "2,false"]),
+            ("SELECT z.n, (SELECT z.n WHERE EXISTS (SELECT 1 WHERE z.n > 1)) AS a", &[",", "1,", "2,2"]),
+        ] {
+            assert_eq!(rows(&ctx, &format!("{sql} {z}")).await, want(want_rows), "{sql}");
+        }
+        assert_eq!(rows(&ctx, &format!("SELECT z.n {z} WHERE EXISTS (SELECT 1 WHERE z.n > 1)")).await, want(&["2"]));
     }
 
     /// A row whose subquery gives more than one row raises 21000 in Postgres's words, whether it reads the outer row or not.

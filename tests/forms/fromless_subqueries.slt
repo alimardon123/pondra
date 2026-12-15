@@ -1,5 +1,5 @@
-# A scalar subquery with no FROM that reads the outer row (`one_row.rs`): its expression, in the outer row's columns, as
-# Postgres answers it. One that reads no outer row is worked out once a statement.
+# A scalar subquery or EXISTS with no FROM that reads the outer row (`one_row.rs`): its expression, in the outer row's
+# columns, as Postgres answers it. One that reads no outer row is worked out once a statement.
 statement ok
 CREATE TABLE z (n INT)
 
@@ -36,6 +36,26 @@ NULL NULL
 
 query I rowsort
 SELECT n FROM z WHERE (SELECT z.n) > 1
+----
+2
+
+# EXISTS with no FROM: true with no WHERE, its WHERE IS TRUE with one, negated by NOT.
+query IB rowsort
+SELECT n, EXISTS (SELECT z.n) FROM z
+----
+1 true
+2 true
+NULL true
+
+query IBB rowsort
+SELECT n, EXISTS (SELECT 1 WHERE z.n > 1), NOT EXISTS (SELECT 1 WHERE z.n > 1) FROM z
+----
+1 false true
+2 true false
+NULL false true
+
+query I rowsort
+SELECT n FROM z WHERE EXISTS (SELECT 1 WHERE z.n > 1)
 ----
 2
 
