@@ -20247,8 +20247,8 @@ def begin():
     checks["…and where the door or the front changed it only as a tree (a view, a search path, AT (…) read by a hook), at its name"] = trees == {
         "view": "8", "path": "8", "path script": "18", "path table": "15", "at": "8"}
     # …and at the Postgres port, as Postgres's P (psycopg's diag.statement_position, psql's caret): the same spots, a
-    # statement's counted from the start of the query it came in (the port splits a script itself); none for a query
-    # with values bound in (the extended protocol's, which the port still writes into its text: E1)
+    # statement's counted from the start of the query it came in (the port splits a script itself), and a query with
+    # values beside it (the extended protocol's: libpq's Describe of its portal says the error, in the Parse text)
     def pg_stood(stmt, setup=None, values=None):
         with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake", autocommit=True) as c:
             if setup:
@@ -20264,7 +20264,7 @@ def begin():
                 "at": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
     caret = subprocess.run(["psql", f"host=127.0.0.1 port={pga} user=u dbname=lake", "-X", "-c", "SELECT 1; SELECT nope FROM accounts"], capture_output=True, text=True, timeout=60)
     stood_info.append({"pg": pg_places, "pg trees": pg_trees, "psql": caret.stderr[-300:]})
-    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "at": "8", "bound": None} and \
+    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "at": "8", "bound": "8"} and \
         "LINE 1: SELECT 1; SELECT nope FROM accounts\n" + " " * 25 + "^" in caret.stderr
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
