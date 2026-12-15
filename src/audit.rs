@@ -330,6 +330,7 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     if app.members.cut_off() {
         return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into())); // (cannot_connect_now: every door's clients retry elsewhere)
     }
+    let _reading = crate::readings::running(&app.lake); // (counted while it runs: a long statement's node is busy, `cluster::Cluster::yields`, 12-15 audit L8)
     let (class, start, quota) = (class(sql), Instant::now(), crate::users::quota(&app.lake, by));
     let begun = crate::telemetry::begin(&app.lake, sql); // (its span, when tracing is on and sampled; a statement inside this one has none of its own)
     let open = begun.as_ref().and_then(|b| crate::telemetry::open(app, b)); // (what a model call it makes joins: `telemetry::carry`)
@@ -401,7 +402,7 @@ impl Held {
         if app.members.cut_off() {
             return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into()));
         }
-        let _reading = app.lake.state::<crate::readings::Readings>().map_or_else(|_| crate::readings::Reading::none(), |r| r.begin());
+        let _reading = crate::readings::running(&app.lake);
         let quota = crate::users::quota(&app.lake, Some(by));
         let stop = quota.timeout.map(|t| (t, timed_out(&quota, t)));
         let class = class(sql);
