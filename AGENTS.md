@@ -2517,8 +2517,8 @@ docs/     ADRs and reports; lake-format.md is the on-disk layout
    autocommitted** (`txn.rs`, ADR-067 §8–10): a DDL statement commits on its own with a notice that
    ROLLBACK won't undo it (refused on a table the transaction wrote, and under REPEATABLE READ); a
    savepoint keeps the transaction's kept writes and reads (`Mark`), and the row locks taken after
-   it stay to the end; after `PONDRA_TXN_IDLE_SECS` (600) without a statement the kept writes and
-   the locks go, and every statement but BEGIN, COMMIT and ROLLBACK is refused 25P03 (a COMMIT too,
+   it stay to the end; after `PONDRA_TXN_IDLE_SECS` (600) without a statement (or the session's shorter
+   `idle_in_transaction_session_timeout`, by SET or startup option) the kept writes and the locks go, and every statement but BEGIN, COMMIT and ROLLBACK is refused 25P03 (a COMMIT too,
    saying nothing was committed). `harness.py begin`, `waits`.
 337. **A file is loaded into a table once a version, and its record lands with its rows** (`copy.rs`,
    `adopt::file`, `log::Filing::also`): `COPY INTO t FROM '…'` loads each file under the job
