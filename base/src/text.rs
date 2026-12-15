@@ -684,8 +684,16 @@ pub const SHAPED: usize = 4 << 10;
 /// too. A text is its own: under `SHAPED` (unless checked), without a quote, past `parsed::LONGEST` or past what its kept
 /// tokens bound (`parsed::MOST_TOKENS`: tokens not kept would be made again for its parse), where no statement runs
 /// (unless checked: nothing would keep it), and where the tokenizer refuses it.
+/// A shape the statement made already is found first, by one compare: a text's looks ask for it about five times, and
+/// `few_tokens` walks every quote of it.
 pub fn shape(sql: &str) -> Shape<'_> {
     let checked = crate::env::front_checked();
+    if !checked && sql.len() >= SHAPED {
+        // (kept only where `few_tokens` held for it: a text past its bound is never kept, and walks each time, as before)
+        if let Some(made) = crate::context::shape_already(sql) {
+            return Shape(made.map_or(Shaped::Itself(sql), Shaped::Made));
+        }
+    }
     shape_if(sql, checked || (sql.len() >= SHAPED && crate::context::current().is_some() && few_tokens(sql)))
 }
 
