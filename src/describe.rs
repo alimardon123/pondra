@@ -48,14 +48,14 @@ pub struct Numbers {
 }
 
 /// `pondra.describe('name')` where SQL comes in: each call becomes its rows, as a subquery of VALUES (as
-/// `find::functions_in` does for `pondra.find`). A view keeps its call.
-pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<String> {
-    if !sql.to_lowercase().contains("pondra.describe") || crate::find::keeps_calls(sql) {
-        return Ok(sql.to_string());
+/// `find::functions_in` does for `pondra.find`). A view keeps its call. None: `sql` has none, and is as it was.
+pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<String>> {
+    if !crate::text::contains_ci(sql, "pondra.describe") || crate::find::keeps_calls(sql) {
+        return Ok(None);
     }
     let calls = calls(sql)?;
     if calls.is_empty() {
-        return Ok(sql.to_string());
+        return Ok(None);
     }
     let all = crate::objects::list(lake, scope).await?;
     let mut out = String::new();
@@ -66,7 +66,7 @@ pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) 
         last = at.end;
     }
     out.push_str(&sql[last..]);
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// The `pondra.describe(…)` calls in `sql`'s code (`find::calls_of`): where each is, and the name it gives. One that

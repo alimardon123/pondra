@@ -402,14 +402,14 @@ pub(crate) fn said(about: Option<&crate::store::About>, key: &str) -> Option<Str
 
 /// `pondra.find('words' [, kind => 'k'])` where SQL comes in: each call becomes its rows, as a
 /// subquery of VALUES (as `workspace::parameters_in` does for `pondra.parameters`). The catalog is read
-/// once for all the calls in a statement.
-pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<String> {
-    if !sql.to_lowercase().contains("pondra.find") || keeps_calls(sql) {
-        return Ok(sql.to_string());
+/// once for all the calls in a statement. None: `sql` has none, and is as it was (a bulk INSERT's text isn't copied).
+pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<String>> {
+    if !crate::text::contains_ci(sql, "pondra.find") || keeps_calls(sql) {
+        return Ok(None);
     }
     let calls = calls(sql)?;
     if calls.is_empty() {
-        return Ok(sql.to_string());
+        return Ok(None);
     }
     let all = list(lake, scope).await?;
     let pieces = parts(lake, &all, scope).await?;
@@ -421,7 +421,7 @@ pub async fn functions_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) 
         last = at.end;
     }
     out.push_str(&sql[last..]);
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Does `sql` make a view? A view keeps its calls of the catalog's functions (`pondra.find`, `pondra.describe`): it reads

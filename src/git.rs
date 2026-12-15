@@ -376,14 +376,18 @@ fn batch(rows: &[[String; 4]]) -> Result<RecordBatch> {
 
 /// `pondra.git_status('sales')` in a query: the folder's rows, put in its place where SQL comes in
 /// (as `workspace::parameters_in` puts a file's parameters).
-pub async fn status_in(lake: &Lake, sql: &str) -> Result<String> {
+pub async fn status_in(lake: &Lake, sql: &str) -> Result<Option<String>> {
     use datafusion::sql::sqlparser::tokenizer::Token;
     if !crate::text::contains_ci(sql, "git_status") { // (one automaton's read: a bulk INSERT's text is long)
-        return Ok(sql.to_string());
+        return Ok(None);
+    }
+    let calls = crate::find::calls_of(sql, "git_status");
+    if calls.is_empty() {
+        return Ok(None); // (the text as it was: a bulk INSERT's isn't copied)
     }
     let mut out = String::new();
     let mut last = 0;
-    for (at, args) in crate::find::calls_of(sql, "git_status") {
+    for (at, args) in calls {
         let [Token::SingleQuotedString(folder)] = &args[..] else {
             return Err(crate::codes::coded("42601", "pondra.git_status('folder'): the folder, in quotes"));
         };
@@ -393,7 +397,7 @@ pub async fn status_in(lake: &Lake, sql: &str) -> Result<String> {
         last = at.end;
     }
     out.push_str(&sql[last..]);
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// The rows as a subquery of VALUES; with none, its columns and no rows.
