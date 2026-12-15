@@ -1000,7 +1000,7 @@ pub(crate) async fn replaced_since(lake: &Lake, table: &str, meta: &TableMeta, r
 const IN_KEYS: usize = 10_000;
 
 /// `held_rows` of a one-column key, as one filter on it (`KeysIn`), which the keyed table's fold takes to every scan
-/// (`query::newest_of`), so only the keys' rows are folded: a join folds the whole table first (1,000 keys of 100,000 rows:
+/// (`query::newest_frame`), so only the keys' rows are folded: a join folds the whole table first (1,000 keys of 100,000 rows:
 /// about 10 ms, where the join takes 30).
 async fn held_rows_in(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
