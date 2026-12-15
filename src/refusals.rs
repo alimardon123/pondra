@@ -339,7 +339,9 @@ mod tests {
             for cap in site.captures_iter(&src) {
                 let text = &cap[1];
                 let words = placeholder.replace_all(text, "");
-                if !words.chars().any(char::is_alphanumeric) || ["{why}", "{e:#}", "{hint}", "{first}", "{what}"].iter().any(|end| text.ends_with(end)) {
+                // (one ending in a caller's own words, or in `IN_THE_STANDARD_BUILD`'s "use the standard pondra program")
+                let standard = text.ends_with("{}") && src[cap.get(0).expect("the match").end()..].lines().next().is_some_and(|l| l.contains("IN_THE_STANDARD_BUILD"));
+                if !words.chars().any(char::is_alphanumeric) || standard || ["{why}", "{e:#}", "{hint}", "{first}", "{what}"].iter().any(|end| text.ends_with(end)) {
                     continue;
                 }
                 if !names_a_fix(text) {
