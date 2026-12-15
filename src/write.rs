@@ -3308,7 +3308,7 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
         let altered = altered(&stmt);
         let defining = match altered.is_empty() {
             true => None,
-            false => Some(Box::pin(defining(app, altered)).await?),
+            false => Some(Box::pin(defining(app, altered.iter().map(String::as_str).collect())).await?),
         };
         let (stmt, placed) = in_sql_order(&app.lake, stmt, &by.scope).await?; // (an INSERT without a column list, into a table that moved a column)
         // (what its columns come from, noted once it ran, under the writer's rights: a refused write, or one its transaction
@@ -3327,14 +3327,17 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
     })
 }
 
-/// The tables an ALTER changes the definition of (its columns, options, key or name), as written: none for any other statement.
-fn altered(stmt: &Stmt) -> Vec<&str> {
+/// The tables an ALTER changes the definition of (its columns, options, key or name), as written, and those a CREATE OR
+/// REPLACE TABLE replaces (SQL's, held for its whole run; the REST door's at its last step, `Ddl::ReplaceTable`), so a
+/// replace never lands between a door's change's check and its statements (12-15 audit L9): none for any other statement.
+fn altered(stmt: &Stmt) -> Vec<String> {
     match stmt {
-        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![t.as_str()],
+        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![t.clone()],
+        Stmt::Create(c) if c.or_replace => vec![object(&c.name)],
         Stmt::Ddl(ds) => ds.iter().flat_map(|d| match d {
-            crate::ddl::Ddl::AlterColumn { table, .. } => vec![table.as_str()],
-            crate::ddl::Ddl::RenameTable { name, .. } => vec![name.as_str()],
-            crate::ddl::Ddl::Swap { name, with } => vec![name.as_str(), with.as_str()],
+            crate::ddl::Ddl::AlterColumn { table, .. } => vec![table.clone()],
+            crate::ddl::Ddl::RenameTable { name, .. } | crate::ddl::Ddl::ReplaceTable { name, .. } => vec![name.clone()],
+            crate::ddl::Ddl::Swap { name, with } => vec![name.clone(), with.clone()],
             _ => vec![],
         }).collect(),
         _ => vec![],
