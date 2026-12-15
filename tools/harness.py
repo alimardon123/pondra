@@ -56,6 +56,7 @@ import cover  # (tools/cover.py: what each section runs, for the impact map)
 
 BIN = os.environ.get("PONDRA_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/pondra"))
 A = None  # parsed args
+JSON = {"content-type": "application/json"}  # (a POST /sql of JSON: its statement and the values sent apart, `"params"`)
 
 
 def call(port, method, path, body=b"", timeout=30, headers=None):
@@ -26322,10 +26323,10 @@ def uuids():
     def q(s):
         return call(port, "POST", "/sql", s.encode(), timeout=120)
 
-    def err(s, path="/sql"):
+    def err(s, path="/sql", h=None):
         """(status, x-pondra-sqlstate, the whole body) of a POST; (200, None, '') when it went through."""
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
-        c.request("POST", path, s.encode(), {})
+        c.request("POST", path, s.encode(), h or {})
         r = c.getresponse()
         data = r.read().decode()
         c.close()
@@ -26438,8 +26439,17 @@ def uuids():
         pg_found = pg_rows(f"SELECT name FROM u WHERE id = '{u0.upper()}'")
         q(f"INSERT INTO u (id, name) VALUES ('{fresh()}', '{u0.upper()}')")  # (a name that looks like a uuid)
         text = [r["name"] for r in q(f"SELECT name FROM u WHERE name = '{u0.upper()}'")]
-        info["other spellings: sent (door: ok), read back, found by an upper-case literal (HTTP, Postgres), a text column"] = [sent, back, sorted(found), pg_found, text]
-        return all(sent.values()) and back == want and sorted(found) == ["sp-0", "sp-4"] and pg_found == [("sp-0",)] and text == [u0.upper()]
+        # (and a value sent apart, typed: `"params"`, by number or name, read as the same string written in is)
+        sent_apart = lambda sql, params: json.dumps({"sql": sql, "params": params})
+        apart = [r["name"] for r in call(port, "POST", "/sql", sent_apart("SELECT name FROM u WHERE id = $1 OR ref IN ($r)", {"1": u0.upper(), "r": "{" + ids["UPDATE"] + "}"}).encode(), timeout=60, headers=JSON)]
+        # (a key lookup, ahead of the front: its uuid key's value read as the key reads it, `serve::point`)
+        apart += [r["name"] for r in call(port, "POST", "/sql", sent_apart("SELECT name FROM u WHERE id = $1", {"1": "{" + u0.upper() + "}"}).encode(), timeout=60, headers=JSON)]
+        # ('nope' sent so finds no row, as 'nope' written there does: a value is read where the same string written there is)
+        apart_bad = [call(port, "POST", "/sql", sent_apart("SELECT name FROM u WHERE ref = $1", {"1": "nope"}).encode(), timeout=60, headers=JSON),
+                     q("SELECT name FROM u WHERE ref = 'nope'")]
+        info["other spellings: sent (door: ok), read back, found by an upper-case literal (HTTP, Postgres), a text column; "
+             "found by those sent as params over HTTP; rows of 'nope' as one and written in"] = [sent, back, sorted(found), pg_found, text, sorted(apart), apart_bad]
+        return all(sent.values()) and back == want and sorted(found) == ["sp-0", "sp-4"] and sorted(apart) == ["sp-0", "sp-0", "sp-4"] and pg_found == [("sp-0",)] and text == [u0.upper()] and apart_bad == [[], []]
 
     def accepted_everywhere():
         sent = {}
@@ -26689,7 +26699,8 @@ def uuids():
               "INSERT, INSERT … SELECT, UPDATE, POST /append, Postgres, pondra sql; POST /append refuses the other spellings too", refused_everywhere)
         check("every write door takes a canonical uuid and the rows read back with their ids and refs", accepted_everywhere)
         check("SQL reads upper case, braces and no hyphens as Postgres does: written canonical by every SQL door (INSERT, "
-              "INSERT … SELECT, UPDATE, Postgres, pondra sql), found by id = 'A0EE…' (HTTP, Postgres), text left alone", spelled_as_postgres)
+              "INSERT … SELECT, UPDATE, Postgres, pondra sql), found by id = 'A0EE…' (HTTP, Postgres) and by id = $1 sent so (HTTP's params; "
+              "'nope' finds no row, as written in), text left alone", spelled_as_postgres)
         check("COPY FROM STDIN reads them as Postgres's does ('nope' refused 22P02); CREATE TABLE … AS SELECT keeps its uuid columns "
               "(psycopg gets uuid.UUID, 'nope' refused, SHOW CREATE says UUID)", copy_and_ctas)
         check("casts: upper case normalizes; CAST('nope') is 22P02; TRY_CAST('nope') is NULL", casts)
@@ -27177,10 +27188,10 @@ def jsons():
     def q(s, h=None):
         return call(port, "POST", "/sql", s.encode(), timeout=120, headers=h or {})
 
-    def err(s, path="/sql"):
+    def err(s, path="/sql", h=None):
         """(status, x-pondra-sqlstate, the body) of a POST; (200, None, '') when it went through."""
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
-        c.request("POST", path, s.encode(), {})
+        c.request("POST", path, s.encode(), h or {})
         r = c.getresponse()
         data = r.read().decode()
         c.close()
@@ -27981,7 +27992,8 @@ def jsons():
     def jsonb_compared():
         """A string compared with a jsonb column is read as jsonb's text, over HTTP and the port: `=` and `IN` find the row whose
         jsonb is `{"a": 2, "b": 1}` for the strings written in another key order, `<>` finds none, and a DELETE of that document
-        leaves no row. A psycopg parameter (`%s`) of that string finds the row too."""
+        leaves no row. A psycopg parameter (`%s`) of that string finds the row too, and so does one sent apart over HTTP (`"params"`,
+        by number or name; `<>` finds none), which is refused 22P02 when it isn't JSON."""
         q("CREATE TABLE jc (id INT PRIMARY KEY, j JSONB)")
         WHERES = ["j = '{ \"a\" : 2, \"b\" : 1 }'", "j IN ('{\"a\":2,\"b\":1}', '[1]')", "j <> '{\"b\":1,\"a\":2}'"]
         DELETE = "DELETE FROM jc WHERE j = '{\"a\": 2,\"b\": 1}'"
@@ -27999,11 +28011,16 @@ def jsons():
                 param = conn.execute("SELECT count(*) FROM jc WHERE j = %s", ('{ "a" : 2, "b" : 1 }',)).fetchone()[0]
         except psycopg.Error as e:
             param = f"{e.sqlstate}: {str(e)[:200]}"
+        sent_apart = lambda sql, value: json.dumps({"sql": sql, "params": value})
+        doc = '{ "a" : 2, "b" : 1 }'
+        apart = [q(sent_apart(f"SELECT count(*) AS n FROM jc WHERE {w}", value), JSON)[0]["n"]
+                 for w, value in [("j = $1", {"1": doc}), ("j IN ($doc, '[1]')", {"doc": doc}), ("j <> $1", {"1": doc})]]
+        apart_bad = err(sent_apart("SELECT count(*) AS n FROM jc WHERE j = $1", {"1": "{nope"}), h=JSON)[:2]
         q("DROP TABLE jc")
         info["j = '{ \"a\" : 2, \"b\" : 1 }', IN and <> counts: over HTTP, then the port; rows left after the DELETE: over HTTP, then the "
-             "port; the writes' SQLSTATEs (None: went in); WHERE j = %s with that string as a psycopg parameter"] = [
-            http, port, http_left, port_left, writes, param]
-        return http == port == [1, 1, 0] and http_left == port_left == 0 and writes == [None, None, None] and param == 1
+             "port; the writes' SQLSTATEs (None: went in); WHERE j = %s with that string as a psycopg parameter; the =, IN and <> counts "
+             "with it sent as HTTP's params; '{nope' sent so (status, sqlstate)"] = [http, port, http_left, port_left, writes, param, apart, apart_bad]
+        return http == port == apart == [1, 1, 0] and http_left == port_left == 0 and writes == [None, None, None] and param == 1 and apart_bad[1] == "22P02"
 
     def jsonb_gate():
         """A string compared with a jsonb column is read as jsonb's text wherever the comparison is: a WHERE, a join's ON, a CASE,

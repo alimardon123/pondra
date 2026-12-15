@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"] # (counted, the program is slower: more parts than CI's five)
+        shard: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"] # (counted, the program is slower: more parts than CI's six)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:

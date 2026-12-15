@@ -27,6 +27,7 @@ use crate::answer::Answer;
 use crate::store::{json, Lake};
 use crate::write::Stmt;
 use crate::text::{ident, is_json_type, object};
+use crate::pg_trace::placeholder;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Field};
@@ -961,7 +962,9 @@ pub fn arrow_params(row: &RecordBatch, at: usize) -> Result<HashMap<String, Valu
 /// text: an operand of a comparison, a BETWEEN, an IN list or a LIKE with no ESCAPE (the front reads that one's pattern,
 /// `friendly::like_escape`), in parentheses or not. Never one in a select list (text binding names its column as written,
 /// `named_as_written`, and the planner types its comparisons: `column_sql::Compared`), a GROUP BY or an ORDER BY
-/// (matched to the select list as written). False with none, or for a text that doesn't parse.
+/// (matched to the select list as written). Such an operand may be the placeholder read as a uuid or jsonb column reads a
+/// string (`pg_trace::read_placeholder`: the front wraps one compared with such a column), whose function reads a value
+/// either way as text. False with none, or for a text that doesn't parse.
 pub fn binds_typed(sql: &str) -> bool {
     let Ok(stmts) = crate::parsed::pondra(sql) else { return false };
     let mut placed = Placed { all: 0, operands: 0 };
@@ -1000,17 +1003,8 @@ impl ast::Visitor for Placed {
             Expr::Like { expr, pattern, escape_char: None, any: false, .. } | Expr::ILike { expr, pattern, escape_char: None, any: false, .. } => vec![&**expr, &**pattern],
             _ => vec![],
         };
-        self.operands += operands.into_iter().filter(|o| placeholder(o)).count();
+        self.operands += operands.into_iter().filter(|o| placeholder(o) || crate::pg_trace::read_placeholder(o)).count();
         ControlFlow::Continue(())
-    }
-}
-
-/// Is `e` a placeholder, in parentheses or not?
-fn placeholder(e: &Expr) -> bool {
-    match e {
-        Expr::Nested(e) => placeholder(e),
-        Expr::Value(v) => matches!(v.value, ast::Value::Placeholder(_)),
-        _ => false,
     }
 }
 
@@ -2191,6 +2185,7 @@ mod tests {
             "SELECT * FROM t WHERE a = $a AND $b < b AND c BETWEEN $c AND ($d)",
             "SELECT * FROM t WHERE a IN ($1, $2) OR s NOT ILIKE $p",
             "SELECT count(*) FROM t JOIN u ON t.k = u.k AND u.x <> $x GROUP BY t.k HAVING count(*) >= $n",
+            "SELECT * FROM t WHERE id = pondra_uuid(CAST($1 AS TEXT)) AND doc IN (pondra_jsonb(CAST(($d) AS TEXT)), $2)",
         ] {
             assert!(binds_typed(sql), "{sql}");
         }
@@ -2205,6 +2200,9 @@ mod tests {
             "SELECT a = 1 FROM t GROUP BY a = $a",
             "SELECT * FROM t WHERE a IN (SELECT $a)",
             "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a = $a)",
+            "SELECT * FROM t WHERE id = pondra_uuid(CAST($1 AS TEXT), true)",
+            "SELECT * FROM t WHERE id = upper($1)",
+            "SELECT pondra_uuid($1) FROM t",
         ] {
             assert!(!binds_typed(sql), "{sql}");
         }

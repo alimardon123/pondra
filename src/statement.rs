@@ -281,7 +281,11 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
             return Ok(Some(Ran::Plain(answer)));
         }
     }
-    let Some(one) = (match front_of(app, &sent, !params.is_empty(), &who.scope).await {
+    // (a placeholder compared with a uuid or a jsonb is read where its value would be read were it written there: a uuid
+    // spelled otherwise, JSON jsonb writes otherwise, `pg_casts::reads_value`; only then is the front's pass run for one)
+    use datafusion::scalar::ScalarValue as S;
+    let read = params.iter().any(|(_, v)| matches!(v, S::Utf8(Some(t)) | S::LargeUtf8(Some(t)) | S::Utf8View(Some(t)) if crate::pg_casts::reads_value(t)));
+    let Some(one) = (match crate::pg_casts::PLACED_READ.scope(read, front_of(app, &sent, !params.is_empty(), &who.scope)).await {
         Err(_) if !params.is_empty() => None, // (said by the script runner, as it says it of the text bound)
         one => one?,
     }) else {
