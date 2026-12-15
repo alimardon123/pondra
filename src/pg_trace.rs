@@ -1211,8 +1211,10 @@ pub(crate) fn placeholder(e: &Expr) -> bool {
 const READS: [&str; 2] = ["pondra_uuid", "pondra_jsonb"];
 
 /// `e`, a placeholder compared with a column of type `ty` (a uuid or a jsonb), read as that column reads a string:
-/// `pondra_uuid(CAST($1 AS TEXT))`, `pondra_jsonb(CAST($1 AS TEXT))`. The value bound to it is text first, so a number or a
-/// boolean sent for a jsonb reads as its JSON (`doc = $1` with 5 finds `5`), and one sent for a uuid is refused 22P02.
+/// `pondra_uuid(CAST($1 AS TEXT))`, `pondra_jsonb(CAST($1 AS TEXT))`. The value bound to it is text first, so where a
+/// statement's values open the wrap (`pg_casts::placed_read`: one of them a string read so), a number or a boolean sent
+/// beside it for a jsonb reads as its JSON (`doc = $2` with 5 finds `5`); a statement whose values are all numbers is left
+/// as it was, as main's is.
 fn read_as(e: Expr, ty: &Ty) -> Expr {
     let text = Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(e), data_type: ast::DataType::Text, array: false, format: None };
     call(READS[if *ty == Ty::Uuid { 0 } else { 1 }], vec![text])
