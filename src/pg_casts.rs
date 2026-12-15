@@ -380,7 +380,18 @@ pub fn names_a_type(sql: &str) -> bool {
     if compared {
         return true;
     }
-    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\(|'(\{?[0-9a-fA-F]{8}-?(?:[0-9a-fA-F]{4}-?){3}[0-9a-fA-F]{12}\}?)'"#).expect("a regex"));
+    // (`'A0EE…'`: a uuid's text written otherwise than as `uuid` writes it, read as a uuid where one is compared with it or
+    // written into one. Each quote's text is looked at by its length first: a bulk INSERT's ids, hundreds of them written as
+    // `uuid` writes them, cost a regex's captures each)
+    let odd_uuid = sql.match_indices('\'').any(|(at, _)| {
+        let rest = &sql.as_bytes()[at + 1..];
+        let Some(len) = rest.iter().take(39).position(|&b| b == b'\'') else { return false };
+        (32..=38).contains(&len) && uuid_shaped(&rest[..len]) && std::str::from_utf8(&rest[..len]).is_ok_and(|text| !is_uuid(text))
+    });
+    if odd_uuid {
+        return true;
+    }
+    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\("#).expect("a regex"));
     const BUILT_IN: &[&str] = &["int", "integer", "bigint", "smallint", "tinyint", "int2", "int4", "int8", "hugeint", "ubigint", "uinteger", "usmallint", "utinyint", "float", "float4",
         "float8", "real", "double", "decimal", "numeric", "dec", "text", "varchar", "char", "character", "string", "bpchar", "bool", "boolean", "date", "time", "timestamp", "timestamptz",
         "datetime", "interval", "json", "jsonb", "uuid", "bytea", "blob", "binary", "varbinary", "bytes", "regclass", "regtype", "regproc", "regnamespace", "oid", "name", "variant", "bit"];
@@ -391,12 +402,28 @@ pub fn names_a_type(sql: &str) -> bool {
     let mut casts: Option<CastAses> = None;
     let mut a_type = |c: &regex::Captures| c.get(0).is_some_and(|m| m.as_str().starts_with("::") || (*calls.get_or_init(|| CAST_CALL.is_match(sql)) && casts.get_or_insert_with(|| CastAses::of(sql)).as_at(m.start())));
     NAMED.captures_iter(sql).any(|c| match (c.get(1), c.get(2)) {
-        _ if c.get(3).is_some() => c.get(3).is_some_and(|s| !is_uuid(s.as_str())), // (`'A0EE…'`: read as a uuid where one is compared with it or written into one)
         (None, _) => true, // (enum_range(…), pg_typeof(…))
         (Some(_), Some(_)) => a_type(&c),
         // (a built-in type's name is looked at first: `CAST(x AS VARCHAR)` asks nothing more; uuid, json and jsonb are written as text)
         (Some(n), None) => (["uuid", "json", "jsonb"].iter().any(|t| n.as_str().eq_ignore_ascii_case(t)) || !BUILT_IN.contains(&n.as_str().to_lowercase().as_str())) && a_type(&c),
     })
+}
+
+/// Is `t` a uuid's text in one of the shapes `uuid_of` reads: 32 hex digits in groups of 8, 4, 4, 4 and 12, a `-` after any
+/// of the first four, in braces or not (`{a0ee…}`, `A0EEBC999C0B…`)?
+fn uuid_shaped(t: &[u8]) -> bool {
+    let mut i = usize::from(t.first() == Some(&b'{'));
+    for (n, dash) in [(8, true), (4, true), (4, true), (4, true), (12, false)] {
+        if t.len() < i + n || !t[i..i + n].iter().all(u8::is_ascii_hexdigit) {
+            return false;
+        }
+        i += n;
+        if dash && t.get(i) == Some(&b'-') {
+            i += 1;
+        }
+    }
+    i += usize::from(t.get(i) == Some(&b'}'));
+    i == t.len()
 }
 
 /// Whether each `AS` of a text, asked in the order they come, is a cast's (`CAST(x AS t)`, `TRY_CAST`, `SAFE_CAST`): the
@@ -464,6 +491,21 @@ mod tests {
             assert_eq!(uuid_spelled(s), uuid_of(s).ok(), "{s}");
         }
         assert_eq!(uuid_spelled("A0EEBC999C0B4EF8BB6D6BB9BD380A11").as_deref(), Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"));
+    }
+
+    /// A uuid's text written otherwise than as `uuid` writes it is read, in any shape `uuid_of` takes; one written as `uuid`
+    /// writes it, or a text of another length, is not: a VALUES of hundreds of ids asks nothing more.
+    #[test]
+    fn a_uuid_written_otherwise_is_read_and_one_written_as_uuid_writes_it_is_not() {
+        for s in ["A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", "a0eebc999c0b4ef8bb6d6bb9bd380a11", "{a0eebc999c0b4ef8bb6d6bb9bd380a11}", "a0eebc99-9c0b4ef8-bb6d6bb9bd380a11"] {
+            assert!(uuid_shaped(s.as_bytes()) && names_a_type(&format!("INSERT INTO t VALUES (1, '{s}')")), "{s}");
+        }
+        for s in ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11x", "g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11", ""] {
+            assert!(!uuid_shaped(s.as_bytes()), "{s}");
+        }
+        let ids: Vec<String> = (0..500).map(|i| format!("({i}, 'a0eebc99-9c0b-4ef8-bb6d-{i:012}', 'some words')")).collect();
+        assert!(!names_a_type(&format!("INSERT INTO t VALUES {}", ids.join(", "))), "ids as uuid writes them");
+        assert!(names_a_type(&format!("INSERT INTO t VALUES {}, (9, 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', 'x')", ids.join(", "))), "and one written otherwise, last");
     }
 
     #[test]

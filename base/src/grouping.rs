@@ -302,6 +302,9 @@ const IS: u8 = 40;
 /// Whether the text has `IS [NOT] DISTINCT FROM`, in any case and with any space between: only such text is parsed for
 /// it. (`SELECT DISTINCT * FROM t` has a DISTINCT before a FROM too, and isn't: 11-10 audit L8.)
 fn distinct_from(sql: &str) -> bool {
+    if !crate::text::contains_ci(sql, "distinct") {
+        return false; // (one automaton's read of a long text: its words walked only when one is DISTINCT)
+    }
     // (how far into `IS [NOT] DISTINCT FROM` the words so far reach: 1 after IS, 2 after NOT, 3 after DISTINCT)
     let mut reached = 0;
     sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).any(|w| {

@@ -176,7 +176,10 @@ pub fn refusal(sql: &str) -> Option<String> {
 /// and `CREATE TABLE … USING x` (`head` is the statement's first word). Read from the tokens, so a string or a join's
 /// `USING (id)` is not one. A statement that spells none, the common case, is not tokenised.
 fn type_kept(sql: &str, head: &str) -> Option<String> {
-    let typed = crate::text::contains_any_ci(sql, &["vec", "tensor"]); // (halfvec, sparsevec, tensor)
+    // (a kept type's name as a whole word: a long text's `vector` or `halfvecs` (a bulk INSERT's strings) is none, and isn't
+    // tokenised for it)
+    let names: Vec<&str> = TYPES.iter().map(|t| t.name).collect();
+    let typed = crate::text::has_word_ci(sql, &names);
     let using = head == "create" && contains_ci(sql, "using");
     if !typed && !using {
         return None;
@@ -425,13 +428,15 @@ pub(crate) fn spark_function(name: &str, spark_built: bool) -> Option<String> {
     (!spark_built && listed).then(|| format!("function {name} is Spark SQL's, which this lean build leaves out (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD))
 }
 
-/// The front's pass of this module (`passes.rs`): `refused`, triggered by a refused entry's first word, a pipeline's
-/// part, a kept type's name, or a kept function's (a lock's `advisory`, `pg_notify`).
+/// The front's pass of this module (`passes.rs`): `refused`, triggered by a refused entry's first word or a pipeline's part
+/// where a statement may begin (`^`: `refusal` reads them as its first word, `head`), a kept type's name, or a kept
+/// function's (a lock's `advisory`, `pg_notify`). (12-15: a bulk upsert's strings say `step` some 230 times, and each
+/// statement was read for a refusal it couldn't be.)
 pub(crate) fn pass() -> crate::passes::Pass {
     let mut heads: Vec<&'static str> = REFUSED.iter().map(|e| e.words[0]).collect();
     (heads.sort_unstable(), heads.dedup());
-    let heads = heads.into_iter().map(|h| -> &'static str { Box::leak(h.to_lowercase().into_boxed_str()) });
-    let words = heads.chain(["step", "parallel", "wait"]).chain(TYPES.iter().map(|t| t.name)).collect();
+    let heads = heads.into_iter().map(str::to_lowercase).chain(["step", "parallel", "wait"].map(String::from));
+    let words = heads.map(|h| -> &'static str { Box::leak(format!("^{h}").into_boxed_str()) }).chain(TYPES.iter().map(|t| t.name)).collect();
     let marks = ["advisory", "pg_notify"].into_iter().chain(FUNCTIONS.iter().map(|f| f.name)).map(|m| -> &'static [&'static str] { Box::leak(Box::new([m])) }).collect();
     crate::passes::Pass { name: "kept.refused", order: 10, words, marks, run: crate::passes::Run::Refuse(refused) }
 }
