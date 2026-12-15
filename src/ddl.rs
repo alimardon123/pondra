@@ -4844,14 +4844,14 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal) -> Result
     let producers = crate::views::producers(job);
     let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(job)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     let mut tables: Vec<String> = view_tables(name, &view);
-    tables.insert(1 + usize::from(kept.is_some()), crate::sys::deleted(name));
+    tables.insert(1 + usize::from(kept.is_some()), crate::sys::deleted(name)); // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
     // (the lasting ids a kept copy keeps for UNDROP: the view's entry's, and its table's, read below)
     let mut ids: Vec<(String, String)> = vec![];
     if keep {
         if let Some(id) = lake.cat.get::<serde_json::Value>(&crate::views::view_key(name)).await?.as_ref().and_then(|v| v.get(crate::store::OBJECT_ID)).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             ids.push((crate::views::view_key(name), id.to_string()));
         }
-    } // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
+    }
     let mut copies = vec![];
     for table in &tables {
         if let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? {
