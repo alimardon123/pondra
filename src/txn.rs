@@ -1000,7 +1000,7 @@ pub(crate) async fn replaced_since(lake: &Lake, table: &str, meta: &TableMeta, r
 const IN_KEYS: usize = 10_000;
 
 /// `held_rows` of a one-column key, as one filter on it (`KeysIn`), which the keyed table's fold takes to every scan
-/// (`query::newest_of`), so only the keys' rows are folded: a join folds the whole table first (1,000 keys of 100,000 rows:
+/// (`query::newest_frame`), so only the keys' rows are folded: a join folds the whole table first (1,000 keys of 100,000 rows:
 /// about 10 ms, where the join takes 30).
 async fn held_rows_in(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
@@ -3380,9 +3380,19 @@ impl Commit {
     /// with nothing written, when it carries a field this release doesn't know (`deny_unknown_fields`, here and in its parts), as
     /// from a node of a newer release in a rolling upgrade, which moves the leader last (ADR-039). A leader from 12-04 until
     /// this one dropped such a field unread and committed the rest (12-14 audit H1): the lake's format keeps those away from
-    /// what they'd drop (`format::OWN_TXNS`).
+    /// what they'd drop (`format::OWN_TXNS`). A part shared with the catalog (an index's entry, a check's counts) can't deny a
+    /// field it doesn't know, as an entry a newer node wrote must still read: so the commit as read is written again, and a
+    /// field it carried with a value, at any depth, that this release didn't keep refuses it the same way (12-15 audit L5).
     pub fn sent(body: &[u8]) -> Result<Commit> {
-        serde_json::from_slice(body).map_err(|e| anyhow::anyhow!("this leader can't read the commit it was sent ({e}), as from a node of a newer release: nothing was written; try again once the leader runs that release"))
+        let refused = |e: &dyn std::fmt::Display| anyhow::anyhow!("this leader can't read the commit it was sent ({e}), as from a node of a newer release: nothing was written; try again once the leader runs that release");
+        let got: Value = serde_json::from_slice(body).map_err(|e| refused(&e))?;
+        let commit = Commit::deserialize(&got).map_err(|e| refused(&e))?;
+        let mut lost = vec![];
+        unread(&got, &serde_json::to_value(&commit)?, "", &mut lost);
+        match lost.is_empty() {
+            true => Ok(commit),
+            false => Err(refused(&lost.iter().map(|at| format!("unknown field `{at}`")).collect::<Vec<_>>().join(", "))),
+        }
     }
 
     /// The rows of the tables its CREATE TABLEs made under hidden names (`Renamed::made`) that it wrote (T9), taken out of this
@@ -4344,6 +4354,34 @@ pub(crate) async fn lookup_row(lake: &Lake, p: &crate::serve::Point, key: &[Stri
     })
 }
 
+/// The places in `got` (a commit as it was sent, `Commit::sent`) that `again` (the commit as this release read it, written
+/// again) lacks: each a field holding a value other than its type's empty one (null, false, 0, "", [], {}), which this
+/// release would drop unread. A field sent empty says what a release that doesn't know it assumes, so it is none.
+fn unread(got: &Value, again: &Value, at: &str, lost: &mut Vec<String>) {
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::Bool(b) => !b,
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+    };
+    match (got, again) {
+        (Value::Object(g), Value::Object(a)) => {
+            for (k, v) in g {
+                let here = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+                match a.get(k) {
+                    Some(w) => unread(v, w, &here, lost),
+                    None if !empty(v) => lost.push(here),
+                    None => {}
+                }
+            }
+        }
+        (Value::Array(g), Value::Array(a)) => g.iter().zip(a).enumerate().for_each(|(i, (v, w))| unread(v, w, &format!("{at}[{i}]"), lost)),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4386,6 +4424,26 @@ mod tests {
         }
         let own = Commit::sent(br#"{"id": "a", "tables": [], "own": [{"table": "t", "job": "j", "from": "f", "to": "g"}]}"#)?;
         assert_eq!(own.own[0].to, "g", "what it knows it reads");
+        // (a part the catalog shares, which reads past a field it doesn't know, as an entry must: an index's, a check's counts;
+        // 12-15 audit L5)
+        let deeper = [
+            (r#"{"id": "a", "tables": [], "indexes": [{"name": "i", "index": {"table": "t", "keys": [{"expr": "x", "later": "y"}]}}]}"#, "indexes[0].index.keys[0].later"),
+            (r#"{"id": "a", "tables": [], "indexes": [{"name": "i", "index": {"table": "t", "keys": [], "later": 2}}]}"#, "indexes[0].index.later"),
+            (r#"{"id": "a", "tables": [], "found": {"t": [{"counts": [], "later": [1]}]}}"#, "found.t[0].later"),
+        ];
+        for (sent, field) in deeper {
+            let e = Commit::sent(sent.as_bytes()).err().unwrap_or_else(|| panic!("taken: {sent}"));
+            assert!(format!("{e:#}").contains(&format!("unknown field `{field}`")) && format!("{e:#}").contains("nothing was written"), "{e:#}");
+        }
+        // (one sent empty says what a release that doesn't know it assumes: taken)
+        Commit::sent(br#"{"id": "a", "tables": [], "indexes": [{"name": "i", "index": {"table": "t", "keys": [], "later": false, "more": null, "none": []}}]}"#)?;
+        // (a commit this release writes, every part's fields set, reads back whole: nothing it writes is taken for a newer field)
+        let whole = r#"{"id": "a", "job": "j", "tables": [["t", "s", "u"]], "placed": {"t": [1, 2]}, "named": {"t": [["a", "b"]]}, "met": {"t": ["e1"]},
+            "made": [["m", "{}"]], "indexes": [{"name": "i", "index": {"table": "t", "keys": [{"expr": "x", "rest": "DESC"}], "using": "btree", "include": ["y"], "predicate": "x > 1", "with": ["fillfactor=70"]}}],
+            "own": [{"table": "t", "job": "j", "from": "f", "to": "g"}]}"#;
+        let read: Commit = serde_json::from_str(whole)?;
+        let again = Commit::sent(&serde_json::to_vec(&read)?)?;
+        assert_eq!(serde_json::to_value(&again)?, serde_json::to_value(&read)?);
         Ok(())
     }
 

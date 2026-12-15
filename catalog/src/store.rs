@@ -3612,6 +3612,10 @@ tokio::task_local! {
     pub static DRY: Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 }
 
+/// A change to one record's value (`Catalog::write_with`): given the value there (None: no record) it gives the new one,
+/// or None to leave it. Run in the catalog's write order, so it changes the value as every write before it left it.
+pub type Change<'a> = Box<dyn FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>> + Send + 'a>;
+
 /// The catalog is a key-value store inside the lake (`kv`: SlateDB on a node).
 /// One process holds the writer (the store fences out any other); any number can read.
 pub struct Catalog {
@@ -5133,18 +5137,47 @@ impl Catalog {
     /// writes commit in the order they were made, so a caller can make the next write without
     /// waiting (pipelined commits: one round trip no longer blocks the next).
     pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<oneshot::Receiver<()>> {
-        if DRY.try_with(|kept| kept.lock().unwrap().extend(puts.iter().cloned())).is_ok() {
+        match self.write_with(puts, deletes, vec![]).await? {
+            Some(done) => Ok(done),
+            None => bail!("a write with no changes is always ordered"), // (`write_with` gives None only when changes made nothing)
+        }
+    }
+
+    /// `write`, with keyed changes as well (`Change`): each gives its record's value as the write order has it by then (a write
+    /// still in flight included), and its put is made in this write. None when there were changes, and none of them nor any put
+    /// or delete made anything: nothing is ordered then, and no commit number is taken.
+    pub async fn write_with<'a>(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String], changes: Vec<(String, Change<'a>)>) -> Result<Option<oneshot::Receiver<()>>> {
+        let keyed = !changes.is_empty();
+        if let Some(dry) = DRY.try_with(|kept| kept.clone()).ok() {
+            // (made nothing, on any node: `DRY`. A change reads its record as a node reads it: `get_raw`, not the store's copy)
+            let mut made: Vec<(String, Vec<u8>)> = vec![];
+            let mut left: HashMap<String, Option<Bytes>> = HashMap::new(); // (the values the changes left, for a later change of a key)
+            for (key, change) in changes {
+                let old = match left.get(&key) {
+                    Some(v) => v.clone(),
+                    None => self.get_raw(&key).await?,
+                };
+                if let Some(v) = change(old.as_deref())? {
+                    left.insert(key.clone(), Some(Bytes::copy_from_slice(&v)));
+                    made.push((key, v));
+                }
+            }
+            if keyed && puts.is_empty() && deletes.is_empty() && made.is_empty() {
+                return Ok(None);
+            }
+            dry.lock().unwrap().extend(puts.into_iter().chain(made));
             let (done, said) = oneshot::channel();
-            let _ = done.send(()); // (made nothing, on any node: `DRY`)
-            return Ok(said);
+            let _ = done.send(());
+            return Ok(Some(said));
         }
         let (true, Some(writes)) = (self.kv.is_writer(), &self.writes) else { bail!("read-only node") };
         crate::metrics::add(&self.metrics.catalog_writes, (puts.len() + deletes.len()) as u64); // (records put or deleted)
-        if self.frozen.load(Relaxed) && !crate::frozen::may_write(puts.iter().map(|(k, _)| k).chain(deletes)) {
+        if self.frozen.load(Relaxed) && !crate::frozen::may_write(puts.iter().map(|(k, _)| k).chain(changes.iter().map(|(k, _)| k)).chain(deletes)) {
             return Err(crate::frozen::refused(None)); // (whatever door a write came through: ADR-070)
         }
         let t0 = Instant::now();
-        let format = match puts.iter().any(|(k, _)| k.starts_with("t/")) {
+        let table = puts.iter().any(|(k, _)| k.starts_with("t/")) || changes.iter().any(|(k, _)| k.starts_with("t/"));
+        let format = match table {
             true => crate::format::of(self).await?.format,
             false => 0, // (no table's entry: neither its shape nor its stamps)
         };
@@ -5155,6 +5188,23 @@ impl Catalog {
         let mut t1 = self.stage("order", t0);
         let mut olds = Olds::new(); // (each old value this write reads, read once, in the write order)
         let mut carried = Carried::default(); // (the ids its entries carry, read if one needs them)
+        let mut left: HashMap<String, Option<Bytes>> = HashMap::new(); // (the values the changes below left: `olds` keeps each one's value before this write, for `stamped`)
+        for (key, change) in changes {
+            let old = match left.get(&key) {
+                Some(v) => v.clone(),
+                None => self.old(&mut olds, &key).await?,
+            };
+            let Some(v) = change(old.as_deref())? else { continue };
+            for (k, v) in listed(vec![(key, v)], format) {
+                let v = Bytes::from(v);
+                left.insert(k.clone(), Some(v.clone()));
+                puts.push((k, v));
+                crate::metrics::add(&self.metrics.catalog_writes, 1); // (a change that writes counts as a record put)
+            }
+        }
+        if keyed && puts.is_empty() && deletes.is_empty() {
+            return Ok(None); // (nothing to write: nothing ordered, so no commit number is taken)
+        }
         let stamps = format >= crate::format::STAMPS;
         if stamps {
             self.stamped(&mut puts, *id, format >= crate::format::TOLD, &mut olds, &mut carried).await?;
@@ -5164,7 +5214,25 @@ impl Catalog {
         if self.kept.load(Relaxed) {
             self.hooked(&mut puts, &mut deletes, &mut olds).await?; // (in the write order: each entry's old value is the one this replaces)
         }
-        self.ordered(&mut id, writes, puts, deletes, t1).await
+        self.ordered(&mut id, writes, puts, deletes, t1).await.map(Some)
+    }
+
+    /// One record changed in the write order (`write_with`): `change` gives the record's new value from the one there, or None
+    /// to leave it. True when it wrote. (Boxed where it is made, as `commit` is, step 16.)
+    pub fn amend<'a>(&'a self, key: &'a str, change: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>> + Send + 'a) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(self.amend_body(key, change))
+    }
+
+    /// `amend`'s body, as its box polls it.
+    async fn amend_body<'a>(&'a self, key: &'a str, change: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>> + Send + 'a) -> Result<bool> {
+        let change: Change<'a> = Box::new(change);
+        match self.write_with(vec![], &[], vec![(key.to_string(), change)]).await? {
+            Some(done) => {
+                done.await?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// `key`'s value before this write (`Olds`), read from the store the first time this write asks: the memtable's, a write
@@ -5910,6 +5978,80 @@ pub(crate) mod tests {
         assert_eq!(cat.counted(members(1)), members(1), "replicated: every live follower is listed");
         cat.replicas = 1;
         assert_eq!(cat.need(), 0);
+        Ok(())
+    }
+
+    /// A lake in memory that writes, for the keyed changes' tests (`write_with`): opened, so its commits run and a write's
+    /// receiver fires once it is durable.
+    async fn in_memory_writer() -> Result<Arc<Lake>> {
+        Lake::open(&format!("memory://amend-{}", uuid::Uuid::new_v4().simple()), true, false, NodeState::unhosted()).await
+    }
+
+    /// `amend` reads a write still in flight: the value the write order holds, not the one committed before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn amend_reads_a_write_still_in_flight() -> Result<()> {
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
+        let _in_flight = cat.write(vec![("x/a".into(), b"1".to_vec())], &[]).await?; // (not awaited)
+        assert!(cat.amend("x/a", |old| {
+            assert_eq!(old, Some(&b"1"[..]), "the write still in flight");
+            Ok(Some(b"2".to_vec()))
+        }).await?);
+        assert_eq!(cat.get_raw("x/a").await?.as_deref(), Some(&b"2"[..]));
+        Ok(())
+    }
+
+    /// A change giving None writes nothing: no id is taken in the write order, and the record is as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_giving_none_writes_nothing() -> Result<()> {
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
+        cat.write(vec![("x/a".into(), b"1".to_vec())], &[]).await?.await?;
+        let order = *cat.order.lock().await;
+        assert!(!cat.amend("x/a", |_| Ok(None)).await?);
+        assert_eq!(*cat.order.lock().await, order, "no id taken");
+        assert_eq!(cat.get_raw("x/a").await?.as_deref(), Some(&b"1"[..]));
+        Ok(())
+    }
+
+    /// With no record, a change gets None, and it can make one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_no_record_a_change_gets_none_and_can_make_one() -> Result<()> {
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
+        assert!(!cat.amend("x/none", |old| {
+            assert!(old.is_none(), "no record");
+            Ok(None)
+        }).await?);
+        assert!(cat.amend("x/new", |old| {
+            assert!(old.is_none(), "no record");
+            Ok(Some(b"new".to_vec()))
+        }).await?);
+        assert_eq!(cat.get_raw("x/new").await?.as_deref(), Some(&b"new"[..]));
+        Ok(())
+    }
+
+    /// Two changes of different fields of one JSON record, made at once, keep both fields.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_changes_of_one_record_keep_both_fields() -> Result<()> {
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
+        cat.write(vec![("x/j".into(), br#"{"a":1,"b":1}"#.to_vec())], &[]).await?.await?;
+        let (one, two) = tokio::join!(
+            cat.amend("x/j", |old| {
+                let mut v: serde_json::Value = serde_json::from_slice(old.unwrap_or_default())?;
+                v["a"] = serde_json::json!(2);
+                Ok(Some(json(&v)))
+            }),
+            cat.amend("x/j", |old| {
+                let mut v: serde_json::Value = serde_json::from_slice(old.unwrap_or_default())?;
+                v["b"] = serde_json::json!(3);
+                Ok(Some(json(&v)))
+            }),
+        );
+        assert!(one? && two?);
+        let got: serde_json::Value = serde_json::from_slice(&cat.get_raw("x/j").await?.unwrap())?;
+        assert_eq!(got, serde_json::json!({"a": 2, "b": 3}));
         Ok(())
     }
 

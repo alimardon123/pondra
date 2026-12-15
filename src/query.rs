@@ -589,43 +589,63 @@ async fn upsert_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Table
 
 /// Each key's newest row, deleted ones left out (`live`), of an upsert table's `tail` (the log's rows, above every part:
 /// deduplicated itself, its delete markers still shadowing) and its `parts`, each holding one row per key, the newest
-/// first (`newest_of`): `upsert_view`'s read, and a keyed table's as of a commit (`past::keyed`). None with neither.
+/// first (`newest_frame`): `upsert_view`'s read, and a keyed table's as of a commit (`past::keyed`). None with neither.
 pub(crate) async fn newest_rows(lake: &Lake, meta: &TableMeta, tail: Option<DataFrame>, parts: Vec<DataFrame>) -> Result<Option<DataFrame>> {
-    let (mut names, aux) = (vec![], lake.session()); // (the parts live in their own context: SHOW TABLES lists only tables)
+    let mut all = vec![];
     if let Some(t) = tail {
+        let aux = lake.session(); // (the tail's SQL reads `__tail` in its own context: SHOW TABLES lists only tables)
         aux.register_table("__tail", t.into_view())?;
-        let newest = latest_sql(meta, "__tail", false, true); // (delete markers still shadow)
-        aux.register_table("__s0", aux.sql(&newest).await?.into_view())?;
-        names.push("__s0".to_string());
+        all.push(aux.sql(&latest_sql(meta, "__tail", false, true)).await?); // (delete markers still shadow)
     }
-    for (i, f) in parts.into_iter().enumerate() {
-        aux.register_table(format!("__f{i}").as_str(), f.into_view())?;
-        names.push(format!("__f{i}"));
-    }
-    if names.is_empty() {
+    all.extend(parts);
+    if all.is_empty() {
         return Ok(None);
     }
-    Ok(Some(aux.sql(&newest_of(meta, &names)).await?))
+    Ok(Some(newest_frame(meta, all)?))
 }
 
 /// The query `upsert_view` reads its parts with (`parts`: the newest first): each part's rows tagged with its place, less
 /// the rows whose key a newer part has. Which part is each key's newest is worked out once, from the keys of every part
 /// but the oldest, so k parts make 2k - 1 scans and one join, not k(k+1)/2 scans and k - 1 joins (P1's upserts planned
 /// the merge for a fifth of their CPU: l1-wip/upsert-cost-1130.md). A filter on the key reaches every scan, through the
-/// join and the grouping.
-fn newest_of(meta: &TableMeta, parts: &[String]) -> String {
-    let q = |c: &str| format!("\"{c}\"");
-    let cols = |p: &str| meta.columns().map(|(c, _)| format!("{p}{}", q(c))).collect::<Vec<_>>().join(", ");
-    let [only] = parts else {
-        let keys = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
-        let on = meta.key.iter().map(|k| format!("s.{} = n.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
-        let place = q("__part");
-        let tagged = |what: &str, parts: &[String]| parts.iter().enumerate().map(|(i, p)| format!("SELECT {what}, {i} AS {place} FROM \"{p}\"")).collect::<Vec<_>>().join(" UNION ALL ");
-        let rows = tagged(&cols(""), parts);
-        let newest = format!("SELECT {keys}, min({place}) AS {place} FROM ({}) GROUP BY {keys}", tagged(&keys, &parts[..parts.len() - 1]));
-        return format!("SELECT {} FROM (SELECT {} FROM ({rows}) s LEFT ANTI JOIN ({newest}) n ON {on} AND n.{place} < s.{place}){}", cols(""), cols("s."), live(meta));
+/// join and the grouping. Built with DataFusion's frames, so a read plans no SQL text (12-14 upsert profile: planning it
+/// was 7% of a keyed upsert).
+fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
+    use datafusion::common::{Column, JoinType, TableReference};
+    use datafusion::functions_aggregate::expr_fn::min;
+    let cols = || meta.columns().map(|(c, _)| ident(c)).collect::<Vec<Expr>>();
+    let n = parts.len();
+    if n == 1 {
+        let only = parts.into_iter().next().expect("one part").select(cols())?;
+        return live_frame(meta, only);
+    }
+    const PLACE: &str = "__part";
+    let tagged = |what: &dyn Fn() -> Vec<Expr>, parts: &[DataFrame]| -> Result<DataFrame> {
+        let mut all = parts.iter().enumerate().map(|(i, p)| p.clone().select(what().into_iter().chain([lit(i as i64).alias(PLACE)]).collect::<Vec<_>>()));
+        let first = all.next().expect("a part")?;
+        all.try_fold(first, |a, b| Ok(a.union(b?)?))
     };
-    format!("SELECT {} FROM \"{only}\"{}", cols(""), live(meta))
+    let keys = || meta.key.iter().map(|k| ident(k)).collect::<Vec<Expr>>();
+    let of = |t: &str, c: &str| Expr::Column(Column::new(Some(TableReference::bare(t)), c));
+    let rows = tagged(&cols, &parts)?.alias("s")?;
+    let least = min(ident(PLACE));
+    let named = Expr::Column(Column::from_name(least.schema_name().to_string())).alias(PLACE);
+    let newest = tagged(&keys, &parts[..n - 1])?.aggregate(keys(), vec![least])?.select(keys().into_iter().chain([named]).collect::<Vec<_>>())?.alias("n")?;
+    let on: Vec<Expr> = meta.key.iter().map(|k| of("s", k).eq(of("n", k))).chain([of("n", PLACE).lt(of("s", PLACE))]).collect();
+    let kept = rows.join_on(newest, JoinType::LeftAnti, on)?.select(meta.columns().map(|(c, _)| of("s", c)).collect::<Vec<_>>())?;
+    live_frame(meta, kept)
+}
+
+/// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition).
+fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
+    let w = live(meta);
+    match w.strip_prefix(" WHERE ") {
+        None => Ok(df),
+        Some(cond) => {
+            let e = df.parse_sql_expr(cond)?;
+            Ok(df.filter(e)?)
+        }
+    }
 }
 
 /// A table's reads under the names SQL knows its columns by (ADR-022): renamed columns aliased
@@ -3478,7 +3498,24 @@ mod tests {
         Ok(())
     }
 
-    /// An upsert table's parts read as each key's row from the newest part that has it (`newest_of`), a deleted one left
+    /// The rule as SQL, kept as the frame's oracle: `newest_frame` must read as this does.
+    fn newest_of_sql(meta: &crate::store::TableMeta, parts: &[String]) -> String {
+        use super::*;
+        let q = |c: &str| format!("\"{c}\"");
+        let cols = |p: &str| meta.columns().map(|(c, _)| format!("{p}{}", q(c))).collect::<Vec<_>>().join(", ");
+        let [only] = parts else {
+            let keys = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
+            let on = meta.key.iter().map(|k| format!("s.{} = n.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
+            let place = q("__part");
+            let tagged = |what: &str, parts: &[String]| parts.iter().enumerate().map(|(i, p)| format!("SELECT {what}, {i} AS {place} FROM \"{p}\"")).collect::<Vec<_>>().join(" UNION ALL ");
+            let rows = tagged(&cols(""), parts);
+            let newest = format!("SELECT {keys}, min({place}) AS {place} FROM ({}) GROUP BY {keys}", tagged(&keys, &parts[..parts.len() - 1]));
+            return format!("SELECT {} FROM (SELECT {} FROM ({rows}) s LEFT ANTI JOIN ({newest}) n ON {on} AND n.{place} < s.{place}){}", cols(""), cols("s."), live(meta));
+        };
+        format!("SELECT {} FROM \"{only}\"{}", cols(""), live(meta))
+    }
+
+    /// An upsert table's parts read as each key's row from the newest part that has it (`newest_frame`), a deleted one left
     /// out, with one part or four; and a filter on the key reaches every part's scan, through the join and the grouping.
     #[tokio::test]
     async fn an_upsert_tables_parts_read_as_each_keys_newest_row() -> anyhow::Result<()> {
@@ -3497,23 +3534,99 @@ mod tests {
             ctx.sql(&format!("CREATE TABLE p{i} AS SELECT * FROM (VALUES {rows}) AS t(id, v, \"_deleted\")")).await?.collect().await?;
         }
         let names: Vec<String> = (0..parts.len()).map(|i| format!("p{i}")).collect();
-        let all = |names: &[String]| format!("SELECT id, v FROM ({}) ORDER BY id", newest_of(&meta, names));
-        let cell = |b: &datafusion::arrow::record_batch::RecordBatch, c: usize, r: usize| datafusion::arrow::util::display::array_value_to_string(b.column(c), r).unwrap_or_default();
-        let rows = |sql: String| {
+        let frames = |names: Vec<String>| {
             let ctx = &ctx;
             async move {
-                let out = ctx.sql(&sql).await?.collect().await?;
+                let mut out = vec![];
+                for n in &names {
+                    out.push(ctx.table(n.as_str()).await?);
+                }
+                anyhow::Ok(out)
+            }
+        };
+        let cell = |b: &datafusion::arrow::record_batch::RecordBatch, c: usize, r: usize| datafusion::arrow::util::display::array_value_to_string(b.column(c), r).unwrap_or_default();
+        let rows = |df: DataFrame| {
+            let ctx = &ctx;
+            async move {
+                let out = ctx.read_table(df.into_view())?.select(vec![col("id"), col("v")])?.sort(vec![col("id").sort(true, true)])?.collect().await?;
                 anyhow::Ok(out.iter().flat_map(|b| (0..b.num_rows()).map(move |r| format!("{}:{}", cell(b, 0, r), cell(b, 1, r)))).collect::<Vec<_>>())
             }
         };
-        assert_eq!(rows(all(&names)).await?, ["1:p0", "3:p1", "4:p2", "5:p3"], "each key's newest row; 2's newest is a delete");
-        assert_eq!(rows(all(&names[1..2])).await?, ["2:p1", "3:p1"], "one part reads as itself");
-        let plan = ctx.sql(&format!("EXPLAIN SELECT v FROM ({}) WHERE id IN (3, 4)", newest_of(&meta, &names))).await?.collect().await?;
+        assert_eq!(rows(newest_frame(&meta, frames(names.clone()).await?)?).await?, ["1:p0", "3:p1", "4:p2", "5:p3"], "each key's newest row; 2's newest is a delete");
+        assert_eq!(rows(newest_frame(&meta, frames(names[1..2].to_vec()).await?)?).await?, ["2:p1", "3:p1"], "one part reads as itself");
+        let keyed = ctx.read_table(newest_frame(&meta, frames(names.clone()).await?)?.into_view())?.filter(col("id").in_list(vec![lit(3i64), lit(4i64)], false))?;
+        let plan = keyed.explain(false, false)?.collect().await?;
         let shown = datafusion::arrow::util::pretty::pretty_format_batches(&plan)?.to_string();
         let logical = shown.split("physical_plan").next().unwrap_or_default();
         let lines: Vec<&str> = logical.lines().collect();
         let filtered = lines.windows(2).filter(|w| w[0].contains("Filter:") && w[0].contains("Int64(3)") && w[1].contains("TableScan:")).count();
         assert_eq!(filtered, 7, "the key filter right above all 7 scans (4 parts' rows, 3 newer parts' keys):\n{shown}");
+        Ok(())
+    }
+
+    /// `newest_frame` reads as `newest_of_sql` does, with the same rows and the same plans, for 1, 2 and 5 parts, with and
+    /// without a tail (the log's rows, first and newest, as `newest_rows` makes it), and with and without a filter on the key.
+    #[tokio::test]
+    async fn newest_frame_reads_and_plans_as_its_sql() -> anyhow::Result<()> {
+        use super::*;
+        use crate::store::TableMeta;
+        let mut meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Utf8".into()), ("_deleted".into(), "Boolean".into())]);
+        meta.key = vec!["id".into()];
+        let session = || crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let ctx = session();
+        for i in 0..5 {
+            ctx.sql(&format!("CREATE TABLE p{i} AS SELECT * FROM (VALUES ({i}, 'p', false), (9, 'q', true)) AS t(id, v, \"_deleted\")")).await?.collect().await?;
+        }
+        // (the log's raw rows: key 1 twice, the later one (`_ord` 2) its newest; key 4 deleted, shadowing the parts' 4)
+        ctx.sql("CREATE TABLE tail_raw AS SELECT * FROM (VALUES (1, 't1', false, CAST(1 AS BIGINT)), (1, 't2', false, CAST(2 AS BIGINT)), (4, 'gone', true, CAST(3 AS BIGINT))) AS t(id, v, \"_deleted\", \"_ord\")").await?.collect().await?;
+        let is_view_alias = |l: &str| l.strip_prefix("SubqueryAlias: ").is_some_and(|v| v == "__tail" || (v.len() == 4 && v.starts_with("__f") && v.as_bytes()[3].is_ascii_digit()));
+        // (the views' aliases aside, and `__f<digit>` read as `p<digit>`, each line trimmed)
+        let norm = |plan: &str| -> Vec<String> { plan.lines().map(str::trim).filter(|l| !is_view_alias(l)).map(|l| l.replace("__f", "p")).collect() };
+        for k in [1usize, 2, 5] {
+            for tailed in [false, true] {
+                for keyed in [false, true] {
+                    let mut ps = vec![];
+                    if tailed {
+                        // (as `newest_rows` makes the tail's frame: `latest_sql` over `__tail`, in its own context)
+                        let tail_ctx = session();
+                        tail_ctx.register_table("__tail", ctx.table("tail_raw").await?.into_view())?;
+                        ps.push(tail_ctx.sql(&latest_sql(&meta, "__tail", false, true)).await?);
+                    }
+                    for i in 0..k {
+                        ps.push(ctx.table(format!("p{i}")).await?);
+                    }
+                    // (the SQL route: every part a view in another context, as `newest_rows` had them)
+                    let aux = session();
+                    let mut names = vec![];
+                    for (i, f) in ps.iter().enumerate() {
+                        aux.register_table(format!("__f{i}").as_str(), f.clone().into_view())?;
+                        names.push(format!("__f{i}"));
+                    }
+                    let by_sql = aux.sql(&newest_of_sql(&meta, &names)).await?;
+                    let by_frame = newest_frame(&meta, ps)?;
+                    let outer = |df: DataFrame| -> anyhow::Result<DataFrame> {
+                        let d = ctx.read_table(df.into_view())?;
+                        Ok(if keyed { d.filter(col("id").in_list(vec![lit(3i64), lit(4i64)], false))? } else { d })
+                    };
+                    let (a, b) = (outer(by_sql)?, outer(by_frame)?);
+                    let what = format!("k={k} tailed={tailed} keyed={keyed}");
+                    let sorted = |df: DataFrame| -> anyhow::Result<DataFrame> { Ok(df.sort(vec![col("id").sort(true, true)])?) };
+                    let ra = datafusion::arrow::util::pretty::pretty_format_batches(&sorted(a.clone())?.collect().await?)?.to_string();
+                    let rb = datafusion::arrow::util::pretty::pretty_format_batches(&sorted(b.clone())?.collect().await?)?.to_string();
+                    let la = a.clone().into_optimized_plan()?.display_indent().to_string();
+                    let lb = b.clone().into_optimized_plan()?.display_indent().to_string();
+                    let pa = datafusion::physical_plan::displayable(a.create_physical_plan().await?.as_ref()).indent(false).to_string();
+                    let pb = datafusion::physical_plan::displayable(b.create_physical_plan().await?.as_ref()).indent(false).to_string();
+                    assert_eq!(ra, rb, "{what}: the same rows");
+                    assert_eq!(pa, pb, "{what}: the same physical plan\nSQL:\n{pa}\nframe:\n{pb}");
+                    // (with a tail, the SQL's view of the tail's frame kept its projection apart from the part's tag, which the frame's
+                    // plan merges into one: the physical plans above are the same either way)
+                    if !tailed {
+                        assert_eq!(norm(la.as_str()), norm(lb.as_str()), "{what}: the same logical plan, up to aliases\nSQL:\n{la}\nframe:\n{lb}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

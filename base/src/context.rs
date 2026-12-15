@@ -72,6 +72,16 @@ impl Context {
     /// A context for a statement about to run inside the one running here, if any (`scope`).
     fn within_current() -> Arc<Context> { Arc::new(Context { within: current(), ..Default::default() }) }
 
+    /// A context inside `of`, for what runs apart from it but finds what it keeps: a prepared statement's portal (its
+    /// texts with its values written in go with it, not with its statement).
+    pub fn inside(of: &Arc<Context>) -> Arc<Context> { Arc::new(Context { within: Some(of.clone()), ..Default::default() }) }
+
+    /// The bytes of the texts this context keeps itself (not the ones it runs inside).
+    pub fn holds(&self) -> usize {
+        fn bytes<T>(ring: &Ring<T>) -> usize { ring.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(text, _)| text.len()).sum() }
+        bytes(&self.parses) + bytes(&self.tokens)
+    }
+
     /// This statement's context, then the ones it runs inside.
     fn chain(&self) -> impl Iterator<Item = &Context> { std::iter::successors(Some(self), |c| c.within.as_deref()) }
 }
