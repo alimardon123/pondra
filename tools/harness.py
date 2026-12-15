@@ -26437,7 +26437,7 @@ def uuids():
         # (and a value sent apart, typed: `"params"`, by number or name, read as the same string written in is)
         sent_apart = lambda sql, params: json.dumps({"sql": sql, "params": params})
         apart = [r["name"] for r in call(port, "POST", "/sql", sent_apart("SELECT name FROM u WHERE id = $1 OR ref IN ($r)", {"1": u0.upper(), "r": "{" + ids["UPDATE"] + "}"}).encode(), timeout=60, headers=JSON)]
-        apart_bad = err(sent_apart("SELECT name FROM u WHERE id = $1", {"1": "nope"}), h=JSON)[:2]
+        apart_bad = err(sent_apart("SELECT name FROM u WHERE ref = $1", {"1": "nope"}), h=JSON)[:2]  # (not the key: a key lookup of 'nope' finds no row)
         info["other spellings: sent (door: ok), read back, found by an upper-case literal (HTTP, Postgres), a text column; "
              "found by those sent as params over HTTP; 'nope' as one (status, sqlstate)"] = [sent, back, sorted(found), pg_found, text, sorted(apart), apart_bad]
         return all(sent.values()) and back == want and sorted(found) == sorted(apart) == ["sp-0", "sp-4"] and pg_found == [("sp-0",)] and text == [u0.upper()] and apart_bad[1] == "22P02"
@@ -28004,7 +28004,7 @@ def jsons():
             param = f"{e.sqlstate}: {str(e)[:200]}"
         sent_apart = lambda sql, value: json.dumps({"sql": sql, "params": value})
         doc = '{ "a" : 2, "b" : 1 }'
-        apart = [call(port, "POST", "/sql", sent_apart(f"SELECT count(*) AS n FROM jc WHERE {w}", value).encode(), timeout=60, headers=JSON)[0]["n"]
+        apart = [q(sent_apart(f"SELECT count(*) AS n FROM jc WHERE {w}", value), JSON)[0]["n"]
                  for w, value in [("j = $1", {"1": doc}), ("j IN ($doc, '[1]')", {"doc": doc}), ("j <> $1", {"1": doc})]]
         apart_bad = err(sent_apart("SELECT count(*) AS n FROM jc WHERE j = $1", {"1": "{nope"}), h=JSON)[:2]
         q("DROP TABLE jc")
