@@ -347,6 +347,18 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         ("Function", "What it says"),
         lambda r: (code_span(r["name"]), f"{code_span(r['refused'])} (`{r['code']}`)"),
     ),
+    "statements:all": (
+        os.path.join(DOCS, "sql", "statements.mdx"),
+        "SELECT string_agg(statement, '; ' ORDER BY statement) AS forms, about, extension FROM pondra.statements WHERE refused IS NULL GROUP BY about, extension ORDER BY min(statement)",
+        ("Statement", "What it does", "From"),
+        lambda r: (", ".join(code_span(f) for f in r["forms"].split("; ")), prose(r["about"]), prose(r["extension"])),
+    ),
+    "file_formats": (
+        os.path.join(DOCS, "sql", "table-options.mdx"),
+        "SELECT name, ending, about FROM pondra.file_formats ORDER BY name",
+        ("Format", "Ending", "What it is"),
+        lambda r: (code_span(r["name"]), code_span(r["ending"]), prose(r["about"])),
+    ),
     "about:options": (
         os.path.join(DOCS, "guides", "measures.mdx"),
         "SELECT option, holds, about, on, later FROM pondra.about_options ORDER BY later IS NOT NULL, option",
@@ -382,6 +394,7 @@ GENERATED |= {
         ("Statement", "What it does"),
         lambda r: (", ".join(code_span(f) for f in r["forms"].split("; ")), prose(r["about"])),
     ),
+    "agent:file_formats": (AGENT_PAGE, GENERATED["file_formats"][1], ("Format", "What it is"), lambda r: (code_span(r["name"]), prose(r["about"]))),
     "agent:functions": (
         AGENT_PAGE,
         "SELECT source, string_agg(name, '; ' ORDER BY name) AS names FROM pondra.functions WHERE refused IS NULL AND source NOT IN ('datafusion', 'postgres', 'spark') AND name NOT LIKE 'pondra\\_%' GROUP BY source ORDER BY source",

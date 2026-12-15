@@ -31,6 +31,8 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     fn name(&self) -> &'static str;
     /// What a file's name ends in, after its dot.
     fn ending(&self) -> &'static str;
+    /// What it is, in one line, as the docs say it (`pondra.file_formats`' `about`).
+    fn about(&self) -> &'static str;
     /// A file of rows of `schema`, written as they come. `keys`: the columns a row is looked up by (a format that can
     /// make a lookup cheap, such as Parquet's bloom filters and small row groups, does so for them).
     fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>>;
@@ -229,6 +231,24 @@ impl crate::registry::Section for FileFormats {
 
 impl FileFormats {
     pub fn add(&mut self, f: &'static dyn TableFileFormat) { self.0.push(f) }
+
+    /// Every format this build adds, in the order they were added.
+    pub fn all(&self) -> &[&'static dyn TableFileFormat] { &self.0 }
+}
+
+/// `pondra.file_formats`' columns: a format's name, its ending and what it is, then what it can do (`take`, `blocks`,
+/// `columns`, `numbers`, `ranges`: each whether the format gives it, as the trait's method does).
+pub const COLUMNS: &[(&str, crate::lists::Cell)] = {
+    use crate::lists::Cell::{Flag, Text};
+    &[("name", Text), ("ending", Text), ("about", Text), ("take", Flag), ("blocks", Flag), ("columns", Flag), ("numbers", Flag), ("ranges", Flag)]
+};
+
+/// `pondra.file_formats`' rows: every format the registry has, in the order its extensions added them.
+pub fn rows(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
+    let formats = r.find::<FileFormats>().into_iter().flat_map(|f| f.all().iter().copied());
+    formats
+        .map(|f| serde_json::json!({"name": f.name(), "ending": f.ending(), "about": f.about(), "take": f.take().is_some(), "blocks": f.blocks().is_some(), "columns": f.columns().is_some(), "numbers": f.numbers(), "ranges": f.ranges()}))
+        .collect()
 }
 
 /// The file format `name` names, if this build has it.
@@ -343,6 +363,7 @@ mod tests {
     impl TableFileFormat for Renamed {
         fn name(&self) -> &'static str { "renamed" }
         fn ending(&self) -> &'static str { "renamed" }
+        fn about(&self) -> &'static str { "renamed" }
         fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { parquet::PARQUET.writer(schema, keys) }
         fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { parquet::PARQUET.reader(state) }
         fn select(&self, _: PartitionedFile, _: &Rows) -> Option<PartitionedFile> { None }

@@ -1378,6 +1378,112 @@ SELECT kind, name, comment FROM pondra.objects WHERE schema = 'public' ORDER BY 
 CHECKPOINT;
 ```
 
+## Every statement
+
+Every statement this build takes, with what it does and the extension that adds it. `pondra.statements` lists the same rows.
+
+{/* statements:all */}
+| Statement | What it does | From |
+|---|---|---|
+| `ALTER CONNECTION` | changes a connection: ALTER CONNECTION [IF EXISTS] name SET (option = value, …) \| RESET (option, …) \| RENAME TO new_name | connections |
+| `ALTER DATABASE` | a branch refreshed from its base, a lake in memory moved to a folder, a database's protection | core |
+| `ALTER INDEX` | renames an index | core |
+| `ALTER MATERIALIZED VIEW IF EXISTS … RENAME`, `ALTER MATERIALIZED VIEW … RENAME` | renames a materialized view: its rows, state and readers go with it | core |
+| `ALTER MATERIALIZED VIEW … ALTER COLUMN … AFTER`, `ALTER MATERIALIZED VIEW … ALTER … AFTER`, `ALTER VIEW … ALTER COLUMN … AFTER`, `ALTER VIEW … ALTER … AFTER` | puts a view's column after another | core |
+| `ALTER MATERIALIZED VIEW … ALTER COLUMN … FIRST`, `ALTER MATERIALIZED VIEW … ALTER … FIRST`, `ALTER VIEW … ALTER COLUMN … FIRST`, `ALTER VIEW … ALTER … FIRST` | puts a view's column first in SQL's order | core |
+| `ALTER MATERIALIZED VIEW … ALTER COLUMN … RESET (`, `ALTER MATERIALIZED VIEW … ALTER … RESET (` | takes keys of what a materialized view's column means off | core |
+| `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET (`, `ALTER MATERIALIZED VIEW … ALTER … SET (` | what a materialized view's column means: its label, synonyms, format, unit and instructions (semantic layer) | core |
+| `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET TAG`, `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET TAGS`, `ALTER MATERIALIZED VIEW … ALTER COLUMN … UNSET`, `ALTER MATERIALIZED VIEW … ALTER … SET TAG`, `ALTER MATERIALIZED VIEW … ALTER … SET TAGS`, `ALTER MATERIALIZED VIEW … ALTER … UNSET`, `ALTER MATERIALIZED VIEW … SET TAG`, `ALTER MATERIALIZED VIEW … SET TAGS`, `ALTER MATERIALIZED VIEW … UNSET` | tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) | core |
+| `ALTER MATERIALIZED VIEW … DETACH` | a materialized view's rows stop following, and stay as a table of its name | core |
+| `ALTER MATERIALIZED VIEW … RESET (` | takes keys of what a materialized view means off, or its lateness or idle | core |
+| `ALTER MATERIALIZED VIEW … RESUME` | a suspended view moves again | core |
+| `ALTER MATERIALIZED VIEW … SET (` | what a materialized view means (its label, synonyms, instructions and hierarchy: semantic layer), or how it is kept (lateness, idle) | core |
+| `ALTER MATERIALIZED VIEW … SUSPEND` | a view that runs its query again holds still, as a task does (M17) | core |
+| `ALTER RECIPIENT` | a recipient's token, rotated | sharing |
+| `ALTER ROLE` | a role's superuser, sign-in and limits | core |
+| `ALTER SCHEMA … ADD QUESTION`, `ALTER VIEW … ADD QUESTION` | a verified question of a schema or a view: its words and the query that answers it, naming its numbers with MEASURE(…) (semantic layer) | core |
+| `ALTER SCHEMA … DROP QUESTION`, `ALTER VIEW … DROP QUESTION` | drops a schema's or a view's question | core |
+| `ALTER SCHEMA … RESET (` | takes keys of what a schema means off | core |
+| `ALTER SCHEMA … SET (` | what a schema means: its label, synonyms and instructions (semantic layer) | core |
+| `ALTER SCHEMA … SET TAG`, `ALTER SCHEMA … SET TAGS`, `ALTER SCHEMA … UNSET` | tags a schema: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) | core |
+| `ALTER SEQUENCE` | a sequence's options, its next value (RESTART) or its name | core |
+| `ALTER SHARE` | a share's tables: ADD TABLE, REMOVE TABLE | sharing |
+| `ALTER TABLE … ALTER COLUMN … AFTER`, `ALTER TABLE … ALTER … AFTER` | puts a column after another in SQL's order | core |
+| `ALTER TABLE … ALTER COLUMN … FIRST`, `ALTER TABLE … ALTER … FIRST` | puts a column first in SQL's order | core |
+| `ALTER TABLE … ALTER COLUMN … RESET (`, `ALTER TABLE … ALTER … RESET (` | takes keys of what a table's column means off | core |
+| `ALTER TABLE … ALTER COLUMN … SET (`, `ALTER TABLE … ALTER … SET (` | what a table's column means: its label, synonyms, format, unit and instructions (semantic layer) | core |
+| `ALTER TABLE … ALTER COLUMN … SET TAG`, `ALTER TABLE … ALTER COLUMN … SET TAGS`, `ALTER TABLE … ALTER COLUMN … UNSET`, `ALTER TABLE … ALTER … SET TAG`, `ALTER TABLE … ALTER … SET TAGS`, `ALTER TABLE … ALTER … UNSET`, `ALTER TABLE … SET TAG`, `ALTER TABLE … SET TAGS`, `ALTER TABLE … UNSET` | tags a table or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) | core |
+| `ALTER TABLE … RESET (` | takes keys of what a table means, or its options, off (its SET (label = …) is read with its options) | core |
+| `ALTER TASK` | suspends or resumes a task | core |
+| `ALTER TYPE` | an enum's new label (ADD VALUE) or its name | core |
+| `ALTER USER` | a user's password, superuser, sign-in and limits | core |
+| `ALTER VIEW IF EXISTS … RENAME` | renames a view | core |
+| `ALTER VIEW … ALTER COLUMN … RESET (`, `ALTER VIEW … ALTER … RESET (` | takes keys of what a view's column means off | core |
+| `ALTER VIEW … ALTER COLUMN … SET (`, `ALTER VIEW … ALTER … SET (` | what a view's column means: its label, synonyms, format, unit and instructions (semantic layer) | core |
+| `ALTER VIEW … ALTER COLUMN … SET TAG`, `ALTER VIEW … ALTER COLUMN … SET TAGS`, `ALTER VIEW … ALTER COLUMN … UNSET`, `ALTER VIEW … ALTER … SET TAG`, `ALTER VIEW … ALTER … SET TAGS`, `ALTER VIEW … ALTER … UNSET`, `ALTER VIEW … SET TAG`, `ALTER VIEW … SET TAGS`, `ALTER VIEW … UNSET` | tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) | core |
+| `ALTER VIEW … RENAME` | renames a view (dbt's ALTER VIEW v RENAME TO w) | core |
+| `ALTER VIEW … RESET (` | takes keys of what a view means off | core |
+| `ALTER VIEW … SET (` | what a view means: its label, synonyms, instructions and hierarchy (semantic layer) | core |
+| `ATTACH` | another lake's tables, or a Delta, Iceberg or shared table's, or a connection's, by name | core |
+| `BACKUP DATABASE` | a database's backup, a lake of its own (ADR-070) | core |
+| `COMMENT IF EXISTS ON` | a comment on an object, where it is there | core |
+| `COMMENT ON` | a comment on an object (COMMENT ON TABLE t IS 'text'), or none (IS NULL) | core |
+| `COPY` | a query's rows to files (COPY (SELECT …) TO 's3://…' (FORMAT parquet)) | core |
+| `COPY INTO` | loads files into a table, each once (COPY INTO t FROM 's3://…/*.csv') | core |
+| `CREATE CONNECTION`, `CREATE OR REPLACE CONNECTION` | makes a connection: CREATE [OR REPLACE] CONNECTION [IF NOT EXISTS] name TYPE t [WITH (option = value, …)] | connections |
+| `CREATE DATABASE IF NOT EXISTS … CLONE` | a branch, unless a database of its name is there | core |
+| `CREATE DATABASE IF NOT EXISTS … LOCATION` | a database in a folder, unless one of its name is there | core |
+| `CREATE DATABASE … CLONE` | a branch of a database, copying none of its files (ADR-047) | core |
+| `CREATE DATABASE … LOCATION` | a database in a folder of its own, or a branch there | core |
+| `CREATE EXTERNAL TABLE` | a stored view of files (DataFusion's words) | core |
+| `CREATE FUNCTION` | a function: SQL, or Python (LANGUAGE python) | core |
+| `CREATE IDENTITY PROVIDER` | an identity provider whose tokens sign users in (ADR-062) | sso |
+| `CREATE INDEX` | an index, kept as it is written (nothing is built for it) | core |
+| `CREATE OR ALTER …` | a table made or altered to the columns given, a view made anew | core |
+| `CREATE OR REPLACE EXTERNAL TABLE` | a stored view of files, in place of one of its name | core |
+| `CREATE OR REPLACE FUNCTION` | a function, in place of one of its name | core |
+| `CREATE OR REPLACE IDENTITY PROVIDER` | an identity provider, in place of one of its name | sso |
+| `CREATE OR REPLACE PERSISTENT SECRET`, `CREATE OR REPLACE SECRET` | a secret, in place of one of its name | core |
+| `CREATE OR REPLACE PROCEDURE` | a procedure, in place of one of its name | core |
+| `CREATE OR REPLACE SEQUENCE` | a sequence, in place of one of its name | core |
+| `CREATE OR REPLACE TASK` | a task, in place of one of its name | core |
+| `CREATE OR REPLACE TEMP FUNCTION`, `CREATE OR REPLACE TEMPORARY FUNCTION` | a function of the session's, in place of one of its name | core |
+| `CREATE OR REPLACE TEMP SECRET`, `CREATE OR REPLACE TEMPORARY SECRET` | a secret of the session's, in place of one of its name | core |
+| `CREATE OR REPLACE UNBOUNDED EXTERNAL TABLE` | a stored view of files that grow, in place of one of its name | core |
+| `CREATE PERSISTENT SECRET` | a secret, the lake's (as every secret not TEMP is) | core |
+| `CREATE PROCEDURE` | a procedure: statements run in order, or Python | core |
+| `CREATE RECIPIENT` | a recipient of shares, and its token | sharing |
+| `CREATE ROLE` | a role: a user who can't sign in, whose grants its members have | core |
+| `CREATE SECRET` | a secret: what reading a place takes (CREATE SECRET s (TYPE s3, KEY_ID '…', SECRET '…')) | core |
+| `CREATE SEQUENCE` | a sequence: numbers in order, nextval('s') (Postgres's) | core |
+| `CREATE SHARE` | a share: tables a recipient reads by Delta Sharing (ADR-045) | sharing |
+| `CREATE TABLE IF NOT EXISTS … CLONE`, `CREATE TABLE IF NOT EXISTS … SHALLOW CLONE` | a clone of a table, unless one of its name is there | core |
+| `CREATE TABLE … CLONE` | a table of another's files as they are now, copying none (ADR-043) | core |
+| `CREATE TABLE … SHALLOW CLONE` | a table of another's files as they are now, copying none | core |
+| `CREATE TASK` | a task: a statement run on a schedule (ADR-045) | core |
+| `CREATE TEMP FUNCTION`, `CREATE TEMPORARY FUNCTION` | a function of the session's | core |
+| `CREATE TEMP SECRET`, `CREATE TEMPORARY SECRET` | a secret of the session's, in memory | core |
+| `CREATE TOKEN` | a token a user signs in with | core |
+| `CREATE TYPE` | an enum type (CREATE TYPE mood AS ENUM ('sad', 'ok')) | core |
+| `CREATE UNBOUNDED EXTERNAL TABLE` | a stored view of files that grow | core |
+| `CREATE UNIQUE INDEX` | a UNIQUE constraint on a table's columns, written as an index | core |
+| `CREATE USER` | a user, who signs in (ADR-035) | core |
+| `DROP CONNECTION` | drops a connection: DROP CONNECTION [IF EXISTS] name | connections |
+| `DROP IDENTITY PROVIDER` | drops an identity provider | sso |
+| `DROP INDEX` | drops indexes | core |
+| `DROP MACRO` | drops a macro (DuckDB's DROP MACRO [TABLE]) | core |
+| `DROP PERSISTENT SECRET`, `DROP SECRET`, `DROP TEMPORARY SECRET` | drops a secret | core |
+| `DROP RECIPIENT` | drops a recipient | sharing |
+| `DROP ROLE` | drops a role | core |
+| `DROP SEQUENCE` | drops sequences | core |
+| `DROP SHARE` | drops a share | sharing |
+| `DROP TASK` | drops a task | core |
+| `DROP TOKEN` | drops a token | core |
+| `DROP TYPE` | drops types | core |
+| `DROP USER` | drops a user | core |
+| `RESTORE DATABASE` | a database brought back from a backup (ADR-070) | core |
+{/* /statements:all */}
+
 ## Refused by name
 
 Pondra refuses these by name, so a statement never runs and quietly does something else. Where the

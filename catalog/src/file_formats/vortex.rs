@@ -45,6 +45,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
 impl TableFileFormat for Vortex {
     fn name(&self) -> &'static str { "vortex" }
     fn ending(&self) -> &'static str { "vortex" }
+    fn about(&self) -> &'static str { "Vortex, a columnar format a table names with file_format = 'vortex': built only with the vortex feature, which is off by default" }
     /// (`keys`: Vortex keeps its own zone maps for every column, and has no bloom filters to ask for)
     fn writer(&self, schema: SchemaRef, _keys: &[String]) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer::new(schema)?)) }
     fn reader(&self, _: &dyn Session) -> Arc<dyn FileFormat> { Arc::new(VortexFormat::new_with_options(SESSION.clone(), VortexTableOptions::default())) }
