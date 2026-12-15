@@ -2227,7 +2227,7 @@ mod entries {
         let t = formats.iter().find(|t| t["name"] == "template").expect("the file format template is listed");
         let parquet = formats.iter().find(|t| t["name"] == "parquet").expect("Parquet is listed");
         assert_eq!((t["ending"].as_str(), t["about"].as_str()), (Some("template"), Some(crate::entry_templates::file_format::ABOUT)), "{t}");
-        for flag in ["take", "blocks", "columns", "numbers", "ranges"] {
+        for flag in ["late_rows", "key_lookups", "hot_tier", "row_ids", "split_files"] {
             assert_eq!(t[flag], parquet[flag], "{flag}: the template's is Parquet's, as it delegates");
         }
 

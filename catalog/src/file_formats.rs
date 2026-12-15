@@ -236,18 +236,19 @@ impl FileFormats {
     pub fn all(&self) -> &[&'static dyn TableFileFormat] { &self.0 }
 }
 
-/// `pondra.file_formats`' columns: a format's name, its ending and what it is, then what it can do (`take`, `blocks`,
-/// `columns`, `numbers`, `ranges`: each whether the format gives it, as the trait's method does).
+/// `pondra.file_formats`' columns: a format's name, its ending and what it is, then what it can do, each named by what a
+/// user gets: `late_rows` (`take`), `key_lookups` (`blocks`), `hot_tier` (`columns`), `row_ids` (`numbers`),
+/// `split_files` (`ranges`).
 pub const COLUMNS: &[(&str, crate::lists::Cell)] = {
     use crate::lists::Cell::{Flag, Text};
-    &[("name", Text), ("ending", Text), ("about", Text), ("take", Flag), ("blocks", Flag), ("columns", Flag), ("numbers", Flag), ("ranges", Flag)]
+    &[("name", Text), ("ending", Text), ("about", Text), ("late_rows", Flag), ("key_lookups", Flag), ("hot_tier", Flag), ("row_ids", Flag), ("split_files", Flag)]
 };
 
 /// `pondra.file_formats`' rows: every format the registry has, in the order its extensions added them.
 pub fn rows(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
     let formats = r.find::<FileFormats>().into_iter().flat_map(|f| f.all().iter().copied());
     formats
-        .map(|f| serde_json::json!({"name": f.name(), "ending": f.ending(), "about": f.about(), "take": f.take().is_some(), "blocks": f.blocks().is_some(), "columns": f.columns().is_some(), "numbers": f.numbers(), "ranges": f.ranges()}))
+        .map(|f| serde_json::json!({"name": f.name(), "ending": f.ending(), "about": f.about(), "late_rows": f.take().is_some(), "key_lookups": f.blocks().is_some(), "hot_tier": f.columns().is_some(), "row_ids": f.numbers(), "split_files": f.ranges()}))
         .collect()
 }
 
