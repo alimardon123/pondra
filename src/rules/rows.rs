@@ -162,10 +162,13 @@ impl Whole<'_> {
         match self {
             Whole::Values(columns, rows) => {
                 let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+                // (each value printed as the front reads it back, `text::print`: sqlparser's own print keeps a `''` or a `\'` in
+                // a string as it is, so `'a''''b'` would store `a'b`, and a value holding `\'` would end its string and go on as
+                // SQL, a bound parameter's too: 12-15 audit H2)
                 let cell = |c: &Cell| match c {
-                    Cell::Given(e) => e.to_string(),
+                    Cell::Given(e) => crate::text::print(*e),
                     Cell::Default(s) => s.clone(),
-                    Cell::Filled(e) => e.to_string(),
+                    Cell::Filled(e) => crate::text::print(e),
                 };
                 let rows = rows.iter().map(|r| format!("({})", r.iter().map(cell).collect::<Vec<_>>().join(", ")));
                 let values = format!("VALUES {}", rows.collect::<Vec<_>>().join(", "));

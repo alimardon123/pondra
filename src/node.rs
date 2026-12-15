@@ -4509,6 +4509,56 @@ mod tests {
         .await
     }
 
+    /// A quote in a string survives an INSERT that names its columns (`rules::rows::Whole::sql`, 12-15 audit H2): its row
+    /// of all the table's columns is printed and parsed again, so `'a''''b'` kept `a'b`, and a value holding `\'` ended its
+    /// string there and went on as SQL. Each path that prints it: a plain table's, one with a DEFAULT filled in and one
+    /// within an item, and a keyed table's upsert whose rows aren't all literals (`change::proposed_rows`' fallback).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quoted_literal_survives_an_insert_that_names_its_columns() {
+        use datafusion::arrow::array::RecordBatch;
+        use datafusion::arrow::util::display::array_value_to_string;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.map(|_| ()).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+                }
+            };
+            let ask = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let batches: Vec<RecordBatch> = app.query(sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| array_value_to_string(b.column(c), r).unwrap()).collect::<Vec<String>>())).collect::<Vec<_>>()
+                }
+            };
+            for sql in [
+                "CREATE TABLE w (id BIGINT, s TEXT, d TEXT DEFAULT 'q''''r')",
+                "INSERT INTO w (id, s) VALUES (1, 'a''''b')",
+                r"INSERT INTO w (s, id) VALUES ('it\''s', 2)",
+                r"INSERT INTO w (id, s) VALUES (3, '\'', 99) --')",
+                "INSERT INTO w (id, s, d) VALUES (4, 'x', DEFAULT || 'a''''b')",
+                "CREATE TABLE k (id BIGINT PRIMARY KEY, s TEXT)",
+                "INSERT INTO k (id, s) VALUES (1, 'a''''b')",
+                r"INSERT INTO k (s, id) VALUES (upper('it\''s'), 2)",
+                r"INSERT INTO k (id, s) VALUES (3, '\'', 99) --' || '')",
+            ] {
+                run(sql).await;
+            }
+            assert_eq!(ask("SELECT id, s, d FROM w ORDER BY id").await, [
+                ["1", "a''b", "q''r"],
+                ["2", r"it\'s", "q''r"],
+                ["3", r"\', 99) --", "q''r"],
+                ["4", "x", "q''ra''b"],
+            ]);
+            assert_eq!(ask("SELECT id, s FROM k ORDER BY id").await, [["1", "a''b"], ["2", r"IT\'S"], ["3", r"\', 99) --"]]);
+            marks.abort();
+        })
+        .await
+    }
+
     /// An UPDATE of a key column moves the row (step 10): its old key gone and its new one written in one commit, the row keeping
     /// its id; onto a key another row holds, 23505 and nothing changed; every key moved by one statement, taken (the key is
     /// checked once the statement is done); every row onto one key, 23505; the key it left, free.
