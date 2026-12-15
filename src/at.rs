@@ -1786,6 +1786,9 @@ mod tests {
         // north on the 8th is its 10 and its 30; south's 4 is not in it
         let north = rows(&ctx, &run("SELECT region, day, ytd(revenue) AS y FROM daily WHERE region = 'north' GROUP BY region, day")).await;
         assert!(north.iter().any(|r| r.starts_with("|north|2026-01-08|40.0|")), "{north:?}");
+        // (an item without an alias is named as written, not by the context it is read at)
+        let named = run("SELECT day, ytd(revenue) FROM daily GROUP BY day");
+        assert!(named.contains("AS \"ytd(revenue)\"") && !named.contains("SET day WHERE"), "{named}");
         let previous = rows(&ctx, &run("SELECT region, day, previous(revenue, 'day') AS p FROM daily GROUP BY region, day")).await;
         let by_at = rows(&ctx, &run("SELECT region, day, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS p FROM daily GROUP BY region, day")).await;
         assert_eq!(previous, by_at);
