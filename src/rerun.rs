@@ -1789,15 +1789,21 @@ pub async fn refresh(app: &crate::app::App, name: &str, who: crate::routines::Wh
 /// with every commit: refused (0A000) until the lake's versions are its kept state.
 pub async fn suspend(lake: &Lake, name: &str, suspended: bool) -> Result<serde_json::Value> {
     let key = crate::views::view_key(name);
-    let mut v = lake.cat.get::<View>(&key).await?.ok_or_else(|| coded("42P01", format!("no materialized view {name}")))?;
-    let Some(r) = v.rerun.as_mut() else {
-        return Err(coded("0A000", format!("{name} is kept from each write's rows, in its commit, so it moves with every commit; make it with SCHEDULE or AFTER to have it move at ticks, which SUSPEND holds")));
-    };
+    let v = lake.cat.get::<View>(&key).await?.ok_or_else(|| coded("42P01", format!("no materialized view {name}")))?;
+    let kept_by_write = || coded("0A000", format!("{name} is kept from each write's rows, in its commit, so it moves with every commit; make it with SCHEDULE or AFTER to have it move at ticks, which SUSPEND holds"));
+    if v.rerun.is_none() {
+        return Err(kept_by_write());
+    }
     if suspended {
         crate::format::require(lake, crate::format::SUSPENDED, "a suspended view").await.map_err(|e| coded("0A000", format!("{e:#}")))?;
     }
-    r.suspended = suspended;
-    lake.cat.commit(vec![(key, json(&v))], &[]).await?;
+    lake.cat.amend(&key, |old| {
+        let Some(old) = old else { return Err(coded("42P01", format!("no materialized view {name}"))) };
+        let mut w: View = serde_json::from_slice(old)?;
+        let Some(r) = w.rerun.as_mut() else { return Err(kept_by_write()) };
+        r.suspended = suspended;
+        Ok(Some(json(&w)))
+    }).await?;
     Ok(serde_json::json!({"view": name, "suspended": suspended}))
 }
 
