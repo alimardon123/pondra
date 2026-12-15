@@ -177,17 +177,13 @@ pub async fn undrop(lake: &Lake, kind: &str, name: &str, by: &crate::auth::Princ
             crate::ddl::apply(lake, d, by).await.with_context(|| format!("making {kind} {name} again"))?;
         }
     }
-    let mut puts: Vec<(String, Vec<u8>)> = kept.records.into_iter().map(|(k, v)| (k, json(&v))).collect();
-    for (key, id) in kept.ids {
-        // (the entry the statement made, with its lasting id as it was: a write keeps a non-empty one, so it stays)
-        if let Some(mut entry) = lake.cat.get::<Value>(&key).await? {
-            if let Some(object) = entry.as_object_mut() {
-                object.insert(crate::store::OBJECT_ID.to_string(), Value::String(id));
-                puts.push((key, json(&entry)));
-            }
-        }
+    let puts: Vec<(String, Vec<u8>)> = kept.records.into_iter().map(|(k, v)| (k, json(&v))).collect();
+    // (the entries the statement made, each with its lasting id as it was, changed in the write order: what the view's first
+    // fill wrote there since (`views::bound`) stays. A write keeps a non-empty id, so it stays too)
+    let ids = kept.ids.into_iter().map(|(key, id)| (key, id_put_back(id))).collect();
+    if let Some(done) = lake.cat.write_with(puts, &[at], ids).await? {
+        done.await?;
     }
-    lake.cat.commit(puts, &[at]).await?;
     let mut out = j!({shown: name, "undropped": true});
     let mut left = kept.lost;
     if !kept.with.is_empty() {
@@ -199,6 +195,20 @@ pub async fn undrop(lake: &Lake, kind: &str, name: &str, by: &crate::auth::Princ
         out["left"] = j!(left);
     }
     Ok(out)
+}
+
+/// The change that puts `id` back as an entry's lasting id (`Kept::ids`), on the value the write order has for it then: the
+/// rest as it is, none where the entry is gone or isn't an object.
+fn id_put_back(id: String) -> crate::store::Change<'static> {
+    Box::new(move |now: Option<&[u8]>| {
+        let Some(raw) = now else { return Ok(None) };
+        let Ok(Value::Object(mut entry)) = serde_json::from_slice::<Value>(raw) else { return Ok(None) };
+        if entry.get(crate::store::OBJECT_ID).and_then(Value::as_str) == Some(id.as_str()) {
+            return Ok(None); // (it has it already)
+        }
+        entry.insert(crate::store::OBJECT_ID.to_string(), Value::String(id));
+        Ok(Some(json(&entry)))
+    })
 }
 
 /// What a drop took along, brought back after it: tables first, then routines, then what reads them (a schema's views,
@@ -570,6 +580,21 @@ mod tests {
         run(&lake, "DROP VIEW pv").await.unwrap();
         run(&lake, "UNDROP VIEW pv").await.unwrap();
         assert_eq!(lasting(&lake, &crate::ddl::query_key("pv")).await, plain, "a plain view's UNDROP keeps its id");
+    }
+
+    /// UNDROP's put-back of a lasting id changes the entry as the write order has it then (`id_put_back`, L1's review of #1798):
+    /// what was written there between the statement that made it again and UNDROP's commit (a view's first fill, `views::bound`)
+    /// stays, and an entry gone since isn't made again.
+    #[tokio::test]
+    async fn an_id_put_back_keeps_what_was_written_since() {
+        let lake = lake().await;
+        lake.cat.commit(vec![("v/mv".to_string(), json(&j!({"sql": "SELECT 1", "upto": 1})))], &[]).await.unwrap();
+        let back = id_put_back("kept-id".to_string()); // (made from no read: it reads the value when the write runs)
+        lake.cat.commit(vec![("v/mv".to_string(), json(&j!({"sql": "SELECT 1", "upto": 7})))], &[]).await.unwrap(); // (a fill, since)
+        lake.cat.write_with(vec![], &[], vec![("v/mv".to_string(), back)]).await.unwrap().expect("a change that writes").await.unwrap();
+        let now = lake.cat.get::<Value>("v/mv").await.unwrap().expect("the entry");
+        assert_eq!((now["upto"].clone(), now[crate::store::OBJECT_ID].clone()), (j!(7), j!("kept-id")), "the fill's end stays, with the id: {now}");
+        assert!(lake.cat.write_with(vec![], &[], vec![("v/gone".to_string(), id_put_back("x".into()))]).await.unwrap().is_none(), "an entry gone since: nothing");
     }
 
     /// A dropped database stays as it was in its folder, under its mark: out of the listing of databases and refused an
