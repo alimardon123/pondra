@@ -315,8 +315,10 @@ mod tests {
     }
 
     /// Every refusal the code writes with SQLSTATE 0A000 (`coded("0A000", "…")` or `coded("0A000", format!("…"`) names its fix,
-    /// in every source file but Spark SQL's (`sparksql.rs`: Spark's own words). A text that is only placeholders and
-    /// punctuation, or ends in `{why}`, `{e:#}`, `{hint}`, `{first}` or `{what}`, passes its caller's words through, and is skipped.
+    /// in every source file but Spark SQL's (`sparksql.rs`: Spark's own words), and but a refusal whose line says it is in
+    /// Postgres's own words (the Postgres door answers them exactly, and a client may match them). A text that is only
+    /// placeholders and punctuation, or ends in `{why}`, `{e:#}`, `{hint}`, `{first}` or `{what}`, passes its caller's words
+    /// through, and is skipped.
     #[test]
     fn the_codes_refusals_name_their_fix() {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -340,8 +342,9 @@ mod tests {
                 let text = &cap[1];
                 let words = placeholder.replace_all(text, "");
                 // (one ending in a caller's own words, or in `IN_THE_STANDARD_BUILD`'s "use the standard pondra program")
-                let standard = text.ends_with("{}") && src[cap.get(0).expect("the match").end()..].lines().next().is_some_and(|l| l.contains("IN_THE_STANDARD_BUILD"));
-                if !words.chars().any(char::is_alphanumeric) || standard || ["{why}", "{e:#}", "{hint}", "{first}", "{what}"].iter().any(|end| text.ends_with(end)) {
+                let rest = src[cap.get(0).expect("the match").end()..].lines().next().unwrap_or("");
+                let standard = text.ends_with("{}") && rest.contains("IN_THE_STANDARD_BUILD");
+                if !words.chars().any(char::is_alphanumeric) || standard || rest.contains("Postgres's own words") || ["{why}", "{e:#}", "{hint}", "{first}", "{what}"].iter().any(|end| text.ends_with(end)) {
                     continue;
                 }
                 if !names_a_fix(text) {

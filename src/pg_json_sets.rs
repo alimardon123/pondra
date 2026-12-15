@@ -530,7 +530,7 @@ impl Scan {
                 return Err(coded("0A000", message));
             }
             if set.records() {
-                return Err(coded("0A000", format!("could not determine row type for result of {}: name its columns, as AS x(a int, b text)", set.name)));
+                return Err(coded("0A000", format!("could not determine row type for result of {}", set.name))); // (Postgres's own words, which its door answers exactly: Postgres gives the fix, a column list in FROM, as a HINT)
             }
         }
         if let Some(message) = within(e) {
