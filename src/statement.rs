@@ -894,7 +894,8 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
 /// that Debug quoted again, so no string value can spell another value set's key. No values: nothing, so a text with no
 /// values keeps the key it had. None for a nested value (a list, a struct, a map), whose Debug prints its array cut in
 /// the middle past 20 items, so two could share a key: no remembered answer then. (`routines::typed` binds none typed
-/// today: a list goes into the text.)
+/// today: a list goes into the text.) None too past `KEY_VALUES` bytes: a run over long values isn't what a dashboard
+/// repeats, and each key is held beside its answer (`Results::put` counts it) and in the flights' map.
 fn bound_key(params: &crate::engine::Params) -> Option<String> {
     use datafusion::scalar::ScalarValue;
     if params.iter().any(|(_, v)| v.data_type().is_nested()) {
@@ -902,8 +903,12 @@ fn bound_key(params: &crate::engine::Params) -> Option<String> {
     }
     let mut bound: Vec<&(String, ScalarValue)> = params.iter().collect();
     bound.sort_by(|a, b| a.0.cmp(&b.0));
-    Some(bound.iter().map(|(name, value)| format!("${name:?}={:?}|", format!("{value:?}"))).collect())
+    let key: String = bound.iter().map(|(name, value)| format!("${name:?}={:?}|", format!("{value:?}"))).collect();
+    (key.len() <= KEY_VALUES).then_some(key)
 }
+
+/// The most bytes a remembered answer's key holds of the values it was bound with (`bound_key`).
+const KEY_VALUES: usize = 4 << 10;
 
 /// No columns: the schema of an answer that comes as bytes written whole, which carry their own.
 fn empty() -> datafusion::arrow::datatypes::SchemaRef { Arc::new(datafusion::arrow::datatypes::Schema::empty()) }
@@ -1585,7 +1590,8 @@ mod tests {
     use crate::codes::Places::{Lost, Sent, Tree};
 
     /// A remembered answer's key holds its values exactly (`bound_key`): by name in any order, each with its type, a string
-    /// that spells another set's key its own; a list, whose Debug cuts its middle, none (not remembered).
+    /// that spells another set's key its own; a list, whose Debug cuts its middle, none (not remembered), nor values past
+    /// `KEY_VALUES`.
     #[test]
     fn a_remembered_answers_key_holds_its_values_exactly() {
         use datafusion::arrow::datatypes::DataType;
@@ -1599,6 +1605,8 @@ mod tests {
         let list = |at: i64| List(datafusion::scalar::ScalarValue::new_list_nullable(&(0..25).map(|i| Int64(Some(if i == 12 { at } else { i }))).collect::<Vec<_>>(), &DataType::Int64));
         assert_eq!(key(&[("1", list(12))]), None, "a list: no key, so never remembered");
         assert_eq!(key(&[("1", list(99)), ("2", Int64(Some(1)))]), None, "nor with others beside it");
+        let long = |n: usize| key(&[("1", Utf8(Some("x".repeat(n))))]);
+        assert!(long(1000).is_some() && long(super::KEY_VALUES).is_none(), "values past KEY_VALUES: not remembered");
     }
 
     /// A statement takes values by position only with a `$1` of its own (`takes_values`): not one in a string or a comment,
