@@ -357,7 +357,7 @@ pub(crate) fn types_pass() -> crate::passes::Pass {
 
 /// The front's pass for `placed` (`passes.rs`): triggered by a `$`.
 pub(crate) fn placed_pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "pg_casts.placed", order: 79, words: vec![], marks: vec![&["$"]], run: crate::passes::Run::Wants(placed) }
+    crate::passes::Pass { name: "pg_casts.placed", order: 79, words: vec![], marks: vec![&["$"]], literals: true, run: crate::passes::Run::Wants(placed) }
 }
 
 /// Is a placeholder compared with a column, `id = $1`, `$1 <> doc`, `id < $1`, `doc IN ($1, …)`, `CASE id WHEN $1`, while a
