@@ -147,6 +147,7 @@ The same on local disk and on object storage:
   newest run of similar-sized files is merged (size-tiered, round 9):
   - going back while each older file is at most twice the size of what's newer;
   - or, under 64k rows together, any size: small generations count as one class;
+  - a table whose files are unchanged for 30 s merges its newest run from 2 generations;
   - delete markers are kept, so the merged file still hides older versions.
 
   Only when the run reaches the oldest file is the whole table rewritten. That drops deleted

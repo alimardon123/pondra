@@ -305,7 +305,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
         return Ok(None);
     }
     let (shape, was) = (Swap::shape(meta), meta.shadows);
-    if !meta.key.is_empty() && (generations >= 8 || stale || soon(meta)) {
+    if !meta.key.is_empty() && (generations >= 8 || stale || soon(meta, crate::log::now_ms())) {
         // Tables other engines read compact fully (they see keyed tables as of their last full
         // compaction); the rest merge size-tiered runs.
         let run = if meta.publish.is_empty() { run(&meta.files) } else { meta.files.clone() };
@@ -799,6 +799,11 @@ async fn dead_rows(lake: &Lake, gone: &[DataFile], after: u64, upto: u64) -> Res
 /// the ones before it out of a run.
 const ONE_CLASS: u64 = 64 << 10;
 
+/// How long a keyed table's files go unchanged before it counts as quiet (`quiet_from`): then its newest run is merged from
+/// 2 generations, not 4. A table written to every round or two never is, so it pays no more than the 4 rule; one that
+/// stopped pays one merge of its last small run, and another only after a new generation and another window.
+const QUIET_MS: u64 = 30_000;
+
 /// A keyed table's generations, oldest first: each `ord` with its files' rows (a tiering round's files, one per partition,
 /// share an `ord`).
 fn generations_of(files: &[DataFile]) -> Vec<(u64, u64)> {
@@ -814,10 +819,21 @@ fn generations_of(files: &[DataFile]) -> Vec<(u64, u64)> {
     gens
 }
 
+/// From when a keyed table that publishes nothing counts as quiet, if its newest generations form a run of 2 or more
+/// (`natural`): its files' last change (`TableMeta::moments`, the newest) and `QUIET_MS`. None when it has no moments
+/// (an entry not stamped) or no such run.
+fn quiet_from(m: &TableMeta) -> Option<u64> {
+    let last = m.moments.last()?.1;
+    (!m.key.is_empty() && m.publish.is_empty() && natural(&generations_of(&m.files)) >= 2).then_some(last + QUIET_MS)
+}
+
 /// Does a keyed table that publishes nothing merge now, below 8 generations too? Once its newest generations form a run of
-/// 4 (`natural`): each part left costs its reads a scan and an anti join. (A published table compacts fully, so it keeps
-/// to 8.) `merge` takes it, and a round's brief counts the table untidy for it (`Brief::untidy`).
-fn soon(m: &TableMeta) -> bool { !m.key.is_empty() && m.publish.is_empty() && natural(&generations_of(&m.files)) >= 4 }
+/// 4 (`natural`): each part left costs its reads a scan and an anti join. Or once it is quiet (`quiet_from` at `now`), from
+/// a run of 2. (A published table compacts fully, so it keeps to 8.) `merge` takes it, and a round's brief counts the table
+/// untidy for it (`Brief::untidy`).
+fn soon(m: &TableMeta, now: u64) -> bool {
+    !m.key.is_empty() && m.publish.is_empty() && (natural(&generations_of(&m.files)) >= 4 || quiet_from(m).is_some_and(|at| now >= at))
+}
 
 /// How many of the newest `gens` (oldest first, as `generations_of` gives them) form a size-tiered run: going back while
 /// each older one is at most twice the rows of everything newer, or it and everything newer stay within `ONE_CLASS`.
@@ -1323,8 +1339,8 @@ async fn caught_up(lake: &Lake, table: &str, after: u64, upto: u64, rows: u64) -
 pub struct Brief {
     /// The log segment it is tiered to (`TableMeta::tiered`): the oldest of them is where the round reads the log from.
     pub tiered: u64,
-    /// Files to merge or seal: 8 or more, a keyed table's run of 4 generations (`soon`), or one that is a tenth or more
-    /// deleted rows (`maintain` rewrites them; a round's compaction step maintains only these).
+    /// Files to merge or seal: 8 or more, a keyed table's run of 4 generations or a quiet one's run of 2 (`soon`), or one
+    /// that is a tenth or more deleted rows (`maintain` rewrites them; a round's compaction step maintains only these).
     pub untidy: bool,
     /// Its folds put positions in its older files (`TableMeta::shadows`: an upsert table others read): a fold landing while
     /// it merges outside the lake's lock lets the merge go (`being_merged`).
@@ -1356,6 +1372,9 @@ pub struct Brief {
     /// When the first of a keyed table's history files leaves its past (`TableMeta::versions`): `maintain` lets it go
     /// then, written to or not.
     pub past_until: Option<u64>,
+    /// When a keyed table counts as quiet, its newest run then merged from 2 generations (`quiet_from`): the round's
+    /// compaction step maintains it then, written to or not, as it does `past_until`.
+    pub quiet_from: Option<u64>,
 }
 
 impl Brief {
@@ -1364,7 +1383,7 @@ impl Brief {
         let (sealed, rows, bytes) = m.sealed.as_ref().map_or((0, 0, 0), |s| (s.files, s.rows, s.bytes));
         Brief {
             tiered: m.tiered,
-            untidy: m.files.len() >= 8 || heavy || unchecked(m) || history_untidy(m) || soon(m),
+            untidy: m.files.len() >= 8 || heavy || unchecked(m) || history_untidy(m) || soon(m, crate::log::now_ms()),
             shadows: m.shadows,
             changed: m.changed && m.key.is_empty(),
             purged: m.purged(),
@@ -1379,6 +1398,7 @@ impl Brief {
             garbage: m.garbage.iter().chain(&m.garbage_deletes).map(|(_, ts)| *ts).min(),
             shares: !m.shares.is_empty(),
             past_until: m.versions.iter().map(|f| f.until + keep_ms(m)).min(),
+            quiet_from: quiet_from(m),
         }
     }
 }
@@ -2510,6 +2530,80 @@ mod tests {
         assert_eq!(generations_of(&[file(3, 10), file(1, 5), file(3, 7), file(2, 1)]), vec![(1, 5), (2, 1), (3, 17)]);
         let ten: Vec<DataFile> = (1..=10u64).map(|ord| file(ord, 100_000 * 3u64.pow((10 - ord) as u32))).collect();
         assert_eq!(run(&ten).iter().map(|f| f.ord).collect::<Vec<_>>(), (3..=10).collect::<Vec<u64>>());
+    }
+
+    /// A keyed table whose files went unchanged for `QUIET_MS` merges its newest run of 2 generations, and not before: a
+    /// publishing table, one with no moments, and one whose newest generations are a run of 1 never count as quiet.
+    #[test]
+    fn a_quiet_keyed_table_merges_its_run_of_two_and_no_other() {
+        let file = |ord: u64, rows: u64| DataFile { ord, rows, ..Default::default() };
+        let table = |files: Vec<DataFile>, moments: Vec<(u64, u64)>| {
+            let mut m = TableMeta::with_columns(vec![("id".into(), "Int64".into())]);
+            (m.key, m.files, m.moments) = (vec!["id".into()], files, moments);
+            m
+        };
+        let t = 1_000_000u64;
+        let m = table(vec![file(1, 200_000), file(2, 10_000), file(3, 10_000), file(4, 10_000)], vec![(4, t)]);
+        assert_eq!(quiet_from(&m), Some(t + QUIET_MS));
+        assert!(!soon(&m, t + QUIET_MS - 1) && soon(&m, t + QUIET_MS));
+        let mut publishing = m.clone();
+        publishing.publish = vec!["delta".into()];
+        assert!(quiet_from(&publishing).is_none() && !soon(&publishing, t + 10 * QUIET_MS), "a published table compacts at 8");
+        let unstamped = table(m.files.clone(), vec![]);
+        assert!(quiet_from(&unstamped).is_none() && !soon(&unstamped, t + 10 * QUIET_MS), "no moments, no quiet");
+        let one = table(vec![file(1, 200_000), file(2, 10_000)], vec![(2, t)]);
+        assert!(quiet_from(&one).is_none() && !soon(&one, t + 10 * QUIET_MS), "a run of 1 is not quiet");
+    }
+
+    /// One keyed table of 200,000 rows, a generation of 1,000 rows every `every` ms, and rounds every 1,000 ms for 10 windows
+    /// of `QUIET_MS` from `t0`, each round merged as `merge` would: when `soon`, the newest `natural` generations into one.
+    /// Returns the merges the 4 rule wouldn't have made (`natural` under 4 at that round), the rows they rewrote, the most
+    /// any one of them rewrote, and every merge.
+    fn trickle(every: u64) -> (usize, u64, u64, usize) {
+        let t0 = 1_000_000u64;
+        let mut m = TableMeta::with_columns(vec![("id".into(), "Int64".into())]);
+        (m.key, m.files, m.moments) = (vec!["id".into()], vec![DataFile { ord: 1, rows: 200_000, ..Default::default() }], vec![(1, t0 - 10 * QUIET_MS)]);
+        let (mut due, mut commit) = (t0 + every, 1u64);
+        let (mut quiet, mut rewritten, mut largest, mut merges) = (0usize, 0u64, 0u64, 0usize);
+        for now in (t0 + 1_000..=t0 + 10 * QUIET_MS).step_by(1_000) {
+            if now >= due {
+                due += every;
+                commit += 1;
+                let ord = m.files.iter().map(|f| f.ord).max().unwrap_or(0) + 1;
+                m.files.push(DataFile { ord, rows: 1_000, ..Default::default() });
+                m.moments.push((commit, now));
+            }
+            if soon(&m, now) {
+                let gens = generations_of(&m.files);
+                let n = natural(&gens);
+                let from = gens[gens.len() - n].0;
+                let (old, mut kept): (Vec<DataFile>, Vec<DataFile>) = m.files.iter().cloned().partition(|f| f.ord >= from);
+                let rows: u64 = old.iter().map(|f| f.rows).sum();
+                if n < 4 {
+                    quiet += 1;
+                    rewritten += rows;
+                    largest = largest.max(rows);
+                }
+                merges += 1;
+                kept.push(DataFile { ord: old.iter().map(|f| f.ord).max().unwrap_or(0), rows, ..Default::default() });
+                m.files = kept;
+                commit += 1;
+                m.moments.push((commit, now));
+            }
+        }
+        (quiet, rewritten, largest, merges)
+    }
+
+    /// A trickle writing every half window never goes quiet, so only the 4 rule merges it; one writing every two windows
+    /// merges its run of 2 once per window at most, each merge rewriting under `ONE_CLASS` rows.
+    #[test]
+    fn a_trickle_merges_quietly_at_most_once_a_window() {
+        let (quiet, rewritten, _, merges) = trickle(QUIET_MS / 2);
+        assert_eq!(quiet, 0, "a generation every {} ms: {quiet} quiet merges rewriting {rewritten} rows, {merges} merges in all", QUIET_MS / 2);
+        let (quiet, rewritten, largest, merges) = trickle(2 * QUIET_MS);
+        assert!(quiet > 0, "a generation every {} ms: no quiet merge at all ({merges} merges)", 2 * QUIET_MS);
+        assert!(quiet <= 10 + 1, "a generation every {} ms: {quiet} quiet merges in 10 windows, rewriting {rewritten} rows", 2 * QUIET_MS);
+        assert!(largest < ONE_CLASS, "a generation every {} ms: a quiet merge rewrote {largest} rows, {quiet} of them, {rewritten} in all", 2 * QUIET_MS);
     }
 
     /// A round reads every table once, then only the ones committed since (`refresh`, `Catalog::written`): a table made,
