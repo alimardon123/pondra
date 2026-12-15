@@ -4409,7 +4409,7 @@ mod tests {
         said
     }
 
-    /// A keyed table k's query as a lake inlines it (`query::newest_of`): of its parts kf0 and kf1 (the newer), each key's
+    /// A keyed table k's query as a lake inlines it (`query::newest_frame`): of its parts kf0 and kf1 (the newer), each key's
     /// row of the newest part that has it.
     const K_NEWEST: &str = "CREATE OR REPLACE VIEW k AS SELECT a.c_id, a.tier FROM (SELECT c_id, tier, 0 AS part FROM kf0 UNION ALL SELECT c_id, tier, 1 AS part FROM kf1) a LEFT ANTI JOIN (SELECT c_id, max(part) AS part FROM (SELECT c_id, 0 AS part FROM kf0 UNION ALL SELECT c_id, 1 AS part FROM kf1) u GROUP BY c_id) b ON a.c_id = b.c_id AND a.part < b.part";
 
