@@ -1972,8 +1972,11 @@ impl Drop for Busy {
         let Some((at, s, id)) = self.0.take() else { return };
         let idle = Idle::of(&at, &s); // (as the statement left it: a SET of the session's idle limit holds from now)
         let mut book = at.book.lock().unwrap();
-        let Some(t) = book.txns.get_mut(&s).filter(|t| t.state == State::Open && t.id == id) else { return };
-        t.busy -= 1;
+        let Some(t) = book.txns.get_mut(&s).filter(|t| t.id == id) else { return };
+        t.busy -= 1; // (given back whatever ended the transaction meanwhile: `next` took it)
+        if t.state != State::Open {
+            return;
+        }
         t.used = Instant::now();
         let shorter = idle.after < t.idle.after;
         t.idle = idle;
