@@ -264,6 +264,11 @@ def main():
     harness.BIN = A.bin
     os.environ["PONDRA_LIBRARY"] = A.lib
     os.environ.setdefault("PONDRA_BIN", A.bin)  # (the library's launcher, as inprocess_check.py gives it)
+    # (the lake's own writers append on a clock of their own, each taking a lake version: the audit log 50 ms after a DDL,
+    # pondra.history a second after a statement. A file reads versions its statements made (past.slt: AT (VERSION => 1) is
+    # its first INSERT's), so they're off in every form; no file reads either. Set before any node or library starts.)
+    os.environ.setdefault("PONDRA_AUDIT", "off")
+    os.environ.setdefault("PONDRA_HISTORY", "off")
     table = json.load(open(os.path.join(REPO, "docs/forms.json")))
     files = sorted(f for f in os.listdir(os.path.join(REPO, "tests/forms")) if f.endswith(".slt"))
     if A.only:

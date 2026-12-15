@@ -290,6 +290,7 @@ const ON: &[&str] = &["on", "true", "1", "yes"];
 const SESSION: &[Setting] = &[
     own("search_path", List, Is("public")), // (`path.rs`)
     own("lock_timeout", Time, Is("0")),     // (`locks::lock_wait`)
+    own("idle_in_transaction_session_timeout", Time, Is("0")), // (`txn::Idle`: the shorter of it and PONDRA_TXN_IDLE_SECS; 0 is the node's)
     own("default_transaction_read_only", Bool, Is("off")), // (`txn.rs`, as SET SESSION CHARACTERISTICS sets it)
     own("default_transaction_isolation", Text, Is("read committed")).only(LEVELS, "0A000", SERIALIZABLE),
     own("transaction_isolation", Text, Is("read committed")).only(LEVELS, "0A000", SERIALIZABLE),
@@ -797,8 +798,13 @@ pub(crate) fn tell_checks(level: crate::users::Checks, found: impl IntoIterator<
 
 /// A setting the current session set (`SHOW name`): one set `TO DEFAULT` is unset, as Postgres's is.
 pub fn shown(n: &str) -> Option<String> {
-    let s = crate::temp::current()?;
-    crate::temp::peek(&s, |x| x.settings.get(&name(n)).cloned()).filter(|v| !v.eq_ignore_ascii_case("default")) // (a peek: reading a setting makes no session)
+    let here = crate::temp::here()?;
+    shown_by(&here.at, &here.name, n)
+}
+
+/// A setting session `s` of `at` set (`shown`), read where it isn't the current session (a statement's end: `txn::Busy`).
+pub fn shown_by(at: &crate::temp::Sessions, s: &str, n: &str) -> Option<String> {
+    at.peek(s, |x| x.settings.get(&name(n)).cloned()).filter(|v| !v.eq_ignore_ascii_case("default")) // (a peek: reading a setting makes no session)
 }
 
 /// `EXECUTE`'s arguments put where `$1`, `$2`, … are.
@@ -888,14 +894,14 @@ mod tests {
         }
         let (c, why) = code("Cache_MB", "512").expect("a name a setting had");
         assert!(c == "42704" && why == "cache_mb is now memory_cache_mb: a setting's old name is refused, not read", "{why}");
-        for (n, v, what) in [("statement_timeout", "soon", "a number and its unit"), ("lock_timeout", "-1", "a number and its unit"), ("default_transaction_read_only", "maybe", "on or off")] {
+        for (n, v, what) in [("statement_timeout", "soon", "a number and its unit"), ("lock_timeout", "-1", "a number and its unit"), ("idle_in_transaction_session_timeout", "a while", "a number and its unit"), ("default_transaction_read_only", "maybe", "on or off")] {
             let (c, why) = code(n, v).unwrap_or_else(|| panic!("{n} = {v} is refused"));
             assert!(c == "22023" && why.starts_with(&format!("invalid value for parameter \"{n}\": \"{v}\": it takes")) && why.contains(what), "{why}");
         }
         for (n, v, c) in [("client_encoding", "LATIN1", "22023"), ("standard_conforming_strings", "off", "22023"), ("autocommit", "off", "22023"), ("default_transaction_isolation", "serializable", "0A000"), ("transaction_isolation", "SERIALIZABLE", "0A000"), ("DateStyle", "SQL, DMY", "22023")] {
             assert_eq!(code(n, v).map(|c| c.0), Some(c), "{n} = {v}");
         }
-        for (n, v) in [("statement_timeout", "1.5s"), ("lock_timeout", "200ms"), ("default_transaction_read_only", "ON"), ("client_encoding", "utf8"), ("autocommit", "yes"), ("search_path", "crm, public"),
+        for (n, v) in [("statement_timeout", "1.5s"), ("lock_timeout", "200ms"), ("idle_in_transaction_session_timeout", "5min"), ("default_transaction_read_only", "ON"), ("client_encoding", "utf8"), ("autocommit", "yes"), ("search_path", "crm, public"),
             ("default_transaction_isolation", "repeatable read"), ("DateStyle", "ISO, DMY"), ("extra_float_digits", "3"), ("application_name", "psql"), ("statement_timeout", "DEFAULT")] {
             assert!(code(n, v).is_none(), "{n} = {v} keeps");
         }

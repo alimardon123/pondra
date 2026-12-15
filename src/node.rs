@@ -14403,6 +14403,51 @@ mod tests {
         .await
     }
 
+    /// O2 (12-15): a session's `idle_in_transaction_session_timeout`, set by SET (in its transaction too: the idle time
+    /// after that statement is its) or as its connection starts (`set::at_start`, a Postgres client's options), ends its
+    /// transaction once idle that long where it is shorter than the node's PONDRA_TXN_IDLE_SECS (600 here): 25P03 naming
+    /// the setting, its writes dropped, and a COMMIT says nothing was committed. 0 is the node's, so a transaction set back
+    /// to it stays open past the shorter limit it began with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sessions_idle_in_transaction_session_timeout_ends_its_idle_transaction() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let idle = std::time::Duration::from_millis(800);
+            // (set in the transaction: the upkeep loop, asleep for the node's tick, looks again at once)
+            in_session(&app, "a", "BEGIN").await.unwrap();
+            in_session(&app, "a", "INSERT INTO t VALUES (1)").await.unwrap();
+            in_session(&app, "a", "SET idle_in_transaction_session_timeout = '200ms'").await.unwrap();
+            tokio::time::sleep(idle).await;
+            let e = in_session(&app, "a", "INSERT INTO t VALUES (2)").await.expect_err("ended while idle");
+            assert_eq!(crate::codes::of(&e), "25P03", "{e:#}");
+            assert!(format!("{e:#}").contains("its transaction ended while idle (idle_in_transaction_session_timeout)"), "{e:#}");
+            let e = in_session(&app, "a", "COMMIT").await.expect_err("nothing committed");
+            assert_eq!(crate::codes::of(&e), "25P03", "{e:#}");
+            assert!(format!("{e:#}").contains("ended after 200 ms idle (idle_in_transaction_session_timeout) and rolled back: nothing was committed"), "{e:#}");
+            // (as the connection starts: its transactions begin with it)
+            let options = [("idle_in_transaction_session_timeout".to_string(), "300".to_string())]; // (a bare number is milliseconds)
+            crate::temp::SESSION.sync_scope(crate::temp::named(&app.lake, Some("b".into())), || crate::set::at_start(&options)).unwrap();
+            in_session(&app, "b", "BEGIN").await.unwrap();
+            in_session(&app, "b", "INSERT INTO t VALUES (3)").await.unwrap();
+            tokio::time::sleep(idle).await;
+            let e = in_session(&app, "b", "COMMIT").await.expect_err("nothing committed");
+            assert!(format!("{e:#}").contains("ended after 300 ms idle (idle_in_transaction_session_timeout)"), "{e:#}");
+            // (0 is the node's: set back to it in the transaction, the shorter limit it began with no longer holds)
+            in_session(&app, "c", "SET idle_in_transaction_session_timeout = '200ms'").await.unwrap();
+            in_session(&app, "c", "BEGIN").await.unwrap();
+            in_session(&app, "c", "SET idle_in_transaction_session_timeout = 0").await.unwrap();
+            in_session(&app, "c", "INSERT INTO t VALUES (4)").await.unwrap();
+            tokio::time::sleep(idle).await;
+            in_session(&app, "c", "COMMIT").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM t").await.unwrap(), "4", "the idle ones' writes dropped");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I9c: a default_table_format of iceberg makes a plain CREATE TABLE an own table, but no temporary table or view; a table
     /// that is there keeps its own format, and a database's default is stored (the lake raised first, `ddl::own_default`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15168,6 +15213,37 @@ mod tests {
             }
             let left = under(&app, &folder).await;
             assert!(!left.iter().any(|f| f.ends_with("version-hint.text")), "{left:?}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A version hint written after a plain DROP of an own table stays (`table_formats::put_hint`): the drop keeps the folder for
+    /// UNDROP, and its expiry deletes whatever was written by its end. It names the metadata the drop names, which UNDROP finds there.
+    /// A purge keeps the folder for none (`ddl::keeping_folder`), nor does a drop past its time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_tables_version_hint_written_after_a_plain_drop_stays_for_undrop() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            let stem = hint_settles(&app, "ice").await;
+            let hint = format!("{}/version-hint.text", own_metadata(&app, "ice").await.0.rsplit_once('/').unwrap().0);
+            run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
+            assert!(crate::ddl::keeping_folder(&app.lake, "ice").await.unwrap().is_some(), "a plain drop keeps the folder");
+            app.lake.delete(&hint).await; // (the write's hint not in yet: its task's PUT comes after the drop)
+            crate::table_formats::put_hint(&app.lake, "ice").await.unwrap();
+            assert_eq!(&app.lake.object(&hint).await.expect("the hint, kept with the folder")[..], stem.as_bytes());
+            run_sql(&app, &node, "UNDROP TABLE ice").await.unwrap();
+            assert_eq!(&app.lake.object(&hint).await.unwrap()[..], stem.as_bytes(), "UNDROP finds it");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
+            run_sql(&app, &node, "DROP TABLE ice PURGE").await.unwrap();
+            assert!(crate::ddl::keeping_folder(&app.lake, "ice").await.unwrap().is_none(), "a purge keeps it for none");
+            run_sql(&app, &node, "CREATE TABLE ice0 (a INT) USING iceberg WITH (retention = '0 seconds')").await.unwrap();
+            run_sql(&app, &node, "DROP TABLE ice0").await.unwrap();
+            assert!(crate::ddl::keeping_folder(&app.lake, "ice0").await.unwrap().is_none(), "nor a drop past its time");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

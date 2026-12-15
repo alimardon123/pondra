@@ -16,8 +16,9 @@
 //! A failed statement fails the transaction: until `ROLLBACK` (or `COMMIT`), every statement is refused with 25P02. A plain
 //! CREATE TABLE is the transaction's until COMMIT (`kept_ddl`, `Made`), the rest of DDL runs at once (`ddl_at_once`);
 //! savepoints are `Mark`s; a READ ONLY transaction refuses its writes (25006). An idle
-//! transaction ends after `PONDRA_TXN_IDLE_SECS` (600): its writes are dropped, its locks let go, and its session's
-//! statements are refused (25P03) until a transaction word ends it.
+//! transaction ends after `PONDRA_TXN_IDLE_SECS` (600), or its session's `idle_in_transaction_session_timeout` where that
+//! is shorter (`Idle`): its writes are dropped, its locks let go, and its session's statements are refused (25P03) until
+//! a transaction word ends it.
 use crate::store::*;
 use crate::locks::{lock_wait, passes, Hold, Locks, Place, LOCK_MAX};
 use crate::set::SERIALIZABLE;
@@ -314,6 +315,7 @@ struct Txn {
     staged: Vec<Staged>,   // the tables its CREATE TABLEs made under hidden names (`made_as`): dropped at its end, unless COMMIT named them
     failed: Option<String>,
     used: Instant,          // when a statement last ended (or began): the idle timeout counts from it
+    idle: Idle,             // how long it may sit idle, as its session had it when its last statement ended (`Idle`)
     busy: usize,            // statements in progress (`Busy`): a statement that waits for a lock keeps it alive
     next: i64,              // the next new row's temporary id (-1, -2, …)
 }
@@ -625,6 +627,16 @@ impl Read {
 pub(crate) struct Book {
     txns: HashMap<String, Txn>,
     upkeep: bool,
+    wake: Arc<tokio::sync::Notify>, // (a transaction's idle limit got shorter: the upkeep loop looks again now, `upkeep`)
+}
+
+impl Book {
+    /// How often the upkeep loop looks (`upkeep`): every third of a lock's lease, and a quarter of the shortest idle limit
+    /// of the open transactions (the node's when none), at most every 30 s.
+    fn tick(&self) -> Duration {
+        let idle = self.txns.values().filter(|t| t.state == State::Open).map(|t| t.idle.after).min().unwrap_or_else(idle_limit);
+        (crate::locks::lease() / 3).min(idle / 4).min(Duration::from_secs(30)).max(Duration::from_millis(10))
+    }
 }
 
 tokio::task_local! {
@@ -667,8 +679,8 @@ fn at<R>(s: &str, f: impl FnOnce(&mut Txn) -> R) -> Option<R> {
 /// `at` for the current session.
 fn with_txn<R>(f: impl FnOnce(&mut Txn) -> R) -> Option<R> { at(&crate::temp::current()?, f) }
 
-/// Is session `s`'s transaction ended by the idle timeout, with no transaction word since?
-fn ended(s: &str) -> bool { crate::temp::here().is_some_and(|n| n.at.book.lock().unwrap().txns.get(s).is_some_and(|t| t.state != State::Open)) }
+/// The idle limit that ended session `s`'s transaction, if the idle timeout ended it, with no transaction word since.
+fn ended(s: &str) -> Option<Idle> { crate::temp::here().and_then(|n| n.at.book.lock().unwrap().txns.get(s).filter(|t| t.state != State::Open).map(|t| t.idle)) }
 
 /// The session's open transaction's snapshot, if it has one: every read in it is as of then.
 pub fn snapshot() -> Option<u64> { with_txn(|t| t.snapshot) }
@@ -1691,13 +1703,13 @@ pub async fn protocol(app: &crate::app::App, word: &str) -> Result<(&'static str
 async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let at = crate::temp::here().context(NO_SESSION)?.at; // (the request's node's sessions: its transactions)
     // (an idle end: a COMMIT must not say its writes landed; a transaction word ends the refusal)
-    if ended(s) {
+    if let Some(idle) = ended(s) {
         if word == "COMMIT" {
             end(&at, s);
-            return Err(idle_commit());
+            return Err(idle.commit());
         }
         if !matches!(word, "ROLLBACK" | "BEGIN") {
-            return Err(idle_ended());
+            return Err(idle.ended());
         }
         end(&at, s);
         if word == "ROLLBACK" {
@@ -1781,16 +1793,45 @@ fn idle_limit() -> Duration {
     crate::env::secs("PONDRA_TXN_IDLE_SECS")
 }
 
-/// The error for a session whose transaction the idle timeout ended (25P03): its writes were dropped, so its statements
-/// are refused until a transaction word, never autocommitted.
-fn idle_ended() -> anyhow::Error {
-    crate::codes::coded("25P03", "its transaction ended while idle (PONDRA_TXN_IDLE_SECS): its writes were dropped and its row locks let go; ROLLBACK to go on")
+/// The session's setting that bounds its idle transactions as Postgres's does (`set::SESSION`).
+const IDLE_SETTING: &str = "idle_in_transaction_session_timeout";
+
+/// How long a transaction may sit idle, and what says so: the node's `PONDRA_TXN_IDLE_SECS`, or its session's
+/// `idle_in_transaction_session_timeout` where that is shorter (0, unset or `DEFAULT`: the node's). Read as a transaction
+/// begins and as each of its statements ends (`Busy`), so a SET in it or a startup option (`set::at_start`) holds from
+/// then. The session ends nothing more here than the node's limit does: its transaction ends, 25P03 (Postgres ends the
+/// connection too).
+#[derive(Clone, Copy, PartialEq)]
+struct Idle {
+    after: Duration,
+    by: &'static str,
 }
 
-/// A COMMIT after the idle timeout ended the transaction: nothing was committed, and the answer says so (25P03). Never a
-/// success, which would tell the client its writes landed.
-fn idle_commit() -> anyhow::Error {
-    crate::codes::coded("25P03", format!("the transaction was ended after {} s idle (PONDRA_TXN_IDLE_SECS) and rolled back: nothing was committed", idle_limit().as_secs()))
+impl Idle {
+    /// Session `s`'s limit, in `at`: read before the book is locked, so the sessions' lock and the book's are never held together.
+    fn of(at: &crate::temp::Sessions, s: &str) -> Idle {
+        let node = Idle { after: idle_limit(), by: "PONDRA_TXN_IDLE_SECS" };
+        match crate::set::shown_by(at, s, IDLE_SETTING).as_deref().and_then(crate::settings::limit) {
+            Some(after) if after < node.after => Idle { after, by: IDLE_SETTING },
+            _ => node,
+        }
+    }
+
+    /// The error for a session whose transaction the idle timeout ended (25P03): its writes were dropped, so its statements
+    /// are refused until a transaction word, never autocommitted.
+    fn ended(self) -> anyhow::Error {
+        crate::codes::coded("25P03", format!("its transaction ended while idle ({}): its writes were dropped and its row locks let go; ROLLBACK to go on", self.by))
+    }
+
+    /// A COMMIT after the idle timeout ended the transaction: nothing was committed, and the answer says so (25P03). Never a
+    /// success, which would tell the client its writes landed.
+    fn commit(self) -> anyhow::Error {
+        let after = match self.after.subsec_nanos() {
+            0 => format!("{} s", self.after.as_secs()),
+            _ => format!("{} ms", self.after.as_millis()),
+        };
+        crate::codes::coded("25P03", format!("the transaction was ended after {after} idle ({}) and rolled back: nothing was committed", self.by))
+    }
 }
 
 /// A transaction needs the lake's leader: its commit goes to it over HTTP, and the inbox of a guest whose leader doesn't answer
@@ -1821,6 +1862,7 @@ fn begin(app: &crate::app::App, s: &str, sql: &str, protocol: bool) -> Result<(&
 /// node's sessions (none: it doesn't start, as there is no book to keep it in).
 fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Option<String>, protocol: bool) -> bool {
     let Some(at) = crate::temp::sessions(&app.lake) else { return false };
+    let idle = Idle::of(&at, s);
     let mut book = at.book.lock().unwrap();
     if book.txns.contains_key(s) {
         return false;
@@ -1829,9 +1871,12 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let txn = Txn {
         id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: false, leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), busy: 0, next: -1,
+        used: Instant::now(), idle, busy: 0, next: -1,
     };
     book.txns.insert(s.to_string(), txn);
+    if idle.after < idle_limit() {
+        book.wake.notify_one(); // (a running loop's tick may be the node's limit's)
+    }
     if !book.upkeep {
         book.upkeep = true;
         app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, upkeep(Arc::downgrade(&at)));
@@ -1925,12 +1970,19 @@ impl Busy {
 impl Drop for Busy {
     fn drop(&mut self) {
         let Some((at, s, id)) = self.0.take() else { return };
-        at_in(&at, &s, |t| {
-            if t.id == id {
-                t.busy -= 1;
-                t.used = Instant::now();
-            }
-        });
+        let idle = Idle::of(&at, &s); // (as the statement left it: a SET of the session's idle limit holds from now)
+        let mut book = at.book.lock().unwrap();
+        let Some(t) = book.txns.get_mut(&s).filter(|t| t.id == id) else { return };
+        t.busy -= 1; // (given back whatever ended the transaction meanwhile: `next` took it)
+        if t.state != State::Open {
+            return;
+        }
+        t.used = Instant::now();
+        let shorter = idle.after < t.idle.after;
+        t.idle = idle;
+        if shorter {
+            book.wake.notify_one();
+        }
     }
 }
 
@@ -1973,7 +2025,7 @@ pub fn gate(lake: &Lake, sql: &str) -> Result<()> {
         return unopened(sql);
     };
     if t.state != State::Open {
-        return Err(idle_ended());
+        return Err(t.idle.ended());
     }
     t.used = Instant::now();
     refused(t, || write_word(sql))?;
@@ -2047,23 +2099,27 @@ pub fn unlock_all(at: &crate::temp::Sessions) -> Vec<Place> {
     at.book.lock().unwrap().txns.values_mut().filter(|t| t.locked).map(|t| { t.locked = false; place(t) }).collect()
 }
 
-/// Every third of a lock's lease, and a quarter of the idle limit (at most every 30 s): transactions idle for
-/// `PONDRA_TXN_IDLE_SECS` end, ended ones older than `ENDED_FOR` are forgotten, and the locks of the rest are renewed, so a
+/// Every third of a lock's lease, and a quarter of the shortest idle limit (at most every 30 s, `Book::tick`; at once when
+/// one gets shorter): transactions idle for their limit (`Idle`) end, ended ones older than `ENDED_FOR` are forgotten, and
+/// the locks of the rest are renewed, so a
 /// session idle in its transaction keeps them while it lives (ADR-067 §4: a lease is for a node that died, not for an idle
 /// session). Once the book is empty, this stops, under the book's lock (`start` starts it again under the same lock). It
 /// holds the node's sessions by a weak handle, and no strong one across a tick's sleep: once they are gone (the lake
 /// stopped), this stops too.
 async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
     loop {
-        let tick = (crate::locks::lease() / 3).min(idle_limit() / 4).min(Duration::from_secs(30)).max(Duration::from_millis(10));
-        tokio::time::sleep(tick).await;
+        let (tick, wake) = {
+            let Some(at) = sessions.upgrade() else { return };
+            let book = at.book.lock().unwrap();
+            (book.tick(), book.wake.clone())
+        };
+        let _ = tokio::time::timeout(tick, wake.notified()).await; // (the tick, or sooner where a limit got shorter)
         let Some(at) = sessions.upgrade() else { return };
         let (gone, holding, done) = {
             let mut book = at.book.lock().unwrap();
-            let idle = idle_limit();
             // (a statement in progress, a wait for a lock included, makes a transaction busy, not idle)
             let mut gone = vec![];
-            for t in book.txns.values_mut().filter(|t| t.state == State::Open && t.busy == 0 && t.used.elapsed() >= idle) {
+            for t in book.txns.values_mut().filter(|t| t.state == State::Open && t.busy == 0 && t.used.elapsed() >= t.idle.after) {
                 if t.locked {
                     gone.push(place(t));
                     t.locked = false;
@@ -4675,7 +4731,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1,
         };
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert!(held(&a, "ann~t") && !held(&b, "ann~t"), "in a's book alone");
@@ -4723,7 +4779,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), busy: 0, next: -1,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });

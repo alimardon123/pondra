@@ -335,14 +335,18 @@ fn literal_type(v: &str) -> Option<String> {
 
 /// `pondra.parameters('etl/orders.sql')` in a query: the file's parameters, as rows (name, type,
 /// default, required, description) put in its place where SQL comes in.
-pub async fn parameters_in(lake: &crate::store::Lake, sql: &str) -> Result<String> {
+pub async fn parameters_in(lake: &crate::store::Lake, sql: &str) -> Result<Option<String>> {
     use datafusion::sql::sqlparser::tokenizer::Token;
     if !crate::text::contains_ci(sql, "parameters") { // (one automaton's read: a bulk INSERT's text is long)
-        return Ok(sql.to_string());
+        return Ok(None);
+    }
+    let calls = crate::find::calls_of(sql, "parameters");
+    if calls.is_empty() {
+        return Ok(None); // (the text as it was: a bulk INSERT's isn't copied)
     }
     let mut out = String::new();
     let mut last = 0;
-    for (at, args) in crate::find::calls_of(sql, "parameters") {
+    for (at, args) in calls {
         let [Token::SingleQuotedString(file)] = &args[..] else {
             return Err(crate::codes::coded("42601", "pondra.parameters('path'): a file's path, in quotes"));
         };
@@ -357,7 +361,7 @@ pub async fn parameters_in(lake: &crate::store::Lake, sql: &str) -> Result<Strin
         last = at.end;
     }
     out.push_str(&sql[last..]);
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Parameters as a subquery of rows, in the file's order (one VALUES list: one batch).
