@@ -823,7 +823,7 @@ def layered(bin_path, data):
     m = Pondra(bin_path)
     try:
         m.rows, m.lock, m.layered = data, threading.Lock(), True
-        for st in list(statements(data)) + [s.format(database=m.lake) for s in meaning_spec()["layer"]]:
+        for st in list(statements(data)) + [s.replace("{database}", m.lake) for s in meaning_spec()["layer"]]:
             m.run(st)
     except BaseException:
         m.stop()
