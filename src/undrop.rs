@@ -43,6 +43,10 @@ pub struct Kept {
     /// when it comes back, so its rows are its sources' as they are then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub made: String,
+    /// The lasting ids of the entries the statement in `made` makes again, by key: put back as it comes back, so it keeps them
+    /// (12-15 audit L1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<(String, String)>,
 }
 
 impl Kept {
@@ -72,7 +76,7 @@ pub async fn aside(lake: &Lake, kind: &str, name: &str, keys: &[String]) -> Resu
 /// The same, for a drop that took `with` along, and `lost` that it kept nowhere (kept for `keep_ms`: as long as the
 /// longest kept of them, and never less than the default).
 pub async fn aside_with(lake: &Lake, kind: &str, name: &str, keys: &[String], with: Vec<(String, String)>, lost: Vec<Value>, keep_ms: u64) -> Result<Vec<(String, Vec<u8>)>> {
-    record(lake, kind, name, keys, with, lost, keep_ms, String::new()).await
+    record(lake, kind, name, keys, with, lost, keep_ms, String::new(), vec![]).await
 }
 
 /// The puts that keep each of `with` but its tables (which keep their own retention) for `keep_ms` at least: what a drop took
@@ -88,13 +92,14 @@ pub async fn kept_as_long(lake: &Lake, with: &[(String, String)], keep_ms: u64) 
     Ok(puts)
 }
 
-/// The puts that keep `name`, of `kind`, as the statement `made` that makes it again, with the comments on it.
-pub async fn aside_made(lake: &Lake, kind: &str, name: &str, made: String) -> Result<Vec<(String, Vec<u8>)>> {
-    record(lake, kind, name, &[], vec![], vec![], crate::ddl::KEEP_MS, made).await
+/// The puts that keep `name`, of `kind`, as the statement `made` that makes it again, with the comments on it, and the lasting
+/// ids `ids` of the entries it makes (by key), which UNDROP puts back.
+pub async fn aside_made(lake: &Lake, kind: &str, name: &str, made: String, ids: Vec<(String, String)>) -> Result<Vec<(String, Vec<u8>)>> {
+    record(lake, kind, name, &[], vec![], vec![], crate::ddl::KEEP_MS, made, ids).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn record(lake: &Lake, kind: &str, name: &str, keys: &[String], with: Vec<(String, String)>, lost: Vec<Value>, keep_ms: u64, made: String) -> Result<Vec<(String, Vec<u8>)>> {
+async fn record(lake: &Lake, kind: &str, name: &str, keys: &[String], with: Vec<(String, String)>, lost: Vec<Value>, keep_ms: u64, made: String, ids: Vec<(String, String)>) -> Result<Vec<(String, Vec<u8>)>> {
     let family = family(kind)?;
     let mut records = vec![];
     for k in keys.iter().cloned().chain([format!("cm/{family}/{name}")]) {
@@ -108,7 +113,7 @@ async fn record(lake: &Lake, kind: &str, name: &str, keys: &[String], with: Vec<
     // (later than the name's last kept copy, so two drops in one millisecond keep two)
     let last = lake.cat.scan::<Times>(&format!("{PREFIX}{family}/{name}/"), &format!("{PREFIX}{family}/{name}0")).await?.last().map(|(_, t)| t.at_ms);
     let at_ms = crate::log::now_ms().max(last.map_or(0, |l| l + 1));
-    let kept = Kept { at_ms, keep_ms: keep_ms.max(crate::ddl::KEEP_MS), kind: kind.to_string(), by: crate::auth::name(), records, with, lost, made };
+    let kept = Kept { at_ms, keep_ms: keep_ms.max(crate::ddl::KEEP_MS), kind: kind.to_string(), by: crate::auth::name(), records, with, lost, made, ids };
     Ok(vec![(key(family, name, at_ms), json(&kept))])
 }
 
@@ -172,8 +177,13 @@ pub async fn undrop(lake: &Lake, kind: &str, name: &str, by: &crate::auth::Princ
             crate::ddl::apply(lake, d, by).await.with_context(|| format!("making {kind} {name} again"))?;
         }
     }
-    let puts = kept.records.into_iter().map(|(k, v)| (k, json(&v))).collect();
-    lake.cat.commit(puts, &[at]).await?;
+    let puts: Vec<(String, Vec<u8>)> = kept.records.into_iter().map(|(k, v)| (k, json(&v))).collect();
+    // (the entries the statement made, each with its lasting id as it was, changed in the write order: what the view's first
+    // fill wrote there since (`views::bound`) stays. A write keeps a non-empty id, so it stays too)
+    let ids = kept.ids.into_iter().map(|(key, id)| (key, id_put_back(id))).collect();
+    if let Some(done) = lake.cat.write_with(puts, &[at], ids).await? {
+        done.await?;
+    }
     let mut out = j!({shown: name, "undropped": true});
     let mut left = kept.lost;
     if !kept.with.is_empty() {
@@ -185,6 +195,20 @@ pub async fn undrop(lake: &Lake, kind: &str, name: &str, by: &crate::auth::Princ
         out["left"] = j!(left);
     }
     Ok(out)
+}
+
+/// The change that puts `id` back as an entry's lasting id (`Kept::ids`), on the value the write order has for it then: the
+/// rest as it is, none where the entry is gone or isn't an object.
+fn id_put_back(id: String) -> crate::store::Change<'static> {
+    Box::new(move |now: Option<&[u8]>| {
+        let Some(raw) = now else { return Ok(None) };
+        let Ok(Value::Object(mut entry)) = serde_json::from_slice::<Value>(raw) else { return Ok(None) };
+        if entry.get(crate::store::OBJECT_ID).and_then(Value::as_str) == Some(id.as_str()) {
+            return Ok(None); // (it has it already)
+        }
+        entry.insert(crate::store::OBJECT_ID.to_string(), Value::String(id));
+        Ok(Some(json(&entry)))
+    })
 }
 
 /// What a drop took along, brought back after it: tables first, then routines, then what reads them (a schema's views,
@@ -531,6 +555,46 @@ mod tests {
         assert!(again.contains("pondra.dropped"), "{again}");
         run(&lake, "CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT a FROM t").await.unwrap();
         assert!(all(&lake).await.unwrap().is_empty(), "a view replaced isn't kept: only a DROP keeps one");
+    }
+
+    /// UNDROP keeps the lasting ids (`store::OBJECT_ID`) a materialized view's entries had, its view's and its table's, as a plain
+    /// view's does (12-15 audit L1): the statement that makes it again would mint new ones.
+    #[tokio::test]
+    async fn undrop_materialized_view_keeps_its_ids() {
+        async fn lasting(lake: &Lake, key: &str) -> String {
+            lake.cat.get::<Value>(key).await.unwrap().and_then(|v| v.get(crate::store::OBJECT_ID).and_then(|i| i.as_str()).map(str::to_string)).unwrap_or_default()
+        }
+        let lake = lake().await;
+        crate::format::set(&lake, crate::format::OBJECT_IDS).await.unwrap(); // (a lake at the format that mints ids)
+        crate::write::create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await.unwrap();
+        run(&lake, "CREATE MATERIALIZED VIEW mv AS SELECT a, count(*) AS n FROM t GROUP BY a").await.unwrap();
+        run(&lake, "CREATE VIEW pv AS SELECT a FROM t").await.unwrap();
+        let (view, table) = (lasting(&lake, &crate::views::view_key("mv")).await, lasting(&lake, &crate::store::table_key("mv")).await);
+        assert!(!view.is_empty() && !table.is_empty(), "a materialized view's entries have ids: {view} {table}");
+        run(&lake, "DROP MATERIALIZED VIEW mv").await.unwrap();
+        run(&lake, "UNDROP MATERIALIZED VIEW mv").await.unwrap();
+        assert_eq!(lasting(&lake, &crate::views::view_key("mv")).await, view, "its view keeps its id");
+        assert_eq!(lasting(&lake, &crate::store::table_key("mv")).await, table, "its table keeps its id");
+        let plain = lasting(&lake, &crate::ddl::query_key("pv")).await; // (a plain view's entry is its query's)
+        assert!(!plain.is_empty(), "a view has an id");
+        run(&lake, "DROP VIEW pv").await.unwrap();
+        run(&lake, "UNDROP VIEW pv").await.unwrap();
+        assert_eq!(lasting(&lake, &crate::ddl::query_key("pv")).await, plain, "a plain view's UNDROP keeps its id");
+    }
+
+    /// UNDROP's put-back of a lasting id changes the entry as the write order has it then (`id_put_back`, L1's review of #1798):
+    /// what was written there between the statement that made it again and UNDROP's commit (a view's first fill, `views::bound`)
+    /// stays, and an entry gone since isn't made again.
+    #[tokio::test]
+    async fn an_id_put_back_keeps_what_was_written_since() {
+        let lake = lake().await;
+        lake.cat.commit(vec![("v/mv".to_string(), json(&j!({"sql": "SELECT 1", "upto": 1})))], &[]).await.unwrap();
+        let back = id_put_back("kept-id".to_string()); // (made from no read: it reads the value when the write runs)
+        lake.cat.commit(vec![("v/mv".to_string(), json(&j!({"sql": "SELECT 1", "upto": 7})))], &[]).await.unwrap(); // (a fill, since)
+        lake.cat.write_with(vec![], &[], vec![("v/mv".to_string(), back)]).await.unwrap().expect("a change that writes").await.unwrap();
+        let now = lake.cat.get::<Value>("v/mv").await.unwrap().expect("the entry");
+        assert_eq!((now["upto"].clone(), now[crate::store::OBJECT_ID].clone()), (j!(7), j!("kept-id")), "the fill's end stays, with the id: {now}");
+        assert!(lake.cat.write_with(vec![], &[], vec![("v/gone".to_string(), id_put_back("x".into()))]).await.unwrap().is_none(), "an entry gone since: nothing");
     }
 
     /// A dropped database stays as it was in its folder, under its mark: out of the listing of databases and refused an

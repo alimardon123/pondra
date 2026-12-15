@@ -2852,11 +2852,94 @@ mod tests {
             .unwrap();
     }
 
+    /// A lasting id (`store::OBJECT_ID`) is minted new only at `format::OBJECT_IDS` (12-15 audit L1): below it an entry is left with
+    /// none, an entry that carries one keeps it when a statement writes it again, and a table takes its marks as its id.
+    #[test]
+    fn a_new_id_is_minted_only_at_the_object_ids_format() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(object_id_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn object_id_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            // (a lake a build before made, at RELEASED: its stamp as that build left it, and not made by this process)
+            crate::format::as_if_made_before(&lake);
+            let stamp = crate::format::Stamp { format: crate::format::RELEASED, by: "a build before".into() };
+            lake.cat.commit(vec![(crate::format::KEY.to_string(), serde_json::to_vec(&stamp).unwrap())], &[]).await.unwrap();
+            Box::pin(in_session(&app, "s", "CREATE SEQUENCE s1")).await.unwrap();
+            assert_eq!(lasting_id(&lake, "sq/s1").await, "", "below format {}, a new entry keeps none", crate::format::OBJECT_IDS);
+            // (an entry that carries an id keeps it when a statement puts it again)
+            Box::pin(in_session(&app, "s", "CREATE SEQUENCE s2")).await.unwrap();
+            let mut s2 = lake.cat.get::<serde_json::Value>("sq/s2").await.unwrap().expect("s2");
+            s2["object_id"] = "kept1".into();
+            lake.cat.commit(vec![("sq/s2".to_string(), serde_json::to_vec(&s2).unwrap())], &[]).await.unwrap();
+            Box::pin(in_session(&app, "s", "ALTER SEQUENCE s2 INCREMENT BY 2")).await.unwrap();
+            assert_eq!(lasting_id(&lake, "sq/s2").await, "kept1", "a write keeps the id it carries");
+            // (a table made below takes its marks as its id: the same at any format)
+            Box::pin(in_session(&app, "s", "CREATE TABLE tt (x BIGINT)")).await.unwrap();
+            let tt = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("tt")).await.unwrap().expect("tt");
+            assert!(!tt.object_id.is_empty() && Some(tt.object_id.0.as_str()) == tt.marks.as_deref(), "its id is its marks: {:?}", tt.marks);
+            crate::format::set(&lake, crate::format::OBJECT_IDS).await.unwrap();
+            Box::pin(in_session(&app, "s", "ALTER SEQUENCE s1 INCREMENT BY 2")).await.unwrap();
+            let s1 = lasting_id(&lake, "sq/s1").await;
+            assert!(!s1.is_empty(), "at format {}, a write that carries none mints one", crate::format::OBJECT_IDS);
+            Box::pin(in_session(&app, "s", "CREATE SEQUENCE s3")).await.unwrap();
+            let s3 = lasting_id(&lake, "sq/s3").await;
+            assert!(!s3.is_empty() && s3 != s1, "a new object gets an id of its own");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// The lasting id an entry carries, or "" (`store::OBJECT_ID`).
+    async fn lasting_id(lake: &crate::store::Lake, key: &str) -> String {
+        lake.cat.get::<serde_json::Value>(key).await.unwrap().and_then(|v| v.get(crate::store::OBJECT_ID).and_then(|i| i.as_str()).map(str::to_string)).unwrap_or_default()
+    }
+
+    /// A lake this build makes starts where a new entry takes its lasting id (`format::first`, `format::OBJECT_IDS`), and its
+    /// entries take theirs from its first write, before its stamp says so (`store::Catalog::at_least`, L1's review of #1798).
+    #[test]
+    fn a_lake_this_build_makes_starts_where_ids_are_minted() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(object_id_start_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn object_id_start_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            // (made here: its entries get their ids from its first write, before `alone` or `raise` stamps it)
+            Box::pin(in_session(&app, "s", "CREATE SEQUENCE s0")).await.unwrap();
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::OBJECT_IDS, "not stamped yet");
+            assert!(!lasting_id(&lake, "sq/s0").await.is_empty(), "an entry made before the stamp has its id");
+            crate::format::alone(&lake).await.unwrap();
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::OBJECT_IDS);
+            Box::pin(in_session(&app, "s", "CREATE SEQUENCE s1")).await.unwrap();
+            assert!(!lasting_id(&lake, "sq/s1").await.is_empty(), "a new entry has its id");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     async fn fed_format_steps() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
-            crate::format::alone(&lake).await.unwrap(); // (tags are kept from format 6: `about::lists_kept`)
+            crate::format::set(&lake, crate::format::TOLD).await.unwrap(); // (where a lake a build before made starts: below the format this test raises it to)
             for sql in ["CREATE TABLE people (id BIGINT, email TEXT)", "INSERT INTO people VALUES (1, 'a@x.com')", "CREATE TABLE copy (id BIGINT, address TEXT)"] {
                 Box::pin(in_session(&app, "s", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
