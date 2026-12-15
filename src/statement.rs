@@ -774,23 +774,36 @@ async fn front_of(app: &App, sent: &str, typed: bool, scope: &crate::rights::Sco
     Ok(Some(one))
 }
 
-/// What a statement's answer will be, found without running it (`describe`).
+/// What a statement's answer will be, found without running it (Flight's `describe`, the Postgres door's `described_here`).
 pub enum Described {
     /// A query: the columns of its rows, planned for the caller.
     Rows(datafusion::arrow::datatypes::SchemaRef),
+    /// A query as it runs, its front expanded, for the Postgres door to plan as it plans any (`described_here`).
+    Query(String),
+    /// The columns of the rows it answers, known before it runs, though only running it answers them: a write's with
+    /// RETURNING, a WITH's that writes and returns rows (the Postgres door's, `described_here`).
+    Said(datafusion::arrow::datatypes::SchemaRef),
+    /// A cursor's statement (the Postgres door's): FETCH's columns, its cursor's, which a DECLARE may change; none for DECLARE,
+    /// MOVE and CLOSE.
+    Cursor(Option<datafusion::arrow::datatypes::SchemaRef>),
     /// A write sent as a query (DB-API's `execute`): its answer is the count it wrote, once it has run.
     Count,
-    /// Known only by running it: a CALL or DO, a write with RETURNING, several statements.
+    /// It answers no rows (the Postgres door's): a transaction's or a session's word, SET, a variable's change, REFRESH,
+    /// CHECKPOINT.
+    Nothing,
+    /// Known only by running it: a CALL or DO, a script, several statements (and, for Flight, a write with RETURNING and
+    /// everything above but a query and a write).
     Runs,
 }
 
-/// What `sql`'s answer will be, without running it, as `scope` would be answered: Flight's GetFlightInfo asks it (and a
-/// prepared statement's Describe may). Phase 1 (the session's language), then for one plain statement the front and its
-/// class (`plain_of`) and its plan, refused as its run would be; nothing runs, and nothing is audited. It is read as a
-/// statement of its own (`context::scope`), as `run` reads one: what the front makes for its plan is kept there, so a
-/// `pondra.diff_steps` call is planned, not counted (11-30 audit M5). `given`: a prepared statement's values for its
-/// `$name`s, bound into its text as the script runner binds them, so a value in a select list or a LIMIT is described as
-/// it runs, and one missing is refused in the words its run says (`routines::unbound`). None: a statement sent alone.
+/// What `sql`'s answer will be, without running it, as `scope` would be answered: Flight's GetFlightInfo asks it. Phase 1
+/// (the session's language), then for one plain statement the front and its class (`plain_of`) and its plan, refused as its
+/// run would be; nothing runs, and nothing is audited. It is read as a statement of its own (`context::scope`), as `run`
+/// reads one: what the front makes for its plan is kept there, so a `pondra.diff_steps` call is planned, not counted (11-30
+/// audit M5). `given`: a prepared statement's values for its `$name`s, bound into its text as the script runner binds them,
+/// so a value in a select list or a LIMIT is described as it runs, and one missing is refused in the words its run says
+/// (`routines::unbound`). None: a statement sent alone. Anything but a query or a write is `Runs`, its columns not worked
+/// out.
 pub async fn describe(app: &App, sql: &str, given: Option<&HashMap<String, serde_json::Value>>, scope: &crate::rights::Scope) -> Result<Described> {
     crate::context::scope(describe_in(app, sql, given, scope)).await
 }
@@ -812,6 +825,49 @@ async fn describe_in(app: &App, sql: &str, given: Option<&HashMap<String, serde_
     Ok(match plain_of(app, &read, scope).await? {
         Some((_, one)) => Described::Rows(crate::with_writes::planned(app, &one.text, scope).await?),
         None => Described::Runs,
+    })
+}
+
+/// The Postgres door's Describe of `read`, read as `run` reads it: its text in the session's language already (phase 1 at
+/// its Parse), its Bind's values, or NULL, written in for its `$i`s. Classed in the order `routines::one_of` runs a statement
+/// (a cursor's, a script, one that answers no rows, one that runs code; several statements refused, as Postgres refuses
+/// them in a prepared statement), then its front expanded, as its run's is: a writing WITH's
+/// or a RETURNING's columns, a write, or a query for the door to plan (`Query`). A write's refusal is its Execute's, which
+/// fails its transaction, as its run's does. In its caller's context (its prepared statement's, `context::carried`), so the
+/// Execute after it finds the parses it made.
+#[cfg(feature = "doors")]
+pub(crate) async fn described_here(app: &App, read: &str, scope: &crate::rights::Scope) -> Result<Described> {
+    if let Some(cmd) = crate::cursors::of(read) {
+        return Ok(Described::Cursor(crate::cursors::columns(&cmd?)?));
+    }
+    if crate::script::is(read) {
+        return Ok(Described::Runs); // (before the words below: a block may begin with BEGIN)
+    }
+    if crate::text::control(read).is_some() || crate::set::is(read) || crate::vars::change(read).is_some() || crate::rerun::refresh_of(read).is_some() || crate::write::checkpoint(read) {
+        return Ok(Described::Nothing);
+    }
+    if routines::runs_procedure(read) {
+        return Ok(Described::Runs);
+    }
+    if single_statement(read).is_none() {
+        return Err(crate::codes::coded("42601", "cannot insert multiple commands into a prepared statement")); // (Postgres's words)
+    }
+    let Some(one) = front_of(app, read, false, scope).await? else { return Ok(Described::Runs) }; // (an extension's statement)
+    if let Some(w) = crate::with_writes::of(&one.text) {
+        return Ok(match crate::with_writes::columns(app, &w?, scope).await? {
+            Some(schema) => Described::Said(schema),
+            None => Described::Count, // (a write with no RETURNING answers no columns)
+        });
+    }
+    if let Some(r) = crate::returning::of(&one.text) {
+        return Ok(Described::Said(crate::returning::columns(app, &r, scope).await?));
+    }
+    if crate::write::parse(&one.text).is_some() {
+        return Ok(Described::Count); // (refused or not)
+    }
+    Ok(match plain_statement(&one.text) {
+        true => Described::Query(one.text),
+        false => Described::Runs,
     })
 }
 
