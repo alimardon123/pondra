@@ -119,29 +119,41 @@ pub(crate) fn hint_own(lake: &Lake, table: &str) {
     });
 }
 
-/// The hint of own table `table` as its entry names it now (`hint_of`).
+/// The hint of own table `table` as its entry names it now (`hint_of`), or, the table dropped, as its newest drop names it while
+/// that drop keeps the folder (`ddl::keeping_folder`): a plain DROP keeps the folder for UNDROP, hint and all.
 async fn hint_now(lake: &Lake, table: &str) -> anyhow::Result<Option<(String, String)>> {
-    Ok(lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await?.and_then(|m| hint_of(&m, table)))
+    if let Some(m) = lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await? {
+        return Ok(hint_of(&m, table));
+    }
+    #[cfg(feature = "lake")]
+    if let Some(d) = crate::ddl::keeping_folder(lake, table).await? {
+        return Ok(hint_of(&d.meta, table));
+    }
+    Ok(None)
 }
 
-/// What `hint_own` writes: the hint as the entry names it, then the entry read again, and the hint written again while the entry
-/// names another file (at most three times). An entry gone meanwhile deletes the hint just written: a DROP's purge can't see a write
-/// made after its sweep (`tier::own_folder_gone` deletes only what was written by the drop's end).
-async fn put_hint(lake: &Lake, table: &str) -> anyhow::Result<()> {
+/// What `hint_own` writes: the hint as `hint_now` names it, then that read again, and done once it reads the same (at most three
+/// rounds). Once it names none, the hint this wrote is deleted: a drop that doesn't keep the folder (a purge, or one past its time)
+/// can't see a write made after it (`tier::own_folder_gone` deletes only what was written by the drop's end). A name read again
+/// after a delete (an UNDROP between the entry's read and the drop's) is written again.
+pub(crate) async fn put_hint(lake: &Lake, table: &str) -> anyhow::Result<()> {
     use object_store::{path::Path, ObjectStoreExt};
     let mut written: Option<String> = None;
     for _ in 0..3 {
-        let Some((path, stem)) = hint_now(lake, table).await? else { break };
-        lake.store.put(&Path::from(path.as_str()), stem.clone().into_bytes().into()).await?; // (only a hint)
-        match hint_now(lake, table).await? {
-            Some((p, s)) if p == path && s == stem => return Ok(()),
-            Some(_) => {}
-            None => {
-                lake.delete(&path).await;
-                return Ok(());
+        let seen = hint_now(lake, table).await?;
+        match &seen {
+            Some((path, stem)) => {
+                lake.store.put(&Path::from(path.as_str()), stem.clone().into_bytes().into()).await?; // (only a hint)
+                written = Some(path.clone());
             }
+            None => match written.take() {
+                Some(path) => lake.delete(&path).await,
+                None => return Ok(()),
+            },
         }
-        written = Some(path);
+        if hint_now(lake, table).await? == seen {
+            return Ok(());
+        }
     }
     if let Some(path) = written {
         if hint_now(lake, table).await?.is_none() {

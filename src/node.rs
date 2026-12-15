@@ -15174,6 +15174,37 @@ mod tests {
         .await
     }
 
+    /// A version hint written after a plain DROP of an own table stays (`table_formats::put_hint`): the drop keeps the folder for
+    /// UNDROP, and its expiry deletes whatever was written by its end. It names the metadata the drop names, which UNDROP finds there.
+    /// A purge keeps the folder for none (`ddl::keeping_folder`), nor does a drop past its time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_tables_version_hint_written_after_a_plain_drop_stays_for_undrop() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ice VALUES (1)").await.unwrap();
+            let stem = hint_settles(&app, "ice").await;
+            let hint = format!("{}/version-hint.text", own_metadata(&app, "ice").await.0.rsplit_once('/').unwrap().0);
+            run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
+            assert!(crate::ddl::keeping_folder(&app.lake, "ice").await.unwrap().is_some(), "a plain drop keeps the folder");
+            app.lake.delete(&hint).await; // (the write's hint not in yet: its task's PUT comes after the drop)
+            crate::table_formats::put_hint(&app.lake, "ice").await.unwrap();
+            assert_eq!(&app.lake.object(&hint).await.expect("the hint, kept with the folder")[..], stem.as_bytes());
+            run_sql(&app, &node, "UNDROP TABLE ice").await.unwrap();
+            assert_eq!(&app.lake.object(&hint).await.unwrap()[..], stem.as_bytes(), "UNDROP finds it");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
+            run_sql(&app, &node, "DROP TABLE ice PURGE").await.unwrap();
+            assert!(crate::ddl::keeping_folder(&app.lake, "ice").await.unwrap().is_none(), "a purge keeps it for none");
+            run_sql(&app, &node, "CREATE TABLE ice0 (a INT) USING iceberg WITH (retention = '0 seconds')").await.unwrap();
+            run_sql(&app, &node, "DROP TABLE ice0").await.unwrap();
+            assert!(crate::ddl::keeping_folder(&app.lake, "ice0").await.unwrap().is_none(), "nor a drop past its time");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// PURGE of an own table isn't undropped, and its folder goes at the next round (`set_aside` keeps it for none).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_purged_isnt_undropped_and_its_folder_goes_at_the_next_round() {

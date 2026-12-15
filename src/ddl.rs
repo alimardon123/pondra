@@ -2207,6 +2207,21 @@ pub struct Dropped {
     pub purge: bool,
 }
 
+/// Table `name`'s newest drop, while it keeps the table's folder with whatever is written in it now: kept to be undropped till its
+/// time (its expiry deletes only what was written by its end, `tier::own_folder_gone`), or a registered table's, handed back as it
+/// is at its expiry (no PURGE). A purge's, or one past its time, doesn't (None). What a give-out kept aside is the live table's past
+/// (`Dropped::given`), never a drop's.
+pub(crate) async fn keeping_folder(lake: &Lake, name: &str) -> Result<Option<Dropped>> {
+    let now = crate::log::now_ms();
+    let newest = drops_of(lake, name).await?.pop().map(|(_, d)| d);
+    Ok(newest.filter(|d| !d.given && (now < d.at_ms.saturating_add(d.keep_ms) || (d.meta.registered && !d.purge))))
+}
+
+/// Table `name`'s drops kept (`dt/{name}/{at}`), by key: oldest first.
+async fn drops_of(lake: &Lake, name: &str) -> Result<Vec<(String, Dropped)>> {
+    lake.cat.scan::<Dropped>(&format!("dt/{name}/"), &format!("dt/{name}0")).await
+}
+
 /// Every dropped table still kept: (its name, what was kept), oldest first for each name.
 pub async fn dropped(lake: &Lake) -> Result<Vec<(String, Dropped)>> {
     Ok(lake.cat.scan::<Dropped>("dt/", "dt0").await?.into_iter().map(|(k, d)| (k[3..].rsplit_once('/').map_or(&k[3..], |(n, _)| n).to_string(), d)).collect())
@@ -2231,7 +2246,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
     if taken {
         return Err(crate::codes::coded("42P07", format!("{name} exists: rename it (ALTER TABLE {name} RENAME TO …), then UNDROP TABLE {name}")));
     }
-    let mut kept: Vec<(String, Dropped)> = lake.cat.scan::<Dropped>(&format!("dt/{name}/"), &format!("dt/{name}0")).await?;
+    let mut kept = drops_of(lake, name).await?;
     let now = crate::log::now_ms();
     kept.retain(|(_, d)| !d.given && (d.meta.kept_by().is_none() || now < d.at_ms.saturating_add(d.keep_ms))); // (an own table's past its time: `tier::expire_with` deletes its folder, I9e; what a give-out kept aside is the live table's past, I12a)
     let Some((key, d)) = kept.pop() else {
