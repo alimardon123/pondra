@@ -1,0 +1,85 @@
+[
+ {
+  "id": "e01",
+  "question": "Which measures is the shop's net revenue worked out from? Give each by its name as SQL names it.",
+  "lanes": [
+   "pondra+meaning"
+  ],
+  "ordered": false,
+  "sql": "SELECT source_column FROM pondra.lineage WHERE how = 'measure' AND target = 'shop.sales' AND target_column = 'net_revenue'",
+  "duckdb": "SELECT * FROM (VALUES ('gross_sales'), ('discount_given'), ('returned_sales')) t(m)"
+ },
+ {
+  "id": "e02",
+  "question": "Where does the shop's average order value come from? List every measure it is worked out from, and the measures those are worked out from, down to the ones made from no other measure. Give each by its name as SQL names it.",
+  "lanes": [
+   "pondra+meaning"
+  ],
+  "ordered": false,
+  "sql": "WITH RECURSIVE walk(m) AS (SELECT source_column FROM pondra.lineage WHERE how = 'measure' AND target = 'shop.sales' AND target_column = 'aov' UNION SELECT l.source_column FROM pondra.lineage l JOIN walk w ON l.target_column = w.m WHERE l.how = 'measure' AND l.target = 'shop.sales') SELECT m FROM walk",
+  "duckdb": "SELECT * FROM (VALUES ('net_revenue'), ('orders'), ('gross_sales'), ('discount_given'), ('returned_sales')) t(m)"
+ },
+ {
+  "id": "e03",
+  "question": "Which tables does the view that defines net revenue read? Give each as SQL names it.",
+  "lanes": [
+   "pondra+meaning"
+  ],
+  "ordered": false,
+  "sql": "SELECT source FROM pondra.lineage WHERE target = 'shop.sales' AND how = 'view'",
+  "duckdb": "SELECT * FROM (VALUES ('customers'), ('order_items'), ('orders'), ('products'), ('returns'), ('stores')) t(s)"
+ },
+ {
+  "id": "e04",
+  "question": "If gross sales were defined differently, which other measures would change? Give each by its name as SQL names it.",
+  "lanes": [
+   "pondra+meaning"
+  ],
+  "ordered": false,
+  "sql": "WITH RECURSIVE down(m) AS (SELECT target_column FROM pondra.lineage WHERE how = 'measure' AND target = 'shop.sales' AND source_column = 'gross_sales' UNION SELECT l.target_column FROM pondra.lineage l JOIN down d ON l.source_column = d.m WHERE l.how = 'measure' AND l.target = 'shop.sales') SELECT m FROM down",
+  "duckdb": "SELECT * FROM (VALUES ('net_revenue'), ('aov')) t(m)"
+ },
+ {
+  "id": "e05",
+  "question": "Which of the shop's views read the orders table? Give each as schema.view.",
+  "lanes": [
+   "pondra+meaning"
+  ],
+  "ordered": false,
+  "sql": "SELECT target FROM pondra.lineage WHERE source = 'orders' AND how = 'view'",
+  "duckdb": "SELECT * FROM (VALUES ('shop.sales'), ('shop.delivered')) t(target)"
+ },
+ {
+  "id": "e06",
+  "question": "Net revenue fell from August to September 2025. For each measure net revenue is worked out from, give its name as SQL names it and its own change (September's value minus August's).",
+  "lanes": [
+   "pondra+meaning"
+  ],
+  "places": 2,
+  "ordered": false,
+  "sql": "WITH m AS (SELECT month, MEASURE(gross_sales) AS gross_sales, MEASURE(discount_given) AS discount_given, MEASURE(returned_sales) AS returned_sales FROM shop.sales WHERE month IN (DATE '2025-08-01', DATE '2025-09-01') GROUP BY month) SELECT 'gross_sales' AS measure_name, sum(CASE WHEN month = DATE '2025-09-01' THEN gross_sales ELSE -gross_sales END) AS own_change FROM m UNION ALL SELECT 'discount_given', sum(CASE WHEN month = DATE '2025-09-01' THEN discount_given ELSE -discount_given END) FROM m UNION ALL SELECT 'returned_sales', sum(CASE WHEN month = DATE '2025-09-01' THEN returned_sales ELSE -returned_sales END) FROM m",
+  "duckdb": "WITH m AS (SELECT CAST(date_trunc('month', o.ordered_at) AS DATE) AS month, sum(i.quantity * i.unit_price) AS gross_sales, sum(i.quantity * i.unit_price * i.discount) AS discount_given, sum(CASE WHEN r.order_id IS NULL THEN 0 ELSE i.quantity * i.unit_price * (1 - i.discount) END) AS returned_sales FROM order_items i JOIN orders o ON o.order_id = i.order_id LEFT JOIN returns r ON r.order_id = i.order_id AND r.line = i.line WHERE o.status <> 'cancelled' AND CAST(date_trunc('month', o.ordered_at) AS DATE) IN (DATE '2025-08-01', DATE '2025-09-01') GROUP BY 1) SELECT 'gross_sales' AS measure_name, sum(CASE WHEN month = DATE '2025-09-01' THEN gross_sales ELSE -gross_sales END) AS own_change FROM m UNION ALL SELECT 'discount_given', sum(CASE WHEN month = DATE '2025-09-01' THEN discount_given ELSE -discount_given END) FROM m UNION ALL SELECT 'returned_sales', sum(CASE WHEN month = DATE '2025-09-01' THEN returned_sales ELSE -returned_sales END) FROM m"
+ },
+ {
+  "id": "e07",
+  "question": "Net revenue fell from August to September 2025. Was it fewer orders or smaller ones? Give the change in the number of orders and the change in average order value (September's minus August's). Give each by its name as SQL names it.",
+  "lanes": [
+   "pondra+meaning"
+  ],
+  "places": 2,
+  "ordered": false,
+  "sql": "WITH m AS (SELECT month, MEASURE(orders) AS orders, MEASURE(aov) AS aov FROM shop.sales WHERE month IN (DATE '2025-08-01', DATE '2025-09-01') GROUP BY month) SELECT 'orders' AS measure_name, sum(CASE WHEN month = DATE '2025-09-01' THEN orders ELSE -orders END) AS own_change FROM m UNION ALL SELECT 'aov', sum(CASE WHEN month = DATE '2025-09-01' THEN aov ELSE -aov END) FROM m",
+  "duckdb": "WITH m AS (SELECT CAST(date_trunc('month', o.ordered_at) AS DATE) AS month, count(DISTINCT o.order_id) AS orders, sum(CASE WHEN r.order_id IS NULL THEN i.quantity * i.unit_price * (1 - i.discount) ELSE 0 END) / count(DISTINCT o.order_id) AS aov FROM order_items i JOIN orders o ON o.order_id = i.order_id LEFT JOIN returns r ON r.order_id = i.order_id AND r.line = i.line WHERE o.status <> 'cancelled' AND CAST(date_trunc('month', o.ordered_at) AS DATE) IN (DATE '2025-08-01', DATE '2025-09-01') GROUP BY 1) SELECT 'orders' AS measure_name, sum(CASE WHEN month = DATE '2025-09-01' THEN orders ELSE -orders END) AS own_change FROM m UNION ALL SELECT 'aov', sum(CASE WHEN month = DATE '2025-09-01' THEN aov ELSE -aov END) FROM m"
+ },
+ {
+  "id": "e08",
+  "question": "Which category's net revenue fell the most from August to September 2025? Give the category and its change.",
+  "lanes": [
+   "pondra+meaning"
+  ],
+  "places": 2,
+  "ordered": false,
+  "sql": "WITH m AS (SELECT category, month, MEASURE(net_revenue) AS net FROM shop.sales WHERE month IN (DATE '2025-08-01', DATE '2025-09-01') GROUP BY category, month) SELECT category, sum(CASE WHEN month = DATE '2025-09-01' THEN net ELSE -net END) AS own_change FROM m GROUP BY category ORDER BY own_change LIMIT 1",
+  "duckdb": "WITH m AS (SELECT p.category, CAST(date_trunc('month', o.ordered_at) AS DATE) AS month, sum(CASE WHEN r.order_id IS NULL THEN i.quantity * i.unit_price * (1 - i.discount) ELSE 0 END) AS net FROM order_items i JOIN orders o ON o.order_id = i.order_id JOIN products p ON p.product_id = i.product_id LEFT JOIN returns r ON r.order_id = i.order_id AND r.line = i.line WHERE o.status <> 'cancelled' AND CAST(date_trunc('month', o.ordered_at) AS DATE) IN (DATE '2025-08-01', DATE '2025-09-01') GROUP BY 1, 2) SELECT category, sum(CASE WHEN month = DATE '2025-09-01' THEN net ELSE -net END) AS own_change FROM m GROUP BY category ORDER BY own_change LIMIT 1"
+ }
+]
