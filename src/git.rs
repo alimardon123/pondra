@@ -418,7 +418,7 @@ async fn kept(lake: &Lake, path: &str, bytes: &bytes::Bytes, by: &str) {
 }
 
 /// Save a workspace file as `PUT /files` does: over its version when it exists, kept as a version.
-async fn save(lake: &Lake, path: &str, bytes: Vec<u8>, by: &str) -> Result<()> {
+async fn save(lake: &Lake, path: &str, bytes: Vec<u8>, by: &str, scope: &crate::rights::Scope) -> Result<()> {
     let bytes = bytes::Bytes::from(bytes); // (shared by the save and its version, not copied for each)
     let version = match lake.version(path).await {
         Ok(v) => lake.replace(path, bytes.clone(), &v).await?,
@@ -429,7 +429,7 @@ async fn save(lake: &Lake, path: &str, bytes: Vec<u8>, by: &str) -> Result<()> {
         Err(e) => return Err(e),
     };
     kept(lake, path, &bytes, by).await;
-    crate::file_uses::saved_quietly(lake, path, &bytes, &version).await;
+    crate::file_uses::saved_quietly(lake, path, &bytes, &version, scope).await;
     Ok(())
 }
 
@@ -452,13 +452,13 @@ async fn save_record(lake: &Lake, folder: &str, record: &Record, read_at: Option
 
 /// Make the folder's files match `to`, given it matched `from`: the files that differ are written,
 /// those `to` lacks are removed. A repository's own record is refused, never written over.
-async fn move_files(lake: &Lake, host: &dyn Host, folder: &str, from: &BTreeMap<String, String>, to: &BTreeMap<String, String>, by: &str) -> Result<()> {
+async fn move_files(lake: &Lake, host: &dyn Host, folder: &str, from: &BTreeMap<String, String>, to: &BTreeMap<String, String>, by: &str, scope: &crate::rights::Scope) -> Result<()> {
     ensure!(!to.contains_key(RECORD), "the repository has a file named {RECORD}: the folder's own record");
     if let Some(p) = to.keys().find(|p| !clean(p)) {
         bail!("the repository names a file outside its folder: {p}");
     }
     for (path, id) in to.iter().filter(|(p, id)| from.get(*p) != Some(*id)) {
-        save(lake, &format!("{folder}/{path}"), host.blob(id.as_str()).await?, by).await?;
+        save(lake, &format!("{folder}/{path}"), host.blob(id.as_str()).await?, by, scope).await?;
     }
     for path in from.keys().filter(|p| !to.contains_key(*p)) {
         let path = format!("{folder}/{path}");
@@ -629,7 +629,7 @@ async fn first(maker: &Maker<'_>, folder: &str, repository: Option<String>, bran
         Some(_) => None,
         None => maker.branch_database(folder, toml_of(host.as_ref(), &files).await?, &branch).await?,
     };
-    move_files(lake, host.as_ref(), folder, &BTreeMap::new(), &files, by).await?;
+    move_files(lake, host.as_ref(), folder, &BTreeMap::new(), &files, by, scope).await?;
     let n = files.len();
     let record = Record { repository: repository.clone(), branch: branch.clone(), commit: commit.clone(), files, tag: tag.clone() };
     save_record(lake, folder, &record, None, by).await?;
@@ -654,7 +654,7 @@ async fn to_tag(lake: &Lake, folder: &str, mut record: Record, read_at: &str, re
     let local = changes(&record.files, &ids_of(lake, folder).await?);
     ensure!(local.is_empty(), "{folder} has changes not committed: {}: git_commit them or put them back first", names(&local));
     let files = host.files(&commit).await?;
-    move_files(lake, host.as_ref(), folder, &record.files, &files, by).await?;
+    move_files(lake, host.as_ref(), folder, &record.files, &files, by, scope).await?;
     (record.files, record.commit, record.tag) = (files, commit, Some(tag));
     save_record(lake, folder, &record, Some(read_at), by).await?;
     Ok(json!({"folder": folder, "repository": record.repository, "tag": record.tag, "commit": record.commit, "files": record.files.len()}))
@@ -688,7 +688,7 @@ async fn switch(maker: &Maker<'_>, folder: &str, mut record: Record, read_at: &s
             ensure!(local.is_empty(), "{folder} has changes not committed: {}: git_commit them or put them back first", names(&local));
             let files = host.files(&commit).await?;
             let database = maker.branch_database(folder, toml_of(host.as_ref(), &files).await?, &branch).await?;
-            move_files(lake, host.as_ref(), folder, &record.files, &files, by).await?;
+            move_files(lake, host.as_ref(), folder, &record.files, &files, by, scope).await?;
             record.files = files;
             record.commit = commit;
             (false, database)
@@ -776,7 +776,7 @@ async fn pull(lake: &Lake, folder: &str, secret: Option<String>, by: &str, scope
         }
     }
     ensure!(clash.is_empty(), "changed here and on {}: {}: commit or undo one side, then pull", record.branch, clash.join(", "));
-    move_files(lake, host.as_ref(), folder, &record.files, &theirs, by).await?;
+    move_files(lake, host.as_ref(), folder, &record.files, &theirs, by, scope).await?;
     record.files = theirs;
     record.commit = head.clone();
     save_record(lake, folder, &record, Some(&read_at), by).await?;

@@ -32,6 +32,8 @@ const ALL: &str = "pondra_all";
 const VISIBLE: &str = "pondra_visible";
 const SET: &str = "pondra_set";
 const WHERE: &str = "pondra_where";
+/// The range `ytd()` and `rolling()` keep over the time column: a SET that is not an equality.
+const RANGE: &str = "pondra_range";
 /// `CURRENT d`, inside `SET` and `WHERE`.
 pub(crate) const CURRENT: &str = "pondra_current";
 
@@ -195,7 +197,7 @@ pub fn shown(sql: &str) -> String {
     while i < sql.len() {
         let rest = &sql[i..];
         let at_word = code[i] && (i == 0 || !sql.as_bytes()[i - 1].is_ascii_alphanumeric() && sql.as_bytes()[i - 1] != b'_');
-        let hit = [AT, CURRENT, ALL, VISIBLE, SET, WHERE].into_iter().find(|n| at_word && rest.len() > n.len() && rest[..n.len()].eq_ignore_ascii_case(n) && rest.as_bytes()[n.len()] == b'(');
+        let hit = [AT, CURRENT, ALL, VISIBLE, SET, WHERE, RANGE].into_iter().find(|n| at_word && rest.len() > n.len() && rest[..n.len()].eq_ignore_ascii_case(n) && rest.as_bytes()[n.len()] == b'(');
         let Some(name) = hit else {
             let c = rest.chars().next().unwrap_or(' ');
             out.push(c);
@@ -215,6 +217,7 @@ pub fn shown(sql: &str) -> String {
             ALL => format!("ALL {}", args.join(", ")),
             VISIBLE => "VISIBLE".to_string(),
             SET => format!("SET {} = {}", args.first().map_or("", String::as_str), args.get(1).map_or("", String::as_str)),
+            RANGE => format!("SET {} WHERE {}", args.first().map_or("", String::as_str), args[1..].join(", ")),
             _ => format!("WHERE {}", args.join(", ")),
         });
         i = close + 1;
@@ -255,6 +258,8 @@ pub(crate) enum Modifier {
     Visible,
     Set(String, Expr),
     Where(Expr),
+    // The time column's own conditions taken off as SET takes them, then the range kept: ytd()'s and rolling()'s.
+    Range(String, Expr),
 }
 
 /// The name of a call of ours, when `e` is one.
@@ -309,6 +314,7 @@ pub(crate) fn parts(e: &Expr) -> Result<Option<(Expr, Vec<Modifier>)>> {
             (VISIBLE, []) => Modifier::Visible,
             (SET, [d, e]) => Modifier::Set(name_of(d)?, (*e).clone()),
             (WHERE, [p]) => Modifier::Where((*p).clone()),
+            (RANGE, [d, p]) => Modifier::Range(name_of(d)?, (*p).clone()),
             _ => return Err(refused("42601", format!("AT (…) holds ALL, VISIBLE, SET or WHERE, not {m}"))),
         });
     }
@@ -326,6 +332,7 @@ fn joined(use_: Expr, mods: &[Modifier]) -> Expr {
         Modifier::Visible => call(VISIBLE, vec![]),
         Modifier::Set(d, e) => call(SET, vec![Expr::Identifier(Ident::new(d)), e.clone()]),
         Modifier::Where(p) => call(WHERE, vec![p.clone()]),
+        Modifier::Range(d, p) => call(RANGE, vec![Expr::Identifier(Ident::new(d)), p.clone()]),
     }));
     call(AT, args)
 }
@@ -414,7 +421,7 @@ fn spell(d: &Definition, alias: &str, e: &Expr, measure: &dyn Fn(&Expr) -> Resul
     let x = Parser::new(&GenericDialect {}).try_with_sql(&condition)?.parse_expr()?;
     let modifier = match name.as_str() {
         "previous" => Modifier::Set(dimension, x),
-        _ => Modifier::Where(x),
+        _ => Modifier::Range(dimension, x),
     };
     Ok(Some(joined(first.clone(), &[modifier])))
 }
@@ -910,6 +917,15 @@ pub(crate) fn rewrite(d: &Definition, alias: &str, s: &mut ast::Select, order: O
                     dims.insert(dim.clone());
                     ctx.terms.push(Term { dims, set: Some(dim.clone()), expr: e.clone() });
                 }
+                Modifier::Range(dim, p) => {
+                    if !d.dimensions.iter().any(|(n, _)| n == dim) {
+                        return Err(not_a_dimension(dim, "SET"));
+                    }
+                    drop_on(&mut ctx, dim);
+                    let mut dims = dims_of(&[p]);
+                    dims.insert(dim.clone());
+                    ctx.terms.push(Term { dims, set: None, expr: p.clone() });
+                }
                 Modifier::Where(p) => {
                     ctx.keys.fill(false);
                     ctx.wheres.fill(false);
@@ -1141,6 +1157,19 @@ pub(crate) fn cell_at(d: &Definition, cell: &[Expr], mods: &[Modifier]) -> Resul
                 let term = Expr::BinaryOp { left: Box::new(Expr::Identifier(measures::ident_of(dim))), op: ast::BinaryOperator::Eq, right: Box::new(Expr::Nested(Box::new(e))) };
                 terms.push((on, term));
             }
+            Modifier::Range(dim, p) => {
+                if !d.dimensions.iter().any(|(n, _)| n == dim) {
+                    return Err(not_a_dimension(dim));
+                }
+                for (k, c) in kept.iter_mut().zip(cell) {
+                    *k = *k && !dims_of(c).contains(dim);
+                }
+                terms.retain(|(on, _)| !on.contains(dim));
+                let e = current(p)?;
+                let mut on = dims_of(&e);
+                on.insert(dim.clone());
+                terms.push((on, e));
+            }
             Modifier::Where(p) => {
                 kept.fill(false);
                 terms = vec![(dims_of(p), current(p)?)];
@@ -1251,7 +1280,7 @@ fn reads_current(e: &Expr, t: &str) -> bool {
 fn calendar(d: &Definition, group_text: &[String], sides: &[Side], q: &ast::Query) -> Result<Option<ast::Query>> {
     let Some(t) = d.time.as_deref() else { return Ok(None) };
     let Some(ti) = group_text.iter().position(|g| *g == format!("dimension {t}")) else { return Ok(None) };
-    if !sides.iter().any(|s| s.mods.iter().any(|m| matches!(m, Modifier::Where(p) if reads_current(p, t)))) {
+    if !sides.iter().any(|s| s.mods.iter().any(|m| matches!(m, Modifier::Where(p) | Modifier::Range(_, p) if reads_current(p, t)))) {
         return Ok(None);
     }
     let Some(step) = grain(d, t) else { return Ok(None) };
@@ -1726,6 +1755,45 @@ mod tests {
         assert_eq!(got, rows(&ctx, by_hand).await, "{query}\n  became {sql}");
     }
 
+    /// ytd() and rolling() are the time column's range at the rest of the group's context (audit 12-15 H1): a row grouped by
+    /// region is that region's, and the query's WHERE holds. previous() is SET, as it was.
+    #[tokio::test]
+    async fn ytd_and_rolling_keep_the_querys_other_groups_and_filters() {
+        let ctx = SessionContext::new();
+        ctx.sql("CREATE TABLE g AS SELECT * FROM (VALUES (DATE '2026-01-05', 'north', 10.0), (DATE '2026-01-05', 'south', 4.0), \
+            (DATE '2026-01-08', 'north', 30.0), (NULL, 'north', 1.0)) AS t(day, region, amount)").await.expect("made").collect().await.expect("made");
+        let mut d = Definition::parse(&stored("SELECT day::date AS day, region, sum(amount) AS MEASURE revenue FROM g")).expect("parses").expect("has measures");
+        d.time = Some("day".into());
+        let d = Arc::new(d);
+        let run = |sql: &str| -> String {
+            let mut stmts = crate::parsed::read(sql).expect("reads");
+            let view = |name: &ast::ObjectName| -> Option<Arc<Definition>> { (text::object(name) == "daily").then(|| d.clone()) };
+            measures::rewrite_with(&mut stmts, &view, &|_: &str| false).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ")
+        };
+        let range = "day >= date_trunc('year', CURRENT day) AND day <= CURRENT day";
+        let rolling = "day > CURRENT day - INTERVAL '2 days' AND day <= CURRENT day";
+        for (short, by_at) in [
+            ("SELECT region, day, ytd(revenue) AS y FROM daily GROUP BY region, day".to_string(),
+             format!("SELECT region, day, MEASURE(revenue) AT (WHERE region = CURRENT region AND {range}) AS y FROM daily GROUP BY region, day")),
+            ("SELECT region, day, rolling(revenue, '2 days') AS y FROM daily GROUP BY region, day".to_string(),
+             format!("SELECT region, day, MEASURE(revenue) AT (WHERE region = CURRENT region AND {rolling}) AS y FROM daily GROUP BY region, day")),
+            ("SELECT day, ytd(revenue) AS y FROM daily WHERE region = 'north' GROUP BY day".to_string(),
+             format!("SELECT day, MEASURE(revenue) AT (WHERE {range} VISIBLE) AS y FROM daily WHERE region = 'north' GROUP BY day")),
+        ] {
+            assert_eq!(rows(&ctx, &run(&short)).await, rows(&ctx, &run(&by_at)).await, "{short}\n{}", run(&short));
+        }
+        // north on the 8th is its 10 and its 30; south's 4 is not in it
+        let north = rows(&ctx, &run("SELECT region, day, ytd(revenue) AS y FROM daily WHERE region = 'north' GROUP BY region, day")).await;
+        assert!(north.iter().any(|r| r.starts_with("|north|2026-01-08|40.0|")), "{north:?}");
+        // (an item without an alias is named as written, not by the context it is read at)
+        let named = run("SELECT day, ytd(revenue) FROM daily GROUP BY day");
+        assert!(named.contains("AS \"ytd(revenue)\"") && !named.contains("SET day WHERE"), "{named}");
+        let previous = rows(&ctx, &run("SELECT region, day, previous(revenue, 'day') AS p FROM daily GROUP BY region, day")).await;
+        let by_at = rows(&ctx, &run("SELECT region, day, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS p FROM daily GROUP BY region, day")).await;
+        assert_eq!(previous, by_at);
+    }
+
     /// The short spellings (S3-9): `ytd(m)`, `previous(m, 'year')` and `rolling(m, '12 months')` are `m AT (…)` over the
     /// view's time column, or the one `time => …` names (DX2), and rewrite exactly as that `AT` does, in a query (a measure
     /// in `MEASURE(…)` or bare) and in the view's own measures. The view's text keeps them as written. A call of one of the
@@ -1746,21 +1814,22 @@ mod tests {
             measures::rewrite_with(&mut stmts, &view, &|_: &str| false)?;
             Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
         };
-        let ytd = "day >= date_trunc('year', CURRENT day) AND day <= CURRENT day";
+        let ytd_calls = "day >= date_trunc('year', pondra_current(day)) AND day <= pondra_current(day)";
         for (short, at) in [
-            ("SELECT day, ytd(MEASURE(revenue)) AS r FROM daily GROUP BY day".to_string(), format!("SELECT day, MEASURE(revenue) AT (WHERE {ytd}) AS r FROM daily GROUP BY day")),
-            ("SELECT day, ytd(revenue) AS r FROM daily GROUP BY day".into(), format!("SELECT day, MEASURE(revenue) AT (WHERE {ytd}) AS r FROM daily GROUP BY day")),
+            ("SELECT day, ytd(MEASURE(revenue)) AS r FROM daily GROUP BY day".to_string(), format!("SELECT day, pondra_at(MEASURE(revenue), pondra_range(day, {ytd_calls})) AS r FROM daily GROUP BY day")),
+            ("SELECT day, ytd(revenue) AS r FROM daily GROUP BY day".into(), format!("SELECT day, pondra_at(MEASURE(revenue), pondra_range(day, {ytd_calls})) AS r FROM daily GROUP BY day")),
             ("SELECT day, previous(MEASURE(revenue), 'year') AS r FROM daily GROUP BY day".into(), "SELECT day, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 year') AS r FROM daily GROUP BY day".into()),
             ("SELECT day, previous(MEASURE(revenue), '2 Quarters') AS r FROM daily GROUP BY day".into(), "SELECT day, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '6 months') AS r FROM daily GROUP BY day".into()),
-            ("SELECT day, rolling(MEASURE(revenue), '12 months') AS r FROM daily GROUP BY day".into(), "SELECT day, MEASURE(revenue) AT (WHERE day > CURRENT day - INTERVAL '12 months' AND day <= CURRENT day) AS r FROM daily GROUP BY day".into()),
+            ("SELECT day, rolling(MEASURE(revenue), '12 months') AS r FROM daily GROUP BY day".into(), "SELECT day, pondra_at(MEASURE(revenue), pondra_range(day, day > pondra_current(day) - INTERVAL '12 months' AND day <= pondra_current(day))) AS r FROM daily GROUP BY day".into()),
             ("SELECT ship_day, ytd(MEASURE(revenue), time => 'ship_day') AS r FROM daily GROUP BY ship_day".into(),
-             "SELECT ship_day, MEASURE(revenue) AT (WHERE ship_day >= date_trunc('year', CURRENT ship_day) AND ship_day <= CURRENT ship_day) AS r FROM daily GROUP BY ship_day".into()),
+             "SELECT ship_day, pondra_at(MEASURE(revenue), pondra_range(ship_day, ship_day >= date_trunc('year', pondra_current(ship_day)) AND ship_day <= pondra_current(ship_day))) AS r FROM daily GROUP BY ship_day".into()),
         ] {
             assert_eq!(run(&short, &d).unwrap_or_else(|e| panic!("{short}: {e}")), run(&at, &d).unwrap_or_else(|e| panic!("{at}: {e}")), "{short}");
         }
         // A view's own measure spelled short is the one written with AT.
         let written = format!("SELECT day::date AS day, ship_day::date AS ship_day, region, sum(amount) AS MEASURE revenue, \
-            revenue AT (WHERE {ytd}) AS MEASURE revenue_ytd, revenue AT (WHERE day > CURRENT day - INTERVAL '7 days' AND day <= CURRENT day) AS MEASURE week FROM g");
+            pondra_at(revenue, pondra_range(day, {ytd_calls})) AS MEASURE revenue_ytd, \
+            pondra_at(revenue, pondra_range(day, day > pondra_current(day) - INTERVAL '7 days' AND day <= pondra_current(day))) AS MEASURE week FROM g");
         let mut at = Definition::parse(&stored(&written)).expect("parses").expect("has measures");
         at.time = Some("day".into());
         let at = Arc::new(at);

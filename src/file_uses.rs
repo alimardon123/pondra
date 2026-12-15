@@ -168,18 +168,23 @@ pub(crate) async fn resolve(lake: &Lake, name: &str) -> Result<Option<Use>> {
 /// A save of `path` (the file's bytes, just written as `version`): what it says it uses sent to the leader (`Ddl::Uses`), which
 /// makes, replaces or deletes its entry when that changed (`carry_out`, which alone reads the entry: under the lake's lock, so
 /// no save is passed over for a copy of the catalog that hasn't seen the save before it yet). The names that are no table, view
-/// or measure of the lake, which the save's answer says.
-pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8], version: &str) -> Result<Vec<String>> {
+/// or measure of the lake, which the save's answer says. What it keeps is what the saver's `scope` knows of: a name it may not
+/// know of is answered as one that isn't there, and holds nothing.
+pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8], version: &str, scope: &crate::rights::Scope) -> Result<Vec<String>> {
     if !can_say(path) {
         return Ok(vec![]); // (the most of saves: a file of a kind that says nothing, so it has no entry)
     }
     let names = std::str::from_utf8(bytes).map_or(vec![], |text| declared(path, text));
     let (mut uses, mut unknown) = (vec![], vec![]);
     for written in names {
-        match resolve(lake, &written).await? {
+        let resolved = match resolve(lake, &written).await? {
+            Some(u) if scope.knows_named(&u.object) => Some(u),
+            _ => None, // (a name the saver may not know of is answered as one that isn't there, and holds nothing)
+        };
+        match resolved {
             Some(u) => uses.push(Used { name: u.object, measure: u.measure, written }),
             None => {
-                if let Some(name) = parts(&written).and_then(|p| crate::ddl::local(lake, &p.join("."))) {
+                if let Some(name) = parts(&written).and_then(|p| crate::ddl::local(lake, &p.join("."))).filter(|n| scope.knows_named(n)) {
                     uses.push(Used { name, measure: None, written: written.clone() });
                 }
                 unknown.push(written);
@@ -192,8 +197,8 @@ pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8], version: &str) 
 
 /// `saved`, where its answer goes nowhere (a restore, an undrop, a git pull): a save whose uses can't be kept is said, not
 /// failed, as a version that can't be kept is.
-pub(crate) async fn saved_quietly(lake: &Lake, path: &str, bytes: &[u8], version: &str) {
-    if let Err(e) = saved(lake, path, bytes, version).await {
+pub(crate) async fn saved_quietly(lake: &Lake, path: &str, bytes: &[u8], version: &str, scope: &crate::rights::Scope) {
+    if let Err(e) = saved(lake, path, bytes, version, scope).await {
         eprintln!("{path}: saved, but what it says it uses not kept: {e:#}");
     }
 }

@@ -924,6 +924,46 @@ mod tests {
         (app, marks)
     }
 
+    /// A workspace file holds only the names its saver may know of (12-15 audit M1, `file_uses::saved`): a hidden one is
+    /// answered as not there and holds nothing.
+    #[tokio::test]
+    async fn a_file_holds_only_what_its_saver_may_know_of() {
+        crate::auth::as_node(async {
+            // (a lake led here: the save's `Ddl::Uses` carried out by this node)
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let run = |sql: &'static str| {
+                let app = app.clone();
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &crate::auth::Principal::node()).await
+                }
+            };
+            run("CREATE TABLE a (x BIGINT)").await.unwrap();
+            run("CREATE TABLE b (x BIGINT)").await.unwrap();
+            let path = "files/skills/r/SKILL.md";
+            let text = bytes::Bytes::from("---\nname: r\ndescription: Explain.\nupstream: [a, b, c]\n---\n# R\n");
+            lake.put(path, text.clone()).await.unwrap();
+            let version = lake.version(path).await.unwrap();
+            let held = || async {
+                let declared = crate::file_uses::RECORDS.get(&lake.cat, path).await.unwrap();
+                declared.map(|d| d.uses.into_iter().map(|u| u.name).collect::<Vec<_>>()).unwrap_or_default()
+            };
+            // (a scope that reads `a` only: `b` and `c` are answered as names that aren't there, and only `a` is held)
+            let reads_a = crate::rights::Scope::granted(std::sync::Arc::new(crate::users::Access::granted(vec![crate::users::Grant { privilege: "select".into(), on: crate::users::On::Table("a".into()), columns: vec![], rows: None }])));
+            let unknown = crate::file_uses::saved(&lake, path, &text, &version, &reads_a).await.unwrap();
+            assert_eq!(unknown, ["b", "c"], "the names the saver may not know of, said as not there");
+            assert_eq!(held().await, ["a"], "the file holds what its saver knows of");
+            // (the whole scope: `b` is held as before, and the unresolved `c` too, said unknown)
+            let unknown = crate::file_uses::saved(&lake, path, &text, &version, &crate::rights::Scope::everything()).await.unwrap();
+            assert_eq!(unknown, ["c"], "only the unresolved one is unknown");
+            assert_eq!(held().await, ["a", "b", "c"], "held as the whole lake's names");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// A view's runs and a statement's spread go only to the members that offer what its functions need (`spmd::offering`,
     /// `Over::of`): a member without Python is passed by, a statement calling a Python function is refused where this member
     /// lacks it, and a statement that calls none spreads over every live member.
