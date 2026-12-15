@@ -84,6 +84,17 @@ mod dialect {
         assert!(read > 4000, "the corpus's texts generic reads: {read}");
     }
 
+    /// The front's own parse (`Generic`: a literal read before its try as a type) reads every text of the repository's SQL
+    /// (`passes::tests::corpus`) as GenericDialect does: the same statements, or the same error.
+    #[test]
+    fn the_fronts_generic_reads_every_text_as_generic_does() {
+        let corpus = crate::passes::tests::corpus();
+        for sql in &corpus {
+            assert_eq!(Parser::parse_sql(&Generic, sql), generic(sql), "Generic reads otherwise: {sql}");
+        }
+        assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());
+    }
+
     /// A list comprehension reads as the tree generic reads the text its old text pass wrote (`array_transform(…)`), so the
     /// tree passes and the engine take it as before: inside out, with IF as `array_filter`.
     #[test]

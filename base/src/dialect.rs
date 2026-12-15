@@ -273,6 +273,38 @@ macro_rules! generic {
     };
 }
 
+/// GenericDialect's list for `generic!`, for each dialect that is GenericDialect but for what it says (`Fallback`, `Generic`).
+macro_rules! generic_methods {
+    () => {
+        generic!(
+            supports_unicode_string_literal, supports_partition_by_after_order_by, supports_array_join_syntax,
+            supports_group_by_expr, supports_group_by_with_modifier, supports_left_associative_joins_without_parens,
+            supports_connect_by, supports_match_recognize, supports_pipe_operator, supports_start_transaction_modifier,
+            supports_window_function_null_treatment_arg, supports_dictionary_syntax,
+            supports_window_clause_named_window_reference, supports_parenthesized_set_variables,
+            supports_select_wildcard_except, support_map_literal_syntax, allow_extract_custom, allow_extract_single_quotes,
+            supports_extract_comma_syntax, supports_create_view_comment_syntax, supports_parens_around_table_factor,
+            supports_values_as_table_factor, supports_create_index_with_clause, supports_explain_with_utility_options,
+            supports_limit_comma, supports_update_order_by, supports_from_first_select,
+            supports_projection_trailing_commas, supports_asc_desc_in_column_definition, supports_try_convert,
+            supports_bitwise_shift_operators, supports_comment_on, supports_load_extension,
+            supports_named_fn_args_with_assignment_operator, supports_struct_literal, supports_empty_projections,
+            supports_nested_comments, supports_multiline_comment_hints, supports_user_host_grantee,
+            supports_string_escape_constant, supports_array_typedef_with_brackets, supports_match_against,
+            supports_set_names, supports_comma_separated_set_assignments, supports_filter_during_aggregation,
+            supports_select_wildcard_exclude, supports_data_type_signed_suffix, supports_interval_options,
+            supports_quote_delimited_string, supports_select_wildcard_replace, supports_select_wildcard_ilike,
+            supports_select_wildcard_rename, supports_optimize_table, supports_install, supports_detach, supports_prewhere,
+            supports_with_fill, supports_limit_by, supports_interpolate, supports_settings, supports_select_format,
+            supports_comment_optimizer_hint, supports_constraint_keyword_without_name, supports_key_column_option,
+            supports_comma_separated_trim, supports_cte_without_as, supports_select_item_multi_column_alias,
+            supports_xml_expressions
+            ;
+            is_delimited_identifier_start, is_identifier_start, is_identifier_part
+        );
+    };
+}
+
 impl Dialect for Fallback {
     fn dialect(&self) -> std::any::TypeId { std::any::TypeId::of::<GenericDialect>() }
 
@@ -284,7 +316,7 @@ impl Dialect for Fallback {
                 return Some(read);
             }
         }
-        None
+        literal(parser)
     }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
@@ -316,32 +348,56 @@ impl Dialect for Fallback {
         None
     }
 
-    generic!(
-        supports_unicode_string_literal, supports_partition_by_after_order_by, supports_array_join_syntax,
-        supports_group_by_expr, supports_group_by_with_modifier, supports_left_associative_joins_without_parens,
-        supports_connect_by, supports_match_recognize, supports_pipe_operator, supports_start_transaction_modifier,
-        supports_window_function_null_treatment_arg, supports_dictionary_syntax,
-        supports_window_clause_named_window_reference, supports_parenthesized_set_variables,
-        supports_select_wildcard_except, support_map_literal_syntax, allow_extract_custom, allow_extract_single_quotes,
-        supports_extract_comma_syntax, supports_create_view_comment_syntax, supports_parens_around_table_factor,
-        supports_values_as_table_factor, supports_create_index_with_clause, supports_explain_with_utility_options,
-        supports_limit_comma, supports_update_order_by, supports_from_first_select,
-        supports_projection_trailing_commas, supports_asc_desc_in_column_definition, supports_try_convert,
-        supports_bitwise_shift_operators, supports_comment_on, supports_load_extension,
-        supports_named_fn_args_with_assignment_operator, supports_struct_literal, supports_empty_projections,
-        supports_nested_comments, supports_multiline_comment_hints, supports_user_host_grantee,
-        supports_string_escape_constant, supports_array_typedef_with_brackets, supports_match_against,
-        supports_set_names, supports_comma_separated_set_assignments, supports_filter_during_aggregation,
-        supports_select_wildcard_exclude, supports_data_type_signed_suffix, supports_interval_options,
-        supports_quote_delimited_string, supports_select_wildcard_replace, supports_select_wildcard_ilike,
-        supports_select_wildcard_rename, supports_optimize_table, supports_install, supports_detach, supports_prewhere,
-        supports_with_fill, supports_limit_by, supports_interpolate, supports_settings, supports_select_format,
-        supports_comment_optimizer_hint, supports_constraint_keyword_without_name, supports_key_column_option,
-        supports_comma_separated_trim, supports_cte_without_as, supports_select_item_multi_column_alias,
-        supports_xml_expressions
-        ;
-        is_delimited_identifier_start, is_identifier_start, is_identifier_part
+    generic_methods!();
+}
+
+/// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
+/// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
+/// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`).
+#[derive(Debug, Default)]
+pub struct Generic;
+
+impl Dialect for Generic {
+    fn dialect(&self) -> std::any::TypeId { std::any::TypeId::of::<GenericDialect>() }
+
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser) }
+
+    generic_methods!();
+}
+
+/// sqlparser 0.62's `Parser::parse_prefix` reads an expression's first token as a type before anything else, for a typed
+/// string (`DATE '…'`), and only when that fails takes the token's own arm: for a literal, `self.prev_token();
+/// Ok(Expr::Value(self.parse_value()?))`. The try fails at once on any token but a word (`parse_data_type_helper` matches
+/// `Token::Word` alone), yet builds its error first, the token's whole text in it (`expected_at`): a keyed 100-row upsert's
+/// values paid 24 M of its 1,506 M instructions for it (12-15). This takes that arm first, for the literals it reads: the same
+/// tree, as what may follow a prefix (`.` and `[` access, COLLATE, `::`, operators) is `parse_subexpr`'s, after the prefix
+/// returns, and adjacent strings are `parse_value`'s. E'…' and U&'…', whose arms ask the dialect, stay sqlparser's. On a
+/// sqlparser upgrade (`the_generic_list_is_sqlparsers_own`), compare its `parse_prefix` with this.
+fn literal(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let literal = matches!(
+        parser.peek_token_ref().token,
+        Token::Number(..)
+        | Token::SingleQuotedString(_)
+        | Token::DoubleQuotedString(_)
+        | Token::TripleSingleQuotedString(_)
+        | Token::TripleDoubleQuotedString(_)
+        | Token::DollarQuotedString(_)
+        | Token::SingleQuotedByteStringLiteral(_)
+        | Token::DoubleQuotedByteStringLiteral(_)
+        | Token::TripleSingleQuotedByteStringLiteral(_)
+        | Token::TripleDoubleQuotedByteStringLiteral(_)
+        | Token::SingleQuotedRawStringLiteral(_)
+        | Token::DoubleQuotedRawStringLiteral(_)
+        | Token::TripleSingleQuotedRawStringLiteral(_)
+        | Token::TripleDoubleQuotedRawStringLiteral(_)
+        | Token::NationalStringLiteral(_)
+        | Token::QuoteDelimitedStringLiteral(_)
+        | Token::NationalQuoteDelimitedStringLiteral(_)
+        | Token::HexStringLiteral(_)
+        | Token::Placeholder(_)
     );
+    literal.then(|| parser.parse_value().map(Expr::Value))
 }
 
 #[cfg(test)]
@@ -354,6 +410,37 @@ mod tests {
         let lock = include_str!("../../Cargo.lock");
         let version = lock.split("[[package]]").find_map(|p| p.contains("\nname = \"sqlparser\"\n").then(|| p.lines().find_map(|l| l.strip_prefix("version = "))).flatten());
         assert_eq!(version, Some("\"0.62.0\""), "a sqlparser of another version: compare GenericDialect's methods with `generic!`");
+    }
+
+    /// A literal read before its try as a type (`literal`) reads as GenericDialect reads it, in `Generic` and the fallback
+    /// alike: plain and typed literals, a literal with what may follow it (COLLATE, `[`, `::`, IS, LIKE, operators), adjacent
+    /// strings, the dialect-asked E'…' and U&'…', placeholders, and texts that stop at or after a literal (the same error).
+    #[test]
+    fn a_literal_reads_as_generic_reads_it() {
+        use super::*;
+        let texts = [
+            "SELECT 1, -1, 1.5, 1e3, .5, 'a', '', 'it''s', 'a' 'b', - 'a', -(-1), +2",
+            "SELECT DATE '2020-01-01', TIMESTAMP '2020-01-01 00:00:00', TIMESTAMP WITH TIME ZONE '2020-01-01 00:00:00+00', TIME '01:02'",
+            "SELECT INTERVAL '1' DAY, INTERVAL '1 day', INTERVAL '2' HOUR TO SECOND, BOOL 'true', xml '<a/>', CAST('1' AS INT), '1'::INT",
+            "SELECT 'a' COLLATE \"C\", '{1,2}'[1], '{\"a\": 1}'::JSON, 'x' IS NULL, NOT 'a' LIKE 'b', 'a' || 'b', 1 + 2 * 3",
+            "SELECT E'a\\nb', U&'d\\0061t', $$dollar$$, $tag$x$tag$, X'ff', N'nat', B'0101', 1 BETWEEN 0 AND 2",
+            "SELECT $1::int, $2, ? , 1 IN (1, 2), ARRAY[1, 'a'], (1, 'a'), CASE WHEN 1 = 1 THEN 'y' ELSE 'n' END",
+            "INSERT INTO t (id, v, at, tags) VALUES (1, 'a', TIMESTAMP '2020-01-01 00:00:00', '[\"x\"]'), (2, NULL, NULL, '[]') ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+            "SELECT 'a",
+            "SELECT 1 'a' FROM",
+            "SELECT 'a' 1",
+            "SELECT DATE",
+            "SELECT 'a' COLLATE",
+            "SELECT 1, 'a' FROM t WHERE x = 'b' AND y > 2.5 ORDER BY 1 LIMIT 10 OFFSET 2",
+        ];
+        // (the fallback with no hooks: this crate's tests have no registry; the program's run it with its hooks over the corpus,
+        // `built_tests::dialect::the_fallback_reads_what_generic_reads_as_generic_does`)
+        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
+        for sql in texts {
+            let want = Parser::parse_sql(&GenericDialect {}, sql);
+            assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
+            assert_eq!(Parser::parse_sql(&fallback, sql), want, "the fallback reads otherwise: {sql}");
+        }
     }
 
 }
