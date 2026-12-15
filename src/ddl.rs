@@ -4225,13 +4225,21 @@ async fn authored_moved(lake: &Lake, was: &Option<crate::authored::Authored>, qu
 /// A materialized view's query as its author wrote it, kept once it is proved to be the query the view keeps (`authored.rs`).
 async fn written_as(lake: &Lake, name: &str, text: &str, sql: &str, scope: &crate::rights::Scope) -> Result<bool> {
     let key = crate::views::view_key(name);
-    let Some(mut v) = lake.cat.get::<crate::views::View>(&key).await? else { return Ok(false) };
+    let Some(v) = lake.cat.get::<crate::views::View>(&key).await? else { return Ok(false) };
     if v.definition() != sql || !crate::authored::proved(lake, text, sql, true, scope).await {
         return Ok(false);
     }
-    v.authored = Some(crate::authored::Authored { text: text.to_string(), of: sql.to_string() });
-    lake.cat.commit(vec![(key, json(&v))], &[]).await?;
-    Ok(true)
+    let wrote = lake.cat.amend(&key, |old| {
+        let Some(old) = old else { return Ok(None) }; // (gone)
+        let mut w: crate::views::View = serde_json::from_slice(old)?;
+        if w.definition() != sql {
+            return Ok(None); // (its query is another now: the text is not its)
+        }
+        w.authored = Some(crate::authored::Authored { text: text.to_string(), of: sql.to_string() });
+        Ok(Some(json(&w)))
+    }).await?;
+    crate::views::forget(lake); // (the commit hook's copy of the view goes: it reads this text now)
+    Ok(wrote)
 }
 
 /// What a finishing SELECT (`finish.rs`) answers over partial rows of schema `partial`: its columns' names and types.
@@ -4335,16 +4343,27 @@ async fn reorder_materialized(lake: &Lake, name: &str, mut v: crate::views::View
     let (was, now) = (star(&before), star(&m));
     let (mut puts, readers) = keep_readers(lake, name, column, was, now).await?; // (what reads it by position reads it as it did)
     let (query, authored) = (v.query().to_string(), v.authored.take());
-    v.written = Some(written).filter(|w| *w != v.sql || v.written.is_some());
-    // (its query as written: the statement's own when it is made again (CREATE OR REPLACE), else its columns moved too)
+    let proved_over = (query.clone(), authored.clone()); // (what the authored text is worked out from: the change checks the entry still has it)
+    // (its query as written: the statement's own when it is made again (CREATE OR REPLACE), else its columns moved too. Both are
+    // proved over `written`, the query the view has once the change below sets its `written` to it)
     let (authored, notice) = match text {
-        Some(t) if crate::authored::proved(lake, &t, v.query(), true, &crate::auth::Principal::node().scope).await => (Some(crate::authored::Authored { text: t, of: v.query().to_string() }), None),
+        Some(t) if crate::authored::proved(lake, &t, &written, true, &crate::auth::Principal::node().scope).await => (Some(crate::authored::Authored { text: t, of: written.clone() }), None),
         Some(t) => (None, crate::authored::commented(&t).then_some(crate::authored::UNKEPT)),
-        None => authored_moved(lake, &authored, &query, order, v.query(), true).await,
+        None => authored_moved(lake, &authored, &query, order, &written, true).await,
     };
-    v.authored = authored;
-    puts.extend([(crate::views::view_key(name), json(&v)), (table_key(name), json(&m))]);
-    lake.cat.commit(puts, &[]).await?;
+    // (the view's entry is changed in the write order, its two fields only, as the table's entry is written with it)
+    puts.push((table_key(name), json(&m)));
+    let change: crate::store::Change<'_> = Box::new(move |old: Option<&[u8]>| -> Result<Option<Vec<u8>>> {
+        let Some(old) = old else { return Err(crate::codes::coded("42P01", format!("no materialized view {name}"))) };
+        let mut w: crate::views::View = serde_json::from_slice(old)?;
+        ensure!(w.query() == proved_over.0 && w.authored == proved_over.1, crate::rules::alter::cant_move(name, column, "its query changed meanwhile", MATERIALIZED));
+        w.written = Some(written).filter(|x| *x != w.sql || w.written.is_some());
+        w.authored = authored;
+        Ok(Some(json(&w)))
+    });
+    if let Some(done) = lake.cat.write_with(puts, &[], vec![(crate::views::view_key(name), change)]).await? {
+        done.await?;
+    }
     published_after_move(lake, &m, &readers).await?; // (other engines list its columns in the new order too)
     Ok((notice, readers))
 }

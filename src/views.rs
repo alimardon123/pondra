@@ -473,9 +473,9 @@ pub const KEPT: [&str; 2] = ["lateness", "idle"];
 /// for late rows from its next round, and moves time on with the clock after that long quiet (`idle`). What it kept stays
 /// kept; RESET takes the lateness to none and idle off. Any other view keeps its rows as they come: refused, 0A000.
 pub async fn keep(lake: &Lake, name: &str, set: &[(String, String)], reset: &[String]) -> Result<serde_json::Value> {
-    let (key, mut v) = match lake.cat.get::<View>(&view_key(&crate::once::open(name))).await? {
-        Some(v) => (view_key(&crate::once::open(name)), v),
-        None => (view_key(name), lake.cat.get::<View>(&view_key(name)).await?.ok_or_else(|| coded("42P01", format!("no materialized view {name}")))?),
+    let key = match lake.cat.get::<View>(&view_key(&crate::once::open(name))).await? {
+        Some(_) => view_key(&crate::once::open(name)),
+        None => view_key(name),
     };
     let mut lateness = set.iter().find(|(k, _)| k == "lateness").map(|(k, v)| seconds(k, v)).transpose()?;
     let mut idle = set.iter().find(|(k, _)| k == "idle").map(|(k, v)| seconds(k, v)).transpose()?.map(|s| (s > 0).then_some(s));
@@ -486,22 +486,26 @@ pub async fn keep(lake: &Lake, name: &str, set: &[(String, String)], reset: &[St
         idle = Some(None);
     }
     let kept = "keeps its rows as they come: lateness and idle are for a view that keeps what is over, its query ending EMIT FINAL";
-    let (late, quiet): (&mut u64, Option<&mut Option<u64>>) = match (&mut v.once, &mut v.sessions, &mut v.matches, &mut v.emit) {
-        (Some(o), ..) => (&mut o.lateness_secs, Some(&mut o.idle_secs)),
-        (_, Some(s), ..) => (&mut s.lateness_secs, Some(&mut s.idle_secs)),
-        (_, _, Some(m), _) => (&mut m.lateness_secs, Some(&mut m.idle_secs)),
-        (_, _, _, Some(e)) => (&mut e.lateness_secs, None),
-        _ => return Err(coded("0A000", format!("{name} {kept}"))),
-    };
-    if let Some(l) = lateness {
-        *late = l;
-    }
-    match (idle, quiet) {
-        (Some(i), Some(q)) => *q = i,
-        (Some(_), None) => return Err(coded("0A000", format!("{name} keeps windows made with the older options: idle is for a view whose query ends EMIT FINAL (make it again so)"))),
-        (None, _) => {}
-    }
-    lake.cat.commit(vec![(key, json(&v))], &[]).await?;
+    lake.cat.amend(&key, |old| {
+        let Some(old) = old else { return Err(coded("42P01", format!("no materialized view {name}"))) };
+        let mut v: View = serde_json::from_slice(old)?;
+        let (late, quiet): (&mut u64, Option<&mut Option<u64>>) = match (&mut v.once, &mut v.sessions, &mut v.matches, &mut v.emit) {
+            (Some(o), ..) => (&mut o.lateness_secs, Some(&mut o.idle_secs)),
+            (_, Some(s), ..) => (&mut s.lateness_secs, Some(&mut s.idle_secs)),
+            (_, _, Some(m), _) => (&mut m.lateness_secs, Some(&mut m.idle_secs)),
+            (_, _, _, Some(e)) => (&mut e.lateness_secs, None),
+            _ => return Err(coded("0A000", format!("{name} {kept}"))),
+        };
+        if let Some(l) = lateness {
+            *late = l;
+        }
+        match (idle, quiet) {
+            (Some(i), Some(q)) => *q = i,
+            (Some(_), None) => return Err(coded("0A000", format!("{name} keeps windows made with the older options: idle is for a view whose query ends EMIT FINAL (make it again so)"))),
+            (None, _) => {}
+        }
+        Ok(Some(json(&v)))
+    }).await?;
     forget(lake);
     let said: Vec<String> = set.iter().map(|(k, _)| k.clone()).chain(reset.iter().cloned()).collect();
     Ok(serde_json::json!({"view": name, "changed": said}))
@@ -1065,18 +1069,28 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, mut o: Options, scope: &
 /// be replaced or dropped while it reads them (`made_from`), and its query as written, which `SHOW CREATE` and the listings
 /// show (`View::query`). (A view that keeps each group or match once, or sessions, shows its query its own way: `once::written`.)
 async fn as_written(lake: &Lake, name: &str, sql: &str, from: Vec<String>) -> Result<()> {
+    let mut picked = None; // (the first of the two keys with an entry)
     for key in [view_key(name), view_key(&crate::once::open(name))] {
-        let Some(mut v) = lake.cat.get::<View>(&key).await? else { continue };
+        if lake.cat.get::<View>(&key).await?.is_some() {
+            picked = Some(key);
+            break;
+        }
+    }
+    let Some(key) = picked else { return Ok(()) };
+    lake.cat.amend(&key, |old| {
+        let Some(old) = old else { return Ok(None) }; // (gone)
+        let mut v: View = serde_json::from_slice(old)?;
         let plain = v.once.is_none() && v.sessions.is_none() && v.matches.is_none();
         if v.from == from && (!plain || v.written.as_deref() == Some(sql)) {
-            return Ok(()); // (made again, the same)
+            return Ok(None); // (made again, the same)
         }
         v.from = from;
         if plain {
             v.written = Some(sql.to_string());
         }
-        return lake.cat.commit(vec![(key, json(&v))], &[]).await;
-    }
+        Ok(Some(json(&v)))
+    }).await?;
+    forget(lake);
     Ok(())
 }
 
@@ -2975,17 +2989,25 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
 /// every row before `next` is theirs to fill; every flush from this commit on derives their rows. A filling bounded once
 /// keeps that end: read again without it (its commit still in flight, or its entry written since from a copy read before
 /// it, as `ddl::written_as` writes a view's text: CI 12-14, a CREATE that waited forever), it is written with it again.
-fn bound(lake: &Lake, inline: &Inline, next: u64) -> Vec<(String, Vec<u8>)> {
+/// The end is a change to the entry (`Catalog::write_with`): it sets the end on the entry as the write order has it, and
+/// only when the fill there is still this one and unbounded, so it never writes a field another write set since.
+fn bound(lake: &Lake, inline: &Inline, next: u64) -> Vec<(String, Change<'static>)> {
     let kept = lake.state::<Kept>().ok();
-    let mut puts = vec![];
+    let mut changes: Vec<(String, Change<'static>)> = vec![];
     for (t, v) in &inline.unbounded {
-        let fill = v.fill.clone().map(|f| {
-            let upto = kept.as_ref().map_or(next - 1, |k| *k.bounded.lock().unwrap().entry(f.id.clone()).or_insert(next - 1));
-            Fill { upto: Some(upto), ..f }
+        let Some(f) = v.fill.as_ref() else { continue };
+        let (id, upto) = (f.id.clone(), kept.as_ref().map_or(next - 1, |k| *k.bounded.lock().unwrap().entry(f.id.clone()).or_insert(next - 1)));
+        let change: Change<'static> = Box::new(move |old: Option<&[u8]>| -> Result<Option<Vec<u8>>> {
+            let Some(old) = old else { return Ok(None) }; // (gone)
+            let mut w: View = serde_json::from_slice(old)?;
+            let fill = w.fill.as_mut().filter(|f| f.id == id && f.upto.is_none());
+            let Some(f) = fill else { return Ok(None) }; // (replaced by another fill, or its end is set already)
+            f.upto = Some(upto);
+            Ok(Some(json(&w)))
         });
-        puts.push((view_key(t), json(&View { fill, ..v.clone() })));
+        changes.push((view_key(t), change));
     }
-    if let Some(k) = kept.filter(|_| !puts.is_empty()) {
+    if let Some(k) = kept.filter(|_| !changes.is_empty()) {
         let mut cache = k.inline.lock().unwrap();
         if cache.as_ref().is_some_and(|c| std::ptr::eq(c.as_ref(), inline)) {
             // (unless a view was made or dropped meanwhile: then the next commit reads them all again)
@@ -2993,7 +3015,7 @@ fn bound(lake: &Lake, inline: &Inline, next: u64) -> Vec<(String, Vec<u8>)> {
             *cache = Some(std::sync::Arc::new(bounded));
         }
     }
-    puts
+    changes
 }
 
 /// The log's hook for views (`log::CommitHooks`, which the engine adds it to): their rows derived as their sources' are
@@ -3015,11 +3037,11 @@ fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, 
     })
 }
 
-fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<(Arc<dyn crate::log::Owes>, Vec<(String, Vec<u8>)>)>> {
+fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<(Arc<dyn crate::log::Owes>, Vec<(String, Vec<u8>)>, Vec<(String, Change<'static>)>)>> {
     Box::pin(async move {
         let held = inline(lake).await?;
-        let puts = bound(lake, &held, next);
-        Ok((held as Arc<dyn crate::log::Owes>, puts))
+        let changes = bound(lake, &held, next);
+        Ok((held as Arc<dyn crate::log::Owes>, vec![], changes))
     })
 }
 
@@ -4007,17 +4029,62 @@ mod tests {
         let lake = Lake::open(&crate::memory_lake::place(":memory:"), true, false, crate::node_state::NodeState::unhosted()).await?;
         let made = View { object_id: Default::default(), source: "t".into(), sql: "SELECT * FROM t".into(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f9".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![], expect: vec![] };
         lake.cat.commit(vec![(view_key("v"), json(&made))], &[]).await?;
-        let end = |puts: &[(String, Vec<u8>)]| puts.iter().find(|(k, _)| *k == view_key("v")).map(|(_, b)| serde_json::from_slice::<View>(b).unwrap().fill.unwrap().upto);
+        let end = |v: Option<View>| v.and_then(|v| v.fill).and_then(|f| f.upto);
         forget(&lake);
-        let (_, puts) = commit_hook(&lake, 10).await?;
-        assert_eq!(end(&puts), Some(Some(9)), "bounded at its first commit");
-        lake.cat.commit(puts, &[]).await?;
-        let (_, puts) = commit_hook(&lake, 11).await?;
-        assert_eq!(end(&puts), None, "once bounded, the commits after write nothing");
+        let (_, puts, changes) = commit_hook(&lake, 10).await?;
+        assert!(puts.is_empty(), "the end is a change, not a put");
+        lake.cat.write_with(puts, &[], changes).await?.expect("a bounded view is written").await?;
+        assert_eq!(end(lake.cat.get::<View>(&view_key("v")).await?), Some(9), "bounded at its first commit");
+        let (_, _, changes) = commit_hook(&lake, 11).await?;
+        assert!(changes.is_empty(), "once bounded, the commits after write nothing");
         lake.cat.commit(vec![(view_key("v"), json(&made))], &[]).await?; // (its entry, from the copy read before: no end)
         forget(&lake);
-        let (_, puts) = commit_hook(&lake, 20).await?;
-        assert_eq!(end(&puts), Some(Some(9)), "read again without its end: the same end again, not this commit's");
+        let (_, _, changes) = commit_hook(&lake, 20).await?;
+        lake.cat.write_with(vec![], &[], changes).await?.expect("the end is set again").await?;
+        assert_eq!(end(lake.cat.get::<View>(&view_key("v")).await?), Some(9), "read again without its end: the same end again, not this commit's");
+        Ok(())
+    }
+
+    /// `as_written` changes the entry as the write order holds it: an end written in flight (its commit not awaited) is kept,
+    /// where the copy it read first (committed, with no end) had none.
+    #[tokio::test]
+    async fn a_change_keeps_an_end_still_in_flight() -> Result<()> {
+        let lake = Lake::open(&crate::memory_lake::place(":memory:"), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let made = View { object_id: Default::default(), source: "t".into(), sql: "SELECT * FROM t".into(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f9".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![], expect: vec![] };
+        lake.cat.commit(vec![(view_key("v"), json(&made))], &[]).await?;
+        let ended = View { fill: Some(Fill { id: "f9".into(), upto: Some(9) }), ..made.clone() };
+        let _in_flight = lake.cat.write(vec![(view_key("v"), json(&ended))], &[]).await?; // (not awaited)
+        as_written(&lake, "v", "SELECT * FROM t", vec!["p".to_string()]).await?;
+        let got = lake.cat.get::<View>(&view_key("v")).await?.expect("the view");
+        assert_eq!(got.fill.as_ref().and_then(|f| f.upto), Some(9), "the end written in flight is kept");
+        assert_eq!(got.from, vec!["p".to_string()]);
+        assert_eq!(got.written.as_deref(), Some("SELECT * FROM t"));
+        Ok(())
+    }
+
+    /// `bound`'s end is a change too: one written in flight, then `as_written`'s, both kept (the end and the text). A change for
+    /// a fill that is no longer the entry's writes nothing.
+    #[tokio::test]
+    async fn bounds_end_and_text_written_are_both_kept() -> Result<()> {
+        let lake = Lake::open(&crate::memory_lake::place(":memory:"), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let made = View { object_id: Default::default(), source: "t".into(), sql: "SELECT * FROM t".into(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f9".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![], expect: vec![] };
+        lake.cat.commit(vec![(view_key("v"), json(&made))], &[]).await?;
+        forget(&lake);
+        let (_, _, bounding) = commit_hook(&lake, 10).await?;
+        let _in_flight = lake.cat.write_with(vec![], &[], bounding).await?; // (the end, not awaited)
+        as_written(&lake, "v", "SELECT * FROM t", vec!["p".to_string()]).await?;
+        let got = lake.cat.get::<View>(&view_key("v")).await?.expect("the view");
+        assert_eq!(got.fill.as_ref().and_then(|f| f.upto), Some(9), "the end bounded in flight is kept");
+        assert_eq!((got.from.clone(), got.written.clone()), (vec!["p".to_string()], Some("SELECT * FROM t".to_string())), "and the text written");
+        let other = View { fill: Some(Fill { id: "f10".into(), upto: None }), ..made.clone() };
+        lake.cat.commit(vec![(view_key("v"), json(&other))], &[]).await?;
+        forget(&lake);
+        let (_, _, stale) = commit_hook(&lake, 20).await?; // (a change for f10)
+        let third = View { fill: Some(Fill { id: "f11".into(), upto: None }), ..made.clone() };
+        lake.cat.commit(vec![(view_key("v"), json(&third))], &[]).await?; // (its fill is another now)
+        assert!(lake.cat.write_with(vec![], &[], stale).await?.is_none(), "a change for a fill that is no longer the entry's writes nothing");
+        let kept = lake.cat.get::<View>(&view_key("v")).await?.expect("the view");
+        assert_eq!(kept.fill.map(|f| (f.id, f.upto)), Some(("f11".to_string(), None)));
         Ok(())
     }
 
