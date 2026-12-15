@@ -143,9 +143,10 @@ The same on local disk and on object storage:
 - **Append tables:** once 8 files are small, they are merged 8 → 1 (up to 4 M rows / 64 MB). A
   table has at most ~8 small files plus big ones.
 - **Keyed tables** (upsert, merge, GROUP BY views) are an LSM. Each round writes a file with the
-  newest version of each key it saw. Once 8 files pile up, the newest run of similar-sized files
-  is merged (size-tiered, round 9):
+  newest version of each key it saw. Once the newest 4 generations form a run (or 8 pile up), the
+  newest run of similar-sized files is merged (size-tiered, round 9):
   - going back while each older file is at most twice the size of what's newer;
+  - or, under 64k rows together, any size: small generations count as one class;
   - delete markers are kept, so the merged file still hides older versions.
 
   Only when the run reaches the oldest file is the whole table rewritten. That drops deleted

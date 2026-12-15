@@ -305,7 +305,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
         return Ok(None);
     }
     let (shape, was) = (Swap::shape(meta), meta.shadows);
-    if !meta.key.is_empty() && (generations >= 8 || stale) {
+    if !meta.key.is_empty() && (generations >= 8 || stale || soon(meta)) {
         // Tables other engines read compact fully (they see keyed tables as of their last full
         // compaction); the rest merge size-tiered runs.
         let run = if meta.publish.is_empty() { run(&meta.files) } else { meta.files.clone() };
@@ -793,29 +793,63 @@ async fn dead_rows(lake: &Lake, gone: &[DataFile], after: u64, upto: u64) -> Res
     })
 }
 
+/// Rows under which a keyed table's newest generations count as one size class (`natural`): rewriting so few rows takes a
+/// moment, while each part left beside the others costs every read of the table a scan and an anti join on its key (P1's
+/// filtered read, 12-14: 42 ms over 6 parts, 13 over 1). So a small last generation (a CHECKPOINT's remainder) doesn't keep
+/// the ones before it out of a run.
+const ONE_CLASS: u64 = 64 << 10;
+
+/// A keyed table's generations, oldest first: each `ord` with its files' rows (a tiering round's files, one per partition,
+/// share an `ord`).
+fn generations_of(files: &[DataFile]) -> Vec<(u64, u64)> {
+    let mut each: Vec<(u64, u64)> = files.iter().map(|f| (f.ord, f.rows)).collect();
+    each.sort_unstable_by_key(|g| g.0);
+    let mut gens: Vec<(u64, u64)> = vec![]; // (ord, rows), oldest first
+    for (at, n) in each {
+        match gens.last_mut() {
+            Some((ord, rows)) if *ord == at => *rows += n,
+            _ => gens.push((at, n)),
+        }
+    }
+    gens
+}
+
+/// Does a keyed table that publishes nothing merge now, below 8 generations too? Once its newest generations form a run of
+/// 4 (`natural`): each part left costs its reads a scan and an anti join. (A published table compacts fully, so it keeps
+/// to 8.) `merge` takes it, and a round's brief counts the table untidy for it (`Brief::untidy`).
+fn soon(m: &TableMeta) -> bool { !m.key.is_empty() && m.publish.is_empty() && natural(&generations_of(&m.files)) >= 4 }
+
+/// How many of the newest `gens` (oldest first, as `generations_of` gives them) form a size-tiered run: going back while
+/// each older one is at most twice the rows of everything newer, or it and everything newer stay within `ONE_CLASS`.
+/// 0 for no generations.
+fn natural(gens: &[(u64, u64)]) -> usize {
+    let (mut n, mut rows) = (1, gens.last().map_or(0, |g| g.1));
+    while n < gens.len() {
+        let g = gens[gens.len() - n - 1].1;
+        if g > 2 * rows.max(1) && rows + g > ONE_CLASS {
+            break;
+        }
+        rows += g;
+        n += 1;
+    }
+    n.min(gens.len())
+}
+
 /// A keyed table's files to merge next: the newest generations (a tiering round's files, one per
 /// partition, share an `ord`), going back while each older one is at most twice the size of
 /// everything newer (so a merge rewrites data of similar size, and the big base is only rewritten
-/// once the rest reaches half of it). A run must be consecutive in `ord`: merging around a
-/// generation would let an older version jump over a newer one. At least 2 generations; the newest
-/// 8 when sizes are too uneven to form a run.
+/// once the rest reaches half of it), or while they stay under `ONE_CLASS` rows together. A run
+/// must be consecutive in `ord`: merging around a generation would let an older version jump over
+/// a newer one. At least 2 generations; the newest 8 when sizes are too uneven to form a run.
 fn run(files: &[DataFile]) -> Vec<DataFile> {
-    let mut gens: Vec<(u64, u64)> = vec![]; // (ord, rows), oldest first
+    let gens = generations_of(files);
+    let n = match natural(&gens) {
+        n if n >= 2 => n,
+        _ => 8.min(gens.len()),
+    };
+    let from = gens.get(gens.len().saturating_sub(n)).map_or(0, |g| g.0);
     let mut by_age = files.to_vec();
     by_age.sort_by_key(|f| f.ord);
-    for f in &by_age {
-        match gens.last_mut() {
-            Some((ord, rows)) if *ord == f.ord => *rows += f.rows,
-            _ => gens.push((f.ord, f.rows)),
-        }
-    }
-    let (mut n, mut rows) = (1, gens.last().map_or(0, |g| g.1));
-    while n < gens.len() && gens[gens.len() - n - 1].1 <= 2 * rows.max(1) {
-        rows += gens[gens.len() - n - 1].1;
-        n += 1;
-    }
-    let n = if n >= 2 { n } else { 8.min(gens.len()) };
-    let from = gens.get(gens.len().saturating_sub(n)).map_or(0, |g| g.0);
     by_age.into_iter().filter(|f| f.ord >= from).collect()
 }
 
@@ -1289,7 +1323,8 @@ async fn caught_up(lake: &Lake, table: &str, after: u64, upto: u64, rows: u64) -
 pub struct Brief {
     /// The log segment it is tiered to (`TableMeta::tiered`): the oldest of them is where the round reads the log from.
     pub tiered: u64,
-    /// Files to merge or seal: 8 or more, or one that is a tenth or more deleted rows (`maintain` rewrites them).
+    /// Files to merge or seal: 8 or more, a keyed table's run of 4 generations (`soon`), or one that is a tenth or more
+    /// deleted rows (`maintain` rewrites them; a round's compaction step maintains only these).
     pub untidy: bool,
     /// Its folds put positions in its older files (`TableMeta::shadows`: an upsert table others read): a fold landing while
     /// it merges outside the lake's lock lets the merge go (`being_merged`).
@@ -1329,7 +1364,7 @@ impl Brief {
         let (sealed, rows, bytes) = m.sealed.as_ref().map_or((0, 0, 0), |s| (s.files, s.rows, s.bytes));
         Brief {
             tiered: m.tiered,
-            untidy: m.files.len() >= 8 || heavy || unchecked(m) || history_untidy(m),
+            untidy: m.files.len() >= 8 || heavy || unchecked(m) || history_untidy(m) || soon(m),
             shadows: m.shadows,
             changed: m.changed && m.key.is_empty(),
             purged: m.purged(),
@@ -2456,6 +2491,25 @@ mod tests {
         }
         assert!(!entry.stats.contains_key("long") && !typed.bounds.contains_key("long"));
         assert_eq!(entry.nulls, Some(vec!["i".to_string()]));
+    }
+
+    /// A keyed table's newest generations form a run of 5 on P1's sizes, and a small last generation doesn't block it; the
+    /// floor joins small generations of any size, `generations_of` sums an `ord`'s files, and `run` falls back to the
+    /// newest 8 when sizes are too uneven for a run.
+    #[test]
+    fn small_generations_form_a_run_under_the_floor_and_run_falls_back_to_eight() {
+        let file = |ord: u64, rows: u64| DataFile { ord, rows, ..Default::default() };
+        let gens = |rows: &[u64]| rows.iter().enumerate().map(|(i, r)| (i as u64 + 1, *r)).collect::<Vec<_>>();
+        assert_eq!(natural(&gens(&[200_000, 12_900, 21_900, 21_300, 19_100, 4_400])), 5);
+        assert_eq!(natural(&gens(&[200_000, 20_000, 20_000, 20_000, 20_000, 4_000])), 5);
+        assert_eq!(natural(&gens(&[70_000, 20_000])), 1);
+        assert_eq!(natural(&gens(&[50_000, 10_000])), 2);
+        assert_eq!(natural(&gens(&[1_000_000, 100_000, 100_000])), 2);
+        assert_eq!(natural(&[]), 0);
+        assert_eq!(natural(&gens(&[5])), 1);
+        assert_eq!(generations_of(&[file(3, 10), file(1, 5), file(3, 7), file(2, 1)]), vec![(1, 5), (2, 1), (3, 17)]);
+        let ten: Vec<DataFile> = (1..=10u64).map(|ord| file(ord, 100_000 * 3u64.pow((10 - ord) as u32))).collect();
+        assert_eq!(run(&ten).iter().map(|f| f.ord).collect::<Vec<_>>(), (3..=10).collect::<Vec<u64>>());
     }
 
     /// A round reads every table once, then only the ones committed since (`refresh`, `Catalog::written`): a table made,
