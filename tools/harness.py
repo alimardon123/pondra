@@ -2076,8 +2076,11 @@ def pace():
 
 def compacting():
     """A big compaction beside the foreground (R1, step 11): a commit, a key lookup and a dashboard's aggregate each keep
-    their pace while a tiering round compacts a keyed table of 5 million rows at its eighth generation (a small one, so the
-    round's fold, which still takes the lake's lock, is short beside its compaction). The round merges
+    their pace while a tiering round compacts a keyed table of about 5 million rows at its eighth generation (a small one, so the
+    round's fold, which still takes the lake's lock, is short beside its compaction). Its seven generations before are of
+    sizes that never form a run of 4 (a table that publishes nothing merges one at once, `tier::soon`: seven of one size
+    would have merged at the fourth and seventh), and the small eighth joins none, so the round takes the newest 8, all of
+    them (`tier::run`). The round merges
     outside the lake's lock and takes it only to swap the files in (`tier::maintain`, R1b): before, every COMMIT, UPDATE,
     COPY and DDL waited out the whole compaction under the round's lock. A compaction that starts beside them plans on the
     background's share of the partitions (`pace::partitions`, R1c), so they keep about 3/4 of the cores. A commit's median
@@ -2090,7 +2093,8 @@ def compacting():
     held within 2x (or 50 ms): a compaction is one slice of work until R1's v2 cuts it in pieces, so they still share
     cores with it. The compaction runs as paced work
     (`pondra_background_seconds_total{kind="compact"}`) and the table reads right after it."""
-    N = 750_000
+    sizes = [3_000_000, 100_000, 100_000, 1_200_000, 100_000, 100_000, 300_000]  # (each third one past twice the run after it)
+    N = sum(sizes)
     lake = new_lake()
     node = Node(lake, A.port).start()
     q = lambda s: sql(A.port, s)
@@ -2099,9 +2103,9 @@ def compacting():
     q("INSERT INTO s VALUES (1, 0)")
     q("CREATE TABLE d (g BIGINT, x DOUBLE)")
     q("INSERT INTO d SELECT value % 100, value * 0.25 FROM generate_series(1, 1000000)")
-    fill = lambda g, n=N: q(f"INSERT INTO k SELECT value + {g * N}, value * 0.5, 'a row of a keyed table, a few dozen bytes wide' FROM generate_series(1, {n})")
-    for g in range(7):  # (seven generations: a keyed table compacts at its eighth, `tier::merge`)
-        fill(g)
+    fill = lambda g, n: q(f"INSERT INTO k SELECT value + {sum(sizes[:g])}, value * 0.5, 'a row of a keyed table, a few dozen bytes wide' FROM generate_series(1, {n})")
+    for g in range(7):  # (seven generations, no run of 4 among them: the table compacts at its eighth, `tier::merge`)
+        fill(g, sizes[g])
         call(A.port, "POST", "/tier", timeout=600)
     stop, times, wrong = threading.Event(), {"commit": [], "point": [], "dashboard": []}, []
     want = q("SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g")
@@ -2120,13 +2124,13 @@ def compacting():
 
     threads = [
         threading.Thread(target=timed, args=("commit", lambda: "UPDATE s SET n = n + 1 WHERE id = 1", lambda a: isinstance(a, dict) and a.get("rows") == 1), daemon=True),
-        threading.Thread(target=timed, args=("point", lambda: f"SELECT v FROM k WHERE id = {random.randrange(1, 7 * N)}", lambda a: len(a) == 1), daemon=True),
+        threading.Thread(target=timed, args=("point", lambda: f"SELECT v FROM k WHERE id = {random.randrange(1, N)}", lambda a: len(a) == 1), daemon=True),
         threading.Thread(target=timed, args=("dashboard", lambda: f"SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g -- {uuid.uuid4()}", lambda a: a == want, 0.1), daemon=True),
     ]
     [t.start() for t in threads]
     time.sleep(8)
     began = time.time()  # (the eighth generation, a small one, then the round that folds it and compacts all eight)
-    fill(7, 1000)
+    fill(7, 1000)  # (keys past the seven's: sum(sizes[:7]) = N)
     call(A.port, "POST", "/tier", timeout=600)
     ended = time.time()
     time.sleep(1)
@@ -2141,7 +2145,7 @@ def compacting():
     beside = {k: [ms for t, ms in v if began <= t <= ended] for k, v in times.items()}
     said = {k: f"{k} p50 {p(alone[k], 0.5):.1f}/{p(beside[k], 0.5):.1f} ms, p99 {p(alone[k], 0.99):.1f}/{p(beside[k], 0.99):.1f} ms ({len(alone[k])}/{len(beside[k])})" for k in times}
     checks = {
-        "every answer is right, and the table reads right after its compaction": not wrong and rows == 7 * N + 1000,
+        "every answer is right, and the table reads right after its compaction": not wrong and rows == N + 1000,
         "the compaction ran as paced work beside them": compacted > 0,
         "a commit's median beside a big compaction stays within 10% of its median alone (or 5 ms)": p(beside["commit"], 0.5) <= max(1.1 * p(alone["commit"], 0.5), p(alone["commit"], 0.5) + 5),
         "no commit beside it waits half the compaction (or 1 s)": max(beside["commit"], default=0) < max(1000, (ended - began) * 500),
@@ -2286,23 +2290,24 @@ def upkeep_reads():
     """`upkeep`'s second check: a keyed table of seven generations and an append table of forty small files, each read by
     key, by a filter on another column and whole, 41 times once warm (as a table read often is: 2,000 lookups of random
     keys, three of each other read, then the hot columns settled); then one round compacts the keyed table (its eighth
-    generation) and merges the append table's files, and they are read again: no median slower than before by 20%, or 1 ms
+    generation: its seven are of sizes that never form a run of 4, as `compacting`'s) and merges the append table's files, and they are read again: no median slower than before by 20%, or 1 ms
     (the lookups' 0.5 ms took 2.1 after compaction until a lookup kept the rows around the one it read in a block too big
     to keep whole: `serve::SLAB`). Tiering only when asked (`tier_secs` 0), so nothing merges while they load or are
     timed. The checks, and what each read took."""
-    N, timed = 100_000, {}
+    sizes, timed = [500_000, 10_000, 10_000, 220_000, 10_000, 10_000, 80_000], {}  # (each third one past twice the run after it)
+    N = sum(sizes)
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=0).start()
     q = lambda s: call(A.port, "POST", "/sql", s.encode(), timeout=600)
     q("CREATE TABLE pk (k BIGINT PRIMARY KEY, a BIGINT, s VARCHAR)")
     q("CREATE TABLE pa (id BIGINT, a BIGINT, s VARCHAR)")
-    for g in range(7):  # (seven generations: the eighth compacts all of them, `tier::merge`)
-        q(f"INSERT INTO pk SELECT value + {g * N}, (value * 7919) % 1000000, 'a row of a keyed table, a few dozen bytes wide' FROM generate_series(1, {N})")
+    for g in range(7):  # (seven generations, no run of 4 among them: the eighth compacts all of them, `tier::merge`)
+        q(f"INSERT INTO pk SELECT value + {sum(sizes[:g])}, (value * 7919) % 1000000, 'a row of a keyed table, a few dozen bytes wide' FROM generate_series(1, {sizes[g]})")
         call(A.port, "POST", "/tier", timeout=600)
     for f in range(40):  # (forty small files: a round merges them eight at a time)
         q(f"INSERT INTO pa SELECT value + {f * 10000}, (value * 7919) % 1000000, 'a row of an append table, a few dozen bytes wide' FROM generate_series(1, 10000)")
     kinds = {
-        "pk by key": lambda: f"SELECT a FROM pk WHERE k = {random.randrange(1, 7 * N)}",
+        "pk by key": lambda: f"SELECT a FROM pk WHERE k = {random.randrange(1, N)}",
         "pk by another column": lambda: f"SELECT count(*) AS n FROM pk WHERE a BETWEEN {(x := random.randrange(0, 990000))} AND {x + 2000} -- {uuid.uuid4()}",
         "pk whole": lambda: f"SELECT sum(a) AS s, count(s) AS n FROM pk -- {uuid.uuid4()}",
         "pa by id": lambda: f"SELECT a FROM pa WHERE id = {random.randrange(1, 400000)} -- {uuid.uuid4()}",
@@ -2325,11 +2330,11 @@ def upkeep_reads():
     files = lambda: (lambda m: (table_files(m, "pk"), table_files(m, "pa")))(metrics_of(A.port, path="/metrics/tables"))
     measure("before")
     before = files()
-    q(f"INSERT INTO pk SELECT value + {7 * N}, (value * 7919) % 1000000, 'the eighth generation' FROM generate_series(1, 1000)")
+    q(f"INSERT INTO pk SELECT value + {N}, (value * 7919) % 1000000, 'the eighth generation' FROM generate_series(1, 1000)")
     for _ in range(3):  # (the round that compacts pk and merges pa's files, and two more for any group left)
         call(A.port, "POST", "/tier", timeout=600)
     after = files()
-    want = q("SELECT count(*) AS n FROM pk")[0]["n"] == 7 * N + 1000 and q("SELECT count(*) AS n FROM pa")[0]["n"] == 400000
+    want = q("SELECT count(*) AS n FROM pk")[0]["n"] == N + 1000 and q("SELECT count(*) AS n FROM pa")[0]["n"] == 400000
     measure("after")
     node.kill()
     said = f"files pk {before[0]:.0f} -> {after[0]:.0f}, pa {before[1]:.0f} -> {after[1]:.0f}; " + ", ".join(f"{k} {timed[(k, 'before')]:.1f}/{timed[(k, 'after')]:.1f}" for k in kinds)
@@ -20247,8 +20252,8 @@ def begin():
     checks["…and where the door or the front changed it only as a tree (a view, a search path, AT (…) read by a hook), at its name"] = trees == {
         "view": "8", "path": "8", "path script": "18", "path table": "15", "at": "8"}
     # …and at the Postgres port, as Postgres's P (psycopg's diag.statement_position, psql's caret): the same spots, a
-    # statement's counted from the start of the query it came in (the port splits a script itself); none for a query
-    # with values bound in (the extended protocol's, which the port still writes into its text: E1)
+    # statement's counted from the start of the query it came in (the port splits a script itself), and a query with
+    # values beside it (the extended protocol's: libpq's Describe of its portal says the error, in the Parse text)
     def pg_stood(stmt, setup=None, values=None):
         with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake", autocommit=True) as c:
             if setup:
@@ -20264,7 +20269,7 @@ def begin():
                 "at": pg_stood("SELECT nope FROM accounts AT (VERSION => 1)"), "bound": pg_stood("SELECT nope FROM accounts WHERE id = %s", values=(7,))}
     caret = subprocess.run(["psql", f"host=127.0.0.1 port={pga} user=u dbname=lake", "-X", "-c", "SELECT 1; SELECT nope FROM accounts"], capture_output=True, text=True, timeout=60)
     stood_info.append({"pg": pg_places, "pg trees": pg_trees, "psql": caret.stderr[-300:]})
-    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "at": "8", "bound": None} and \
+    checks["…and at the Postgres port, as Postgres's P: psycopg's statement_position, psql's LINE and caret, a script's from its start"] = pg_places == want_at and pg_trees == {"view": "8", "path": "8", "path script": "18", "at": "8", "bound": "8"} and \
         "LINE 1: SELECT 1; SELECT nope FROM accounts\n" + " " * 25 + "^" in caret.stderr
     with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
         status = [c.info.transaction_status.name]
@@ -35284,9 +35289,11 @@ def prepared():
                 except psycopg.Error as e:
                     return e.sqlstate, e.diag.statement_position
             whole, kept = position(psycopg.ClientCursor(c), "SELECT nope FROM t WHERE id = %s", (1,)), position(c.cursor(), "SELECT nope FROM t WHERE id = %s", (1,))
-            # (libpq describes the portal before it runs it, and the Describe's plan says the error first: where it stands
-            # comes with a Describe that plans the Parse text with its values beside it, step 10 piece 4)
+            # (libpq describes the portal before it runs it, and the Describe's plan says the error first: it says where it
+            # stood in the Parse text, as Postgres 16 does at the Parse, and as the whole statement's run does)
             info["an error's code and position (whole, prepared)"] = (whole, kept)
+            checks["a prepared statement's plan error says where it stood in its text, as Postgres 16 does: SELECT nope FROM t WHERE id = %s is 42703 at 8, whole and prepared"] = (
+                whole == kept == ("42703", "8"))
             with c.transaction():  # (a cursor without WITH HOLD lives in a transaction, as Postgres's)
                 with c.cursor(name="named") as cur:
                     cur.execute("SELECT id FROM t WHERE id < %s ORDER BY id", (4,))

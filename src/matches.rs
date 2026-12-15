@@ -83,6 +83,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
     let made_id = uuid::Uuid::new_v4().to_string();
     let id = crate::views::new_id(lake, &made_id).await?;
     let view = View {
+        object_id: Default::default(),
         source: source.clone(),
         sql: sql.into(),
         emit: None,
@@ -912,6 +913,7 @@ mod tests {
         let name_of = |n: &str| if n == "src_t" { "src_u".to_string() } else { n.to_string() };
         let sql = "SELECT * FROM src_t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES A.ts AS t ONE ROW PER MATCH PATTERN (A) DEFINE A AS true)";
         let v = crate::views::View {
+            object_id: Default::default(),
             source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None,
             written: Some(format!("{sql}\nEMIT FINAL")), rerun: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![],
             matches: Some(Matches { id: "m1".into(), time: "ts".into(), lateness_secs: 0, idle_secs: None, look: 0, part: vec!["k".into()], within: false, inner: "SELECT * FROM (SELECT * FROM src_t) AS __mr_open".into(), outer: Some("SELECT * FROM __matches".into()) }),

@@ -47,6 +47,9 @@ pub fn endpoint(lake: &Lake) -> String {
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Share {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub id: String,
     #[serde(default)]
     pub tables: Vec<Shared>,
@@ -71,6 +74,9 @@ pub struct Shared {
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Recipient {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub id: String,
     pub hash: String, // its token's SHA-256 (hex): the token is shown once, in its profile
     pub created_ms: u64,
@@ -411,7 +417,7 @@ pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
             }
             let now = crate::log::now_ms();
             let (token, hash) = token()?;
-            let r = Recipient { id: id(), hash, created_ms: now, expires_ms: expires_secs.map(|s| now + s * 1000) };
+            let r = Recipient { object_id: Default::default(), id: id(), hash, created_ms: now, expires_ms: expires_secs.map(|s| now + s * 1000) };
             let (note, gone) = noted("recipient", &name, comment);
             lake.cat.commit([vec![(recipient_key(&name), json(&r))], note].concat(), &gone).await?;
             j!({"recipient": name, "profile": profile(&endpoint, &token, r.expires_ms)}) // (shown this once: only its hash is kept)

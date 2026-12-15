@@ -739,6 +739,7 @@ fn objects_batch(all: &[Object]) -> Result<datafusion::arrow::array::RecordBatch
         ("name", o(&|o| Some(o.name.clone()))),
         ("comment", o(&|o| o.comment.clone())),
         ("definition", o(&|o| o.definition.clone())),
+        ("id", o(&|o| o.id.clone())),
     ]
     .into_iter()
     .map(|(n, a)| (n.to_string(), a))
@@ -775,7 +776,7 @@ mod tests {
     use super::*;
 
     fn object(kind: &'static str, name: &str, comment: Option<&str>) -> Object {
-        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None, about: None, entry: None }
+        Object { kind, lake: "lake".into(), schema: None, name: name.into(), comment: comment.map(Into::into), definition: None, about: None, entry: None, id: None }
     }
 
     fn column(name: &str, comment: Option<&str>) -> PartRow {

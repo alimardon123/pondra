@@ -346,13 +346,16 @@ struct Member {
     header: HashMap<String, Vec<u8>>,
     entries: Vec<Value>,
     count: usize,
+    partitions: Value,
 }
 
 /// An own table's small manifests merged (12-14 audit M7: each INSERT adds one, and a commit or a scan reads every one), in the
 /// table's upkeep only, never an INSERT's path. The current snapshot's list names them: those under `commit.manifest.target-size-bytes`
-/// (8 MB) that are unpartitioned (a merged record would cost an engine's manifest pruning), grouped by content and spec, a group
-/// merged only at `commit.manifest.min-count-to-merge` (100) members or more, and split by the manifest's Avro schema and schema-id, so
-/// an output never mixes two. Each output holds its members in list order up to the target; one member alone is left as it is. An
+/// (8 MB) that are unpartitioned or carry partition summaries that join (`joined`), grouped by content, spec and whether they carry
+/// summaries (`candidate`), a group merged only at `commit.manifest.min-count-to-merge` (100) members or more, and split by the
+/// manifest's Avro schema and schema-id, so an output never mixes two. The output's summaries are its members' joined, so an engine
+/// still prunes it. A table with `commit.manifest-merge.enabled` set to anything but `true` is left as it is (as Iceberg's Java reads
+/// it). Each output holds its members in list order up to the target; one member alone is left as it is. An
 /// entry keeps its snapshot and sequence numbers, written explicitly as EXISTING (an ADDED one's left out are its manifest's); a DELETED
 /// one is dropped, its snapshot's list being left as it is. The new snapshot is a "replace" with the same rows: the list's other records
 /// as they were, then one per output. A merge an INSERT beat is reused (`Merges`) while it is young and its replaced manifests are still
@@ -360,6 +363,10 @@ struct Member {
 /// None: nothing to merge. Written in the table's `folder` only, as new files; nothing points at them until the caller's pointer
 /// moves (`read_iceberg::upkeep`).
 pub(crate) async fn merged(lake: &Lake, folder: &str, current: &Value, now: i64) -> Result<Option<Merged>> {
+    // (12-15 audit L6: a table that turns its manifest merge off, `commit.manifest-merge.enabled` (Java's `Boolean.parseBoolean`: only "true" is on))
+    if current["properties"]["commit.manifest-merge.enabled"].as_str().is_some_and(|v| !v.eq_ignore_ascii_case("true")) {
+        return Ok(None);
+    }
     let Some(id) = current["current-snapshot-id"].as_i64().filter(|i| *i >= 0) else { return Ok(None) };
     let Some(s) = current["snapshots"].as_array().into_iter().flatten().find(|s| s["snapshot-id"].as_i64() == Some(id)) else { return Ok(None) };
     let ours = |p: &str| lake.inside(p).filter(|r| r.starts_with(folder));
@@ -386,18 +393,17 @@ pub(crate) async fn merged(lake: &Lake, folder: &str, current: &Value, now: i64)
         None => {
             let prop = |k: &str, default: u64| current["properties"][k].as_str().and_then(|v| v.parse::<u64>().ok()).unwrap_or(default);
             let (min_count, target) = (prop("commit.manifest.min-count-to-merge", 100), prop("commit.manifest.target-size-bytes", 8_388_608));
-            // (the candidates by (content, spec), in list order: small unpartitioned manifests of the folder's metadata)
-            let mut groups: BTreeMap<(i64, i64), Vec<Cand>> = BTreeMap::new();
+            // (the candidates by (content, spec, summarized), in list order: small manifests of the folder's metadata)
+            let orders = orders(current);
+            let mut groups: BTreeMap<(i64, i64, bool), Vec<Cand>> = BTreeMap::new();
             for (index, m) in records.iter().enumerate() {
-                let small = m["manifest_length"].as_u64().is_some_and(|l| l < target);
-                let unpartitioned = m["partitions"].is_null() || m["partitions"].as_array().is_some_and(|a| a.is_empty());
                 let (Some(spelt), Some(path)) = (m["manifest_path"].as_str(), m["manifest_path"].as_str().and_then(ours)) else { continue };
-                if small && unpartitioned {
-                    let group = (m["content"].as_i64().unwrap_or(0), m["partition_spec_id"].as_i64().unwrap_or(0));
+                if let Some(summarized) = candidate(m, target, &orders) {
+                    let group = (m["content"].as_i64().unwrap_or(0), m["partition_spec_id"].as_i64().unwrap_or(0), summarized);
                     groups.entry(group).or_default().push(Cand { index, spelt: spelt.to_string(), path });
                 }
             }
-            let mut kept = merge_bins(lake, folder, &records, groups, (min_count, target), (seq, new_id)).await?;
+            let mut kept = merge_bins(lake, folder, &records, groups, (min_count, target), (seq, new_id), &orders).await?;
             if kept.replaced.is_empty() {
                 return Ok(None);
             }
@@ -440,13 +446,14 @@ pub(crate) async fn merged(lake: &Lake, folder: &str, current: &Value, now: i64)
 /// The groups' merge (`merged`): members read `MERGE_AT_ONCE` at a time, in list order, and binned as they come: one open bin per
 /// (Avro schema, schema-id), flushed when the next member would take it past `target`. At most `MERGE_MOST` members are read in all,
 /// over the groups in order; the rest stay for the next upkeep. A group below `min_count` candidates is left as it is.
-async fn merge_bins(lake: &Lake, folder: &str, records: &[Value], groups: BTreeMap<(i64, i64), Vec<Cand>>, (min_count, target): (u64, u64), numbers: (i64, i64)) -> Result<Kept> {
+async fn merge_bins(lake: &Lake, folder: &str, records: &[Value], groups: BTreeMap<(i64, i64, bool), Vec<Cand>>, (min_count, target): (u64, u64), numbers: (i64, i64), orders: &HashMap<i64, Vec<Option<Order>>>) -> Result<Kept> {
     use futures::StreamExt;
     let mut out = Kept::default();
     let mut read = 0usize;
-    for ((content, spec), cands) in groups.into_iter().filter(|(_, c)| c.len() as u64 >= min_count) {
+    for ((content, spec, summarized), cands) in groups.into_iter().filter(|(_, c)| c.len() as u64 >= min_count) {
         let take = cands.len().min(MERGE_MOST - read);
         let recs = records;
+        let field_orders: &[Option<Order>] = orders.get(&spec).map(Vec::as_slice).unwrap_or(&[]);
         let mut reads = futures::stream::iter(cands.into_iter().take(take))
             .map(move |c: Cand| async move {
                 let (header, entries) = crate::avro::with_header(&lake.object(&c.path).await?)?;
@@ -454,7 +461,8 @@ async fn merge_bins(lake: &Lake, folder: &str, records: &[Value], groups: BTreeM
                 // (an entry with a null its manifest can't say: the manifest is left as it is)
                 let Some(kept) = carried(&entries, &recs[c.index]) else { return Ok::<Option<Member>, anyhow::Error>(None) };
                 let len = recs[c.index]["manifest_length"].as_u64().unwrap_or(0);
-                Ok(Some(Member { spelt: c.spelt, len, header, entries: kept, count }))
+                let partitions = recs[c.index]["partitions"].clone();
+                Ok(Some(Member { spelt: c.spelt, len, header, entries: kept, count, partitions }))
             })
             .buffered(MERGE_AT_ONCE);
         // (split by the header's schema and schema-id: one output never mixes two)
@@ -473,11 +481,11 @@ async fn merge_bins(lake: &Lake, folder: &str, records: &[Value], groups: BTreeM
             slot.0 += len;
             slot.1.push(m);
             if let Some(bin) = full {
-                flush(lake, folder, (content, spec), numbers, bin, &mut out).await?;
+                flush(lake, folder, (content, spec, summarized), numbers, bin, field_orders, &mut out).await?;
             }
         }
         for (_, (_, bin)) in open {
-            flush(lake, folder, (content, spec), numbers, bin, &mut out).await?;
+            flush(lake, folder, (content, spec, summarized), numbers, bin, field_orders, &mut out).await?;
         }
         read += take;
         if read >= MERGE_MOST {
@@ -489,7 +497,7 @@ async fn merge_bins(lake: &Lake, folder: &str, records: &[Value], groups: BTreeM
 
 /// A bin of a merge, flushed (`merge_bins`): an output manifest of its members' entries, and its members replaced. A bin of one is
 /// dropped (it stays in the list as it is); a bin whose entries are all DELETED is replaced with no output.
-async fn flush(lake: &Lake, folder: &str, (content, spec): (i64, i64), (seq, new_id): (i64, i64), bin: Vec<Member>, out: &mut Kept) -> Result<()> {
+async fn flush(lake: &Lake, folder: &str, (content, spec, summarized): (i64, i64, bool), (seq, new_id): (i64, i64), bin: Vec<Member>, field_orders: &[Option<Order>], out: &mut Kept) -> Result<()> {
     if bin.len() < 2 {
         return Ok(());
     }
@@ -509,9 +517,11 @@ async fn flush(lake: &Lake, folder: &str, (content, spec): (i64, i64), (seq, new
     lake.put(&path, bytes).await?;
     let lowest = entries.iter().filter_map(|e| e["sequence_number"].as_i64()).min().unwrap_or(seq);
     let rows: i64 = entries.iter().filter_map(|e| e["data_file"]["record_count"].as_i64()).sum();
+    // (a summarized bin's summaries are its members' joined: an engine still prunes it; a null, which is safe, if they don't join)
+    let partitions = if summarized { joined(&bin.iter().map(|m| &m.partitions).collect::<Vec<_>>(), field_orders).unwrap_or(Value::Null) } else { Value::Null };
     out.outputs.push(json!({"manifest_path": lake.full(&path), "manifest_length": len, "partition_spec_id": spec, "content": content, "sequence_number": seq,
                             "min_sequence_number": lowest, "added_snapshot_id": new_id, "added_files_count": 0, "existing_files_count": entries.len(), "deleted_files_count": 0,
-                            "added_rows_count": 0, "existing_rows_count": rows, "deleted_rows_count": 0, "partitions": null, "key_metadata": null}));
+                            "added_rows_count": 0, "existing_rows_count": rows, "deleted_rows_count": 0, "partitions": partitions, "key_metadata": null}));
     out.objects.push(path);
     out.created += 1;
     Ok(())
@@ -538,6 +548,162 @@ fn carried(entries: &[Value], rec: &Value) -> Option<Vec<Value>> {
         out.push(json!({"status": 0, "snapshot_id": snap, "sequence_number": seq, "file_sequence_number": file_seq, "data_file": e["data_file"]}));
     }
     Some(out)
+}
+
+/// How a partition field's summary bounds order (`orders`): ints (int, date, and the bucket/year/month/day/hour transforms),
+/// longs (long, time, timestamps; a 4-byte bound from before a promotion reads as an int), decimals (two's complement
+/// big-endian), bytes unsigned (string, as UTF-8 by code point as Iceberg orders them; binary, fixed), booleans.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Order {
+    Int,
+    Long,
+    Decimal,
+    Bytes,
+    Bool,
+}
+
+/// A bound's bytes as a key of its field's order (`key`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Num(i128),
+    Bytes(Vec<u8>),
+}
+
+/// A bound's bytes as a key of its field's order: None when they don't read in it (wrong length).
+fn key(order: Order, b: &[u8]) -> Option<Key> {
+    Some(match order {
+        Order::Int => Key::Num(i32::from_le_bytes(b.try_into().ok()?).into()),
+        Order::Long => match b.len() {
+            4 => Key::Num(i32::from_le_bytes(b.try_into().ok()?).into()),
+            8 => Key::Num(i64::from_le_bytes(b.try_into().ok()?).into()),
+            _ => return None,
+        },
+        Order::Decimal => {
+            if b.is_empty() || b.len() > 16 {
+                return None;
+            }
+            // (sign-extended: a negative bound starts all ones, so the bits above its bytes are ones too)
+            let mut v: i128 = if b[0] & 0x80 != 0 { -1 } else { 0 };
+            for x in b {
+                v = (v << 8) | i128::from(*x);
+            }
+            Key::Num(v)
+        }
+        Order::Bool => {
+            if b.len() != 1 {
+                return None;
+            }
+            Key::Num(i128::from(b[0] != 0))
+        }
+        Order::Bytes => Key::Bytes(b.to_vec()),
+    })
+}
+
+/// The type of the field with `id` in a struct's fields, its nested structs' too.
+fn find_type(fields: &Value, id: i64) -> Option<&Value> {
+    fields.as_array()?.iter().find_map(|f| if f["id"].as_i64() == Some(id) { Some(&f["type"]) } else { find_type(&f["type"]["fields"], id) })
+}
+
+/// The order of a source column's Iceberg type (`find_type`), or None for one not ordered here (a float or double, a uuid, a nested type).
+fn source_order(t: &Value) -> Option<Order> {
+    let t = t.as_str()?;
+    Some(match t {
+        "int" | "date" => Order::Int,
+        "long" | "time" | "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns" => Order::Long,
+        "string" | "binary" => Order::Bytes,
+        "boolean" => Order::Bool,
+        _ if t.starts_with("fixed[") => Order::Bytes,
+        _ if t.starts_with("decimal(") => Order::Decimal,
+        _ => return None,
+    })
+}
+
+/// A partition field's order from its transform and its source's order (`source_order`): identity, void and truncate keep the
+/// source's, the bucket and the date and time parts are ints, and any other transform is not ordered here.
+fn field_order(transform: &str, source: Option<Order>) -> Option<Order> {
+    match transform {
+        "identity" | "void" => source,
+        t if t.starts_with("truncate[") => source,
+        t if t.starts_with("bucket[") || matches!(t, "year" | "month" | "day" | "hour") => Some(Order::Int),
+        _ => None,
+    }
+}
+
+/// Each partition spec's fields' orders, by spec id, from the table's metadata `current`: a field's transform over its
+/// source column's type (in the current schema, a struct's fields too). None for one not ordered here: a float or double, a
+/// uuid, a nested type, an unknown transform or source.
+fn orders(current: &Value) -> HashMap<i64, Vec<Option<Order>>> {
+    let schema_id = current["current-schema-id"].as_i64();
+    let schema = current["schemas"].as_array().into_iter().flatten().find(|s| s["schema-id"].as_i64() == schema_id);
+    let none = Value::Null;
+    let fields = schema.map_or(&none, |s| &s["fields"]);
+    let mut out = HashMap::new();
+    for spec in current["partition-specs"].as_array().into_iter().flatten() {
+        let Some(id) = spec["spec-id"].as_i64() else { continue };
+        let field_orders = spec["fields"].as_array().into_iter().flatten().map(|f| {
+            let source = f["source-id"].as_i64().and_then(|s| find_type(fields, s)).and_then(source_order);
+            f["transform"].as_str().and_then(|t| field_order(t, source))
+        });
+        out.insert(id, field_orders.collect());
+    }
+    out
+}
+
+/// Members' partition summaries (their list records' `partitions`) joined as one manifest's (`flush`): a field contains a
+/// null (a NaN) if any member's does (contains_nan null unless every member says it), its lower bound the least of the
+/// members' and its upper the greatest, in its field's order (`orders`); a member's null bound bounds nothing (it has no
+/// non-null, non-NaN value there), and all null stays null. None: they can't be joined: a summary not an array of
+/// `orders.len()` objects each with a boolean contains_null, or a non-null bound that isn't hex or doesn't read in its
+/// field's order (a field with no order may only have null bounds). The chosen bounds keep their hex as the members wrote it.
+fn joined(summaries: &[&Value], orders: &[Option<Order>]) -> Option<Value> {
+    if summaries.iter().any(|s| s.as_array().is_none_or(|a| a.len() != orders.len())) {
+        return None; // (checked first: a spec of no fields would join anything)
+    }
+    let mut out = vec![];
+    for (i, order) in orders.iter().enumerate() {
+        let mut has_null = false;
+        let mut nan = Some(false);
+        let mut low: Option<(Key, String)> = None;
+        let mut high: Option<(Key, String)> = None;
+        for s in summaries {
+            let field = &s[i];
+            has_null |= field["contains_null"].as_bool()?;
+            match field["contains_nan"].as_bool() {
+                Some(b) => nan = nan.map(|n| n || b),
+                None => nan = None,
+            }
+            for (bound, is_low) in [(&field["lower_bound"], true), (&field["upper_bound"], false)] {
+                if bound.is_null() {
+                    continue;
+                }
+                let hex = bound.as_str()?;
+                let k = key((*order)?, &crate::avro::unhex(hex).ok()?)?;
+                let slot = if is_low { &mut low } else { &mut high };
+                let beats = match slot {
+                    None => true,
+                    Some((best, _)) => if is_low { k < *best } else { k > *best },
+                };
+                if beats {
+                    *slot = Some((k, hex.to_string()));
+                }
+            }
+        }
+        out.push(json!({"contains_null": has_null, "contains_nan": nan, "lower_bound": low.map(|(_, h)| h), "upper_bound": high.map(|(_, h)| h)}));
+    }
+    Some(Value::Array(out))
+}
+
+/// A list record's candidacy for a merge (`merged`): None when it isn't one (too big, or its summaries don't join in its spec's
+/// fields' orders), else whether it carries summaries (Some(false): none, as Pondra's own writes).
+fn candidate(m: &Value, target: u64, orders: &HashMap<i64, Vec<Option<Order>>>) -> Option<bool> {
+    if !m["manifest_length"].as_u64().is_some_and(|l| l < target) {
+        return None;
+    }
+    if m["partitions"].is_null() || m["partitions"].as_array().is_some_and(|a| a.is_empty()) {
+        return Some(false);
+    }
+    let field_orders = orders.get(&m["partition_spec_id"].as_i64().unwrap_or(0))?;
+    joined(&[&m["partitions"]], field_orders).map(|_| true)
 }
 
 /// The snapshot this job's commit made, if it is committed.
@@ -669,3 +835,107 @@ pub(crate) fn bound_bytes(v: &ScalarValue) -> Option<String> {
     Some(crate::text::hex(&crate::bounds::encode(v).filter(|_| published)?))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hx(b: &[u8]) -> String { crate::text::hex(b) }
+
+    #[test]
+    fn partition_summaries_join_in_their_fields_order() {
+        let orders = [Some(Order::Int), Some(Order::Long), Some(Order::Bytes), Some(Order::Decimal), Some(Order::Bool)];
+        let a = json!([
+            {"contains_null": false, "contains_nan": true, "lower_bound": hx(&3i32.to_le_bytes()), "upper_bound": hx(&3i32.to_le_bytes())},
+            {"contains_null": false, "contains_nan": false, "lower_bound": hx(&7i32.to_le_bytes()), "upper_bound": hx(&100i64.to_le_bytes())},
+            {"contains_null": false, "lower_bound": hx(b"b"), "upper_bound": hx(b"c")},
+            {"contains_null": false, "contains_nan": false, "lower_bound": hx(&[0xff]), "upper_bound": hx(&[0xff])},
+            {"contains_null": false, "contains_nan": false, "lower_bound": hx(&[1]), "upper_bound": hx(&[1])},
+        ]);
+        let b = json!([
+            {"contains_null": true, "contains_nan": false, "lower_bound": hx(&(-5i32).to_le_bytes()), "upper_bound": hx(&(-1i32).to_le_bytes())},
+            {"contains_null": false, "contains_nan": false, "lower_bound": hx(&(-2i64).to_le_bytes()), "upper_bound": hx(&5i32.to_le_bytes())},
+            {"contains_null": false, "contains_nan": false, "lower_bound": hx(b"ab"), "upper_bound": hx(b"b")},
+            {"contains_null": false, "contains_nan": false, "lower_bound": null, "upper_bound": hx(&[0x01, 0x00])},
+            {"contains_null": false, "contains_nan": false, "lower_bound": hx(&[0]), "upper_bound": hx(&[0])},
+        ]);
+        let expected = json!([
+            {"contains_null": true, "contains_nan": true, "lower_bound": hx(&(-5i32).to_le_bytes()), "upper_bound": hx(&3i32.to_le_bytes())},
+            {"contains_null": false, "contains_nan": false, "lower_bound": hx(&(-2i64).to_le_bytes()), "upper_bound": hx(&100i64.to_le_bytes())},
+            {"contains_null": false, "contains_nan": null, "lower_bound": hx(b"ab"), "upper_bound": hx(b"c")},
+            {"contains_null": false, "contains_nan": false, "lower_bound": hx(&[0xff]), "upper_bound": hx(&[0x01, 0x00])},
+            {"contains_null": false, "contains_nan": false, "lower_bound": hx(&[0]), "upper_bound": hx(&[1])},
+        ]);
+        assert_eq!(joined(&[&a, &b], &orders), Some(expected));
+        // (a bound of a field with no null-free value on either side stays null)
+        let none = json!([{"contains_null": false, "contains_nan": null, "lower_bound": null, "upper_bound": null}]);
+        assert_eq!(joined(&[&none, &none], &[None]).unwrap()[0]["lower_bound"], Value::Null);
+    }
+
+    #[test]
+    fn partition_summaries_that_cant_join() {
+        let int = [Some(Order::Int)];
+        let one = |s: Value| json!([s]);
+        let good = json!({"contains_null": false, "contains_nan": false, "lower_bound": hx(&1i32.to_le_bytes()), "upper_bound": hx(&1i32.to_le_bytes())});
+        assert!(joined(&[&one(good.clone())], &int).is_some(), "a plain summary joins");
+        assert!(joined(&[&json!([good.clone(), good.clone()])], &int).is_none(), "a length mismatch");
+        assert!(joined(&[&one(json!({"contains_nan": false, "lower_bound": null, "upper_bound": null}))], &int).is_none(), "a missing contains_null");
+        assert!(joined(&[&one(json!({"contains_null": false, "lower_bound": hx(&[1]), "upper_bound": null}))], &[None]).is_none(), "a non-null bound on a field with no order");
+        assert!(joined(&[&one(json!({"contains_null": false, "lower_bound": "zz", "upper_bound": null}))], &int).is_none(), "bad hex");
+        assert!(joined(&[&one(json!({"contains_null": false, "lower_bound": hx(&[1, 2, 3]), "upper_bound": null}))], &int).is_none(), "a 3-byte int bound");
+        assert!(joined(&[&one(json!({"contains_null": false, "lower_bound": null, "upper_bound": null}))], &[None]).is_some(), "a field with no order, all null");
+    }
+
+    #[test]
+    fn partition_fields_order_by_transform_and_type() {
+        let meta = json!({"current-schema-id": 1, "schemas": [{"schema-id": 1, "fields": [
+            {"id": 1, "name": "i", "type": "int"},
+            {"id": 2, "name": "l", "type": "long"},
+            {"id": 3, "name": "s", "type": "string"},
+            {"id": 4, "name": "d", "type": "double"},
+            {"id": 5, "name": "dec", "type": "decimal(10,2)"},
+            {"id": 6, "name": "u", "type": "uuid"},
+            {"id": 7, "name": "dt", "type": "date"},
+            {"id": 8, "name": "st", "type": {"type": "struct", "fields": [{"id": 9, "name": "n", "type": "long"}]}}
+        ]}], "partition-specs": [{"spec-id": 0, "fields": [
+            {"source-id": 1, "transform": "identity"},
+            {"source-id": 2, "transform": "bucket[16]"},
+            {"source-id": 3, "transform": "truncate[3]"},
+            {"source-id": 7, "transform": "day"},
+            {"source-id": 4, "transform": "identity"},
+            {"source-id": 5, "transform": "void"},
+            {"source-id": 9, "transform": "identity"},
+            {"source-id": 2, "transform": "unknown[1]"},
+            {"source-id": 6, "transform": "identity"}
+        ]}]});
+        assert_eq!(orders(&meta)[&0], vec![
+            Some(Order::Int), Some(Order::Int), Some(Order::Bytes), Some(Order::Int), None,
+            Some(Order::Decimal), Some(Order::Long), None, None,
+        ]);
+    }
+
+    /// A joined summary, as `flush` writes it in an output's list record, reads back the same from the list's Avro.
+    #[test]
+    fn a_joined_summary_is_written_and_read_back_in_a_manifest_list() {
+        let a = json!([{"contains_null": false, "contains_nan": null, "lower_bound": hx(&1i32.to_le_bytes()), "upper_bound": hx(&2i32.to_le_bytes())}]);
+        let b = json!([{"contains_null": true, "contains_nan": false, "lower_bound": null, "upper_bound": hx(&9i32.to_le_bytes())}]);
+        let partitions = joined(&[&a, &b], &[Some(Order::Int)]).unwrap();
+        let record = json!({"manifest_path": "s3://b/t/metadata/m.avro", "manifest_length": 10, "partition_spec_id": 1, "content": 0, "sequence_number": 2,
+                            "min_sequence_number": 1, "added_snapshot_id": 3, "added_files_count": 0, "existing_files_count": 2, "deleted_files_count": 0,
+                            "added_rows_count": 0, "existing_rows_count": 5, "deleted_rows_count": 0, "partitions": partitions, "key_metadata": null});
+        let schema: Value = serde_json::from_str(&crate::iceberg::list_schema()).unwrap();
+        let body = crate::avro::write(&schema, &[("format-version", "2".into())], std::slice::from_ref(&record)).unwrap();
+        assert_eq!(crate::avro::records(&body).unwrap(), vec![record]);
+    }
+
+    #[test]
+    fn candidate_is_by_size_and_summaries() {
+        let orders = HashMap::from([(0, vec![Some(Order::Int)]), (1, vec![None])]);
+        let nulls = json!(null);
+        assert_eq!(candidate(&json!({"manifest_length": 100, "partitions": nulls, "partition_spec_id": 0}), 8_388_608, &orders), Some(false), "Pondra's own, unpartitioned");
+        let joinable = json!([{"contains_null": false, "contains_nan": false, "lower_bound": hx(&1i32.to_le_bytes()), "upper_bound": hx(&2i32.to_le_bytes())}]);
+        assert_eq!(candidate(&json!({"manifest_length": 100, "partitions": joinable, "partition_spec_id": 0}), 8_388_608, &orders), Some(true), "an engine's joinable summaries");
+        let float = json!([{"contains_null": false, "contains_nan": false, "lower_bound": hx(&[0; 8]), "upper_bound": null}]);
+        assert_eq!(candidate(&json!({"manifest_length": 100, "partitions": float, "partition_spec_id": 1}), 8_388_608, &orders), None, "a float field with a bound");
+        assert_eq!(candidate(&json!({"manifest_length": 8, "partitions": nulls, "partition_spec_id": 0}), 8, &orders), None, "too big");
+    }
+}
