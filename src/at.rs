@@ -1785,7 +1785,7 @@ mod tests {
         }
         // north on the 8th is its 10 and its 30; south's 4 is not in it
         let north = rows(&ctx, &run("SELECT region, day, ytd(revenue) AS y FROM daily WHERE region = 'north' GROUP BY region, day")).await;
-        assert!(north.iter().any(|r| r.starts_with("north|2026-01-08|40")), "{north:?}");
+        assert!(north.iter().any(|r| r.starts_with("|north|2026-01-08|40.0|")), "{north:?}");
         let previous = rows(&ctx, &run("SELECT region, day, previous(revenue, 'day') AS p FROM daily GROUP BY region, day")).await;
         let by_at = rows(&ctx, &run("SELECT region, day, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS p FROM daily GROUP BY region, day")).await;
         assert_eq!(previous, by_at);
