@@ -12,6 +12,13 @@
 //! - With `LIMIT 1` (and an ORDER BY or not): its first row in that order, `first_value(… ORDER BY …)`, which needs no
 //!   check.
 //!
+//! - With no FROM (`(SELECT z.n + 1)`, `(SELECT [z.n])`, `(SELECT z.n WHERE z.n > 1)`): its one expression, written in
+//!   the outer row's columns, under `CASE WHEN p THEN … END` for a WHERE p. DataFusion's decorrelation reads an outer
+//!   row only in a filter it can make a join's keys, so one in the select list stayed a subquery no physical plan runs.
+//!   Only one that reads the outer row: one that doesn't is worked out once a statement, and `(SELECT random())` must
+//!   give every row one value. One whose outer columns aren't all in its step's inputs (read two levels out) is left as
+//!   it is, and one inside another's expression is taken with it, once its columns are in scope (`inlined`).
+//!
 //! A subquery that reads no outer row, or is aggregated, or gives at most one row by its shape, is DataFusion's as before.
 //! So is one that compares the outer row by other than `=` (`c.day <= p.day`): DataFusion joins on equalities only, and
 //! can't run such a subquery aggregated or not.
@@ -25,7 +32,8 @@ use datafusion::functions_aggregate::expr_fn::{first_value, sum};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{FetchType, SkipType};
-use datafusion::logical_expr::{lit, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
+use datafusion::common::DFSchemaRef;
+use datafusion::logical_expr::{lit, when, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
 use std::collections::HashMap;
@@ -41,7 +49,7 @@ pub struct OneRow;
 
 /// Whether an expression is a scalar subquery `OneRow` rewrites (its look, and the rule's skip).
 fn finds(e: &Expr) -> bool {
-    matches!(e, Expr::ScalarSubquery(s) if shape(s).is_some())
+    matches!(e, Expr::ScalarSubquery(s) if shape(s).is_some() || fromless(s).is_some_and(|(v, p)| reads_outer(&v) || p.as_ref().is_some_and(reads_outer)))
 }
 
 impl Looks for OneRow {
@@ -65,15 +73,19 @@ impl AnalyzerRule for OneRow {
         }
         plan.transform_up_with_subqueries(|plan| {
             let names = NamePreserver::new(&plan);
+            let scope: Vec<DFSchemaRef> = plan.inputs().iter().map(|i| Arc::clone(i.schema())).collect(); // (what the step's expressions read)
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| match e {
-                    Expr::ScalarSubquery(s) => match shape(&s) {
-                        Some(Shape::Many) => Ok(Transformed::yes(counted(s)?)),
-                        Some(Shape::First) => Ok(Transformed::yes(first(s)?)),
-                        None => Ok(Transformed::no(Expr::ScalarSubquery(s))),
-                    },
-                    e => Ok(Transformed::no(e)),
+                let e = inlined(e, &scope, NESTED)?;
+                let e = e.transform_data(|e| {
+                    e.transform_up(|e| match e {
+                        Expr::ScalarSubquery(s) => match shape(&s) {
+                            Some(Shape::Many) => Ok(Transformed::yes(counted(s)?)),
+                            Some(Shape::First) => Ok(Transformed::yes(first(s)?)),
+                            None => Ok(Transformed::no(Expr::ScalarSubquery(s))),
+                        },
+                        e => Ok(Transformed::no(e)),
+                    })
                 })?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
@@ -114,6 +126,92 @@ fn shape(s: &Subquery) -> Option<Shape> {
 /// Is `l` a `LIMIT 1` with no OFFSET.
 fn first_only(l: &datafusion::logical_expr::Limit) -> bool {
     matches!(l.get_fetch_type(), Ok(FetchType::Literal(Some(1)))) && matches!(l.get_skip_type(), Ok(SkipType::Literal(0)))
+}
+
+/// How many FROM-less subqueries, one inside another's expression, `inlined` takes at once.
+const NESTED: usize = 8;
+
+/// A FROM-less scalar subquery's one expression and its WHERE: `SELECT v [WHERE p] [LIMIT n]` over no table (DataFusion's
+/// one-row relation), `n` at least 1 and no OFFSET. None for any other plan, or a `v` or `p` that aggregates, holds a
+/// window, or holds a subquery that isn't itself such a one (`(SELECT max(z.n))` aggregates in the outer query: not this).
+fn fromless(s: &Subquery) -> Option<(Expr, Option<Expr>)> {
+    let mut p = s.subquery.as_ref();
+    let x = loop {
+        p = match p {
+            LogicalPlan::SubqueryAlias(x) => x.input.as_ref(),
+            LogicalPlan::Limit(l) if matches!(l.get_skip_type(), Ok(SkipType::Literal(0))) && matches!(l.get_fetch_type(), Ok(FetchType::Literal(None | Some(1..)))) => l.input.as_ref(),
+            LogicalPlan::Projection(x) if x.expr.len() == 1 => break x,
+            _ => return None,
+        };
+    };
+    let one_row = |p: &LogicalPlan| matches!(p, LogicalPlan::EmptyRelation(r) if r.produce_one_row);
+    let p = match x.input.as_ref() {
+        r if one_row(r) => None,
+        LogicalPlan::Filter(f) if one_row(&f.input) => Some(f.predicate.clone()),
+        _ => return None,
+    };
+    let v = x.expr[0].clone().unalias();
+    let plain = |e: &Expr| {
+        !e.exists(|e| {
+            Ok(match e {
+                Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::Exists(_) | Expr::InSubquery(_) => true,
+                Expr::ScalarSubquery(n) => fromless(n).is_none(),
+                _ => false,
+            })
+        })
+        .unwrap_or(true)
+    };
+    (plain(&v) && p.as_ref().is_none_or(plain)).then_some((v, p))
+}
+
+/// Does `e` read the outer row: an outer column of its own, or of a FROM-less subquery inside it (`fromless`'s, which
+/// `inlined` takes with it).
+fn reads_outer(e: &Expr) -> bool {
+    e.exists(|e| {
+        Ok(match e {
+            Expr::OuterReferenceColumn(..) => true,
+            Expr::ScalarSubquery(n) => fromless(n).is_some_and(|(v, p)| reads_outer(&v) || p.as_ref().is_some_and(reads_outer)),
+            _ => false,
+        })
+    })
+    .unwrap_or(false)
+}
+
+/// `e` with each FROM-less subquery that reads the outer row (`fromless`, `reads_outer`) written in place: its expression,
+/// each outer column of its own a column of the step that holds it, under `CASE WHEN p THEN … END` for a WHERE p (no row:
+/// NULL). One whose own outer columns aren't all in `scope` (the step's inputs' schemas: a column read two levels out) is
+/// left as it is. What is written in place is looked at again, `depth` more times: a FROM-less subquery inside its
+/// expression reads the outer row too, and its columns are in scope now.
+fn inlined(e: Expr, scope: &[DFSchemaRef], depth: usize) -> Result<Transformed<Expr>> {
+    e.transform_up(|e| {
+        let Expr::ScalarSubquery(s) = &e else { return Ok(Transformed::no(e)) };
+        let Some((v, p)) = fromless(s).filter(|(v, p)| reads_outer(v) || p.as_ref().is_some_and(reads_outer)) else { return Ok(Transformed::no(e)) };
+        let mut own = vec![]; // (its own outer columns: those of a subquery inside it are that one's)
+        for x in std::iter::once(&v).chain(p.as_ref()) {
+            x.apply(|x| {
+                if let Expr::OuterReferenceColumn(_, c) = x {
+                    own.push(c.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        if !own.iter().all(|c| scope.iter().any(|s| s.has_column(c))) {
+            return Ok(Transformed::no(e));
+        }
+        let here = |x: Expr| x.transform_up(|x| match x {
+            Expr::OuterReferenceColumn(_, c) => Ok(Transformed::yes(Expr::Column(c))),
+            x => Ok(Transformed::no(x)),
+        }).data();
+        let v = here(v)?;
+        let one = match p {
+            None => v,
+            Some(p) => when(here(p)?, v).end()?,
+        };
+        Ok(Transformed::yes(match depth {
+            0 => one,
+            _ => inlined(one, scope, depth - 1)?.data,
+        }))
+    })
 }
 
 /// What the count and the first value are called in the aggregate `counted` adds, and the struct of both over it.
@@ -291,6 +389,28 @@ mod tests {
         // (DataFusion's own forms, as before: aggregated, and reading no outer row)
         assert_eq!(rows(&ctx, "SELECT p.product_id, (SELECT max(c.list_price) FROM changes c WHERE c.product_id = p.product_id) AS m FROM products p").await, want(&["1,11", "2,21", "3,", "4,43"]));
         assert_eq!(rows(&ctx, "SELECT (SELECT c.list_price FROM changes c WHERE c.product_id = 1) AS v").await, want(&["11"]));
+    }
+
+    /// A subquery with no FROM that reads the outer row is its expression, in the outer row's columns: NULL where its WHERE
+    /// fails or its column is NULL, under a LIMIT, one inside another, in a WHERE, and an array of the outer column. One
+    /// that reads no outer row is DataFusion's, worked out once: `(SELECT random())` gives every row one value.
+    #[tokio::test]
+    async fn a_subquery_with_no_from_is_its_expression() {
+        let ctx = session().await;
+        let z = "FROM (VALUES (1), (2), (NULL)) AS z(n)";
+        for (sql, want_rows) in [
+            ("SELECT z.n, (SELECT z.n + 1) AS a", &[",", "1,2", "2,3"][..]),
+            ("SELECT z.n, (SELECT z.n WHERE z.n > 1) AS a", &[",", "1,", "2,2"]),
+            ("SELECT z.n, (SELECT z.n + 1 LIMIT 1) AS a", &[",", "1,2", "2,3"]),
+            ("SELECT z.n, (SELECT (SELECT z.n + 1)) AS a", &[",", "1,2", "2,3"]),
+            ("SELECT z.n, (SELECT (SELECT z.n * 10 WHERE z.n > 1) + 1) AS a", &[",", "1,", "2,21"]),
+        ] {
+            assert_eq!(rows(&ctx, &format!("{sql} {z}")).await, want(want_rows), "{sql}");
+        }
+        assert_eq!(rows(&ctx, &format!("SELECT z.n {z} WHERE (SELECT z.n) > 1")).await, want(&["2"]));
+        assert_eq!(rows(&ctx, "SELECT z.n, (SELECT [z.n]) AS a FROM (VALUES (1), (2)) AS z(n)").await, want(&["1,[1]", "2,[2]"]));
+        assert_eq!(rows(&ctx, "SELECT p.product_id, (SELECT p.list_price + c.day) AS a FROM products p JOIN changes c ON c.product_id = p.product_id WHERE p.product_id = 2").await, want(&["2,21", "2,22"]));
+        assert_eq!(rows(&ctx, "SELECT count(DISTINCT r) AS n FROM (SELECT (SELECT random()) AS r FROM generate_series(1, 3)) t").await, want(&["1"]));
     }
 
     /// A row whose subquery gives more than one row raises 21000 in Postgres's words, whether it reads the outer row or not.
