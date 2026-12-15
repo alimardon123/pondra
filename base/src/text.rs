@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Result};
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, Query, SelectItem, SetExpr, Statement, Value};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
-use datafusion::sql::sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
+use datafusion::sql::sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::ControlFlow;
@@ -590,6 +590,9 @@ pub struct Tokens {
     pub toks: Vec<Token>,
     pub start: Vec<usize>,
     pub end: Vec<usize>,
+    /// Each token's place as the tokenizer said it: a parse of these tokens (`parsed`) places what it says as a parse of the
+    /// text does.
+    spans: Vec<Span>,
 }
 
 /// A token that is neither whitespace nor a comment, with its bytes (`Tokens::solid`).
@@ -601,6 +604,12 @@ pub struct Solid<'a> {
 }
 
 impl Tokens {
+    /// The tokens with their places, for a parser to read (`parsed`: one tokenize of a text serves its parse and its looks).
+    pub(crate) fn spanned(&self) -> Vec<TokenWithSpan> { self.toks.iter().zip(&self.spans).map(|(t, s)| TokenWithSpan::new(t.clone(), *s)).collect() }
+
+    /// `spanned`, the tokens moved rather than copied: tokens no one else holds (a text past what is kept, `tokens`).
+    pub(crate) fn into_spanned(self) -> Vec<TokenWithSpan> { self.toks.into_iter().zip(self.spans).map(|(t, s)| TokenWithSpan::new(t, s)).collect() }
+
     /// The tokens that are neither whitespace nor a comment, in order: a word's neighbours are the next ones.
     pub fn solid(&self) -> Vec<Solid<'_>> {
         (0..self.toks.len()).filter(|&i| !matches!(self.toks[i], Token::Whitespace(_))).map(|i| Solid { token: &self.toks[i], start: self.start[i], end: self.end[i] }).collect()
@@ -662,11 +671,13 @@ pub fn hint(sql: &str) -> Option<usize> {
 fn tokenized(sql: &str) -> Option<Tokens> {
     let spans = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location().ok()?;
     let at = Offsets::of(sql);
-    let mut t = Tokens { toks: Vec::with_capacity(spans.len()), start: Vec::with_capacity(spans.len()), end: Vec::with_capacity(spans.len()) };
+    let n = spans.len();
+    let mut t = Tokens { toks: Vec::with_capacity(n), start: Vec::with_capacity(n), end: Vec::with_capacity(n), spans: Vec::with_capacity(n) };
     for s in spans {
         t.start.push(at.byte(&s.span.start));
         t.end.push(at.byte(&s.span.end)); // (a span's end is just past its token)
         t.toks.push(s.token);
+        t.spans.push(s.span);
     }
     Some(t)
 }
@@ -905,19 +916,31 @@ pub struct Offsets<'a> {
     pub sql: &'a str,
     lines: Vec<usize>,
     ascii: bool, // (a column is then a byte: no line is walked for it)
+    /// The last place asked for in a text that isn't ASCII, as its line, its column from 0 and its byte: a place after it on
+    /// its line is walked to from there. Places asked in order (a text's tokens, `tokenized`) walk each line once, where each
+    /// walked from the line's start: a 124 KB line with one `é` in it was walked about 1,700 times for its tokens (12-15).
+    last: std::cell::Cell<(u64, usize, usize)>,
 }
 
 impl<'a> Offsets<'a> {
-    pub fn of(sql: &'a str) -> Self { Offsets { sql, lines: std::iter::once(0).chain(sql.match_indices('\n').map(|(i, _)| i + 1)).collect(), ascii: sql.is_ascii() } }
+    pub fn of(sql: &'a str) -> Self {
+        Offsets { sql, lines: std::iter::once(0).chain(sql.match_indices('\n').map(|(i, _)| i + 1)).collect(), ascii: sql.is_ascii(), last: std::cell::Cell::new((0, 0, 0)) }
+    }
 
     /// The byte at `l`: the text's end for a place just past its last character.
     pub(crate) fn byte(&self, l: &Location) -> usize {
         let start = self.lines.get(l.line.saturating_sub(1) as usize).copied().unwrap_or(self.sql.len());
         let column = l.column.saturating_sub(1) as usize;
-        match self.ascii {
-            true => (start + column).min(self.sql.len()),
-            false => self.sql[start..].char_indices().nth(column).map_or(self.sql.len(), |(i, _)| start + i),
+        if self.ascii {
+            return (start + column).min(self.sql.len());
         }
+        let (line, from_column, from) = match self.last.get() {
+            (line, c, byte) if line == l.line && line > 0 && c <= column => (line, c, byte),
+            _ => (l.line, 0, start),
+        };
+        let at = self.sql[from..].char_indices().nth(column - from_column).map_or(self.sql.len(), |(i, _)| from + i);
+        self.last.set((line, column, at));
+        at
     }
 
     /// A node's span as bytes, None when the parser gave it none.
@@ -966,6 +989,31 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long line that isn't ASCII gives its tokens' bytes as a walk from the line's start for each would, walked once:
+    /// places asked in order go on from the last, and one asked before it (a hint's words, a look's own order) starts over.
+    #[test]
+    fn a_long_line_with_a_character_past_ascii_is_walked_once_for_its_places() {
+        let sql = format!("SELECT 'é', {}\n, 'ü' AS x", (0..3000).map(|i| format!("'ü{i}'")).collect::<Vec<_>>().join(", "));
+        let spans = Tokenizer::new(&GenericDialect {}, &sql).tokenize_with_location().unwrap();
+        let at = Offsets::of(&sql);
+        let fresh = |l: &Location| Offsets::of(&sql).byte(l);
+        for s in &spans {
+            assert_eq!((at.byte(&s.span.start), at.byte(&s.span.end)), (fresh(&s.span.start), fresh(&s.span.end)), "{:?}", s.token);
+        }
+        for s in spans.iter().rev() {
+            assert_eq!(at.byte(&s.span.start), fresh(&s.span.start), "asked backwards: {:?}", s.token);
+        }
+        let t = tokens(&sql).unwrap();
+        let strings = (0..t.toks.len()).filter_map(|i| match &t.toks[i] { Token::SingleQuotedString(v) => Some((v, i)), _ => None });
+        for (v, i) in strings {
+            assert_eq!(&sql[t.start[i]..t.end[i]], format!("'{v}'"));
+        }
+        let long = format!("SELECT 'é', {}", (0..40_000).map(|i| format!("'ü{i}'")).collect::<Vec<_>>().join(", "));
+        let started = std::time::Instant::now();
+        assert!(tokens(&long).is_some());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?} for 40K strings on one line", started.elapsed());
+    }
 
     /// A long text is read by one automaton for every needle, a short one byte by byte: they answer alike, ASCII case
     /// aside, an empty needle found anywhere and no needle nowhere.
