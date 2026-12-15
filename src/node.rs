@@ -7163,12 +7163,18 @@ mod tests {
             noted("DROP TABLE gone").await;
             assert_eq!(id("t_now").await, t, "renamed, the same id");
             // (the history's rows: ann's INSERT … SELECT before the rename and after it, one reading a table since dropped,
-            // one from before ids)
-            let list = |v: Vec<Vec<Option<&str>>>| -> ArrayRef {
+            // one from before ids; and cy's, read from a file written before the columns grew: its id lists are NULL, beside
+            // two reads)
+            let list = |v: Vec<Option<Vec<Option<&str>>>>| -> ArrayRef {
                 let mut b = ListBuilder::new(StringBuilder::new());
                 for l in v {
-                    l.into_iter().for_each(|s| b.values().append_option(s));
-                    b.append(true);
+                    match l {
+                        Some(l) => {
+                            l.into_iter().for_each(|s| b.values().append_option(s));
+                            b.append(true);
+                        }
+                        None => b.append(false),
+                    }
                 }
                 Arc::new(b.finish())
             };
@@ -7178,25 +7184,27 @@ mod tests {
                 Field::new("outcome", DataType::Utf8, true), Field::new("reads", utf8s(), true), Field::new("writes", utf8s(), true), Field::new("read_ids", utf8s(), true), Field::new("write_ids", utf8s(), true),
             ]));
             let history = RecordBatch::try_new(schema.clone(), vec![
-                Arc::new(StringArray::from(vec!["ann", "ann", "ann", "ann"])),
-                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000, 2_000_000, 3_000_000, 4_000_000]).with_timezone("UTC")),
-                Arc::new(Int64Array::from(vec![7, 9, 10, 11])),
-                Arc::new(StringArray::from(vec!["ok", "ok", "ok", "ok"])),
-                list(vec![vec![Some("t")], vec![Some("t_now")], vec![Some("gone")], vec![Some("copy_t")]]),
-                list(vec![vec![Some("copy_t")], vec![Some("copy_t")], vec![Some("copy_t")], vec![Some("t_now")]]),
-                list(vec![vec![Some(t.as_str())], vec![Some(t.as_str())], vec![Some(gone.as_str())], vec![None]]),
-                list(vec![vec![Some(copy_t.as_str())], vec![Some(copy_t.as_str())], vec![Some(copy_t.as_str())], vec![None]]),
+                Arc::new(StringArray::from(vec!["ann", "ann", "ann", "ann", "cy"])),
+                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000]).with_timezone("UTC")),
+                Arc::new(Int64Array::from(vec![7, 9, 10, 11, 12])),
+                Arc::new(StringArray::from(vec!["ok", "ok", "ok", "ok", "ok"])),
+                list(vec![Some(vec![Some("t")]), Some(vec![Some("t_now")]), Some(vec![Some("gone")]), Some(vec![Some("copy_t")]), Some(vec![Some("t_now"), Some("v")])]),
+                list(vec![Some(vec![Some("copy_t")]), Some(vec![Some("copy_t")]), Some(vec![Some("copy_t")]), Some(vec![Some("t_now")]), Some(vec![Some("copy_t")])]),
+                list(vec![Some(vec![Some(t.as_str())]), Some(vec![Some(t.as_str())]), Some(vec![Some(gone.as_str())]), Some(vec![None]), None]),
+                list(vec![Some(vec![Some(copy_t.as_str())]), Some(vec![Some(copy_t.as_str())]), Some(vec![Some(copy_t.as_str())]), Some(vec![None]), None]),
             ]).unwrap();
             let history: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![history]]).unwrap());
             let ctx = datafusion::prelude::SessionContext::new();
             let seen = crate::history::visible(&ctx, history, &node.scope).ok();
             ctx.register_table("lineage", Box::pin(crate::lineage::table(&lake, &ctx, seen, &node.scope)).await.unwrap()).unwrap();
-            let batches = ctx.sql("SELECT source, source_id, target, target_id, at, statements, version FROM lineage WHERE how = 'query' ORDER BY source").await.unwrap().collect().await.unwrap();
+            let batches = ctx.sql("SELECT source, source_id, target, target_id, at, statements, version FROM lineage WHERE how = 'query' ORDER BY source, at").await.unwrap().collect().await.unwrap();
             let rows: Vec<String> = batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect();
             assert_eq!(rows, vec![
                 format!("copy_t {copy_t} t_now {t} 1970-01-01T00:00:04Z 1 11"),
                 format!("t_now {t} copy_t {copy_t} 1970-01-01T00:00:02Z 2 9"),
-            ], "one edge across the rename, by its id and its name now; the dropped table's none; the row from before ids by its names, given their ids now");
+                format!("t_now {t} copy_t {copy_t} 1970-01-01T00:00:05Z 1 12"),
+                format!("v {v} copy_t {copy_t} 1970-01-01T00:00:05Z 1 12"),
+            ], "one edge across the rename, by its id and its name now; the dropped table's none; the rows from before ids (lists of no id, and NULL lists) by their names, given their ids now, one edge for each name read");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

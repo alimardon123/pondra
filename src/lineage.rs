@@ -240,16 +240,28 @@ async fn history_edges(lake: &Lake, ctx: &datafusion::prelude::SessionContext, h
 }
 
 /// The names objects have now, by their lasting ids (`history::id_now`'s: a table's, a view's, a table function's), read from
-/// the catalog only when a row's last name for an id is no longer its (`now`).
+/// the catalog only when a row's last name for an id is no longer its (`now`), and each (id, name) asked once (`asked`).
 #[derive(Default)]
 struct Names {
     every: Option<std::collections::HashMap<String, String>>,
+    asked: std::collections::HashMap<(String, String), Option<String>>,
 }
 
 impl Names {
     /// The name the object `id` has now, `named` its last name in the history: None if it is gone. No id: `named`.
     async fn now(&mut self, lake: &Lake, id: Option<&str>, named: &str) -> Result<Option<String>> {
         let Some(id) = id else { return Ok(Some(named.to_string())) };
+        let key = (id.to_string(), named.to_string());
+        if let Some(found) = self.asked.get(&key) {
+            return Ok(found.clone());
+        }
+        let found = self.looked_up(lake, id, named).await?;
+        self.asked.insert(key, found.clone());
+        Ok(found)
+    }
+
+    /// `now`'s answer, from the catalog: the entry of the name, else every entry's id once.
+    async fn looked_up(&mut self, lake: &Lake, id: &str, named: &str) -> Result<Option<String>> {
         if crate::history::id_now(lake, named).await?.as_deref() == Some(id) {
             return Ok(Some(named.to_string()));
         }

@@ -597,7 +597,7 @@ async fn batch_body(app: &App, lines: &[Line]) -> Result<RecordBatch> {
     ];
     let (touched, names) = touched(app, lines, &prints);
     let [reads, writes] = touched;
-    let [read_ids, write_ids] = ids(&app.lake, lines, &names).await?;
+    let [read_ids, write_ids] = ids(&app.lake, lines, &names).await;
     let local = |n: &String| crate::ddl::local(&app.lake, n).unwrap_or_else(|| n.clone());
     let learned = text(&|l| (!l.note.learned.is_empty()).then(|| {
         let facts: Vec<_> = l.note.learned.iter().map(|f| crate::learned::Fact { object: local(&f.object), ..f.clone() }).collect();
@@ -671,13 +671,14 @@ fn touched(app: &App, lines: &[Line], prints: &[Option<(String, String)>]) -> ([
 type Named = (Option<Vec<String>>, Option<String>);
 
 /// `read_ids` and `write_ids`: the lasting id of each name `touched` gave, the one its statement's read found (`resolved`),
-/// else the one the catalog has for it now, looked up once a batch.
-async fn ids(lake: &Lake, lines: &[Line], named: &[Named]) -> Result<[ArrayRef; 2]> {
+/// else the one the catalog has for it now, looked up once a batch (none where the lookup fails).
+async fn ids(lake: &Lake, lines: &[Line], named: &[Named]) -> [ArrayRef; 2] {
     let mut now = std::collections::HashMap::<&str, Option<String>>::new();
     for (l, (read, wrote)) in lines.iter().zip(named) {
         for n in read.iter().flatten().chain(wrote) {
             if !l.note.ids.contains_key(n) && !now.contains_key(n.as_str()) {
-                now.insert(n.as_str(), id_now(lake, n).await?);
+                // (a lookup that fails gives no id: the id is a column beside the names, and the rows go in all the same)
+                now.insert(n.as_str(), id_now(lake, n).await.ok().flatten());
             }
         }
     }
@@ -699,7 +700,7 @@ async fn ids(lake: &Lake, lines: &[Line], named: &[Named]) -> Result<[ArrayRef; 
             None => writes.append(false),
         }
     }
-    Ok([Arc::new(reads.finish()), Arc::new(writes.finish())])
+    [Arc::new(reads.finish()), Arc::new(writes.finish())]
 }
 
 /// The lasting id the relation `name` (as `touched` names it) has in this lake's catalog now: a table's (a materialized
