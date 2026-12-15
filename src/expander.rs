@@ -189,7 +189,13 @@ pub fn columns_of(returns: &str) -> Result<Vec<(String, String)>> {
 /// Its parameters' names, in order.
 pub fn names(r: &Routine) -> Vec<&str> { r.params.iter().map(|p| p.name.as_str()).collect() }
 
-pub(crate) fn parse_expr(sql: &str) -> Result<Expr> { Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?) }
+/// `sql` read as one expression, and nothing after it: `1) OR (1` is refused, never read as `1` with the rest left over.
+pub(crate) fn parse_expr(sql: &str) -> Result<Expr> {
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
+    let e = p.parse_expr()?;
+    ensure!(p.peek_token().token == Token::EOF, "{sql}: more than one expression");
+    Ok(e)
+}
 
 pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_query()?) }
 

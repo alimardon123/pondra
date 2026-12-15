@@ -370,6 +370,9 @@ impl Node {
                 eprintln!("attached the lakes in {folder}: {}", found.join(", "));
             }
         }
+        if let Some(said) = ddl::kept_name_taken(&lake).await {
+            eprintln!("{said}");
+        }
         // The lakes attached in SQL (`ATTACH … AS …`), and later ATTACHes and DETACHes.
         tr("lakes attached");
         let replica = if !lives || reader || crate::memory_lake::in_memory(&dir) { None } else { Some(replica::ReplicaLog::open(replica::dir(&dir, &addr)?)?) }; // (a lake in memory has no followers to hold changes for; a guest is on no network)

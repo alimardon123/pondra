@@ -271,7 +271,7 @@ jobs:
           fi
           binary=false
           if [ "$event" != pull_request ] || [ "$docs" = true ] || [ "$deploy" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ] || [ "$sharing" = true ] || [ "$sso" = true ] || [ "$forms" = true ] || [ "$dbt" = true ]; then binary=true; fi
-          shards=$(jq -nc --argjson h "$harness" 'if $h then [range(1; 6) | {part: "harness, \(.) of 5", shard: "\(.)/5"}] else [] end')
+          shards='[]'; if [ "$harness" = true ]; then shards=$(python3 tools/impact.py parts); fi # (how many: impact.py PARTS)
           # A pull request's own run (not the train's, not main's, not one with `full-ci`) runs only the checks its changes
           # can reach: tools/impact.py, by main's coverage map (impact.yml, nightly): the harness's sections, the suite's
           # other part's checks, upgrade's steps and resilience's parts that ran a function the change is in. Whatever it
@@ -788,13 +788,13 @@ jobs:
       - run: mkdir -p full && tar xzf dist/pondra-linux-x64.tar.gz -C full
       - run: python3 tools/smoke.py target/release/pondra --lean --full full/pondra
 
-  # The suite, on linux-x64's very binary, in six parts side by side: the quick correctness suite
+  # The suite, on linux-x64's very binary, in parts side by side: the quick correctness suite
   # (upserts, split brain, crashes, clients, Kafka, windows, sums, schemas, files on S3, lakes on
-  # GCS and Azure, scale, Flight…) in five, each section dealt by its measured time
-  # (`harness.py all --shard`), and frames against Polars, the console in Chromium, every example
-  # on the website, then a cluster losing its leader twice. (In four, a part's sections took 426 s,
-  # the run's longest path after linux-x64's build; in five, about 376 s each, as long as the
-  # frames' part takes.)
+  # GCS and Azure, scale, Flight…) in `tools/impact.py` PARTS (six), each section dealt by its
+  # measured time (`harness.py all --shard`), and frames against Polars, the console in Chromium,
+  # every example on the website, then a cluster losing its leader twice. (A part is the run's
+  # longest path after linux-x64's build: in five, 601-649 s of sections each on 12-14; in six,
+  # about 515, under the frames' part's 8-10 minutes.)
   suite:
     needs: [plan, linux]
     if: ${{ !cancelled() && needs.linux.result == 'success' && needs.plan.outputs.docs == 'true' }}

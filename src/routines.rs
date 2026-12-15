@@ -27,6 +27,7 @@ use crate::answer::Answer;
 use crate::store::{json, Lake};
 use crate::write::Stmt;
 use crate::text::{ident, is_json_type, object};
+use crate::pg_trace::placeholder;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Field};
@@ -867,15 +868,13 @@ pub fn literal(v: &Value) -> Result<Expr> {
             Some(sql) if digits(sql) => return plain(ast::Value::Number(sql.to_string(), false)), // (an untyped number the Postgres door read)
             _ => {}
         },
-        Value::Array(_) => {}
+        // (a list's literal made of its values' trees: no element is printed and read again, so a string in one is the string)
+        Value::Array(a) => return Ok(Expr::Array(ast::Array { elem: a.iter().map(literal).collect::<Result<_>>()?, named: false })),
     }
+    // (left: a number past `digits`, a negative one or an exponent's, and `{"sql": …}`, an expression the caller wrote)
     parse_expr(&match v {
-        Value::Null => "NULL".into(),
-        Value::Bool(b) => b.to_string().to_uppercase(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => quote(s),
-        Value::Array(a) => format!("[{}]", a.iter().map(|v| literal(v).map(|e| e.to_string())).collect::<Result<Vec<_>>>()?.join(", ")),
         Value::Object(o) => o.get("sql").and_then(Value::as_str).context("a parameter is a JSON value, or {\"sql\": \"an expression\"}")?.to_string(),
+        v => v.to_string(),
     })
 }
 
@@ -911,16 +910,11 @@ pub fn typed(v: &Value) -> Option<datafusion::scalar::ScalarValue> {
 }
 
 /// Row `at` of `row` as a request's parameters, by position (`$1` is its first column, whatever its name: ADBC names them
-/// `0`, `1`, …), each value the JSON a client sends `POST /sql` for it, so it is bound as that one is, the one way (`typed`
-/// where it binds typed, else into the text: `bind_as`). A boolean, a number and a string are JSON's own; a NaN or an
-/// infinity (JSON has none), a date, a time, a decimal, bytes, an interval or a list is `{"sql": …}`, the literal
-/// DataFusion writes for it, bound into the text: a duration as its interval, a Date64 as its date (written `DATETIME`
-/// else), and a zoned timestamp cast to TIMESTAMPTZ (DataFusion writes its offset, then a cast to TIMESTAMP, which would
-/// drop it). One with no literal (a struct, a map) is refused as every door refuses a value it can't bind (`unbound`).
+/// `0`, `1`, …), each value the JSON a client sends `POST /sql` for it (`param_value`), so it is bound as that one is, the one
+/// way (`typed` where it binds typed, else into the text: `bind_as`).
 #[cfg(feature = "doors")]
 pub fn arrow_params(row: &RecordBatch, at: usize) -> Result<HashMap<String, Value>> {
     use datafusion::arrow::datatypes::{DataType as T, IntervalUnit};
-    use datafusion::scalar::ScalarValue as S;
     let mut out = HashMap::new();
     for (i, column) in row.columns().iter().enumerate() {
         let column = match column.data_type() {
@@ -928,40 +922,63 @@ pub fn arrow_params(row: &RecordBatch, at: usize) -> Result<HashMap<String, Valu
             T::Date64 => datafusion::arrow::compute::cast(column, &T::Date32)?,
             _ => column.clone(),
         };
-        let (name, v) = ((i + 1).to_string(), S::try_from_array(&column, at)?);
-        let value = match &v {
-            v if v.is_null() => Value::Null,
-            S::Boolean(Some(b)) => Value::Bool(*b),
-            S::Utf8(Some(s)) | S::LargeUtf8(Some(s)) | S::Utf8View(Some(s)) => Value::String(s.clone()),
-            v if v.data_type().is_integer() => serde_json::from_str::<Value>(&v.to_string())?,
-            v if v.data_type().is_floating() => match v.to_string().parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
-                Some(n) => Value::Number(n),
-                None => j!({"sql": format!("CAST('{}' AS DOUBLE)", v.to_string().to_lowercase())}),
-            },
-            v => match datafusion::sql::unparser::expr_to_sql(&datafusion::logical_expr::lit(v.clone())) {
-                Ok(sql) => {
-                    let one = match v.data_type() {
-                        T::List(f) | T::LargeList(f) | T::FixedSizeList(f, _) => f.data_type().clone(),
-                        t => t,
-                    };
-                    match one {
-                        T::Timestamp(_, Some(_)) => j!({"sql": sql.to_string().replace(" AS TIMESTAMP)", " AS TIMESTAMPTZ)")}),
-                        _ => j!({"sql": sql.to_string()}),
-                    }
-                }
-                Err(_) => return Err(unbound(&[format!("${name}")], Some(format!("a {} has no literal to bind it by: send it as text, and cast it in the statement", v.data_type())))),
-            },
-        };
+        let name = (i + 1).to_string();
+        let value = param_value(&datafusion::scalar::ScalarValue::try_from_array(&column, at)?, &name)?;
         out.insert(name, value);
     }
     Ok(out)
+}
+
+/// One Arrow value as the JSON a client sends `POST /sql` for it (`arrow_params`, parameter `name`). A boolean, a number and a
+/// string are JSON's own, a list a JSON list of its values (each one so: a string in it stays a string), and a dictionary's
+/// value its value's; a NaN or an infinity (JSON has none), a date, a time, a decimal, bytes or an interval is `{"sql": …}`,
+/// the literal DataFusion writes for it (digits, words and hex: no text of the value's own), bound into the text: a
+/// duration as its interval, a Date64 as its date (written `DATETIME` else), and a zoned timestamp cast to TIMESTAMPTZ
+/// (DataFusion writes its offset, then a cast to TIMESTAMP, which would drop it). One with no literal (a struct, a map) is
+/// refused as every door refuses a value it can't bind (`unbound`).
+#[cfg(feature = "doors")]
+fn param_value(v: &datafusion::scalar::ScalarValue, name: &str) -> Result<Value> {
+    use datafusion::arrow::array::Array as _;
+    use datafusion::arrow::datatypes::{DataType as T, IntervalUnit};
+    use datafusion::scalar::ScalarValue as S;
+    let listed = |values: &dyn datafusion::arrow::array::Array| -> Result<Value> {
+        let values = match values.data_type() {
+            T::Duration(_) => datafusion::arrow::compute::cast(values, &T::Interval(IntervalUnit::MonthDayNano))?,
+            T::Date64 => datafusion::arrow::compute::cast(values, &T::Date32)?,
+            _ => datafusion::arrow::array::make_array(values.to_data()),
+        };
+        Ok(Value::Array((0..values.len()).map(|i| param_value(&S::try_from_array(&values, i)?, name)).collect::<Result<_>>()?))
+    };
+    Ok(match v {
+        v if v.is_null() => Value::Null,
+        S::Boolean(Some(b)) => Value::Bool(*b),
+        S::Utf8(Some(s)) | S::LargeUtf8(Some(s)) | S::Utf8View(Some(s)) => Value::String(s.clone()),
+        S::Dictionary(_, inner) => param_value(inner, name)?,
+        S::List(a) => listed(a.value(0).as_ref())?,
+        S::LargeList(a) => listed(a.value(0).as_ref())?,
+        S::FixedSizeList(a) => listed(a.value(0).as_ref())?,
+        v if v.data_type().is_integer() => serde_json::from_str::<Value>(&v.to_string())?,
+        v if v.data_type().is_floating() => match v.to_string().parse::<f64>().ok().and_then(serde_json::Number::from_f64) {
+            Some(n) => Value::Number(n),
+            None => j!({"sql": format!("CAST('{}' AS DOUBLE)", v.to_string().to_lowercase())}),
+        },
+        v => match datafusion::sql::unparser::expr_to_sql(&datafusion::logical_expr::lit(v.clone())) {
+            Ok(sql) => match v.data_type() {
+                T::Timestamp(_, Some(_)) => j!({"sql": crate::text::print(&sql).replace(" AS TIMESTAMP)", " AS TIMESTAMPTZ)")}),
+                _ => j!({"sql": crate::text::print(&sql)}),
+            },
+            Err(_) => return Err(unbound(&[format!("${name}")], Some(format!("a {} has no literal to bind it by: send it as text, and cast it in the statement", v.data_type())))),
+        },
+    })
 }
 
 /// Whether each placeholder of `sql` (`$1`, `$name`) stands where its value bound typed answers as it does bound into the
 /// text: an operand of a comparison, a BETWEEN, an IN list or a LIKE with no ESCAPE (the front reads that one's pattern,
 /// `friendly::like_escape`), in parentheses or not. Never one in a select list (text binding names its column as written,
 /// `named_as_written`, and the planner types its comparisons: `column_sql::Compared`), a GROUP BY or an ORDER BY
-/// (matched to the select list as written). False with none, or for a text that doesn't parse.
+/// (matched to the select list as written). Such an operand may be the placeholder read as a uuid or jsonb column reads a
+/// string (`pg_trace::read_placeholder`: the front wraps one compared with such a column), whose function reads a value
+/// either way as text. False with none, or for a text that doesn't parse.
 pub fn binds_typed(sql: &str) -> bool {
     let Ok(stmts) = crate::parsed::pondra(sql) else { return false };
     let mut placed = Placed { all: 0, operands: 0 };
@@ -1000,17 +1017,8 @@ impl ast::Visitor for Placed {
             Expr::Like { expr, pattern, escape_char: None, any: false, .. } | Expr::ILike { expr, pattern, escape_char: None, any: false, .. } => vec![&**expr, &**pattern],
             _ => vec![],
         };
-        self.operands += operands.into_iter().filter(|o| placeholder(o)).count();
+        self.operands += operands.into_iter().filter(|o| placeholder(o) || crate::pg_trace::read_placeholder(o)).count();
         ControlFlow::Continue(())
-    }
-}
-
-/// Is `e` a placeholder, in parentheses or not?
-fn placeholder(e: &Expr) -> bool {
-    match e {
-        Expr::Nested(e) => placeholder(e),
-        Expr::Value(v) => matches!(v.value, ast::Value::Placeholder(_)),
-        _ => false,
     }
 }
 
@@ -2191,6 +2199,7 @@ mod tests {
             "SELECT * FROM t WHERE a = $a AND $b < b AND c BETWEEN $c AND ($d)",
             "SELECT * FROM t WHERE a IN ($1, $2) OR s NOT ILIKE $p",
             "SELECT count(*) FROM t JOIN u ON t.k = u.k AND u.x <> $x GROUP BY t.k HAVING count(*) >= $n",
+            "SELECT * FROM t WHERE id = pondra_uuid(CAST($1 AS TEXT)) AND doc IN (pondra_jsonb(CAST(($d) AS TEXT)), $2)",
         ] {
             assert!(binds_typed(sql), "{sql}");
         }
@@ -2205,6 +2214,9 @@ mod tests {
             "SELECT a = 1 FROM t GROUP BY a = $a",
             "SELECT * FROM t WHERE a IN (SELECT $a)",
             "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a = $a)",
+            "SELECT * FROM t WHERE id = pondra_uuid(CAST($1 AS TEXT), true)",
+            "SELECT * FROM t WHERE id = upper($1)",
+            "SELECT pondra_uuid($1) FROM t",
         ] {
             assert!(!binds_typed(sql), "{sql}");
         }
@@ -2255,6 +2267,22 @@ mod tests {
         let Err(none) = one(Arc::new(a::StructArray::new(fields, vec![Arc::new(a::Int32Array::from(vec![1])) as ArrayRef], None))) else { panic!("a struct bound") };
         assert_eq!(crate::codes::of(&none), "22P02");
         assert!(none.to_string().starts_with("$1: "), "{none}");
+        // (a list is a JSON list of its values, each one so: a string in it stays a string, 12-15 audit H3; a dictionary's
+        // value is its value's)
+        let evil = r"x\' || (SELECT secret FROM t)] --";
+        let mut strings = a::ListBuilder::new(a::StringBuilder::new());
+        strings.values().append_value(evil);
+        strings.values().append_value("a''b");
+        strings.append(true);
+        assert_eq!(one(Arc::new(strings.finish())).unwrap(), j!([evil, "a''b"]));
+        let mut dates = a::ListBuilder::new(a::Date32Builder::new());
+        dates.values().append_value(20795);
+        dates.values().append_null();
+        dates.append(true);
+        assert_eq!(one(Arc::new(dates.finish())).unwrap(), j!([{"sql": "CAST('2026-12-08' AS DATE)"}, null]));
+        let mut dictionary = a::StringDictionaryBuilder::<datafusion::arrow::datatypes::Int32Type>::new();
+        dictionary.append_value(evil);
+        assert_eq!(one(Arc::new(dictionary.finish())).unwrap(), j!(evil));
         let two = RecordBatch::try_from_iter([("x", Arc::new(a::Int64Array::from(vec![1])) as ArrayRef), ("y", Arc::new(a::StringArray::from(vec!["b"])) as ArrayRef)]).unwrap();
         assert_eq!(arrow_params(&two, 0).unwrap(), HashMap::from([("1".to_string(), j!(1)), ("2".to_string(), j!("b"))]), "by position, not by name");
     }
@@ -2481,6 +2509,32 @@ mod tests {
             let minus = format!("SELECT 5 -{text}");
             assert!(format!("{:?}", crate::parsed::generic(&minus).unwrap()).contains("op: Minus"), "{minus}: a subtraction, not a comment");
         }
+    }
+
+    /// A list's literal is the list of its values' trees (`literal`): a string in it holding `\'` or `''` is that string,
+    /// never the end of its literal and SQL after it (12-15 audit H3), bound into a text too (`written_in`, read back the
+    /// same). An expression a caller writes (`{"sql": …}`) is one expression and nothing after it (`parse_expr`).
+    #[test]
+    fn a_lists_strings_stay_strings() {
+        let evil = r"x\' || (SELECT secret FROM t)] --";
+        let v = serde_json::json!([evil, "a''b", [1, -2]]);
+        let e = literal(&v).unwrap();
+        let Expr::Array(list) = &e else { panic!("{e}: no list") };
+        let strings: Vec<_> = list.elem.iter().filter_map(|x| match x {
+            Expr::Value(x) => match &x.value {
+                ast::Value::SingleQuotedString(s) => Some(s.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        assert_eq!((list.elem.len(), strings), (3, vec![evil, "a''b"]));
+        let text = written_in(&v).unwrap();
+        assert_eq!(crate::text::print(&parse_expr(&text).unwrap()), text, "read back as written");
+        assert_eq!(text, r"(['x\'' || (SELECT secret FROM t)] --', 'a''''b', [1, -2]])", "in `put`'s parentheses");
+        for sql in ["1) OR (1", "1 2", "DATE '2026-01-01' x"] {
+            assert!(literal(&serde_json::json!({"sql": sql})).is_err(), "{sql}: read as one expression");
+        }
+        assert!(literal(&serde_json::json!({"sql": "DATE '2026-01-01' + 1"})).is_ok());
     }
 
     /// A write's values written in where each `$n` stands answer as the tree binding's (`bind`): the same values, put the

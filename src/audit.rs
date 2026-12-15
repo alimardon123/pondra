@@ -218,8 +218,20 @@ fn items(list: &str) -> Vec<&str> {
 }
 
 tokio::task_local! {
-    static INSIDE: (); // (a statement's own statements, a procedure's: the call is what is written)
+    static INSIDE: Call; // (a statement's own statements, a procedure's: the call is what is written)
 }
+
+/// A client statement's reading (`readings::running`, 12-15 audit L8): held from its start until a statement of its own
+/// begins (a procedure's, a script's: `round`). From then each of those holds its own while it runs, so a call that runs
+/// for hours holds only the files let go of since its running statements began, not since it did, and its node is busy
+/// while one of them runs long (`cluster::Cluster::yields`), not for the call's whole life.
+struct Call(std::sync::Mutex<Option<crate::readings::Reading>>);
+
+/// `f`, a client statement's run, holding `reading` until a statement of its own begins (`Call`).
+fn called<F: Future>(reading: crate::readings::Reading, f: F) -> impl Future<Output = F::Output> { INSIDE.scope(Call(std::sync::Mutex::new(Some(reading))), f) }
+
+/// Inside a client statement, a statement of its own begins: the call's reading goes (`Call`). False outside one.
+fn round() -> bool { INSIDE.try_with(|c| drop(c.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())).is_ok() }
 
 tokio::task_local! {
     static STOP: Arc<AtomicBool>; // (a statement's stop flag: set when the statement is dropped before its work ends)
@@ -324,7 +336,8 @@ fn refusal(m: &str) -> bool { ["permission denied", "needs a", "needs more right
 /// sent to is in scope while it runs (`ext::rooted`): every door's statement passes here, so each stores a
 /// client's relative LOCATION as the same file of the lake's.
 pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<&Principal>, sql: &str, f: impl Future<Output = std::result::Result<T, E>>) -> std::result::Result<T, E> {
-    if INSIDE.try_with(|_| ()).is_ok() {
+    if round() {
+        let _reading = crate::readings::running(&app.lake); // (its own, while it runs: `Call`)
         return f.await;
     }
     if app.members.cut_off() {
@@ -334,7 +347,7 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     let begun = crate::telemetry::begin(&app.lake, sql); // (its span, when tracing is on and sampled; a statement inside this one has none of its own)
     let open = begun.as_ref().and_then(|b| crate::telemetry::open(app, b)); // (what a model call it makes joins: `telemetry::carry`)
     let mut stopped = Stopped(Some((app, by, class, sql, start, begun)));
-    let ((out, note), unseen) = crate::rights::noting(crate::history::noted(crate::ext::rooted(&app.lake.url, INSIDE.scope((), crate::authored::door(sql, crate::context::scope_span(open, async {
+    let ((out, note), unseen) = crate::rights::noting(crate::history::noted(crate::ext::rooted(&app.lake.url, called(crate::readings::running(&app.lake), crate::authored::door(sql, crate::context::scope_span(open, async {
         let _turn = quota.turn().await.map_err(|m| E::refusal("53000", m))?; // (insufficient_resources)
         let flag = Arc::new(AtomicBool::new(false)); // (set if the work is dropped first: a timeout drops it, inside the timeout)
         match quota.timeout {
@@ -401,7 +414,7 @@ impl Held {
         if app.members.cut_off() {
             return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into()));
         }
-        let _reading = app.lake.state::<crate::readings::Readings>().map_or_else(|_| crate::readings::Reading::none(), |r| r.begin());
+        let _reading = crate::readings::running(&app.lake);
         let quota = crate::users::quota(&app.lake, Some(by));
         let stop = quota.timeout.map(|t| (t, timed_out(&quota, t)));
         let class = class(sql);
@@ -747,6 +760,29 @@ mod tests {
         assert!(kept(&node, "read", "refused"), "a refusal is written whatever its class");
         assert!(!kept(&list("off"), "ddl", "ok"), "off writes nothing at all");
         assert!(kept(&list("all"), "read", "ok"), "all writes every class");
+    }
+
+    /// A client statement holds its reading while it runs, until a statement of its own begins; each of those holds its own
+    /// while it runs, so between them, and after its last, the call holds nothing (12-15 audit L8: a procedure that loops
+    /// for hours holds no file let go of since it began).
+    #[tokio::test]
+    async fn a_calls_reading_goes_when_a_statement_of_its_own_begins() {
+        let r = Arc::new(<crate::readings::Readings as crate::lake_state::LakeState>::make());
+        assert!(!round(), "outside a statement: no call");
+        called(r.begin(), async {
+            assert!(r.oldest().is_some(), "the call holds while it runs");
+            for _ in 0..2 {
+                assert!(round(), "inside it: a round of its own");
+                let own = r.begin(); // (the round's own, as `statement` takes it)
+                assert!(r.oldest().is_some(), "a round holds while it runs");
+                drop(own);
+                assert_eq!(r.oldest(), None, "between rounds the call holds nothing");
+            }
+        })
+        .await;
+        let held = r.begin();
+        called(held, async { assert!(r.oldest().is_some(), "a statement that runs none of its own holds to its end") }).await;
+        assert_eq!(r.oldest(), None, "and ends with it");
     }
 
     #[tokio::test]

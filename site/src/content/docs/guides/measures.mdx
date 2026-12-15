@@ -250,13 +250,19 @@ and `CREATE OR REPLACE VIEW` keeps it while the view still has the column.
 
 ### Year to date, the period before, a rolling window
 
-Three short spellings read a measure over the time column. Each one is the `AT` written beside it, and nothing else:
+Three short spellings read a measure over the time column, at the rest of the group's context: a row grouped by
+region and day is that region's, and the query's WHERE holds. Only the time column's condition changes, as `SET`
+changes it:
 
 | Written | Is |
 |---|---|
-| `ytd(m)` | `m AT (WHERE day >= date_trunc('year', CURRENT day) AND day <= CURRENT day)` |
+| `ytd(m)` | `m` over `day >= date_trunc('year', CURRENT day) AND day <= CURRENT day` |
 | `previous(m, 'year')` | `m AT (SET day = CURRENT day - INTERVAL '1 year')` |
-| `rolling(m, '12 months')` | `m AT (WHERE day > CURRENT day - INTERVAL '12 months' AND day <= CURRENT day)` |
+| `rolling(m, '12 months')` | `m` over `day > CURRENT day - INTERVAL '12 months' AND day <= CURRENT day` |
+
+`AT (WHERE …)` written by hand is different: its WHERE is the whole context, so
+`m AT (WHERE day <= CURRENT day)` grouped by region is every region's running total, and
+`m AT (WHERE region = CURRENT region AND day <= CURRENT day)` is each region's.
 
 <Ways sql={`SELECT day, MEASURE(views) AS views, ytd(views) AS this_year, rolling(views, '2 days') AS two_days, previous(views, 'day') AS day_before FROM traffic GROUP BY day ORDER BY day`} />
 

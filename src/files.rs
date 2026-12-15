@@ -202,7 +202,7 @@ pub async fn put(lake: &Lake, path: &str, if_match: Option<&str>, body: bytes::B
             }
             let mut said = serde_json::json!({"path": path, "bytes": bytes, "version": version});
             // (what it says it uses, kept after the file: `file_uses.rs`. A name that is no table, view or measure is said back)
-            match crate::file_uses::saved(lake, &path, &body, &version).await {
+            match crate::file_uses::saved(lake, &path, &body, &version, &by.scope).await {
                 Ok(unknown) if !unknown.is_empty() => said["unknown_upstream"] = serde_json::json!(unknown),
                 Ok(_) => {}
                 Err(e) => eprintln!("{path}: saved, but what it says it uses not kept: {e:#}"),
@@ -256,7 +256,7 @@ pub async fn restore(lake: &Lake, path: &str, q: &std::collections::HashMap<Stri
         }
     };
     keep(lake, &path, &bytes, &by.name).await?;
-    crate::file_uses::saved_quietly(lake, &path, &bytes, &now).await;
+    crate::file_uses::saved_quietly(lake, &path, &bytes, &now, &by.scope).await;
     Ok(Filed::json(serde_json::json!({"path": path, "version": now, "restored": id})))
 }
 
@@ -487,8 +487,8 @@ pub async fn deleted(lake: &Lake) -> anyhow::Result<Vec<Deleted>> {
 /// `UNDROP FILE 'path'`: a deleted file's newest version made the file again (kept as its newest save, as `?restore=`
 /// keeps one), and its deletion's note let go. Refused while a file is there (42710), and when no version of it is
 /// kept (42704). Who may is the statement's rights' (`rights::asks`: a writer's, and a `.py`, code a node runs, an admin's);
-/// the version kept is `by`'s save (a name).
-pub async fn undrop(lake: &Lake, path: &str, by: &str) -> anyhow::Result<serde_json::Value> {
+/// the version kept is `by`'s save (a name), and what it says it uses is kept as far as `scope` knows of it.
+pub async fn undrop(lake: &Lake, path: &str, by: &str, scope: &crate::rights::Scope) -> anyhow::Result<serde_json::Value> {
     let path = under_files(path)?;
     refuse_kept(&path)?;
     let named = path.trim_start_matches("files/").to_string();
@@ -506,7 +506,7 @@ pub async fn undrop(lake: &Lake, path: &str, by: &str) -> anyhow::Result<serde_j
     }
     keep(lake, &path, &bytes, by).await?;
     if let Ok(now) = lake.version(&path).await {
-        crate::file_uses::saved_quietly(lake, &path, &bytes, &now).await; // (the version the put wrote, as `put` reads it)
+        crate::file_uses::saved_quietly(lake, &path, &bytes, &now, scope).await; // (the version the put wrote, as `put` reads it)
     }
     use object_store::ObjectStoreExt;
     match lake.store.delete(&object_store::path::Path::from(format!("{}{}", noted_at(&path), newest.id))).await {
@@ -537,22 +537,22 @@ mod tests {
         assert!(deleted(&lake).await.unwrap().is_empty(), "a file that is there is no deleted one");
         let code = |e: anyhow::Error| crate::codes::of(&e).to_string();
         let by = ""; // (the node's own: `who`)
-        assert_eq!(undrop(&lake, "notes/a.txt", by).await.map_err(code).unwrap_err(), "42710", "refused while the file is there");
+        assert_eq!(undrop(&lake, "notes/a.txt", by, &crate::rights::Scope::everything()).await.map_err(code).unwrap_err(), "42710", "refused while the file is there");
 
         remove(&lake, "notes/a.txt", by).await.unwrap();
         let gone = deleted(&lake).await.unwrap();
         assert_eq!(gone.iter().map(|d| (d.path.as_str(), d.bytes, d.by.as_str())).collect::<Vec<_>>(), [("notes/a.txt", 6, "node")]);
         assert_eq!(gone[0].kept_until(), gone[0].at_ms + 90 * 86_400_000);
 
-        let back = undrop(&lake, "/files/notes/a.txt", by).await.unwrap();
+        let back = undrop(&lake, "/files/notes/a.txt", by, &crate::rights::Scope::everything()).await.unwrap();
         assert_eq!((back["undropped"].as_str(), back["bytes"].as_u64()), (Some("notes/a.txt"), Some(6)));
         assert_eq!(&lake.file("files/notes/a.txt").await.unwrap().0[..], b"second", "its newest version, back");
         assert!(deleted(&lake).await.unwrap().is_empty());
         assert_eq!(versions(&lake, "files/notes/a.txt").await.unwrap().len(), 3, "kept as its newest save too");
 
-        assert_eq!(undrop(&lake, "never.txt", by).await.map_err(code).unwrap_err(), "42704");
-        assert_eq!(undrop(&lake, ".versions/notes/a.txt", by).await.map_err(code).unwrap_err(), "42501", "a version is Pondra's, not a file");
-        assert_eq!(undrop(&lake, ".deleted/notes/a.txt", by).await.map_err(code).unwrap_err(), "42501", "and so is a note");
+        assert_eq!(undrop(&lake, "never.txt", by, &crate::rights::Scope::everything()).await.map_err(code).unwrap_err(), "42704");
+        assert_eq!(undrop(&lake, ".versions/notes/a.txt", by, &crate::rights::Scope::everything()).await.map_err(code).unwrap_err(), "42501", "a version is Pondra's, not a file");
+        assert_eq!(undrop(&lake, ".deleted/notes/a.txt", by, &crate::rights::Scope::everything()).await.map_err(code).unwrap_err(), "42501", "and so is a note");
         // (deleted again and saved again: the save lets its note go, after it answers)
         let second = versions(&lake, "files/notes/a.txt").await.unwrap().remove(1).id;
         remove(&lake, "notes/a.txt", by).await.unwrap();

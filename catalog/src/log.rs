@@ -46,8 +46,9 @@ pub struct CommitHook {
     /// Whether an error from `derive` refuses the rows it was given: a producer's write packed with others then fails
     /// alone, and the others go again without it.
     pub refused: fn(&anyhow::Error) -> bool,
-    /// As a commit starts, numbered `next`: what this commit's flushes owe it (`Owes`), and the records it puts with them.
-    pub commit: for<'a> fn(&'a Lake, u64) -> futures::future::BoxFuture<'a, Result<(Arc<dyn Owes>, Vec<(String, Vec<u8>)>)>>,
+    /// As a commit starts, numbered `next`: what this commit's flushes owe it (`Owes`), the records it puts with them, and the
+    /// changes to records it keeps in part (`Catalog::write_with`).
+    pub commit: for<'a> fn(&'a Lake, u64) -> futures::future::BoxFuture<'a, Result<(Arc<dyn Owes>, Vec<(String, Vec<u8>)>, Vec<(String, Change<'static>)>)>>,
     /// A leader starts on the lake: what the hook remembered of it is let go.
     pub led: fn(&Lake),
 }
@@ -1286,10 +1287,12 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         }
     }
     let (mut owes, blocks) = (vec![], *block);
+    let mut changes = vec![]; // (the hooks' changes to records they keep in part, in the write order: `Catalog::write_with`)
     for h in hooks() {
-        let (owed, put) = (h.commit)(lake, *next).await?; // (views made since: their filling ends before this commit)
+        let (owed, put, change) = (h.commit)(lake, *next).await?; // (views made since: their filling ends before this commit)
         owes.push(owed);
         puts.extend(put);
+        changes.extend(change);
     }
     let mut touched = std::collections::HashSet::new(); // (the tables this commit writes: `Written::tables`)
     let mut takes = None; // (only numbers taken, sequences' blocks, row ids' blocks, a bulk write's commit: a commit no read sees)
@@ -1502,7 +1505,14 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         puts.push((crate::store::QUIET.into(), json(&true))); // (remembered answers stay, unless something else here is loud)
     }
     let t0 = lake.cat.stage("built", start);
-    let durable = lake.cat.write(puts, &dropped).await?;
+    let durable = match lake.cat.write_with(puts, &dropped, changes).await? {
+        Some(durable) => durable,
+        None => {
+            let (done, said) = oneshot::channel(); // (nothing to write: durable already)
+            let _ = done.send(());
+            said
+        }
+    };
     // (the job marks this commit deleted: forgotten once the delete is written, so the cache holds
     // them until then; `copy::entries`)
     forget_producers(lake, dropped.iter().filter_map(|k| k.strip_prefix("p/job:").map(|j| format!("job:{j}"))));
