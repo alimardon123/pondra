@@ -265,13 +265,16 @@ round, DDL in a transaction was refused by name).
      `ROLLBACK TO` has undone the writes that took them. Postgres lets a rolled-back subtransaction's
      row locks go; here they are kept, which is safe (rule 6: COMMIT still checks every row it
      changed) but can make another transaction wait longer than in Postgres.
-10. **An idle transaction ends.** After `PONDRA_TXN_IDLE_SECS` (600) without a statement, the
-    transaction's kept writes are dropped and its locks let go (`upkeep`). The session's next
+10. **An idle transaction ends.** After `PONDRA_TXN_IDLE_SECS` (600) without a statement, or the
+    session's `idle_in_transaction_session_timeout` where that is shorter (set by SET, in the transaction too, or by a
+    Postgres client's startup options; 0 is the node's: `txn::Idle`, read as each statement ends), the
+    transaction's kept writes are dropped and its locks let go (`upkeep`). Postgres also closes the connection then;
+    here the session stays, and only its transaction ends. The session's next
     statements, savepoint statements included, are refused 25P03 (Postgres's code for an idle
     transaction ended by `idle_in_transaction_session_timeout`) until BEGIN, COMMIT or ROLLBACK ends
     the refusal: a statement is never autocommitted in its place. A COMMIT is refused the same way, with
     25P03 and the words "the transaction was ended after N s idle (PONDRA_TXN_IDLE_SECS) and rolled back:
-    nothing was committed": it is never a success. The same holds on the Postgres port, which answers 25P03 with those words
+    nothing was committed" (the session's setting named instead where it ended it, in ms below a whole second): it is never a success. The same holds on the Postgres port, which answers 25P03 with those words
     (`harness.py waits`: HTTP on a follower, the port on the leader; a COMMIT after a failed UPDATE that then idled answers 25P03 too). A ROLLBACK answers ROLLBACK, and a BEGIN starts
     another transaction. Over every door, the code travels as the door carries SQLSTATEs (the Postgres
     port's ErrorResponse, HTTP's `x-pondra-sqlstate`, Flight's status). The marker is kept an hour at most.

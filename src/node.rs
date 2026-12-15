@@ -14403,6 +14403,51 @@ mod tests {
         .await
     }
 
+    /// O2 (12-15): a session's `idle_in_transaction_session_timeout`, set by SET (in its transaction too: the idle time
+    /// after that statement is its) or as its connection starts (`set::at_start`, a Postgres client's options), ends its
+    /// transaction once idle that long where it is shorter than the node's PONDRA_TXN_IDLE_SECS (600 here): 25P03 naming
+    /// the setting, its writes dropped, and a COMMIT says nothing was committed. 0 is the node's, so a transaction set back
+    /// to it stays open past the shorter limit it began with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sessions_idle_in_transaction_session_timeout_ends_its_idle_transaction() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let idle = std::time::Duration::from_millis(800);
+            // (set in the transaction: the upkeep loop, asleep for the node's tick, looks again at once)
+            in_session(&app, "a", "BEGIN").await.unwrap();
+            in_session(&app, "a", "INSERT INTO t VALUES (1)").await.unwrap();
+            in_session(&app, "a", "SET idle_in_transaction_session_timeout = '200ms'").await.unwrap();
+            tokio::time::sleep(idle).await;
+            let e = in_session(&app, "a", "INSERT INTO t VALUES (2)").await.expect_err("ended while idle");
+            assert_eq!(crate::codes::of(&e), "25P03", "{e:#}");
+            assert!(format!("{e:#}").contains("its transaction ended while idle (idle_in_transaction_session_timeout)"), "{e:#}");
+            let e = in_session(&app, "a", "COMMIT").await.expect_err("nothing committed");
+            assert_eq!(crate::codes::of(&e), "25P03", "{e:#}");
+            assert!(format!("{e:#}").contains("ended after 200 ms idle (idle_in_transaction_session_timeout) and rolled back: nothing was committed"), "{e:#}");
+            // (as the connection starts: its transactions begin with it)
+            let options = [("idle_in_transaction_session_timeout".to_string(), "300".to_string())]; // (a bare number is milliseconds)
+            crate::temp::SESSION.sync_scope(crate::temp::named(&app.lake, Some("b".into())), || crate::set::at_start(&options)).unwrap();
+            in_session(&app, "b", "BEGIN").await.unwrap();
+            in_session(&app, "b", "INSERT INTO t VALUES (3)").await.unwrap();
+            tokio::time::sleep(idle).await;
+            let e = in_session(&app, "b", "COMMIT").await.expect_err("nothing committed");
+            assert!(format!("{e:#}").contains("ended after 300 ms idle (idle_in_transaction_session_timeout)"), "{e:#}");
+            // (0 is the node's: set back to it in the transaction, the shorter limit it began with no longer holds)
+            in_session(&app, "c", "SET idle_in_transaction_session_timeout = '200ms'").await.unwrap();
+            in_session(&app, "c", "BEGIN").await.unwrap();
+            in_session(&app, "c", "SET idle_in_transaction_session_timeout = 0").await.unwrap();
+            in_session(&app, "c", "INSERT INTO t VALUES (4)").await.unwrap();
+            tokio::time::sleep(idle).await;
+            in_session(&app, "c", "COMMIT").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM t").await.unwrap(), "4", "the idle ones' writes dropped");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I9c: a default_table_format of iceberg makes a plain CREATE TABLE an own table, but no temporary table or view; a table
     /// that is there keeps its own format, and a database's default is stored (the lake raised first, `ddl::own_default`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
