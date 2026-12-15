@@ -100,7 +100,7 @@ impl datafusion::logical_expr::ScalarUDFImpl for SparkSqlText {
 /// The front's look of this module (`passes.rs`): `spark_sql` or `spark_expr` in the text means its tree pass may have a
 /// query or an expression to inline.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "sparksql.calls", order: 5, words: vec![], marks: vec![&["spark_sql"], &["spark_expr"]], run: crate::passes::Run::Wants(crate::languages::calls) }
+    crate::passes::Pass { name: "sparksql.calls", order: 5, words: vec![], marks: vec![&["spark_sql"], &["spark_expr"]], literals: true, run: crate::passes::Run::Wants(crate::languages::calls) }
 }
 
 /// The front's tree pass of this module (`front::Trees`), first: each `spark_sql('…')` in a FROM as its query in Pondra's
@@ -110,7 +110,7 @@ pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { n
 
 /// The look for `spark_schema_of_xml(…)` or `spark_schema_of_csv(…)` in a text, which `schemas_tree_pass` writes as its schema.
 pub(crate) fn schemas_pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "sparksql.schemas", order: 6, words: vec![], marks: vec![&["spark_schema_of_xml"], &["spark_schema_of_csv"]], run: crate::passes::Run::Wants(|t| t.to_ascii_lowercase().contains("spark_schema_of_")) }
+    crate::passes::Pass { name: "sparksql.schemas", order: 6, words: vec![], marks: vec![&["spark_schema_of_xml"], &["spark_schema_of_csv"]], literals: true, run: crate::passes::Run::Wants(|t| t.to_ascii_lowercase().contains("spark_schema_of_")) }
 }
 
 /// The front's tree pass that writes `spark_schema_of_xml` (or `_csv`) of a literal as its answer (`xml::fold`), after Spark

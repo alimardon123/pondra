@@ -53,12 +53,13 @@ const CLASSIFIER_IN_NAV: &str = "CLASSIFIER() inside a navigation isn't supporte
 pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     use crate::passes::{Pass, Run};
     vec![
-        Pass { name: "pattern.refused", order: 30, words: vec!["match_recognize"], marks: vec![], run: Run::Refuse(refused) },
+        Pass { name: "pattern.refused", order: 30, words: vec!["match_recognize"], marks: vec![], literals: true, run: Run::Refuse(refused) },
         Pass {
             name: "pattern.hoist",
             order: 6,
             words: vec!["match_recognize"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(crate::passes::Parse {
                 claims: "match_recognize",
                 reads: &[
@@ -73,6 +74,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 8,
             words: vec!["match_recognize"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(crate::passes::Parse {
                 claims: "pattern",
                 reads: &[
@@ -85,7 +87,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: crate::passes::Hook::Statement(spelled),
             }),
         },
-        Pass { name: "pattern.wanted", order: 70, words: vec!["match_recognize"], marks: vec![], run: Run::Wants(wanted) },
+        Pass { name: "pattern.wanted", order: 70, words: vec!["match_recognize"], marks: vec![], literals: true, run: Run::Wants(wanted) },
     ]
 }
 

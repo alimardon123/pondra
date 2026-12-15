@@ -31,7 +31,7 @@ static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b({})
 /// The look that has the front read a text for `fan_out`: a call of one of `COUNTING` and a JOIN, or a comma between two
 /// FROM items. Its trigger is the aggregates' names, so the look is asked only of a text that names one.
 pub(crate) fn look() -> crate::passes::Pass {
-    crate::passes::Pass { name: "agent_checks.joins", order: 46, words: COUNTING.to_vec(), marks: vec![], run: crate::passes::Run::Wants(joins) }
+    crate::passes::Pass { name: "agent_checks.joins", order: 46, words: COUNTING.to_vec(), marks: vec![], literals: false, run: crate::passes::Run::Wants(joins) }
 }
 
 /// Does `sql` join two things and call one of `COUNTING`? A comma between two items after a FROM counts as a join.

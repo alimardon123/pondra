@@ -78,7 +78,7 @@ pub fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
 pub fn pass() -> crate::passes::Pass {
     use crate::passes::{Pass, Run};
     let marks: Vec<&'static [&'static str]> = vec![&["->"], &["#>"], &["@>"], &["<@"], &["?"], &["#-"]];
-    Pass { name: "grouping.regroups", order: 85, words: vec!["distinct"], marks, run: Run::Wants(wanted) }
+    Pass { name: "grouping.regroups", order: 85, words: vec!["distinct"], marks, literals: false, run: Run::Wants(wanted) }
 }
 
 /// Text with a `?`, `?|` or `?&`, read as Postgres's dialect reads it (so its JSON operators are grouped right).

@@ -76,6 +76,12 @@ pub struct Pass {
     /// Marks, each a trigger anywhere (case aside): pieces in a row, with any whitespace (or none) between two pieces,
     /// as `&[")", "."]` is `)` then `.` (`) .x`). One piece is a plain run: `&["::"]`.
     pub marks: Vec<&'static [&'static str]>,
+    /// Whether its look reads inside string literals. A pass that doesn't (false) has its words and marks matched in the
+    /// text's shape, each literal's content taken out (`text::Shape`), and its `Wants` look reads the shape: a bulk
+    /// INSERT's strings, most of its bytes, fire nothing and are read by nothing. True, the safe value, is matched in and
+    /// reads the text itself: a pass is false only with its look audited for what it reads in a literal, and a test that
+    /// a trigger only in a string fires nothing.
+    pub literals: bool,
     pub run: Run,
 }
 
@@ -137,9 +143,19 @@ impl Passes {
         self.matcher.get_or_init(|| Matcher::new(&self.all))
     }
 
-    /// The passes whose trigger is in `sql`: one scan of it.
+    /// The passes whose trigger is in `sql`: one scan of it, or of the passes that read inside literals in it and of the
+    /// rest in its shape (`text::shape`), when that isn't the text itself.
     pub fn fired(&self, sql: &str) -> Fired {
-        self.matcher().fired(sql)
+        self.fired_in(sql, &crate::text::shape(sql))
+    }
+
+    /// `fired`, with `sql`'s shape given.
+    pub fn fired_in(&self, sql: &str, shape: &crate::text::Shape) -> Fired {
+        let m = self.matcher();
+        match shape.is_itself() {
+            true => Fired(m.all.fired(sql)),
+            false => Fired(m.full.fired(sql) | m.shaped.fired(shape.as_str())),
+        }
     }
 
     /// Runs the `Refuse` passes on `sql`, each whose trigger fired; the passes it fired, for the phases after it on the same
@@ -196,7 +212,7 @@ impl Passes {
 
     /// `wants`, with the passes `sql` fired already (`text_from`'s answer: the text it gave).
     pub fn wants_from<'s>(&'s self, sql: &'s str, fired: Fired) -> Wants<'s> {
-        Wants { passes: self, sql, fired, asked: 0, said: 0 }
+        Wants { passes: self, sql, shape: crate::text::shape(sql), fired, asked: 0, said: 0 }
     }
 
     /// The `Wants` passes named, as bits by their place in the section (`Wants::any_of`); None when a name is no `Wants`
@@ -231,6 +247,8 @@ impl Passes {
 pub struct Wants<'s> {
     passes: &'s Passes,
     sql: &'s str,
+    /// What a look that doesn't read inside literals reads (`Pass::literals`).
+    shape: crate::text::Shape<'s>,
     fired: Fired,
     asked: u128,
     said: u128,
@@ -244,10 +262,11 @@ impl Wants<'_> {
         if self.asked & bit == 0 {
             self.asked |= bit;
             let p = &self.passes.all[i];
+            let read = if p.literals { self.sql } else { self.shape.as_str() };
             let yes = match (p.run, self.fired.has(i)) {
-                (Run::Wants(f), true) => f(self.sql),
+                (Run::Wants(f), true) => f(read),
                 (Run::Wants(f), false) if checked() => {
-                    anyhow::ensure!(!f(self.sql), "{}", missed(p, self.sql));
+                    anyhow::ensure!(!f(read), "{}", missed(p, read));
                     false
                 }
                 (Run::Parse(_), true) => crate::parsed::refuses(self.sql),
@@ -319,9 +338,23 @@ impl Fired {
     }
 }
 
-/// One automaton over every pass's words and marks' first pieces (ASCII case aside), each pattern with the passes it
-/// triggers.
+/// The passes' automatons: one over every pass's triggers, for a text that is its own shape, and, for one that isn't, one
+/// over the triggers of the passes that read inside literals (matched in the text) and one over the rest's (in its shape).
 struct Matcher {
+    all: Automaton,
+    full: Automaton,
+    shaped: Automaton,
+}
+
+impl Matcher {
+    fn new(all: &[Pass]) -> Matcher {
+        Matcher { all: Automaton::new(all, |_| true), full: Automaton::new(all, |p| p.literals), shaped: Automaton::new(all, |p| !p.literals) }
+    }
+}
+
+/// One automaton over some passes' words and marks' first pieces (ASCII case aside), each pattern with the passes it
+/// triggers.
+struct Automaton {
     ac: Option<AhoCorasick>,
     /// For each pattern: whether it is a word (bounded) or a mark's first piece, the rest of the mark, and the passes.
     what: Vec<(Kind, &'static [&'static str], u128)>,
@@ -335,8 +368,8 @@ enum Kind {
     Mark,
 }
 
-impl Matcher {
-    fn new(all: &[Pass]) -> Matcher {
+impl Automaton {
+    fn new(all: &[Pass], these: impl Fn(&Pass) -> bool) -> Automaton {
         let mut patterns: Vec<&'static str> = vec![];
         let mut what: Vec<(Kind, &'static [&'static str], u128)> = vec![];
         let mut add = |kind: Kind, first: &'static str, rest: &'static [&'static str], bit: u128| {
@@ -348,7 +381,7 @@ impl Matcher {
                 }
             }
         };
-        for (i, p) in all.iter().enumerate() {
+        for (i, p) in all.iter().enumerate().filter(|(_, p)| these(p)) {
             for w in &p.words {
                 match w.strip_prefix('^') {
                     Some(w) => add(Kind::Start, w, &[], 1 << i),
@@ -362,15 +395,15 @@ impl Matcher {
         // (a DFA: the triggers' words fire often in a long text's strings, and an overlapping scan of an NFA cost ~60
         // instructions a byte there; built once, for the build's passes)
         let ac = (!patterns.is_empty()).then(|| AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard).kind(Some(AhoCorasickKind::DFA)).build(&patterns).expect("the passes' triggers"));
-        Matcher { ac, what }
+        Automaton { ac, what }
     }
 
-    fn fired(&self, sql: &str) -> Fired {
-        let Some(ac) = &self.ac else { return Fired(0) };
+    fn fired(&self, sql: &str) -> u128 {
+        let Some(ac) = &self.ac else { return 0 };
         // (a look's `(?i)` folds case as Unicode does, where `ſ` is an `s` and `K` (the Kelvin sign) a `k`: a text with
         // either fires every pass, so a trigger stays a superset of its look)
         if !sql.is_ascii() && sql.contains(['\u{17F}', '\u{212A}']) {
-            return Fired(u128::MAX);
+            return u128::MAX;
         }
         let b = sql.as_bytes();
         let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
@@ -391,7 +424,7 @@ impl Matcher {
                 fired |= bits;
             }
         }
-        Fired(fired)
+        fired
     }
 }
 
@@ -456,7 +489,7 @@ pub mod tests {
             Phase::Wants => Run::Wants(wants_none),
             Phase::Parse => Run::Parse(Parse { claims: name, reads: &[], hook: Hook::Prefix(|_| None) }),
         };
-        Pass { name, order, words: words.to_vec(), marks: marks.to_vec(), run }
+        Pass { name, order, words: words.to_vec(), marks: marks.to_vec(), literals: true, run }
     }
 
     /// A word triggers where it stands whole, ASCII case aside, and `_` and digits are a word's: `my_pivot` and `pivot2`
@@ -519,9 +552,9 @@ pub mod tests {
     fn two_hooks_claiming_one_token_are_refused() {
         let hook = |claims| Run::Parse(Parse { claims, reads: &[], hook: Hook::Prefix(|_| None) });
         let mut s = Passes::default();
-        s.add(Pass { name: "a.one", order: 1, words: vec!["x"], marks: vec![], run: hook("[") });
-        s.add(Pass { name: "c.three", order: 3, words: vec!["x"], marks: vec![], run: hook("lambda") });
-        s.add(Pass { name: "b.two", order: 2, words: vec!["x"], marks: vec![], run: hook("[") });
+        s.add(Pass { name: "a.one", order: 1, words: vec!["x"], marks: vec![], literals: true, run: hook("[") });
+        s.add(Pass { name: "c.three", order: 3, words: vec!["x"], marks: vec![], literals: true, run: hook("lambda") });
+        s.add(Pass { name: "b.two", order: 2, words: vec!["x"], marks: vec![], literals: true, run: hook("[") });
     }
 
     /// The repository's SQL: string literals that start as a statement does in src/ and tools/harness.py, the records of
@@ -612,11 +645,35 @@ pub mod tests {
         fn one(s: &str) -> anyhow::Result<Cow<'_, str>> { Ok(match s.contains("one") { true => Cow::Owned(s.replace("one", "two")), false => Cow::Borrowed(s) }) }
         fn two(s: &str) -> anyhow::Result<Cow<'_, str>> { Ok(match s.contains("two") { true => Cow::Owned(s.replace("two", "three")), false => Cow::Borrowed(s) }) }
         let mut s = Passes::default();
-        s.add(Pass { name: "b.two", order: 20, words: vec!["two"], marks: vec![], run: Run::Text(two) });
-        s.add(Pass { name: "a.one", order: 10, words: vec!["one"], marks: vec![], run: Run::Text(one) });
+        s.add(Pass { name: "b.two", order: 20, words: vec!["two"], marks: vec![], literals: true, run: Run::Text(two) });
+        s.add(Pass { name: "a.one", order: 10, words: vec!["one"], marks: vec![], literals: true, run: Run::Text(one) });
         assert_eq!(s.all().iter().map(|p| p.name).collect::<Vec<_>>(), ["a.one", "b.two"]);
         assert_eq!(s.text("SELECT one").unwrap(), "SELECT three");
         assert!(matches!(s.text("SELECT 1").unwrap(), Cow::Borrowed(_)));
+    }
+
+    /// A pass that reads no literal (`Pass::literals` false) is triggered in a long text's shape, its strings' contents taken
+    /// out, and its look reads the shape; one that does is triggered in the text and reads it. A short text, its own shape,
+    /// triggers both as written.
+    #[test]
+    fn a_pass_that_reads_no_literal_is_triggered_in_the_shape() {
+        fn says_update(s: &str) -> bool { s.contains("update") }
+        let mut s = Passes::default();
+        s.add(Pass { name: "a.code", order: 1, words: vec!["update"], marks: vec![], literals: false, run: Run::Wants(says_update) });
+        s.add(Pass { name: "b.strings", order: 2, words: vec!["update"], marks: vec![], literals: true, run: Run::Wants(says_update) });
+        let long = |code: &str| format!("INSERT INTO t VALUES ('{} please update', 1){code}", "word ".repeat(crate::text::SHAPED));
+        let checked = checked();
+        crate::context::sync_scope(|| {
+            let inside = long("");
+            let fired = s.fired(&inside);
+            assert!(!fired.has(0) && fired.has(1), "inside a string: only the pass that reads literals");
+            let mut wants = s.wants_from(&inside, Fired(0b11));
+            assert!(!wants.any_of(0b01).unwrap() && wants.any_of(0b10).unwrap(), "each look reads what it is triggered in");
+            let fired = s.fired(&long(" ON CONFLICT (id) DO UPDATE SET v = 2"));
+            assert!(fired.has(0) && fired.has(1), "a word of the statement's own fires both");
+            let fired = s.fired("SELECT 'update'");
+            assert_eq!((fired.has(0), fired.has(1)), (!checked, true), "a short text is its own shape, unless checked");
+        });
     }
 
     /// `text_from`, given what `refuse` fired on the same text, answers as `text` does, with the passes its answer fires:
@@ -625,8 +682,8 @@ pub mod tests {
     fn one_scan_serves_the_phases_until_a_pass_rewrites() {
         fn one(s: &str) -> anyhow::Result<Cow<'_, str>> { Ok(match s.contains("one") { true => Cow::Owned(s.replace("one", "two")), false => Cow::Borrowed(s) }) }
         let mut s = Passes::default();
-        s.add(Pass { name: "a.one", order: 10, words: vec!["one"], marks: vec![], run: Run::Text(one) });
-        s.add(Pass { name: "b.two", order: 20, words: vec!["two"], marks: vec![], run: Run::Wants(wants_none) });
+        s.add(Pass { name: "a.one", order: 10, words: vec!["one"], marks: vec![], literals: true, run: Run::Text(one) });
+        s.add(Pass { name: "b.two", order: 20, words: vec!["two"], marks: vec![], literals: true, run: Run::Wants(wants_none) });
         for sql in ["SELECT one", "SELECT two", "SELECT 1"] {
             let (text, fired) = s.text_from(sql, Some(s.refuse(sql).unwrap())).unwrap();
             assert_eq!(text, s.text(sql).unwrap(), "{sql}");

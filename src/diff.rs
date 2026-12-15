@@ -33,7 +33,7 @@ use std::ops::ControlFlow;
 /// The front's pass of this module (`passes.rs`): a call to `pondra.diff` or `pondra.diff_steps` means the tree has
 /// something to rewrite.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "diff.diffs", order: 40, words: vec![], marks: vec![&["pondra", ".", "diff"]], run: crate::passes::Run::Wants(mentioned) }
+    crate::passes::Pass { name: "diff.diffs", order: 40, words: vec![], marks: vec![&["pondra", ".", "diff"]], literals: true, run: crate::passes::Run::Wants(mentioned) }
 }
 
 /// Whether `sql` calls `pondra.diff` or `pondra.diff_steps` (by its words: a mention in a string counts too).

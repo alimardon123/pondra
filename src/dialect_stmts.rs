@@ -130,6 +130,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
         order: 20,
         words: HEADS.iter().copied().chain(clauses).collect(),
         marks: vec![&["/*!"], &["]", "."], &[".", "["], &["[dbo]"], &["from", "["], &["join", "["], &["into", "["], &["update", "["], &["table", "["]],
+        literals: false,
         run: crate::passes::Run::Refuse(refused),
     }
 }
@@ -139,7 +140,7 @@ pub(crate) const SKIP_LOCKED: &str = "SKIP LOCKED isn't built here: a locked row
 
 /// The front's pass for SKIP LOCKED (`skip_locked`), triggered by `locked`: a statement without the word pays nothing.
 pub(crate) fn skip_locked_pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "dialect_stmts.skip_locked", order: 25, words: vec!["locked"], marks: vec![], run: crate::passes::Run::Refuse(skip_locked) }
+    crate::passes::Pass { name: "dialect_stmts.skip_locked", order: 25, words: vec!["locked"], marks: vec![], literals: false, run: crate::passes::Run::Refuse(skip_locked) }
 }
 
 /// Refused (0A000) when a statement of `sql` says SKIP LOCKED, as words (in a string or a comment, or quoted, they are not).
@@ -182,6 +183,18 @@ fn refusal(sql: &str) -> Option<String> {
     if crate::text::hint(sql).is_some() {
         return Some(HINT.to_string());
     }
+    // (a clause's words, a `;` and a comment's marks looked for in the text's shape (`text::shape`): in a string they are a
+    // value's, and the tokens below read none there. Checked, the text itself is read too, and must say the same)
+    let shape = crate::text::shape(sql);
+    let found = refusal_in(sql, shape.as_str());
+    if crate::passes::checked() && !shape.is_itself() {
+        assert_eq!(found, refusal_in(sql, sql), "dialect_stmts: a text's shape and the text refuse alike: {sql}");
+    }
+    found
+}
+
+/// `refusal`, its looks for a clause, a `;` and a comment read in `code` (the text's shape, or the text).
+fn refusal_in(sql: &str, code: &str) -> Option<String> {
     static LOOK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?is)\bdelete\s+\w+\s+from\b|\bupdate\b[^;]*\bjoin\b[^;]*\bset\b|\balter\s+table\b[^;]*\b(?:change|modify)\b|\b(?:cross|outer)\s+apply\b",
@@ -190,14 +203,14 @@ fn refusal(sql: &str) -> Option<String> {
             r"|\boption\s*\(|\b(?:un)?pivot\b[^;]*\bin\s*\(\s*\["))
             .expect("a regex")
     });
-    let clause = LOOK.is_match(sql);
-    if !clause && !sql.contains(';') {
+    let clause = LOOK.is_match(code);
+    if !clause && !code.contains(';') {
         return crate::refusals::refusal(sql, EXTENSION).map(|(_, why)| why); // (one statement, the front's: by its words)
     }
     // (with no comment in the text, each statement starts right after a `;` this split cuts at too, so its first words
     // lead a piece; a `;` in a string only adds pieces, and a string is no plain word, so it never differs from an entry's.
     // A `;` in a comment would cut a piece inside it: with one, the text is tokenized)
-    if !clause && !sql.contains("--") && !sql.contains("/*") && !sql.split(';').any(may_be_refused) {
+    if !clause && !code.contains("--") && !code.contains("/*") && !code.split(';').any(may_be_refused) {
         return None;
     }
     let tokens = crate::text::tokens(sql)?;
@@ -599,6 +612,28 @@ mod tests {
             ("SHOW TABLES HISTORY", true), ("CREATE OR REPLACE STREAM s", true), ("CREATE OR REPLACE VIEW v", false),
         ] {
             assert_eq!(may_be_refused(piece), may, "{piece}");
+        }
+    }
+
+    #[test]
+    fn a_strings_clause_words_semicolon_and_comment_marks_refuse_nothing_in_the_shape_or_the_text() {
+        // (the looks read the text's shape, its strings' content taken out: what they find there, the text says too)
+        let both = |sql: &str| {
+            let found = refusal_in(sql, crate::text::shape_always(sql).as_str());
+            assert_eq!(found, refusal_in(sql, sql), "{sql}");
+            found
+        };
+        for sql in [
+            "INSERT INTO t VALUES ('a; DESCRIBE TABLE customers')", "INSERT INTO t VALUES ('delete a from b -- c /* d')",
+            "SELECT '[dbo].x' AS s, 'update t join u set' AS u", "SELECT 'it''s; -- no' AS s FROM t", "SELECT E'a\\'; DESC TABLE c' AS s",
+        ] {
+            assert_eq!(both(sql), None, "{sql}");
+        }
+        for sql in [
+            "SELECT 'x;y' AS s; DESCRIBE TABLE customers", "SELECT * FROM [dbo].[t] WHERE a = 'x;y'",
+            "UPDATE t JOIN u ON t.id = u.id SET t.a = 'b;c'", "SELECT 'a -- b' AS s; -- c\nDESC TABLE customers",
+        ] {
+            assert!(both(sql).is_some(), "{sql}: not refused");
         }
     }
 }

@@ -359,7 +359,16 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let measured = measured || (read_apart && crate::measure_views::marked(&stmts));
     // (Postgres's grouping where generic groups otherwise, `grouping.rs`: here, on the tree whichever dialect read, so a
     // page, FROM first and every door group alike, 11-10 audit H3; a node's door grouped text generic reads already)
-    let grouped = crate::grouping::wanted(sql) && crate::grouping::regroup(&mut stmts);
+    // (looked for in the text's shape, as its pass `grouping.regroups` looks: an operator in a string is none. Checked, a text
+    // whose shape has none has nothing to regroup)
+    let grouped = match crate::grouping::wanted(crate::text::shape(sql).as_str()) {
+        true => crate::grouping::regroup(&mut stmts),
+        false if crate::passes::checked() => {
+            anyhow::ensure!(!crate::grouping::regroup(&mut stmts.clone()), "grouping: a text whose shape has nothing to regroup was regrouped: {sql}");
+            false
+        }
+        false => false,
+    };
     let facts = Facts { name: Host::name(host), sql, views, routines, outside, formats, measure_views, measured, read_apart, expands: AtomicBool::new(expands), from_first, reshaped: AtomicBool::new(false) };
     // (the registry's tree passes, in order (`Trees`): `spark_sql('…')` as Pondra's SQL, `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
     // the expander, MATCH_RECOGNIZE as SQL around one window, Postgres's casts and JSON set functions, DuckDB's and

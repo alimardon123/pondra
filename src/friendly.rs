@@ -97,6 +97,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 40,
             words: vec![],
             marks: vec![&["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            literals: false,
             run: Run::Text(text),
         },
         // (forms no hook place reaches, read from the statement's tokens: `dialect::spliced`; before the other hooks, so a
@@ -106,6 +107,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 1,
             words: vec!["^from"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse { claims: "from", reads: &["FROM t WHERE x > 1", "SELECT * FROM (FROM t GROUP BY g) AS s", "CREATE VIEW v AS FROM t WHERE x > 1 ORDER BY x"], hook: Hook::Statement(from_first) }),
         },
         Pass {
@@ -113,6 +115,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 2,
             words: vec!["asof"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse { claims: "asof", reads: &["SELECT * FROM a ASOF JOIN b ON a.k = b.k AND a.t >= b.t", "SELECT * FROM a ASOF LEFT OUTER JOIN b USING (k, t)"], hook: Hook::Statement(asof_on) }),
         },
         Pass {
@@ -120,6 +123,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 3,
             words: vec!["sample"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse { claims: "using sample", reads: &["SELECT * FROM t USING SAMPLE 10%", "SELECT x FROM t USING SAMPLE 10 ROWS WHERE x > 1 ORDER BY x", "SELECT * FROM (SELECT * FROM t USING SAMPLE reservoir(5 ROWS)) AS s"], hook: Hook::Statement(using_sample) }),
         },
         Pass {
@@ -127,6 +131,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 4,
             words: vec!["key"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse { claims: "for key", reads: &["SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t WHERE id = 1 FOR KEY SHARE NOWAIT"], hook: Hook::Statement(lock_words) }),
         },
         Pass {
@@ -134,6 +139,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 7,
             words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar", "value"],
             marks: vec![&["%"]],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "spelled",
                 reads: &[
@@ -151,7 +157,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             }),
         },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
-        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"], &["@@"]], run: Run::Wants(wants_forms) },
+        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"], &["@@"]], literals: false, run: Run::Wants(wants_forms) },
         Pass {
             name: "friendly.marked",
             order: 20,
@@ -162,16 +168,18 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
                 &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &[")", "in"], &[")", "not"], &["char", "varying"], &["default", "values"], &["escape", "'"],
                 &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["~"], &["#"]],
+            literals: true,
             run: Run::Wants(wants_marked),
         },
-        Pass { name: "friendly.aliases", order: 30, words: vec!["where", "delete", "update", "as"], marks: vec![], run: Run::Wants(wants_aliases) },
+        Pass { name: "friendly.aliases", order: 30, words: vec!["where", "delete", "update", "as"], marks: vec![], literals: false, run: Run::Wants(wants_aliases) },
         // (DuckDB's dot call, `y.upper()`: a dot, then a name and `(`)
-        Pass { name: "friendly.methods", order: 35, words: vec![], marks: vec![&["."]], run: Run::Wants(wants_methods) },
+        Pass { name: "friendly.methods", order: 35, words: vec![], marks: vec![&["."]], literals: false, run: Run::Wants(wants_methods) },
         Pass {
             name: "friendly.comprehension",
             order: 10,
             words: vec!["for"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "[",
                 reads: &["SELECT [x * 2 FOR x IN [1, 2, 3]] AS v", "SELECT [x FOR x IN l IF x > 1] FROM t", "SELECT [[y FOR y IN x] FOR x IN [[1, 2], [3]]] AS v"],
@@ -183,6 +191,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 30,
             words: vec!["pivot"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "pivot",
                 reads: &["PIVOT t ON g USING sum(x) GROUP BY id", "PIVOT t ON g IN ('a', 'b') USING sum(x) AS s ORDER BY 1 LIMIT 3", "PIVOT (SELECT * FROM t) ON g"],
@@ -194,6 +203,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 40,
             words: vec!["unpivot"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse { claims: "unpivot", reads: &["UNPIVOT t ON a, b INTO NAME k VALUE v ORDER BY 1", "UNPIVOT t ON a, b"], hook: Hook::Statement(unpivot_statement) }),
         },
         Pass {
@@ -201,6 +211,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 45,
             words: vec![],
             marks: vec![&["**"]],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "**",
                 reads: &["SELECT 2 ** 10", "SELECT 2 * x ** 2 + 1 FROM t", "SELECT -2 ** 2", "SELECT 2 ** 3 ** 2"],
@@ -213,6 +224,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 53,
             words: vec![],
             marks: vec![&["in", "["]],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "in [",
                 reads: &["SELECT 2 IN [1, 2]", "SELECT x NOT IN [1, 2] FROM t", "SELECT * FROM t WHERE x IN [1.0, 2.0] AND x > 0"],
@@ -224,6 +236,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 54,
             words: vec!["glob"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "glob",
                 reads: &["SELECT y GLOB 'p*' FROM u", "SELECT 'a' NOT GLOB 'b'"],
@@ -236,6 +249,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 55,
             words: vec![],
             marks: vec![&["#"]],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "#",
                 reads: &["SELECT 5 # 3", "SELECT x # 1 FROM t", "SELECT 1 + 2 # 4 << 1"],
@@ -248,6 +262,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 56,
             words: vec!["exclude"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "exclude",
                 reads: &[
@@ -263,6 +278,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 20,
             words: vec!["lambda"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "lambda",
                 reads: &["SELECT list_transform(l, LAMBDA x: x + 1) FROM t", "SELECT list_reduce(l, LAMBDA a, b: a + b) FROM t"],

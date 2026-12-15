@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 pub type Parsed = Arc<Result<Vec<Statement>, ParserError>>;
 /// A text's tokens, None where the tokenizer refuses it (`text::tokens`).
 pub(crate) type Tokened = Option<Arc<crate::text::Tokens>>;
+/// A text's shape, None where it is the text itself (`text::shape`).
+pub(crate) type Shaped = Option<Arc<str>>;
 
 /// The texts one statement keeps: a statement's looks come one after the other (its door, the binder, the front's passes,
 /// the looks after it, the planner), and each reads the text the one before it printed, so the last few are what the
@@ -53,6 +55,8 @@ pub struct Context {
     parses: Ring<Parsed>,
     /// Each text it was tokenized as, with its tokens.
     tokens: Ring<Tokened>,
+    /// Each text whose shape its looks read, with the shape: one a text, no longer than the text (`text::shape`).
+    shapes: Ring<Shaped>,
     /// What its front made for its plan to find by an id (`hand`): `pondra.diff_steps`'s planned sides, which its plan's
     /// `StepsExec` counts when it runs.
     handed: Mutex<Vec<(String, Handed)>>,
@@ -224,6 +228,14 @@ pub(crate) fn parse(sql: &str, make: impl FnOnce(&str) -> Parsed) -> Parsed {
 pub(crate) fn tokens(sql: &str, make: impl FnOnce(&str) -> Tokened) -> Tokened {
     match current() {
         Some(c) => kept(&c, |c| &c.tokens, sql, make),
+        None => make(sql),
+    }
+}
+
+/// `sql`'s shape, as `parse` does for its parse.
+pub(crate) fn shape(sql: &str, make: impl FnOnce(&str) -> Shaped) -> Shaped {
+    match current() {
+        Some(c) => kept(&c, |c| &c.shapes, sql, make),
         None => make(sql),
     }
 }
