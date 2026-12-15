@@ -35359,7 +35359,7 @@ def prepared():
             def answered(q, prepare):
                 try:
                     cur = c.execute(q, prepare=prepare)
-                    return (cur.description and [d.name for d in cur.description], cur.fetchall() if cur.description else None, cur.statusmessage, cur.pgresult.status.name)
+                    return (cur.description and [d.name for d in cur.description], cur.fetchall() if cur.description else None, cur.statusmessage, psycopg.pq.ExecStatus(cur.pgresult.status).name)
                 except psycopg.Error as e:
                     return f"{e.sqlstate} {e}"
             ran = {(q, p): answered(q, p) for q in ("CALL answers_one()", "BEGIN SELECT 1 AS one; END", "-- only a comment", "/* a comment */ ;") for p in (False, True)}
