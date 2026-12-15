@@ -168,18 +168,23 @@ pub(crate) async fn resolve(lake: &Lake, name: &str) -> Result<Option<Use>> {
 /// A save of `path` (the file's bytes, just written as `version`): what it says it uses sent to the leader (`Ddl::Uses`), which
 /// makes, replaces or deletes its entry when that changed (`carry_out`, which alone reads the entry: under the lake's lock, so
 /// no save is passed over for a copy of the catalog that hasn't seen the save before it yet). The names that are no table, view
-/// or measure of the lake, which the save's answer says.
-pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8], version: &str) -> Result<Vec<String>> {
+/// or measure of the lake, which the save's answer says. What it keeps is what the saver's `scope` knows of: a name it may not
+/// know of is answered as one that isn't there, and holds nothing.
+pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8], version: &str, scope: &crate::rights::Scope) -> Result<Vec<String>> {
     if !can_say(path) {
         return Ok(vec![]); // (the most of saves: a file of a kind that says nothing, so it has no entry)
     }
     let names = std::str::from_utf8(bytes).map_or(vec![], |text| declared(path, text));
     let (mut uses, mut unknown) = (vec![], vec![]);
     for written in names {
-        match resolve(lake, &written).await? {
+        let resolved = match resolve(lake, &written).await? {
+            Some(u) if scope.knows_named(&u.object) => Some(u),
+            _ => None, // (a name the saver may not know of is answered as one that isn't there, and holds nothing)
+        };
+        match resolved {
             Some(u) => uses.push(Used { name: u.object, measure: u.measure, written }),
             None => {
-                if let Some(name) = parts(&written).and_then(|p| crate::ddl::local(lake, &p.join("."))) {
+                if let Some(name) = parts(&written).and_then(|p| crate::ddl::local(lake, &p.join("."))).filter(|n| scope.knows_named(n)) {
                     uses.push(Used { name, measure: None, written: written.clone() });
                 }
                 unknown.push(written);
@@ -192,8 +197,8 @@ pub(crate) async fn saved(lake: &Lake, path: &str, bytes: &[u8], version: &str) 
 
 /// `saved`, where its answer goes nowhere (a restore, an undrop, a git pull): a save whose uses can't be kept is said, not
 /// failed, as a version that can't be kept is.
-pub(crate) async fn saved_quietly(lake: &Lake, path: &str, bytes: &[u8], version: &str) {
-    if let Err(e) = saved(lake, path, bytes, version).await {
+pub(crate) async fn saved_quietly(lake: &Lake, path: &str, bytes: &[u8], version: &str, scope: &crate::rights::Scope) {
+    if let Err(e) = saved(lake, path, bytes, version, scope).await {
         eprintln!("{path}: saved, but what it says it uses not kept: {e:#}");
     }
 }
@@ -290,5 +295,47 @@ mod tests {
         for bad in ["", "a..b", "a.", r#""a"#, "net revenue"] {
             assert_eq!(parts(bad), None, "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_holds_only_what_its_saver_may_know_of() {
+        crate::auth::as_node(async {
+            // (a lake led here, as `node::lake_app` makes one for its tests: the save's `Ddl::Uses` carried out by this node)
+            let url = format!("memory://file-holds-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native(true);
+            let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = Lake::open(&url, true, false, node.clone()).await.unwrap();
+            let app = crate::node::start_app(lake, alone, None, &crate::node::Start::default()).await.unwrap();
+            let lake = app.lake.clone();
+            let run = |sql: &'static str| {
+                let app = app.clone();
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &crate::auth::Principal::node()).await
+                }
+            };
+            run("CREATE TABLE a (x BIGINT)").await.unwrap();
+            run("CREATE TABLE b (x BIGINT)").await.unwrap();
+            let path = "files/skills/r/SKILL.md";
+            let text = bytes::Bytes::from("---\nname: r\ndescription: Explain.\nupstream: [a, b, c]\n---\n# R\n");
+            lake.put(path, text.clone()).await.unwrap();
+            let version = lake.version(path).await.unwrap();
+            let held = || async {
+                let declared = RECORDS.get(&lake.cat, path).await.unwrap();
+                declared.map(|d| d.uses.into_iter().map(|u| u.name).collect::<Vec<_>>()).unwrap_or_default()
+            };
+            // (a scope that reads `a` only: `b` and `c` are answered as names that aren't there, and only `a` is held)
+            let reads_a = crate::rights::Scope::granted(std::sync::Arc::new(crate::users::Access::granted(vec![crate::users::Grant { privilege: "select".into(), on: crate::users::On::Table("a".into()), columns: vec![], rows: None }])));
+            let unknown = saved(&lake, path, &text, &version, &reads_a).await.unwrap();
+            assert_eq!(unknown, ["b", "c"], "the names the saver may not know of, said as not there");
+            assert_eq!(held().await, ["a"], "the file holds what its saver knows of");
+            // (the whole scope: `b` is held as before, and the unresolved `c` too, said unknown)
+            let unknown = saved(&lake, path, &text, &version, &crate::rights::Scope::everything()).await.unwrap();
+            assert_eq!(unknown, ["c"], "only the unresolved one is unknown");
+            assert_eq!(held().await, ["a", "b", "c"], "held as the whole lake's names");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
     }
 }
