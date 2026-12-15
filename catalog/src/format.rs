@@ -528,7 +528,7 @@ pub fn raise(lake: Arc<Lake>, members: Arc<dyn Members>) {
 /// The format a lake this build makes starts at: its files' typed ranges (`BOUNDS`, and with them its tables' column lists)
 /// at once, since no release older than this build has read it (the mark alone, `BASE`, for a test posing as a build from
 /// before the lists).
-fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
+pub(crate) fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
 
 /// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `OBJECT_IDS` once every node
 /// knows it, `TOLD` once they know that, `STAMPS` once they know that, else `BOUNDS` at most. The formats between move only by
@@ -582,6 +582,11 @@ pub fn watch(lake: Arc<Lake>) {
         }
     });
 }
+
+/// As if this process hadn't made the lake (a test's lake of a build before: its entries' ids are minted only once its stamp
+/// says `OBJECT_IDS`, `store::Minting`).
+#[cfg(any(test, feature = "testing"))]
+pub fn as_if_made_before(lake: &Lake) { lake.cat.made_at.store(0, std::sync::atomic::Ordering::Relaxed) }
 
 /// As if a node of this lake's cluster knew only format `n` (a test's node of a release before: `require` refuses past it).
 #[cfg(any(test, feature = "testing"))]

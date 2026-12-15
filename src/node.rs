@@ -2829,7 +2829,8 @@ mod tests {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
-            // (a lake a build before made, at RELEASED: its stamp as that build left it)
+            // (a lake a build before made, at RELEASED: its stamp as that build left it, and not made by this process)
+            crate::format::as_if_made_before(&lake);
             let stamp = crate::format::Stamp { format: crate::format::RELEASED, by: "a build before".into() };
             lake.cat.commit(vec![(crate::format::KEY.to_string(), serde_json::to_vec(&stamp).unwrap())], &[]).await.unwrap();
             Box::pin(in_session(&app, "s", "CREATE SEQUENCE s1")).await.unwrap();
@@ -2863,7 +2864,8 @@ mod tests {
         lake.cat.get::<serde_json::Value>(key).await.unwrap().and_then(|v| v.get(crate::store::OBJECT_ID).and_then(|i| i.as_str()).map(str::to_string)).unwrap_or_default()
     }
 
-    /// A lake this build makes starts where a new entry takes its lasting id (`format::first`, `format::OBJECT_IDS`).
+    /// A lake this build makes starts where a new entry takes its lasting id (`format::first`, `format::OBJECT_IDS`), and its
+    /// entries take theirs from its first write, before its stamp says so (`store::Catalog::at_least`, L1's review of #1798).
     #[test]
     fn a_lake_this_build_makes_starts_where_ids_are_minted() {
         // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
@@ -2879,6 +2881,10 @@ mod tests {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
+            // (made here: its entries get their ids from its first write, before `alone` or `raise` stamps it)
+            Box::pin(in_session(&app, "s", "CREATE SEQUENCE s0")).await.unwrap();
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::OBJECT_IDS, "not stamped yet");
+            assert!(!lasting_id(&lake, "sq/s0").await.is_empty(), "an entry made before the stamp has its id");
             crate::format::alone(&lake).await.unwrap();
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::OBJECT_IDS);
             Box::pin(in_session(&app, "s", "CREATE SEQUENCE s1")).await.unwrap();
@@ -5462,7 +5468,6 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
-            crate::format::set(&lake, crate::format::OBJECT_IDS).await.unwrap(); // (a view's id is minted at this format: a lake this build makes)
             let run = |sql: &'static str| {
                 let (app, node) = (app.clone(), node.clone());
                 async move { run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
@@ -7262,7 +7267,6 @@ mod tests {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
-            crate::format::set(&lake, crate::format::OBJECT_IDS).await.unwrap(); // (a view's id is minted at this format: a lake this build makes)
             let node = crate::auth::Principal::node();
             let noted = |sql: &'static str| {
                 let (app, node) = (app.clone(), node.clone());

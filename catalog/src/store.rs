@@ -21,7 +21,7 @@ use crate::lifecycle::Life;
 use crate::node_state::NodeState;
 use crate::records::Of;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use crate::clock::Instant;
 use std::time::Duration;
@@ -2835,6 +2835,9 @@ impl Lake {
         torn?;
         let cat = cat?;
         let format = crate::format::check(&cat, &url, writer).await?; // (a lake a newer Pondra wrote: refused before its tables are read, ADR-039)
+        if format.made {
+            cat.made_at.store(crate::format::first(), Relaxed); // (its entries' ids from its first write: `alone` or `raise` stamps it a moment later)
+        }
         let hwm = watch::Sender::new(cat.get::<u64>("n").await?.unwrap_or(1) - 1);
         cat.frozen.store(cat.get::<serde_json::Value>(crate::frozen::KEY).await?.is_some(), Relaxed); // (a backup: ADR-070)
         let lake = Arc::new_cyclic(|me| Lake { url, store, cat, hwm, backlog: Default::default(), rt, tail: Default::default(), kept, disk, manifests: crate::manifest::kept(), format, log: Default::default(), states: Default::default(), attached: Default::default(), ids: Default::default(), cached: cached_store, caught: watch::channel(true).0, refused: Default::default(), to: Default::default(), owner_key: Default::default(), bases: Default::default(), sessions: Default::default(), me: me.clone(), node });
@@ -3652,6 +3655,7 @@ pub struct Catalog {
     metas: Arc<ParsedCell<TableMeta>>, // tables' entries as parsed (`parsed`)
     segs: Arc<ParsedCell<Segment>>,    // log segments' entries as parsed (`segments`)
     pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`frozen::may_write`)
+    pub(crate) made_at: AtomicU32, // a lake this process made: the format it starts at (`format::first`), which its stamp may not say yet (`Minting::may`)
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
@@ -3888,7 +3892,9 @@ fn kind_entry(key: &str) -> bool {
 }
 
 /// Whether a write may mint a new lasting id (`format::OBJECT_IDS`): read from the lake the first time a write needs one, and
-/// given already where `Catalog::write` read the format (a table's entry put), so a write that needs none reads none.
+/// given already where `Catalog::write` read the format (a table's entry put), so a write that needs none reads none. A lake
+/// this process made mints from its first write (`Catalog::at_least`), as `format::fixed` keeps a list's size: no release
+/// before has read it, and its stamp comes a moment after a program's or a page's first CREATE may.
 struct Minting(Option<bool>);
 
 impl Minting {
@@ -3896,7 +3902,7 @@ impl Minting {
         if let Some(may) = self.0 {
             return Ok(may);
         }
-        let may = crate::format::of(cat).await?.format >= crate::format::OBJECT_IDS;
+        let may = cat.at_least(crate::format::of(cat).await?.format) >= crate::format::OBJECT_IDS;
         self.0 = Some(may);
         Ok(may)
     }
@@ -4268,7 +4274,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5159,6 +5165,10 @@ impl Catalog {
     /// Write puts and deletes atomically. The returned receiver fires once the write is committed;
     /// writes commit in the order they were made, so a caller can make the next write without
     /// waiting (pipelined commits: one round trip no longer blocks the next).
+    /// The format the lake is at, at least, for what this process writes: `format`, its stamp, or the one a lake this process
+    /// made starts at, if more (`made_at`).
+    fn at_least(&self, format: u32) -> u32 { format.max(self.made_at.load(Relaxed)) }
+
     pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<oneshot::Receiver<()>> {
         if DRY.try_with(|kept| kept.lock().unwrap().extend(puts.iter().cloned())).is_ok() {
             let (done, said) = oneshot::channel();
@@ -5175,7 +5185,7 @@ impl Catalog {
         let format = match puts.iter().any(|(k, _)| k.starts_with("t/")) {
             true => {
                 let format = crate::format::of(self).await?.format;
-                minting = Minting(Some(format >= crate::format::OBJECT_IDS));
+                minting = Minting(Some(self.at_least(format) >= crate::format::OBJECT_IDS));
                 format
             }
             false => 0, // (no table's entry: neither its shape nor its stamps)
