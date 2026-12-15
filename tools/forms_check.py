@@ -37,7 +37,7 @@ sys.path.insert(0, HERE)
 import harness, slt_check
 
 FORMS = ("server", "cluster", "inprocess", "memory", "page")
-FIRST = 20  # the lake format a new lake starts at in every form: its versions told, with the formats before (`format::TOLD`)
+FIRST = 32  # the lake format a new lake starts at in every form: its entries' lasting ids, with the formats before (`format::OBJECT_IDS`)
 SQLSTATE = re.compile(r"^[0-9A-Z]{5}$")
 # DataFusion's own words for what it lacks: a refusal in them isn't yet one the form names (ADR-072 §6)
 DATAFUSION = re.compile(r"This feature is not implemented|not supported|Unsupported|SQL error|syntax error: |Schema error|Error during planning|Inconsistent data length|Placeholder")  # (`syntax error: …`: the parser's own words, `codes::parser_said`)

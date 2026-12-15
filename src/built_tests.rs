@@ -84,6 +84,17 @@ mod dialect {
         assert!(read > 4000, "the corpus's texts generic reads: {read}");
     }
 
+    /// The front's own parse (`Generic`: a literal read before its try as a type) reads every text of the repository's SQL
+    /// (`passes::tests::corpus`) as GenericDialect does: the same statements, or the same error.
+    #[test]
+    fn the_fronts_generic_reads_every_text_as_generic_does() {
+        let corpus = crate::passes::tests::corpus();
+        for sql in &corpus {
+            assert_eq!(Parser::parse_sql(&Generic, sql), generic(sql), "Generic reads otherwise: {sql}");
+        }
+        assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());
+    }
+
     /// A list comprehension reads as the tree generic reads the text its old text pass wrote (`array_transform(…)`), so the
     /// tree passes and the engine take it as before: inside out, with IF as `array_filter`.
     #[test]
@@ -720,7 +731,7 @@ mod format {
         assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
         alone(&new).await?;
         alone(&old).await?;
-        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (TOLD, 5), "the lake made here moves on, the other stays");
+        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (OBJECT_IDS, 5), "the lake made here moves on, the other stays");
         for (lake, d) in [(new, here), (old, before)] {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(d);

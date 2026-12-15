@@ -94,7 +94,7 @@ impl Results {
         if body.len() > Self::BIGGEST {
             return; // (the body as kept, its JSON or CSV too: what the cache holds. Whether an answer may be kept is `query::answer_bytes`)
         }
-        let bytes = body.len();
+        let bytes = key.len() + body.len(); // (its key is held too: a statement's text, and the values it was bound with)
         let left = self.0.lock().unwrap().put(key, Cached { kept, at: crate::clock::Instant::now(), body, refreshing: None }, bytes);
         drop(left); // (let go of outside the lock)
     }

@@ -21,7 +21,7 @@ use crate::lifecycle::Life;
 use crate::node_state::NodeState;
 use crate::records::Of;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use crate::clock::Instant;
 use std::time::Duration;
@@ -2835,6 +2835,7 @@ impl Lake {
         torn?;
         let cat = cat?;
         let format = crate::format::check(&cat, &url, writer).await?; // (a lake a newer Pondra wrote: refused before its tables are read, ADR-039)
+        cat.made_at.store(format.starts(), Relaxed); // (a lake made here: its entries' ids from its first write, `alone` or `raise` stamps it a moment later)
         let hwm = watch::Sender::new(cat.get::<u64>("n").await?.unwrap_or(1) - 1);
         cat.frozen.store(cat.get::<serde_json::Value>(crate::frozen::KEY).await?.is_some(), Relaxed); // (a backup: ADR-070)
         let lake = Arc::new_cyclic(|me| Lake { url, store, cat, hwm, backlog: Default::default(), rt, tail: Default::default(), kept, disk, manifests: crate::manifest::kept(), format, log: Default::default(), states: Default::default(), attached: Default::default(), ids: Default::default(), cached: cached_store, caught: watch::channel(true).0, refused: Default::default(), to: Default::default(), owner_key: Default::default(), bases: Default::default(), sessions: Default::default(), me: me.clone(), node });
@@ -3656,6 +3657,7 @@ pub struct Catalog {
     metas: Arc<ParsedCell<TableMeta>>, // tables' entries as parsed (`parsed`)
     segs: Arc<ParsedCell<Segment>>,    // log segments' entries as parsed (`segments`)
     pub frozen: AtomicBool,       // a backup (ADR-070): written only by its runs (`frozen::may_write`)
+    pub(crate) made_at: AtomicU32, // a lake this process made: the format it starts at (`format::first`), which its stamp may not say yet (`Minting::may`)
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
@@ -3874,7 +3876,7 @@ pub fn top_str<'a>(raw: &'a [u8], key: &str) -> Option<&'a str> {
     None
 }
 
-/// The lasting ids one write's entries carry (`id_for`): its puts of the registry's kinds, read once, when the first entry
+/// The lasting ids one write's entries carry (`kept_id`, `minted`): its puts of the registry's kinds, read once, when the first entry
 /// put with none needs them, and each id given since, so no two entries of a write get one id. Most writes read none: an
 /// entry written again carries its own.
 #[derive(Default)]
@@ -3891,18 +3893,47 @@ fn kind_entry(key: &str) -> bool {
     crate::registry::get().find::<crate::kinds::Kinds>().is_some_and(|kinds| kinds.0.iter().any(|k| key.starts_with(k.prefix)))
 }
 
-/// The lasting id of an entry `puts` put with none (`Catalog::identified`, `stamped`): its old value's, unless another
-/// entry of the same write carries that one (`Carried`: the old one moved there, a rename, and this is a new object of the
-/// name); else `seed` (a table's `marks`); else a new one. The others are read only here, once a write, for an entry put
-/// with none: one that moves, or is written again, carries its own.
-fn id_for(old: Option<&[u8]>, puts: &[(String, Bytes)], carried: &mut Carried, seed: Option<&str>) -> String {
+/// Whether a write may mint a new lasting id (`format::OBJECT_IDS`): read from the lake the first time a write needs one, and
+/// given already where `Catalog::write` read the format (a table's entry put), so a write that needs none reads none. A lake
+/// this process made mints from its first write (`Catalog::at_least`), as `format::fixed` keeps a list's size: no release
+/// before has read it, and its stamp comes a moment after a program's or a page's first CREATE may.
+struct Minting(Option<bool>);
+
+impl Minting {
+    async fn may(&mut self, cat: &Catalog) -> Result<bool> {
+        if let Some(may) = self.0 {
+            return Ok(may);
+        }
+        let may = cat.at_least(crate::format::of(cat).await?.format) >= crate::format::OBJECT_IDS;
+        self.0 = Some(may);
+        Ok(may)
+    }
+}
+
+/// The lasting id of an entry `puts` put with none (`Catalog::identified`, `stamped`), where it keeps one: its old value's,
+/// unless another entry of the same write carries that one (`Carried`: the old one moved there, a rename, and this is a new
+/// object of the name); else `seed` (a table's `marks`, the same id at any format, so an older node's drop of it changes none).
+/// None when neither gives one: `minted` then gives a new one, at `format::OBJECT_IDS` only. The others are read only here,
+/// once a write, for an entry put with none: one that moves, or is written again, carries its own.
+fn kept_id(old: Option<&[u8]>, puts: &[(String, Bytes)], carried: &mut Carried, seed: Option<&str>) -> Option<String> {
     let carried = carried.of(puts);
     let id = match old.and_then(carried_id).filter(|id| !carried.contains(*id)) {
         Some(id) => id.to_string(),
-        None => seed.filter(|s| !s.is_empty() && !carried.contains(*s)).map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_string),
+        None => seed.filter(|s| !s.is_empty() && !carried.contains(*s))?.to_string(),
     };
     carried.insert(id.clone());
-    id
+    Some(id)
+}
+
+/// A new lasting id (`kept_id` gave none), once the lake is at `format::OBJECT_IDS` (`Minting::may`); else None, and the entry
+/// keeps none, as it came.
+async fn minted(minting: &mut Minting, cat: &Catalog, puts: &[(String, Bytes)], carried: &mut Carried) -> Result<Option<String>> {
+    if !minting.may(cat).await? {
+        return Ok(None);
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    carried.of(puts).insert(id.clone());
+    Ok(Some(id))
 }
 
 /// `raw`, a JSON object, with `"object_id": id` put last: the rest as it was written, so the entry still begins with its
@@ -4245,7 +4276,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5133,6 +5164,10 @@ impl Catalog {
         Ok(self.write(puts, deletes).await?.await?)
     }
 
+    /// The format the lake is at, at least, for what this process writes: `format`, its stamp, or the one a lake this process
+    /// made starts at, if more (`made_at`).
+    fn at_least(&self, format: u32) -> u32 { format.max(self.made_at.load(Relaxed)) }
+
     /// Write puts and deletes atomically. The returned receiver fires once the write is committed;
     /// writes commit in the order they were made, so a caller can make the next write without
     /// waiting (pipelined commits: one round trip no longer blocks the next).
@@ -5176,9 +5211,14 @@ impl Catalog {
             return Err(crate::frozen::refused(None)); // (whatever door a write came through: ADR-070)
         }
         let t0 = Instant::now();
+        let mut minting = Minting(None); // (whether a new lasting id may be minted: read where one is needed, or given by the format read here)
         let table = puts.iter().any(|(k, _)| k.starts_with("t/")) || changes.iter().any(|(k, _)| k.starts_with("t/"));
         let format = match table {
-            true => crate::format::of(self).await?.format,
+            true => {
+                let format = crate::format::of(self).await?.format;
+                minting = Minting(Some(self.at_least(format) >= crate::format::OBJECT_IDS));
+                format
+            }
             false => 0, // (no table's entry: neither its shape nor its stamps)
         };
         let puts = listed(puts, format);
@@ -5207,10 +5247,10 @@ impl Catalog {
         }
         let stamps = format >= crate::format::STAMPS;
         if stamps {
-            self.stamped(&mut puts, *id, format >= crate::format::TOLD, &mut olds, &mut carried).await?;
+            self.stamped(&mut puts, *id, format >= crate::format::TOLD, &mut olds, &mut carried, &mut minting).await?;
             t1 = self.stage("stamps", t1);
         }
-        self.identified(&mut puts, &mut olds, &mut carried, !stamps).await?; // (a table's too, where the lake's format has no stamps yet)
+        self.identified(&mut puts, &mut olds, &mut carried, &mut minting, !stamps).await?; // (a table's too, where the lake's format has no stamps yet)
         if self.kept.load(Relaxed) {
             self.hooked(&mut puts, &mut deletes, &mut olds).await?; // (in the write order: each entry's old value is the one this replaces)
         }
@@ -5249,12 +5289,13 @@ impl Catalog {
 
     /// This write's entries of every kind but a table's (`stamped` gives a table's) with their lasting id (`OBJECT_ID`), by one
     /// rule over the registry's kinds, an extension's among them: one put with none takes its old value's, unless another put
-    /// of this write carries that one (it moved there: a rename), else a new one (`id_for`). So CREATE gives one with no code
+    /// of this write carries that one (it moved there: a rename), else a new one, minted only at `format::OBJECT_IDS` (below it
+    /// the entry keeps none, as it came: `kept_id`, `minted`). So CREATE gives one with no code
     /// of its kind's, ALTER and CREATE OR REPLACE keep it, and RENAME and UNDROP carry it in the value they move. A value that
     /// isn't a JSON object is left as it came. Few writes put such an entry: most put a table's, or none.
     /// With `tables`, a table's entry too (a lake whose format has no stamps yet, `STAMPS`: `stamped` gives it otherwise), by
     /// the same rule, its marks the seed: the id `stamped` would give it.
-    async fn identified(&self, puts: &mut [(String, Bytes)], olds: &mut Olds, carried: &mut Carried, tables: bool) -> Result<()> {
+    async fn identified(&self, puts: &mut [(String, Bytes)], olds: &mut Olds, carried: &mut Carried, minting: &mut Minting, tables: bool) -> Result<()> {
         for i in 0..puts.len() {
             let (key, value) = &puts[i];
             if key.starts_with("t/") {
@@ -5265,7 +5306,11 @@ impl Catalog {
                 // (as the entry was written, its id put last: no parse, and `stamped`'s rule, its marks the seed)
                 let marks = top_str(value, "marks").map(str::to_string);
                 let old = self.old(olds, &puts[i].0).await?;
-                let id = id_for(old.as_deref(), puts, carried, marks.as_deref());
+                let id = match kept_id(old.as_deref(), puts, carried, marks.as_deref()) {
+                    Some(id) => Some(id),
+                    None => minted(minting, self, puts, carried).await?,
+                };
+                let Some(id) = id else { continue };
                 puts[i].1 = Bytes::from(with_id(&puts[i].1, &id));
                 continue;
             }
@@ -5273,7 +5318,11 @@ impl Catalog {
                 continue;
             }
             let old = self.old(olds, key).await?;
-            let id = id_for(old.as_deref(), puts, carried, None);
+            let id = match kept_id(old.as_deref(), puts, carried, None) {
+                Some(id) => Some(id),
+                None => minted(minting, self, puts, carried).await?,
+            };
+            let Some(id) = id else { continue };
             puts[i].1 = Bytes::from(with_id(&puts[i].1, &id));
         }
         Ok(())
@@ -5297,8 +5346,9 @@ impl Catalog {
     /// This write's table entries stamped with its commit `c` (`stamps::stamp`), in the write order: each entry's old value
     /// is the memtable's, a write still in flight included, so it is the one this write replaces. An entry written as it was
     /// stays as it was. The new entry, parsed here, is kept as the next read's parse (`parsed`).
-    /// Each table entry also gets its lasting id here, by `identified`'s rule, where it has none (`TableMeta::object_id`).
-    async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64, told: bool, olds: &mut Olds, carried: &mut Carried) -> Result<()> {
+    /// Each table entry also gets its lasting id here, by `identified`'s rule, where it has none (`TableMeta::object_id`), a new
+    /// one only at `format::OBJECT_IDS`.
+    async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64, told: bool, olds: &mut Olds, carried: &mut Carried, minting: &mut Minting) -> Result<()> {
         let now = crate::log::now_ms();
         // (the log's last commit as of this write: the segment it commits, if it commits one, else the last before)
         let next = puts.iter().find(|(k, _)| k == "n").and_then(|(_, v)| serde_json::from_slice::<u64>(v).ok()).unwrap_or_else(|| self.last_n.load(Relaxed));
@@ -5313,7 +5363,11 @@ impl Catalog {
             }
             let Ok(mut new) = serde_json::from_slice::<TableMeta>(&puts[i].1) else { continue }; // (not an entry this build reads: as it came)
             if new.object_id.is_empty() {
-                new.object_id = ObjectId(id_for(old.as_deref(), puts, carried, new.marks.as_deref()));
+                let id = match kept_id(old.as_deref(), puts, carried, new.marks.as_deref()) {
+                    Some(id) => Some(id),
+                    None => minted(minting, self, puts, carried).await?,
+                };
+                new.object_id = ObjectId(id.unwrap_or_default());
             }
             let (key, value) = &mut puts[i];
             let old = old.and_then(|raw| self.parsed(key, &raw).ok());
@@ -6209,7 +6263,10 @@ pub(crate) mod tests {
         assert_eq!((table_shape(br#"{"list":[]}"#), table_shape(br#"{"i":-1}"#)), (Some(true), None), "what isn't a table's entry has none");
         assert_eq!(carried_id(&with_id(br#"{"x":{"y":2}}"#, "abc")), Some("abc"));
         let put = |k: &str, v: &str| (k.to_string(), Bytes::from(v.to_string()));
-        let id_for = |old: Option<&[u8]>, puts: &[(String, Bytes)], seed: Option<&str>| id_for(old, puts, &mut Carried::default(), seed);
+        // (a new id here stands for `minted` at the format that mints: the kept ones are the ones under test)
+        let id_for = |old: Option<&[u8]>, puts: &[(String, Bytes)], seed: Option<&str>| {
+            kept_id(old, puts, &mut Carried::default(), seed).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
+        };
         let old = br#"{"object_id":"old","type":"s3"}"#;
         let alone = [put("sq/a", r#"{"type":"gcs"}"#)]; // (a core kind's entries: the catalog's own tests register no others)
         assert_eq!(id_for(Some(old), &alone, None), "old", "an ALTER or a replace keeps it");
@@ -6225,9 +6282,9 @@ pub(crate) mod tests {
         let fresh = id_for(None, &alone, None);
         assert!(fresh.len() == 32 && fresh != id_for(None, &alone, None), "else a new one each time");
         let (two, mut carried) = ([put("sq/a", r#"{"type":"gcs"}"#), put("sq/b", r#"{"type":"gcs"}"#)], Carried::default());
-        let first = super::id_for(Some(old), &two, &mut carried, None);
-        assert_eq!(first, "old");
-        assert_ne!(super::id_for(Some(old), &two, &mut carried, None), first, "no two entries of a write get one id");
+        let first = super::kept_id(Some(old), &two, &mut carried, None);
+        assert_eq!(first.as_deref(), Some("old"));
+        assert_ne!(super::kept_id(Some(old), &two, &mut carried, None), first, "no two entries of a write get one id");
     }
 
     /// A table entry is parsed once for its bytes: the same bytes (in the same buffer or another) give the

@@ -2043,12 +2043,18 @@ pub struct Prepared {
     /// Its text is another language's statement read as Pondra's (`on_parse`, `in_language`): a spot in it is no place in
     /// the client's (E1).
     translated: bool,
+    /// The context its portal's Describe and Execute run in: one inside its statement's (`Found::context`), made at its
+    /// Bind, which finds what the statement keeps and keeps the texts its values were written into, going with the portal
+    /// (a long prepared INSERT's: eight of them, held for the statement's life, were a statement's ~120 MB, audit 12-15
+    /// L7). A statement's own is its statement's.
+    context: Arc<crate::context::Context>,
 }
 
 #[derive(Default)]
 struct Found {
-    /// The statement's context (`context.rs`): each message on it (a Describe, a portal's, an Execute) reads its texts in
-    /// it, so a portal's bound text a Describe planned is not parsed again to run.
+    /// The statement's context (`context.rs`): its Describe reads its texts in it, and so does each portal's run for what is
+    /// the statement's whatever its values (its text, its types). A portal's own texts are kept in a context inside this
+    /// one (`Prepared::context`), so its bound text a Describe of it planned is not parsed again to run.
     context: Arc<crate::context::Context>,
     types: tokio::sync::OnceCell<Vec<Type>>, // ($1, $2…: `param_types`, the first time they are asked for)
     columns: std::sync::Mutex<Columns>,
@@ -2070,7 +2076,13 @@ enum Columns {
 }
 
 impl Prepared {
-    fn new(sql: String) -> Self { Prepared { sql, found: Default::default(), translated: false } }
+    fn new(sql: String) -> Self {
+        let found = Arc::<Found>::default();
+        Prepared { sql, context: found.context.clone(), found, translated: false }
+    }
+
+    /// It, as a portal Bind made of it runs it: in a context of its own, inside its statement's (`context`).
+    fn portal(&self) -> Self { Prepared { context: crate::context::Context::inside(&self.found.context), ..self.clone() } }
 
     /// The columns a Describe of the portal answers without planning, if kept.
     fn kept(&self, format: &Format) -> Option<Vec<FieldInfo>> {
@@ -2403,7 +2415,10 @@ impl ExtendedQueryHandler for Backend {
         let statement_name = message.statement_name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
         let portal_name = message.portal_name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
         match client.portal_store().get_statement(statement_name) {
-            Some(Entry::Value(statement)) => client.portal_store().put_portal(Arc::new(Portal::try_new(&message, statement)?)),
+            Some(Entry::Value(statement)) => {
+                let bound = StoredStatement::new(statement.id.clone(), statement.statement.portal(), statement.parameter_types.clone());
+                client.portal_store().put_portal(Arc::new(Portal::try_new(&message, Arc::new(bound))?))
+            }
             Some(Entry::Empty) if !message.parameters.is_empty() => {
                 let why = format!("bind message supplies {} parameters, but prepared statement {statement_name:?} requires 0", message.parameters.len());
                 return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".to_owned(), "08P01".to_owned(), why))));
@@ -2430,15 +2445,17 @@ impl ExtendedQueryHandler for Backend {
         // tree; a COPY's query and a read of Postgres's catalog read their literals in their text (`Copy::of`, `pg_said`'s
         // rewrite), so theirs are written into it first, `bound`)
         let written = portal.parameter_len() > 0 && reads_literals(&statement.sql);
-        let run = Box::pin(async {
-            let inferred = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await;
-            let values = values_of(portal, inferred)?;
-            // (parsed once, kept in its statement's context, where each Execute's run finds it; not a key lookup's or a
-            // write's, whose run reads no tree of it: `serve::point`'s plan is kept by its text, a write's values go in by
-            // place, `routines::bind_numbered`)
+        // (what is its statement's, whatever values it runs with, its statement's context keeps: its types, and its text
+        // parsed once, where each portal's run finds it; not a key lookup's or a write's, whose run reads no tree of it:
+        // `serve::point`'s plan is kept by its text, a write's values go in by place, `routines::bind_numbered`)
+        let inferred = crate::context::carried(statement.found.context.clone(), async {
             if !crate::statement::writes_rows(&statement.sql) && !self.pointed(&statement.sql).await {
                 let _ = crate::parsed::read(&statement.sql);
             }
+            crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await
+        });
+        let run = Box::pin(async {
+            let values = values_of(portal, inferred.await)?;
             match written {
                 false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,
                 true => self.told(client, &user, &bound(&statement.sql, &values), Values::new(), &portal.result_column_format, true).await,
@@ -2446,7 +2463,7 @@ impl ExtendedQueryHandler for Backend {
         });
         // (a spot is one in its Parse's text, the client's, unless another language's read made that text
         // (`Prepared::translated`) or its values were written into it: E1)
-        let out = crate::context::carried(statement.found.context.clone(), run).await.map_err(|e| match statement.translated || written {
+        let out = crate::context::carried(statement.context.clone(), run).await.map_err(|e| match statement.translated || written {
             true => positioned(e, |_| None),
             false => e,
         })?;
@@ -2502,7 +2519,7 @@ impl ExtendedQueryHandler for Backend {
             Err(e) => return self.noted(&statement.sql, Err(e)).await,
         };
         let described = Box::pin(async {
-            let values = values_of(portal, self.types(statement, false).await)?;
+            let values = values_of(portal, crate::context::carried(statement.found.context.clone(), self.types(statement, false)).await)?;
             // (a text that reads its literals has them written in first, as its Execute's has: `do_query`'s `written`)
             let written = reads_literals(&statement.sql);
             let (sent, values) = match written {
@@ -2515,7 +2532,7 @@ impl ExtendedQueryHandler for Backend {
             statement.keep(columns);
             Ok(DescribePortalResponse::new(fields))
         });
-        let out = crate::context::carried(statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await; // (as whoever signed in, as above)
+        let out = crate::context::carried(statement.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await; // (as whoever signed in, as above; in its portal's context)
         self.noted(&statement.sql, out).await
     }
 }
@@ -2613,79 +2630,49 @@ impl Backend {
     /// `written` is the statement as the client sent it, whose uuids and column names are the answer's, as
     /// `run` has them (a rewrite turns `current_user` into a literal, and the literal has no name of its own). `values`:
     /// a portal's Bind's (`values_of`), none for a Describe of the statement, whose plans read each `$i` as NULL. `spots`:
-    /// `written` is the client's own text, so a plan's error says where it stood in it (`spot_of`, E1).
+    /// `written` is the client's own text, so a plan's error says where it stood in it (`spot_of`, E1). What the door answers
+    /// by its wire comes first (SHOW, a session's command, COPY) and a key lookup's columns, unplanned; the rest is read as
+    /// `run` reads it (`statement::described_here`), and a query is planned here, with Postgres's catalog where it reads it.
     async fn describe(&self, sql: &str, written: &str, values: &Values, format: &Format, spots: bool) -> PgWireResult<(Vec<FieldInfo>, Columns)> {
+        use crate::statement::Described;
         let client = written;
         let sql = &self.placed(sql.to_string()).await?; // (the session's search path, as `run` has it)
         let written = self.placed(written.to_string()).await?;
-        // (a Bind's values written in by the tree (`bound`) only where a plan reads them: what answers by its words, a write
-        // with no RETURNING and a key lookup (whose plan is kept by its text, `serve::point`) are described unbound)
-        let given = |s: &str| if values.is_empty() { s.to_string() } else { bound(s, values) };
-        if let Some(cmd) = crate::cursors::of(sql) {
-            // FETCH's columns are its cursor's (which a DECLARE may change); DECLARE, MOVE and CLOSE send no rows.
-            let columns = crate::cursors::columns(&cmd.map_err(self.err())?).map_err(self.err())?;
-            return Ok((columns.map_or(vec![], |s| described(&s, format)), Columns::Each));
-        }
         if let Some((_, column)) = show_column(sql) {
             // A SHOW sends one row of one text column (`session_command`): Describe must say so, or pgjdbc and
             // prepared psycopg statements fail on a row with no column description.
             return Ok((vec![FieldInfo::new(column, None, None, Type::VARCHAR, FieldFormat::Text)], Columns::Each));
         }
-        if crate::returning::of(sql).is_some() {
-            // (its columns as `run` answers them: the same text, its macros and Postgres's forms written out)
-            let marks = crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written)
-            let given = given(sql);
-            let sql = crate::vars::bound(&given).map_err(self.err())?;
-            let sql = crate::routines::expand(&self.app.lake, &sql, &self.who().scope).await.map_err(self.err())?;
-            if let Some(r) = crate::returning::of(&pg_dialect(&self.app.lake, &sql, "")) {
-                let schema = crate::returning::columns(&self.app, &r, &self.who().scope).await.map_err(self.err())?;
-                let schema = crate::pg_types::typed(&schema, &marks);
+        if session_command(sql).is_some() || Copy::of(sql).is_some() {
+            return Ok((vec![], Columns::None)); // (a COPY's columns come with its data)
+        }
+        // (a key lookup's columns, unplanned, typed by its table: its plan is kept by its text, whatever values it is sent
+        // with (`serve::point`); not where a temporary table may stand for the lake's, as its run asks)
+        if !crate::temp::mentioned(sql) {
+            let point = crate::serve::point(&self.app.lake, sql, &self.who().scope).await.ok().flatten();
+            if let Some(schema) = point.and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))) {
                 return Ok((described(&schema, format), Columns::Kept { schema, given: false }));
             }
         }
-        if crate::with_writes::of(sql).is_some() {
-            // (a WITH that writes: its columns as `run` answers them, with each `$i` read as NULL, as a plain statement's are planned)
-            let marks = crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written)
-            let given = given(sql);
-            let sql = crate::vars::bound(&given).map_err(self.err())?;
-            let sql = crate::routines::expand(&self.app.lake, &sql, &self.who().scope).await.map_err(self.err())?;
-            let probe = nulled(&sql); // (each `$i` as NULL, as a plain statement's are planned)
-            if let Some(w) = crate::with_writes::of(&pg_dialect(&self.app.lake, &probe, "")) {
-                let w = w.map_err(self.err())?;
-                return Ok(match crate::with_writes::columns(&self.app, &w, &self.who().scope).await.map_err(self.err())? {
-                    Some(schema) => {
-                        let schema = crate::pg_types::typed(&schema, &marks);
-                        (described(&schema, format), Columns::Kept { schema, given: false })
-                    }
-                    None => (vec![], Columns::None), // (a write without RETURNING answers no columns)
-                });
-            }
-        }
-        let point = crate::serve::point(&self.app.lake, sql, &self.who().scope).await.ok().flatten().and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))); // (a key lookup's columns, unplanned, first)
-        if point.is_none() && (session_command(sql).is_some() || crate::text::control(sql).is_some() || crate::set::is(sql) || crate::rerun::refresh_of(sql).is_some() || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
-            return Ok((vec![], Columns::None)); // (a COPY's columns come with its data; a transaction's word sends none)
-        }
-        let marks = match point {
-            Some(_) => Default::default(),
-            None => crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await, // (its uuids, from the statement as written, as `run` has them)
+        // (a Bind's values written in by the tree (`bound`), or each `$i` as NULL: no plan reads a placeholder)
+        let probe = match values.is_empty() {
+            true => nulled(sql),
+            false => bound(sql, values),
         };
-        let raw = sql;
-        let given = if point.is_some() { sql.to_string() } else { given(sql) };
-        let bound = crate::vars::bound(&given).map_err(self.err())?; // (`$day`: the connection's variable)
-        let bound = crate::routines::expand(&self.app.lake, &bound, &self.who().scope).await.map_err(self.err())?; // (macros, DuckDB's forms: as `run` has them)
-        let sql: &str = &bound;
-        let schema = match point {
-            Some(s) => s,
-            None => {
-                let probe = nulled(sql);
-                let probe = crate::sys::planned(&probe).map_err(self.err())?;
-                let ctx = self.session(&probe, "").await?;
-                match planned_schema(&ctx, &probe).await {
-                    Ok(schema) => crate::pg_types::typed(&schema, &marks),
+        let schema = match crate::statement::described_here(&self.app, &probe, &self.who().scope).await.map_err(self.err())? {
+            // (FETCH's columns are its cursor's, which a DECLARE may change: asked each time)
+            Described::Cursor(columns) => return Ok((columns.map_or(vec![], |s| described(&s, format)), Columns::Each)),
+            Described::Count | Described::Nothing | Described::Runs => return Ok((vec![], Columns::None)), // (a transaction's word sends none)
+            Described::Said(schema) | Described::Rows(schema) => schema,
+            Described::Query(text) => {
+                let text = crate::sys::planned(&text).map_err(self.err())?;
+                let ctx = self.session(&text, "").await?;
+                match planned_schema(&ctx, &text).await {
+                    Ok(schema) => schema,
                     Err(e) => {
                         // (said where it stood in the client's text, as its run would say it: E1)
                         let at = match spots {
-                            true => self.spot_of(&e, client, raw).await,
+                            true => self.spot_of(&e, client, sql).await,
                             false => None,
                         };
                         return Err(positioned(self.err()(e), |_| at));
@@ -2693,6 +2680,8 @@ impl Backend {
                 }
             }
         };
+        let marks = crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written, as `run` has them)
+        let schema = crate::pg_types::typed(&schema, &marks);
         Ok((described(&schema, format), Columns::Kept { schema, given: false }))
     }
 }
@@ -2921,6 +2910,26 @@ fn trace() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A portal's texts, its values written into them, go with it: twenty Bind and Execute rounds of a long prepared INSERT,
+    /// each run in its portal's context, leave its statement's context holding its own text alone, which each portal's
+    /// run finds there (audit 12-15 L7: eight bound texts held for the statement's life).
+    #[tokio::test]
+    async fn a_portals_texts_go_with_it() {
+        let sql = "INSERT INTO t (a, s) VALUES ($1, $2)";
+        let statement = Prepared::new(sql.into());
+        crate::context::carried(statement.found.context.clone(), async { crate::parsed::read(sql).unwrap() }).await;
+        let own = statement.found.context.holds();
+        assert!(own >= sql.len(), "its own text, kept");
+        for i in 0..20 {
+            let portal = statement.portal();
+            let bound = format!("INSERT INTO t (a, s) VALUES ({i}, '{}')", "x".repeat(60_000)); // (under `parsed::SHORT`: kept wherever it is read)
+            let found = crate::context::carried(portal.context.clone(), async { (crate::context::already(sql).is_some(), crate::parsed::read(&bound).is_ok()) }).await;
+            assert_eq!(found, (true, true), "its statement's parse, found from its portal");
+            assert!(portal.context.holds() >= bound.len(), "its bound text, its portal's");
+        }
+        assert_eq!(statement.found.context.holds(), own, "its statement keeps its own text alone");
+    }
 
     /// A text that reads its literals (a COPY's query) gets each value by its place, written as the run writes one
     /// (`routines::written_in`): a negative bigint in parentheses, so `5 -$1` stays a subtraction (`5 --5` is a comment),
