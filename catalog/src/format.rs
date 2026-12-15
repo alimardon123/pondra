@@ -80,7 +80,9 @@ use std::time::Duration;
 /// while it answers COMMIT (`OWN_TXNS`, 12-14 audit H1).
 /// 31: a registered table's folder its DROP handed back (`ddl::RELEASED`), which a node from before would sweep as gone, its
 /// files another engine's (`RELEASED`).
-pub const FORMAT: u32 = 31;
+/// 32: each catalog entry's lasting id (`store::OBJECT_ID`), minted new only from it, which a node from before drops when it
+/// writes the entry again, so the next write would mint another and split its history and lineage (`OBJECT_IDS`).
+pub const FORMAT: u32 = 32;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -229,6 +231,12 @@ pub const OWN_TXNS: u32 = 30;
 /// `require`, at a drop's expiry (`tier::expire_with`), when one is handed back. (Main's FORMAT + 1 when it rides: renumbered with
 /// FORMAT and tools/upgrade_check.py if main moved first.)
 pub const RELEASED: u32 = 31;
+
+/// The format whose catalog entries carry a lasting id (`store::OBJECT_ID`), minted new only at this format: a node from before
+/// drops it when it writes the entry again, and the next write would mint another, splitting its history and lineage. A lake moves
+/// to it by itself once every node knows it (`by_itself`). (Main's FORMAT + 1 when it rides: renumbered with FORMAT and
+/// tools/upgrade_check.py if main moved first.)
+pub const OBJECT_IDS: u32 = 32;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -522,11 +530,12 @@ pub fn raise(lake: Arc<Lake>, members: Arc<dyn Members>) {
 /// before the lists).
 fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
 
-/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `TOLD` once they know it,
-/// `STAMPS` once they know that, else `BOUNDS` at most. The formats between move only by `require`, when something needs
-/// one, unless `STAMPS` or `TOLD` takes the lake past them: then every node knows them too.
+/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `OBJECT_IDS` once every node
+/// knows it, `TOLD` once they know that, `STAMPS` once they know that, else `BOUNDS` at most. The formats between move only by
+/// `require`, when something needs one, unless `STAMPS`, `TOLD` or `OBJECT_IDS` takes the lake past them: then every node knows them too.
 fn by_itself(ready: u32) -> u32 {
     match ready {
+        r if r >= OBJECT_IDS => OBJECT_IDS,
         r if r >= TOLD => TOLD,
         r if r >= STAMPS => STAMPS,
         r => r.min(BOUNDS),

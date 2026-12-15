@@ -4844,10 +4844,20 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal) -> Result
     let producers = crate::views::producers(job);
     let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(job)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     let mut tables: Vec<String> = view_tables(name, &view);
-    tables.insert(1 + usize::from(kept.is_some()), crate::sys::deleted(name)); // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
+    tables.insert(1 + usize::from(kept.is_some()), crate::sys::deleted(name));
+    // (the lasting ids a kept copy keeps for UNDROP: the view's entry's, and its table's, read below)
+    let mut ids: Vec<(String, String)> = vec![];
+    if keep {
+        if let Some(id) = lake.cat.get::<serde_json::Value>(&crate::views::view_key(name)).await?.as_ref().and_then(|v| v.get(crate::store::OBJECT_ID)).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            ids.push((crate::views::view_key(name), id.to_string()));
+        }
+    } // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
     let mut copies = vec![];
     for table in &tables {
         if let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? {
+            if keep && table.as_str() == name && !meta.object_id.is_empty() {
+                ids.push((table_key(table), meta.object_id.0.clone())); // (the view's own table: the first of `tables`)
+            }
             let published = Copies::of(lake, table, meta.folder(table), &meta.publish).await?; // (as `drop_table`'s)
             gone.extend(published.keys().chain([table_key(table)]));
             copies.push(published);
@@ -4860,7 +4870,7 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal) -> Result
     // (kept as the statement that makes it again: its rows are worked out from its sources, as they are when it comes back)
     if keep {
         let made = made_again(lake, shown, &view).await?;
-        unshared.extend(crate::undrop::aside_made(lake, "materialized view", shown, made).await?);
+        unshared.extend(crate::undrop::aside_made(lake, "materialized view", shown, made, ids).await?);
     }
     Ok(Some(ViewDropping { puts: unshared, gone, copies, producers, out: left_shares(j!({"view": shown, "dropped": true}), from), kind: keep.then_some("materialized view") }))
 }
