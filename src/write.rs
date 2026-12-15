@@ -834,6 +834,12 @@ pub fn unless(if_not_exists: bool, name: &str, kind: &str, d: crate::ddl::Ddl) -
 /// What Postgres's policies (`CREATE POLICY`, `ALTER TABLE … ROW LEVEL SECURITY`) are told: a filter on rows is a grant's.
 const ON_THE_GRANT: &str = "a filter on rows is kept on the grant here: GRANT SELECT ON t TO r WHERE …";
 
+/// A merge's text as `parse` printed it: never empty, as only the arms that carry it have it printed (`parse`'s `text`).
+fn printed(text: String) -> String {
+    debug_assert!(!text.is_empty(), "a merge's statement printed");
+    text
+}
+
 /// A write statement, or None for a query.
 pub fn parse(sql: &str) -> Option<Stmt> {
     use datafusion::sql::sqlparser::parser::Parser;
@@ -1016,7 +1022,14 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         [t] if t.joins.is_empty() => Ok(t.relation.clone()),
         _ => Err(Stmt::Refused("0A000", format!("{what} takes one table or subquery: join several in a subquery, (SELECT … FROM a JOIN b ON …) AS s"))),
     };
-    let text = parsed.to_string();
+    // (the statement's print, which only an upsert's change, an UPDATE … FROM's and a DELETE … USING's carry (`Merge::sql`, the
+    // leader's text), and RETURNING's refusal names: a plain INSERT's or UPDATE's isn't printed for nothing, its VALUES and all)
+    let text = match &parsed {
+        Statement::Insert(i) if i.returning.is_some() || i.or.is_some() || i.ignore || i.on.is_some() => parsed.to_string(),
+        Statement::Update(u) if u.returning.is_some() || u.from.is_some() => parsed.to_string(),
+        Statement::Delete(d) if d.returning.is_some() || d.using.is_some() => parsed.to_string(),
+        _ => String::new(),
+    };
     Some(match parsed {
         // A lake's tables keep their files in the lake: LOCATION and Hive's STORED AS were read and
         // dropped, and the table made in the lake as if they weren't there.
@@ -1031,6 +1044,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::Insert(ast::Insert { overwrite: true, .. }) => Stmt::Invalid("INSERT OVERWRITE: write BEGIN; DELETE FROM t; INSERT INTO t …; COMMIT (one commit), or CREATE OR REPLACE TABLE t AS …".into()),
         // (the doors that answer rows take RETURNING before they get here: `returning.rs`)
         Statement::Insert(ast::Insert { returning: Some(_), .. }) | Statement::Update(ast::Update { returning: Some(_), .. }) | Statement::Delete(ast::Delete { returning: Some(_), .. }) => {
+            debug_assert!(!text.is_empty(), "RETURNING's statement printed");
             Stmt::Invalid(format!("{} … RETURNING isn't supported here: send it to a node (Postgres, POST /sql, Flight SQL, MCP), or read the rows with a SELECT after it", first_word(&text).split_whitespace().next().unwrap_or("INSERT")))
         }
         // DuckDB's and SQLite's INSERT OR IGNORE and INSERT OR REPLACE, and MySQL's INSERT IGNORE:
@@ -1044,7 +1058,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 (other, None) => return Some(Stmt::Invalid(format!("INSERT {other}: Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …"))),
             };
             let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on: vec![], update, parsed: q };
-            Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, text)))
+            Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, printed(text))))
         }
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(q), columns, on: Some(on), .. }) => match on {
             ast::OnInsert::OnConflict(oc) => {
@@ -1061,7 +1075,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                     }).collect::<Option<Vec<_>>>()?, u.selection.map(|w| crate::text::print(&w)))),
                 };
                 let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on, update, parsed: q };
-                Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, text)))
+                Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, printed(text))))
             }
             _ => Stmt::Invalid("ON DUPLICATE KEY UPDATE is MySQL's: write INSERT … ON CONFLICT (…) DO UPDATE SET …, or MERGE".into()),
         },
@@ -1074,7 +1088,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             let (Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)), true) = (&u.from, u.table.joins.is_empty()) else { return None };
             let set = u.assignments.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
             match one(f, "UPDATE … FROM") {
-                Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&u.table.relation, &src, u.selection.as_ref(), &format!("UPDATE SET {set}"), false, text)?)),
+                Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&u.table.relation, &src, u.selection.as_ref(), &format!("UPDATE SET {set}"), false, printed(text))?)),
                 Err(e) => e,
             }
         }
@@ -1143,7 +1157,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             let (ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t)) = &d.from;
             match &d.using {
                 Some(using) => match one(using, "DELETE … USING") {
-                    Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&t.first()?.relation, &src, d.selection.as_ref(), "DELETE", true, text)?)),
+                    Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&t.first()?.relation, &src, d.selection.as_ref(), "DELETE", true, printed(text))?)),
                     Err(e) => e,
                 },
                 None => Stmt::Delete(relation(&t.first()?.relation)?, where_(&d.selection)),
@@ -3558,7 +3572,10 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         let (other, local) = crate::ddl::resolve(lake, &stmt.table()).await?;
         if let (None, Some(seq)) = (&other, &app.seq) {
             let _guard = app.lock.lock().await;
-            return Box::pin(crate::change::FILES.scope(files, crate::change::run(lake, seq, &sql, &job, &by.scope))).await;
+            // (a MERGE's own parse, an upsert's among them, handed on: its SQL is its print, which the change would parse back to
+            // it, printing it twice more. An UPDATE's or DELETE's SQL is written anew, `change_sql`: parsed there, as before)
+            let parsed = matches!(stmt, Stmt::Merge(_)).then_some(stmt);
+            return Box::pin(crate::change::FILES.scope(files, crate::change::run(lake, seq, &sql, parsed, &job, &by.scope))).await;
         }
         if let Some(o) = &other {
             unfiltered_there(&stmt, &crate::auth::catalog_name(&stmt.table()), true, true, &by.scope)?; // (its leader reads the rows it changes as the node does)
@@ -4072,7 +4089,7 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
         Request::Ddl(d, job) => ddl_here(lake, seq, lock, d, by, job.as_deref()).await,
         Request::Change(sql, job, sent) => {
             let _guard = lock.lock().await;
-            crate::query::SENT.scope(Arc::new(crate::change::unpack(&sent)?), crate::change::run(lake, seq, &sql, &job, &by.scope)).await
+            crate::query::SENT.scope(Arc::new(crate::change::unpack(&sent)?), crate::change::run(lake, seq, &sql, None, &job, &by.scope)).await
         }
         Request::Txn(c) => crate::txn::commit_here(lake, seq, lock, c).await, // (it takes the lock)
         Request::Iceberg(c) => {
@@ -4812,6 +4829,30 @@ mod section {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A merge's text (`Merge::sql`, its change's SQL for the leader) is its statement's whole print, as before `parse` printed
+    /// only for the statements that carry it: an upsert's spellings, UPDATE … FROM and DELETE … USING; and RETURNING's refusal
+    /// names its statement. Other statements' parses carry no print.
+    #[test]
+    fn a_merges_text_is_its_statements_print() {
+        let print = |sql: &str| crate::parsed::read(sql).expect("parses").remove(0).to_string();
+        for sql in [
+            "INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE t.v <> excluded.v",
+            "insert into T values (1,'a')  on conflict do nothing",
+            "INSERT OR REPLACE INTO t VALUES (1, 'a')",
+            "INSERT OR IGNORE INTO t (id, v) SELECT id, v FROM s",
+            "UPDATE t SET v = s.v FROM s WHERE t.id = s.id",
+            "UPDATE t SET v = s.v FROM (SELECT 1 AS id, 'x' AS v) AS s WHERE t.id = s.id",
+            "DELETE FROM t USING s WHERE t.id = s.id",
+        ] {
+            let Some(Stmt::Merge(m)) = parse(sql) else { panic!("a merge: {sql}") };
+            assert_eq!(m.sql, print(sql), "{sql}");
+        }
+        for (sql, word) in [("INSERT INTO t VALUES (1) RETURNING id", "INSERT"), ("UPDATE t SET v = 1 RETURNING id", "UPDATE"), ("DELETE FROM t RETURNING id", "DELETE")] {
+            let Some(Stmt::Invalid(e)) = parse(sql) else { panic!("refused: {sql}") };
+            assert!(e.starts_with(&format!("{word} … RETURNING")), "{e}");
+        }
+    }
 
     /// A log flush whose ack says its rows were checked against rules the table has no longer is 40001, so the writer runs it again.
     #[test]
