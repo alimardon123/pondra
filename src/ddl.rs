@@ -2086,7 +2086,9 @@ pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: b
     if kept || meta.kept_by().is_some() {
         let mut at_ms = crate::log::now_ms();
         // (a name set aside twice in one millisecond, a replace and then a drop: the second takes the next, else its put
-        // would take the first's key, and that copy would be gone with nothing said)
+        // would take the first's key, and that copy would be gone with nothing said. Every writer of `dt/` holds the lake's
+        // lock from here to its commit, so no other takes the key between; one write sets a name aside once: a transaction's
+        // drops are each a live table of its own name, `txn::write_changes`)
         while lake.cat.get_raw(&format!("dt/{name}/{at_ms:020}")).await?.is_some() {
             at_ms += 1;
         }
