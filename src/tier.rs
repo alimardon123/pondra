@@ -1598,6 +1598,8 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
         // tell in use: it goes whole here, before this round's commit deletes the entry, which until then keeps the folder from
         // a new table (`ddl::free_folder`). UNDROP no longer takes a drop past its time (`ddl::undrop`). A folder that fails to go
         // keeps its entry, and is tried again next round.
+        // (a drop that stays keeps its entry to a later round; its whole-table rules' totals, `rules::whole::tables_of`, still go with
+        // this round's deletes, which is harmless: no UNDROP takes a drop past its time)
         let mut stays: Vec<String> = vec![];
         // (`used` names live tables' own folders and kept drops': a clone reading the folder doesn't keep it from going back, which keeps
         // its files, and a register is refused while the clone lists it (`Use::Shares`). No plain table takes a registered one's folder
@@ -1612,12 +1614,14 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
                     Some(at) => at,
                     None => *at_released.insert(matches!(crate::format::reached(lake, crate::format::RELEASED).await, Ok(true))),
                 };
+                let name = crate::ddl::aside_name(k).unwrap_or_default().to_string();
                 if !at {
+                    // (said each round it waits, so a drop that doesn't expire says why: 12-15 L3)
+                    eprintln!("expiry: {name}'s drop keeps its folder data/{f} until every node knows the lake's format {} (a node of a release before it runs, or the leader hasn't looked yet)", crate::format::RELEASED);
                     stays.push(k.clone());
                     used.insert(f.clone());
                     continue;
                 }
-                let name = crate::ddl::aside_name(k).unwrap_or_default().to_string();
                 handed.insert(crate::ddl::released_key(&f), crate::store::json(&crate::ddl::Released { name, at_ms: now }));
             }
         }
