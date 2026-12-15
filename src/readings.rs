@@ -143,7 +143,8 @@ impl Readings {
     fn heard_at(&self, from: &str, at: u64, when: Instant) { self.theirs.lock().unwrap().insert(from.to_string(), (when, at)); }
 }
 
-/// A client's statement begins on `lake` (`audit::statement`, a COPY's `audit::Held`): held while it runs, so its node is
+/// A client's statement begins on `lake` (`audit::statement`, a COPY's `audit::Held`; a procedure's, each of its statements:
+/// `audit::Call`): held while it runs, so its node is
 /// busy while it is (`cluster::Cluster::yields`), whether or not it reads a file (a long write too), and the files let go of
 /// meanwhile stay till it ends. None where the lake keeps no readings.
 pub fn running(lake: &Lake) -> Reading { lake.state::<Readings>().map_or_else(|_| Reading::none(), |r| r.begin()) }

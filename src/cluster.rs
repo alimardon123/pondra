@@ -44,7 +44,8 @@ const THERE: Duration = Duration::from_secs(60); // how long past its lease a le
 pub const CUT_OFF_HEADER: &str = "x-pondra-cut-off"; // (a heartbeat's answer from a leader cut off)
 /// A statement that has run this long makes its node busy: about to claim the next term, it first waits `YIELD` for
 /// another member to claim it (`yields`). Every client's statement counts from its start, a write that reads no file too
-/// (`readings::running`, held by `audit::statement`), and every statement reading the lake (its reading, begun in
+/// (`readings::running`, held by `audit::statement`; a procedure's or a script's statements each count from theirs,
+/// `audit::Call`), and every statement reading the lake (its reading, begun in
 /// `query::session_for`), a background job's too (a task's shard, a view's rerun): a failover can come `YIELD` later while
 /// every member runs one, which a job's rerun doesn't need, but one count keeps one rule.
 const BUSY: Duration = Duration::from_secs(1);
