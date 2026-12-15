@@ -355,8 +355,13 @@ pub fn named(format: &str) -> Option<&'static TableFormat> {
 }
 
 /// The table formats, as a refusal lists them: `delta, iceberg`.
-pub fn names() -> String {
-    let mut n: Vec<&str> = crate::registry::get().find::<TableFormats>().map(|t| t.0.iter().map(|f| f.name).collect()).unwrap_or_default();
+pub fn names() -> String { listed(|_| true) }
+
+/// The table formats this build writes, as a refusal lists them.
+pub fn writers() -> String { listed(|f| f.write.is_some()) }
+
+fn listed(keep: impl Fn(&TableFormat) -> bool) -> String {
+    let mut n: Vec<&str> = crate::registry::get().find::<TableFormats>().map(|t| t.0.iter().filter(|f| keep(f)).map(|f| f.name).collect()).unwrap_or_default();
     n.sort_unstable();
     n.join(", ")
 }
@@ -484,7 +489,7 @@ fn read_pointer<'a>(lake: &'a Lake, name: &'a str, meta: &'a Arc<TableMeta>, poi
         }
         let folder = own_folder(name, meta, pointer)?;
         let Some(fmt) = named(format) else {
-            return Err(crate::codes::coded("0A000", format!("this build reads no {format} table: use the standard pondra program, which reads Iceberg tables")));
+            return Err(crate::codes::coded("0A000", format!("this build reads no {format} table: {}", crate::codes::IN_THE_STANDARD_BUILD)));
         };
         let at = lake.full(pointer);
         let kept = lake.state::<Current>().ok().filter(|_| past.is_none()); // (a past read neither takes nor leaves a file's current snapshot, I9f)

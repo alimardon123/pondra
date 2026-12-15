@@ -30,9 +30,13 @@ pub async fn insert(lake: &Lake, table: &str, name: &str, names: Option<Vec<Stri
     (write_of(&spec.format)?.rows)(lake, &spec, rows, job, false, scope).await
 }
 
-/// The writer of a format's tables (its part's), or why this build has none.
+/// The writer of a format's tables (its part's), or why this build has none: its part left out of this build, or a format
+/// Pondra only reads (the formats it writes named from the registry).
 fn write_of(format: &str) -> Result<&'static crate::table_formats::Write> {
-    crate::table_formats::named(format).and_then(|f| f.write).ok_or_else(|| crate::codes::coded("0A000", format!("this build writes no {format} table: the standard pondra program writes Delta and Iceberg tables; use it, or USING delta or iceberg")))
+    let Some(f) = crate::table_formats::named(format) else {
+        return Err(crate::codes::coded("0A000", format!("this build writes no {format} table: {}", crate::codes::IN_THE_STANDARD_BUILD)));
+    };
+    f.write.ok_or_else(|| crate::codes::coded("0A000", format!("Pondra reads {format} tables and writes none: write to a table of {}", crate::table_formats::writers())))
 }
 
 /// The rows a write here takes: a query planned already (COPY … TO's), or an INSERT's, planned once its writer has read the

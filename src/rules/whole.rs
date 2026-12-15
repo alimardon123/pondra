@@ -118,7 +118,7 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
             ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. } => Some(crate::codes::coded("0A000", "cannot use subquery in a rule (a rule reading another table comes with step 9 Q1c)")),
             ast::Expr::Function(f) if f.over.is_some() => Some(crate::codes::coded("42P20", "window functions are not allowed in a rule")),
             ast::Expr::Function(f) if is_aggregate(f) && matches!(&f.args, ast::FunctionArguments::List(l) if l.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct)) => {
-                Some(crate::codes::coded("0A000", format!("{}(DISTINCT …) needs every row, not a running total: leave DISTINCT out, as {} are kept", lower(&f.name), ChangeRules::get().totals())))
+                Some(crate::codes::coded("0A000", format!("{}(DISTINCT …) needs every row, not a running total ({} are kept): for no repeats, declare UNIQUE (…); to check the distinct values, give a view that groups by them its own EXPECT", lower(&f.name), ChangeRules::get().totals())))
             }
             ast::Expr::Function(f) if is_aggregate(f) && !kept(&lower(&f.name)) => {
                 Some(crate::codes::coded("0A000", format!("{}() isn't kept as a rule's running total: write one of {} instead", lower(&f.name), ChangeRules::get().totals())))
