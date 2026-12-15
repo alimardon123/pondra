@@ -2613,79 +2613,49 @@ impl Backend {
     /// `written` is the statement as the client sent it, whose uuids and column names are the answer's, as
     /// `run` has them (a rewrite turns `current_user` into a literal, and the literal has no name of its own). `values`:
     /// a portal's Bind's (`values_of`), none for a Describe of the statement, whose plans read each `$i` as NULL. `spots`:
-    /// `written` is the client's own text, so a plan's error says where it stood in it (`spot_of`, E1).
+    /// `written` is the client's own text, so a plan's error says where it stood in it (`spot_of`, E1). What the door answers
+    /// by its wire comes first (SHOW, a session's command, COPY) and a key lookup's columns, unplanned; the rest is read as
+    /// `run` reads it (`statement::described_here`), and a query is planned here, with Postgres's catalog where it reads it.
     async fn describe(&self, sql: &str, written: &str, values: &Values, format: &Format, spots: bool) -> PgWireResult<(Vec<FieldInfo>, Columns)> {
+        use crate::statement::Described;
         let client = written;
         let sql = &self.placed(sql.to_string()).await?; // (the session's search path, as `run` has it)
         let written = self.placed(written.to_string()).await?;
-        // (a Bind's values written in by the tree (`bound`) only where a plan reads them: what answers by its words, a write
-        // with no RETURNING and a key lookup (whose plan is kept by its text, `serve::point`) are described unbound)
-        let given = |s: &str| if values.is_empty() { s.to_string() } else { bound(s, values) };
-        if let Some(cmd) = crate::cursors::of(sql) {
-            // FETCH's columns are its cursor's (which a DECLARE may change); DECLARE, MOVE and CLOSE send no rows.
-            let columns = crate::cursors::columns(&cmd.map_err(self.err())?).map_err(self.err())?;
-            return Ok((columns.map_or(vec![], |s| described(&s, format)), Columns::Each));
-        }
         if let Some((_, column)) = show_column(sql) {
             // A SHOW sends one row of one text column (`session_command`): Describe must say so, or pgjdbc and
             // prepared psycopg statements fail on a row with no column description.
             return Ok((vec![FieldInfo::new(column, None, None, Type::VARCHAR, FieldFormat::Text)], Columns::Each));
         }
-        if crate::returning::of(sql).is_some() {
-            // (its columns as `run` answers them: the same text, its macros and Postgres's forms written out)
-            let marks = crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written)
-            let given = given(sql);
-            let sql = crate::vars::bound(&given).map_err(self.err())?;
-            let sql = crate::routines::expand(&self.app.lake, &sql, &self.who().scope).await.map_err(self.err())?;
-            if let Some(r) = crate::returning::of(&pg_dialect(&self.app.lake, &sql, "")) {
-                let schema = crate::returning::columns(&self.app, &r, &self.who().scope).await.map_err(self.err())?;
-                let schema = crate::pg_types::typed(&schema, &marks);
+        if session_command(sql).is_some() || Copy::of(sql).is_some() {
+            return Ok((vec![], Columns::None)); // (a COPY's columns come with its data)
+        }
+        // (a key lookup's columns, unplanned, typed by its table: its plan is kept by its text, whatever values it is sent
+        // with (`serve::point`); not where a temporary table may stand for the lake's, as its run asks)
+        if !crate::temp::mentioned(sql) {
+            let point = crate::serve::point(&self.app.lake, sql, &self.who().scope).await.ok().flatten();
+            if let Some(schema) = point.and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))) {
                 return Ok((described(&schema, format), Columns::Kept { schema, given: false }));
             }
         }
-        if crate::with_writes::of(sql).is_some() {
-            // (a WITH that writes: its columns as `run` answers them, with each `$i` read as NULL, as a plain statement's are planned)
-            let marks = crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written)
-            let given = given(sql);
-            let sql = crate::vars::bound(&given).map_err(self.err())?;
-            let sql = crate::routines::expand(&self.app.lake, &sql, &self.who().scope).await.map_err(self.err())?;
-            let probe = nulled(&sql); // (each `$i` as NULL, as a plain statement's are planned)
-            if let Some(w) = crate::with_writes::of(&pg_dialect(&self.app.lake, &probe, "")) {
-                let w = w.map_err(self.err())?;
-                return Ok(match crate::with_writes::columns(&self.app, &w, &self.who().scope).await.map_err(self.err())? {
-                    Some(schema) => {
-                        let schema = crate::pg_types::typed(&schema, &marks);
-                        (described(&schema, format), Columns::Kept { schema, given: false })
-                    }
-                    None => (vec![], Columns::None), // (a write without RETURNING answers no columns)
-                });
-            }
-        }
-        let point = crate::serve::point(&self.app.lake, sql, &self.who().scope).await.ok().flatten().and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))); // (a key lookup's columns, unplanned, first)
-        if point.is_none() && (session_command(sql).is_some() || crate::text::control(sql).is_some() || crate::set::is(sql) || crate::rerun::refresh_of(sql).is_some() || crate::vars::change(sql).is_some() || crate::write::parse(sql).is_some() || Copy::of(sql).is_some() || crate::script::is(sql)) {
-            return Ok((vec![], Columns::None)); // (a COPY's columns come with its data; a transaction's word sends none)
-        }
-        let marks = match point {
-            Some(_) => Default::default(),
-            None => crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await, // (its uuids, from the statement as written, as `run` has them)
+        // (a Bind's values written in by the tree (`bound`), or each `$i` as NULL: no plan reads a placeholder)
+        let probe = match values.is_empty() {
+            true => nulled(sql),
+            false => bound(sql, values),
         };
-        let raw = sql;
-        let given = if point.is_some() { sql.to_string() } else { given(sql) };
-        let bound = crate::vars::bound(&given).map_err(self.err())?; // (`$day`: the connection's variable)
-        let bound = crate::routines::expand(&self.app.lake, &bound, &self.who().scope).await.map_err(self.err())?; // (macros, DuckDB's forms: as `run` has them)
-        let sql: &str = &bound;
-        let schema = match point {
-            Some(s) => s,
-            None => {
-                let probe = nulled(sql);
-                let probe = crate::sys::planned(&probe).map_err(self.err())?;
-                let ctx = self.session(&probe, "").await?;
-                match planned_schema(&ctx, &probe).await {
-                    Ok(schema) => crate::pg_types::typed(&schema, &marks),
+        let schema = match crate::statement::described_here(&self.app, &probe, &self.who().scope).await.map_err(self.err())? {
+            // (FETCH's columns are its cursor's, which a DECLARE may change: asked each time)
+            Described::Cursor(columns) => return Ok((columns.map_or(vec![], |s| described(&s, format)), Columns::Each)),
+            Described::Count | Described::Nothing | Described::Runs => return Ok((vec![], Columns::None)), // (a transaction's word sends none)
+            Described::Said(schema) | Described::Rows(schema) => schema,
+            Described::Query(text) => {
+                let text = crate::sys::planned(&text).map_err(self.err())?;
+                let ctx = self.session(&text, "").await?;
+                match planned_schema(&ctx, &text).await {
+                    Ok(schema) => schema,
                     Err(e) => {
                         // (said where it stood in the client's text, as its run would say it: E1)
                         let at = match spots {
-                            true => self.spot_of(&e, client, raw).await,
+                            true => self.spot_of(&e, client, sql).await,
                             false => None,
                         };
                         return Err(positioned(self.err()(e), |_| at));
@@ -2693,6 +2663,8 @@ impl Backend {
                 }
             }
         };
+        let marks = crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written, as `run` has them)
+        let schema = crate::pg_types::typed(&schema, &marks);
         Ok((described(&schema, format), Columns::Kept { schema, given: false }))
     }
 }
