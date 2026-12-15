@@ -402,6 +402,20 @@ GENERATED |= {
         lambda r: (r["source"], ", ".join(code_span(n) for n in r["names"].split("; "))),
     ),
 }
+# The reference page's settings tables, written from `pondra.settings` by each setting's topic (base/src/settings.rs's `Topic`),
+# by name; each section's prose stays hand-written.
+ENV_PAGE = os.path.join(DOCS, "reference", "environment.mdx")
+
+
+def settings_table(word, head=("Variable", "Default", "Meaning")):
+    """A settings table: the variables of topic `word`, with what each shows as its default and what it is."""
+    cells = (lambda r: (code_span(r["variable"]), default_cell(r["shown_default"]), prose(r["about"]))) if len(head) == 3 \
+        else (lambda r: (code_span(r["variable"]), prose(r["about"])))
+    return (ENV_PAGE, f"SELECT variable, shown_default, about FROM pondra.settings WHERE topic = '{word}' AND variable IS NOT NULL ORDER BY variable", head, cells)
+
+
+GENERATED |= {f"settings:{w}": settings_table(w) for w in ["access", "projects", "finding", "memory", "spread", "stopping", "housekeeping", "python", "ai", "sharing", "debugging"]}
+GENERATED["settings:set_by_pondra"] = settings_table("set_by_pondra", ("Variable", "Meaning"))
 SITE = "https://alimardon123.github.io"
 SKILL_HEAD = """---
 name: pondra
@@ -464,8 +478,19 @@ def code_span(text):
 
 
 def prose(text):
-    """`text` as plain words in a table's cell: what MDX or a table would read as its own (`|`, `{`, `<`) escaped."""
-    return text.replace("|", "\\|").replace("{", "\\{").replace("<", "&lt;")
+    """`text` as plain words in a table's cell: what MDX or a table would read as its own (`|`, `{`, `<`) escaped; a code
+    span's text (in backticks) is code, so only its `|` is escaped."""
+    return "".join(p.replace("|", "\\|") if p.startswith("`") else p.replace("|", "\\|").replace("{", "\\{").replace("<", "&lt;")
+                   for p in re.split(r"(`[^`]*`)", text))
+
+
+def default_cell(value):
+    """A setting's default in its table: none, a value as a code span, or a sentence (a space in it) as prose."""
+    if value == "none":
+        return "none"
+    if re.fullmatch(r"`[^`]*`", value):
+        value = value[1:-1]
+    return prose(value) if " " in value else code_span(value)
 
 
 def generated_table(rows, head, cells):
