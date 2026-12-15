@@ -12,7 +12,9 @@
 //!   `how` = `file`, the file's path the target and a measure in `source_column` (A3).
 //!
 //! A row is shown where its asker may see both ends, as `pondra.depends` shows them; the history's are the asker's own
-//! statements, or every user's for a superuser, as `pondra.history` shows them.
+//! statements, or every user's for a superuser, as `pondra.history` shows them. Each end carries its lasting id
+//! (`source_id`, `target_id`: `store::ObjectId`, as `pondra.objects` shows it), the history's as it kept it, so an edge follows
+//! its object through a rename (governance seam 3, step 12).
 use crate::rights::{Object, Scope};
 use crate::store::Lake;
 use anyhow::Result;
@@ -39,6 +41,8 @@ struct Edge {
     at: Option<i64>,
     statements: Option<i64>,
     version: Option<i64>,
+    source_id: Option<String>,
+    target_id: Option<String>,
 }
 
 /// `pondra.lineage`'s columns, in order.
@@ -47,7 +51,7 @@ fn schema() -> Arc<Schema> {
     let int = |n: &str| Field::new(n, DataType::Int64, true);
     Arc::new(Schema::new(vec![
         text("source"), text("source_kind"), text("source_column"), text("target"), text("target_kind"), text("target_column"), Field::new("how", DataType::Utf8, false), text("who"),
-        Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true), int("statements"), int("version"),
+        Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true), int("statements"), int("version"), text("source_id"), text("target_id"),
     ]))
 }
 
@@ -61,6 +65,7 @@ pub(crate) async fn table(lake: &Lake, ctx: &datafusion::prelude::SessionContext
     if let Some(history) = history {
         rows.extend(Box::pin(history_edges(lake, ctx, history, scope)).await?);
     }
+    Box::pin(identified(lake, &mut rows)).await?;
     let text = |f: &dyn Fn(&Edge) -> Option<&str>| Arc::new(rows.iter().map(f).collect::<StringArray>()) as ArrayRef;
     let int = |f: &dyn Fn(&Edge) -> Option<i64>| Arc::new(rows.iter().map(f).collect::<Int64Array>()) as ArrayRef;
     let columns = vec![
@@ -75,6 +80,8 @@ pub(crate) async fn table(lake: &Lake, ctx: &datafusion::prelude::SessionContext
         Arc::new(rows.iter().map(|e| e.at).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef,
         int(&|e| e.statements),
         int(&|e| e.version),
+        text(&|e| e.source_id.as_deref()),
+        text(&|e| e.target_id.as_deref()),
     ];
     let batch = RecordBatch::try_new(schema(), columns)?;
     Ok(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?))
@@ -161,30 +168,49 @@ async fn file_edges(lake: &Lake, scope: &Scope) -> Result<Vec<Edge>> {
 /// The history's edges: each statement that ended well, read an object and wrote a table, an edge per object read and table
 /// written and user (a table a statement both reads and writes, an UPDATE's, is no edge; nor is a name this lake has no object
 /// of: a table function's, a dropped table's), with the last time, how many statements and the version the last one read at.
-/// Both ends as `scope` sees them (`ddl::seen_by`).
+/// Both ends as `scope` sees them (`ddl::seen_by`). An end is the object its row's id names (`read_ids`, `write_ids`), under
+/// the name it has now: one renamed since is one end with every statement, and one dropped is none. A row from before ids
+/// keeps its names, as it did.
 async fn history_edges(lake: &Lake, ctx: &datafusion::prelude::SessionContext, history: Arc<dyn TableProvider>, scope: &Scope) -> Result<Vec<Edge>> {
     use datafusion::functions_aggregate::expr_fn::{count, max};
-    use datafusion::prelude::{col, lit};
+    use datafusion::prelude::{col, lit, when};
+    // (a lake's history from before ids, its columns not grown yet: none, as a row from before has)
+    let id_list = |n: &str| match history.schema().column_with_name(n) {
+        Some(_) => col(n),
+        None => datafusion::prelude::cast(lit(datafusion::common::ScalarValue::Null), DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))).alias(n),
+    };
+    let ids = [id_list("read_ids"), id_list("write_ids")];
     let df = ctx
         .read_table(history)?
         .filter(col("outcome").eq(lit("ok")))?
-        .select(vec![col("user"), col("at"), col("version"), col("reads"), col("writes")])?
-        .unnest_columns(&["writes"])?
-        .unnest_columns(&["reads"])?
+        .select([vec![col("user"), col("at"), col("version"), col("reads"), col("writes")], ids.to_vec()].concat())?
+        .unnest_columns(&["writes", "write_ids"])? // (each name beside its id, place by place: a row from before ids has none)
+        .unnest_columns(&["reads", "read_ids"])?
         .filter(col("reads").is_not_null().and(col("writes").is_not_null()).and(col("reads").not_eq(col("writes"))))?
-        .aggregate(vec![col("reads"), col("writes"), col("user")], vec![max(col("at")).alias("at"), count(lit(1)).alias("statements"), max(col("version")).alias("version")])?;
+        .filter(col("read_ids").is_null().or(col("write_ids").is_null()).or(col("read_ids").not_eq(col("write_ids"))))?
+        // (one object's statements together, whatever it was called when each ran: by its id where the row has one, else by
+        // the name, as before ids)
+        .aggregate(
+            vec![col("read_ids"), when(col("read_ids").is_null(), col("reads")).end()?.alias("read_name"), col("write_ids"), when(col("write_ids").is_null(), col("writes")).end()?.alias("write_name"), col("user")],
+            vec![max(col("reads")).alias("reads"), max(col("writes")).alias("writes"), max(col("at")).alias("at"), count(lit(1)).alias("statements"), max(col("version")).alias("version")],
+        )?;
     let mut out = vec![];
     let mut kinds = std::collections::HashMap::new(); // (a name in many edges: looked up once)
+    let mut names = Names::default();
     for b in df.collect().await? {
         // (each column as the types below, whatever the plan made of it: a Utf8View after an unnest)
         let column = |n: &str, t: &DataType| -> Result<ArrayRef> { Ok(datafusion::arrow::compute::cast(b.column_by_name(n).ok_or_else(|| anyhow::anyhow!("no column {n}"))?, t)?) };
         let text = |n: &str| -> Result<StringArray> { Ok(column(n, &DataType::Utf8)?.as_string::<i32>().clone()) };
         let int = |n: &str| -> Result<Int64Array> { Ok(column(n, &DataType::Int64)?.as_primitive::<datafusion::arrow::datatypes::Int64Type>().clone()) };
         let (reads, writes, user) = (text("reads")?, text("writes")?, text("user")?);
+        let (read_ids, write_ids) = (text("read_ids")?, text("write_ids")?);
         let at = column("at", &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())))?.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>().clone();
         let (statements, version) = (int("statements")?, int("version")?);
         for i in 0..b.num_rows() {
-            let (read, written) = (reads.value(i).to_string(), writes.value(i).to_string());
+            let id = |ids: &StringArray| (!ids.is_null(i)).then(|| ids.value(i).to_string());
+            let (read_id, write_id) = (id(&read_ids), id(&write_ids));
+            // (an end with an id: the object's name now, None where it is gone; one without: its name as the row has it)
+            let (Some(read), Some(written)) = (names.now(lake, read_id.as_deref(), reads.value(i)).await?, names.now(lake, write_id.as_deref(), writes.value(i)).await?) else { continue };
             let source_kind = kind_of(lake, &mut kinds, &read).await?;
             let target_kind = kind_of(lake, &mut kinds, &written).await?;
             // (a name this lake has no object of, a table function's (`range`) or a dropped table's, is no end; another lake's is)
@@ -202,12 +228,85 @@ async fn history_edges(lake: &Lake, ctx: &datafusion::prelude::SessionContext, h
                 at: (!at.is_null(i)).then(|| at.value(i)),
                 statements: Some(statements.value(i)),
                 version: (!version.is_null(i)).then(|| version.value(i)),
+                source_id: read_id,
+                target_id: write_id,
                 ..Edge::default()
             });
         }
     }
+    // (two rows of one edge: one from before ids, one after, named alike now: kept apart, as each was kept)
     out.sort_by(|a, b| (&a.source, &a.target, &a.who).cmp(&(&b.source, &b.target, &b.who)));
     Ok(out)
+}
+
+/// The names objects have now, by their lasting ids (`history::id_now`'s: a table's, a view's, a table function's), read from
+/// the catalog only when a row's last name for an id is no longer its (`now`), and each (id, name) asked once (`asked`).
+#[derive(Default)]
+struct Names {
+    every: Option<std::collections::HashMap<String, String>>,
+    asked: std::collections::HashMap<(String, String), Option<String>>,
+}
+
+impl Names {
+    /// The name the object `id` has now, `named` its last name in the history: None if it is gone. No id: `named`.
+    async fn now(&mut self, lake: &Lake, id: Option<&str>, named: &str) -> Result<Option<String>> {
+        let Some(id) = id else { return Ok(Some(named.to_string())) };
+        let key = (id.to_string(), named.to_string());
+        if let Some(found) = self.asked.get(&key) {
+            return Ok(found.clone());
+        }
+        let found = self.looked_up(lake, id, named).await?;
+        self.asked.insert(key, found.clone());
+        Ok(found)
+    }
+
+    /// `now`'s answer, from the catalog: the entry of the name, else every entry's id once.
+    async fn looked_up(&mut self, lake: &Lake, id: &str, named: &str) -> Result<Option<String>> {
+        if crate::history::id_now(lake, named).await?.as_deref() == Some(id) {
+            return Ok(Some(named.to_string()));
+        }
+        if self.every.is_none() {
+            let mut every = std::collections::HashMap::new();
+            for (prefix, end) in [("t/", "t0"), ("q/", "q0"), ("r/", "r0")] {
+                for (key, raw) in lake.cat.scan_raw(prefix, end).await? {
+                    if let Some(id) = crate::store::carried_id(&raw) {
+                        every.entry(id.to_string()).or_insert_with(|| key[prefix.len()..].to_string()); // (a materialized view's: its table's, first)
+                    }
+                }
+            }
+            self.every = Some(every);
+        }
+        Ok(self.every.as_ref().and_then(|e| e.get(id)).cloned())
+    }
+}
+
+/// Each end's lasting id (`store::ObjectId`), where an edge has none yet (the catalog's, the measures', the files'): the one
+/// its entry has now, a materialized view's its table's, as the history keeps them. None for an end that is no object here.
+async fn identified(lake: &Lake, rows: &mut [Edge]) -> Result<()> {
+    let mut ids: std::collections::HashMap<(&'static str, String), Option<String>> = std::collections::HashMap::new();
+    for e in rows.iter_mut() {
+        for (name, kind, id) in [(&e.source, e.source_kind, &mut e.source_id), (&e.target, e.target_kind, &mut e.target_id)] {
+            let prefix = match kind {
+                Some("materialized view") => "t/",
+                Some(k) => match crate::kinds::kind(k) {
+                    Some(k) => k.prefix,
+                    None => continue, // (a file: no kind's entry)
+                },
+                None => continue,
+            };
+            if id.is_some() {
+                continue;
+            }
+            let Some(local) = crate::ddl::local(lake, name) else { continue }; // (another lake's)
+            let key = (prefix, local);
+            if !ids.contains_key(&key) {
+                let found = lake.cat.get_raw(&format!("{}{}", key.0, key.1)).await?.and_then(|raw| crate::store::carried_id(&raw).map(str::to_string));
+                ids.insert(key.clone(), found);
+            }
+            *id = ids[&key].clone();
+        }
+    }
+    Ok(())
 }
 
 /// What `name` is in this lake (`ddl::relation_kind`), looked up once a statement (`kinds`).

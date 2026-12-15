@@ -555,6 +555,7 @@ impl Writer {
     /// The same, for a caller that has read the table's entry itself (Kafka once for a topic's partitions, SQL's statement).
     pub fn with(app: &App, who: Option<Principal>, table: &str, meta: Arc<TableMeta>, rules: Arc<crate::rules::Table>, how: How, ask: Ask) -> Result<Writer, Refused> {
         ask.asked(who.as_ref(), &crate::auth::catalog_name(table), Some(&meta), false).map_err(Refused::Rights)?;
+        crate::history::resolved(table, &meta.object_id.0); // (the table it writes, as its statement's history keeps it: `write_ids`)
         Ok(Writer { app: app.clone(), who, table: table.to_string(), there: None, meta, rules, how, ask })
     }
 
