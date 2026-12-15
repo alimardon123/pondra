@@ -451,10 +451,11 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     let calls = std::cell::OnceCell::new();
     let mut casts: Option<CastAses> = None;
     let mut a_type = |c: &regex::Captures| c.get(0).is_some_and(|m| m.as_str().starts_with("::") || (*calls.get_or_init(|| CAST_CALL.is_match(sql)) && casts.get_or_insert_with(|| CastAses::of(sql)).as_at(m.start())));
-    // (a name after `::` or AS in the shape, before each is read in the text, where an AS's place tells a cast's from an alias)
+    // (an ASCII text with no `::`, cast or enum function names none: the captures are skipped, `may_name_a_type`)
     if first_looks && sql.is_ascii() && !may_name_a_type(sql) {
         return false;
     }
+    // (a name after `::` or AS in the shape, before each is read in the text, where an AS's place tells a cast's from an alias)
     NAMED.is_match(code) && NAMED.captures_iter(sql).any(|c| match (c.get(1), c.get(2)) {
         (None, _) => true, // (enum_range(…), pg_typeof(…))
         (Some(_), Some(_)) => a_type(&c),
