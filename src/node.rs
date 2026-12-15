@@ -11816,6 +11816,29 @@ mod tests {
         meta.fed.values().flatten().cloned().collect()
     }
 
+    /// A keyed temporary table's `_deleted` (`TableMeta::marker`) is left out of what its reads show, as a lake table's is
+    /// (`query::named`), and read where a statement names it; an append table's columns are as they were (12-15, L3's
+    /// finding over the Postgres door: `SELECT *` gave an extra `_deleted` column, all NULL).
+    #[tokio::test]
+    async fn a_keyed_temporary_tables_reads_leave_its_deleted_marker_out() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            for sql in ["CREATE TEMP TABLE tk (id INT PRIMARY KEY, other VARCHAR)", "INSERT INTO tk VALUES (1, 'a'), (2, 'b')", "CREATE TEMP TABLE ta (id INT, other VARCHAR)", "INSERT INTO ta VALUES (1, 'a')"] {
+                in_session(&app, "s", sql).await.unwrap();
+            }
+            let rows = |sql: &'static str| in_session_rows(&app, "s", sql);
+            assert_eq!(rows("SELECT * FROM tk ORDER BY id").await.unwrap(), "1 a\n2 b", "its own columns");
+            assert_eq!(rows("SELECT t.* FROM tk AS t JOIN ta USING (id)").await.unwrap(), "1 a", "and through a join");
+            assert_eq!(rows("SELECT * FROM ta").await.unwrap(), "1 a", "an append table's, as before");
+            assert_eq!(rows("SELECT id, _deleted IS NULL FROM tk ORDER BY id").await.unwrap(), "1 true\n2 true", "named, it is read");
+            in_session(&app, "s", "DELETE FROM tk WHERE id = 1").await.unwrap();
+            in_session(&app, "s", "INSERT INTO tk VALUES (2, 'c') ON CONFLICT (id) DO UPDATE SET other = excluded.other").await.unwrap();
+            assert_eq!(rows("SELECT * FROM tk").await.unwrap(), "2 c", "its writes as before");
+            marks.abort();
+        })
+        .await
+    }
+
     /// `App::choose` keeps a query here by the first check that holds, in the run's order: `?spread=0`, typed parameters, a
     /// session's temporary table, its temporary secrets; and on one node, that it is one node.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
