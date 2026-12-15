@@ -65,7 +65,7 @@ pub(crate) fn declared(path: &str, text: &str) -> Vec<String> {
     let found = if lower.ends_with(".md") || lower.ends_with(".markdown") {
         front_matter(text).map_or(vec![], |y| from_yaml(&y))
     } else if lower.ends_with(".ipynb") {
-        serde_json::from_str::<J>(text).ok().map_or(vec![], |j| j.pointer("/metadata/pondra/upstream").map_or(vec![], from_json))
+        serde_json::from_str::<J>(text).ok().map_or(vec![], |j| j.get("metadata").and_then(|m| m.get("pondra")).and_then(|p| p.get(KEY)).map_or(vec![], from_json))
     } else {
         vec![]
     };

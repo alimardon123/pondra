@@ -12,7 +12,8 @@ pub struct Kind {
     pub name: &'static str,
     pub family: &'static str,
     pub verbs: &'static [&'static str],
-    /// Its catalog prefix, which its entries are keyed by (`t/` for a table).
+    /// Its catalog prefix, which its entries are keyed by (`t/` for a table). Each entry carries its object's lasting id
+    /// (`store::ObjectId`), which the catalog's write gives it: a kind needs no code for it.
     pub prefix: &'static str,
     /// What GRANT gives on it: none is an admin's alone.
     pub privileges: &'static [&'static str],

@@ -332,6 +332,133 @@ fn joined(use_: Expr, mods: &[Modifier]) -> Expr {
     call(AT, args)
 }
 
+// Short spellings of `AT` over the time column (S3-9, ETL/BI §4.1 and §4.9, his yes 12-14 18:32): `ytd(m)`,
+// `previous(m, 'year')` and `rolling(m, '12 months')`, each with `time => 'ship_day'` for another date (DX2). Each is
+// `m AT (…)` and nothing more: the rewrite expands it where AT is read, and the text keeps it as written.
+
+/// The names of the short spellings.
+const SPELLED: [&str; 3] = ["ytd", "previous", "rolling"];
+
+/// `e` as the `AT` it spells (`pondra_at(m, modifier)`), when it is `ytd`, `previous` or `rolling` over a measure
+/// (`measure` says which first arguments are one): None for anything else, a call of one of those names over something
+/// else among it (a function of the user's of that name still runs, and so does one called by its schema's name). `t` is
+/// the time column: `time => '…'`, else the view's (`ALTER VIEW v SET (time = 'day')`).
+pub(crate) fn spelled(d: &Definition, alias: &str, e: &Expr, measure: &dyn Fn(&Expr) -> Result<bool>) -> Result<Option<Expr>> { spell(d, alias, e, measure, true) }
+
+/// `spelled`; with `timed` false, a view's that may say its time column later (`checked`): its words are read and refused
+/// where wrong all the same, and the time column is asked for where a query reads it.
+fn spell(d: &Definition, alias: &str, e: &Expr, measure: &dyn Fn(&Expr) -> Result<bool>, timed: bool) -> Result<Option<Expr>> {
+    let Expr::Function(f) = e else { return Ok(None) };
+    let ([name], ast::FunctionArguments::List(list)) = (f.name.0.as_slice(), &f.args) else { return Ok(None) };
+    let name = name.as_ident().map(text::ident).unwrap_or_default();
+    if !SPELLED.contains(&name.as_str()) || f.filter.is_some() || f.over.is_some() || !f.within_group.is_empty() {
+        return Ok(None);
+    }
+    let (mut plain, mut time) = (vec![], None);
+    for a in &list.args {
+        match a {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) => plain.push(x),
+            ast::FunctionArg::Named { name: n, arg: ast::FunctionArgExpr::Expr(x), .. } if text::ident(n) == "time" => time = Some(x),
+            _ => return Ok(None),
+        }
+    }
+    let Some((&first, rest)) = plain.split_first() else { return Ok(None) };
+    if !measure(first)? {
+        // (measures in an expression, a ratio's: AT takes one measure, and so do these)
+        let mut inside = false;
+        let _ = crate::walk::visit_expressions(first, |x| match measure(x) {
+            Ok(true) => {
+                inside = true;
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        return match inside {
+            true => Err(refused("42883", format!("{name}() takes one measure, not {first}: make it a measure of the view (… AS MEASURE ratio), then {name}(ratio)"))),
+            false => Ok(None),
+        };
+    }
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() || f.null_treatment.is_some() {
+        return Err(refused("42601", format!("{name}({first}, …) takes a measure and a length: DISTINCT, ORDER BY or a null treatment is the measure's own, in the view")));
+    }
+    let forms = "ytd(m), previous(m, 'year') or rolling(m, '12 months'), with time => 'day' for another date";
+    let length = match (name.as_str(), rest) {
+        ("ytd", []) => None,
+        ("previous" | "rolling", [u]) => Some(length(&name, u)?),
+        _ => return Err(refused("42883", format!("{name}() is {forms}"))),
+    };
+    let t = match time {
+        Some(Expr::Value(v)) => match &v.value {
+            ast::Value::SingleQuotedString(t) if d.dimensions.iter().any(|(n, _)| n == t) => t.clone(),
+            ast::Value::SingleQuotedString(t) => {
+                let all = d.dimensions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+                return Err(refused("42703", format!("{name}(…, time => '{t}'): {} has no column {t} (its columns: {all})", if alias.is_empty() { "the view" } else { alias })));
+            }
+            _ => return Err(refused("22023", format!("{name}(…, time => …) names the time column as a string: time => 'ship_day'"))),
+        },
+        Some(_) => return Err(refused("22023", format!("{name}(…, time => …) names the time column as a string: time => 'ship_day'"))),
+        None => match d.time.clone() {
+            Some(t) => t,
+            None if !timed => return Ok(None), // (its words are right; the time column is asked for where it is read)
+            None => {
+                let view = if alias.is_empty() { "its view" } else { alias };
+                return Err(refused("42P17", format!("{name}({first}) runs over the time column of {view}, which has none: ALTER VIEW {} SET (time = 'day'), or {name}({first}, time => 'day')", if alias.is_empty() { "…" } else { alias })));
+            }
+        },
+    };
+    let (dimension, t) = (t.clone(), measures::ident_of(&t).to_string()); // (its name, and as SQL writes it)
+    let current = format!("{CURRENT}({t})");
+    let condition = match (name.as_str(), length) {
+        ("previous", Some(len)) => format!("{current} - INTERVAL '{len}'"),
+        ("rolling", Some(len)) => format!("{t} > {current} - INTERVAL '{len}' AND {t} <= {current}"),
+        _ => format!("{t} >= date_trunc('year', {current}) AND {t} <= {current}"),
+    };
+    let x = Parser::new(&GenericDialect {}).try_with_sql(&condition)?.parse_expr()?;
+    let modifier = match name.as_str() {
+        "previous" => Modifier::Set(dimension, x),
+        _ => Modifier::Where(x),
+    };
+    Ok(Some(joined(first.clone(), &[modifier])))
+}
+
+/// The length a `previous` or `rolling` names (`'year'`, `'12 months'`, `'2 quarters'`), as an interval's words: a
+/// quarter is three months.
+fn length(name: &str, e: &Expr) -> Result<String> {
+    let words = match e {
+        Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(w) => Some(w.trim().to_lowercase()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let bad = || refused("22023", format!("{name}(m, {e}): the length is a string of a count and a unit, 'year', '12 months' or '2 quarters' (units: day, week, month, quarter, year)"));
+    let words = words.ok_or_else(bad)?;
+    let (n, unit) = match words.split_once(char::is_whitespace) {
+        Some((n, u)) => (n.parse::<u32>().map_err(|_| bad())?, u.trim()),
+        None => (1, words.as_str()),
+    };
+    let unit = unit.strip_suffix('s').unwrap_or(unit);
+    match unit {
+        _ if n == 0 => Err(bad()),
+        "quarter" => n.checked_mul(3).map(|m| format!("{m} months")).ok_or_else(bad),
+        "day" | "week" | "month" | "year" => Ok(format!("{n} {unit}{}", if n == 1 { "" } else { "s" })),
+        _ => Err(bad()),
+    }
+}
+
+/// Does `e`, or anything inside it, call a short spelling over a measure (`measure` says which first arguments are one)?
+/// One whose arguments are wrong counts too: the rewrite refuses it by name.
+fn holds_spelled(d: &Definition, e: &Expr, measure: &dyn Fn(&Expr) -> Result<bool>) -> bool {
+    crate::walk::visit_expressions(e, |x| match spelled(d, "", x, measure) {
+        Ok(None) => ControlFlow::Continue(()),
+        _ => ControlFlow::Break(()),
+    })
+    .is_break()
+}
+
+/// Is `e` a measure of the view as the view's own text names one (`own_measure`)?
+fn own(d: &Definition) -> impl Fn(&Expr) -> Result<bool> + '_ { move |e| Ok(own_measure(d, e).is_ok()) }
+
 // A view's measures that hold `AT`: a use of one is its expression, with the measures it names as uses.
 
 /// Does measure `name` hold `AT`, itself or through a measure it names? One that names a semi-additive measure
@@ -342,7 +469,7 @@ pub(crate) fn measure_holds_at(d: &Definition, name: &str) -> bool {
             return false; // (a loop: `measures::shape` refuses it)
         }
         let Some((_, e)) = d.measures.iter().find(|(n, _)| n == name) else { return false };
-        if holds_at(e) || (!path.is_empty() && d.over_time.contains_key(name)) {
+        if holds_at(e) || holds_spelled(d, e, &own(d)) || (!path.is_empty() && d.over_time.contains_key(name)) {
             return true;
         }
         path.push(name.to_string());
@@ -372,7 +499,7 @@ fn named_measures(d: &Definition, e: &Expr) -> Vec<String> {
 /// `MEASURE(name) AT (outer)`, and one with is its expression, each part lifted (`(a AT (m2)) AT (m1)` is
 /// `a AT (m1 m2)`; a ratio at a context is each of its measures at it). A semi-additive measure the query's groups
 /// don't hold the time of (`semi`) is `MEASURE(name) AT ()`: the query's own context, in a side query of its own.
-fn lifted(d: &Definition, name: &str, outer: &[Modifier], semi: &dyn Fn(&str) -> Result<bool>) -> Result<Expr> {
+fn lifted(d: &Definition, alias: &str, name: &str, outer: &[Modifier], semi: &dyn Fn(&str) -> Result<bool>) -> Result<Expr> {
     if !measure_holds_at(d, name) {
         if outer.is_empty() && semi(name)? {
             return Ok(call(AT, vec![measures::call_of(name)]));
@@ -382,12 +509,14 @@ fn lifted(d: &Definition, name: &str, outer: &[Modifier], semi: &dyn Fn(&str) ->
     let (_, e) = d.measures.iter().find(|(n, _)| n == name).ok_or_else(|| refused("42703", format!("no measure {name}")))?;
     let e = e.clone();
     replaced(&e, &mut |x| {
+        let spelt = spelled(d, alias, x, &own(d))?; // (`ytd(revenue)` in the view's own text: `revenue AT (…)`)
+        let x = spelt.as_ref().unwrap_or(x);
         if let Some((inner, mods)) = parts(x)? {
             let m = own_measure(d, &inner)?;
-            return Ok(Some(lifted(d, &m, &[outer, &mods[..]].concat(), semi)?));
+            return Ok(Some(lifted(d, alias, &m, &[outer, &mods[..]].concat(), semi)?));
         }
         match x {
-            Expr::Identifier(i) if d.measures.iter().any(|(m, _)| *m == text::ident(i)) => Ok(Some(lifted(d, &text::ident(i), outer, semi)?)),
+            Expr::Identifier(i) if d.measures.iter().any(|(m, _)| *m == text::ident(i)) => Ok(Some(lifted(d, alias, &text::ident(i), outer, semi)?)),
             _ => Ok(None),
         }
     })
@@ -465,15 +594,17 @@ const PLACE: &str = "__pondra_at_part_";
 /// Each use in a query's SELECT of a measure that holds `AT` written as its expression (`lifted`), and each `AT` after a
 /// use checked and lifted. Returns whether the SELECT holds `AT` then.
 pub(crate) fn lift_select(d: &Definition, alias: &str, s: &mut ast::Select, order: Option<&mut OrderBy>, routine: &dyn Fn(&str) -> bool) -> Result<bool> {
-    if s.selection.as_ref().is_some_and(holds_at) {
+    let uses = Uses::new(d, alias, None, routine);
+    let measure = |e: &Expr| -> Result<bool> { Ok(uses.use_of(e)?.is_some()) };
+    let at = |e: &Expr| holds_at(e) || holds_spelled(d, e, &measure);
+    if s.selection.as_ref().is_some_and(at) {
         return Err(refused("0A000", "AT (…) gives a measure's value: use it in the SELECT list, HAVING or ORDER BY, not WHERE"));
     }
     if let ast::GroupByExpr::Expressions(g, _) = &s.group_by {
-        if g.iter().any(holds_at) {
+        if g.iter().any(at) {
             return Err(refused("0A000", "AT (…) gives a measure's value, which can't group rows: group by a dimension"));
         }
     }
-    let uses = Uses::new(d, alias, None, routine);
     // A semi-additive measure is plain where the query groups by the time column itself (one time a group); elsewhere
     // its value is the one at the group's own times, worked out apart (`over_time`).
     let items: Vec<(Expr, Option<String>)> = s.projection.iter().filter_map(|i| match i {
@@ -492,12 +623,14 @@ pub(crate) fn lift_select(d: &Definition, alias: &str, s: &mut ast::Select, orde
         }
     };
     let mut lift = |x: &Expr| -> Result<Option<Expr>> {
+        let spelt = spelled(d, alias, x, &measure)?; // (`ytd(MEASURE(revenue))`: `MEASURE(revenue) AT (…)`)
+        let x = spelt.as_ref().unwrap_or(x);
         if let Some((inner, mods)) = parts(x)? {
             let Some(m) = uses.use_of(&inner)? else { return Err(refused("42601", format!("AT (…) follows a measure of {alias}, not {inner}"))) };
-            return Ok(Some(lifted(d, &m, &mods, &semi)?));
+            return Ok(Some(lifted(d, alias, &m, &mods, &semi)?));
         }
         match uses.use_of(x)? {
-            Some(m) if measure_holds_at(d, &m) || semi(&m)? => Ok(Some(lifted(d, &m, &[], &semi)?)),
+            Some(m) if measure_holds_at(d, &m) || semi(&m)? => Ok(Some(lifted(d, alias, &m, &[], &semi)?)),
             _ => Ok(None),
         }
     };
@@ -1265,8 +1398,22 @@ pub(crate) fn checked(d: &Definition) -> Result<()> {
         if holds_current(&outside) {
             return Err(refused("42601", format!("measure {name}: CURRENT d is read inside AT (SET …) or AT (WHERE …), after a measure")));
         }
+        // (a short spelling over the view's time column, which it may be given after it is made: its words checked now, and
+        // the rest where it is read)
         if measure_holds_at(d, name) {
-            lifted(d, name, &[], &|_| Ok(false))?;
+            match d.time.is_some() || !holds_spelled(d, e, &own(d)) {
+                true => {
+                    lifted(d, "", name, &[], &|_| Ok(false))?;
+                }
+                false => {
+                    if let ControlFlow::Break(e) = crate::walk::visit_expressions(e, |x| match spell(d, "", x, &own(d), false) {
+                        Err(e) => ControlFlow::Break(e),
+                        Ok(_) => ControlFlow::Continue(()),
+                    }) {
+                        return Err(e);
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -1579,5 +1726,74 @@ mod tests {
         let got = rows(&ctx, &sql).await;
         assert!(!got.is_empty() && got.iter().all(|r| r.starts_with("|a''b|")), "{query}\n  became {sql}\n  gave {got:?}");
         assert_eq!(got, rows(&ctx, by_hand).await, "{query}\n  became {sql}");
+    }
+
+    /// The short spellings (S3-9): `ytd(m)`, `previous(m, 'year')` and `rolling(m, '12 months')` are `m AT (…)` over the
+    /// view's time column, or the one `time => …` names (DX2), and rewrite exactly as that `AT` does, in a query (a measure
+    /// in `MEASURE(…)` or bare) and in the view's own measures. The view's text keeps them as written. A call of one of the
+    /// names over something that isn't a measure is left alone; a view with no time column, a length that isn't one, the
+    /// wrong arguments or a use in WHERE are refused by name.
+    #[test]
+    fn ytd_previous_and_rolling_are_at_over_the_time_column() {
+        let view = "SELECT day::date AS day, ship_day::date AS ship_day, region, sum(amount) AS MEASURE revenue, \
+            ytd(revenue) AS MEASURE revenue_ytd, rolling(revenue, '7 days') AS MEASURE week FROM g";
+        let mut d = Definition::parse(&stored(view)).expect("parses").expect("has measures");
+        assert_eq!(d.measures.iter().map(|(n, e)| format!("{n} {e}")).collect::<Vec<_>>()[1..], ["revenue_ytd ytd(revenue)", "week rolling(revenue, '7 days')"], "kept as written");
+        let untimed = Arc::new(d.clone());
+        d.time = Some("day".into());
+        let d = Arc::new(d);
+        let run = |sql: &str, d: &Arc<Definition>| -> Result<String> {
+            let mut stmts = crate::parsed::read(sql)?;
+            let view = |name: &ast::ObjectName| -> Option<Arc<Definition>> { (text::object(name) == "daily").then(|| d.clone()) };
+            measures::rewrite_with(&mut stmts, &view, &|_: &str| false)?;
+            Ok(stmts.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; "))
+        };
+        let ytd = "day >= date_trunc('year', CURRENT day) AND day <= CURRENT day";
+        for (short, at) in [
+            ("SELECT day, ytd(MEASURE(revenue)) AS r FROM daily GROUP BY day".to_string(), format!("SELECT day, MEASURE(revenue) AT (WHERE {ytd}) AS r FROM daily GROUP BY day")),
+            ("SELECT day, ytd(revenue) AS r FROM daily GROUP BY day".into(), format!("SELECT day, MEASURE(revenue) AT (WHERE {ytd}) AS r FROM daily GROUP BY day")),
+            ("SELECT day, previous(MEASURE(revenue), 'year') AS r FROM daily GROUP BY day".into(), "SELECT day, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 year') AS r FROM daily GROUP BY day".into()),
+            ("SELECT day, previous(MEASURE(revenue), '2 Quarters') AS r FROM daily GROUP BY day".into(), "SELECT day, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '6 months') AS r FROM daily GROUP BY day".into()),
+            ("SELECT day, rolling(MEASURE(revenue), '12 months') AS r FROM daily GROUP BY day".into(), "SELECT day, MEASURE(revenue) AT (WHERE day > CURRENT day - INTERVAL '12 months' AND day <= CURRENT day) AS r FROM daily GROUP BY day".into()),
+            ("SELECT ship_day, ytd(MEASURE(revenue), time => 'ship_day') AS r FROM daily GROUP BY ship_day".into(),
+             "SELECT ship_day, MEASURE(revenue) AT (WHERE ship_day >= date_trunc('year', CURRENT ship_day) AND ship_day <= CURRENT ship_day) AS r FROM daily GROUP BY ship_day".into()),
+        ] {
+            assert_eq!(run(&short, &d).unwrap_or_else(|e| panic!("{short}: {e}")), run(&at, &d).unwrap_or_else(|e| panic!("{at}: {e}")), "{short}");
+        }
+        // A view's own measure spelled short is the one written with AT.
+        let written = format!("SELECT day::date AS day, ship_day::date AS ship_day, region, sum(amount) AS MEASURE revenue, \
+            revenue AT (WHERE {ytd}) AS MEASURE revenue_ytd, revenue AT (WHERE day > CURRENT day - INTERVAL '7 days' AND day <= CURRENT day) AS MEASURE week FROM g");
+        let mut at = Definition::parse(&stored(&written)).expect("parses").expect("has measures");
+        at.time = Some("day".into());
+        let at = Arc::new(at);
+        for sql in ["SELECT day, MEASURE(revenue_ytd) AS r FROM daily GROUP BY day", "SELECT day, region, MEASURE(week) AS r FROM daily GROUP BY day, region"] {
+            assert_eq!(run(sql, &d).unwrap_or_else(|e| panic!("{sql}: {e}")), run(sql, &at).unwrap_or_else(|e| panic!("{sql}: {e}")), "{sql}");
+        }
+        let not = |e: &str| spelled(&d, "daily", &Parser::new(&GenericDialect {}).try_with_sql(e).unwrap().parse_expr().unwrap(), &own(&d)).unwrap();
+        assert!(not("previous(region, 'year')").is_none() && not("ytd(1)").is_none() && not("rolling(sum(amount), '2 days')").is_none(), "no measure first: not ours");
+        assert!(not("mine.previous(revenue, 'year')").is_none(), "a function of the user's, called by its schema's name");
+        let refused = |sql: &str, d: &Arc<Definition>| run(sql, d).expect_err(sql).to_string();
+        let why = refused("SELECT day, ytd(MEASURE(revenue)) FROM daily GROUP BY day", &untimed);
+        assert!(why.contains("time column") && why.contains("ALTER VIEW daily SET (time = 'day')") && why.contains("time => 'day'"), "{why}");
+        let why = refused("SELECT day, MEASURE(revenue_ytd) FROM daily GROUP BY day", &untimed);
+        assert!(why.contains("ALTER VIEW daily SET (time = 'day')"), "a view's own spelling, read with no time column: {why}");
+        for (sql, says) in [
+            ("SELECT day, previous(MEASURE(revenue), 'fortnight') FROM daily GROUP BY day", "units: day, week, month, quarter, year"),
+            ("SELECT day, rolling(MEASURE(revenue), '0 days') FROM daily GROUP BY day", "a count and a unit"),
+            ("SELECT day, previous(MEASURE(revenue)) FROM daily GROUP BY day", "previous() is ytd(m), previous(m, 'year') or rolling(m, '12 months')"),
+            ("SELECT day, ytd(MEASURE(revenue), time => ship_day) FROM daily GROUP BY day", "time => 'ship_day'"),
+            ("SELECT day FROM daily WHERE ytd(MEASURE(revenue)) > 0 GROUP BY day", "not WHERE"),
+            ("SELECT day, ytd(MEASURE(revenue), time => 'shipday') FROM daily GROUP BY day", "daily has no column shipday (its columns: day, ship_day, region)"),
+            ("SELECT day, ytd(DISTINCT MEASURE(revenue)) FROM daily GROUP BY day", "DISTINCT, ORDER BY or a null treatment is the measure's own"),
+            ("SELECT day, previous(MEASURE(revenue), '2000000000 quarters') FROM daily GROUP BY day", "a count and a unit"),
+            ("SELECT day, ytd(MEASURE(revenue) / MEASURE(revenue)) FROM daily GROUP BY day", "ytd() takes one measure"),
+        ] {
+            let why = refused(sql, &d);
+            assert!(why.contains(says), "{sql}: {why}");
+        }
+        assert!(checked(&untimed).is_ok(), "a view may be made before its time column is said");
+        let bad = Definition::parse(&stored("SELECT day::date AS day, sum(amount) AS MEASURE revenue, rolling(revenue, 'fortnight') AS MEASURE bad FROM g")).expect("parses").expect("has measures");
+        let why = checked(&bad).expect_err("its words are checked before it has a time column").to_string();
+        assert!(why.contains("units: day, week, month, quarter, year"), "{why}");
     }
 }

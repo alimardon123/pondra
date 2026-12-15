@@ -12,6 +12,9 @@ pub fn key(name: &str) -> String { format!("sq/{name}") }
 /// A sequence as the catalog keeps it.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Sequence {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub declared: Vec<Opt>,
     pub last: i64,    // Postgres's last_value…
     pub called: bool, // …and is_called: the next value is `last` (false) or the one after it
@@ -126,7 +129,7 @@ impl Held {
                     Ok(s) => s.start,
                     Err(e) => return refused(format!("{e:#}")),
                 };
-                *slot = Some(Sequence { declared, last: start, called: false, version, owned });
+                *slot = Some(Sequence { object_id: Default::default(), declared, last: start, called: false, version, owned });
                 (0, 0, 0)
             }
             (_, None) => return refused(format!("relation \"{name}\" does not exist")),

@@ -11,7 +11,7 @@
 //! Every row says what it ran (ADR-050): its `fingerprint` (the statement with its literals taken
 //! out, so one query's runs group together), its `plan_id` (the shape of the plan that ran), the
 //! `version` it read at (its answer again: `t AT (VERSION => n)`), the tables and views it `reads`
-//! and those it `writes`, the `columns` its queries named, and, for a query of `PONDRA_LEARN_MS` (100) or more, its `misestimate`: how
+//! and those it `writes` (and their lasting ids, `read_ids` and `write_ids`), the `columns` its queries named, and, for a query of `PONDRA_LEARN_MS` (100) or more, its `misestimate`: how
 //! many times its joins' rows were off what the planner expected, at the worst of them, and what it
 //! `learned`: each filter on a table that kept 2× or more of its rows more or fewer than expected
 //! (`learned.rs`, which adds them up as `pondra.learned`). And the bucket requests it made on its node, by kind
@@ -52,6 +52,7 @@ pub struct Note {
     wrote: Option<Wrote>, // (its door's parse of the statement, when the door noted one: `parsed`)
     requests: Option<crate::requests::Counts>, // (the bucket requests it made here: `requests.rs`)
     pub(crate) columns: Option<std::collections::BTreeSet<(String, String)>>, // (each table's or view's columns its queries named: `named_columns`)
+    pub(crate) ids: std::collections::BTreeMap<String, String>, // (each table's and view's lasting id, by its name here, as its reads found it: `resolved`)
 }
 
 impl Note {
@@ -131,6 +132,20 @@ pub fn spread(n: usize) { with(|_, note| note.nodes = Some(n as u64)); }
 /// The statement its door parsed from the statement's own text (`write::parse`, in `routines::one_of`: every door's): the history
 /// writer takes the table it wrote from here, and doesn't parse the text again (`touched`).
 pub fn parsed(stmt: &crate::write::Stmt) { with(|_, note| note.wrote = Some(Wrote::of(Some(stmt)))); }
+
+/// The table or view `name` (as this lake's catalog names it) that the statement reads has lasting id `id` (`store::ObjectId`),
+/// as its read found its entry (`query::session_reading`'s, `named_records`'; the table it writes, as `Writer::with` and
+/// `change::appends` found it): the history keeps the id beside the name it read (`read_ids`, `write_ids`), so lineage
+/// follows the object whatever it is called later. A name no read found is looked up when its row is written (`ids`).
+pub fn resolved(name: &str, id: &str) {
+    if !id.is_empty() {
+        with(|_, note| {
+            if !note.ids.contains_key(name) {
+                note.ids.insert(name.to_string(), id.to_string()); // (the first: what its statement found first)
+            }
+        });
+    }
+}
 
 /// A part of its work on `node`, which began at `began`, has ended.
 pub fn span(what: impl Into<String>, node: &str, began: Instant) { span_as(what, node, None, began) }
@@ -501,6 +516,10 @@ impl History {
 /// node's (a group commit is many statements'), and none for a read spread over the nodes, whose members' are their own.
 /// `columns` are the columns its queries named, each as `table.column` (`named_columns`): a read's, a spread read's and a
 /// write's source query's (an INSERT's, a MERGE's, a CREATE TABLE … AS's); none for a statement that plans no query.
+/// `read_ids` and `write_ids` are the lasting ids (`store::ObjectId`) of what `reads` and `writes` name, place by place: the
+/// id its read found (`resolved`), else the one its entry has when the row is written (a second or so later: an object renamed
+/// or replaced in between gives the id it has then, `ids`); null where the name is no object here (a table function's,
+/// another lake's, one dropped).
 fn columns() -> Vec<(String, String)> {
     use datafusion::arrow::datatypes::{DataType, TimeUnit};
     let ts = crate::answer::type_name(&DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())));
@@ -510,7 +529,7 @@ fn columns() -> Vec<(String, String)> {
     vec![("at".into(), ts), text("id"), text("user"), text("door"), text("from"), text("node"), text("session"), text("class"), text("statement"), text("outcome"), text("error"), int("ms"), int("rows"), int("nodes"), text("plan"), text("trace"),
          text("fingerprint"), text("plan_id"), int("version"), ("reads".into(), "Utf8[]".into()), ("misestimate".into(), "Float64".into()), ("writes".into(), "Utf8[]".into()), text("learned"),
          int("cpu_ms"), int("bytes_read"), int("peak_memory"), int("object_reads"), int("object_lists"), int("object_writes"), int("object_deletes"),
-         int("memory_bytes"), int("ssd_bytes"), int("bucket_bytes"), ("columns".into(), "Utf8[]".into())]
+         int("memory_bytes"), int("ssd_bytes"), int("bucket_bytes"), ("columns".into(), "Utf8[]".into()), ("read_ids".into(), "Utf8[]".into()), ("write_ids".into(), "Utf8[]".into())]
 }
 
 /// Leader: the table, made the first time a node has a row for it (`Ddl::HistoryLog`), or given
@@ -548,7 +567,9 @@ pub(crate) fn grown(meta: &mut TableMeta, columns: &[(String, String)]) -> bool 
 /// nodes has none too, since the other nodes' parts come back as rows, not as metrics.
 fn costed(l: &Line) -> Option<&Note> { (l.class == "read" && l.note.nodes.is_none()).then_some(&l.note) }
 
-fn batch(app: &App, lines: &[Line]) -> Result<RecordBatch> {
+fn batch<'a>(app: &'a App, lines: &'a [Line]) -> futures::future::BoxFuture<'a, Result<RecordBatch>> { Box::pin(batch_body(app, lines)) }
+
+async fn batch_body(app: &App, lines: &[Line]) -> Result<RecordBatch> {
     let text = |f: &dyn Fn(&Line) -> Option<String>| Arc::new(lines.iter().map(f).collect::<StringArray>()) as ArrayRef;
     let int = |f: &dyn Fn(&Line) -> Option<i64>| Arc::new(lines.iter().map(f).collect::<Int64Array>()) as ArrayRef;
     let node = app.members.me().to_string();
@@ -575,7 +596,9 @@ fn batch(app: &App, lines: &[Line]) -> Result<RecordBatch> {
         text(&|l| l.note.plan_id.clone()),
         int(&|l| l.note.version.map(|v| v as i64)),
     ];
-    let [reads, writes] = touched(app, &looks);
+    let (touched, names) = touched(app, &looks);
+    let [reads, writes] = touched;
+    let [read_ids, write_ids] = ids(&app.lake, lines, &names).await;
     let local = |n: &String| crate::ddl::local(&app.lake, n).unwrap_or_else(|| n.clone());
     let learned = text(&|l| (!l.note.learned.is_empty()).then(|| {
         let facts: Vec<_> = l.note.learned.iter().map(|f| crate::learned::Fact { object: local(&f.object), ..f.clone() }).collect();
@@ -598,7 +621,7 @@ fn batch(app: &App, lines: &[Line]) -> Result<RecordBatch> {
             None => read.append(false),
         }
     }
-    let arrays = [arrays, vec![reads, misestimate, writes, learned, cpu_ms, bytes_read, peak_memory], objects, vec![Arc::new(read.finish()) as ArrayRef]].concat();
+    let arrays = [arrays, vec![reads, misestimate, writes, learned, cpu_ms, bytes_read, peak_memory], objects, vec![Arc::new(read.finish()) as ArrayRef, read_ids, write_ids]].concat();
     Ok(RecordBatch::try_new(crate::answer::schema(&columns())?, arrays)?)
 }
 
@@ -625,18 +648,24 @@ fn looked(l: &Line, history: Option<&History>) -> (Option<(String, String)>, (Op
 /// The tables and views each statement read, and the tables it changed, as this lake names them
 /// (another lake's as `lake.schema.t`): every relation it names but an INSERT's or a CREATE TABLE …
 /// AS's own; and the table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes (`looked`).
-fn touched(app: &App, looked: &[(Option<Vec<String>>, Wrote)]) -> [ArrayRef; 2] {
+fn touched(app: &App, looked: &[(Option<Vec<String>>, Wrote)]) -> ([ArrayRef; 2], Vec<Named>) {
     let (mut reads, mut writes) = (ListBuilder::new(StringBuilder::new()), ListBuilder::new(StringBuilder::new()));
+    let mut named = Vec::with_capacity(looked.len());
     let local = |n: &String| crate::ddl::local(&app.lake, n).unwrap_or_else(|| n.clone());
     for (names, w) in looked {
         let target = w.table.as_ref().map(local);
         let pure = w.pure;
         match names {
             Some(names) => {
-                names.iter().map(local).filter(|n| !(pure && Some(n) == target.as_ref())).for_each(|n| reads.values().append_value(n));
+                let read: Vec<String> = names.iter().map(local).filter(|n| !(pure && Some(n) == target.as_ref())).collect();
+                read.iter().for_each(|n| reads.values().append_value(n));
                 reads.append(true);
+                named.push((Some(read), target.clone()));
             }
-            None => reads.append(false),
+            None => {
+                reads.append(false);
+                named.push((None, target.clone()));
+            }
         }
         match &target {
             Some(t) => {
@@ -646,7 +675,55 @@ fn touched(app: &App, looked: &[(Option<Vec<String>>, Wrote)]) -> [ArrayRef; 2] 
             _ => writes.append(false),
         }
     }
+    ([Arc::new(reads.finish()), Arc::new(writes.finish())], named)
+}
+
+/// What a row's `reads` and `writes` name (`touched`): the relations it read, if it says, and the table it wrote.
+type Named = (Option<Vec<String>>, Option<String>);
+
+/// `read_ids` and `write_ids`: the lasting id of each name `touched` gave, the one its statement's read found (`resolved`),
+/// else the one the catalog has for it now, looked up once a batch (none where the lookup fails).
+async fn ids(lake: &Lake, lines: &[Line], named: &[Named]) -> [ArrayRef; 2] {
+    let mut now = std::collections::HashMap::<&str, Option<String>>::new();
+    for (l, (read, wrote)) in lines.iter().zip(named) {
+        for n in read.iter().flatten().chain(wrote) {
+            if !l.note.ids.contains_key(n) && !now.contains_key(n.as_str()) {
+                // (a lookup that fails gives no id: the id is a column beside the names, and the rows go in all the same)
+                now.insert(n.as_str(), id_now(lake, n).await.ok().flatten());
+            }
+        }
+    }
+    let id = |l: &Line, n: &str| l.note.ids.get(n).cloned().or_else(|| now.get(n).cloned().flatten());
+    let (mut reads, mut writes) = (ListBuilder::new(StringBuilder::new()), ListBuilder::new(StringBuilder::new()));
+    for (l, (read, wrote)) in lines.iter().zip(named) {
+        match read {
+            Some(read) => {
+                read.iter().for_each(|n| reads.values().append_option(id(l, n)));
+                reads.append(true);
+            }
+            None => reads.append(false),
+        }
+        match wrote {
+            Some(t) => {
+                writes.values().append_option(id(l, t));
+                writes.append(true);
+            }
+            None => writes.append(false),
+        }
+    }
     [Arc::new(reads.finish()), Arc::new(writes.finish())]
+}
+
+/// The lasting id the relation `name` (as `touched` names it) has in this lake's catalog now: a table's (a materialized
+/// view's is its table's), a view's or a table function's; None for another lake's name or one this lake has none of.
+pub(crate) async fn id_now(lake: &Lake, name: &str) -> Result<Option<String>> {
+    let Some(local) = crate::ddl::local(lake, name) else { return Ok(None) };
+    for prefix in ["t/", "q/", "r/"] {
+        if let Some(raw) = lake.cat.get_raw(&format!("{prefix}{local}")).await? {
+            return Ok(crate::store::carried_id(&raw).map(str::to_string));
+        }
+    }
+    Ok(None)
 }
 
 /// Every relation one statement names (`spmd::relations`), none for a query that names none: the relations it has, if any.
@@ -654,7 +731,7 @@ fn relations(sql: &str) -> Option<Vec<String>> { crate::spmd::relations(sql).fil
 
 /// A node's writer for a table of its own (the history, the audit log): what came in `every`,
 /// appended exactly once (one producer, a seq a batch), the table made the first time.
-pub fn writer<L: Send + Sync + 'static>(app: &App, table: &'static str, make: crate::ddl::Ddl, every: Duration, batch: fn(&App, &[L]) -> Result<RecordBatch>) -> tokio::sync::mpsc::UnboundedSender<L> {
+pub fn writer<L: Send + Sync + 'static>(app: &App, table: &'static str, make: crate::ddl::Ddl, every: Duration, batch: for<'a> fn(&'a App, &'a [L]) -> futures::future::BoxFuture<'a, Result<RecordBatch>>) -> tokio::sync::mpsc::UnboundedSender<L> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<L>();
     let app = app.clone();
     keep(&app.lake.clone(), async move {
@@ -677,7 +754,7 @@ pub fn writer<L: Send + Sync + 'static>(app: &App, table: &'static str, make: cr
             seq += 1;
             for attempt in 0.. {
                 let append = async {
-                    let rows = batch(&app, &lines)?;
+                    let rows = batch(&app, &lines).await?;
                     if !made && app.lake.cat.get::<TableMeta>(&table_key(table)).await?.is_none_or(|m| m.columns().len() < rows.num_columns()) {
                         crate::write::on_node_as(&app, crate::write::Stmt::Ddl(vec![make.clone()]), None, false, &crate::auth::Principal::node()).await?; // (made, or given the columns this build adds)
                     }

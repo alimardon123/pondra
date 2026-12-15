@@ -5304,6 +5304,84 @@ mod tests {
         .await
     }
 
+    /// A name set aside twice in one millisecond (CREATE OR REPLACE and then DROP, run back to back) keeps both copies, each
+    /// to be undropped: the second takes the next millisecond's key (`ddl::set_aside`), not the first's.
+    #[tokio::test]
+    async fn a_name_set_aside_twice_at_once_keeps_both_copies() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let meta = crate::store::TableMeta::with_columns(vec![("x".into(), "Int64".into())]);
+            let mut keys = vec![];
+            for _ in 0..3 {
+                let (puts, _, aside) = crate::ddl::set_aside(&lake, "z", &meta, true, false, false).await.unwrap();
+                lake.cat.commit(puts, &[]).await.unwrap();
+                keys.push(aside.expect("kept"));
+            }
+            let kept = crate::ddl::dropped(&lake).await.unwrap().into_iter().filter(|(n, _)| n == "z").count();
+            assert_eq!(kept, 3, "each copy kept: {keys:?}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// Every kind's object keeps one lasting id whatever it is called (the governance design's seam, `store::ObjectId`): the
+    /// catalog's write gives it at CREATE (a table's is its marks); writes, ALTER, CREATE OR REPLACE, a rename and DROP then
+    /// UNDROP keep it; a table cloned in the database is a new object with its own, and so is the copy a replace set aside,
+    /// once undropped. A view and a connection, an extension's kind, by the same rule.
+    #[tokio::test]
+    async fn an_object_keeps_one_id_whatever_it_is_called() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let lake = app.lake.clone();
+            let run = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let id = |key: String| {
+                let lake = lake.clone();
+                async move { lake.cat.get_raw(&key).await.unwrap().and_then(|v| crate::store::carried_id(&v).map(str::to_string)) }
+            };
+            run("CREATE TABLE t (x BIGINT)").await;
+            let raw = lake.cat.get_raw("t/t").await.unwrap().expect("t's entry");
+            let t = id("t/t".into()).await.unwrap_or_else(|| panic!("a table made has an id: {}", String::from_utf8_lossy(&raw[..raw.len().min(2000)])));
+            let meta = lake.cat.get::<crate::store::TableMeta>("t/t").await.unwrap().unwrap();
+            assert_eq!(meta.marks.as_deref(), Some(t.as_str()), "a new table's id is its marks");
+            run("INSERT INTO t VALUES (1)").await;
+            run("ALTER TABLE t ADD COLUMN y BIGINT").await;
+            assert_eq!(id("t/t".into()).await, Some(t.clone()), "kept by its writes and an ALTER");
+            run("ALTER TABLE t RENAME TO u").await;
+            assert_eq!(id("t/u".into()).await, Some(t.clone()), "kept by a rename");
+            run("CREATE OR REPLACE TABLE u (x BIGINT)").await;
+            assert_eq!(id("t/u".into()).await, Some(t.clone()), "kept by CREATE OR REPLACE: the same object, written anew");
+            run("DROP TABLE u").await;
+            run("UNDROP TABLE u").await;
+            assert_eq!(id("t/u".into()).await, Some(t.clone()), "kept by DROP and UNDROP");
+            run("ALTER TABLE u RENAME TO u2").await;
+            run("UNDROP TABLE u").await; // (the copy CREATE OR REPLACE set aside)
+            let old_u = id("t/u".into()).await.expect("an undropped table has an id");
+            assert!(old_u != t && id("t/u2".into()).await == Some(t.clone()), "the replaced copy is another object: no two of one id");
+            run("CREATE TABLE c CLONE u").await;
+            let c = id("t/c".into()).await.expect("a clone has an id");
+            assert!(c != t && c != old_u, "a table cloned in the database is a new object");
+            run("CREATE VIEW v AS SELECT x FROM c").await;
+            let v = id("q/v".into()).await.expect("a view made has an id");
+            run("CREATE OR REPLACE VIEW v AS SELECT x + 1 AS x FROM c").await;
+            assert_eq!(id("q/v".into()).await, Some(v.clone()), "kept by CREATE OR REPLACE VIEW");
+            run("ALTER VIEW v RENAME TO w").await;
+            assert_eq!(id("q/w".into()).await, Some(v.clone()), "kept by a view's rename");
+            run("CREATE CONNECTION drop_zone TYPE s3 WITH (url = 's3://bucket/incoming')").await;
+            let k = id(crate::connections::key("drop_zone")).await.expect("a connection made has an id");
+            run("ALTER CONNECTION drop_zone SET (url = 's3://bucket/other')").await;
+            run("ALTER CONNECTION drop_zone RENAME TO landing").await;
+            assert_eq!(id(crate::connections::key("landing")).await, Some(k.clone()), "kept by a connection's ALTER and rename");
+            assert!([&t, &old_u, &c, &v].iter().all(|o| **o != k), "one id per object");
+            marks.abort();
+        })
+        .await
+    }
+
     /// One statement's answer on `app` as `texts` gives it (one line per row, the columns joined by spaces).
     async fn run_sql(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> anyhow::Result<String> {
         let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
@@ -7037,6 +7115,96 @@ mod tests {
             ]));
             let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
             assert_eq!(Box::pin(ask(ann.scope)).await, [all[5], all[8]], "SELECT on t and copy_t: the task's source, her own statements' edge; no view, no target she isn't granted, no measure of a view she can't read, not bob's");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// The history keeps what a statement read and wrote by lasting id too (governance seam 3, step 12): its note holds the
+    /// ids its reads and its write found (`history::resolved`), and `pondra.lineage` follows them, so statements before and
+    /// after a rename are one edge under the name now, an id whose object is gone is none, and a row from before ids keeps
+    /// its names. `pondra.objects` shows the same ids.
+    #[tokio::test]
+    async fn history_and_lineage_follow_an_object_by_its_id_through_a_rename() {
+        use datafusion::arrow::array::{Array, ArrayRef, Int64Array, ListBuilder, RecordBatch, StringArray, StringBuilder, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use datafusion::arrow::util::display::array_value_to_string;
+        use std::sync::Arc;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let noted = |sql: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    let (out, note) = crate::history::noted(crate::write::on_node(&app, stmt, None, &node)).await;
+                    out.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    note.ids
+                }
+            };
+            noted("CREATE TABLE t (x BIGINT)").await;
+            noted("CREATE TABLE copy_t (x BIGINT)").await;
+            noted("CREATE TABLE gone (x BIGINT)").await;
+            noted("CREATE VIEW v AS SELECT x FROM t").await;
+            let id = |name: &'static str| {
+                let lake = lake.clone();
+                async move { crate::history::id_now(&lake, name).await.unwrap().unwrap_or_else(|| panic!("{name} has an id")) }
+            };
+            let (t, copy_t, gone, v) = (id("t").await, id("copy_t").await, id("gone").await, id("v").await);
+            let ids = noted("INSERT INTO copy_t SELECT x FROM v").await;
+            assert_eq!(ids.get("v"), Some(&v), "the view it read, by its id: {ids:?}");
+            assert_eq!(ids.get("t"), Some(&t), "the table under the view: {ids:?}");
+            assert_eq!(ids.get("copy_t"), Some(&copy_t), "the table it wrote: {ids:?}");
+            let shown = run_sql(&app, &node, "SELECT name, id FROM pondra.objects WHERE name IN ('t', 'copy_t', 'v') ORDER BY name").await.unwrap();
+            assert_eq!(shown, format!("copy_t {copy_t}\nt {t}\nv {v}"), "pondra.objects shows the same ids");
+            noted("ALTER TABLE t RENAME TO t_now").await;
+            noted("DROP TABLE gone").await;
+            assert_eq!(id("t_now").await, t, "renamed, the same id");
+            // (the history's rows: ann's INSERT … SELECT before the rename and after it, one reading a table since dropped,
+            // one from before ids; and cy's, read from a file written before the columns grew: its id lists are NULL, beside
+            // two reads)
+            let list = |v: Vec<Option<Vec<Option<&str>>>>| -> ArrayRef {
+                let mut b = ListBuilder::new(StringBuilder::new());
+                for l in v {
+                    match l {
+                        Some(l) => {
+                            l.into_iter().for_each(|s| b.values().append_option(s));
+                            b.append(true);
+                        }
+                        None => b.append(false),
+                    }
+                }
+                Arc::new(b.finish())
+            };
+            let utf8s = || DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("user", DataType::Utf8, true), Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true), Field::new("version", DataType::Int64, true),
+                Field::new("outcome", DataType::Utf8, true), Field::new("reads", utf8s(), true), Field::new("writes", utf8s(), true), Field::new("read_ids", utf8s(), true), Field::new("write_ids", utf8s(), true),
+            ]));
+            let history = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(StringArray::from(vec!["ann", "ann", "ann", "ann", "cy"])),
+                Arc::new(TimestampMicrosecondArray::from(vec![1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000]).with_timezone("UTC")),
+                Arc::new(Int64Array::from(vec![7, 9, 10, 11, 12])),
+                Arc::new(StringArray::from(vec!["ok", "ok", "ok", "ok", "ok"])),
+                list(vec![Some(vec![Some("t")]), Some(vec![Some("t_now")]), Some(vec![Some("gone")]), Some(vec![Some("copy_t")]), Some(vec![Some("t_now"), Some("v")])]),
+                list(vec![Some(vec![Some("copy_t")]), Some(vec![Some("copy_t")]), Some(vec![Some("copy_t")]), Some(vec![Some("t_now")]), Some(vec![Some("copy_t")])]),
+                list(vec![Some(vec![Some(t.as_str())]), Some(vec![Some(t.as_str())]), Some(vec![Some(gone.as_str())]), Some(vec![None]), None]),
+                list(vec![Some(vec![Some(copy_t.as_str())]), Some(vec![Some(copy_t.as_str())]), Some(vec![Some(copy_t.as_str())]), Some(vec![None]), None]),
+            ]).unwrap();
+            let history: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![history]]).unwrap());
+            let ctx = datafusion::prelude::SessionContext::new();
+            let seen = crate::history::visible(&ctx, history, &node.scope).ok();
+            ctx.register_table("lineage", Box::pin(crate::lineage::table(&lake, &ctx, seen, &node.scope)).await.unwrap()).unwrap();
+            let batches = ctx.sql("SELECT source, source_id, target, target_id, at, statements, version FROM lineage WHERE how = 'query' ORDER BY source, at").await.unwrap().collect().await.unwrap();
+            let rows: Vec<String> = batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect();
+            assert_eq!(rows, vec![
+                format!("copy_t {copy_t} t_now {t} 1970-01-01T00:00:04Z 1 11"),
+                format!("t_now {t} copy_t {copy_t} 1970-01-01T00:00:02Z 2 9"),
+                format!("t_now {t} copy_t {copy_t} 1970-01-01T00:00:05Z 1 12"),
+                format!("v {v} copy_t {copy_t} 1970-01-01T00:00:05Z 1 12"),
+            ], "one edge across the rename, by its id and its name now; the dropped table's none; the rows from before ids (lists of no id, and NULL lists) by their names, given their ids now, one edge for each name read");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -11319,7 +11487,7 @@ mod tests {
             let parts = "SELECT object, name FROM pondra.parts";
             assert!(app.remembers(parts, scope).await.is_some(), "pondra.parts: remembered");
             // (a view of files as CREATE EXTERNAL TABLE stores it: a node here may not name a path on its own disk)
-            let f = crate::ddl::StoredView { sql: "SELECT 1 AS a".into(), external: true, facts: vec![], authored: None, about: Default::default(), own: Default::default(), questions: vec![] };
+            let f = crate::ddl::StoredView { object_id: Default::default(), sql: "SELECT 1 AS a".into(), external: true, facts: vec![], authored: None, about: Default::default(), own: Default::default(), questions: vec![] };
             app.lake.cat.commit(vec![(crate::ddl::query_key("f"), crate::store::json(&f))], &[]).await.unwrap();
             assert_eq!(app.remembers(parts, scope).await, None, "a view of a file: its columns move with no commit");
             assert!(app.remembers("SELECT relname FROM pg_catalog.pg_class", scope).await.is_some(), "a listing of no columns still is");

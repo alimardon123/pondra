@@ -657,10 +657,13 @@ fn write(app: &App, line: Line) {
     let current = audit.writer.read().unwrap_or_else(|e| e.into_inner()).clone(); // (taken out before the write lock: no lock is held twice)
     let tx = match current {
         Some(tx) => tx,
-        None => audit.writer.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| crate::history::writer(app, TABLE, crate::ddl::Ddl::AuditLog, Duration::from_millis(50), batch)).clone(),
+        None => audit.writer.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| crate::history::writer(app, TABLE, crate::ddl::Ddl::AuditLog, Duration::from_millis(50), batched)).clone(),
     };
     let _ = tx.send(line);
 }
+
+/// `batch` as a log writer takes it (`history::writer`: the history's looks ids up as it writes, `history::ids`).
+fn batched<'a>(app: &'a App, lines: &'a [Line]) -> futures::future::BoxFuture<'a, Result<RecordBatch>> { Box::pin(async move { batch(app, lines) }) }
 
 fn batch(app: &App, lines: &[Line]) -> Result<RecordBatch> {
     let text = |f: &dyn Fn(&Line) -> Option<String>| Arc::new(lines.iter().map(f).collect::<StringArray>()) as ArrayRef;
