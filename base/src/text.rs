@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Result};
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, Query, SelectItem, SetExpr, Statement, Value};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
-use datafusion::sql::sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
+use datafusion::sql::sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::ControlFlow;
@@ -590,6 +590,9 @@ pub struct Tokens {
     pub toks: Vec<Token>,
     pub start: Vec<usize>,
     pub end: Vec<usize>,
+    /// Each token's place as the tokenizer said it: a parse of these tokens (`parsed`) places what it says as a parse of the
+    /// text does.
+    spans: Vec<Span>,
 }
 
 /// A token that is neither whitespace nor a comment, with its bytes (`Tokens::solid`).
@@ -601,6 +604,12 @@ pub struct Solid<'a> {
 }
 
 impl Tokens {
+    /// The tokens with their places, for a parser to read (`parsed`: one tokenize of a text serves its parse and its looks).
+    pub(crate) fn spanned(&self) -> Vec<TokenWithSpan> { self.toks.iter().zip(&self.spans).map(|(t, s)| TokenWithSpan::new(t.clone(), *s)).collect() }
+
+    /// `spanned`, the tokens moved rather than copied: tokens no one else holds (a text past what is kept, `tokens`).
+    pub(crate) fn into_spanned(self) -> Vec<TokenWithSpan> { self.toks.into_iter().zip(self.spans).map(|(t, s)| TokenWithSpan::new(t, s)).collect() }
+
     /// The tokens that are neither whitespace nor a comment, in order: a word's neighbours are the next ones.
     pub fn solid(&self) -> Vec<Solid<'_>> {
         (0..self.toks.len()).filter(|&i| !matches!(self.toks[i], Token::Whitespace(_))).map(|i| Solid { token: &self.toks[i], start: self.start[i], end: self.end[i] }).collect()
@@ -662,11 +671,13 @@ pub fn hint(sql: &str) -> Option<usize> {
 fn tokenized(sql: &str) -> Option<Tokens> {
     let spans = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location().ok()?;
     let at = Offsets::of(sql);
-    let mut t = Tokens { toks: Vec::with_capacity(spans.len()), start: Vec::with_capacity(spans.len()), end: Vec::with_capacity(spans.len()) };
+    let n = spans.len();
+    let mut t = Tokens { toks: Vec::with_capacity(n), start: Vec::with_capacity(n), end: Vec::with_capacity(n), spans: Vec::with_capacity(n) };
     for s in spans {
         t.start.push(at.byte(&s.span.start));
         t.end.push(at.byte(&s.span.end)); // (a span's end is just past its token)
         t.toks.push(s.token);
+        t.spans.push(s.span);
     }
     Some(t)
 }

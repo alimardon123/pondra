@@ -573,7 +573,8 @@ async fn batch_body(app: &App, lines: &[Line]) -> Result<RecordBatch> {
     let text = |f: &dyn Fn(&Line) -> Option<String>| Arc::new(lines.iter().map(f).collect::<StringArray>()) as ArrayRef;
     let int = |f: &dyn Fn(&Line) -> Option<i64>| Arc::new(lines.iter().map(f).collect::<Int64Array>()) as ArrayRef;
     let node = app.members.me().to_string();
-    let prints: Vec<Option<(String, String)>> = lines.iter().map(|l| (l.class != "skipped").then(|| prints(&l.sql)).flatten()).collect();
+    let history = app.lake.state::<History>().ok();
+    let (prints, looks): (Vec<Option<(String, String)>>, Vec<(Option<Vec<String>>, Wrote)>) = lines.iter().map(|l| looked(l, history.as_deref())).unzip();
     let arrays = vec![
         Arc::new(lines.iter().map(|l| Some(l.at as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef,
         text(&|l| Some(l.id.clone())),
@@ -595,7 +596,7 @@ async fn batch_body(app: &App, lines: &[Line]) -> Result<RecordBatch> {
         text(&|l| l.note.plan_id.clone()),
         int(&|l| l.note.version.map(|v| v as i64)),
     ];
-    let (touched, names) = touched(app, lines, &prints);
+    let (touched, names) = touched(app, &looks);
     let [reads, writes] = touched;
     let [read_ids, write_ids] = ids(&app.lake, lines, &names).await;
     let local = |n: &String| crate::ddl::local(&app.lake, n).unwrap_or_else(|| n.clone());
@@ -624,27 +625,37 @@ async fn batch_body(app: &App, lines: &[Line]) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(crate::answer::schema(&columns())?, arrays)?)
 }
 
+/// A line's fingerprint and shape (`prints`), the relations it names and what it wrote (`touched`), looked at as one statement
+/// (`context::sync_scope`): its text is tokenized once, for its fingerprint and for its parse (`parsed`), where each tokenized
+/// it again (a 124 KB upsert's two tokenizes here were a twentieth of its work, 12-15). The door's parse of a write gives
+/// what it wrote (`parsed`), else it is parsed here.
+fn looked(l: &Line, history: Option<&History>) -> (Option<(String, String)>, (Option<Vec<String>>, Wrote)) {
+    crate::context::sync_scope(|| {
+        let print = (l.class != "skipped").then(|| prints(&l.sql)).flatten();
+        let wrote = match matches!(l.class, "write" | "ddl") {
+            true => l.note.wrote.clone().unwrap_or_else(|| Wrote::of(crate::write::parse(&l.sql).as_ref())),
+            false => Wrote::default(),
+        };
+        let shape = print.as_ref().map(|(_, shape)| shape.as_str());
+        let names = crate::text::control(&l.sql).is_none().then(|| match history { // (BEGIN, COMMIT and the like name none: no parse)
+            Some(h) => h.relations_by(shape, &l.sql),
+            None => relations(&l.sql),
+        });
+        (print, (names.flatten(), wrote))
+    })
+}
+
 /// The tables and views each statement read, and the tables it changed, as this lake names them
 /// (another lake's as `lake.schema.t`): every relation it names but an INSERT's or a CREATE TABLE …
-/// AS's own; and the table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes.
-fn touched(app: &App, lines: &[Line], prints: &[Option<(String, String)>]) -> ([ArrayRef; 2], Vec<Named>) {
+/// AS's own; and the table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes (`looked`).
+fn touched(app: &App, looked: &[(Option<Vec<String>>, Wrote)]) -> ([ArrayRef; 2], Vec<Named>) {
     let (mut reads, mut writes) = (ListBuilder::new(StringBuilder::new()), ListBuilder::new(StringBuilder::new()));
-    let mut named = Vec::with_capacity(lines.len());
+    let mut named = Vec::with_capacity(looked.len());
     let local = |n: &String| crate::ddl::local(&app.lake, n).unwrap_or_else(|| n.clone());
-    let history = app.lake.state::<History>().ok();
-    let relations_by = |shape: Option<&str>, sql: &str| match &history {
-        Some(h) => h.relations_by(shape, sql),
-        None => relations(sql),
-    };
-    for (l, print) in lines.iter().zip(prints) {
-        let w = if matches!(l.class, "write" | "ddl") {
-            l.note.wrote.clone().unwrap_or_else(|| Wrote::of(crate::write::parse(&l.sql).as_ref())) // (the door's parse, else this one)
-        } else {
-            Wrote::default()
-        };
+    for (names, w) in looked {
         let target = w.table.as_ref().map(local);
         let pure = w.pure;
-        match crate::text::control(&l.sql).is_none().then(|| relations_by(print.as_ref().map(|(_, shape)| shape.as_str()), &l.sql)).flatten() { // (BEGIN, COMMIT and the like name none: no parse)
+        match names {
             Some(names) => {
                 let read: Vec<String> = names.iter().map(local).filter(|n| !(pure && Some(n) == target.as_ref())).collect();
                 read.iter().for_each(|n| reads.values().append_value(n));
