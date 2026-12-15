@@ -844,6 +844,18 @@ pub struct TableMeta {
     #[serde(flatten)]
     record: Record,
     // (each field below is decoded by `Wire` too: add one here as to any struct)
+    /// Its lasting id (`OBJECT_ID`, the governance design's seam), what lineage and the history know it by whatever it is
+    /// called: made with it, kept by a rename, CREATE OR REPLACE, UNDROP and a database's clone (a branch of the same
+    /// objects), new for `CREATE TABLE … CLONE`. The catalog's write gives it (`Catalog::stamped`): the old entry's, else its
+    /// `marks` (one value for both until a replace makes new marks), else a new one. Empty: a table not written since (a node
+    /// from before that writes the entry again drops it, as it drops `marks`).
+    /// Not `marks`, though it starts as them: the two part at CREATE OR REPLACE. `marks` are a producer's start-over, new with
+    /// the replacing table (`replace.rs`), so a batch sent to the old one isn't taken as the new one's; this is the object's
+    /// lineage, kept by the replace, since dbt and most ELT rebuild a model with CREATE OR REPLACE every run.
+    /// Written right after the column record, so a write that looks for it (`Catalog::identified`, `top_str`) stops there,
+    /// not past the files' list.
+    #[serde(default, skip_serializing_if = "ObjectId::is_empty")]
+    pub object_id: ObjectId,
     #[serde(default)]
     pub key: Vec<String>, // primary key: non-empty = upsert table (latest row per key wins)
     #[serde(default)]
@@ -1005,16 +1017,6 @@ pub struct TableMeta {
     /// which a CREATE OR REPLACE keeps where these start over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks: Option<String>,
-    /// Its lasting id (`OBJECT_ID`, the governance design's seam), what lineage and the history know it by whatever it is
-    /// called: made with it, kept by a rename, CREATE OR REPLACE, UNDROP and a database's clone (a branch of the same
-    /// objects), new for `CREATE TABLE … CLONE`. The catalog's write gives it (`Catalog::stamped`): the old entry's, else its
-    /// `marks` (one value for both until a replace makes new marks), else a new one. Empty: a table not written since (a node
-    /// from before that writes the entry again drops it, as it drops `marks`).
-    /// Not `marks`, though it starts as them: the two part at CREATE OR REPLACE. `marks` are a producer's start-over, new with
-    /// the replacing table (`replace.rs`), so a batch sent to the old one isn't taken as the new one's; this is the object's
-    /// lineage, kept by the replace, since dbt and most ELT rebuild a model with CREATE OR REPLACE every run.
-    #[serde(default, skip_serializing_if = "ObjectId::is_empty")]
-    pub object_id: ObjectId,
     /// The job of the `CREATE TABLE … AS SELECT` that made it: a definition sent again by that statement is
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
