@@ -720,7 +720,8 @@ async fn statement_info(app: &App, sql: &str, params: Option<Given>, txn: Option
     match described {
         // A CALL (or DO), a write with RETURNING, or a script (several statements can't be planned): run now, as every
         // door runs one; the ticket reads back what it answered.
-        statement::Described::Runs => kept(app, sql, params, who, session, req.into_inner(), trace).await,
+        // (`describe` tells Flight no other kind: the rest are the Postgres door's, `statement::described_here`)
+        statement::Described::Runs | statement::Described::Query(_) | statement::Described::Said(_) | statement::Described::Cursor(_) | statement::Described::Nothing => kept(app, sql, params, who, session, req.into_inner(), trace).await,
         statement::Described::Count => {
             // A write sent as a query (DB-API's `execute`): done now; the ticket reads back the count.
             let (app, sql) = (app.clone(), sql.to_string());

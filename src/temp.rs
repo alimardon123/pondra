@@ -394,14 +394,17 @@ pub fn columns_of(name: &str) -> Option<Vec<(String, Option<String>)>> {
 }
 
 /// The session's temporary tables `text` names, as tables of `ctx` (over the lake's of the same
-/// name), with their system columns if `sys` (the statement names one: `query::session_reading`).
-pub fn register(ctx: &SessionContext, text: &str, sys: bool) -> Result<()> {
+/// name), with their system columns if `sys` (the statement names one: `query::session_reading`). A keyed table's
+/// `_deleted` (`TableMeta::marker`) only if `deleted` (the statement names it), as a lake table's is read (`query::named`):
+/// `SELECT *` shows the table's own columns.
+pub fn register(ctx: &SessionContext, text: &str, sys: bool, deleted: bool) -> Result<()> {
     let Some(n) = here() else { return Ok(()) };
     let mut all = n.at.all.lock().unwrap();
     let Some(x) = all.get_mut(&n.name) else { return Ok(()) };
     x.used = Some(Instant::now());
     for (name, t) in x.tables.iter().filter(|(n, _)| mentions(text, n)) {
-        let keep: Vec<usize> = (0..t.meta.columns().len() + if sys { crate::text::NAMES.len() } else { 0 }).collect();
+        let own = t.meta.columns().enumerate().filter(|(_, (c, _))| deleted || !t.meta.marker(c)).map(|(i, _)| i);
+        let keep: Vec<usize> = own.chain(t.meta.columns().len()..t.meta.columns().len() + if sys { crate::text::NAMES.len() } else { 0 }).collect();
         let rows = t.rows.iter().map(|b| b.project(&keep)).collect::<Result<Vec<_>, _>>()?;
         ctx.deregister_table(name.as_str())?;
         ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;

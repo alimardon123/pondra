@@ -2803,7 +2803,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(schema, vec![batches.clone()])?))?;
         }
     }
-    crate::temp::register(&ctx, &text, named_sys)?; // (the session's temporary tables, over the lake's)
+    crate::temp::register(&ctx, &text, named_sys, deleted)?; // (the session's temporary tables, over the lake's, read as its tables are)
     if let Some((t, ..)) = &target {
         crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
     }

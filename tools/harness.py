@@ -23995,10 +23995,11 @@ def sqla():
     qs("INSERT INTO tp VALUES (1, 'new') ON CONFLICT (id) DO NOTHING")
     qs("INSERT INTO tp VALUES (2, 'upd') ON CONFLICT (id) DO UPDATE SET v = excluded.v")
     tp_rows = qs("SELECT id, v FROM tp ORDER BY id")
-    info["temp_key"] = [dup[1:], dup_batch[1:], nul[1:], tp_rows]
+    tp_star = qs("SELECT * FROM tp ORDER BY id")  # (its own columns: a keyed table's `_deleted` is left out, as a lake table's)
+    info["temp_key"] = [dup[1:], dup_batch[1:], nul[1:], tp_rows, tp_star]
     checks["temporary table PRIMARY KEY: a repeat (also within one INSERT) 23505, NULL 23502; ON CONFLICT skips or replaces"] = \
         dup[1] == "23505" and "Key (id)=(1) already exists" in dup[2] and dup_batch[1] == "23505" and nul[1] == "23502" \
-        and tp_rows == [{"id": 1, "v": "a"}, {"id": 2, "v": "upd"}]
+        and tp_rows == [{"id": 1, "v": "a"}, {"id": 2, "v": "upd"}] and tp_star == tp_rows
     tpc = psycopg.connect(f"host=127.0.0.1 port={pg} user=u dbname=lake", autocommit=True)
     tpc.execute("CREATE TEMP TABLE tpc (id INT PRIMARY KEY, v TEXT)")
     tpc.execute("INSERT INTO tpc VALUES (1, 'a')")
@@ -24009,9 +24010,10 @@ def sqla():
         pg_dup, pg_msg = e.sqlstate, str(e)
     tpc.execute("INSERT INTO tpc VALUES (2, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v")
     pg_rows = [tuple(r) for r in tpc.execute("SELECT id, v FROM tpc ORDER BY id").fetchall()]
-    info["temp_key_pg"] = [pg_dup, pg_msg[:200], pg_rows]
-    checks["temporary table PRIMARY KEY over Postgres: a repeat 23505 naming the key; ON CONFLICT DO UPDATE"] = \
-        pg_dup == "23505" and "Key (id)=(1) already exists" in pg_msg and pg_rows == [(1, "a"), (2, "b")]
+    pg_star = [d.name for d in tpc.execute("SELECT * FROM tpc").description]  # (no `_deleted`: L3's finding 12-15)
+    info["temp_key_pg"] = [pg_dup, pg_msg[:200], pg_rows, pg_star]
+    checks["temporary table PRIMARY KEY over Postgres: a repeat 23505 naming the key; ON CONFLICT DO UPDATE; SELECT * its own columns"] = \
+        pg_dup == "23505" and "Key (id)=(1) already exists" in pg_msg and pg_rows == [(1, "a"), (2, "b")] and pg_star == ["id", "v"]
 
     # a dropped table's sequence: refused until UNDROP (numbering where it left off); a PURGE takes it
     q("CREATE TABLE sq_t (id SERIAL, v TEXT)")
