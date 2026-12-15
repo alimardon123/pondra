@@ -826,10 +826,12 @@ async fn describe_in(app: &App, sql: &str, given: Option<&HashMap<String, serde_
 
 /// The Postgres door's Describe of `read`, read as `run` reads it: its text in the session's language already (phase 1 at
 /// its Parse), its Bind's values, or NULL, written in for its `$i`s. Classed in the order `routines::one_of` runs a statement
-/// (a cursor's, one that runs code, one that answers no rows), then its front expanded, as its run's is: a writing WITH's
+/// (a cursor's, a script, one that answers no rows, one that runs code; several statements refused, as Postgres refuses
+/// them in a prepared statement), then its front expanded, as its run's is: a writing WITH's
 /// or a RETURNING's columns, a write, or a query for the door to plan (`Query`). A write's refusal is its Execute's, which
 /// fails its transaction, as its run's does. In its caller's context (its prepared statement's, `context::carried`), so the
 /// Execute after it finds the parses it made.
+#[cfg(feature = "doors")]
 pub(crate) async fn described_here(app: &App, read: &str, scope: &crate::rights::Scope) -> Result<Described> {
     if let Some(cmd) = crate::cursors::of(read) {
         return Ok(Described::Cursor(crate::cursors::columns(&cmd?)?));
@@ -840,8 +842,11 @@ pub(crate) async fn described_here(app: &App, read: &str, scope: &crate::rights:
     if crate::text::control(read).is_some() || crate::set::is(read) || crate::vars::change(read).is_some() || crate::rerun::refresh_of(read).is_some() || crate::write::checkpoint(read) {
         return Ok(Described::Nothing);
     }
-    if routines::runs_procedure(read) || single_statement(read).is_none() {
+    if routines::runs_procedure(read) {
         return Ok(Described::Runs);
+    }
+    if single_statement(read).is_none() {
+        return Err(crate::codes::coded("42601", "cannot insert multiple commands into a prepared statement")); // (Postgres's words)
     }
     let Some(one) = front_of(app, read, false, scope).await? else { return Ok(Described::Runs) }; // (an extension's statement)
     if let Some(w) = crate::with_writes::of(&one.text) {
