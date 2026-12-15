@@ -136,7 +136,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
 }
 
 /// Postgres's `FOR UPDATE … SKIP LOCKED`, refused by name at every door, in a transaction (`txn::lock_clause`) or not.
-pub(crate) const SKIP_LOCKED: &str = "SKIP LOCKED isn't built here: a locked row is waited for, or refused at once with NOWAIT (55P03)";
+pub(crate) const SKIP_LOCKED: &str = "SKIP LOCKED isn't built here: a locked row is waited for, or write NOWAIT, which refuses it at once (55P03)";
 
 /// The front's pass for SKIP LOCKED (`skip_locked`), triggered by `locked`: a statement without the word pays nothing.
 pub(crate) fn skip_locked_pass() -> crate::passes::Pass {
@@ -346,7 +346,7 @@ fn clauses(s: &[Token]) -> Option<String> {
             return Some(format!("{} APPLY is SQL Server's: write CROSS JOIN LATERAL (SELECT …) AS x for CROSS APPLY, and LEFT JOIN LATERAL (SELECT …) AS x ON true for OUTER APPLY", w(i).unwrap_or_default()));
         }
         if is(i, "OUTPUT") && matches!(w(i + 1).as_deref(), Some("INSERTED" | "DELETED")) && s.get(i + 2) == Some(&Token::Period) {
-            return Some(format!("OUTPUT {}.… is SQL Server's: end the statement with RETURNING and its columns (RETURNING * for all of them)", w(i + 1).unwrap_or_default().to_lowercase()));
+            return Some(format!("OUTPUT {}.… is SQL Server's: write RETURNING and its columns at the end (RETURNING * for all of them)", w(i + 1).unwrap_or_default().to_lowercase()));
         }
         if is(i, "OPTION") && depth == 0 && s.get(i + 1) == Some(&Token::LParen) && ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"].contains(&first.as_str()) {
             let hint = w(i + 2).unwrap_or_default();
@@ -528,7 +528,7 @@ mod tests {
         assert!(said("SELECT * FROM s UNPIVOT (v FOR c IN ([amount], [qty])) u").starts_with("[amount] is SQL Server's quoting of a name: write \"amount\""));
         assert!(said("SELECT 1; SET NOCOUNT ON").starts_with("SET NOCOUNT"), "any statement of a script");
         assert_eq!(said("REPLACE INTO t_case_401 (id, note) VALUES (1, 'refund')"), "REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO t_case_401 …, or INSERT INTO t_case_401 … ON CONFLICT (key) DO UPDATE SET …");
-        assert!(said("INSERT INTO t (a, b) OUTPUT inserted.id, inserted.b VALUES (3, N'x')").starts_with("OUTPUT inserted.… is SQL Server's: end the statement with RETURNING"));
+        assert!(said("INSERT INTO t (a, b) OUTPUT inserted.id, inserted.b VALUES (3, N'x')").starts_with("OUTPUT inserted.… is SQL Server's: write RETURNING and its columns at the end"));
         assert!(said("DELETE FROM t OUTPUT deleted.* WHERE a = 1").starts_with("OUTPUT deleted.…"));
         assert!(said("WITH n AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM n WHERE n < 5) SELECT n FROM n OPTION (MAXRECURSION 10)").ends_with("leave it out (WITH RECURSIVE … stops when a pass adds no rows)"));
         assert_eq!(said("SELECT 1 AS x OPTION (RECOMPILE)"), "OPTION (RECOMPILE …) is SQL Server's hint to its planner: leave it out");

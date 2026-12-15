@@ -73,10 +73,10 @@ fn declare(s: &str) -> Option<Result<Cmd>> {
     let c = HEAD.captures(s)?;
     let options: Vec<String> = c[2].split_whitespace().map(|w| w.to_uppercase()).collect();
     if options.iter().any(|o| o == "BINARY") {
-        return Some(Err(unsupported("BINARY cursors: a cursor sends its rows as FETCH asks for them")));
+        return Some(Err(coded("0A000", "BINARY cursors: a cursor sends its rows as FETCH asks for them: not supported; write a text cursor")));
     }
     if options.iter().any(|o| o == "SCROLL") && !options.iter().any(|o| o == "NO") {
-        return Some(Err(unsupported("SCROLL cursors: a cursor here moves forward only (NO SCROLL)")));
+        return Some(Err(coded("0A000", "SCROLL cursors: a cursor here moves forward only: not supported; declare it NO SCROLL")));
     }
     let Some(f) = FOR.captures(&c[3]) else { return Some(Err(syntax(&c[3]))) };
     let query = f[2].trim().to_string();
@@ -131,8 +131,6 @@ fn ident(s: &str) -> String {
 }
 
 fn syntax(near: &str) -> anyhow::Error { coded("42601", format!("syntax error at or near \"{near}\"")) }
-
-fn unsupported(what: &str) -> anyhow::Error { coded("0A000", format!("{what}: not supported")) }
 
 fn missing(name: &str) -> anyhow::Error { coded("34000", format!("cursor \"{name}\" does not exist")) }
 

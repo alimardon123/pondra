@@ -755,7 +755,7 @@ pub fn open(sql: &str, lake: &HashMap<String, Vec<String>>, functions: &dyn Func
     };
     let part = partition_by
         .iter()
-        .map(|e| named_column(e).ok_or_else(|| coded("0A000", format!("MATCH_RECOGNIZE: PARTITION BY takes columns; {e} isn't one"))))
+        .map(|e| named_column(e).ok_or_else(|| coded("0A000", format!("MATCH_RECOGNIZE: PARTITION BY takes columns; {e} isn't one: compute it in a subquery and partition by its name"))))
         .collect::<Result<Vec<String>>>()?;
     let (written, within, symbols) = clause_of(pattern, symbols)?;
     let (read, _) = crate::matcher::read(&written)?;
@@ -872,7 +872,7 @@ fn kept_once(what: &str) -> anyhow::Error {
 
 /// The refusal of an EMIT FINAL view of MATCH_RECOGNIZE that open mode can't take, with what to write.
 fn open_refusal(what: impl Display) -> anyhow::Error {
-    coded("0A000", format!("an EMIT FINAL view of MATCH_RECOGNIZE {what}"))
+    coded("0A000", format!("an EMIT FINAL view of MATCH_RECOGNIZE {what}; keep the match in a plain view"))
 }
 
 /// The refusal of a volatile or stable function in a view's `place`: a later run would match the same rows again, and must
@@ -1767,7 +1767,7 @@ fn positional(f: &Function) -> Result<Vec<&Expr>> {
         .iter()
         .map(|a| match a {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Ok(e),
-            _ => Err(coded("0A000", format!("MATCH_RECOGNIZE: {} takes expressions", object(&f.name)))),
+            _ => Err(coded("0A000", format!("MATCH_RECOGNIZE: {} takes expressions: write each argument as an expression", object(&f.name)))),
         })
         .collect()
 }
@@ -1783,7 +1783,7 @@ fn whole(e: Option<&Expr>) -> Result<Option<u64>> {
         Some(Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. })) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
             Ok(Some(n.parse()?))
         }
-        Some(e) => Err(coded("0A000", format!("MATCH_RECOGNIZE: {e} isn't a whole number of rows"))),
+        Some(e) => Err(coded("0A000", format!("MATCH_RECOGNIZE: {e} isn't a whole number of rows: write a whole number, as 3"))),
     }
 }
 
@@ -1943,7 +1943,7 @@ fn aggregate_call(f: &Function, name: &str, cx: &mut Cx) -> Result<Option<String
             let args = positional(f)?;
             let e = first_arg(&args, name)?;
             if navigates(e) {
-                return Err(coded("0A000", "MATCH_RECOGNIZE: a navigation inside an aggregate isn't supported yet: PREV and NEXT take a column"));
+                return Err(coded("0A000", "MATCH_RECOGNIZE: a navigation inside an aggregate isn't supported yet: PREV and NEXT take a column; aggregate the column over its variable instead"));
             }
             let n = whole(args.get(1).copied())?.unwrap_or(1);
             push_lag(e, name == "prev", n, cx)
@@ -1999,7 +1999,7 @@ fn navigation(f: &Function, first: bool, cx: &Cx) -> Result<String> {
     let args = positional(f)?;
     let e = first_arg(&args, if first { "FIRST" } else { "LAST" })?;
     if navigates(e) {
-        return Err(coded("0A000", "MATCH_RECOGNIZE: a navigation of a navigation outside PREV(LAST(…))'s standard forms isn't supported yet"));
+        return Err(coded("0A000", "MATCH_RECOGNIZE: a navigation of a navigation outside PREV(LAST(…))'s standard forms isn't supported yet: use PREV(LAST(…)), as the standard form"));
     }
     let m = whole(args.get(1).copied())?;
     let var = variable_of(e, cx)?;
@@ -2037,7 +2037,7 @@ fn measure_lag(f: &Function, prev: bool, cx: &mut Cx) -> Result<String> {
         None => (e, false, None),
     };
     if navigates(base) {
-        return Err(coded("0A000", "MATCH_RECOGNIZE: a navigation of a navigation outside PREV(LAST(…))'s standard forms isn't supported yet"));
+        return Err(coded("0A000", "MATCH_RECOGNIZE: a navigation of a navigation outside PREV(LAST(…))'s standard forms isn't supported yet: use PREV(LAST(…)), as the standard form"));
     }
     let var = variable_of(base, cx)?;
     let col = push_lag(base, prev, n, cx);
@@ -2057,7 +2057,7 @@ fn has_order_by(f: &Function) -> bool {
 /// is a window over the match's rows, and an ORDER BY of its own is refused: its rows come in the match's order.
 fn aggregate(f: &Function, cx: &mut Cx) -> Result<String> {
     if f.over.is_some() {
-        return Err(coded("0A000", "MATCH_RECOGNIZE: a window inside a measure isn't supported yet"));
+        return Err(coded("0A000", "MATCH_RECOGNIZE: a window inside a measure isn't supported yet: write the window in a subquery, and measure its column"));
     }
     if cx.frame.is_some() && has_order_by(f) {
         return Err(coded(
@@ -2741,7 +2741,7 @@ mod tests {
         assert_eq!(crate::codes::of(&err), "0A000");
         assert_eq!(
             err.to_string(),
-            "an EMIT FINAL view of MATCH_RECOGNIZE reads a table directly: make it a plain view"
+            "an EMIT FINAL view of MATCH_RECOGNIZE reads a table directly: make it a plain view; keep the match in a plain view"
         );
     }
 

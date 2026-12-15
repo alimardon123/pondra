@@ -344,7 +344,7 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
     let Some((written, keys)) = c.references.clone() else { return Ok(()) };
     let (elsewhere, parent) = crate::ddl::resolve(lake, &written).await?;
     if elsewhere.is_some() {
-        return Err(coded("0A000", format!("cross-database references are not implemented: \"{written}\"")));
+        return Err(coded("0A000", format!("cross-database references are not implemented: \"{written}\"; write the key to a table of this database")));
     }
     let short = parent.rsplit('.').next().unwrap_or(&parent).to_string();
     let found: Option<TableMeta>;

@@ -71,7 +71,7 @@ pub fn of(k: &ast::TableConstraint, table: &str, links: Option<&[(String, crate:
 
 fn unique(name: Option<String>, columns: Vec<String>, u: &ast::UniqueConstraint, table: &str) -> Result<Constraint> {
     if matches!(u.nulls_distinct, ast::NullsDistinctOption::NotDistinct) {
-        return Err(crate::codes::coded("0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet: a UNIQUE column holds any number of NULLs, as by default"));
+        return Err(crate::codes::coded("0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet: a UNIQUE column holds any number of NULLs, as by default; write plain UNIQUE"));
     }
     deferred(&u.characteristics)?;
     Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, full: false, id: String::new() })
@@ -98,7 +98,7 @@ fn foreign(name: Option<String>, columns: Vec<String>, f: &ast::ForeignKeyConstr
         }
     }
     if matches!(f.match_kind, Some(ast::ConstraintReferenceMatchKind::Partial)) {
-        return Err(coded("0A000", "MATCH PARTIAL not yet implemented"));
+        return Err(coded("0A000", "MATCH PARTIAL not yet implemented: leave MATCH out, which is MATCH SIMPLE"));
     }
     let full = matches!(f.match_kind, Some(ast::ConstraintReferenceMatchKind::Full)); // (L6's rule 3)
     // (its ON VIOLATION by the name its text gives, before any default name is made: another FOREIGN KEY's can't take it, D2)
@@ -126,8 +126,8 @@ fn fact(name: Option<String>, kind: Kind, columns: Vec<String>, references: Opti
 
 fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
     match c {
-        Some(c) if c.deferrable == Some(true) => Err(crate::codes::coded("0A000", "DEFERRABLE: a constraint is checked at each statement")),
-        Some(c) if c.initially == Some(ast::DeferrableInitial::Deferred) => Err(crate::codes::coded("0A000", "INITIALLY DEFERRED: a constraint is checked at each statement")),
+        Some(c) if c.deferrable == Some(true) => Err(crate::codes::coded("0A000", "DEFERRABLE: a constraint is checked at each statement; leave it out, as it is by default")),
+        Some(c) if c.initially == Some(ast::DeferrableInitial::Deferred) => Err(crate::codes::coded("0A000", "INITIALLY DEFERRED: a constraint is checked at each statement; write INITIALLY IMMEDIATE, or leave it out")),
         _ => Ok(()),
     }
 }
@@ -161,7 +161,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
     }
     if let Some(k) = d.constraints.iter().find(|k| matches!(k.on, Some(crate::rules::OnViolation::Drop | crate::rules::OnViolation::Fail))) {
         // (a page's writes check no link: `links` stays empty below; NOT ENFORCED alone is a fact a page takes)
-        return Err(crate::codes::coded("0A000", format!("{}: a FOREIGN KEY's ON VIOLATION is a node's table's for now (NOT ENFORCED alone keeps {} as a fact)", c.name, k.name)));
+        return Err(crate::codes::coded("0A000", format!("{}: a FOREIGN KEY's ON VIOLATION is a node's table's for now: write it on a node, or use NOT ENFORCED alone, which keeps {} as a fact", c.name, k.name)));
     }
     // The columns as the node's table holds them: each type as `create_spec` and `create_table` write it, the delete marker last.
     let mut fields: Vec<(String, String)> = schema
@@ -324,7 +324,7 @@ pub fn identity_of(c: &ast::ColumnDef) -> Result<Option<Identity>> {
     let mut out = None;
     for o in &c.options {
         out = match &o.option {
-            ast::ColumnOption::Generated { generation_expr: Some(e), .. } => return Err(crate::codes::coded("0A000", format!("{} … GENERATED ALWAYS AS ({e}): generated columns come after 1.0 (a view can compute it)", c.name))),
+            ast::ColumnOption::Generated { generation_expr: Some(e), .. } => return Err(crate::codes::coded("0A000", format!("{} … GENERATED ALWAYS AS ({e}): generated columns come after 1.0; write a view that computes it", c.name))),
             ast::ColumnOption::Generated { generated_as, sequence_options, .. } => {
                 let always = matches!(generated_as, ast::GeneratedAs::Always);
                 Some(Identity { always, declared: options(sequence_options.as_deref().unwrap_or_default())?, ..Default::default() })
@@ -394,7 +394,7 @@ pub fn sql_type(t: &ast::DataType) -> Result<Option<String>> {
         // (a column type of the registry's by its name alone, INET: `column_types`)
         D::Custom(name, args) if args.is_empty() && name.0.len() == 1 => Ok(crate::column_types::named(&name.to_string().to_lowercase()).map(|t| t.name.to_string())),
         D::Array(A::AngleBracket(e) | A::SquareBracket(e, _) | A::Parenthesis(e)) if matches!(**e, D::Uuid) => {
-            Err(crate::codes::coded("0A000", "UUID[]: an array of uuids isn't kept yet (TEXT[] holds them as text, or a table of its own holds one a row)"))
+            Err(crate::codes::coded("0A000", "UUID[]: an array of uuids isn't kept yet; write TEXT[] to hold them as text, or a table of its own with a row each"))
         }
         _ => Ok(None),
     }

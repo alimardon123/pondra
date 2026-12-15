@@ -190,7 +190,7 @@ async fn exchange(open: &Open, url: &str, batch: RecordBatch) -> Result<ArrayRef
 
 #[cfg(target_arch = "wasm32")]
 async fn exchange(_: &Open, _: &str, _: RecordBatch) -> Result<ArrayRef> {
-    Err(crate::codes::coded("0A000", "a page calls no function's Flight server: a browser speaks no gRPC"))
+    Err(crate::codes::coded("0A000", "a page calls no function's Flight server: a browser speaks no gRPC; call the function from a node"))
 }
 
 /// Connections are kept: one per server, shared by every query (gRPC multiplexes them).

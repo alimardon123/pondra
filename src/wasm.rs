@@ -446,7 +446,7 @@ pub fn load(bytes: &[u8], sha256: &str) -> Result<Loaded> {
     let component = compiled(bytes, sha256)?;
     let imports: Vec<String> = component.component_type().imports(engine()).map(|(import, _)| import.to_string()).collect();
     if let Some(missing) = imports.iter().find(|i| !OFFERED.contains(&i.as_str())) {
-        return Err(coded("0A000", format!("needs {missing}, which Pondra {} doesn't offer (it offers {})", env!("CARGO_PKG_VERSION"), offered())));
+        return Err(coded("0A000", format!("needs {missing}, which Pondra {} doesn't offer (it offers {}); write the module without {missing}", env!("CARGO_PKG_VERSION"), offered())));
     }
     let mut linker: Linker<Held> = Linker::new(engine());
     Extension::add_to_linker::<Held, wasmtime::component::HasSelf<Held>>(&mut linker, |held| held)?;

@@ -315,7 +315,7 @@ CASES = [
     ("sqlserver", "CREATE TABLE t_case_601 (id INT IDENTITY(1,1) PRIMARY KEY, order_id INT NOT NULL REFERENCES orders(id), note NVARCHAR(50) NULL, qty INT CONSTRAINT ck_qty CHECK (qty > 0) DEFAULT 1, created_at DATETIME2 DEFAULT SYSDATETIME(), flag BIT NOT NULL DEFAULT 0)", ("0A000", "DATETIME2 is SQL Server's: write TIMESTAMP")),
     ("sqlserver", "SELECT customer_id, SUM(amount) AS total INTO t_case_602 FROM orders GROUP BY customer_id"),
     ("sqlserver", "INSERT INTO t_case_601 (order_id, note, qty) VALUES (1, N'gift', 2), (2, N'rush', 1)"),
-    ("sqlserver", "INSERT INTO t_case_601 (order_id, note) OUTPUT inserted.id, inserted.note VALUES (3, N'refund')", ("0A000", "OUTPUT inserted.… is SQL Server's: end the statement with RETURNING")),
+    ("sqlserver", "INSERT INTO t_case_601 (order_id, note) OUTPUT inserted.id, inserted.note VALUES (3, N'refund')", ("0A000", "OUTPUT inserted.… is SQL Server's: write RETURNING and its columns at the end")),
     ("sqlserver", "UPDATE o SET o.tags = c.country FROM orders AS o INNER JOIN customers AS c ON c.id = o.customer_id WHERE o.id = 4", ("0A000", "UPDATE … FROM takes one table or subquery")),
     ("sqlserver", "MERGE INTO t_case_602 AS tgt USING customers AS src ON tgt.customer_id = src.id WHEN MATCHED THEN UPDATE SET tgt.total = tgt.total + 0 WHEN NOT MATCHED THEN INSERT (customer_id, total) VALUES (src.id, 0)"),
     ("sqlserver", "ALTER TABLE t_case_601 ADD channel NVARCHAR(20) NULL"),

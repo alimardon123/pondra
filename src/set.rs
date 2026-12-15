@@ -664,7 +664,7 @@ fn language_named(value: &str) -> Result<String> {
 /// so. None for any other name, and in a build with Spark SQL (`spark_built`).
 fn spark_left_out(value: &str, spark_built: bool) -> Option<anyhow::Error> {
     let v = value.trim().to_ascii_lowercase();
-    (!spark_built && ["spark", "databricks"].contains(&v.as_str())).then(|| crate::codes::coded("0A000", format!("language {value}: this lean build leaves out Spark SQL (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD)))
+    (!spark_built && ["spark", "databricks"].contains(&v.as_str())).then(|| crate::codes::coded("0A000", format!("language {value}: this lean build leaves out Spark SQL (built without the spark feature); run the standard pondra program, which opens the same lake and settings")))
 }
 
 /// A lean build refuses a node's Spark SQL language (`PONDRA_LANGUAGE`, or `PONDRA_SQL_OPTIONS`'s dialect), which it would
@@ -676,7 +676,7 @@ pub(crate) fn node_language_refused() -> Result<()> {
     }
     for (from, v) in [("PONDRA_LANGUAGE", crate::env::get("PONDRA_LANGUAGE")), ("PONDRA_SQL_OPTIONS dialect", node_dialect())] {
         if let Some(v) = v.filter(|v| spark_left_out(v, false).is_some()) {
-            return Err(crate::codes::coded("0A000", format!("{from} {v}: this lean build leaves out Spark SQL (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD)));
+            return Err(crate::codes::coded("0A000", format!("{from} {v}: this lean build leaves out Spark SQL (built without the spark feature); run the standard pondra program, which opens the same lake and settings")));
         }
     }
     Ok(())

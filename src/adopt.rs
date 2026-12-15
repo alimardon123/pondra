@@ -136,7 +136,7 @@ impl Recordings {
 /// Leader, under the lake's lock: other engines' commits recorded (`Recording::record`); refused by name in a build without
 /// the Iceberg part.
 pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commit>, nodes: &[String], me: &str, retain_ms: u64) -> Result<serde_json::Value> {
-    let c = Recordings::get().ok_or_else(|| crate::codes::coded("0A000", "this build has no Iceberg part: another engine's commit needs it"))?;
+    let c = Recordings::get().ok_or_else(|| crate::codes::coded("0A000", "this build has no Iceberg part: another engine's commit needs it; use the standard pondra program, which has it"))?;
     (c.record)(lake, seq, commits, nodes, me, retain_ms).await
 }
 

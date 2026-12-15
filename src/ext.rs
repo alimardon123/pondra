@@ -112,7 +112,7 @@ pub(crate) fn owners_only(place: &str, words: String) -> Result<()> {
 /// Only a page's tab reads its own blob (`blob_with`, wasm32), so nothing off the page may read one, and no secret covers one.
 /// On a page there is nothing to refuse.
 fn off_page(u: &str) -> Result<()> {
-    ensure!(!(BLOB.get().is_none() && is_blob(u)), crate::codes::coded("0A000", format!("{u}: a blob: URL is a browser tab's own file: only that tab's page reads it")));
+    ensure!(!(BLOB.get().is_none() && is_blob(u)), crate::codes::coded("0A000", format!("{u}: a blob: URL is a browser tab's own file: only that tab's page reads it; read the file from the page, or give the node a URL it reaches")));
     Ok(())
 }
 
@@ -405,7 +405,7 @@ pub async fn check_urls(lake: &Lake, urls: &[&str], scope: &crate::rights::Scope
     if KEPT_FOLDER.try_with(|_| ()).is_ok() {
         // (before any shortcut: what the resolver caches for an own table never depends on who resolved it first)
         if let Some(u) = urls.iter().find(|u| !kept_file(lake, u)) {
-            return Err(crate::codes::coded("0A000", format!("{u} is outside the folder of the table whose metadata names it")));
+            return Err(crate::codes::coded("0A000", format!("{u} is outside the folder of the table whose metadata names it: use a path inside that folder")));
         }
     }
     if reads_any_url() {
@@ -1730,7 +1730,7 @@ fn made(name: &str, mut params: BTreeMap<String, String>) -> Result<Secret> {
     let scope = params.remove("scope");
     ensure!(t != "git" || scope.is_some(), "a git secret says where its token may go: SCOPE 'https://github.com/acme'");
     if let Some(s) = &scope {
-        ensure!(!is_blob(s), crate::codes::coded("0A000", format!("{s}: a blob: URL is a browser tab's own file: only that tab's page reads it, so no secret's SCOPE may be one")));
+        ensure!(!is_blob(s), crate::codes::coded("0A000", format!("{s}: a blob: URL is a browser tab's own file: only that tab's page reads it, so no secret's SCOPE may be one: give the secret a URL the node reaches")));
         ensure!(scheme(s).is_some_and(|x| schemes.contains(&x)), "a {t} secret's SCOPE is a URL of {}", schemes.iter().map(|s| format!("{s}://")).collect::<Vec<_>>().join(" or "));
     }
     let (sealed, key) = seal_new(&serde_json::to_vec(&params)?)?;
