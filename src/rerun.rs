@@ -2711,23 +2711,52 @@ fn kept_diff(meta: &TableMeta, r: &Rerun, work: &Work, none: bool, read: &[Recor
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Changed {
     seen: u64,
+    /// Its rows, old and new, its `more` parts' too.
     pub rows: usize,
     old: String,
     new: String,
     /// The pick's words (`to_run`) for the run this change is of (a member from before sends none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// A split run's other parts (`split`), each as it was worked out, read with this one (`parts`): the member that split
+    /// the run hands them on without reading and writing them again. Only a member of the leader's release works its runs
+    /// (`views::placed`, `Members::alike`), so the leader that reads this change knows the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<Changed>,
 }
 
 impl Changed {
     fn of(seen: u64, (old, new): (RecordBatch, RecordBatch), why: Option<String>) -> Result<Changed> {
         use base64::Engine;
         let code = |b: RecordBatch| -> Result<String> { Ok(base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(&[b])?)) };
-        Ok(Changed { seen, rows: old.num_rows() + new.num_rows(), old: code(old)?, new: code(new)?, why })
+        Ok(Changed { seen, rows: old.num_rows() + new.num_rows(), old: code(old)?, new: code(new)?, why, more: vec![] })
     }
 
+    /// A split run's one change (`split`): its parts, each as it was worked out, the first carrying the others (`more`).
+    fn joined(mut parts: Vec<Changed>, why: String) -> Option<Changed> {
+        let mut first = (!parts.is_empty()).then(|| parts.remove(0))?;
+        first.rows += parts.iter().map(|p| p.rows).sum::<usize>();
+        first.why = Some(why);
+        first.more = parts;
+        Some(first)
+    }
+
+    /// The view's rows it replaces and the rows in their place, its `more` parts' with them, and the oldest version of the
+    /// view's rows any part read (`seen`).
     fn parts(self) -> Result<(u64, RecordBatch, RecordBatch)> {
-        Ok((self.seen, read_batch(&self.old)?, read_batch(&self.new)?))
+        let (old, new) = (read_batch(&self.old)?, read_batch(&self.new)?);
+        if self.more.is_empty() {
+            return Ok((self.seen, old, new));
+        }
+        let (mut seen, mut olds, mut news) = (self.seen, vec![old], vec![new]);
+        for part in self.more {
+            let (s, old, new) = part.parts()?;
+            seen = seen.min(s);
+            olds.push(old);
+            news.push(new);
+        }
+        let union = |b: &[RecordBatch]| datafusion::arrow::compute::concat_batches(&b[0].schema(), b);
+        Ok((seen, union(&olds)?, union(&news)?))
     }
 }
 
@@ -2780,8 +2809,8 @@ enum Split { Whole, Done(Option<Changed>) }
 /// A big run's touched keys split by key range over the members that work runs (`Ranges` over the alike members but the
 /// leader that offer what its functions need, `spmd::offering`, dealt once for the whole run, so a member that joins or
 /// leaves meanwhile can't split one key two ways): each other member's keys handed to it (`views::fanned`), this member's
-/// own and every part not worked out there worked out here in one go, and the parts unioned into the one `Changed` the
-/// leader commits. `Split::Whole` when the run doesn't split:
+/// own and every part not worked out there worked out here in one go, and the parts handed on as they came in the one
+/// `Changed` the leader commits (`Changed::joined`: none read and written again here). `Split::Whole` when the run doesn't split:
 /// fewer keys than the line (`split_line`), or fewer than two members to split over.
 #[allow(clippy::too_many_arguments)]
 async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, keys: &[RecordBatch], rows: Option<&[u64]>, why: &str) -> Result<Split> {
@@ -2797,6 +2826,8 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
     if over.len() < 2 || !over.iter().any(|m| m == me) {
         return Ok(Split::Whole);
     }
+    let t0 = Instant::now();
+    let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view} (split): {w} {:.3} s", t0.elapsed().as_secs_f64()) };
     let job = crate::views::job_id(view, v);
     let ranges = crate::place::Ranges::of(job, &over)?;
     let all = datafusion::arrow::compute::concat_batches(&keys[0].schema(), keys)?;
@@ -2817,8 +2848,18 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
     }
     let (own_is_empty, parts_count) = (own.is_empty(), own.len() + sent.len());
     let bound = crate::views::part_bound(&app.lake, view);
-    let own_part = async { if own.is_empty() { Ok(None) } else { worked_part_of(&app.lake, view, v, now, own, rows.map(<[u64]>::to_vec)).await.map(Some) } };
-    let (answers, own_changed) = tokio::join!(crate::views::fanned(app, away, bound), own_part);
+    tr("dealt");
+    let own_part = async {
+        let part = if own.is_empty() { Ok(None) } else { worked_part_of(&app.lake, view, v, now, own, rows.map(<[u64]>::to_vec)).await.map(Some) };
+        tr("this member's part worked out");
+        part
+    };
+    let fanned = async {
+        let answers = crate::views::fanned(app, away, bound).await;
+        tr("the other members' parts back");
+        answers
+    };
+    let (answers, own_changed) = tokio::join!(fanned, own_part);
     let mut got = vec![];
     if let Some(c) = own_changed? {
         got.push(c);
@@ -2839,18 +2880,8 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
     if !back.is_empty() {
         got.push(worked_part_of(&app.lake, view, v, now, back, rows.map(<[u64]>::to_vec)).await?);
     }
-    let (mut seen, mut olds, mut news) = (u64::MAX, vec![], vec![]);
-    for c in got {
-        let (s, old, new) = c.parts()?;
-        seen = seen.min(s);
-        olds.push(old);
-        news.push(new);
-    }
-    let (Some(first_old), Some(first_new)) = (olds.first(), news.first()) else { return Ok(Split::Whole) };
-    let old = datafusion::arrow::compute::concat_batches(&first_old.schema(), &olds)?;
-    let new = datafusion::arrow::compute::concat_batches(&first_new.schema(), &news)?;
     let why = format!("{why}; its {n} keys split over {} members, {here} of {parts_count} parts worked out on this one", over.len());
-    Ok(Split::Done(Some(Changed::of(seen, (old, new), Some(why))?)))
+    Ok(Changed::joined(got, why).map_or(Split::Whole, |c| Split::Done(Some(c))))
 }
 
 /// A member's part of a split run (`views::Run::Part`): the keys given, worked out as of `now`, without a `to_run` of its own.
@@ -5109,5 +5140,24 @@ mod tests {
         small.weighed(false, Some((ms(3), 1_000)));
         small.ran(&Work::Every, ms(12));
         assert_eq!(small.whole, Some(ms(12)), "a weighing that ran from its keys isn't taken out of a whole run after it");
+    }
+
+    /// A split run's change (`Changed::joined`) carries its parts as they were worked out, and the leader reads them as one
+    /// (`parts`): every part's rows, unioned, the oldest version any part read, and the rows of all; through JSON, as a
+    /// member hands it back. A change with no other parts writes no `more`, as before it was.
+    #[test]
+    fn a_split_runs_change_hands_its_parts_on_as_they_came() -> Result<()> {
+        let rows = |k: &[i64]| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(k.to_vec())) as ArrayRef)]).unwrap();
+        let part = |seen, old: &[i64], new: &[i64]| Changed::of(seen, (rows(old), rows(new)), None).unwrap();
+        let one = part(7, &[1], &[1, 2]);
+        assert!(!serde_json::to_string(&one)?.contains("more"), "a whole run's change is written as before");
+        let joined = Changed::joined(vec![one, part(5, &[3, 4], &[3]), part(9, &[], &[6])], "split".into()).context("parts")?;
+        assert_eq!((joined.rows, joined.why.as_deref()), (7, Some("split")));
+        let back: Changed = serde_json::from_str(&serde_json::to_string(&joined)?)?;
+        let (seen, old, new) = back.parts()?;
+        let ks = |b: &RecordBatch| b.column(0).as_primitive::<Int64Type>().values().to_vec();
+        assert_eq!((seen, ks(&old), ks(&new)), (5, vec![1, 3, 4], vec![1, 2, 3, 6]));
+        assert!(Changed::joined(vec![], "none".into()).is_none());
+        Ok(())
     }
 }
