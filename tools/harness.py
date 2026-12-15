@@ -26437,10 +26437,12 @@ def uuids():
         # (and a value sent apart, typed: `"params"`, by number or name, read as the same string written in is)
         sent_apart = lambda sql, params: json.dumps({"sql": sql, "params": params})
         apart = [r["name"] for r in call(port, "POST", "/sql", sent_apart("SELECT name FROM u WHERE id = $1 OR ref IN ($r)", {"1": u0.upper(), "r": "{" + ids["UPDATE"] + "}"}).encode(), timeout=60, headers=JSON)]
-        apart_bad = err(sent_apart("SELECT name FROM u WHERE ref = $1", {"1": "nope"}), h=JSON)[:2]  # (not the key: a key lookup of 'nope' finds no row)
+        # ('nope' sent so finds no row, as 'nope' written there does: a value is read where the same string written there is)
+        apart_bad = [call(port, "POST", "/sql", sent_apart("SELECT name FROM u WHERE ref = $1", {"1": "nope"}).encode(), timeout=60, headers=JSON),
+                     q("SELECT name FROM u WHERE ref = 'nope'")]
         info["other spellings: sent (door: ok), read back, found by an upper-case literal (HTTP, Postgres), a text column; "
-             "found by those sent as params over HTTP; 'nope' as one (status, sqlstate)"] = [sent, back, sorted(found), pg_found, text, sorted(apart), apart_bad]
-        return all(sent.values()) and back == want and sorted(found) == sorted(apart) == ["sp-0", "sp-4"] and pg_found == [("sp-0",)] and text == [u0.upper()] and apart_bad[1] == "22P02"
+             "found by those sent as params over HTTP; rows of 'nope' as one and written in"] = [sent, back, sorted(found), pg_found, text, sorted(apart), apart_bad]
+        return all(sent.values()) and back == want and sorted(found) == sorted(apart) == ["sp-0", "sp-4"] and pg_found == [("sp-0",)] and text == [u0.upper()] and apart_bad == [[], []]
 
     def accepted_everywhere():
         sent = {}
@@ -26691,7 +26693,7 @@ def uuids():
         check("every write door takes a canonical uuid and the rows read back with their ids and refs", accepted_everywhere)
         check("SQL reads upper case, braces and no hyphens as Postgres does: written canonical by every SQL door (INSERT, "
               "INSERT … SELECT, UPDATE, Postgres, pondra sql), found by id = 'A0EE…' (HTTP, Postgres) and by id = $1 sent so (HTTP's params; "
-              "'nope' 22P02), text left alone", spelled_as_postgres)
+              "'nope' finds no row, as written in), text left alone", spelled_as_postgres)
         check("COPY FROM STDIN reads them as Postgres's does ('nope' refused 22P02); CREATE TABLE … AS SELECT keeps its uuid columns "
               "(psycopg gets uuid.UUID, 'nope' refused, SHOW CREATE says UUID)", copy_and_ctas)
         check("casts: upper case normalizes; CAST('nope') is 22P02; TRY_CAST('nope') is NULL", casts)
