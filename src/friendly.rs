@@ -1727,7 +1727,7 @@ impl VisitorMut for Friendly {
         let wanted = needed || s.projection.iter().any(|i| unnested(i).is_some());
         let from = s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
-        let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (r.to_string(), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
+        let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (crate::text::print(r), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
             true => {
                 let probe = self.over(format!("SELECT * FROM {from} LIMIT 0"));
@@ -1739,7 +1739,7 @@ impl VisitorMut for Friendly {
         // columns come from are probed here, whether or not it probed them itself, since its FROM may hold this select: `scope_items`)
         let outer = match later_aliases(s) {
             true => {
-                let inner = s.to_string();
+                let inner = crate::text::print(&*s); // (as `items` prints each FROM item: `scope_items` finds them in it)
                 let probes: Vec<String> = self.froms.iter().map(|f| scope_items(f, &inner)).filter(|i| !i.is_empty()).map(|i| format!("SELECT * FROM {} LIMIT 0", i.join(", "))).collect();
                 let mut outer = Vec::new();
                 for probe in probes {
