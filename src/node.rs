@@ -13980,6 +13980,92 @@ mod tests {
         .await
     }
 
+    /// 12-15 audit L10: while a node runs a release before `RELEASED`, a registered table's DROP keeps its drop and its folder to a later
+    /// round, and the round's other expiry (a plain table's drop) goes on; once every node knows `RELEASED`, the next round hands it back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registered_tables_drop_waits_for_every_node_to_know_its_format_and_the_round_goes_on() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let hadoop = engine_table(&app, "ev", "(1, 'a'), (2, 'b'), (3, 'c')").await;
+            run_sql(&app, &node, &format!("CREATE TABLE r USING iceberg FROM '{hadoop}'")).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO r VALUES (4, 'd')").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "DROP TABLE t").await.unwrap();
+            run_sql(&app, &node, "DROP TABLE r").await.unwrap();
+            let before = under(&app, "data/ev").await;
+            sleep3().await;
+            drop_past_its_time(&app, "r").await;
+            drop_past_its_time(&app, "t").await;
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::RELEASED, "the lake is below that format");
+            crate::format::as_if_a_node_knew(&lake, crate::format::RELEASED - 1);
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert!(lake.cat.scan::<crate::ddl::Dropped>("dt/t/", "dt/t0").await.unwrap().is_empty(), "the plain table's drop goes on this round");
+            assert!(!lake.cat.scan::<crate::ddl::Dropped>("dt/r/", "dt/r0").await.unwrap().is_empty(), "the registered table's drop waits for every node");
+            let kept = under(&app, "data/ev").await;
+            assert!(before.iter().all(|f| kept.contains(f)), "its folder's files stay: {before:?} then {kept:?}");
+            assert!(lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key("ev")).await.unwrap().is_none(), "nothing handed back yet");
+            crate::format::as_if_a_node_knew(&lake, crate::format::RELEASED);
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert!(lake.cat.scan::<crate::ddl::Dropped>("dt/r/", "dt/r0").await.unwrap().is_empty(), "the next round takes the drop");
+            let released = lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key("ev")).await.unwrap();
+            assert_eq!(released.map(|d| d.name), Some("r".to_string()), "its folder is handed back");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::RELEASED, "the lake is at that format");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// 12-15 audit M5: a live registered table's folder is another engine's too, so the daily orphan pass leaves an object its chain
+    /// doesn't name, a day old, alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registered_tables_folder_keeps_an_object_its_chain_doesnt_name() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let hadoop = engine_table(&app, "ev", "(1, 'a'), (2, 'b'), (3, 'c')").await;
+            run_sql(&app, &node, &format!("CREATE TABLE r USING iceberg FROM '{hadoop}'")).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO r VALUES (4, 'd')").await.unwrap();
+            put_x(&app, "data/ev/data/other-engine.parquet").await; // (written through the other engine's own catalog: no chain of ours names it)
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (an object a day old)
+            crate::tier::own_upkeep(&app.lake, "r", crate::log::now_ms(), 0, None, true, &app.lock).await.unwrap();
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 0);
+            assert!(under(&app, "data/ev").await.iter().any(|f| f.ends_with("/other-engine.parquet")), "the object stays");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM r").await.unwrap(), "4", "the table reads its rows");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// 12-15 audit M6: an own table's folder can't be registered while its dropped table's kept drop uses it, nor after that drop expires
+    /// (its newest metadata went with the folder).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_own_tables_folder_is_not_registered_before_or_after_its_drop_expires() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (id BIGINT, name TEXT) USING iceberg").await.unwrap();
+            let (e1, r1, b1) = engine_parquet(&app, "ice", "e1.parquet", vec![("id", 1, longs(vec![1, 2])), ("name", 2, texts_of(vec!["a", "b"]))]).await;
+            door_commit(&app, &node, "ice", &engine_commit(&app, "ice", &[(0, &e1, r1, b1, "PARQUET")], "append").await).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let newest = own_metadata(&app, "ice").await.0;
+            run_sql(&app, &node, "DROP TABLE ice").await.unwrap();
+            let before = run_sql(&app, &node, &format!("CREATE TABLE x USING iceberg FROM '{newest}'")).await;
+            assert!(before.is_err(), "the kept drop uses the folder: {before:?}");
+            sleep3().await;
+            drop_past_its_time(&app, "ice").await;
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert!(under(&app, "data/ice").await.is_empty(), "the dropped folder goes whole");
+            let after = run_sql(&app, &node, &format!("CREATE TABLE x USING iceberg FROM '{newest}'")).await;
+            assert!(after.is_err(), "its metadata is gone with the folder: {after:?}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// M5: the REST drop (`DELETE …/tables/{table}`, Iceberg's) hands a registered table's folder back, unless `purgeRequested=true`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rest_drop_hands_a_registered_tables_folder_back_unless_purge_is_requested() {
@@ -15480,6 +15566,61 @@ mod tests {
             // (nothing left to merge: a further upkeep moves nothing)
             crate::tier::own_upkeep(&app.lake, "ice", now, 0, None, false, &app.lock).await.unwrap();
             assert_eq!(own_metadata(&app, "ice").await.0, pointer, "the pointer does not move");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// 12-15 audit L6: `commit.manifest-merge.enabled` set to anything but "true" merges nothing, "TRUE" merges as on; and a merge that fails
+    /// leaves its upkeep going (the pointer moves, the log is trimmed, no merge lands).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_iceberg_tables_failed_merge_leaves_its_upkeep_going_and_merge_disabled_merges_nothing() {
+        use serde_json::json;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ice (a BIGINT) USING iceberg").await.unwrap();
+            let uuid = own_metadata(&app, "ice").await.1["table-uuid"].clone();
+            let set = |updates: serde_json::Value| json!({"requirements": [{"type": "assert-table-uuid", "uuid": uuid}], "updates": [{"action": "set-properties", "updates": updates}]});
+            door_commit(&app, &node, "ice", &set(json!({"commit.manifest.min-count-to-merge": "3", "commit.manifest-merge.enabled": "false"}))).await.unwrap_or_else(|e| panic!("{e:?}"));
+            for i in 1..=4 {
+                run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({i})")).await.unwrap();
+            }
+            let (_, meta) = own_metadata(&app, "ice").await;
+            let manifests = manifests_of(&app, &current_of(&meta)).await.len();
+            assert_eq!(manifests, 4, "one manifest per INSERT");
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, false, &app.lock).await.unwrap();
+            let (_, meta) = own_metadata(&app, "ice").await;
+            assert_ne!(current_of(&meta)["summary"]["operation"], "replace", "disabled: nothing is merged");
+            assert_eq!(manifests_of(&app, &current_of(&meta)).await.len(), manifests, "the manifests are as they were");
+
+            door_commit(&app, &node, "ice", &set(json!({"commit.manifest-merge.enabled": "TRUE"}))).await.unwrap_or_else(|e| panic!("{e:?}"));
+            crate::tier::own_upkeep(&app.lake, "ice", crate::log::now_ms(), 0, None, false, &app.lock).await.unwrap();
+            let (_, meta) = own_metadata(&app, "ice").await;
+            assert_eq!(current_of(&meta)["summary"]["operation"], "replace", "\"TRUE\" is on: the four merge");
+            assert_eq!(manifests_of(&app, &current_of(&meta)).await.len(), 1, "the four merged into one");
+            assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "10");
+
+            // (a merge that fails: its newest metadata's list is broken, and the log passes its cap)
+            run_sql(&app, &node, "CREATE TABLE ice2 (a BIGINT) USING iceberg").await.unwrap();
+            let uuid2 = own_metadata(&app, "ice2").await.1["table-uuid"].clone();
+            door_commit(&app, &node, "ice2", &serde_json::json!({"requirements": [{"type": "assert-table-uuid", "uuid": uuid2}],
+                "updates": [{"action": "set-properties", "updates": {"commit.manifest.min-count-to-merge": "3"}}]})).await.unwrap_or_else(|e| panic!("{e:?}"));
+            for i in 1..=102 {
+                run_sql(&app, &node, &format!("INSERT INTO ice2 VALUES ({i})")).await.unwrap();
+            }
+            let (pointer, meta) = own_metadata(&app, "ice2").await;
+            let snapshot = current_of(&meta);
+            let list = app.lake.inside(snapshot["manifest-list"].as_str().unwrap()).unwrap();
+            put_x(&app, &list).await;
+            crate::tier::own_upkeep(&app.lake, "ice2", crate::log::now_ms(), 0, None, false, &app.lock).await.unwrap_or_else(|e| panic!("its upkeep goes on: {e:?}"));
+            let (moved, meta) = own_metadata(&app, "ice2").await;
+            assert_ne!(moved, pointer, "its pointer moves: the log is trimmed");
+            assert!(meta["metadata-log"].as_array().map_or(0, |l| l.len()) <= 100, "the log is kept to its cap");
+            assert_eq!(current_of(&meta)["snapshot-id"], snapshot["snapshot-id"], "no merge lands");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())

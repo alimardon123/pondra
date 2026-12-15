@@ -443,7 +443,16 @@ async fn upkeep(lake: &Lake, name: &str, meta: &TableMeta, keep: crate::table_fo
     let now = crate::clock::wall_ms() as i64;
     let ends: Vec<i64> = (0..log.len()).map(|i| log.get(i + 1).map_or(now, |e| e["timestamp-ms"].as_i64().unwrap_or(0))).collect();
     let from = (0..log.len()).rev().take_while(|i| ends[*i] > keep.metadata_from as i64).last().unwrap_or(log.len()).max(log.len().saturating_sub(METADATA_KEPT));
-    let merged = crate::write_iceberg::merged(lake, &folder, &current, now).await?; // (its small manifests of the current snapshot, merged into one replace: 12-14 audit M7)
+    // (its small manifests of the current snapshot, merged into one replace: 12-14 audit M7. One that fails leaves them as they
+    // are, named and counted, and the snapshots' expiry and the log go on: 12-15 audit L6)
+    let merged = match crate::write_iceberg::merged(lake, &folder, &current, now).await {
+        Ok(merged) => merged,
+        Err(e) => {
+            eprintln!("upkeep of {name}: its manifests' merge: {e:#}");
+            lake.node.metrics.job_failed("tiering");
+            None
+        }
+    };
     let write = !let_go.is_empty() || logged > METADATA_KEPT || merged.is_some();
     let mut up = crate::table_formats::Upkept { past_from_ms, ..Default::default() };
     if !write && !keep.named {

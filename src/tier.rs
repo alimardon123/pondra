@@ -1593,7 +1593,7 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
     let mut handed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     if dropped.iter().any(|(_, d)| expired(d)) {
         let live = TABLES.all(&lake.cat).await?;
-        let used: std::collections::HashSet<String> = live.iter().filter(|(n, _)| !let_gone.contains(n.as_str())).map(|(n, m)| m.folder(n).to_string()).chain(dropped.iter().filter(|(_, d)| !expired(d)).map(|(k, d)| folder(k, &d.meta))).collect();
+        let mut used: std::collections::HashSet<String> = live.iter().filter(|(n, _)| !let_gone.contains(n.as_str())).map(|(n, m)| m.folder(n).to_string()).chain(dropped.iter().filter(|(_, d)| !expired(d)).map(|(k, d)| folder(k, &d.meta))).collect();
         // (I9e) An own table's folder (`TableMeta::kept_by`) holds files only its format's metadata names, which no sweep can
         // tell in use: it goes whole here, before this round's commit deletes the entry, which until then keeps the folder from
         // a new table (`ddl::free_folder`). UNDROP no longer takes a drop past its time (`ddl::undrop`). A folder that fails to go
@@ -1602,11 +1602,20 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
         // (`used` names live tables' own folders and kept drops': a clone reading the folder doesn't keep it from going back, which keeps
         // its files, and a register is refused while the clone lists it (`Use::Shares`). No plain table takes a registered one's folder
         // in its place: CREATE OR REPLACE refuses a table another format keeps (`replace::replaceable`).)
+        let mut at_released: Option<bool> = None; // (asked once a round)
         for (k, d) in dropped.iter().filter(|(_, d)| expired(d) && d.meta.registered && !d.purge) {
             let f = folder(k, &d.meta);
             if !used.contains(&f) {
-                if handed.is_empty() {
-                    crate::format::require(lake, crate::format::RELEASED, "a registered table's folder handed back by its DROP").await?;
+                // (12-15 audit L10: while a node of a release before RELEASED runs, which would sweep a handed-back folder as gone, or
+                // that can't be told yet, the drop and its folder stay to a later round; the round's other expiry goes on)
+                let at = match at_released {
+                    Some(at) => at,
+                    None => *at_released.insert(matches!(crate::format::reached(lake, crate::format::RELEASED).await, Ok(true))),
+                };
+                if !at {
+                    stays.push(k.clone());
+                    used.insert(f.clone());
+                    continue;
                 }
                 let name = crate::ddl::aside_name(k).unwrap_or_default().to_string();
                 handed.insert(crate::ddl::released_key(&f), crate::store::json(&crate::ddl::Released { name, at_ms: now }));
@@ -1806,9 +1815,9 @@ pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, na
 /// bucket's clock (as `collect_orphans` judges them: a bulk INSERT writes its files long before it commits them) and written after the
 /// newest pinned moment (a reader may read one nothing names): what a lost race, a killed writer or an upkeep beaten to its move left
 /// (I9d). Outside the lake's lock: a write landing meanwhile names only objects younger than that, or ones `named` has. A chain that
-/// names nothing sweeps nothing, and neither does an entry no longer at `at`, the metadata its move left (the chain `named` is): a
-/// RENAME and an UNDROP under the name meanwhile would have it list another table's folder (12-14 audit L4), and a write landing
-/// since leaves this folder to the next day's turn.
+/// names nothing sweeps nothing, and neither does a registered table's folder (another engine's too), or an entry no longer at
+/// `at`, the metadata its move left (the chain `named` is): a RENAME and an UNDROP under the name meanwhile would have it list
+/// another table's folder (12-14 audit L4), and a write landing since leaves this folder to the next day's turn.
 pub(crate) async fn own_orphans(lake: &Lake, name: &str, at: &str, named: &std::collections::HashSet<String>, held: Option<(u64, u64)>) -> Result<()> {
     use futures::TryStreamExt;
     use object_store::path::Path;
@@ -1819,6 +1828,11 @@ pub(crate) async fn own_orphans(lake: &Lake, name: &str, at: &str, named: &std::
     }
     if lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key(entry.folder(name))).await?.is_some() {
         return Ok(()); // (a folder handed back by a registered table's DROP: another engine's files, none of ours to sweep)
+    }
+    // (12-15 audit M5: a registered table's folder is another engine's too, which may still write there through its own catalog:
+    // nothing our chain doesn't name is ours to take, so a leftover of ours stays)
+    if entry.registered {
+        return Ok(());
     }
     let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64;
     let pinned = held.map_or(0, |p| p.1) as i64;
