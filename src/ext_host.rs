@@ -78,6 +78,7 @@ pub async fn keep(lake: &Lake, name: &str, from: &str, version: Option<String>, 
         Err(e) => return Err(e),
     }
     Ok(Installed {
+        object_id: Default::default(),
         version,
         sha256,
         bytes: size,

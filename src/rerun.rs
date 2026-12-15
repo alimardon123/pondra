@@ -1250,7 +1250,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
     // (the way is always chosen now, M17: a view asked for by key or whole before keeps its own `asked`)
     let r = Rerun { id: uuid::Uuid::new_v4().to_string(), keys, full, reason, asked: false, lag_secs, moves, suspended: false, joins, newest, versions, top, renamed: None };
     let id = crate::views::new_id(lake, &r.id).await?;
-    let view = View { source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined, id, how: nodes };
+    let view = View { object_id: Default::default(), source: source.into(), sql: sql.into(), emit: None, sessions: None, ids: false, join: None, fill: None, expect: vec![], once: None, written, rerun: Some(r), matches: None, from, authored: None, looks_up: vec![], defined, id, how: nodes };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (crate::views::view_key(name), json(&view))], &[]).await
 }
 

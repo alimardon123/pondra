@@ -40,6 +40,9 @@ tokio::task_local! {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct View {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub source: String, // the first table in FROM: the stream the view follows
     pub sql: String,
     #[serde(default)]
@@ -1379,7 +1382,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         Some(w) if keep.is_none() => Some(w),
         _ => finish.is_some().then(|| written.to_string()),
     };
-    puts.push((view_key(name), json(&View { source, sql: sql.into(), emit, sessions: None, ids, join: None, fill, expect, once: keep, written, rerun: None, matches: None, from, authored: None, looks_up, defined, id, how })));
+    puts.push((view_key(name), json(&View { object_id: Default::default(), source, sql: sql.into(), emit, sessions: None, ids, join: None, fill, expect, once: keep, written, rerun: None, matches: None, from, authored: None, looks_up, defined, id, how })));
     lake.cat.commit(puts, &[]).await
 }
 
@@ -1676,7 +1679,7 @@ async fn create_sessions(lake: &Lake, name: &str, sql: &str, source: String, src
     sql_types.extend(crate::column_types::held_in(out.fields()));
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     let id = new_id(lake, &uuid::Uuid::new_v4().to_string()).await?;
-    let view = View { source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id, how: vec![] };
+    let view = View { object_id: Default::default(), source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id, how: vec![] };
     lake.cat.commit(vec![(view_key(name), json(&view)), (table_key(name), json(&meta))], &[]).await
 }
 
@@ -3707,7 +3710,7 @@ async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: 
     sql_types.extend(crate::column_types::held_in(planned.fields()));
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(now, crate::log::now_ms()); entry };
     let id = new_id(lake, &uuid::Uuid::new_v4().to_string()).await?;
-    let view = View { source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id, how: vec![] };
+    let view = View { object_id: Default::default(), source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id, how: vec![] };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (view_key(name), json(&view)), (producer_key(&format!("join:{}", job_id(name, &view))), json(&now))], &[]).await
 }
 
@@ -4002,7 +4005,7 @@ mod tests {
     #[tokio::test]
     async fn a_fillings_end_written_over_is_set_again_the_same() -> Result<()> {
         let lake = Lake::open(&crate::memory_lake::place(":memory:"), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let made = View { source: "t".into(), sql: "SELECT * FROM t".into(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f9".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![], expect: vec![] };
+        let made = View { object_id: Default::default(), source: "t".into(), sql: "SELECT * FROM t".into(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f9".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![], expect: vec![] };
         lake.cat.commit(vec![(view_key("v"), json(&made))], &[]).await?;
         let end = |puts: &[(String, Vec<u8>)]| puts.iter().find(|(k, _)| *k == view_key("v")).map(|(_, b)| serde_json::from_slice::<View>(b).unwrap().fill.unwrap().upto);
         forget(&lake);
@@ -4166,7 +4169,7 @@ mod tests {
     fn a_views_whole_rule_adds_up_the_rows_it_keeps_and_takes_them_back() -> Result<()> {
         use datafusion::arrow::array::{ArrayRef, Int64Array};
         let e = |name: &str, check: &str, on, id: &str| Expect { name: name.into(), check: check.into(), on, id: id.into() };
-        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![],
+        let v = View { object_id: Default::default(), source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![],
             expect: vec![e("positive", "amount > 0", OnViolation::Drop, ""), e("balanced", "sum(amount) < 100", OnViolation::Keep, "w1")] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50])) as ArrayRef)])?;
         let (kept, also, _) = expected("v", &v, rows, false, "")?;
@@ -4191,7 +4194,7 @@ mod tests {
     fn a_dropped_row_is_kept_naming_its_first_rule_and_its_run() -> Result<()> {
         use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
         let e = |name: &str, check: &str, on| Expect { name: name.into(), check: check.into(), on, id: String::new() };
-        let v = View { source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![],
+        let v = View { object_id: Default::default(), source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![],
             expect: vec![e("positive", "amount > 0", OnViolation::Drop), e("small", "amount < 10", OnViolation::Drop), e("seen", "amount <> 5", OnViolation::Keep)] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50, 2])) as ArrayRef)])?;
         let (kept, counts, rejected) = expected("v", &v, rows.clone(), false, "load-1")?;
@@ -4229,7 +4232,7 @@ mod tests {
     async fn a_views_ctes_and_plain_views_are_written_in() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-written-in-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let view = |sql: &str| json(&crate::ddl::StoredView { sql: sql.into(), external: false, facts: vec![], authored: None, about: Default::default(), own: Default::default(), questions: vec![] });
+        let view = |sql: &str| json(&crate::ddl::StoredView { object_id: Default::default(), sql: sql.into(), external: false, facts: vec![], authored: None, about: Default::default(), own: Default::default(), questions: vec![] });
         lake.cat.commit(vec![(crate::ddl::query_key("vx"), view("SELECT x FROM a WHERE x > 1")), (crate::ddl::query_key("vy"), view("SELECT x FROM vx"))], &[]).await?;
         let node = crate::auth::Principal::node().scope;
         let w = |sql: &'static str| written_in(&lake, sql, &node);
@@ -4371,6 +4374,7 @@ mod tests {
         let name_of = |n: &str| if n == "src_t" { "src_u".to_string() } else { n.to_string() };
         let sql = "SELECT k, sum(x) AS s FROM src_t GROUP BY k";
         let v = View {
+            object_id: Default::default(),
             source: "src_t".into(), sql: sql.into(), emit: None, sessions: None, ids: false,
             join: Some(Join { tables: vec!["src_t".into(), "cust".into()], time: vec![], within_secs: None }),
             fill: Some(Fill { id: "f1".into(), upto: None }), expect: vec![],

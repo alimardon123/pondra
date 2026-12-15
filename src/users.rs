@@ -40,6 +40,9 @@ pub const BUILT_IN: [&str; 3] = ["admin", "writer", "reader"];
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct User {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     #[serde(default)]
     pub login: bool, // a user (true) or a role
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -48,6 +48,9 @@ const REPOS: &[&str] = &["core", "core_nightly", "community"];
 /// where it came from, who installed it and when. Its bytes are at `ext/<name>/<version>/<sha256>.wasm`.
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct Installed {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub version: String,
     pub sha256: String,
     pub bytes: u64,
