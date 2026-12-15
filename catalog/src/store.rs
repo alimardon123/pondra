@@ -5164,13 +5164,13 @@ impl Catalog {
         Ok(self.write(puts, deletes).await?.await?)
     }
 
-    /// Write puts and deletes atomically. The returned receiver fires once the write is committed;
-    /// writes commit in the order they were made, so a caller can make the next write without
-    /// waiting (pipelined commits: one round trip no longer blocks the next).
     /// The format the lake is at, at least, for what this process writes: `format`, its stamp, or the one a lake this process
     /// made starts at, if more (`made_at`).
     fn at_least(&self, format: u32) -> u32 { format.max(self.made_at.load(Relaxed)) }
 
+    /// Write puts and deletes atomically. The returned receiver fires once the write is committed;
+    /// writes commit in the order they were made, so a caller can make the next write without
+    /// waiting (pipelined commits: one round trip no longer blocks the next).
     pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<oneshot::Receiver<()>> {
         match self.write_with(puts, deletes, vec![]).await? {
             Some(done) => Ok(done),
