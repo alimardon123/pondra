@@ -799,9 +799,10 @@ async fn dead_rows(lake: &Lake, gone: &[DataFile], after: u64, upto: u64) -> Res
 /// the ones before it out of a run.
 const ONE_CLASS: u64 = 64 << 10;
 
-/// How long a keyed table's files go unchanged before it counts as quiet (`quiet_from`): then its newest run is merged from
-/// 2 generations, not 4. A table written to every round or two never is, so it pays no more than the 4 rule; one that
-/// stopped pays one merge of its last small run, and another only after a new generation and another window.
+/// How long a keyed table's files go unchanged before it counts as quiet (`quiet_from`): then its newest run of small
+/// generations, under `ONE_CLASS` rows together, is merged from 2 generations, not 4. A table written to every round or
+/// two never is, so it pays no more than the 4 rule; one that stopped pays one merge of its last small run, and another
+/// only after a new generation and another window.
 const QUIET_MS: u64 = 30_000;
 
 /// A keyed table's generations, oldest first: each `ord` with its files' rows (a tiering round's files, one per partition,
@@ -820,19 +821,27 @@ fn generations_of(files: &[DataFile]) -> Vec<(u64, u64)> {
 }
 
 /// From when a keyed table that publishes nothing counts as quiet, if its newest generations form a run of 2 or more
-/// (`natural`): its files' last change (`TableMeta::moments`, the newest) and `QUIET_MS`. None when it has no moments
-/// (an entry not stamped) or no such run.
-fn quiet_from(m: &TableMeta) -> Option<u64> {
+/// (`natural`) of small ones, within `ONE_CLASS` rows together: its files' last change (`TableMeta::moments`, the newest)
+/// and `QUIET_MS`. None when it has no moments (an entry not stamped) or no such run. (A small part costs every read a
+/// fixed scan and anti join; a big one's cost grows with its rows, so merging it early buys little, and a run of big ones,
+/// a nightly batch's, would rewrite its base far more often than the 2x rule does.)
+fn quiet_from(m: &TableMeta) -> Option<u64> { quiet_in(m, &generations_of(&m.files)) }
+
+/// `quiet_from`, of the table's generations as `generations_of` gives them.
+fn quiet_in(m: &TableMeta, gens: &[(u64, u64)]) -> Option<u64> {
     let last = m.moments.last()?.1;
-    (!m.key.is_empty() && m.publish.is_empty() && natural(&generations_of(&m.files)) >= 2).then_some(last + QUIET_MS)
+    let n = natural(gens);
+    let rows: u64 = gens[gens.len() - n..].iter().map(|g| g.1).sum();
+    (!m.key.is_empty() && m.publish.is_empty() && n >= 2 && rows <= ONE_CLASS).then_some(last + QUIET_MS)
 }
 
 /// Does a keyed table that publishes nothing merge now, below 8 generations too? Once its newest generations form a run of
 /// 4 (`natural`): each part left costs its reads a scan and an anti join. Or once it is quiet (`quiet_from` at `now`), from
-/// a run of 2. (A published table compacts fully, so it keeps to 8.) `merge` takes it, and a round's brief counts the table
-/// untidy for it (`Brief::untidy`).
+/// a run of 2 small ones. (A published table compacts fully, so it keeps to 8.) `merge` takes it, and a round's brief
+/// counts the table untidy for it (`Brief::untidy`).
 fn soon(m: &TableMeta, now: u64) -> bool {
-    !m.key.is_empty() && m.publish.is_empty() && (natural(&generations_of(&m.files)) >= 4 || quiet_from(m).is_some_and(|at| now >= at))
+    let gens = generations_of(&m.files);
+    !m.key.is_empty() && m.publish.is_empty() && (natural(&gens) >= 4 || quiet_in(m, &gens).is_some_and(|at| now >= at))
 }
 
 /// How many of the newest `gens` (oldest first, as `generations_of` gives them) form a size-tiered run: going back while
@@ -1339,8 +1348,9 @@ async fn caught_up(lake: &Lake, table: &str, after: u64, upto: u64, rows: u64) -
 pub struct Brief {
     /// The log segment it is tiered to (`TableMeta::tiered`): the oldest of them is where the round reads the log from.
     pub tiered: u64,
-    /// Files to merge or seal: 8 or more, a keyed table's run of 4 generations or a quiet one's run of 2 (`soon`), or one
-    /// that is a tenth or more deleted rows (`maintain` rewrites them; a round's compaction step maintains only these).
+    /// Files to merge or seal: 8 or more, a keyed table's run of 4 generations or a quiet one's run of 2 small ones
+    /// (`soon`), or one that is a tenth or more deleted rows (`maintain` rewrites them; a round's compaction step maintains
+    /// only these).
     pub untidy: bool,
     /// Its folds put positions in its older files (`TableMeta::shadows`: an upsert table others read): a fold landing while
     /// it merges outside the lake's lock lets the merge go (`being_merged`).
@@ -2532,8 +2542,9 @@ mod tests {
         assert_eq!(run(&ten).iter().map(|f| f.ord).collect::<Vec<_>>(), (3..=10).collect::<Vec<u64>>());
     }
 
-    /// A keyed table whose files went unchanged for `QUIET_MS` merges its newest run of 2 generations, and not before: a
-    /// publishing table, one with no moments, and one whose newest generations are a run of 1 never count as quiet.
+    /// A keyed table whose files went unchanged for `QUIET_MS` merges its newest run of 2 small generations, and not before:
+    /// a publishing table, one with no moments, one whose newest generations are a run of 1, and one whose run is past
+    /// `ONE_CLASS` rows never count as quiet.
     #[test]
     fn a_quiet_keyed_table_merges_its_run_of_two_and_no_other() {
         let file = |ord: u64, rows: u64| DataFile { ord, rows, ..Default::default() };
@@ -2553,6 +2564,10 @@ mod tests {
         assert!(quiet_from(&unstamped).is_none() && !soon(&unstamped, t + 10 * QUIET_MS), "no moments, no quiet");
         let one = table(vec![file(1, 200_000), file(2, 10_000)], vec![(2, t)]);
         assert!(quiet_from(&one).is_none() && !soon(&one, t + 10 * QUIET_MS), "a run of 1 is not quiet");
+        let big = table(vec![file(1, 1_000_000), file(2, 600_000)], vec![(2, t)]);
+        assert!(quiet_from(&big).is_none() && !soon(&big, t + 10 * QUIET_MS), "a run of 2 past the floor (a nightly batch's) is not quiet");
+        let small = table(vec![file(1, 200_000), file(2, 20_000), file(3, 20_000)], vec![(3, t)]);
+        assert_eq!(quiet_from(&small), Some(t + QUIET_MS), "a run of 2 within the floor is");
     }
 
     /// One keyed table of 200,000 rows, a generation of 1,000 rows every `every` ms, and rounds every 1,000 ms for 10 windows
