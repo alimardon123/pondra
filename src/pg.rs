@@ -723,11 +723,12 @@ impl Backend {
         let mut answer = rows(&schema, batches, format)?;
         if let Some(prefix) = rows_tag(status.kind.as_ref()) {
             answer.command_tag = prefix;
-            if status.rows.is_some() {
-                // (a count of its own, a RETURNING's rows written: kept as its End, so the door's writer (`rows_out`) tags it so)
-                let counts = crate::answer::Status { kind: status.kind, rows: status.rows, ..Default::default() };
-                *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(counts))));
-            }
+        }
+        if status.kind.is_some() {
+            // (its kind and a count of its own, a RETURNING's rows written, kept as its End: the door's writer tags it so
+            // (`rows_out`), and an Execute that sends none of its rows says what it was, a CALL (`unsent`))
+            let kept = crate::answer::Status { kind: status.kind, rows: status.rows, ..Default::default() };
+            *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(kept))));
         }
         Ok(Response::Query(answer))
     }
@@ -1253,7 +1254,7 @@ fn looks_up(sql: &str) -> bool { crate::text::first_word(sql).get(..6).is_some_a
 /// write's `rows`, 0 when it said none), as a transaction's start or end where it began or ended one (`Status::txn`: the
 /// status byte, as `routines::one` says a transaction's word changed it).
 fn done(status: &crate::answer::Status, sql: &str) -> Response {
-    if status.kind.is_none() && crate::text::first_word(sql).is_empty() {
+    if status.kind.is_none() && says_nothing(sql) {
         return Response::EmptyQuery; // (only comments: Postgres's EmptyQueryResponse, D6)
     }
     let kind = status.kind.clone().unwrap_or_else(|| Kind::new(crate::text::first_words(sql, 1).concat()));
@@ -1264,6 +1265,15 @@ fn done(status: &crate::answer::Status, sql: &str) -> Response {
         Some(crate::answer::Txn::Ended) => Response::TransactionEnd(tag),
         None => Response::Execution(tag),
     }
+}
+
+/// Is `sql` only comments, blanks and `;`s (`/* c */ ;`), no statement at all? Read past each, nothing allocated.
+fn says_nothing(sql: &str) -> bool {
+    let mut s = crate::text::first_word(sql);
+    while let Some(rest) = s.strip_prefix(';') {
+        s = crate::text::first_word(rest);
+    }
+    s.is_empty()
 }
 
 /// The tag rows go out under, before the count pgwire adds, where their kind counts and isn't SELECT: FETCH, a
@@ -2096,6 +2106,9 @@ impl Prepared {
         }
     }
 
+    /// Did a Describe say it answers no rows? Its Execute then sends none (`unsent`).
+    fn answers_none(&self) -> bool { matches!(*self.found.columns.lock().unwrap(), Columns::None) }
+
     /// What its first Describe found, kept (a later one's never replaces it).
     fn keep(&self, columns: Columns) {
         let mut kept = self.found.columns.lock().unwrap();
@@ -2300,6 +2313,32 @@ where
     Ok(count)
 }
 
+/// The rows of a run its Describe said answers none (a CALL's, a DO's, a script's: only its run knows them,
+/// `statement::Described::Runs`): read to their end, not sent. The extended protocol has no RowDescription after a
+/// Describe's NoData, so a client refuses a DataRow then (libpq: "server sent data without prior row description"), and
+/// Postgres's own CALL answers only its tag. Its tag says what it did; a warning says what was held back and how to read it.
+async fn unsent<C>(client: &mut C, rows: &mut QueryResponse, ended: Option<crate::answer::Ended>, sql: &str) -> PgWireResult<Response>
+where
+    C: Sink<PgWireBackendMessage> + Unpin + Send,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    let mut n = 0;
+    while let Some(row) = futures::StreamExt::next(rows.data_rows()).await {
+        row?; // (an error after its rows is the statement's, as a sent answer's is)
+        n += 1;
+    }
+    let mut status = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or_default();
+    for said in std::mem::take(&mut status.notices) {
+        client.feed(notice(said)).await?;
+    }
+    if n > 0 {
+        let rows = if n == 1 { "row" } else { "rows" };
+        let why = format!("its {n} {rows} not sent: its Describe said it answers none, as only its run knows its columns; sent as a simple query (no parameters, not prepared), it answers them");
+        client.feed(notice(crate::answer::Notice::warning(why))).await?;
+    }
+    Ok(done(&status, sql))
+}
+
 /// The count a rows answer's tag carries: the rows sent, but a write's own where its End has one (`Status::rows`), a
 /// RETURNING's rows written, of which `MAX_ROWS` may have sent fewer. psycopg's and JDBC's rowcount is the tag's, and it
 /// says what the write did, as in Postgres. (An answer pgwire writes itself, one of several statements in a simple query
@@ -2470,6 +2509,7 @@ impl ExtendedQueryHandler for Backend {
         let ended = self.ended.lock().unwrap().take(); // (a portal's: pgwire writes its rows, and what came after them is the run log's)
         match statement.answered(&out, &portal.result_column_format) {
             Ok(()) => match out {
+                Response::Query(mut rows) if statement.answers_none() => unsent(client, &mut rows, ended, &statement.sql).await,
                 Response::Query(mut rows) if max_rows == 0 => {
                     let n = rows_out(client, &mut rows, ended).await?;
                     Ok(Response::Execution(Tag::new(rows.command_tag()).with_rows(n)))
@@ -2500,7 +2540,14 @@ impl ExtendedQueryHandler for Backend {
             Ok(who) => who,
             Err(e) => return self.noted(&stmt.statement.sql, Err(e)).await,
         };
-        let described = Box::pin(async { Ok(DescribeStatementResponse::new(self.types(&stmt.statement, true).await.to_vec(), self.describe(&sql, &stmt.statement.sql, &Values::new(), &Format::UnifiedText, !stmt.statement.translated).await?.0)) });
+        let described = Box::pin(async {
+            let types = self.types(&stmt.statement, true).await.to_vec();
+            let (fields, columns) = self.describe(&sql, &stmt.statement.sql, &Values::new(), &Format::UnifiedText, !stmt.statement.translated).await?;
+            if matches!(columns, Columns::None) {
+                stmt.statement.keep(columns); // (its words say it answers none, whatever its values: each Execute keeps to it)
+            }
+            Ok(DescribeStatementResponse::new(types, fields))
+        });
         let out = crate::context::carried(stmt.statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await; // (its temporary tables too)
         self.noted(&stmt.statement.sql, out).await
     }
@@ -3121,7 +3168,10 @@ mod tests {
             };
             assert_eq!((v, pgwire::messages::response::CommandComplete::from(t).tag.as_str()), (variant, said), "{sql}");
         }
-        assert!(matches!(done(&Default::default(), "-- only a comment"), Response::EmptyQuery));
+        for nothing in ["-- only a comment", "/* a comment */ ;", " ; -- c\n;", ""] {
+            assert!(matches!(done(&Default::default(), nothing), Response::EmptyQuery), "{nothing:?}: Postgres's EmptyQueryResponse");
+        }
+        assert!(!super::says_nothing("; SELECT 1") && !super::says_nothing("/* c */ x"), "a statement after them says something");
     }
 
     /// A transaction's word, answered as `routines::one_in` says it (`txn::command`'s tag its kind, `txn::word_change` its
