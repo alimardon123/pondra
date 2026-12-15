@@ -742,7 +742,7 @@ pub fn open(sql: &str, lake: &HashMap<String, Vec<String>>, functions: &dyn Func
     let key = match order_by.as_slice() {
         [] => return Err(open_refusal("has no ORDER BY: order by its time column, a date or a timestamp, ascending")),
         [k] if k.options.asc != Some(false) && k.options.nulls_first != Some(true) => k,
-        _ => return Err(open_refusal("orders by its time alone, ascending: a plain view orders by more")),
+        _ => return Err(open_refusal("orders by its time alone, ascending: make it a plain view, which orders by more")),
     };
     let time = match named_column(&key.expr) {
         Some(c) if columns.contains(&c) => c,
@@ -872,7 +872,7 @@ fn kept_once(what: &str) -> anyhow::Error {
 
 /// The refusal of an EMIT FINAL view of MATCH_RECOGNIZE that open mode can't take, with what to write.
 fn open_refusal(what: impl Display) -> anyhow::Error {
-    coded("0A000", format!("an EMIT FINAL view of MATCH_RECOGNIZE {what}; keep the match in a plain view"))
+    coded("0A000", format!("an EMIT FINAL view of MATCH_RECOGNIZE {what}"))
 }
 
 /// The refusal of a volatile or stable function in a view's `place`: a later run would match the same rows again, and must
@@ -2741,7 +2741,7 @@ mod tests {
         assert_eq!(crate::codes::of(&err), "0A000");
         assert_eq!(
             err.to_string(),
-            "an EMIT FINAL view of MATCH_RECOGNIZE reads a table directly: make it a plain view; keep the match in a plain view"
+            "an EMIT FINAL view of MATCH_RECOGNIZE reads a table directly: make it a plain view"
         );
     }
 

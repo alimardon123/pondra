@@ -73,10 +73,10 @@ fn declare(s: &str) -> Option<Result<Cmd>> {
     let c = HEAD.captures(s)?;
     let options: Vec<String> = c[2].split_whitespace().map(|w| w.to_uppercase()).collect();
     if options.iter().any(|o| o == "BINARY") {
-        return Some(Err(coded("0A000", "BINARY cursors: a cursor sends its rows as FETCH asks for them: not supported; write a text cursor")));
+        return Some(Err(coded("0A000", "BINARY cursors: a cursor sends its rows as text, as FETCH asks for them: not supported; declare it without BINARY")));
     }
     if options.iter().any(|o| o == "SCROLL") && !options.iter().any(|o| o == "NO") {
-        return Some(Err(coded("0A000", "SCROLL cursors: a cursor here moves forward only: not supported; declare it NO SCROLL")));
+        return Some(Err(coded("0A000", "SCROLL cursors: a cursor here moves forward only (NO SCROLL): not supported; declare it NO SCROLL")));
     }
     let Some(f) = FOR.captures(&c[3]) else { return Some(Err(syntax(&c[3]))) };
     let query = f[2].trim().to_string();

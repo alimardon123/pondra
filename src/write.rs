@@ -587,7 +587,7 @@ pub(crate) async fn raised(lake: &Lake, to: u32, what: &str, first: &str) -> Res
     }
     match crate::format::of(&lake.cat).await?.format >= to {
         true => Ok(()),
-        false => Err(crate::codes::coded("0A000", format!("{what} needs the lake at format {to}, which only its leader moves it to; until then, {first}"))),
+        false => Err(crate::codes::coded("0A000", format!("{what} needs the lake at format {to}, which only its leader moves it to: {first}"))),
     }
 }
 

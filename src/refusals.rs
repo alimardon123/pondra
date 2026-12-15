@@ -172,32 +172,31 @@ fn taken_in(r: &Registry, sql: &str) -> usize { crate::statements::taken_in(r, s
 #[cfg(not(feature = "lake"))]
 fn taken_in(_: &Registry, _: &str) -> usize { 0 }
 
-/// The phrases a refusal's fix names (`names_a_fix`), lower-cased: a verb of what to write, use or run instead, or a timing
-/// that says when the refused thing comes.
-#[cfg_attr(not(test), allow(dead_code))] // (the gate's; its tests read it)
-const FIX_WORDS: &[&str] = &[
-    "write", "use", "run", "turn on", "set", "give", "name", "join", "read", "call", "add", "grant", "drop", "create", "alter", "install",
-    "load", "copy", "declare", "cast", "move", "narrow", "leave", "keep", "open", "attach", "split", "send", "put", "define", "filter",
-    "group", "order", "select", "change", "make", "start", "list", "try", "instead", "until then", "comes in", "comes after", "coming in",
-    "planned for",
-];
-
-/// Whether a refusal's `text` names its fix (step 12's gate): one of `FIX_WORDS` as whole words, in any case, or no text at all.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn names_a_fix(text: &str) -> bool {
-    if text.trim().is_empty() {
-        return true;
-    }
-    let words: Vec<String> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-    FIX_WORDS.iter().any(|fix| {
-        let fix: Vec<&str> = fix.split(' ').collect();
-        words.windows(fix.len()).any(|w| w.iter().zip(&fix).all(|(a, b)| a.as_str() == *b))
-    })
-}
-
 #[cfg(all(test, feature = "lake"))]
 mod tests {
     use super::*;
+
+    /// The phrases a refusal's fix names (`names_a_fix`), lower-cased: a verb of what to write, use or run instead, or a timing
+    /// that says when the refused thing comes.
+    const FIX_WORDS: &[&str] = &[
+        "write", "use", "run", "turn on", "set", "give", "name", "join", "read", "call", "add", "grant", "drop", "create", "alter", "install",
+        "load", "copy", "declare", "cast", "move", "narrow", "leave", "keep", "open", "attach", "split", "send", "put", "define", "filter",
+        "group", "order", "select", "change", "make", "start", "list", "try", "instead", "until then", "comes in", "comes after", "coming in",
+        "planned for",
+    ];
+
+    /// Whether a refusal's `text` names its fix (step 12's gate): one of `FIX_WORDS` as whole words, in any case, or no text at all.
+    fn names_a_fix(text: &str) -> bool {
+        if text.trim().is_empty() {
+            return true;
+        }
+        let words: Vec<String> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+        FIX_WORDS.iter().any(|fix| {
+            let fix: Vec<&str> = fix.split(' ').collect();
+            words.windows(fix.len()).any(|w| w.iter().zip(&fix).all(|(a, b)| a.as_str() == *b))
+        })
+    }
+
     use crate::registry::BuiltIn;
     use crate::statements::{Parsed, Read, Right, Run, Statement, Statements};
 
@@ -317,7 +316,7 @@ mod tests {
 
     /// Every refusal the code writes with SQLSTATE 0A000 (`coded("0A000", "…")` or `coded("0A000", format!("…"`) names its fix,
     /// in every source file but Spark SQL's (`sparksql.rs`: Spark's own words). A text that is only placeholders and
-    /// punctuation, or ends in `{why}`, `{e:#}` or `{hint}`, passes another error's words through, and is skipped.
+    /// punctuation, or ends in `{why}`, `{e:#}`, `{hint}`, `{first}` or `{what}`, passes its caller's words through, and is skipped.
     #[test]
     fn the_codes_refusals_name_their_fix() {
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -340,7 +339,7 @@ mod tests {
             for cap in site.captures_iter(&src) {
                 let text = &cap[1];
                 let words = placeholder.replace_all(text, "");
-                if !words.chars().any(char::is_alphanumeric) || ["{why}", "{e:#}", "{hint}"].iter().any(|end| text.ends_with(end)) {
+                if !words.chars().any(char::is_alphanumeric) || ["{why}", "{e:#}", "{hint}", "{first}", "{what}"].iter().any(|end| text.ends_with(end)) {
                     continue;
                 }
                 if !names_a_fix(text) {
