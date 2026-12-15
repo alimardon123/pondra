@@ -795,7 +795,7 @@ async fn dead_rows(lake: &Lake, gone: &[DataFile], after: u64, upto: u64) -> Res
 
 /// Rows under which a keyed table's newest generations count as one size class (`natural`): rewriting so few rows takes a
 /// moment, while each part left beside the others costs every read of the table a scan and an anti join on its key (P1's
-/// filtered read, 12-14: 42 ms over 6 parts, 13 over 1). So a small last generation (a CHECKPOINT's remainder) doesn't keep
+/// filtered read, 12-15: 31-36 ms over 4 or 5 parts, 21-27 over 2, 13 over 1). So a small last generation (a CHECKPOINT's remainder) doesn't keep
 /// the ones before it out of a run.
 const ONE_CLASS: u64 = 64 << 10;
 
