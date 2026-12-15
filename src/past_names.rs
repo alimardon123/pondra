@@ -68,7 +68,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
         "SELECT * FROM (SELECT a FROM t) AT (VERSION => 2) q",
         "SELECT * FROM t VERSION AS OF 3, u FOR SYSTEM_TIME AS OF TIMESTAMP '2026-12-01 00:00:00'",
     ];
-    Pass { name: "past_names.at", order: 5, words: vec![], marks: vec![&["as", "of"], &["=>"]], run: Run::Parse(Parse { claims: "at (version =>", reads, hook: Hook::Statement(at) }) }
+    Pass { name: "past_names.at", order: 5, words: vec![], marks: vec![&["as", "of"], &["=>"]], literals: true, run: Run::Parse(Parse { claims: "at (version =>", reads, hook: Hook::Statement(at) }) }
 }
 
 /// `t AT (VERSION => …)` read as `pondra_at(t, version => …) AS t`, and a subquery's `(SELECT …) AT (…)` in a FROM as

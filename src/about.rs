@@ -1032,6 +1032,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
         order: 49, // (before `AS MEASURE name`'s, `measures::passes`, which reads its own WITH with `listed`)
         words: vec!["with"],
         marks: vec![],
+        literals: true,
         run: Run::Parse(Parse {
             claims: "as name with",
             reads: &["CREATE VIEW v AS SELECT region AS area WITH (label = 'Area') FROM t", "CREATE VIEW v AS SELECT d AS \"Day\" WITH (comment = 'the day it was ordered', synonyms = ['date']), x FROM t"],

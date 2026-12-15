@@ -517,23 +517,28 @@ mod passes {
     /// Every pass of this build is quiet where its trigger is not in the text: a refusal lets the text go, a text pass gives
     /// it back as it was, a look finds nothing. Over a corpus of the SQL this repository holds (its tests' strings, the
     /// harness's, the conformance files, the docs' examples, TPC-H, the answers recorded from Postgres), each pass on the
-    /// text as the passes before it left it, as the front runs them.
+    /// text as the passes before it left it, as the front runs them. Each text is read in its shape too, at any size (a
+    /// pass that reads no literal is triggered in it, and its look reads it: `Pass::literals`), as a checked node reads it.
     #[test]
     fn a_pass_whose_trigger_is_not_in_a_text_has_nothing_to_do_there() {
         let s = get();
         let quiet = |p: &Pass, sql: &str| match p.run {
             Run::Refuse(f) => f(sql).is_ok(),
             Run::Text(f) => f(sql).is_ok_and(|t| t == sql),
-            Run::Wants(f) => !f(sql),
+            Run::Wants(f) => {
+                let shape = crate::text::shape_always(sql);
+                !f(if p.literals { sql } else { shape.as_str() })
+            }
             Run::Parse(_) => true, // (a hook reads in the parse: `dialect::tests`)
         };
+        let fired = |sql: &str| s.fired_in(sql, &crate::text::shape_always(sql));
         let corpus = crate::passes::tests::corpus();
         assert!(corpus.len() > 5000, "the corpus is the repository's SQL: {} texts", corpus.len());
         let mut missed: Vec<String> = vec![];
         let ran = std::cell::Cell::new(0);
         for sql in &corpus {
             let look = |text: &str, phase: Phase, missed: &mut Vec<String>| {
-                let fired = s.fired(text);
+                let fired = fired(text);
                 for (_, p) in s.all().iter().enumerate().filter(|(i, p)| p.phase() == phase && !fired.has(*i)) {
                     ran.set(ran.get() + 1);
                     if !quiet(p, text) {
@@ -544,7 +549,7 @@ mod passes {
             look(sql, Phase::Refuse, &mut missed);
             let mut text = sql.clone();
             for (i, p) in s.all().iter().enumerate().filter(|(_, p)| p.phase() == Phase::Text) {
-                match s.fired(&text).has(i) {
+                match fired(&text).has(i) {
                     true => {
                         if let Run::Text(f) = p.run {
                             if let Ok(t) = f(&text) {
@@ -560,6 +565,35 @@ mod passes {
         }
         assert!(missed.is_empty(), "{} misses over {} texts (a trigger short of its look), the first: {:#?}", missed.len(), corpus.len(), &missed[..missed.len().min(20)]);
         assert!(ran.get() > corpus.len(), "the passes ran where their triggers were not");
+    }
+
+    /// A pass that reads no literal (`Pass::literals` false) is not triggered by its words and marks inside a string, as
+    /// long as a bulk INSERT's (`text::SHAPED`), nor by them all in one: a string's words are a value's, not the statement's.
+    #[test]
+    fn a_pass_that_reads_no_literal_is_not_triggered_inside_one() {
+        let s = get();
+        let shaped: Vec<(usize, &Pass)> = s.all().iter().enumerate().filter(|(_, p)| !p.literals).collect();
+        assert!(shaped.len() >= 10, "the passes that read the shape: {}", shaped.len());
+        let pieces = |p: &Pass| p.words.iter().map(|w| w.trim_start_matches('^').to_string()).chain(p.marks.iter().map(|m| m.join(" "))).collect::<Vec<_>>();
+        let all: Vec<String> = shaped.iter().flat_map(|(_, p)| pieces(p)).collect();
+        let long = |words: &[String]| {
+            let inside = words.join(" ").replace('\'', "''");
+            format!("INSERT INTO t VALUES (1, '{}', '{inside}')", "x ".repeat(crate::text::SHAPED))
+        };
+        crate::context::sync_scope(|| {
+            for (i, p) in &shaped {
+                let sql = long(&pieces(p));
+                assert!(!crate::text::shape(&sql).is_itself(), "a long text with strings is shaped: {}", p.name);
+                assert!(!s.fired(&sql).has(*i), "{} fired on its words inside a string", p.name);
+            }
+            let sql = long(&all);
+            let fired = s.fired(&sql);
+            assert!(shaped.iter().all(|(i, _)| !fired.has(*i)), "all their words in one string fire none of them");
+            // (and the same words written as the statement's own fire each: after a comment, a `^word` fires anywhere)
+            let plain = format!("-- the words\n{} ; SELECT 1", all.join(" "));
+            let fired = s.fired_in(&plain, &crate::text::shape_always(&plain));
+            assert!(shaped.iter().all(|(i, _)| fired.has(*i)), "outside a string they fire");
+        });
     }
 
     /// This build's passes run in the order the front ran them when each was named in `front::expand`: the refusals, the

@@ -331,7 +331,7 @@ pub(crate) fn types_pass() -> crate::passes::Pass {
         }
     }
     words.extend(JSON_MAKERS.iter().copied());
-    crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"]], run: crate::passes::Run::Wants(names_a_type) }
+    crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"]], literals: true, run: crate::passes::Run::Wants(names_a_type) }
 }
 
 /// Could `sql` name a type of one's own, in a cast or one of the enum functions? (Only then is
@@ -340,10 +340,15 @@ pub(crate) fn types_pass() -> crate::passes::Pass {
 /// call, a `||` that may meet a jsonb document, and a string compared with a column that reads it as jsonb (a document, or JSON
 /// written otherwise than jsonb writes it) are parsed too.
 pub fn names_a_type(sql: &str) -> bool {
+    // (the text's shape, each literal's content taken out (`text::shape`), for what reads no literal: a bulk INSERT's strings
+    // are most of its bytes, and a `[]`, a call, an `as` or a `::` in one is none. What a literal holds is read in the text
+    // itself: a string compared with a column, and a uuid's text, below)
+    let shape = crate::text::shape(sql);
+    let code = shape.as_str();
     // (an array type: a string cast to one reads as a Postgres array literal, `pg_text::array_literals`; one of a size,
     // `FLOAT[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
     static SIZED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\[\s*\d+\s*\]|\bvector\s*\(").expect("a regex"));
-    if sql.contains("[]") || (sql.contains('\'') && SIZED.is_match(sql)) {
+    if code.contains("[]") || (code.contains('\'') && SIZED.is_match(code)) {
         return true;
     }
     // (a set function: one in a FROM that reads a column is LATERAL's, `lateral::functions`; JSON's give a document's
@@ -351,13 +356,13 @@ pub fn names_a_type(sql: &str) -> bool {
     static SET_FUNCTION: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:generate_series|range|unnest|jsonb?_(?:array_elements(?:_text)?|each(?:_text)?|object_keys|to_record(?:set)?))\s*\(").expect("a regex")
     });
-    if SET_FUNCTION.is_match(sql) || makes_json(sql) {
+    if SET_FUNCTION.is_match(code) || makes_json(code) {
         return true;
     }
     // (`||` merges two jsonb documents: a statement with one is read when it may name a table or JSON, since a
     // `SELECT 'n' || 5` has no document in it and is text's)
     static TABLE_OR_JSON: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:from|update|into)\b|json").expect("a regex"));
-    if sql.contains("||") && TABLE_OR_JSON.is_match(sql) {
+    if code.contains("||") && TABLE_OR_JSON.is_match(code) {
         return true;
     }
     // (a string compared with a column, `doc = '…'`, `'…' <> doc`, `doc IN ('…', …)`, `CASE doc WHEN '…'`, `doc IS DISTINCT FROM '…'`:
@@ -373,7 +378,8 @@ pub fn names_a_type(sql: &str) -> bool {
         let v = if written.contains("''") { std::borrow::Cow::Owned(written.replace("''", "'")) } else { std::borrow::Cow::Borrowed(written) };
         v.trim_start().starts_with(['{', '[']) || crate::pg_json_make::jsonb_text_if(&v).is_some_and(|text| text != v.as_ref())
     };
-    let compared = COMPARED.captures_iter(sql).any(|c| match c.get(3) {
+    // (a string is compared with something in the shape, where it stands as `''`, before the strings compared are read)
+    let compared = COMPARED.is_match(code) && COMPARED.captures_iter(sql).any(|c| match c.get(3) {
         Some(list) => STRING.captures_iter(list.as_str()).any(|s| read_as_jsonb(&s[1])),
         None => c.get(1).or(c.get(2)).is_some_and(|s| read_as_jsonb(s.as_str())),
     });
@@ -401,7 +407,8 @@ pub fn names_a_type(sql: &str) -> bool {
     let calls = std::cell::OnceCell::new();
     let mut casts: Option<CastAses> = None;
     let mut a_type = |c: &regex::Captures| c.get(0).is_some_and(|m| m.as_str().starts_with("::") || (*calls.get_or_init(|| CAST_CALL.is_match(sql)) && casts.get_or_insert_with(|| CastAses::of(sql)).as_at(m.start())));
-    NAMED.captures_iter(sql).any(|c| match (c.get(1), c.get(2)) {
+    // (a name after `::` or AS in the shape, before each is read in the text, where an AS's place tells a cast's from an alias)
+    NAMED.is_match(code) && NAMED.captures_iter(sql).any(|c| match (c.get(1), c.get(2)) {
         (None, _) => true, // (enum_range(…), pg_typeof(…))
         (Some(_), Some(_)) => a_type(&c),
         // (a built-in type's name is looked at first: `CAST(x AS VARCHAR)` asks nothing more; uuid, json and jsonb are written as text)

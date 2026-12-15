@@ -650,6 +650,113 @@ pub fn tokens(sql: &str) -> Option<std::sync::Arc<Tokens>> {
 /// Whether the running statement keeps `sql`'s tokens (`tokens`), asked of its context only: nothing is tokenized here.
 pub(crate) fn kept_tokens(sql: &str) -> bool { crate::context::tokens_already(sql).is_some_and(|t| t.is_some()) }
 
+/// A text's shape (l6/front-shape-plan.md): the text with each string literal's content taken out, `'…'` as `''`, its prefix
+/// kept (`E''`, `N''`, `X''`, `B''`, `U&''`), and everything else as written: comments, quoted names, dollar-quoted bodies.
+/// A bulk INSERT's text is mostly its strings' values, and the front's triggers and looks read every byte of them, where
+/// a word (`update`, `date`, `json`) means nothing. What reads a shape is a trigger or a yes/no look that doesn't read inside
+/// a literal (`passes::Pass::literals`): a shape has no places, so nothing that rewrites, places an error or hands a text
+/// on reads it, only the text itself.
+pub struct Shape<'a>(Shaped<'a>);
+
+enum Shaped<'a> {
+    Itself(&'a str),
+    Made(std::sync::Arc<str>),
+}
+
+impl Shape<'_> {
+    /// What a look reads.
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            Shaped::Itself(sql) => sql,
+            Shaped::Made(shape) => shape,
+        }
+    }
+
+    /// Whether the shape is the text itself: nothing was taken out of it.
+    pub fn is_itself(&self) -> bool { matches!(self.0, Shaped::Itself(_)) }
+}
+
+/// Below this many bytes a text is its own shape, as it is one the front's looks read in no time: a short text is never
+/// tokenized for a shape (12-15: nothing slower on a short SELECT), unless checked, when every text is shaped.
+pub const SHAPED: usize = 4 << 10;
+
+/// `sql`'s shape (`Shape`), made once in the statement's context from the tokens it keeps (`tokens`), which its parse reads
+/// too. A text is its own: under `SHAPED` (unless checked), without a quote, past `parsed::LONGEST` or past what its kept
+/// tokens bound (`parsed::MOST_TOKENS`: tokens not kept would be made again for its parse), where no statement runs
+/// (unless checked: nothing would keep it), and where the tokenizer refuses it.
+pub fn shape(sql: &str) -> Shape<'_> {
+    let checked = crate::env::front_checked();
+    shape_if(sql, checked || (sql.len() >= SHAPED && crate::context::current().is_some() && few_tokens(sql)))
+}
+
+/// `sql`'s shape at any size, in a statement's context or not: what the corpus's texts, short ones, are read in by the
+/// passes' test (`passes::tests`), as a checked node reads them.
+#[cfg(any(test, feature = "testing"))]
+pub fn shape_always(sql: &str) -> Shape<'_> { shape_if(sql, true) }
+
+fn shape_if(sql: &str, worth: bool) -> Shape<'_> {
+    let itself = Shape(Shaped::Itself(sql));
+    if !worth || !sql.contains('\'') || sql.len() > crate::parsed::LONGEST {
+        return itself;
+    }
+    match crate::context::shape(sql, shaped) {
+        Some(made) => Shape(Shaped::Made(made)),
+        None => itself,
+    }
+}
+
+/// Could `sql`'s tokens be kept (`tokens`: at most `parsed::MOST_TOKENS`)? Each token holds a byte outside the literals'
+/// contents (a literal its quotes), so those bytes bound them; the literals are found by their quotes alone, `''` inside one
+/// (a quote in a comment or a quoted name only makes the bound looser or tighter: a shape not made is the text itself).
+fn few_tokens(sql: &str) -> bool {
+    let (mut inside, mut at) = (0, 0);
+    while let Some(open) = sql[at..].find('\'').map(|i| at + i) {
+        let mut close = open + 1;
+        loop {
+            match sql[close..].find('\'') {
+                Some(i) if sql.as_bytes().get(close + i + 1) == Some(&b'\'') => close += i + 2,
+                Some(i) => {
+                    close += i;
+                    break;
+                }
+                None => return false, // (an unclosed string: the tokenizer refuses the text)
+            }
+        }
+        inside += close - open - 1;
+        at = close + 1;
+    }
+    sql.len() - inside <= crate::parsed::MOST_TOKENS
+}
+
+/// `sql` with each string literal's content taken out (`Shape`), read from its tokens: None when it has none to take out,
+/// and when the tokenizer refuses it.
+fn shaped(sql: &str) -> Option<std::sync::Arc<str>> {
+    let t = tokens(sql)?;
+    let mut out = String::new();
+    let mut from = 0;
+    for (i, token) in t.toks.iter().enumerate() {
+        let (Token::SingleQuotedString(v) | Token::EscapedStringLiteral(v) | Token::NationalStringLiteral(v) | Token::HexStringLiteral(v) | Token::SingleQuotedByteStringLiteral(v) | Token::UnicodeStringLiteral(v)) = token else { continue };
+        let (start, end) = (t.start[i], t.end[i]);
+        let written = &sql[start..end];
+        match written.find('\'') {
+            Some(open) if !v.is_empty() && written.len() > open + 1 && written.ends_with('\'') => {
+                if out.is_empty() {
+                    out.reserve(sql.len() / 8);
+                }
+                out.push_str(&sql[from..=start + open]);
+                out.push('\'');
+                from = end;
+            }
+            _ => {}
+        }
+    }
+    if from == 0 {
+        return None;
+    }
+    out.push_str(&sql[from..]);
+    Some(out.into())
+}
+
 /// Where MySQL's executable comment `/*! … */` starts in `sql`, when the tokenizer reads one. sqlparser reads its words as
 /// code (`supports_multiline_comment_hints`), Postgres and DuckDB as a comment, so a text with one would run otherwise
 /// than it reads: `SELECT /*! 1 + */ 2` would be 3, and `SELECT 1 /*! ; DROP TABLE t */` two statements. None for one in
@@ -989,6 +1096,32 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text's shape takes each string literal's content out, its prefix and its quotes kept, and leaves the rest as it is
+    /// written: a quote in a comment or in a quoted name is no literal's. A short text, one outside a statement, one with
+    /// no quote and one the tokenizer refuses are their own shapes.
+    #[test]
+    fn a_texts_shape_takes_out_its_strings_contents() {
+        let sql = "SELECT 'a''b', E'x\\'y', N'n', X'ff', '' AS e, \"q'name\" -- it's 'c'\n FROM t /* 'd' */ WHERE s = 'it''s'";
+        assert_eq!(shape_always(sql).as_str(), "SELECT '', E'', N'', X'', '' AS e, \"q'name\" -- it's 'c'\n FROM t /* 'd' */ WHERE s = ''");
+        assert!(shape_always("SELECT 'unclosed").is_itself(), "the tokenizer refuses it");
+        assert!(shape_always("SELECT \"x\" -- 'not a string'").is_itself(), "nothing taken out");
+        let long = format!("INSERT INTO t VALUES (1, '{}', 'b')", "v".repeat(SHAPED));
+        let checked = crate::env::front_checked();
+        assert!(shape(&long).is_itself() != checked, "outside a statement, unless checked, a text is its own");
+        crate::context::sync_scope(|| {
+            assert_eq!(shape(&long).as_str(), "INSERT INTO t VALUES (1, '', '')");
+            assert!(crate::text::kept_tokens(&long), "made from the tokens its parse reads");
+            assert!(shape("SELECT 'short'").is_itself() != checked, "a short text is its own");
+            let unquoted = format!("SELECT {}1", "1".repeat(SHAPED));
+            assert!(shape(&unquoted).is_itself(), "one with no quote too");
+        });
+        // (one whose tokens wouldn't be kept is its own: they would be made again for its parse)
+        assert!(few_tokens(&long));
+        let dense = format!("INSERT INTO t VALUES {}", vec!["(1, 'a')"; 20_000].join(", "));
+        assert!(!few_tokens(&dense), "{} bytes outside its strings", dense.len());
+        crate::context::sync_scope(|| assert!(shape(&dense).is_itself() != checked));
+    }
 
     /// A long line that isn't ASCII gives its tokens' bytes as a walk from the line's start for each would, walked once:
     /// places asked in order go on from the last, and one asked before it (a hint's words, a look's own order) starts over.

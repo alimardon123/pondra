@@ -130,6 +130,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
         order: 20,
         words: HEADS.iter().copied().chain(clauses).collect(),
         marks: vec![&["/*!"], &["]", "."], &[".", "["], &["[dbo]"], &["from", "["], &["join", "["], &["into", "["], &["update", "["], &["table", "["]],
+        literals: false,
         run: crate::passes::Run::Refuse(refused),
     }
 }
@@ -139,7 +140,7 @@ pub(crate) const SKIP_LOCKED: &str = "SKIP LOCKED isn't built here: a locked row
 
 /// The front's pass for SKIP LOCKED (`skip_locked`), triggered by `locked`: a statement without the word pays nothing.
 pub(crate) fn skip_locked_pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "dialect_stmts.skip_locked", order: 25, words: vec!["locked"], marks: vec![], run: crate::passes::Run::Refuse(skip_locked) }
+    crate::passes::Pass { name: "dialect_stmts.skip_locked", order: 25, words: vec!["locked"], marks: vec![], literals: false, run: crate::passes::Run::Refuse(skip_locked) }
 }
 
 /// Refused (0A000) when a statement of `sql` says SKIP LOCKED, as words (in a string or a comment, or quoted, they are not).

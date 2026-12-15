@@ -526,7 +526,7 @@ pub(crate) fn toast_pass() -> crate::passes::Pass {
             None => Ok(()),
         }
     }
-    crate::passes::Pass { name: "create.toast", order: 40, words: vec![], marks: vec![&["toast", "."]], run: crate::passes::Run::Refuse(run) }
+    crate::passes::Pass { name: "create.toast", order: 40, words: vec![], marks: vec![&["toast", "."]], literals: true, run: crate::passes::Run::Refuse(run) }
 }
 
 /// The first `toast.name =` that starts an item of a CREATE or ALTER statement's `WITH (…)` or `SET (…)`: its name. None where

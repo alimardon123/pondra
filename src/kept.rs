@@ -438,7 +438,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     let heads = heads.into_iter().map(str::to_lowercase).chain(["step", "parallel", "wait"].map(String::from));
     let words = heads.map(|h| -> &'static str { Box::leak(format!("^{h}").into_boxed_str()) }).chain(TYPES.iter().map(|t| t.name)).collect();
     let marks = ["advisory", "pg_notify"].into_iter().chain(FUNCTIONS.iter().map(|f| f.name)).map(|m| -> &'static [&'static str] { Box::leak(Box::new([m])) }).collect();
-    crate::passes::Pass { name: "kept.refused", order: 10, words, marks, run: crate::passes::Run::Refuse(refused) }
+    crate::passes::Pass { name: "kept.refused", order: 10, words, marks, literals: false, run: crate::passes::Run::Refuse(refused) }
 }
 
 /// The refusal for `sql` (0A000) if it is one of 1.1's statements: `refusal`, as an error every door answers.

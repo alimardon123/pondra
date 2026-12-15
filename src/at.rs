@@ -49,6 +49,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 51,
             words: vec!["at"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "at (",
                 reads: &[
@@ -65,6 +66,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 52,
             words: vec!["current"],
             marks: vec![],
+            literals: true,
             run: Run::Parse(Parse {
                 claims: "current",
                 reads: &["SELECT MEASURE(revenue) AT (SET year = CURRENT year - 1) FROM sales GROUP BY year"],

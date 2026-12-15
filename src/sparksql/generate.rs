@@ -200,7 +200,7 @@ pub(crate) const MARKER: &str = "spark_generator";
 
 /// The front's look of the pass: `spark_generator` in the text.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "sparksql.generators", order: 8, words: vec![MARKER], marks: vec![], run: crate::passes::Run::Wants(|sql| crate::text::contains_ci(sql, MARKER)) }
+    crate::passes::Pass { name: "sparksql.generators", order: 8, words: vec![MARKER], marks: vec![], literals: true, run: crate::passes::Run::Wants(|sql| crate::text::contains_ci(sql, MARKER)) }
 }
 
 /// The front's tree pass: after the expander (a view's generators) and Spark's rules (`rules.rs`, which a source may call),

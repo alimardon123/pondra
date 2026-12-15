@@ -384,7 +384,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
 
 /// The front's look for DuckDB's implicit LATERAL: a subquery in a FROM after another item, `, (SELECT` or `JOIN (SELECT`.
 pub(crate) fn implicit_pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "lateral.implicit", order: 81, words: vec![], marks: vec![&[",", "(", "select"], &["join", "(", "select"]], run: crate::passes::Run::Wants(after_an_item) }
+    crate::passes::Pass { name: "lateral.implicit", order: 81, words: vec![], marks: vec![&[",", "(", "select"], &["join", "(", "select"]], literals: false, run: crate::passes::Run::Wants(after_an_item) }
 }
 
 fn after_an_item(sql: &str) -> bool {

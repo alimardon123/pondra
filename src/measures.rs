@@ -95,6 +95,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         order: 50,
         words: vec!["measure"],
         marks: vec![],
+        literals: true,
         run: Run::Parse(Parse {
             claims: "as measure",
             reads: &["SELECT sum(x) AS MEASURE revenue FROM t", "SELECT region, sum(x) / count(*) AS MEASURE \"Per Order\" FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m FROM t", "CREATE VIEW v AS SELECT d, sum(x) AS MEASURE m WITH (label = 'Revenue', synonyms = ['sales']) FROM t"],
@@ -1227,7 +1228,7 @@ pub(crate) fn wanted(sql: &str, views: &HashMap<String, Arc<Definition>>) -> boo
 
 /// The look of `calls_pass`: a text that calls `pondra.measures(`, `pondra.rows_behind(` or `pondra.from_ossie(`.
 fn asked_look() -> crate::passes::Pass {
-    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"], &["pondra", ".", "from_ossie"], &["pondra", ".", "calendar"], &["pondra", ".", "bus_matrix"]], run: crate::passes::Run::Wants(asked) }
+    crate::passes::Pass { name: "measures.asked", order: 45, words: vec![], marks: vec![&["pondra", ".", "measures"], &["pondra", ".", "rows_behind"], &["pondra", ".", "from_ossie"], &["pondra", ".", "calendar"], &["pondra", ".", "bus_matrix"]], literals: true, run: crate::passes::Run::Wants(asked) }
 }
 
 /// Does `sql` call `pondra.measures(…)`, `pondra.rows_behind(…)` or `pondra.from_ossie(…)`?
