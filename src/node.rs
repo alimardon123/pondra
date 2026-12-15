@@ -11491,6 +11491,11 @@ mod tests {
             app.lake.cat.commit(vec![(crate::ddl::query_key("f"), crate::store::json(&f))], &[]).await.unwrap();
             assert_eq!(app.remembers(parts, scope).await, None, "a view of a file: its columns move with no commit");
             assert!(app.remembers("SELECT relname FROM pg_catalog.pg_class", scope).await.is_some(), "a listing of no columns still is");
+            // (a function that makes a value each call, by its name where a word starts: not one that reads its argument)
+            for made in ["SELECT uuidv7() AS u", "SELECT gen_random_uuid() AS u", "SELECT x, uuid() FROM t", "SELECT pg_catalog.now()"] {
+                assert_eq!(app.remembers(made, scope).await, None, "{made}: a new value each time");
+            }
+            assert!(app.remembers("SELECT x FROM t WHERE pondra_uuid(CAST($1 AS TEXT)) = 'a'", scope).await.is_some(), "a uuid read from its argument");
             marks.abort();
         })
         .await
