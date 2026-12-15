@@ -697,19 +697,24 @@ fn first_of_each(rows: &RecordBatch, on: &[String]) -> Result<RecordBatch> {
 }
 
 /// Leader: carry out an UPDATE or DELETE of an append table, or a MERGE into any table (`sql`),
-/// under the lake's lock. A retried `job` changes nothing twice.
-pub async fn run(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
-    crate::views::LOCKED.scope(true, run_locked(lake, seq, sql, job, scope)).await // (its views' reworks: `views::derive`)
+/// under the lake's lock. A retried `job` changes nothing twice. `parsed`: `sql`'s own parse, when the node that parsed it
+/// hands it on (`write::run_listed`, a MERGE's: its `sql` is that parse's print); None parses `sql`.
+pub async fn run(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
+    crate::views::LOCKED.scope(true, run_locked(lake, seq, sql, parsed, job, scope)).await // (its views' reworks: `views::derive`)
 }
 
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, job: &'a str, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Value>> {
-    Box::pin(run_locked_body(lake, seq, sql, job, scope))
+fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, parsed: Option<crate::write::Stmt>, job: &'a str, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(run_locked_body(lake, seq, sql, parsed, job, scope))
 }
 
 /// `run_locked`'s body, as its box polls it.
-async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
-    let stmt = crate::write::parse(sql).context("not an UPDATE, DELETE or MERGE")?;
+async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
+    // (`write::parse` reads the text alone, no lake: a parse made before the lock is the one made under it)
+    let stmt = match parsed {
+        Some(stmt) => stmt,
+        None => crate::write::parse(sql).context("not an UPDATE, DELETE or MERGE")?,
+    };
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
         let name = lake.attached.read().unwrap().iter().find(|(_, o)| std::sync::Arc::ptr_eq(o, &other)).map(|(n, _)| n.clone());
@@ -1929,6 +1934,36 @@ mod tests {
     fn merge(sql: &str) -> Merge {
         let ast::Statement::Merge(m) = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").pop().expect("a statement") else { panic!("not a MERGE") };
         merge_of(&m).expect("a MERGE Pondra takes")
+    }
+
+    /// A merge's own parse, handed on to the change on its node (`run`'s `parsed`, from `write::run_listed`), is the merge its
+    /// text parses back to, which the change read before: every part of it, for an upsert's spellings (written otherwise than
+    /// sqlparser prints them too), UPDATE … FROM, DELETE … USING and MERGE.
+    #[test]
+    fn a_merge_handed_on_is_the_one_its_text_parses_back_to() {
+        let shape = |m: &Merge| {
+            let clauses: Vec<String> = m.clauses.iter().map(|c| format!("{} {:?} {}", c.kind as u8, c.when, match &c.action {
+                Action::Update(set) => format!("update {set:?}"),
+                Action::Delete => "delete".into(),
+                Action::Insert(cols, vals) => format!("insert {cols:?} {vals:?}"),
+            })).collect();
+            let upsert = m.upsert.as_ref().map(|u| format!("{:?} | {} | {:?} | {:?} | {:?} | {}", u.columns, u.query, u.row, u.on, u.update, u.parsed));
+            format!("{} | {} | {} | {} | {} | {} | {clauses:?} | {upsert:?}", m.sql, m.target, m.alias, m.source, m.on, m.semi)
+        };
+        for sql in [
+            "INSERT INTO t (id, v) VALUES (1, 'a'), (2, -3) ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE t.v <> excluded.v",
+            "insert  into T (ID, v) values (1,'a'),(2,'b') on conflict (ID) do update set v=EXCLUDED.v",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT DO NOTHING",
+            "INSERT OR REPLACE INTO t VALUES (1, DATE '2020-01-01', - -2)",
+            "INSERT OR IGNORE INTO t (id, v) SELECT id, v FROM s WHERE v LIKE 'a%'",
+            "UPDATE t SET v = s.v, w = DEFAULT FROM s WHERE t.id = s.id",
+            "DELETE FROM t USING s WHERE t.id = s.id AND s.gone",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.gone THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)",
+        ] {
+            let Some(crate::write::Stmt::Merge(handed)) = crate::write::parse(sql) else { panic!("a merge: {sql}") };
+            let Some(crate::write::Stmt::Merge(read)) = crate::write::parse(&handed.sql) else { panic!("its text, a merge: {}", handed.sql) };
+            assert_eq!(shape(&handed), shape(&read), "{sql}");
+        }
     }
 
     /// A self-referencing change decides its new rows as one batch: a child in the first batch and its parent in the second pass

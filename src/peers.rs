@@ -468,7 +468,7 @@ async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth:
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;
     let sent = Arc::new(crate::change::unpack(&sent)?); // (what it reads that this node can't: `change::for_leader`)
-    Ok(Json(crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &sql, &job, &scope_of(who))).await?))
+    Ok(Json(crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &sql, None, &job, &scope_of(who))).await?))
 }
 
 /// A `CREATE`/`DROP` of a schema, view or table that a follower's SQL asked for (`ddl.rs`), and a
