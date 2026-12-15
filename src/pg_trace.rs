@@ -138,18 +138,24 @@ pub(crate) type Known = HashMap<String, Option<Cols>>;
 /// uuid (`id = 'A0EE…'` finds `a0ee…`, as the column holds it, and `SET id = 'A0EE…'` writes it so), and
 /// `pg_typeof(x)` of one is 'uuid' (the planner sees text). A string compared with a jsonb column is read as
 /// jsonb's text (`doc = '{ "b" : 1, "a" : 2 }'` finds `{"a": 2, "b": 1}`, and `doc = '1e2'` finds 100), and one that
-/// isn't JSON is refused 22P02. Only for a statement with such a string, a `pg_typeof`, a JSON maker or a `||`: a string
-/// compared by equality (`=`, `<>`, `IS [NOT] DISTINCT FROM`, `IN`, a CASE's WHEN) counts as one. A string written into a
-/// column is held as its column says (`rules::shape`). Whether it changed anything.
+/// isn't JSON is refused 22P02. A placeholder compared so is read the same way, whatever value is bound to it: it is
+/// wrapped where it stands, `id = pondra_uuid($1)`, `doc = pondra_jsonb($1)`, so a value a request sends typed
+/// (`engine::bound`) is read as the same string written in its place would be. Only for a statement with such a string or
+/// placeholder, a `pg_typeof`, a JSON maker or a `||`: a string compared by equality (`=`, `<>`, `IS [NOT] DISTINCT FROM`,
+/// `IN`, a CASE's WHEN) counts as one, and a placeholder compared by those or by an order (`<`, `>=`). A string written
+/// into a column is held as its column says (`rules::shape`). Whether it changed anything.
 pub async fn rewrite<H: Host + ?Sized>(host: &H, stmt: &mut Statement) -> anyhow::Result<bool> {
     let asks = |e: &Expr| matches!(e, Expr::Function(f) if object(&f.name) == "pg_typeof");
     let spelled = |e: &Expr| string(e).is_some_and(|s| !crate::text::is_uuid(s) && crate::pg_casts::uuid_spelled(s).is_some());
-    // (a string compared by equality, `doc = '…'`, `'…' <> doc`, `doc IN ('…')`, `CASE doc WHEN '…'`: each is read as the
-    // column it is compared with reads it, `comparison`)
-    let compares_string = |e: &Expr| match e {
-        Expr::BinaryOp { left, op: ast::BinaryOperator::Eq | ast::BinaryOperator::NotEq, right } | Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => string(left).is_some() || string(right).is_some(),
-        Expr::InList { list, .. } => list.iter().any(|e| string(e).is_some()),
-        Expr::Case { operand: Some(_), conditions, .. } => conditions.iter().any(|w| string(&w.condition).is_some()),
+    // (a string or a placeholder compared by equality, `doc = '…'`, `'…' <> doc`, `doc IN ('…', $1)`, `CASE doc WHEN $1`, and a
+    // placeholder compared by an order, `id < $1`: each is read as the column it is compared with reads it, `comparison`)
+    use ast::BinaryOperator as Op;
+    let read = |e: &Expr| string(e).is_some() || placeholder(e);
+    let compares = |e: &Expr| match e {
+        Expr::BinaryOp { left, op: Op::Eq | Op::NotEq, right } | Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => read(left) || read(right),
+        Expr::BinaryOp { left, op: Op::Lt | Op::LtEq | Op::Gt | Op::GtEq, right } => placeholder(left) || placeholder(right),
+        Expr::InList { list, .. } => list.iter().any(read),
+        Expr::Case { operand: Some(_), conditions, .. } => conditions.iter().any(|w| read(&w.condition)),
         _ => false,
     };
     let maker = |e: &Expr| matches!(e, Expr::Function(f) if JSON_MAKERS.contains(&object(&f.name).as_str()));
@@ -158,7 +164,7 @@ pub async fn rewrite<H: Host + ?Sized>(host: &H, stmt: &mut Statement) -> anyhow
     // text concatenation over other columns reads nothing more than the names it has)
     let (mut trigger, mut concatenates, mut json) = (false, false, false);
     let _ = crate::walk::visit_expressions(stmt, |e| {
-        trigger |= asks(e) || spelled(e) || compares_string(e) || maker(e);
+        trigger |= asks(e) || spelled(e) || compares(e) || maker(e);
         concatenates |= is_concat(e);
         json |= visibly_json(e);
         ControlFlow::<()>::Continue(())
@@ -187,7 +193,8 @@ fn rewritten(known: &Known, stmt: &mut Statement) -> anyhow::Result<bool> {
     let jsonb = jsonb_texts(stmt, &t.jsonb_strings.into_inner())?;
     let (asked, compared) = (t.typeof_.into_inner(), t.strings.into_inner());
     let (wraps, rows, aggregates, concats) = (t.wraps.into_inner(), t.rows.into_inner(), t.aggregates.into_inner(), t.concats.into_inner());
-    if asked.is_empty() && compared.is_empty() && jsonb.is_empty() && wraps.is_empty() && rows.is_empty() && aggregates.is_empty() && concats.is_empty() {
+    let placed = t.placeholders.into_inner();
+    if asked.is_empty() && compared.is_empty() && jsonb.is_empty() && placed.is_empty() && wraps.is_empty() && rows.is_empty() && aggregates.is_empty() && concats.is_empty() {
         return Ok(false);
     }
     // (`pg_typeof(id)` becomes 'uuid', whose own name would be `Utf8("uuid")`: `names_kept` names it as written)
@@ -202,6 +209,12 @@ fn rewritten(known: &Known, stmt: &mut Statement) -> anyhow::Result<bool> {
             };
             if let Some(to) = to.filter(|to| string(e) != Some(to.as_str())) {
                 *e = Expr::value(Value::SingleQuotedString(to));
+                changed = true;
+            }
+            if let Some((_, ty)) = placed.iter().find(|(p, _)| *p == place) {
+                // (`$1` as the column reads a string: `pondra_uuid($1)`, `pondra_jsonb($1)`)
+                let read = if *ty == Ty::Uuid { READS[0] } else { READS[1] };
+                *e = call(read, vec![std::mem::replace(e, Expr::value(Value::Null))]);
                 changed = true;
             }
             changed |= change_makers(e, place, &wraps, &rows, &aggregates, &concats);
@@ -487,6 +500,9 @@ pub(crate) struct Trace<'a> {
     /// The string literals compared with a jsonb column (`=`, `<>`, `IS [NOT] DISTINCT FROM`, `IN`, a simple CASE's WHEN), by place:
     /// each is read as jsonb's text.
     jsonb_strings: RefCell<Vec<usize>>,
+    /// The placeholders compared so with a uuid or a jsonb, by place, with that type: each is read as that column reads a
+    /// string (`rewritten` wraps it), whatever value is bound to it.
+    placeholders: RefCell<Vec<(usize, Ty)>>,
     /// The JSON makers' JSON arguments, by place, with their type: each is wrapped as its type prints it.
     wraps: RefCell<Vec<(usize, Ty)>>,
     /// The JSON makers' whole-row arguments, by place: each becomes `pondra_row` of its relation's columns.
@@ -501,7 +517,7 @@ pub(crate) struct Trace<'a> {
 
 impl<'a> Trace<'a> {
     pub(crate) fn new(known: &'a Known) -> Self {
-        Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default() }
+        Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), placeholders: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default() }
     }
 
     /// The columns `stmt` answers: a query's, or a write's RETURNING.
@@ -790,26 +806,38 @@ impl<'a> Trace<'a> {
                     self.compared_with(a, b, rels, equality);
                 }
             }
-            Expr::InList { expr, list, .. } => match self.expr(expr, rels) {
-                Some(Ty::Uuid) => list.iter().for_each(|e| self.uuid(e)),
-                Some(Ty::Jsonb) => list.iter().for_each(|e| self.jsonb_string(e)),
-                _ => {}
-            },
+            Expr::InList { expr, list, .. } => {
+                if let Some(ty @ (Ty::Uuid | Ty::Jsonb)) = self.expr(expr, rels) {
+                    list.iter().for_each(|e| self.compared(e, ty.clone()));
+                }
+            }
             Expr::Case { operand: Some(operand), conditions, .. } => conditions.iter().for_each(|w| self.compared_with(operand, &w.condition, rels, true)),
             _ => {}
         }
     }
 
-    /// `b`, compared with `a` (`equality`: by `=`, not an order comparison): a parameter or a string that `a`, a uuid, reads as
-    /// a uuid, or that `a`, a jsonb, reads as jsonb's text.
+    /// `b`, compared with `a` (`equality`: by `=`, not an order comparison): a placeholder or a string that `a`, a uuid, reads
+    /// as a uuid, or that `a`, a jsonb, reads as jsonb's text.
     fn compared_with(&self, a: &Expr, b: &Expr, rels: &[Rel], equality: bool) {
-        if param(b).is_none() && string(b).is_none() {
+        if !placeholder(b) && string(b).is_none() {
             return;
         }
         match self.expr(a, rels) {
-            Some(Ty::Uuid) => self.uuid(b),
-            Some(Ty::Jsonb) if equality => self.jsonb_string(b),
+            Some(Ty::Uuid) => self.compared(b, Ty::Uuid),
+            Some(Ty::Jsonb) if equality => self.compared(b, Ty::Jsonb),
             _ => {}
+        }
+    }
+
+    /// `e`, compared with a column of type `ty`, a uuid or a jsonb: read as that column reads it, a string by place
+    /// (`uuid`, `jsonb_string`), and a placeholder wrapped where it stands (`placeholders`).
+    fn compared(&self, e: &Expr, ty: Ty) {
+        match ty {
+            Ty::Uuid => self.uuid(e),
+            _ => self.jsonb_string(e),
+        }
+        if placeholder(e) {
+            self.placeholders.borrow_mut().push((at(e), ty));
         }
     }
 
@@ -1167,6 +1195,25 @@ pub(crate) fn param(e: &Expr) -> Option<usize> {
     }
 }
 
+/// Is `e` a placeholder (`$1`, `$name`), in parentheses or not?
+pub(crate) fn placeholder(e: &Expr) -> bool {
+    match e {
+        Expr::Value(v) => matches!(v.value, Value::Placeholder(_)),
+        Expr::Nested(e) => placeholder(e),
+        _ => false,
+    }
+}
+
+/// What a placeholder compared with a uuid, or a jsonb, is wrapped in (`rewritten`): each reads the value bound to it as
+/// that column reads a string.
+const READS: [&str; 2] = ["pondra_uuid", "pondra_jsonb"];
+
+/// Is `e` a placeholder as `rewritten` wraps one compared with a uuid or a jsonb, `pondra_uuid($1)` or `pondra_jsonb($1)`?
+/// Its function reads a value bound typed as it reads the same value written in (`routines::binds_typed`).
+pub(crate) fn read_placeholder(e: &Expr) -> bool {
+    matches!(e, Expr::Function(f) if READS.contains(&object(&f.name).as_str()) && args(f).is_some_and(|a| matches!(a[..], [one] if placeholder(one))))
+}
+
 /// A string literal's text.
 fn string(e: &Expr) -> Option<&str> {
     match e {
@@ -1343,7 +1390,7 @@ mod tests {
         let u = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
         let mut s = one(&format!("SELECT pg_typeof(id), pg_typeof(name), pg_typeof(uuidv7()) AS v, pg_typeof('x') FROM t WHERE id = '{u}' OR name = '{u}' OR parent IN ('{{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12}}', $1) UNION ALL SELECT pg_typeof(ref), 'x', 'y', 'z' FROM s.o")).unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
-        assert_eq!(s.to_string(), format!("SELECT 'uuid' AS \"pg_typeof(id)\", pg_typeof(name), 'uuid' AS v, pg_typeof('x') FROM t WHERE id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' OR name = '{u}' OR parent IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', $1) UNION ALL SELECT 'uuid' AS \"pg_typeof(ref)\", 'x', 'y', 'z' FROM s.o"));
+        assert_eq!(s.to_string(), format!("SELECT 'uuid' AS \"pg_typeof(id)\", pg_typeof(name), 'uuid' AS v, pg_typeof('x') FROM t WHERE id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' OR name = '{u}' OR parent IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', pondra_uuid($1)) UNION ALL SELECT 'uuid' AS \"pg_typeof(ref)\", 'x', 'y', 'z' FROM s.o"));
         let mut s = one("SELECT pg_typeof(doc), pg_typeof(name) FROM t").unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
         assert_eq!(s.to_string(), "SELECT 'json' AS \"pg_typeof(doc)\", pg_typeof(name) FROM t");
@@ -1536,6 +1583,30 @@ mod tests {
         for sql in ["SELECT id FROM s.o WHERE b < '{ \"a\" : 1 }'", "SELECT id FROM t WHERE doc = '{ \"b\" : 1, \"a\" : 2 }'", "SELECT id FROM t WHERE name = '{ \"b\" : 1 }'"] {
             assert_eq!(rewrite_text(sql), sql);
         }
+    }
+
+    /// A placeholder a uuid is compared with (by any comparison), or a jsonb is by equality, is read as that column reads a
+    /// string, wrapped where it stands: `id = $1` bound to 'A0EE…' finds `a0ee…`, as `id = 'A0EE…'` does, whatever door binds
+    /// it. A second rewrite changes nothing. One compared with text, a json or a jsonb by an order, one written into a
+    /// column (its value is cast to the column) and one that is a call's argument stay as written.
+    #[test]
+    fn a_placeholder_compared_with_a_uuid_or_a_jsonb_is_read_as_a_string_there_is() {
+        for (sql, want) in [
+            ("SELECT name FROM t WHERE id = $1", "SELECT name FROM t WHERE id = pondra_uuid($1)"),
+            ("SELECT name FROM t WHERE $1 <> id AND parent < $2", "SELECT name FROM t WHERE pondra_uuid($1) <> id AND parent < pondra_uuid($2)"),
+            ("SELECT name FROM t WHERE id IN ($1, $u) OR parent IS DISTINCT FROM ($2)", "SELECT name FROM t WHERE id IN (pondra_uuid($1), pondra_uuid($u)) OR parent IS DISTINCT FROM pondra_uuid(($2))"),
+            ("SELECT id FROM s.o WHERE b = $doc OR b IN ($1, '[1]') OR CASE b WHEN $2 THEN true END", "SELECT id FROM s.o WHERE b = pondra_jsonb($doc) OR b IN (pondra_jsonb($1), '[1]') OR CASE b WHEN pondra_jsonb($2) THEN true END"),
+            ("SELECT 1 FROM t JOIN s.o ON o.ref = $1 WHERE t.name = $2", "SELECT 1 FROM t JOIN s.o ON o.ref = pondra_uuid($1) WHERE t.name = $2"),
+        ] {
+            assert_eq!(rewrite_text(sql), want, "{sql}");
+            assert_eq!(rewrite_text(want), want, "{want}");
+        }
+        for sql in ["SELECT id FROM t WHERE name = $1 AND doc = $2", "SELECT id FROM s.o WHERE b < $1", "UPDATE t SET parent = $1 WHERE name = $2", "INSERT INTO t (id) VALUES ($1)", "SELECT id FROM t WHERE id = upper($1)"] {
+            assert_eq!(rewrite_text(sql), sql);
+        }
+        let read = |sql: &str| crate::walk::visit_expressions(&one(sql).unwrap(), |e| if read_placeholder(e) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+        assert!(read("SELECT 1 FROM t WHERE id = pondra_uuid($1)") && read("SELECT 1 FROM t WHERE id = pondra_jsonb(($a))"));
+        assert!(!read("SELECT 1 FROM t WHERE id = pondra_uuid($1, true)") && !read("SELECT 1 FROM t WHERE id = pondra_json($1)") && !read("SELECT 1 FROM t WHERE id = pondra_uuid('x')"));
     }
 
     /// `left || right` over `t AS x` (x.doc json, x.id uuid, x.name text) and `s.o AS o` (o.b jsonb): changed, or refused.

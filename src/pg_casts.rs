@@ -322,7 +322,7 @@ fn cast_each(a: &[datafusion::arrow::array::ArrayRef], of: fn(&str) -> datafusio
 }
 
 /// The front's pass for `names_a_type` (`passes.rs`): triggered by an array type's `[]`, a set function, a JSON maker, `||`,
-/// a string, `::`, a cast, and the enum functions.
+/// a string, a placeholder, `::`, a cast, and the enum functions.
 pub(crate) fn types_pass() -> crate::passes::Pass {
     let mut words = vec!["generate_series", "range", "unnest", "enum_range", "enum_first", "enum_last", "pg_typeof", "cast", "try_cast", "safe_cast"];
     for j in ["json", "jsonb"] {
@@ -331,14 +331,14 @@ pub(crate) fn types_pass() -> crate::passes::Pass {
         }
     }
     words.extend(JSON_MAKERS.iter().copied());
-    crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"]], run: crate::passes::Run::Wants(names_a_type) }
+    crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"], &["$"]], run: crate::passes::Run::Wants(names_a_type) }
 }
 
 /// Could `sql` name a type of one's own, in a cast or one of the enum functions? (Only then is
 /// it parsed for one: the built-in types' names are left alone.) A cast to uuid, json or jsonb,
 /// an array type, a set function (which may read a column: `lateral::functions`), a JSON maker's
-/// call, a `||` that may meet a jsonb document, and a string compared with a column that reads it as jsonb (a document, or JSON
-/// written otherwise than jsonb writes it) are parsed too.
+/// call, a `||` that may meet a jsonb document, a string compared with a column that reads it as jsonb (a document, or JSON
+/// written otherwise than jsonb writes it) and a placeholder compared with a column are parsed too.
 pub fn names_a_type(sql: &str) -> bool {
     // (an array type: a string cast to one reads as a Postgres array literal, `pg_text::array_literals`; one of a size,
     // `FLOAT[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
@@ -378,6 +378,12 @@ pub fn names_a_type(sql: &str) -> bool {
         None => c.get(1).or(c.get(2)).is_some_and(|s| read_as_jsonb(s.as_str())),
     });
     if compared {
+        return true;
+    }
+    // (a placeholder compared with a column, `id = $1`, `$1 <> doc`, `id < $1`, `doc IN ($1, …)`, `CASE id WHEN $1`: a uuid or
+    // a jsonb column reads it as it reads a string (`pg_trace::rewrite`), whatever value is bound to it)
+    static PLACED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:[=<>]|\bdistinct\s+from|\bwhen|\bin\s*\([^)]*)\s*\$\w|\$\w+\s*[=<>!]").expect("a regex"));
+    if sql.contains('$') && PLACED.is_match(sql) {
         return true;
     }
     static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\(|'(\{?[0-9a-fA-F]{8}-?(?:[0-9a-fA-F]{4}-?){3}[0-9a-fA-F]{12}\}?)'"#).expect("a regex"));
@@ -477,6 +483,19 @@ mod tests {
         assert!(names_a_type("SELECT json_agg(x) FROM t") && names_a_type("SELECT * FROM generate_series(1, t.n)") && names_a_type("SELECT * FROM jsonb_each(t.doc)") && names_a_type("SELECT '{a}'::text[]"));
         assert!(names_a_type("SELECT '[1,2,3]'::vector(3)") && names_a_type("SELECT CAST('{1,2}' AS FLOAT[2])"), "a string cast to a VECTOR or a sized array");
         assert!(!names_a_type("CREATE TABLE t (v VECTOR(3), f FLOAT[2])"), "no string to cast");
+    }
+
+    /// A placeholder compared with something is parsed for (`pg_trace::rewrite` reads one a uuid or a jsonb is compared with
+    /// as that column reads a string); one anywhere else is not.
+    #[test]
+    fn a_placeholder_is_parsed_for_only_where_it_is_compared() {
+        for sql in ["SELECT * FROM t WHERE id = $1", "SELECT * FROM t WHERE $1<>doc", "SELECT * FROM t WHERE id >= $2", "SELECT * FROM t WHERE doc IN ('x', $1)",
+            "SELECT CASE id WHEN $u THEN 1 END FROM t", "SELECT * FROM t WHERE id IS DISTINCT FROM $1", "SELECT * FROM t WHERE $1 != id"] {
+            assert!(names_a_type(sql), "{sql}");
+        }
+        for sql in ["SELECT $1", "SELECT f($1, $2) FROM t", "INSERT INTO t VALUES ($1, $2)", "SELECT * FROM t LIMIT $1", "SELECT x FROM t WHERE y = 1"] {
+            assert!(!names_a_type(sql), "{sql}");
+        }
     }
 
     #[test]
