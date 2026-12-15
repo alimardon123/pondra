@@ -176,7 +176,10 @@ pub fn refusal(sql: &str) -> Option<String> {
 /// and `CREATE TABLE … USING x` (`head` is the statement's first word). Read from the tokens, so a string or a join's
 /// `USING (id)` is not one. A statement that spells none, the common case, is not tokenised.
 fn type_kept(sql: &str, head: &str) -> Option<String> {
-    let typed = crate::text::contains_any_ci(sql, &["vec", "tensor"]); // (halfvec, sparsevec, tensor)
+    // (a kept type's name as a whole word: a long text's `vector` or `halfvecs` (a bulk INSERT's strings) is none, and isn't
+    // tokenised for it)
+    let names: Vec<&str> = TYPES.iter().map(|t| t.name).collect();
+    let typed = crate::text::has_word_ci(sql, &names);
     let using = head == "create" && contains_ci(sql, "using");
     if !typed && !using {
         return None;
