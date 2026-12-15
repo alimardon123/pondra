@@ -51,6 +51,18 @@ pub(crate) fn not_system(name: &str, then: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a node says as it starts when a schema or an attached database here already has the kept name `extensions` (made before
+/// it was kept, #1768): it keeps working, but an extension will need the name.
+pub(crate) async fn kept_name_taken(lake: &Lake) -> Option<String> {
+    if has_schema(lake, EXTENSIONS_SCHEMA).await.unwrap_or(false) {
+        return Some("a schema here is called extensions, the name kept for what extensions keep: it keeps working, but give it another name before installing an extension that keeps files".into());
+    }
+    if lake.cat.get::<Attachment>(&attachment_key(EXTENSIONS_SCHEMA)).await.unwrap_or(None).is_some() {
+        return Some("an attached database here is called extensions, the name kept for what extensions keep: it keeps working, but give it another name before installing an extension that keeps files".into());
+    }
+    None
+}
+
 pub fn no_schema(s: &str) -> String {
     if s.eq_ignore_ascii_case(SYSTEM_SCHEMA) {
         return "pondra is the system's schema: its tables (pondra.runs, pondra.tasks, …) are read-only".into();
@@ -798,8 +810,11 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         }
         Ddl::CreateSchema { name, if_not_exists, defaults } => {
             check(&name)?;
-            not_system(&name, "name the schema another way")?;
-            if has_schema(lake, &name).await? {
+            let there = has_schema(lake, &name).await?;
+            if !(there && name.eq_ignore_ascii_case(EXTENSIONS_SCHEMA)) {
+                not_system(&name, "name the schema another way")?; // (one made before the name was kept answers as it did)
+            }
+            if there {
                 ensure!(if_not_exists, "schema {name} already exists");
                 return Ok(j!({"schema": name, "unchanged": true}));
             }
@@ -882,11 +897,14 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         }
         Ddl::DropView { name, if_exists } => Ok(drop_view(lake, &name, if_exists, Removal::User).await?.0),
         Ddl::Attach { name, dir, read_only, endpoint } => {
-            attachable(lake, &name, false).await?;
+            let had = lake.cat.get::<Attachment>(&attachment_key(&name)).await?;
+            if !(had.is_some() && name.eq_ignore_ascii_case(EXTENSIONS_SCHEMA)) {
+                attachable(lake, &name, false).await?; // (one attached before the name was kept answers as it did)
+            }
             openable(&lake.url, &dir)?; // (what `sync` would never open is refused here, at once)
             ensure!(endpoint.is_none() || read_only, "ENDPOINT goes with READ_ONLY: a database on another server is read with its bucket's read-only key and asked through its leader's URL");
             ensure!(endpoint.as_deref().is_none_or(|e| e.starts_with("http://") || e.starts_with("https://")), "ENDPOINT is its server's URL: https://…");
-            if let Some(a) = lake.cat.get::<Attachment>(&attachment_key(&name)).await? {
+            if let Some(a) = had {
                 ensure!(a.at.is_none(), "{name} is attached already, as a database at a moment (ATTACH … AT)");
                 ensure!(a.dir == full(&dir)? && a.read_only == read_only && a.endpoint == endpoint, "{name} is attached already, to {}{}", a.dir, if a.read_only { " (READ_ONLY)" } else { "" });
                 return Ok(j!({"attached": name, "dir": a.dir, "unchanged": true}));
@@ -5600,5 +5618,37 @@ mod tests {
             not_system(name, "x").unwrap();
             assert!(!kept_schema(name), "{name}");
         }
+    }
+
+    /// Audit 12-15 M2: a schema or an attached database called extensions made before the name was kept answers `IF NOT EXISTS`
+    /// and an identical re-ATTACH as it did; a new one is still refused (42939), and a node says at its start that one is there.
+    #[tokio::test]
+    async fn a_schema_or_database_called_extensions_made_before_it_was_kept_answers_as_it_did() -> Result<()> {
+        let lake = Lake::open(&format!("memory://kept-name-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let node = crate::auth::Principal::node();
+        let ddl = |sql: &str| -> Ddl {
+            let Some(crate::write::Stmt::Ddl(d)) = crate::write::parse(sql) else { panic!("a statement: {sql}") };
+            d.into_iter().next().unwrap()
+        };
+        // On a fresh lake, the name is refused, for the schema and for the attachment alike.
+        assert_eq!(crate::codes::of(&apply(&lake, ddl("CREATE SCHEMA extensions"), &node).await.unwrap_err()), "42939");
+        assert_eq!(crate::codes::of(&apply(&lake, ddl("CREATE SCHEMA IF NOT EXISTS extensions"), &node).await.unwrap_err()), "42939");
+        let dir = std::env::temp_dir().join(format!("pondra-kept-{}", uuid::Uuid::new_v4().simple())).to_str().unwrap().to_string();
+        assert_eq!(crate::codes::of(&apply(&lake, ddl(&format!("ATTACH '{dir}' AS extensions")), &node).await.unwrap_err()), "42939");
+        assert!(kept_name_taken(&lake).await.is_none());
+        // A schema made before the name was kept: IF NOT EXISTS answers unchanged, and a plain CREATE says it is there.
+        lake.cat.commit(vec![(schema_key(EXTENSIONS_SCHEMA), json(&Schema { created_ms: 0, ..Default::default() }))], &[]).await?;
+        let out = apply(&lake, ddl("CREATE SCHEMA IF NOT EXISTS extensions"), &node).await?;
+        assert_eq!(out["unchanged"], true, "{out}");
+        let e = apply(&lake, ddl("CREATE SCHEMA extensions"), &node).await.unwrap_err();
+        assert!(e.to_string().contains("already exists"), "{e}");
+        let said = kept_name_taken(&lake).await.expect("the schema is there");
+        assert!(said.contains("a schema here is called extensions"), "{said}");
+        // An attachment made before the name was kept: the identical re-ATTACH answers unchanged.
+        let made = full(&dir)?;
+        lake.cat.commit(vec![(attachment_key(EXTENSIONS_SCHEMA), json(&Attachment { object_id: Default::default(), dir: made, read_only: false, endpoint: None, at: None, agent: None }))], &[]).await?;
+        let out = apply(&lake, ddl(&format!("ATTACH '{dir}' AS extensions")), &node).await?;
+        assert_eq!(out["unchanged"], true, "{out}");
+        Ok(())
     }
 }
