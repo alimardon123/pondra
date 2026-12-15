@@ -2185,7 +2185,7 @@ mod tests {
             "SELECT * FROM t WHERE a = $a AND $b < b AND c BETWEEN $c AND ($d)",
             "SELECT * FROM t WHERE a IN ($1, $2) OR s NOT ILIKE $p",
             "SELECT count(*) FROM t JOIN u ON t.k = u.k AND u.x <> $x GROUP BY t.k HAVING count(*) >= $n",
-            "SELECT * FROM t WHERE id = pondra_uuid($1) AND doc IN (pondra_jsonb(($d)), $2)",
+            "SELECT * FROM t WHERE id = pondra_uuid(CAST($1 AS TEXT)) AND doc IN (pondra_jsonb(CAST(($d) AS TEXT)), $2)",
         ] {
             assert!(binds_typed(sql), "{sql}");
         }
@@ -2200,7 +2200,7 @@ mod tests {
             "SELECT a = 1 FROM t GROUP BY a = $a",
             "SELECT * FROM t WHERE a IN (SELECT $a)",
             "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY a = $a)",
-            "SELECT * FROM t WHERE id = pondra_uuid($1, true)",
+            "SELECT * FROM t WHERE id = pondra_uuid(CAST($1 AS TEXT), true)",
             "SELECT * FROM t WHERE id = upper($1)",
             "SELECT pondra_uuid($1) FROM t",
         ] {

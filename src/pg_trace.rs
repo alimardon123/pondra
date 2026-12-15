@@ -212,9 +212,7 @@ fn rewritten(known: &Known, stmt: &mut Statement) -> anyhow::Result<bool> {
                 changed = true;
             }
             if let Some((_, ty)) = placed.iter().find(|(p, _)| *p == place) {
-                // (`$1` as the column reads a string: `pondra_uuid($1)`, `pondra_jsonb($1)`)
-                let read = if *ty == Ty::Uuid { READS[0] } else { READS[1] };
-                *e = call(read, vec![std::mem::replace(e, Expr::value(Value::Null))]);
+                *e = read_as(std::mem::replace(e, Expr::value(Value::Null)), ty);
                 changed = true;
             }
             changed |= change_makers(e, place, &wraps, &rows, &aggregates, &concats);
@@ -1204,14 +1202,24 @@ pub(crate) fn placeholder(e: &Expr) -> bool {
     }
 }
 
-/// What a placeholder compared with a uuid, or a jsonb, is wrapped in (`rewritten`): each reads the value bound to it as
-/// that column reads a string.
+/// What a placeholder compared with a uuid, or a jsonb, is wrapped in (`read_as`): each reads the value bound to it as that
+/// column reads a string.
 const READS: [&str; 2] = ["pondra_uuid", "pondra_jsonb"];
 
-/// Is `e` a placeholder as `rewritten` wraps one compared with a uuid or a jsonb, `pondra_uuid($1)` or `pondra_jsonb($1)`?
-/// Its function reads a value bound typed as it reads the same value written in (`routines::binds_typed`).
+/// `e`, a placeholder compared with a column of type `ty` (a uuid or a jsonb), read as that column reads a string:
+/// `pondra_uuid(CAST($1 AS TEXT))`, `pondra_jsonb(CAST($1 AS TEXT))`. The value bound to it is text first, so a number or a
+/// boolean sent for a jsonb reads as its JSON (`doc = $1` with 5 finds `5`), and one sent for a uuid is refused 22P02.
+fn read_as(e: Expr, ty: &Ty) -> Expr {
+    let text = Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(e), data_type: ast::DataType::Text, array: false, format: None };
+    call(READS[if *ty == Ty::Uuid { 0 } else { 1 }], vec![text])
+}
+
+/// Is `e` a placeholder as `read_as` reads one? Its function reads a value bound typed as it reads the same value written in
+/// (`routines::binds_typed`): as text.
 pub(crate) fn read_placeholder(e: &Expr) -> bool {
-    matches!(e, Expr::Function(f) if READS.contains(&object(&f.name).as_str()) && args(f).is_some_and(|a| matches!(a[..], [one] if placeholder(one))))
+    let Expr::Function(f) = e else { return false };
+    let text = |a: &Expr| matches!(a, Expr::Cast { kind: ast::CastKind::Cast, expr, data_type: ast::DataType::Text, .. } if placeholder(expr));
+    READS.contains(&object(&f.name).as_str()) && args(f).is_some_and(|a| matches!(a[..], [one] if text(one)))
 }
 
 /// A string literal's text.
@@ -1390,7 +1398,7 @@ mod tests {
         let u = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
         let mut s = one(&format!("SELECT pg_typeof(id), pg_typeof(name), pg_typeof(uuidv7()) AS v, pg_typeof('x') FROM t WHERE id = '{u}' OR name = '{u}' OR parent IN ('{{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12}}', $1) UNION ALL SELECT pg_typeof(ref), 'x', 'y', 'z' FROM s.o")).unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
-        assert_eq!(s.to_string(), format!("SELECT 'uuid' AS \"pg_typeof(id)\", pg_typeof(name), 'uuid' AS v, pg_typeof('x') FROM t WHERE id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' OR name = '{u}' OR parent IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', pondra_uuid($1)) UNION ALL SELECT 'uuid' AS \"pg_typeof(ref)\", 'x', 'y', 'z' FROM s.o"));
+        assert_eq!(s.to_string(), format!("SELECT 'uuid' AS \"pg_typeof(id)\", pg_typeof(name), 'uuid' AS v, pg_typeof('x') FROM t WHERE id = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' OR name = '{u}' OR parent IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', pondra_uuid(CAST($1 AS TEXT))) UNION ALL SELECT 'uuid' AS \"pg_typeof(ref)\", 'x', 'y', 'z' FROM s.o"));
         let mut s = one("SELECT pg_typeof(doc), pg_typeof(name) FROM t").unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
         assert_eq!(s.to_string(), "SELECT 'json' AS \"pg_typeof(doc)\", pg_typeof(name) FROM t");
@@ -1591,22 +1599,26 @@ mod tests {
     /// column (its value is cast to the column) and one that is a call's argument stay as written.
     #[test]
     fn a_placeholder_compared_with_a_uuid_or_a_jsonb_is_read_as_a_string_there_is() {
+        let read = |p: &str, f: &str| format!("{f}(CAST({p} AS TEXT))");
+        let (u, j) = (|p: &str| read(p, "pondra_uuid"), |p: &str| read(p, "pondra_jsonb"));
         for (sql, want) in [
-            ("SELECT name FROM t WHERE id = $1", "SELECT name FROM t WHERE id = pondra_uuid($1)"),
-            ("SELECT name FROM t WHERE $1 <> id AND parent < $2", "SELECT name FROM t WHERE pondra_uuid($1) <> id AND parent < pondra_uuid($2)"),
-            ("SELECT name FROM t WHERE id IN ($1, $u) OR parent IS DISTINCT FROM ($2)", "SELECT name FROM t WHERE id IN (pondra_uuid($1), pondra_uuid($u)) OR parent IS DISTINCT FROM pondra_uuid(($2))"),
-            ("SELECT id FROM s.o WHERE b = $doc OR b IN ($1, '[1]') OR CASE b WHEN $2 THEN true END", "SELECT id FROM s.o WHERE b = pondra_jsonb($doc) OR b IN (pondra_jsonb($1), '[1]') OR CASE b WHEN pondra_jsonb($2) THEN true END"),
-            ("SELECT 1 FROM t JOIN s.o ON o.ref = $1 WHERE t.name = $2", "SELECT 1 FROM t JOIN s.o ON o.ref = pondra_uuid($1) WHERE t.name = $2"),
+            ("SELECT name FROM t WHERE id = $1".to_string(), format!("SELECT name FROM t WHERE id = {}", u("$1"))),
+            ("SELECT name FROM t WHERE $1 <> id AND parent < $2".to_string(), format!("SELECT name FROM t WHERE {} <> id AND parent < {}", u("$1"), u("$2"))),
+            ("SELECT name FROM t WHERE id IN ($1, $u) OR parent IS DISTINCT FROM ($2)".to_string(), format!("SELECT name FROM t WHERE id IN ({}, {}) OR parent IS DISTINCT FROM {}", u("$1"), u("$u"), u("($2)"))),
+            ("SELECT id FROM s.o WHERE b = $doc OR b IN ($1, '[1]') OR CASE b WHEN $2 THEN true END".to_string(), format!("SELECT id FROM s.o WHERE b = {} OR b IN ({}, '[1]') OR CASE b WHEN {} THEN true END", j("$doc"), j("$1"), j("$2"))),
+            ("SELECT 1 FROM t JOIN s.o ON o.ref = $1 WHERE t.name = $2".to_string(), format!("SELECT 1 FROM t JOIN s.o ON o.ref = {} WHERE t.name = $2", u("$1"))),
         ] {
-            assert_eq!(rewrite_text(sql), want, "{sql}");
-            assert_eq!(rewrite_text(want), want, "{want}");
+            assert_eq!(rewrite_text(&sql), want, "{sql}");
+            assert_eq!(rewrite_text(&want), want, "{want}");
         }
         for sql in ["SELECT id FROM t WHERE name = $1 AND doc = $2", "SELECT id FROM s.o WHERE b < $1", "UPDATE t SET parent = $1 WHERE name = $2", "INSERT INTO t (id) VALUES ($1)", "SELECT id FROM t WHERE id = upper($1)"] {
             assert_eq!(rewrite_text(sql), sql);
         }
-        let read = |sql: &str| crate::walk::visit_expressions(&one(sql).unwrap(), |e| if read_placeholder(e) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
-        assert!(read("SELECT 1 FROM t WHERE id = pondra_uuid($1)") && read("SELECT 1 FROM t WHERE id = pondra_jsonb(($a))"));
-        assert!(!read("SELECT 1 FROM t WHERE id = pondra_uuid($1, true)") && !read("SELECT 1 FROM t WHERE id = pondra_json($1)") && !read("SELECT 1 FROM t WHERE id = pondra_uuid('x')"));
+        let reads = |sql: &str| crate::walk::visit_expressions(&one(sql).unwrap(), |e| if read_placeholder(e) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
+        assert!(reads(&format!("SELECT 1 FROM t WHERE id = {}", u("$1"))) && reads(&format!("SELECT 1 FROM t WHERE b = {}", j("($a)"))));
+        for not in ["pondra_uuid($1)", "pondra_uuid(CAST($1 AS TEXT), true)", "pondra_json(CAST($1 AS TEXT))", "pondra_uuid(CAST('x' AS TEXT))", "pondra_uuid(TRY_CAST($1 AS TEXT))", "pondra_uuid(CAST($1 AS INT))"] {
+            assert!(!reads(&format!("SELECT 1 FROM t WHERE id = {not}")), "{not}");
+        }
     }
 
     /// `left || right` over `t AS x` (x.doc json, x.id uuid, x.name text) and `s.o AS o` (o.b jsonb): changed, or refused.
