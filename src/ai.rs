@@ -138,6 +138,8 @@ impl AsyncScalarUDFImpl for Ai {
             _ => return exec_err!("{}(text [, model])", self.name()),
         };
         let (input, model) = (input.as_string::<i32>(), model.as_string::<i32>());
+        // (the model as the query wrote it: a constant, or the default; a column's values are the user's data, kept out of spans)
+        let named = matches!(&args.args[..], [_] | [_, ColumnarValue::Scalar(_)]);
         // Each distinct (model, text) is asked once: a column of repeated labels, or every row
         // asking the same question, costs one call.
         let mut asked: HashMap<(&str, &str), usize> = HashMap::new();
@@ -149,7 +151,7 @@ impl AsyncScalarUDFImpl for Ai {
         }).collect();
         let mut questions: Vec<(&str, &str)> = vec![("", ""); asked.len()];
         asked.into_iter().for_each(|(q, n)| questions[n] = q);
-        let answers = ask(self.embed, &questions, &args.config_options).await;
+        let answers = ask(self.embed, &questions, named, &args.config_options).await;
         let answer = |i: usize| row[i].and_then(|n| answers[n].as_ref());
         Ok(ColumnarValue::Array(match self.embed {
             true => vectors((0..input.len()).map(answer)),
@@ -165,7 +167,7 @@ impl AsyncScalarUDFImpl for Ai {
 /// Every question's answer, in order (`None` where its call failed): embeddings `EMBEDS` texts to a
 /// request (by model), completions one each, at most `PONDRA_AI_CALLS` requests in flight on the node. `options` are the
 /// plan's, which carry the statement's span (`telemetry::call`).
-async fn ask(embed: bool, questions: &[(&str, &str)], options: &ConfigOptions) -> Vec<Option<Value>> {
+async fn ask(embed: bool, questions: &[(&str, &str)], named: bool, options: &ConfigOptions) -> Vec<Option<Value>> {
     let mut models: Vec<Vec<usize>> = Vec::new(); // (each model's questions)
     for (n, (model, _)) in questions.iter().enumerate() {
         match models.iter_mut().find(|m| questions[m[0]].0 == *model) {
@@ -176,7 +178,7 @@ async fn ask(embed: bool, questions: &[(&str, &str)], options: &ConfigOptions) -
     let size = if embed { EMBEDS } else { 1 };
     let requests: Vec<Vec<usize>> = models.iter().flat_map(|texts| texts.chunks(size).map(<[usize]>::to_vec)).collect();
     let mut out = vec![None; questions.len()];
-    let mut done = futures::stream::iter(requests.into_iter().map(|texts| request(embed, questions, texts, options))).buffer_unordered(usize::MAX);
+    let mut done = futures::stream::iter(requests.into_iter().map(|texts| request(embed, questions, named, texts, options))).buffer_unordered(usize::MAX);
     while let Some(answered) = done.next().await {
         answered.into_iter().for_each(|(n, a)| out[n] = a);
     }
@@ -184,17 +186,17 @@ async fn ask(embed: bool, questions: &[(&str, &str)], options: &ConfigOptions) -
 }
 
 /// One request's answers (its questions all of one model), each with its question's number.
-async fn request(embed: bool, questions: &[(&str, &str)], texts: Vec<usize>, options: &ConfigOptions) -> Vec<(usize, Option<Value>)> {
+async fn request(embed: bool, questions: &[(&str, &str)], named: bool, texts: Vec<usize>, options: &ConfigOptions) -> Vec<(usize, Option<Value>)> {
     let model = questions[texts[0]].0;
     let inputs: Vec<&str> = texts.iter().map(|&n| questions[n].1).collect();
     let _turn = turns().acquire().await;
-    let answers = match spanned(options, embed, &inputs, model).await {
+    let answers = match spanned(options, embed, named, &inputs, model).await {
         Ok(answers) => answers.into_iter().map(Some).collect(),
         Err(e) if inputs.len() > 1 && refused(&e) => {
             // (an endpoint that takes one text a request: each alone)
             let mut out = Vec::new();
             for &text in &inputs {
-                out.push(spanned(options, embed, &[text], model).await.map_err(|e| failed(embed, &e)).ok().and_then(|a| a.into_iter().next()));
+                out.push(spanned(options, embed, named, &[text], model).await.map_err(|e| failed(embed, &e)).ok().and_then(|a| a.into_iter().next()));
             }
             out
         }
@@ -206,22 +208,34 @@ async fn request(embed: bool, questions: &[(&str, &str)], texts: Vec<usize>, opt
     texts.into_iter().zip(answers).collect::<Vec<_>>()
 }
 
-/// `call` for one request, in its span when its statement has one (`telemetry::call`): named for its operation and model,
-/// with the endpoint's address, what the reply said, and `error.type` when it failed.
-async fn spanned(options: &ConfigOptions, embed: bool, inputs: &[&str], model: &str) -> anyhow::Result<Vec<Value>> {
+/// `call` for one request, in its span when its statement has one (`telemetry::call`): named for its operation, and for its
+/// model when the query wrote the model as a constant (a column's are the user's data), with the endpoint's address, what
+/// the reply said, and `error.type` when it failed.
+async fn spanned(options: &ConfigOptions, embed: bool, named: bool, inputs: &[&str], model: &str) -> anyhow::Result<Vec<Value>> {
     let traced = crate::telemetry::call(options);
     let reply = call(embed, inputs, model).await;
     if let Some(traced) = traced {
         let op = if embed { "embeddings" } else { "chat" };
-        let mut attributes = vec![kv("gen_ai.operation.name", op.into()), kv("gen_ai.request.model", model.to_string())];
+        let (name, model_attribute) = span_of(op, model, named);
+        let mut attributes = vec![kv("gen_ai.operation.name", op.into())];
+        attributes.extend(model_attribute.map(|m| kv("gen_ai.request.model", m)));
         attributes.extend(endpoint());
         match &reply {
             Ok((_, said)) => attributes.extend(said.attributes()),
             Err(e) => attributes.push(kv("error.type", failure_type(e))),
         }
-        traced.ended(&format!("{op} {model}"), attributes, reply.is_err());
+        traced.ended(&name, attributes, reply.is_err());
     }
     reply.map(|(answers, _)| answers)
+}
+
+/// A request's span name and its model attribute: `chat gpt-4o` with `gen_ai.request.model`, where the query named the
+/// model as a constant (`named`); the operation alone, with no model, where a column chose it per row.
+fn span_of(op: &str, model: &str, named: bool) -> (String, Option<String>) {
+    match named {
+        true => (format!("{op} {model}"), Some(model.to_string())),
+        false => (op.to_string(), None),
+    }
 }
 
 /// What a reply says about itself, for its span: the model it answered with, and its token counts (either may be missing).
@@ -507,6 +521,13 @@ fn sum<N: Copy + Into<f64>>(x: &[N], y: &[N], f: impl Fn(f64, f64) -> f64) -> f6
 
 #[cfg(test)]
 mod tests {
+    /// A model a column chose stays out of its span: named only where the query wrote the model as a constant.
+    #[test]
+    fn a_model_a_column_chose_stays_out_of_its_span() {
+        assert_eq!(super::span_of("chat", "gpt-4o", true), ("chat gpt-4o".to_string(), Some("gpt-4o".to_string())));
+        assert_eq!(super::span_of("embeddings", "customer said: hi", false), ("embeddings".to_string(), None));
+    }
+
     /// A reply's model and token counts are read where it has them, and a reply with no usage says none.
     #[test]
     fn a_reply_says_its_model_and_its_tokens_where_it_has_them() {
