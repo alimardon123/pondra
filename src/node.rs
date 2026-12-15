@@ -10012,6 +10012,116 @@ mod tests {
         .await
     }
 
+    /// A keyed table's newest generations merge as soon as they form a run of 4, a small last generation
+    /// doesn't keep the ones before it out (under the floor they count as one size), and a table that publishes keeps to 8.
+    /// Each merge keeps its past: read as of each version, and now, the table's rows are the model's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_tables_small_generations_merge_at_four_and_keep_their_past() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+        use std::collections::{BTreeMap, BTreeSet};
+        crate::auth::as_node(async {
+            let url = format!("memory://small-generations-{}", uuid::Uuid::new_v4().simple());
+            let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let columns = r#"{"columns": [["id", "Int64"], ["v", "Int64"], ["_deleted", "Boolean"]], "key": ["id"]}"#;
+            for table in ["k", "s", "p"] {
+                crate::write::create_table(&lake, table, columns).await.unwrap();
+            }
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move {
+                    crate::write::on_node(app, crate::write::parse(&sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            // (a table's rows with `id <= 2000`, as of a version or now)
+            let rows = |table: &'static str, at: Option<u64>| {
+                let (app, scope) = (&app, node.scope.clone());
+                async move {
+                    let version = at.map_or(String::new(), |v| format!(" AT (VERSION => {v})"));
+                    let sql = format!("SELECT id, v FROM {table}{version} WHERE id <= 2000 ORDER BY id");
+                    let b = app.query_front(&crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap(), &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    let rows = b.iter().flat_map(|b| (0..b.num_rows()).map(|i| (b.column(0).as_primitive::<Int64Type>().value(i), b.column(1).as_primitive::<Int64Type>().value(i))).collect::<Vec<_>>()).collect::<Vec<_>>();
+                    assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "{sql}: one row a key, {rows:?}");
+                    rows.into_iter().collect::<BTreeMap<i64, i64>>()
+                }
+            };
+            let entry = |table: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await.unwrap().unwrap() }
+            };
+            let ords = |table: &'static str| {
+                let meta = entry(table);
+                async move { meta.await.files.iter().map(|f| f.ord).collect::<BTreeSet<u64>>() }
+            };
+            let merges = |kind: &'static str| lake.node.pacer.times().iter().filter(|t| t.0 == kind).map(|t| t.1).sum::<f64>();
+            run("ALTER TABLE p SET (publish = 'delta')".into()).await;
+            // (k: a base of 100,000 rows, then four rounds of 1,000 changed rows; the model keeps the ids up to 2000)
+            run("INSERT INTO k SELECT value, value FROM range(1, 100001)".into()).await;
+            app.tier_all(0).await.unwrap();
+            assert_eq!(ords("k").await.len(), 1, "the base is one generation");
+            let (mut model, mut seen) = (BTreeMap::from_iter((1..=2000i64).map(|i| (i, i))), vec![]);
+            seen.push((lake.visible(), model.clone()));
+            for round in 1..=4usize {
+                run("UPDATE k SET v = v + 1 WHERE id <= 1000".into()).await;
+                for (_, v) in model.iter_mut().filter(|(id, _)| **id <= 1000) {
+                    *v += 1;
+                }
+                seen.push((lake.visible(), model.clone()));
+                let before = ords("k").await;
+                lake.node.pacer.hold(std::time::Duration::ZERO);
+                app.tier_all(0).await.unwrap();
+                let after = ords("k").await;
+                if round < 4 {
+                    assert_eq!(after.len(), round + 1, "round {round}: a run of up to three small generations is left alone");
+                } else {
+                    // (the base, and the merge as new as the round's fold, the newest of what it merged)
+                    assert!(after.len() == 2 && after.first() == before.first() && after.last() > before.last(), "four small generations merge into one: {before:?} -> {after:?}");
+                    assert!(merges("squash") > 0.0 && merges("compact") == 0.0, "a squash, not a compaction: {:?}", lake.node.pacer.times());
+                }
+            }
+            for (v, want) in &seen {
+                assert_eq!(rows("k", Some(*v)).await, *want, "as of version {v}");
+            }
+            assert_eq!(rows("k", None).await, model, "now");
+            // (s: a base of 1,000 rows, then three rounds of 100: the run reaches the base, all under the floor, so it compacts)
+            run("INSERT INTO s SELECT value, value FROM range(1, 1001)".into()).await;
+            app.tier_all(0).await.unwrap();
+            let (mut model_s, mut seen_s): (BTreeMap<i64, i64>, Vec<(u64, BTreeMap<i64, i64>)>) = ((1..=1000i64).map(|i| (i, i)).collect(), vec![]);
+            seen_s.push((lake.visible(), model_s.clone()));
+            for round in 1..=3usize {
+                run("UPDATE s SET v = v + 1 WHERE id <= 100".into()).await;
+                for (_, v) in model_s.iter_mut().filter(|(id, _)| **id <= 100) {
+                    *v += 1;
+                }
+                seen_s.push((lake.visible(), model_s.clone()));
+                lake.node.pacer.hold(std::time::Duration::ZERO);
+                app.tier_all(0).await.unwrap();
+                if round < 3 {
+                    assert_eq!(ords("s").await.len(), round + 1, "round {round}: nothing merged yet");
+                } else {
+                    assert!(ords("s").await.len() == 1 && merges("compact") > 0.0, "the run reaches the base, and compacts: {:?}", ords("s").await);
+                }
+            }
+            for (v, want) in &seen_s {
+                assert_eq!(rows("s", Some(*v)).await, *want, "s as of version {v}");
+            }
+            assert_eq!(rows("s", None).await, model_s, "s now");
+            // (p publishes: it keeps to 8 generations, so four small rounds leave at least four)
+            run("INSERT INTO p SELECT value, value FROM range(1, 1001)".into()).await;
+            for _ in 0..4 {
+                run("UPDATE p SET v = v + 1 WHERE id <= 100".into()).await;
+                lake.node.pacer.hold(std::time::Duration::ZERO);
+                app.tier_all(0).await.unwrap();
+            }
+            assert!(ords("p").await.len() >= 4, "a published table keeps to 8 generations: {:?}", ords("p").await);
+        })
+        .await
+    }
+
     /// L2's numbers, 12-02: a key lookup sent as SQL with its key as a parameter is answered as a lookup, ahead of the
     /// front and a script (`statement::point_first`), and answers what SQL answers it, as one with its key written in
     /// does: a key holding a comma is that key's, not the one before the comma. What SQL reads otherwise than the text
