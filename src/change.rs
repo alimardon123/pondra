@@ -1483,6 +1483,7 @@ async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// they aren't checked again while `meta`'s rules are those, as the log's queue doesn't (`Writer::queue`).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool, made_for: Option<&Arc<crate::rules::Table>>) -> Result<(Vec<Append>, (usize, usize, usize))> {
+    crate::history::resolved(table, &meta.object_id.0); // (the table it writes, as its statement's history keeps it: `write_ids`)
     let rows = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let (replaced, added) = (rows(&old), rows(&new));
     if replaced + added == 0 {

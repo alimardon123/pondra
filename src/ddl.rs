@@ -66,6 +66,9 @@ pub fn query_key(v: &str) -> String { QUERIES.key(v) }
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Schema {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub created_ms: u64,
     /// What the schema means (`ALTER SCHEMA s SET (instructions = …)`, `about.rs`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -81,6 +84,9 @@ pub struct Schema {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct StoredView {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub sql: String,
     /// Made by CREATE EXTERNAL TABLE (a view of files): DROP TABLE drops it too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -107,6 +113,9 @@ pub fn attachment_key(n: &str) -> String { format!("a/{n}") }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Attachment {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub dir: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool, // (a lake on another server, read with a read-only key: ADR-058)
@@ -899,7 +908,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
                     lake_dir(&dir, &lake.node).await?
                 }
             };
-            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { dir: dir.clone(), read_only, endpoint, at: None, agent: None }))], &[]).await?;
+            lake.cat.commit(vec![(attachment_key(&name), json(&Attachment { object_id: Default::default(), dir: dir.clone(), read_only, endpoint, at: None, agent: None }))], &[]).await?;
             Ok(match (created, read_only) {
                 (true, _) => j!({"attached": name, "dir": dir, "created": true}),
                 (false, true) => j!({"attached": name, "dir": dir, "read_only": true}),
@@ -1622,7 +1631,7 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         puts.append(&mut d.puts);
         gone.append(&mut d.gone);
     }
-    puts.push((query_key(&name), json(&StoredView { sql, external, facts, authored, about, own, questions })));
+    puts.push((query_key(&name), json(&StoredView { object_id: Default::default(), sql, external, facts, authored, about, own, questions })));
     lake.cat.commit(puts, &gone).await?;
     if let Some(d) = dropping {
         d.dropped(lake).await;
@@ -2124,7 +2133,14 @@ pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: b
     let mut puts = vec![];
     let mut aside = None;
     if kept || meta.kept_by().is_some() {
-        let at_ms = crate::log::now_ms();
+        let mut at_ms = crate::log::now_ms();
+        // (a name set aside twice in one millisecond, a replace and then a drop: the second takes the next, else its put
+        // would take the first's key, and that copy would be gone with nothing said. Every writer of `dt/` holds the lake's
+        // lock from here to its commit, so no other takes the key between; one write sets a name aside once: a transaction's
+        // drops are each a live table of its own name, `txn::write_changes`)
+        while lake.cat.get_raw(&format!("dt/{name}/{at_ms:020}")).await?.is_some() {
+            at_ms += 1;
+        }
         let keep_ms = if kept { meta.retention_secs.map_or(KEEP_MS, |s| s * 1000) } else { 0 }; // (I9e: an own table purged)
         let deleted = lake.cat.get::<TableMeta>(&table_key(&crate::sys::deleted(name))).await?;
         let key = format!("dt/{name}/{at_ms:020}");
@@ -2266,6 +2282,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.replaced.clear();
         m.in_place_of = None; // (a clone's past starts at the clone)
         m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
+        m.object_id = Default::default(); // (a new object: the write gives it its own id, from its new marks)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
             // (its checks are its own: counted under ids of their own, its whole-table rules' totals from the rows it starts with,

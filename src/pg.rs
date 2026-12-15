@@ -1178,8 +1178,18 @@ impl Backend {
     async fn schema(&self, sql: &str, user: &str) -> PgWireResult<Arc<Schema>> {
         let sql = crate::sys::planned(sql).map_err(self.err())?;
         let ctx = self.session(&sql, user).await?;
-        let df = crate::engine::sql(&ctx, &sql).await.map_err(self.err())?;
-        Ok(Arc::new(crate::query::described(&ctx, df.logical_plan()).map_err(self.err())?.as_arrow().clone())) // (refused as its run would be)
+        planned_schema(&ctx, &sql).await.map_err(self.err())
+    }
+
+    /// Where a Describe's plan error `e` stood in the text the client sent, `client`: its probe moved each `$i` (to NULL,
+    /// `nulled`, or to its value), so `raw`, the text it probed, is planned again as it stands, each `$i` a placeholder,
+    /// and where that plan refuses it in the same words, its spot is the error's. Only where `raw` is the client's text (a
+    /// last `;` dropped at most). On an error's way out only (E1).
+    async fn spot_of(&self, e: &anyhow::Error, client: &str, raw: &str) -> Option<usize> {
+        let sql = crate::sys::planned(raw).ok().filter(|sql| sql == raw && client.starts_with(raw))?;
+        let again = planned_schema(&self.session(&sql, "").await.ok()?, &sql).await.err()?;
+        let words = |e: &anyhow::Error| crate::codes::answer(e, false);
+        (words(&again) == words(e)).then(|| crate::engine::spot(&again)).flatten().and_then(|place| crate::codes::position(raw, Some(place)))
     }
 
     /// A session for `sql`; with Postgres's catalog, its functions and its `information_schema`
@@ -1192,6 +1202,13 @@ impl Backend {
         }
         Ok(ctx)
     }
+}
+
+/// The columns `sql`'s plan in `ctx` answers, refused as its run would be; its error as the planner says it (where it stood
+/// in `sql`: `engine::spot`).
+async fn planned_schema(ctx: &datafusion::prelude::SessionContext, sql: &str) -> anyhow::Result<Arc<Schema>> {
+    let df = crate::engine::sql(ctx, sql).await?;
+    Ok(Arc::new(crate::query::described(ctx, df.logical_plan())?.as_arrow().clone()))
 }
 
 /// psql, JDBC and SQLAlchemy ask for a few Postgres-only things on connect (`pg_said`), as Describe reads them.
@@ -2466,7 +2483,7 @@ impl ExtendedQueryHandler for Backend {
             Ok(who) => who,
             Err(e) => return self.noted(&stmt.statement.sql, Err(e)).await,
         };
-        let described = Box::pin(async { Ok(DescribeStatementResponse::new(self.types(&stmt.statement, true).await.to_vec(), self.describe(&sql, &stmt.statement.sql, &Values::new(), &Format::UnifiedText).await?.0)) });
+        let described = Box::pin(async { Ok(DescribeStatementResponse::new(self.types(&stmt.statement, true).await.to_vec(), self.describe(&sql, &stmt.statement.sql, &Values::new(), &Format::UnifiedText, !stmt.statement.translated).await?.0)) });
         let out = crate::context::carried(stmt.statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await; // (its temporary tables too)
         self.noted(&stmt.statement.sql, out).await
     }
@@ -2487,11 +2504,14 @@ impl ExtendedQueryHandler for Backend {
         let described = Box::pin(async {
             let values = values_of(portal, self.types(statement, false).await)?;
             // (a text that reads its literals has them written in first, as its Execute's has: `do_query`'s `written`)
-            let (sent, values) = match reads_literals(&statement.sql) {
+            let written = reads_literals(&statement.sql);
+            let (sent, values) = match written {
                 true => (bound(&statement.sql, &values), Values::new()),
                 false => (statement.sql.clone(), values),
             };
-            let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, ""), &sent, &values, &portal.result_column_format).await?;
+            // (a plan's error says where it stood in its Parse's text, the client's, unless another language's read made that
+            // text or its values were written into it, as its Execute's does: E1)
+            let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, ""), &sent, &values, &portal.result_column_format, !statement.translated && !written).await?;
             statement.keep(columns);
             Ok(DescribePortalResponse::new(fields))
         });
@@ -2592,8 +2612,10 @@ impl Backend {
     /// prepared statement may keep (`Columns`). `sql` is what is planned (rewritten for Postgres's catalog);
     /// `written` is the statement as the client sent it, whose uuids and column names are the answer's, as
     /// `run` has them (a rewrite turns `current_user` into a literal, and the literal has no name of its own). `values`:
-    /// a portal's Bind's (`values_of`), none for a Describe of the statement, whose plans read each `$i` as NULL.
-    async fn describe(&self, sql: &str, written: &str, values: &Values, format: &Format) -> PgWireResult<(Vec<FieldInfo>, Columns)> {
+    /// a portal's Bind's (`values_of`), none for a Describe of the statement, whose plans read each `$i` as NULL. `spots`:
+    /// `written` is the client's own text, so a plan's error says where it stood in it (`spot_of`, E1).
+    async fn describe(&self, sql: &str, written: &str, values: &Values, format: &Format, spots: bool) -> PgWireResult<(Vec<FieldInfo>, Columns)> {
+        let client = written;
         let sql = &self.placed(sql.to_string()).await?; // (the session's search path, as `run` has it)
         let written = self.placed(written.to_string()).await?;
         // (a Bind's values written in by the tree (`bound`) only where a plan reads them: what answers by its words, a write
@@ -2647,6 +2669,7 @@ impl Backend {
             Some(_) => Default::default(),
             None => crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await, // (its uuids, from the statement as written, as `run` has them)
         };
+        let raw = sql;
         let given = if point.is_some() { sql.to_string() } else { given(sql) };
         let bound = crate::vars::bound(&given).map_err(self.err())?; // (`$day`: the connection's variable)
         let bound = crate::routines::expand(&self.app.lake, &bound, &self.who().scope).await.map_err(self.err())?; // (macros, DuckDB's forms: as `run` has them)
@@ -2655,7 +2678,19 @@ impl Backend {
             Some(s) => s,
             None => {
                 let probe = nulled(sql);
-                crate::pg_types::typed(&self.schema(&probe, "").await?, &marks)
+                let probe = crate::sys::planned(&probe).map_err(self.err())?;
+                let ctx = self.session(&probe, "").await?;
+                match planned_schema(&ctx, &probe).await {
+                    Ok(schema) => crate::pg_types::typed(&schema, &marks),
+                    Err(e) => {
+                        // (said where it stood in the client's text, as its run would say it: E1)
+                        let at = match spots {
+                            true => self.spot_of(&e, client, raw).await,
+                            false => None,
+                        };
+                        return Err(positioned(self.err()(e), |_| at));
+                    }
+                }
             }
         };
         Ok((described(&schema, format), Columns::Kept { schema, given: false }))

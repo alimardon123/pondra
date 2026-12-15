@@ -28,6 +28,9 @@ const NOTICE: &str = "nothing is built for it: every file keeps its columns' ran
 /// An index as the catalog keeps it: its expressions over stored column names, quoted.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Index {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     pub table: String,
     pub keys: Vec<Key>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,7 +267,7 @@ pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeS
     }
     let clash = held.contains(&name) || (taken(lake, &name).await? && !freed.contains(&name));
     ensure!(!clash, "relation \"{name}\" already exists");
-    Ok(Ok((name, Index { table, keys: kept, using, include, predicate, with, made_by: None })))
+    Ok(Ok((name, Index { object_id: Default::default(), table, keys: kept, using, include, predicate, with, made_by: None })))
 }
 
 /// What a `CREATE INDEX` answers once it is kept, `apply`'s and a transaction's (`txn::index_kept`).

@@ -678,6 +678,9 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
 /// A statement run on a schedule, as the catalog keeps it (`j/`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Task {
+    /// Its lasting id (`store::ObjectId`): the catalog's write gives it, and a rename and UNDROP carry it.
+    #[serde(default, skip_serializing_if = "crate::store::ObjectId::is_empty")]
+    pub object_id: crate::store::ObjectId,
     /// When it runs (empty for a task that runs `after` others).
     pub schedule: String,
     pub sql: String,
@@ -705,9 +708,10 @@ pub struct Task {
 }
 
 impl Task {
-    /// What its owner signs (`signed`): all of it but its mark and `suspended`, which ALTER TASK changes and which says only
-    /// whether it runs, never what it does. `name` is its catalog name (`task_key`'s).
-    fn what(&self, name: &str) -> String { format!("task\x1f{name}\x1f{}", serde_json::to_string(&Task { owner: None, suspended: false, ..self.clone() }).unwrap_or_default()) }
+    /// What its owner signs (`signed`): all of it but its mark, `suspended`, which ALTER TASK changes and which says only
+    /// whether it runs, never what it does, and its lasting id, which the catalog's write gives it after the signing.
+    /// `name` is its catalog name (`task_key`'s).
+    fn what(&self, name: &str) -> String { format!("task\x1f{name}\x1f{}", serde_json::to_string(&Task { owner: None, suspended: false, object_id: Default::default(), ..self.clone() }).unwrap_or_default()) }
 }
 
 /// `WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour', on_failure = notify)`.

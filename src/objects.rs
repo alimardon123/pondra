@@ -91,6 +91,9 @@ pub struct Object {
     pub about: Option<About>,
     /// A table's or materialized view's entry, when its listing read it: its parts are read from it (`find`).
     pub entry: Option<Arc<crate::store::TableMeta>>,
+    /// Its lasting id (`store::ObjectId`), as `pondra.objects` shows it (`identified`): what the history's and lineage's ids
+    /// are joined to.
+    pub id: Option<String>,
 }
 
 impl Object {
@@ -99,7 +102,7 @@ impl Object {
             Some("relation" | "routine" | "task" | "type") => split(name),
             _ => ("", name),
         };
-        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition, about: None, entry: None }
+        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition, about: None, entry: None, id: None }
     }
     /// Its name in its lake's catalog: `schema.name`, or `name` in public.
     pub(crate) fn local(&self) -> String { self.schema.as_deref().map_or_else(|| self.name.clone(), |s| join(s, &self.name)) }
@@ -1424,8 +1427,38 @@ pub async fn tables(lake: &Lake, text: &str, scope: &Scope) -> Result<Vec<(&'sta
     // reads no object's row (no `objects` in it or a view it reads) gets no definition written: `Form::Bare`)
     let s = text.to_lowercase();
     let form = if s.contains("objects") { Form::Shown } else { Form::Bare };
-    let all = listing(lake, scope, form).await?;
+    let mut all = listing(lake, scope, form).await?;
+    if form == Form::Shown {
+        identified(lake, &mut all).await?;
+    }
     crate::find::batches(lake, &all, (s.contains("pondra.parts"), s.contains("pondra.tags")), scope).await?.into_iter().map(|(name, b)| Ok((name, mem(b)?))).collect()
+}
+
+/// Each of this lake's objects given its lasting id (`Object::id`): a table's from its entry, a materialized view's its table's
+/// (as the history keeps it), any other kind's from its kind's entries, each kind read once. Another lake's have none here.
+async fn identified(lake: &Lake, all: &mut [Object]) -> Result<()> {
+    let here = crate::naming::lake_name(lake);
+    let mut kinds: HashMap<&'static str, HashMap<String, String>> = HashMap::new();
+    for o in all.iter_mut().filter(|o| o.lake == here) {
+        if let Some(e) = o.entry.as_ref().filter(|e| !e.object_id.is_empty()) {
+            o.id = Some(e.object_id.0.clone());
+            continue;
+        }
+        let prefix = match o.kind {
+            "materialized view" => "t/",
+            k => match kind(k) {
+                Some(k) => k.prefix,
+                None => continue,
+            },
+        };
+        if !kinds.contains_key(prefix) {
+            let end = format!("{}0", &prefix[..prefix.len() - 1]);
+            let ids = lake.cat.scan_raw(prefix, &end).await?.into_iter().filter_map(|(k, raw)| Some((k[prefix.len()..].to_string(), crate::store::carried_id(&raw)?.to_string()))).collect();
+            kinds.insert(prefix, ids);
+        }
+        o.id = kinds[prefix].get(&o.local()).cloned();
+    }
+    Ok(())
 }
 
 /// `pondra.kinds`' columns: a list's cell is its words joined with ", ".
