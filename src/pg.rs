@@ -723,11 +723,12 @@ impl Backend {
         let mut answer = rows(&schema, batches, format)?;
         if let Some(prefix) = rows_tag(status.kind.as_ref()) {
             answer.command_tag = prefix;
-            if status.rows.is_some() {
-                // (a count of its own, a RETURNING's rows written: kept as its End, so the door's writer (`rows_out`) tags it so)
-                let counts = crate::answer::Status { kind: status.kind, rows: status.rows, ..Default::default() };
-                *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(counts))));
-            }
+        }
+        if status.kind.is_some() {
+            // (its kind and a count of its own, a RETURNING's rows written, kept as its End: the door's writer tags it so
+            // (`rows_out`), and an Execute that sends none of its rows says what it was, a CALL (`unsent`))
+            let kept = crate::answer::Status { kind: status.kind, rows: status.rows, ..Default::default() };
+            *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(kept))));
         }
         Ok(Response::Query(answer))
     }
@@ -1253,7 +1254,7 @@ fn looks_up(sql: &str) -> bool { crate::text::first_word(sql).get(..6).is_some_a
 /// write's `rows`, 0 when it said none), as a transaction's start or end where it began or ended one (`Status::txn`: the
 /// status byte, as `routines::one` says a transaction's word changed it).
 fn done(status: &crate::answer::Status, sql: &str) -> Response {
-    if status.kind.is_none() && crate::text::first_word(sql).is_empty() {
+    if status.kind.is_none() && says_nothing(sql) {
         return Response::EmptyQuery; // (only comments: Postgres's EmptyQueryResponse, D6)
     }
     let kind = status.kind.clone().unwrap_or_else(|| Kind::new(crate::text::first_words(sql, 1).concat()));
@@ -1264,6 +1265,15 @@ fn done(status: &crate::answer::Status, sql: &str) -> Response {
         Some(crate::answer::Txn::Ended) => Response::TransactionEnd(tag),
         None => Response::Execution(tag),
     }
+}
+
+/// Is `sql` only comments, blanks and `;`s (`/* c */ ;`), no statement at all? Read past each, nothing allocated.
+fn says_nothing(sql: &str) -> bool {
+    let mut s = crate::text::first_word(sql);
+    while let Some(rest) = s.strip_prefix(';') {
+        s = crate::text::first_word(rest);
+    }
+    s.is_empty()
 }
 
 /// The tag rows go out under, before the count pgwire adds, where their kind counts and isn't SELECT: FETCH, a
@@ -3158,7 +3168,10 @@ mod tests {
             };
             assert_eq!((v, pgwire::messages::response::CommandComplete::from(t).tag.as_str()), (variant, said), "{sql}");
         }
-        assert!(matches!(done(&Default::default(), "-- only a comment"), Response::EmptyQuery));
+        for nothing in ["-- only a comment", "/* a comment */ ;", " ; -- c\n;", ""] {
+            assert!(matches!(done(&Default::default(), nothing), Response::EmptyQuery), "{nothing:?}: Postgres's EmptyQueryResponse");
+        }
+        assert!(!super::says_nothing("; SELECT 1") && !super::says_nothing("/* c */ x"), "a statement after them says something");
     }
 
     /// A transaction's word, answered as `routines::one_in` says it (`txn::command`'s tag its kind, `txn::word_change` its
