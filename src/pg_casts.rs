@@ -139,7 +139,7 @@ impl VisitorMut for Casts {
 
 /// The front's tree pass (`front::Trees`): JSON's set functions, uuid and json casts, `pg_typeof`, a lateral
 /// `generate_series` (and DuckDB's LATERAL without the word: `lateral::implicit`), array literals and an enum's casts as text (`rewrite`).
-pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "pg_casts.rewrite", order: 50, looks: &["pg_casts.names_a_type", "lateral.implicit"], run: tree } }
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "pg_casts.rewrite", order: 50, looks: &["pg_casts.names_a_type", "lateral.implicit", "pg_casts.placed"], run: tree } }
 
 fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> { Box::pin(rewrite(front, stmts)) }
 
@@ -328,7 +328,7 @@ fn read_as_jsonb(v: &str) -> bool { v.trim_start().starts_with(['{', '[']) || cr
 
 tokio::task_local! {
     /// Whether a value sent apart from the statement whose front runs here would be read were it written in its place
-    /// (`reads_value`): only then is a placeholder compared with a column read as one (`names_a_type`, `pg_trace::rewrite`),
+    /// (`reads_value`): only then is a placeholder compared with a column read as one (`placed`, `pg_trace::rewrite`),
     /// as such a string written there is. `statement::one_statement` says it of a request's values.
     pub(crate) static PLACED_READ: bool;
 }
@@ -343,7 +343,7 @@ pub(crate) fn placed_read() -> bool { PLACED_READ.try_with(|r| *r).unwrap_or(fal
 pub(crate) fn reads_value(v: &str) -> bool { uuid_spelled(v).is_some_and(|u| u != v) || read_as_jsonb(v) }
 
 /// The front's pass for `names_a_type` (`passes.rs`): triggered by an array type's `[]`, a set function, a JSON maker, `||`,
-/// a string, a placeholder, `::`, a cast, and the enum functions.
+/// a string, `::`, a cast, and the enum functions.
 pub(crate) fn types_pass() -> crate::passes::Pass {
     let mut words = vec!["generate_series", "range", "unnest", "enum_range", "enum_first", "enum_last", "pg_typeof", "cast", "try_cast", "safe_cast"];
     for j in ["json", "jsonb"] {
@@ -352,14 +352,28 @@ pub(crate) fn types_pass() -> crate::passes::Pass {
         }
     }
     words.extend(JSON_MAKERS.iter().copied());
-    crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"], &["$"]], run: crate::passes::Run::Wants(names_a_type) }
+    crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"]], run: crate::passes::Run::Wants(names_a_type) }
+}
+
+/// The front's pass for `placed` (`passes.rs`): triggered by a `$`.
+pub(crate) fn placed_pass() -> crate::passes::Pass {
+    crate::passes::Pass { name: "pg_casts.placed", order: 79, words: vec![], marks: vec![&["$"]], run: crate::passes::Run::Wants(placed) }
+}
+
+/// Is a placeholder compared with a column, `id = $1`, `$1 <> doc`, `id < $1`, `doc IN ($1, …)`, `CASE id WHEN $1`, while a
+/// value sent with the statement would be read were it written there (`placed_read`, asked first)? A uuid or a jsonb column
+/// reads it as it reads that string (`pg_trace::rewrite`). A statement whose values are read as written (a number, `'alice'`,
+/// a uuid as uuids are written) is not parsed for it.
+pub fn placed(sql: &str) -> bool {
+    static PLACED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:[=<>]|\bdistinct\s+from|\bwhen|\bin\s*\([^)]*)\s*\$\w|\$\w+\s*[=<>!]").expect("a regex"));
+    placed_read() && PLACED.is_match(sql)
 }
 
 /// Could `sql` name a type of one's own, in a cast or one of the enum functions? (Only then is
 /// it parsed for one: the built-in types' names are left alone.) A cast to uuid, json or jsonb,
 /// an array type, a set function (which may read a column: `lateral::functions`), a JSON maker's
 /// call, a `||` that may meet a jsonb document, a string compared with a column that reads it as jsonb (a document, or JSON
-/// written otherwise than jsonb writes it) and a placeholder compared with a column are parsed too.
+/// written otherwise than jsonb writes it) are parsed too (a compared placeholder: `placed`).
 pub fn names_a_type(sql: &str) -> bool {
     // (an array type: a string cast to one reads as a Postgres array literal, `pg_text::array_literals`; one of a size,
     // `FLOAT[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
@@ -399,13 +413,6 @@ pub fn names_a_type(sql: &str) -> bool {
         None => c.get(1).or(c.get(2)).is_some_and(|s| read_as_jsonb(s.as_str())),
     });
     if compared {
-        return true;
-    }
-    // (a placeholder compared with a column, `id = $1`, `$1 <> doc`, `id < $1`, `doc IN ($1, …)`, `CASE id WHEN $1`, while a
-    // value sent with it would be read were it written there (`placed_read`): a uuid or a jsonb column reads it as it reads
-    // that string (`pg_trace::rewrite`). A value read as written (a number, `'alice'`, a uuid as uuids are written) isn't)
-    static PLACED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:[=<>]|\bdistinct\s+from|\bwhen|\bin\s*\([^)]*)\s*\$\w|\$\w+\s*[=<>!]").expect("a regex"));
-    if sql.contains('$') && placed_read() && PLACED.is_match(sql) {
         return true;
     }
     static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\(|'(\{?[0-9a-fA-F]{8}-?(?:[0-9a-fA-F]{4}-?){3}[0-9a-fA-F]{12}\}?)'"#).expect("a regex"));
@@ -507,15 +514,16 @@ mod tests {
         assert!(!names_a_type("CREATE TABLE t (v VECTOR(3), f FLOAT[2])"), "no string to cast");
     }
 
-    /// A placeholder compared with something is parsed for (`pg_trace::rewrite` reads one a uuid or a jsonb is compared with
-    /// as that column reads a string); one anywhere else is not.
+    /// A placeholder compared with something is parsed for while a value sent with it would be read there (`placed`:
+    /// `pg_trace::rewrite` reads one a uuid or a jsonb is compared with as that column reads a string); one anywhere else,
+    /// or with values read as written, is not.
     #[test]
     fn a_placeholder_is_parsed_for_only_where_it_is_compared() {
-        let read = |sql: &str| PLACED_READ.sync_scope(true, || names_a_type(sql));
+        let read = |sql: &str| PLACED_READ.sync_scope(true, || placed(sql));
         for sql in ["SELECT * FROM t WHERE id = $1", "SELECT * FROM t WHERE $1<>doc", "SELECT * FROM t WHERE id >= $2", "SELECT * FROM t WHERE doc IN ('x', $1)",
             "SELECT CASE id WHEN $u THEN 1 END FROM t", "SELECT * FROM t WHERE id IS DISTINCT FROM $1", "SELECT * FROM t WHERE $1 != id"] {
             assert!(read(sql), "{sql}");
-            assert!(!names_a_type(sql), "{sql}: no value sent with it would be read there");
+            assert!(!placed(sql) && !names_a_type(sql), "{sql}: no value sent with it would be read there");
         }
         for sql in ["SELECT $1", "SELECT f($1, $2) FROM t", "INSERT INTO t VALUES ($1, $2)", "SELECT * FROM t LIMIT $1", "SELECT x FROM t WHERE y = 1"] {
             assert!(!read(sql), "{sql}");
