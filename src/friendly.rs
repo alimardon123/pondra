@@ -319,9 +319,67 @@ fn wants_methods(sql: &str) -> bool {
     DOT_CALL.captures_iter(sql).any(|c| c.get(1).is_none_or(|w| !SCHEMAS.iter().any(|s| s.eq_ignore_ascii_case(w.as_str()))))
 }
 
-/// A select's alias read in its WHERE, or a DELETE's or UPDATE's table with one, or a name a select's list gives twice.
+/// Whether `sql` may hold one of `regex_aliases`' aliases: a look before the four. A short text with no quoted name and
+/// no DELETE or UPDATE in front (the fourth look's) is asked `as_name_met_again` first; where that can't rule it out,
+/// the four run as they are.
 fn wants_aliases(sql: &str) -> bool {
+    if sql.len() > SHORT_LOOK || sql.contains('"') || starts_delete_or_update(sql) {
+        return regex_aliases(sql);
+    }
+    as_name_met_again(sql) && regex_aliases(sql)
+}
+
+/// The longest text `wants_aliases` reads before the regexes: a long one, a bulk INSERT's, keeps them, whose prefilters
+/// skip its bytes faster than a byte scan does.
+const SHORT_LOOK: usize = 4 << 10;
+
+/// A select's alias read in its WHERE, or a DELETE's or UPDATE's table with one, or a name a select's list gives twice.
+fn regex_aliases(sql: &str) -> bool {
     alias_in_where(sql) || alias_after_table(sql) || alias_later_in_list(sql) || alias_twice(sql)
+}
+
+/// Whether a name given with AS is a word again in `sql`. True for every text `regex_aliases` says yes to, when the text
+/// has no quoted name: each of its looks reads the name after an AS and finds it as a word elsewhere. (Non-ASCII text is
+/// true too: `(?i)` folds `ſ` and the Kelvin sign onto `s` and `k`, so an AS of the regex may be a word of none here.)
+fn as_name_met_again(sql: &str) -> bool {
+    if !sql.is_ascii() {
+        return true;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    let mut after_as = false;
+    for w in ascii_words(sql) {
+        if after_as {
+            names.push(w);
+        }
+        after_as = w.eq_ignore_ascii_case("as");
+    }
+    names.iter().any(|&n| ascii_words(sql).filter(|w| w.eq_ignore_ascii_case(n)).take(2).count() == 2)
+}
+
+/// The words of `sql` as `[A-Za-z_][A-Za-z0-9_]*` finds them (`alias_in_where`'s): a byte that is not an ASCII letter or
+/// `_` is no start, and a non-ASCII byte ends a word.
+fn ascii_words<'a>(sql: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let b = sql.as_bytes();
+        while i < b.len() && !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
+            i += 1;
+        }
+        if i == b.len() {
+            return None;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        Some(&sql[start..i])
+    })
+}
+
+/// Whether `sql` starts with DELETE or UPDATE, in any case: a superset of `alias_after_table`'s start.
+fn starts_delete_or_update(sql: &str) -> bool {
+    let head = sql.trim_start().get(..6).unwrap_or("");
+    head.eq_ignore_ascii_case("delete") || head.eq_ignore_ascii_case("update")
 }
 
 /// Whether a name given with AS is given with AS again, or is a word before it in its select's list (`SELECT x, 1 AS x`):
@@ -5428,6 +5486,41 @@ mod tests {
         assert_eq!(s.to_string(), "SELECT id + 1 AS y, y * 2 AS z FROM u"); // (u's y wins, as in DuckDB)
         assert!(!later_aliases(&select("SELECT id AS a, y FROM u ORDER BY a")));
         assert!(wants_aliases("SELECT id + 1 AS a, a * 10 AS b FROM u") && !wants_aliases("SELECT id AS a FROM u ORDER BY a"));
+    }
+
+    #[test]
+    fn the_alias_first_look_reads_its_cases_as_the_regexes_do() {
+        for (sql, said) in [
+            ("SELECT id, v * 2 AS w FROM t WHERE name = 'alice' AND id > 0 ORDER BY id", false),
+            ("SELECT a + 1 AS b FROM t WHERE b > 2", true),
+            ("SELECT id + 1 AS a, a * 10 AS b FROM u", true),
+            ("SELECT 1 AS a, 2 AS a", true),
+            ("SELECT x, 1 AS x FROM t", true),
+            ("SELECT id AS a FROM u ORDER BY a", false),
+            ("UPDATE t AS u SET x = 1", true),
+            ("select count(*) as n from t where n > 1", true),
+            ("SELECT 1 AS \"b c\", 2 AS \"b c\"", true),
+        ] {
+            assert_eq!(regex_aliases(sql), said, "{sql}");
+            assert_eq!(wants_aliases(sql), said, "{sql}");
+        }
+        assert!(!as_name_met_again("SELECT id, v * 2 AS w FROM t WHERE name = 'alice' AND id > 0 ORDER BY id"));
+        let odd = "SELECT x AS é1, é1 FROM t";
+        assert_eq!(wants_aliases(odd), regex_aliases(odd), "{odd}");
+    }
+
+    #[test]
+    fn the_alias_first_look_never_hides_an_alias() {
+        let corpus = crate::passes::tests::corpus();
+        let mut skipped = 0;
+        for t in &corpus {
+            assert!(!regex_aliases(t) || wants_aliases(t), "{t}");
+            assert_eq!(wants_aliases(t), regex_aliases(t), "{t}");
+            if t.len() <= SHORT_LOOK && !t.contains('"') && !starts_delete_or_update(t) && !as_name_met_again(t) {
+                skipped += 1;
+            }
+        }
+        eprintln!("the alias first look skips the regexes on {skipped} of {} texts", corpus.len());
     }
 
     #[test]
