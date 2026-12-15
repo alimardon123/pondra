@@ -497,7 +497,7 @@ mod tests {
     /// writes it, or a text of another length, is not: a VALUES of hundreds of ids asks nothing more.
     #[test]
     fn a_uuid_written_otherwise_is_read_and_one_written_as_uuid_writes_it_is_not() {
-        for s in ["A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", "a0eebc999c0b4ef8bb6d6bb9bd380a11", "a0eebc99-9c0b4ef8-bb6d6bb9bd380a11}"] {
+        for s in ["A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", "a0eebc999c0b4ef8bb6d6bb9bd380a11", "{a0eebc999c0b4ef8bb6d6bb9bd380a11}", "a0eebc99-9c0b4ef8-bb6d6bb9bd380a11"] {
             assert!(uuid_shaped(s.as_bytes()) && names_a_type(&format!("INSERT INTO t VALUES (1, '{s}')")), "{s}");
         }
         for s in ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11x", "g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11", ""] {
