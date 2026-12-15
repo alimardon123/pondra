@@ -520,6 +520,30 @@ mod tests {
         batches[0].column(0).as_string::<i32>().value(0).to_string()
     }
 
+    /// A long text's type look reads its shape where a statement runs, as a release node does, unchecked (L1's review of
+    /// #1797): `[]`, a set function, a JSON maker, `||` and `::mood` standing only inside strings make nothing, while a string
+    /// compared with a column (the shape's `= ''`, then the text) and an odd uuid's text are still read in the text.
+    #[test]
+    fn a_long_texts_type_look_reads_its_shape_and_still_its_strings() {
+        let long = |tail: &str| {
+            let mut sql = String::from("INSERT INTO t (id, doc) VALUES ");
+            for i in 0.. {
+                if sql.len() > crate::text::SHAPED + 64 {
+                    break;
+                }
+                sql.push_str(&format!("{}({i}, 'a int[] b generate_series(1, 2) json_build_object(1, 2) || c::mood')", if i == 0 { "" } else { ", " }));
+            }
+            sql + tail
+        };
+        crate::context::sync_scope(|| {
+            let plain = long("");
+            assert!(crate::text::shape(&plain).as_str().len() < plain.len() / 2, "the strings' contents out of its shape");
+            assert!(!names_a_type(&plain), "what stands only inside strings is none");
+            assert!(names_a_type(&long(r#" ON CONFLICT (id) DO UPDATE SET doc = 1 WHERE doc = '{"a": 1}'"#)), "a document compared with a column");
+            assert!(names_a_type(&long(", (9999, 'A0EEBC999C0B4EF8BB6D6BB9BD380A11')")), "an odd uuid's text");
+        });
+    }
+
     #[tokio::test]
     async fn jsonb_is_written_as_postgres_prints_it_and_json_as_it_was_written() {
         assert_eq!(one(r#"SELECT pondra_jsonb('{"b":1,"a":2}')"#).await, r#"{"a": 2, "b": 1}"#);
