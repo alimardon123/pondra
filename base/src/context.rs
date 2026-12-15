@@ -231,9 +231,10 @@ pub(crate) fn tokens_already(sql: &str) -> Option<Tokened> { THIS.try_with(|c| f
 pub(crate) fn keep_tokens(sql: &str, made: Tokened) { let _ = THIS.try_with(|c| kept(c, |c| &c.tokens, sql, |_| made)); }
 
 /// `stmts` kept as `sql`'s parse in the running statement's context (none: nothing is kept).
-pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
-    let _ = THIS.try_with(|c| kept(c, |c| &c.parses, sql, |_| Arc::new(Ok(stmts))));
-}
+pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) { keep_parsed(sql, Arc::new(Ok(stmts))) }
+
+/// `parsed` kept as `sql`'s parse, as `keep` keeps a tree.
+pub(crate) fn keep_parsed(sql: &str, parsed: Parsed) { let _ = THIS.try_with(|c| kept(c, |c| &c.parses, sql, |_| parsed)); }
 
 type Ring<T> = Mutex<VecDeque<(String, T)>>;
 
