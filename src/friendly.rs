@@ -1643,15 +1643,15 @@ impl Friendly {
         for (k, level) in self.with.iter().enumerate() {
             let Some(w) = &level.with else { continue };
             match self.with.get(k + 1).and_then(|l| l.defines) {
-                None => ctes.extend(w.cte_tables.iter().map(|c| c.to_string())),
+                None => ctes.extend(w.cte_tables.iter().map(crate::text::print)),
                 Some(i) => {
-                    ctes.extend(w.cte_tables[..i].iter().map(|c| c.to_string()));
+                    ctes.extend(w.cte_tables[..i].iter().map(crate::text::print));
                     if w.recursive {
                         let mut first = &*w.cte_tables[i].query.body;
                         while let SetExpr::SetOperation { left, .. } = first {
                             first = left;
                         }
-                        ctes.push(format!("{} AS ({first})", w.cte_tables[i].alias));
+                        ctes.push(format!("{} AS ({})", w.cte_tables[i].alias, crate::text::print(first)));
                     }
                 }
             }
@@ -1792,14 +1792,14 @@ impl VisitorMut for Friendly {
                 let dynamic = match value_source {
                     PivotValueSource::List(_) => None,
                     PivotValueSource::Any(order) => {
-                        let col = value_column.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
+                        let col = value_column.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
                         let order = match order.is_empty() {
                             true => "1".to_string(),
-                            false => order.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(", "),
+                            false => order.iter().map(crate::text::print).collect::<Vec<_>>().join(", "),
                         };
-                        Some(self.over(format!("SELECT DISTINCT {col} FROM {table} ORDER BY {order}")))
+                        Some(self.over(format!("SELECT DISTINCT {col} FROM {} ORDER BY {order}", crate::text::print(&**table))))
                     }
-                    PivotValueSource::Subquery(q) => Some(self.over(q.to_string())),
+                    PivotValueSource::Subquery(q) => Some(self.over(crate::text::print(&**q))),
                 };
                 let values = match dynamic {
                     Some(q) => self.ask(|| Ask::Values(q)),
@@ -3545,7 +3545,8 @@ fn table_sample(t: &mut TableFactor) -> Result<()> {
     let q = s.quantity.context("TABLESAMPLE (n PERCENT) or (n ROWS)")?;
     let rows = matches!(q.unit, Some(TableSampleUnit::Rows));
     let named = alias.take().unwrap_or_else(|| TableAlias { explicit: true, name: name.0.last().and_then(|p| p.as_ident()).cloned().unwrap_or_else(|| Ident::new("t")), columns: vec![], at: None });
-    *t = sampled(&t.to_string(), &q.value.to_string(), rows, named)?;
+    let (from, value) = (crate::text::print(&*t), crate::text::print(&q.value));
+    *t = sampled(&from, &value, rows, named)?;
     Ok(())
 }
 
@@ -3609,7 +3610,8 @@ fn sample(s: &mut Select) -> Result<()> {
                 TableFactor::Derived { alias: Some(a), .. } => a.clone(),
                 _ => TableAlias { explicit: true, name: Ident::new("__sample"), columns: vec![], at: None },
             };
-            *r = sampled(&r.to_string(), &n, true, alias)?;
+            let from = crate::text::print(&*r);
+            *r = sampled(&from, &n, true, alias)?;
         }
     }
     Ok(())
@@ -5150,6 +5152,37 @@ mod tests {
         let SetExpr::Select(select) = &*q.body else { panic!("a select") };
         let pivoted = crate::text::print(&pivot(&select.from[0].relation, None).unwrap());
         assert_eq!(pivoted.matches("'x''''y'").count(), 2, "{pivoted}");
+    }
+
+    /// A literal holding `''` keeps its value through a TABLESAMPLE, a USING SAMPLE over one relation, a dynamic PIVOT's
+    /// values query and a CTE's probe (12-15 audit, M2's class: each printed a parsed tree with sqlparser's Display and
+    /// parsed it again, which lost a quote). With no host to answer, the sample is the tree's visit alone, and the probes
+    /// are collected (`Asks::Collect`) as `rewrite` collects them before it answers.
+    #[test]
+    fn a_literal_holding_two_quotes_keeps_them_through_a_sample_a_dynamic_pivot_and_a_ctes_probe() {
+        let friendly = |asks: Asks| Friendly { asks, with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new() };
+        let visit = |sql: &str, f: &mut Friendly| {
+            let mut stmts = crate::parsed::read(sql).unwrap();
+            for s in stmts.iter_mut() {
+                if let ControlFlow::Break(e) = crate::walk::visit_mut(s, f) {
+                    panic!("{sql}: {e:#}");
+                }
+            }
+            stmts
+        };
+        // (the sample's own text, and the statement's: `USING SAMPLE` over a subquery writes that subquery's text again)
+        for sql in ["SELECT * FROM t AS a TABLESAMPLE 10 PERCENT WHERE a.s = 'x''''y'", "SELECT * FROM (SELECT * FROM t WHERE s = 'x''''y') AS a USING SAMPLE 2 ROWS"] {
+            let out = crate::text::print(&visit(sql, &mut friendly(Asks::Apply(VecDeque::new())))[0]);
+            assert!(out.contains("'x''''y'"), "{sql} is {out}");
+        }
+        // (a dynamic PIVOT's values query, and a CTE's probe that names the CTE: the probes are what `over` writes)
+        let mut collect = friendly(Asks::Collect(Vec::new()));
+        visit("WITH c AS (SELECT * FROM t WHERE s = 'x''''y') SELECT * FROM c PIVOT (sum(v) FOR k IN (ANY ORDER BY k))", &mut collect);
+        let Asks::Collect(asks) = collect.asks else { unreachable!() };
+        let probes: Vec<String> = asks.into_iter().map(|a| match a {
+            Ask::Values(q) | Ask::Columns(q) | Ask::Maybe(q) => q,
+        }).collect();
+        assert!(probes.iter().any(|q| q.contains("WITH c AS") && q.contains("'x''''y'")), "{probes:?}");
     }
 
     #[test]
