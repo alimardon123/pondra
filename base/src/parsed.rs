@@ -303,7 +303,7 @@ mod tests {
     /// it is parsed from: the looks after the first take both, where each parsed it again (12-15); a refusal is kept too; a
     /// dense text's parse is made each time, as before.
     #[test]
-    fn a_long_text_nothing_tokenized_keeps_its_parse_by_its_trees_size() {
+    fn a_long_text_nothing_tokenized_keeps_its_parse_with_its_tokens() {
         let strings = format!("INSERT INTO t VALUES {}", (0..100).map(|i| format!("({i}, '{}')", "x".repeat(2000))).collect::<Vec<_>>().join(", "));
         let refused = format!("{strings} WHERE");
         let dense = format!("INSERT INTO t VALUES {}", (0..40_000).map(|i| format!("({i},{i})")).collect::<Vec<_>>().join(","));
