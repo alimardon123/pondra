@@ -337,7 +337,7 @@ fn literal_type(v: &str) -> Option<String> {
 /// default, required, description) put in its place where SQL comes in.
 pub async fn parameters_in(lake: &crate::store::Lake, sql: &str) -> Result<String> {
     use datafusion::sql::sqlparser::tokenizer::Token;
-    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"parameters")) {
+    if !crate::text::contains_ci(sql, "parameters") { // (one automaton's read: a bulk INSERT's text is long)
         return Ok(sql.to_string());
     }
     let mut out = String::new();

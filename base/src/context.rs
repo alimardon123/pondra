@@ -194,8 +194,8 @@ pub fn traceparent() -> Option<Traceparent> {
 /// one running here (`current`), for a task it hands work to.
 pub fn carried<F: Future>(context: Arc<Context>, go: F) -> impl Future<Output = F::Output> { THIS.scope(context, go) }
 
-/// `f` run as one statement, for a caller that isn't async (a test's look at a text).
-#[cfg(any(test, feature = "testing"))]
+/// `f` run as one statement, for a caller that isn't async: a test's look at a text, or the history writer's at a line's
+/// (`history::looked`), whose looks then share one tokenize and parse of it as a statement's do.
 pub fn sync_scope<R>(f: impl FnOnce() -> R) -> R { THIS.sync_scope(Context::within_current(), f) }
 
 /// The context of the statement this task runs, if one does.
@@ -231,9 +231,10 @@ pub(crate) fn tokens_already(sql: &str) -> Option<Tokened> { THIS.try_with(|c| f
 pub(crate) fn keep_tokens(sql: &str, made: Tokened) { let _ = THIS.try_with(|c| kept(c, |c| &c.tokens, sql, |_| made)); }
 
 /// `stmts` kept as `sql`'s parse in the running statement's context (none: nothing is kept).
-pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
-    let _ = THIS.try_with(|c| kept(c, |c| &c.parses, sql, |_| Arc::new(Ok(stmts))));
-}
+pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) { keep_parsed(sql, Arc::new(Ok(stmts))) }
+
+/// `parsed` kept as `sql`'s parse, as `keep` keeps a tree.
+pub(crate) fn keep_parsed(sql: &str, parsed: Parsed) { let _ = THIS.try_with(|c| kept(c, |c| &c.parses, sql, |_| parsed)); }
 
 type Ring<T> = Mutex<VecDeque<(String, T)>>;
 

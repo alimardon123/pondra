@@ -44,34 +44,43 @@ pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
 
 /// `generic`'s parse of `sql`, kept as `generic` keeps it and not copied: for a caller that hands it on as it is (a door's
 /// query: `engine::handed_query`) or copies it only to change it (`sys::planned_front`).
-pub fn shared(sql: &str) -> Parsed {
-    if !keeps(sql) {
-        return Arc::new(Parser::parse_sql(&GenericDialect {}, sql).map(signed_all));
-    }
-    kept_generic(sql)
-}
+pub fn shared(sql: &str) -> Parsed { kept_generic(sql) }
 
 /// Whether GenericDialect refuses `sql`: `generic`'s parse, kept as it keeps it, without a copy of its statements (a
 /// hook's trigger fired, `passes::Wants`).
-pub fn refuses(sql: &str) -> bool {
-    match keeps(sql) {
-        false => Parser::parse_sql(&GenericDialect {}, sql).is_err(),
-        true => kept_generic(sql).is_err(),
+pub fn refuses(sql: &str) -> bool { kept_generic(sql).is_err() }
+
+/// `generic`'s parse of `sql`, kept in the statement's context when `keeps` takes the text. A text past `SHORT` is parsed from
+/// its tokens (`made`), which are kept when `MOST_TOKENS` bounds them: its parse is then kept with them. (12-15: a 124 KB
+/// upsert was kept only once a look had tokenized it, so a look that stopped tokenizing it had it parsed again by each look
+/// after it, the cost moved and not cut.)
+fn kept_generic(sql: &str) -> Parsed {
+    if keeps(sql) {
+        return crate::context::parse(sql, made);
     }
+    let parsed = made(sql);
+    if keeps(sql) {
+        crate::context::keep_parsed(sql, parsed.clone());
+    }
+    parsed
 }
 
-/// `generic`'s parse of `sql`, kept in the statement's context.
-fn kept_generic(sql: &str) -> Parsed {
-    crate::context::parse(sql, |sql| {
-        let parsed = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
-        if let (Ok(stmts), true) = (&parsed, checked()) {
-            // (a panic: a request's is answered as an error, so a gate's run names the text)
-            for s in stmts.iter().filter(|s| matches!(s, Statement::Query(_))) {
-                assert!(reads_back(s), "one parse: a query prints as a text that reads otherwise, for {sql}\nits print: {s}");
-            }
+/// `sql` parsed by GenericDialect from its tokens (`text::tokens`: one tokenize of a text serves its parse and every look
+/// at its words, the statement's fingerprint among them, `history::prints`), `signed`; a text the tokenizer refuses is
+/// parsed for the refusal `parse_sql` gives. Under the one-parse check (`checked`) each query is held to its print.
+fn made(sql: &str) -> Parsed {
+    let parsed = match crate::text::tokens(sql) {
+        Some(t) => Parser::new(&GenericDialect {}).with_tokens_with_locations(Arc::try_unwrap(t).map_or_else(|t| t.spanned(), crate::text::Tokens::into_spanned)).parse_statements(),
+        None => Parser::parse_sql(&GenericDialect {}, sql),
+    }
+    .map(signed_all);
+    if let (Ok(stmts), true) = (&parsed, checked()) {
+        // (a panic: a request's is answered as an error, so a gate's run names the text)
+        for s in stmts.iter().filter(|s| matches!(s, Statement::Query(_))) {
+            assert!(reads_back(s), "one parse: a query prints as a text that reads otherwise, for {sql}\nits print: {s}");
         }
-        Arc::new(parsed)
-    })
+    }
+    Arc::new(parsed)
 }
 
 /// A minus before anything printed with a minus first (`- -3`, or `- $x` once -3 is bound to `$x`) with that operand in
@@ -287,6 +296,27 @@ mod tests {
             assert!(!keeps(&dense));
             assert!(!Arc::ptr_eq(&shared(&dense), &shared(&dense)), "and its parse");
             assert_eq!(generic(&dense), Parser::parse_sql(&GenericDialect {}, &dense).map(signed_all), "parsed as it parses");
+        });
+    }
+
+    /// A long text nothing tokenized (a door's upsert that no look tokenized before its parse) keeps its parse with the tokens
+    /// it is parsed from: the looks after the first take both, where each parsed it again (12-15); a refusal is kept too; a
+    /// dense text's parse is made each time, as before.
+    #[test]
+    fn a_long_text_nothing_tokenized_keeps_its_parse_with_its_tokens() {
+        let strings = format!("INSERT INTO t VALUES {}", (0..100).map(|i| format!("({i}, '{}')", "x".repeat(2000))).collect::<Vec<_>>().join(", "));
+        let refused = format!("{strings} WHERE");
+        let dense = format!("INSERT INTO t VALUES {}", (0..40_000).map(|i| format!("({i},{i})")).collect::<Vec<_>>().join(","));
+        crate::context::sync_scope(|| {
+            assert!(!keeps(&strings), "nothing asked of it yet");
+            assert!(!refuses(&strings));
+            assert!(keeps(&strings) && already(&strings).is_some(), "parsed once: kept");
+            assert!(crate::text::kept_tokens(&strings), "with the tokens it was parsed from");
+            assert!(Arc::ptr_eq(&shared(&strings), &shared(&strings)), "its looks take the one parse");
+            assert!(refuses(&refused) && already(&refused).is_some_and(|p| p.is_err()), "a refusal: kept as one");
+            assert!(!refuses(&dense));
+            assert!(!keeps(&dense) && already(&dense).is_none(), "80,000 expressions: not kept");
+            assert!(!Arc::ptr_eq(&shared(&dense), &shared(&dense)), "parsed each time");
         });
     }
 

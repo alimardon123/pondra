@@ -374,6 +374,7 @@ impl Matcher {
         }
         let b = sql.as_bytes();
         let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+        let commented = std::cell::OnceCell::new(); // (whether the text has a comment, read once: `begins`)
         let mut fired = 0u128;
         for m in ac.find_overlapping_iter(sql) {
             let (kind, rest, bits) = self.what[m.pattern().as_usize()];
@@ -383,7 +384,7 @@ impl Matcher {
             let whole = !(m.start() > 0 && word(m.start() - 1)) && !word(m.end());
             let hit = match kind {
                 Kind::Word => whole,
-                Kind::Start => whole && begins(sql, m.start()),
+                Kind::Start => whole && begins(sql, m.start(), || *commented.get_or_init(|| sql.contains("--") || sql.contains("/*"))),
                 Kind::Mark => follows(sql, m.end(), rest),
             };
             if hit {
@@ -395,13 +396,13 @@ impl Matcher {
 }
 
 /// Whether a query may begin at `at` in `sql` (a `^word`'s trigger): first in the text, or after `;`, `(` or the word AS,
-/// with whitespace between; anywhere in a text with a comment (`--`, `/*`), which may stand between, so a trigger stays a
-/// superset of where its hook reads.
-fn begins(sql: &str, at: usize) -> bool {
+/// with whitespace between; anywhere in a text with a comment (`--`, `/*`: `commented`, asked once a text), which may stand
+/// between, so a trigger stays a superset of where its hook reads.
+fn begins(sql: &str, at: usize, commented: impl Fn() -> bool) -> bool {
     let before = sql.get(..at).unwrap_or("").trim_end();
     let b = before.as_bytes();
     let as_word = b.len() >= 2 && b[b.len() - 2..].eq_ignore_ascii_case(b"as") && !(b.len() > 2 && (b[b.len() - 3].is_ascii_alphanumeric() || b[b.len() - 3] == b'_'));
-    before.is_empty() || before.ends_with([';', '(']) || as_word || sql.contains("--") || sql.contains("/*")
+    before.is_empty() || before.ends_with([';', '(']) || as_word || commented()
 }
 
 /// Whether `rest`'s pieces follow `at` in `sql`, in a row, with any whitespace or comment before each (case aside):

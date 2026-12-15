@@ -378,7 +378,7 @@ fn batch(rows: &[[String; 4]]) -> Result<RecordBatch> {
 /// (as `workspace::parameters_in` puts a file's parameters).
 pub async fn status_in(lake: &Lake, sql: &str) -> Result<String> {
     use datafusion::sql::sqlparser::tokenizer::Token;
-    if !sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"git_status")) {
+    if !crate::text::contains_ci(sql, "git_status") { // (one automaton's read: a bulk INSERT's text is long)
         return Ok(sql.to_string());
     }
     let mut out = String::new();

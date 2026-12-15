@@ -690,7 +690,7 @@ impl App {
         let untidy: Vec<String> = {
             // Tables with files to merge or seal (bulk INSERTs don't go through the log), or history to let go.
             let now = crate::log::now_ms();
-            self.tables.lock().await.iter().filter(|(_, b)| b.untidy || b.past_until.is_some_and(|at| now > at)).map(|(t, _)| t.clone()).collect()
+            self.tables.lock().await.iter().filter(|(_, b)| b.untidy || b.past_until.is_some_and(|at| now > at) || b.quiet_from.is_some_and(|at| now >= at)).map(|(t, _)| t.clone()).collect()
         };
         let start = crate::clock::Instant::now();
         if untidy.is_empty() {
