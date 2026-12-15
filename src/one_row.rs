@@ -417,7 +417,9 @@ mod tests {
             assert_eq!(rows(&ctx, &format!("{sql} {z}")).await, want(want_rows), "{sql}");
         }
         assert_eq!(rows(&ctx, &format!("SELECT z.n {z} WHERE (SELECT z.n) > 1")).await, want(&["2"]));
-        assert_eq!(rows(&ctx, "SELECT z.n, (SELECT [z.n]) AS a FROM (VALUES (1), (2)) AS z(n)").await, want(&["1,[1]", "2,[2]"]));
+        // (`make_array`, as Pondra's front writes `[z.n]` and `ARRAY[z.n]`: DataFusion's own planner of an array literal loses the
+        // outer query's columns, so a bare session can't plan it; tests/forms/fromless_subqueries.slt has both spellings)
+        assert_eq!(rows(&ctx, "SELECT z.n, (SELECT make_array(z.n)) AS a FROM (VALUES (1), (2)) AS z(n)").await, want(&["1,[1]", "2,[2]"]));
         assert_eq!(rows(&ctx, "SELECT p.product_id, (SELECT p.list_price + c.day) AS a FROM products p JOIN changes c ON c.product_id = p.product_id WHERE p.product_id = 2").await, want(&["2,21", "2,22"]));
         assert_eq!(rows(&ctx, "SELECT count(DISTINCT r) AS n FROM (SELECT (SELECT random()) AS r FROM generate_series(1, 3)) t").await, want(&["1"]));
         // (EXISTS with no FROM: true with no WHERE, its WHERE IS TRUE with one, negated by NOT)
