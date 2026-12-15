@@ -198,7 +198,11 @@ pub fn values(params: &HashMap<String, Value>) -> HashMap<String, Value> {
 }
 
 /// Does `sql` use a variable (`$name`, `getvariable(…)`) outside its strings and comments?
-pub fn uses(sql: &str) -> bool { sql.contains('$') && !names(sql).is_empty() || calls_getvariable(sql) }
+pub fn uses(sql: &str) -> bool { may_name(sql) && !names(sql).is_empty() || calls_getvariable(sql) }
+
+/// Whether a `$` of `sql` is followed by what a name starts with (a letter, `_`, a byte of a wider character): only then is
+/// its text read for names (`names`). A text whose `$`s are all numbered (`$1`, a client's values) names none.
+fn may_name(sql: &str) -> bool { sql.as_bytes().windows(2).any(|w| w[0] == b'$' && (w[1].is_ascii_alphabetic() || w[1] == b'_' || w[1] >= 0x80)) }
 
 /// Does `sql` say `getvariable` (any case)? Checked without making a copy: every statement asks.
 pub fn calls_getvariable(sql: &str) -> bool { sql.as_bytes().windows(11).any(|w| w.eq_ignore_ascii_case(b"getvariable")) }

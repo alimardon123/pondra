@@ -248,6 +248,30 @@ days are the groups. `pondra.calendar` lists the days, so a dashboard can use th
 `pondra.calendar(traffic, 'month')` gives the months instead. `SHOW CREATE VIEW` writes the time column back,
 and `CREATE OR REPLACE VIEW` keeps it while the view still has the column.
 
+### Year to date, the period before, a rolling window
+
+Three short spellings read a measure over the time column. Each one is the `AT` written beside it, and nothing else:
+
+| Written | Is |
+|---|---|
+| `ytd(m)` | `m AT (WHERE day >= date_trunc('year', CURRENT day) AND day <= CURRENT day)` |
+| `previous(m, 'year')` | `m AT (SET day = CURRENT day - INTERVAL '1 year')` |
+| `rolling(m, '12 months')` | `m AT (WHERE day > CURRENT day - INTERVAL '12 months' AND day <= CURRENT day)` |
+
+<Ways sql={`SELECT day, MEASURE(views) AS views, ytd(views) AS this_year, rolling(views, '2 days') AS two_days, previous(views, 'day') AS day_before FROM traffic GROUP BY day ORDER BY day`} />
+
+```text
+[{"day":"2026-03-01","views":2,"this_year":2,"two_days":2,"day_before":null},{"day":"2026-03-02","views":null,"this_year":2,"two_days":2,"day_before":2},{"day":"2026-03-03","views":1,"this_year":3,"two_days":1,"day_before":null}]
+```
+
+`day` is the view's time column. `time => 'ship_day'` names another date column for one use:
+`ytd(revenue, time => 'ship_day')`. A length is a count and a unit (`day`, `week`, `month`, `quarter` or
+`year`): `'year'`, `'2 quarters'`, `'12 months'`. They are read wherever `AT` is: in a query, with the
+measure bare or in `MEASURE(…)`, and in a view, as in `ytd(revenue) AS MEASURE revenue_ytd`. The view's text keeps
+them as written. `AT`'s rules hold too: the query groups by the time column, so `CURRENT day` has a value. Over a
+measure, the three names are always these spellings. A function of your own named `previous` runs over anything else,
+and over a measure when you call it by its schema's name: `mine.previous(…)`.
+
 ## A balance at its last day
 
 Most measures add up: a week's revenue is the sum of its days'. A balance, a stock level or a head count

@@ -477,6 +477,9 @@ pub(crate) struct Trace<'a> {
     ctes: RefCell<Vec<(String, Option<Cols>)>>,
     /// The parameters found to be uuids, by number less one.
     pub(crate) params: RefCell<Vec<usize>>,
+    /// The parameters compared with a jsonb column as its strings are (`jsonb_string`), by number less one: each is declared
+    /// jsonb, so its value is read as jsonb's text where it is bound (`pg_values`), as such a string is read here.
+    pub(crate) jsonb_params: RefCell<Vec<usize>>,
     /// The calls `pg_typeof(x)` whose `x` is a uuid, json or jsonb, by place (`at`), with that type.
     typeof_: RefCell<Vec<(usize, Ty)>>,
     /// The string literals read as uuids (compared with one, or written into one), by place.
@@ -498,7 +501,7 @@ pub(crate) struct Trace<'a> {
 
 impl<'a> Trace<'a> {
     pub(crate) fn new(known: &'a Known) -> Self {
-        Trace { known, ctes: Default::default(), params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default() }
+        Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default() }
     }
 
     /// The columns `stmt` answers: a query's, or a write's RETURNING.
@@ -810,8 +813,10 @@ impl<'a> Trace<'a> {
         }
     }
 
-    /// A string compared with a jsonb column is noted, by place, to be read as jsonb's text (`rewritten`).
+    /// A string compared with a jsonb column is noted, by place, to be read as jsonb's text (`rewritten`), and a parameter
+    /// to be declared jsonb (`jsonb_params`).
     fn jsonb_string(&self, e: &Expr) {
+        self.jsonb_params.borrow_mut().extend(param(e));
         if string(e).is_some() {
             self.jsonb_strings.borrow_mut().push(at(e));
         }
@@ -1220,13 +1225,18 @@ mod tests {
         Trace::new(&k).statement(&one(sql).unwrap()).map(|c| c.into_iter().map(|(_, t)| t).collect()).unwrap_or_default()
     }
 
-    fn params(sql: &str) -> Vec<usize> {
+    fn params(sql: &str) -> Vec<usize> { traced(sql).0 }
+
+    /// The uuid parameters and the jsonb ones `sql` traces to, sorted.
+    fn traced(sql: &str) -> (Vec<usize>, Vec<usize>) {
         let k = known();
         let t = Trace::new(&k);
         t.statement(&one(sql).unwrap());
-        let mut p = t.params.into_inner();
-        p.sort();
-        p
+        let sorted = |mut p: Vec<usize>| {
+            p.sort();
+            p
+        };
+        (sorted(t.params.into_inner()), sorted(t.jsonb_params.into_inner()))
     }
 
     #[test]
@@ -1290,6 +1300,12 @@ mod tests {
         // (a uuid compared in a CASE, and in a join's ON, is read as one as well)
         assert_eq!(params("SELECT CASE WHEN id = $1 THEN 1 END FROM t"), [0]);
         assert_eq!(params("SELECT 1 FROM t JOIN s.o ON o.ref = $1"), [0]);
+        // (one compared with a jsonb column by equality is a jsonb, as its string would be read: not by an order, not a json's)
+        let jsonb = |sql| traced(sql).1;
+        assert_eq!(jsonb("SELECT id FROM s.o WHERE b = $1 OR $2 <> b OR b IN ($3, '[1]') OR b IS DISTINCT FROM ($4)"), [0, 1, 2, 3]);
+        assert_eq!(jsonb("SELECT CASE b WHEN $1 THEN 1 END FROM s.o"), [0]);
+        assert_eq!(jsonb("SELECT id FROM s.o WHERE b < $1 OR id = $2"), Vec::<usize>::new());
+        assert_eq!(jsonb("SELECT name FROM t WHERE doc = $1"), Vec::<usize>::new());
     }
 
     #[test]

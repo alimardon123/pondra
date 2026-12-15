@@ -148,6 +148,10 @@ jobs:
             files=$(git diff --name-only HEAD^1 HEAD)
           elif [ "$event" = pull_request ]; then # (a train's: its pull requests' against the main it was cut on)
             base=$(git log -1 --format=%B | sed -n 's/^Train-Base: //p')
+            # (or against main, for a car stacked on cars that have landed since: their runs tested what they brought.
+            # A car keeps its first car's base while cars stack on it, so on 12-14 #1754's lock file and lib.rs had
+            # every car after it build the dist profile and the lean build, 56-75 minutes a car for 27)
+            if [ -n "$base" ] && main=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$(git rev-parse HEAD)" --jq 'select(.status == "ahead" or .status == "identical") | .merge_base_commit.sha') && [ -n "$main" ]; then base=$main; fi
             if [ -n "$base" ] && git fetch -q --depth 1 origin "$base"; then files=$(git diff --name-only "$base" HEAD); else files=ALL; fi
           elif [ "$event" = push ]; then
             # (main's, or a release branch's own: each builds on its own)
@@ -163,7 +167,7 @@ jobs:
           self='^(\.github/workflows/build\.yml|\.github/actions/crate-cache/.*|tools/(crates\.py|rustc_cache\.sh))$' # (the workflow, and its crate cache)
           release=false
           # (what the version is compared with: main's last passed run for a push (`base`: a landed train holds several
-          # merges, and the version commit needn't be the last), the main a train was cut on, a pull request's main)
+          # merges, and the version commit needn't be the last), a train's base, a pull request's main)
           since=HEAD^1
           if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$files" != ALL ] && [ -n "$base" ]; then since=$base; fi
           # (a version commit changes the version's value: the first `version = "` line, as tools/package.py and release.yml
@@ -658,7 +662,7 @@ jobs:
       - run: cargo test --release --lib $CRATES
         env:
           CRATES: ${{ needs.plan.outputs.crates }} # (every crate, `-p` each: `plan`)
-          PONDRA_SIM_SEEDS: 8 # (the sim's scenarios over 8 seeds, a few seconds: 200 a night, sim.yml)
+          PONDRA_SIM_SEEDS: 8 # (the sim's scenarios over 8 seeds, a few seconds: 2,000 a night, sim.yml)
       - if: ${{ !cancelled() }}
         uses: ./.github/actions/crate-cache/save
         with:
