@@ -13,7 +13,7 @@ Use this before a pull request opens, and again before each push to one that is 
    The root `AGENTS.md` gives each command and its `--baseline` form.
 5. Read the whole output of `tools/layers.py`, and judge it by its exit code. A failure prints `new:` or `more:` lines, then a summary line, and exits 1. A hint to run `--write-baseline` prints only when uses went away. That hint is not a failure.
 6. Fix a failure in the code, never in a baseline. Nest a new module under a gated one, or add a registry section. Never raise a baseline to pass. The rules are in `src/AGENTS.md` and `tools/AGENTS.md`.
-7. Run the harness sections and checks that the change touches. `docs/agents/tests.md` says what each one covers, and `python3 tools/impact.py` names the ones CI would pick for the change.
+7. Run the harness sections and checks that the change touches. `docs/agents/tests.md` says what each one covers; `tools/impact.py` decides which of them CI runs for the change.
 8. Check what else the change moves. The rules for each case live in the file named, not here:
    - raising `format::FORMAT`, or a new rights prefix: `catalog/AGENTS.md`;
    - a new kind or part: `docs/AGENTS.md`;

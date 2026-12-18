@@ -6,15 +6,13 @@ works this way) and `docs/adr-028-one-vocabulary-and-open-writes.md` (the latest
 `docs/adr-068-what-1-0-keeps.md` says what 1.0 promises to keep, and `docs/adr-061-pondra-in-your-process.md`
 how the crate is a library under the program. `docs/prototype-status.md` has the measured numbers and what's left.
 
-This file is short on purpose: read it whole, and the rest when a task needs it. A folder with rules of its own has
-its own `AGENTS.md`, and the nearest one to a file you change is the one that speaks for it. The long texts are in
-`docs/agents/`. Every agent reads the same files: each `CLAUDE.md` says only `@AGENTS.md`.
+Read this whole, the rest when a task needs it: the nearest `AGENTS.md` to a file speaks for it, and the long texts
+are in `docs/agents/`. Each `CLAUDE.md` says only `@AGENTS.md`, so every agent reads the same files.
 
 ## What it is, and the principles
 
-**Pondra** is one Rust binary that is a streaming store, a lakehouse and a SQL engine at once. Object storage holds
-all the state; the same binary on several machines pointed at one bucket is a cluster. The owner's principles, which
-every change respects (each in full, with the owner's words and dates: `docs/agents/principles.md`):
+**Pondra** is one Rust binary: a streaming store, a lakehouse and a SQL engine. Object storage holds all the state;
+the binary on several machines at one bucket is a cluster. The owner's principles (in full: `docs/agents/principles.md`):
 
 1. One small binary that runs anywhere, and joins a cluster with almost no setup.
 2. As serverless as possible: no always-on services besides the nodes themselves.
@@ -71,9 +69,8 @@ What each check covers: `docs/agents/tests.md`. Which ones CI runs for a change:
 
 ## Rules that bite
 
-Each names the check that holds it, or says it is judgment. The full rule is where the arrow points.
+Each names the check that holds it, or says it is judgment; the full rule is where the arrow points.
 
-- A new invariant gets the next free number and a test that fails without it (judgment) -> "Invariants" below.
 - `format::FORMAT` raised: `tools/upgrade_check.py`'s FORMAT and `tools/forms_check.py`'s FIRST move with it (the upgrade job) -> `catalog/AGENTS.md`.
 - A new field on a serialized commit or record has serde defaults and `skip_serializing_if` (upgrade job, judgment) -> `catalog/AGENTS.md`.
 - A new module has a floor in `tools/layers.txt` (layers.py) -> `src/AGENTS.md`.
@@ -88,8 +85,6 @@ Each names the check that holds it, or says it is judgment. The full rule is whe
 
 ## How-tos
 
-Short procedures any agent follows, one task each:
-
 - `docs/agents/gates.md`: run the local gates before a pull request.
 - `docs/agents/train.md`: a pull request's labels, its own CI, and the merge train.
 - `docs/agents/ab-bench.md`: an A/B measure that can say "no query slower".
@@ -98,10 +93,9 @@ Short procedures any agent follows, one task each:
 
 ## Invariants
 
-The invariants (break one and data goes missing, or an answer is wrong) are in `docs/agents/invariants/`, one file
-a topic; each area's `AGENTS.md` lists its topics. Each keeps its number, because code, tests and ADRs cite them so:
-`grep -rn '^15\. ' docs/agents/invariants/` finds invariant 15. A new one takes the next number after the highest
-there, goes in the topic it guards, and comes with a test that fails without it.
+Break one and data goes missing or an answer is wrong. They are in `docs/agents/invariants/`, a file a topic, listed
+in each area's `AGENTS.md`, with the numbers code and ADRs cite (`grep -rn '^15\. ' docs/agents/invariants/`). A new
+one takes the next number after the highest there, goes in its topic, and comes with a test that fails without it.
 
 ## Conventions
 
