@@ -66,7 +66,7 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
     let items = items(&d.select);
     let item = &items[table_of(&measure, &parts, &items, columns)?];
     if !item.table || !columns.contains_key(&item.name) {
-        return Err(coded("0A000", format!("pondra.rows_behind: measure {measure} reads {}, which is not a table of this lake: rows behind are a table's rows, each with its _version", item.written)));
+        return Err(coded("0A000", format!("pondra.rows_behind: measure {measure} reads {}, which is not a table of this lake: give a table of this lake, as rows behind are a table's rows, each with its _version", item.written)));
     }
     // the columns: the measure's name, the view's dimensions, then the columns it reads, then where each row is
     let mut named: Vec<String> = OWN.iter().map(|s| s.to_string()).collect();
@@ -259,7 +259,7 @@ fn over_view(q: &ast::Query, column: &str, view: &dyn Fn(&str) -> Option<std::sy
 /// A query that selects, filters, joins and groups, as a definition: each column it groups by a dimension, each column
 /// holding an aggregate a measure. What else it holds is refused by name (0A000).
 pub fn definition_of(sql: &str) -> Result<Definition> {
-    let refused = |what: &str| coded("0A000", format!("pondra.rows_behind: the query has {what}: rows behind are given for a query that selects, filters, joins and groups"));
+    let refused = |what: &str| coded("0A000", format!("pondra.rows_behind: the query has {what}: rows behind are given for a query that selects, filters, joins and groups; leave {what} out"));
     let query = crate::expander::parse_query(sql).map_err(|e| coded("42601", format!("pondra.rows_behind: the WITH query is one query, as SQL ({e:#})")))?;
     if query.with.is_some() {
         return Err(refused("a WITH"));
@@ -520,10 +520,10 @@ fn table_of(measure: &str, parts: &[Part], items: &[Item], columns: &HashMap<Str
     match found[..] {
         [] if !items.is_empty() => Ok(0),
         [one] => Ok(one),
-        [] => Err(coded("0A000", format!("pondra.rows_behind: measure {measure} reads no table"))),
+        [] => Err(coded("0A000", format!("pondra.rows_behind: measure {measure} reads no table: write a measure of one table's rows"))),
         _ => {
             let names = found.iter().map(|&n| items[n].written.as_str()).collect::<Vec<_>>().join(" and ");
-            Err(coded("0A000", format!("pondra.rows_behind: measure {measure} reads the rows of {names}: rows behind are given for a measure of one table's rows")))
+            Err(coded("0A000", format!("pondra.rows_behind: measure {measure} reads the rows of {names}: rows behind are given for a measure of one table's rows; write one that reads a single table")))
         }
     }
 }

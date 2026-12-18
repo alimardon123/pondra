@@ -2800,9 +2800,12 @@ fn read_batch(stream: &[u8]) -> Result<RecordBatch> {
 /// A by-key run whose touched keys are at least this many splits by key range over the members that work runs
 /// (`split`): under it nothing changes, the run is worked out whole on the member that took it. `PONDRA_SPLIT_KEYS` (a
 /// test setting) sets another line.
-/// Off (out of reach) until a measure shows a gain: on 3 nodes on one box, a 200,000-key run took 0.71 s split against
-/// 0.57 s whole (12-10, #1584).
-pub(crate) const SPLIT_KEYS: usize = usize::MAX;
+/// Where it pays, measured on 3 machines (3 x e2-highmem-2 on a bucket, tools/cloud/split_run.py, ABBA twice, 12-15): at
+/// 1,000,000 keys every split run beat every whole one, run 6.19 s against 7.25 s by median (-14.6%); at 250,000 they tied
+/// (1.76 against 1.88 s, inside the machines' noise). On one box split loses (0.71 against 0.57 s at 200,000, #1584). Its
+/// cost is a part's changed rows carried back to the member that split the run, about 1.2-1.5 us a key: a lower line
+/// waits for that to shrink and a measure under 1,000,000 (l7-wip/gcp-2026-12-15-split{,1m}/results.md).
+pub(crate) const SPLIT_KEYS: usize = 1_000_000;
 
 fn split_line() -> usize { crate::env::parse::<usize>("PONDRA_SPLIT_KEYS").unwrap_or(SPLIT_KEYS) }
 

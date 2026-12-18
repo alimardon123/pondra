@@ -374,7 +374,11 @@ pub fn placed(sql: &str) -> bool {
 /// an array type, a set function (which may read a column: `lateral::functions`), a JSON maker's
 /// call, a `||` that may meet a jsonb document, a string compared with a column that reads it as jsonb (a document, or JSON
 /// written otherwise than jsonb writes it) are parsed too (a compared placeholder: `placed`).
-pub fn names_a_type(sql: &str) -> bool {
+pub fn names_a_type(sql: &str) -> bool { names_a_type_with(sql, true) }
+
+/// `names_a_type`'s body, with its two first looks where `first_looks` (`no_string_reads_as_jsonb`, `may_name_a_type`): the
+/// tests hold the answer the same either way.
+fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     // (the text's shape, each literal's content taken out (`text::shape`), for what reads no literal: a bulk INSERT's strings
     // are most of its bytes, and a `[]`, a call, an `as` or a `::` in one is none. What a literal holds is read in the text
     // itself: a string compared with a column, and a uuid's text, below)
@@ -414,10 +418,15 @@ pub fn names_a_type(sql: &str) -> bool {
         false => read_as_jsonb(written),
     };
     // (a string is compared with something in the shape, where it stands as `''`, before the strings compared are read)
-    let compared = COMPARED.is_match(code) && COMPARED.captures_iter(sql).any(|c| match c.get(3) {
-        Some(list) => STRING.captures_iter(list.as_str()).any(|s| read_as_jsonb(&s[1])),
-        None => c.get(1).or(c.get(2)).is_some_and(|s| read_as_jsonb(s.as_str())),
-    });
+    // (an ASCII text with no string jsonb could read (`no_string_reads_as_jsonb`) has none compared as one: the captures are skipped)
+    let compared = if first_looks && sql.is_ascii() && no_string_reads_as_jsonb(sql) {
+        false
+    } else {
+        COMPARED.is_match(code) && COMPARED.captures_iter(sql).any(|c| match c.get(3) {
+            Some(list) => STRING.captures_iter(list.as_str()).any(|s| read_as_jsonb(&s[1])),
+            None => c.get(1).or(c.get(2)).is_some_and(|s| read_as_jsonb(s.as_str())),
+        })
+    };
     if compared {
         return true;
     }
@@ -442,6 +451,10 @@ pub fn names_a_type(sql: &str) -> bool {
     let calls = std::cell::OnceCell::new();
     let mut casts: Option<CastAses> = None;
     let mut a_type = |c: &regex::Captures| c.get(0).is_some_and(|m| m.as_str().starts_with("::") || (*calls.get_or_init(|| CAST_CALL.is_match(sql)) && casts.get_or_insert_with(|| CastAses::of(sql)).as_at(m.start())));
+    // (an ASCII text with no `::`, cast or enum function names none: the captures are skipped, `may_name_a_type`)
+    if first_looks && sql.is_ascii() && !may_name_a_type(sql) {
+        return false;
+    }
     // (a name after `::` or AS in the shape, before each is read in the text, where an AS's place tells a cast's from an alias)
     NAMED.is_match(code) && NAMED.captures_iter(sql).any(|c| match (c.get(1), c.get(2)) {
         (None, _) => true, // (enum_range(…), pg_typeof(…))
@@ -449,6 +462,28 @@ pub fn names_a_type(sql: &str) -> bool {
         // (a built-in type's name is looked at first: `CAST(x AS VARCHAR)` asks nothing more; uuid, json and jsonb are written as text)
         (Some(n), None) => (["uuid", "json", "jsonb"].iter().any(|t| n.as_str().eq_ignore_ascii_case(t)) || !BUILT_IN.contains(&n.as_str().to_lowercase().as_str())) && a_type(&c),
     })
+}
+
+/// The chars a string may begin with, after whitespace, for `read_as_jsonb` to read it: `{` and `[` (its own), then what
+/// `jsonb_text_if` reads as a JSON value (jiter's: a string, a number starting `-` or a digit, `true`, `false`, `null`). Not
+/// `N` or `I` (NaN and Infinity, refused without `allow_inf_nan`), nor `+` or `.`, which no number may start with.
+const JSONB_STARTS: &[char] = &['{', '[', '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 't', 'f', 'n'];
+
+/// True when no string of `sql` (ASCII) could be read as jsonb: a string begins right after its `'`, so none is read when
+/// each `'` is followed, after whitespace (`trim_start`'s), by a char outside `JSONB_STARTS`. (A `''` in a string makes a
+/// `'` where it began, which no start is; an empty string is read as nothing.)
+fn no_string_reads_as_jsonb(sql: &str) -> bool {
+    sql.match_indices('\'').all(|(at, _)| match sql[at + 1..].chars().find(|c| !c.is_whitespace()) {
+        Some(c) => !JSONB_STARTS.contains(&c),
+        None => true,
+    })
+}
+
+/// Could `sql` (ASCII) name a type after `::` or AS, or call an enum function, that `NAMED` reads? Only if it holds `::`,
+/// `enum_`, `pg_typeof` or `cast` in any case: an AS names a type only in a cast's call (`a_type`). (Only ASCII is looked at:
+/// `(?i)` folds `ſ` and the Kelvin sign onto `s` and `k`, so a non-ASCII text could match without these.)
+fn may_name_a_type(sql: &str) -> bool {
+    sql.contains("::") || crate::text::contains_any_ci(sql, &["enum_", "pg_typeof", "cast"])
 }
 
 /// Is `t` a uuid's text in one of the shapes `uuid_of` reads: 32 hex digits in groups of 8, 4, 4, 4 and 12, a `-` after any
@@ -518,6 +553,30 @@ mod tests {
         register(&ctx);
         let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
         batches[0].column(0).as_string::<i32>().value(0).to_string()
+    }
+
+    /// A long text's type look reads its shape where a statement runs, as a release node does, unchecked (L1's review of
+    /// #1797): `[]`, a set function, a JSON maker, `||` and `::mood` standing only inside strings make nothing, while a string
+    /// compared with a column (the shape's `= ''`, then the text) and an odd uuid's text are still read in the text.
+    #[test]
+    fn a_long_texts_type_look_reads_its_shape_and_still_its_strings() {
+        let long = |tail: &str| {
+            let mut sql = String::from("INSERT INTO t (id, doc) VALUES ");
+            for i in 0.. {
+                if sql.len() > crate::text::SHAPED + 64 {
+                    break;
+                }
+                sql.push_str(&format!("{}({i}, 'a int[] b generate_series(1, 2) json_build_object(1, 2) || c::mood')", if i == 0 { "" } else { ", " }));
+            }
+            sql + tail
+        };
+        crate::context::sync_scope(|| {
+            let plain = long("");
+            assert!(crate::text::shape(&plain).as_str().len() < plain.len() / 2, "the strings' contents out of its shape");
+            assert!(!names_a_type(&plain), "what stands only inside strings is none");
+            assert!(names_a_type(&long(r#" ON CONFLICT (id) DO UPDATE SET doc = 1 WHERE doc = '{"a": 1}'"#)), "a document compared with a column");
+            assert!(names_a_type(&long(", (9999, 'A0EEBC999C0B4EF8BB6D6BB9BD380A11')")), "an odd uuid's text");
+        });
     }
 
     #[tokio::test]
@@ -631,6 +690,42 @@ mod tests {
         for sql in ["SELECT 1 FROM t WHERE doc = 'x'", "SELECT 1 FROM t WHERE doc = '100'", r#"SELECT 1 FROM t WHERE doc = '"x"'"#,
             "SELECT 1 FROM t WHERE name = 'it''s'", "INSERT INTO t VALUES (1, '1e2')"] {
             assert!(!names_a_type(sql), "{sql}");
+        }
+    }
+
+    /// The two first looks change no answer over the repository's SQL (`passes::tests::corpus`); the texts each look skips
+    /// are counted.
+    #[test]
+    fn the_type_looks_first_looks_change_no_answer() {
+        let corpus = crate::passes::tests::corpus();
+        let (mut compared, mut named) = (0, 0);
+        for t in &corpus {
+            assert_eq!(names_a_type_with(t, true), names_a_type_with(t, false), "{t}");
+            compared += usize::from(t.is_ascii() && no_string_reads_as_jsonb(t));
+            named += usize::from(t.is_ascii() && !may_name_a_type(t));
+        }
+        eprintln!("names_a_type first looks: COMPARED skips {compared} of {} texts, NAMED skips {named}", corpus.len());
+    }
+
+    /// Each first look answers as the capture it skips would, and `names_a_type` keeps its answer.
+    #[test]
+    fn the_type_looks_answer_as_the_captures_do() {
+        let skipped = "SELECT id, v * 2 AS w FROM t WHERE name = 'alice' AND id > 0 ORDER BY id";
+        assert!(no_string_reads_as_jsonb(skipped) && !may_name_a_type(skipped), "both looks rule it out");
+        for (sql, want) in [
+            (skipped, false),
+            (r#"SELECT * FROM t WHERE doc = '{"a": 1}'"#, true),
+            ("SELECT * FROM t WHERE doc = ' 100 '", true),
+            ("SELECT * FROM t WHERE doc IN ('x', '[1]')", true),
+            ("SELECT CAST(x AS mood) FROM t", true),
+            ("SELECT x::mood FROM t", true),
+            ("SELECT enum_range(NULL::mood)", true),
+            ("SELECT 'it''s' = name FROM t", false),
+            ("SELECT x AS mood FROM t", false),
+            ("SELECT 'é' = name FROM t", false),
+        ] {
+            assert_eq!(names_a_type_with(sql, true), names_a_type_with(sql, false), "{sql}");
+            assert_eq!(names_a_type(sql), want, "{sql}");
         }
     }
 }

@@ -240,6 +240,9 @@ pub(crate) fn shape(sql: &str, make: impl FnOnce(&str) -> Shaped) -> Shaped {
     }
 }
 
+/// `sql`'s shape when the running statement made one (`shape`), and None when it didn't: nothing is shaped here.
+pub(crate) fn shape_already(sql: &str) -> Option<Shaped> { THIS.try_with(|c| found(c, |c| &c.shapes, sql)).ok().flatten() }
+
 /// `sql`'s parse when the running statement made one (`parse`, `keep`), and None when it didn't: nothing is parsed here.
 pub fn already(sql: &str) -> Option<Parsed> {
     THIS.try_with(|c| found(c, |c| &c.parses, sql)).ok().flatten()

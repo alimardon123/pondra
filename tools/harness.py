@@ -35387,8 +35387,10 @@ def prepared():
     whose table gains a column is refused once with Postgres's 0A000, then answered with it (and a key
     looked up whose row predates the column has it NULL, at every door); a FETCH is
     described by its cursor each time; a prepared query with a parameter takes about what the
-    statement sent whole takes (planned once a run, not three times); and an untyped parameter in
-    arithmetic is a number, as psycopg's str and pgbench's variables need (`arithmetic_types`)."""
+    statement sent whole takes (planned once a run, not three times); an untyped parameter in
+    arithmetic is a number, as psycopg's str and pgbench's variables need (`arithmetic_types`); a
+    prepared CALL or script whose body answers rows keeps to its Describe's NoData (`pg::unsent`); and
+    a text of only comments answers EmptyQueryResponse, prepared or not."""
     import psycopg, statistics
     lake = new_lake()
     pg = A.port + 50
@@ -35548,6 +35550,30 @@ def prepared():
                     r.returncode == 0 and "processed: 20/20" in r.stdout and "failed transactions: 0" in r.stdout and "error" not in r.stderr.lower())
         else:
             info["pgbench"] = "not installed: not run"
+
+        # A CALL or a script answers its body's last rows, which only its run knows: prepared, its Describe says it answers
+        # none, and its Execute keeps to that (a DataRow after NoData is refused by libpq: "server sent data without prior
+        # row description"), its tag CALL as Postgres 16's, a warning naming what it held back; sent whole, it answers
+        # them. A text of only comments is described as no rows and answers EmptyQueryResponse, as Postgres 16's.
+        with psycopg.connect(url, autocommit=True) as c:
+            heard = []
+            c.add_notice_handler(lambda d: heard.append(d.message_primary or ""))
+            c.execute("CREATE PROCEDURE answers_one() AS BEGIN SELECT 1 AS one; END")
+            def answered(q, prepare):
+                try:
+                    cur = c.execute(q, prepare=prepare)
+                    return (cur.description and [d.name for d in cur.description], cur.fetchall() if cur.description else None, cur.statusmessage, psycopg.pq.ExecStatus(cur.pgresult.status).name)
+                except psycopg.Error as e:
+                    return f"{e.sqlstate} {e}"
+            ran = {(q, p): answered(q, p) for q in ("CALL answers_one()", "BEGIN SELECT 1 AS one; END", "-- only a comment", "/* a comment */ ;") for p in (False, True)}
+            info["a CALL, a script and comments, whole and prepared"] = {f"{q} {'prepared' if p else 'whole'}": a for (q, p), a in ran.items()}
+            info["heard"] = heard[-4:]
+            checks["a prepared CALL or script whose body answers rows: no DataRow after its Describe's NoData, its tag CALL and a warning; sent whole, its rows"] = (
+                ran[("CALL answers_one()", False)][:2] == ran[("BEGIN SELECT 1 AS one; END", False)][:2] == (["one"], [(1,)])
+                and ran[("CALL answers_one()", True)] == ran[("BEGIN SELECT 1 AS one; END", True)] == (None, None, "CALL", "COMMAND_OK")
+                and sum("1 row not sent" in h for h in heard) == 2)
+            checks["a prepared text of only comments is described as no rows and answers EmptyQueryResponse, as Postgres 16's"] = all(
+                ran[(q, p)][3] == "EMPTY_QUERY" for q in ("-- only a comment", "/* a comment */ ;") for p in (False, True))
 
         # What it costs: a prepared query with a parameter against the statement sent whole, taking turns.
         with psycopg.connect(url, autocommit=True) as c:

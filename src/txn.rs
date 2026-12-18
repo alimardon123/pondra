@@ -3223,7 +3223,7 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     }
     let (other, name) = crate::ddl::resolve(lake, &crate::text::object(&table)).await?;
     if other.is_some() {
-        return Err(crate::codes::coded("0A000", "FOR UPDATE on an attached lake's table isn't taken here: lock its rows on the lake that holds it"));
+        return Err(crate::codes::coded("0A000", "FOR UPDATE on an attached lake's table isn't taken here: run FOR UPDATE on the lake that holds the table"));
     }
     if lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?.is_some() {
         return Err(crate::codes::coded("0A000", format!("{name} is a view's: lock the table it follows")));

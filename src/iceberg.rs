@@ -899,7 +899,7 @@ fn takes(meta: &TableMeta, said: &str) -> Result<Vec<Value>> {
         return Err(crate::codes::coded("0A000", format!("{said}: {why}")));
     }
     if !Layout::followable(meta) {
-        return Err(crate::codes::coded("0A000", format!("{said}: its partition_by {} isn't one Iceberg's metadata can say", meta.partition.as_deref().unwrap_or_default())));
+        return Err(crate::codes::coded("0A000", format!("{said}: its partition_by {} isn't one Iceberg's metadata can say; leave partition_by out", meta.partition.as_deref().unwrap_or_default())));
     }
     fields(meta).context("a column Iceberg has no type for")
 }

@@ -96,7 +96,7 @@ pub fn table(t: &TableFactor, formats: &[FormatAdded]) -> Result<Option<String>>
         return Err(given(format!("{u}: {} files are read as they are, not compressed: name the file without its .{}", a.name, path_of(u).rsplit('.').next().unwrap_or_default())));
     }
     if crate::table_formats::is(format) && urls.len() != 1 {
-        return Err(crate::codes::coded("0A000", format!("{f}: one table at a time")));
+        return Err(crate::codes::coded("0A000", format!("{f}: one table at a time; name each table in a statement of its own")));
     }
     if let Some(k) = options.keys().find(|k| !known.contains(&k.as_str())) {
         return Err(given(format!("{f} has no option {k}: {}", known.join(", "))));
