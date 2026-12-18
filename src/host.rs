@@ -152,8 +152,9 @@ async fn rollups(lake: &Lake, scope: &Scope, sql: &str) -> Result<Arc<HashMap<St
             continue;
         }
         let Some(t) = lake.cat.meta(&crate::store::table_key(table)).await? else { continue };
-        // (a table another engine or a folder of files changes, outside the commits its views follow, has none)
-        if t.registered || t.outside.is_some() || t.ext.is_some() || !t.publish.is_empty() {
+        // (a table another engine or a folder of files changes, outside the commits its views follow, has none; nor one whose
+        // rows leave it by their age, `ttl`, with no commit)
+        if t.registered || t.outside.is_some() || t.ext.is_some() || !t.publish.is_empty() || t.ttl.is_some() {
             continue;
         }
         let mut views = Vec::new();
