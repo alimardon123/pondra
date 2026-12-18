@@ -282,7 +282,10 @@ fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool {
 /// statement as written, which the leader parses again.
 pub fn merge_from(target: &ast::TableFactor, source: &ast::TableFactor, cond: Option<&ast::Expr>, action: &str, semi: bool, sql: String) -> Option<Merge> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let on = cond.map_or("true".to_string(), |c| c.to_string());
+    // (each part as `text::print` writes it: sqlparser's own print keeps a value's `''` and `\'` as they are, which this
+    // parse reads as another value, or as the string's end and more SQL)
+    let on = cond.map_or("true".to_string(), crate::text::print);
+    let (target, source) = (crate::text::print(target), crate::text::print(source));
     let merge = format!("MERGE INTO {target} USING {source} ON {on} WHEN MATCHED THEN {action}");
     let ast::Statement::Merge(m) = Parser::parse_sql(&GenericDialect {}, &merge).ok()?.pop()? else { return None };
     Some(Merge { sql, semi, ..merge_of(&m)? })

@@ -230,7 +230,7 @@ fn call(asked: Asked, args: &[ast::FunctionArg]) -> Result<Call> {
                 Value::SingleQuotedString(s) if NAME.is_match(s.trim()) => Ok(Side::Name(s.trim().to_string())),
                 _ => Err(crate::codes::coded("42883", format!("{form}, not {e}"))),
             },
-            Expr::Subquery(q) => Ok(Side::Query(q.to_string())),
+            Expr::Subquery(q) => Ok(Side::Query(crate::text::print(&**q))),
             _ => Err(crate::codes::coded("42883", format!("{form}, not {e}"))),
         }
     };

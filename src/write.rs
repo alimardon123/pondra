@@ -1025,9 +1025,9 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     // (the statement's print, which only an upsert's change, an UPDATE … FROM's and a DELETE … USING's carry (`Merge::sql`, the
     // leader's text), and RETURNING's refusal names: a plain INSERT's or UPDATE's isn't printed for nothing, its VALUES and all)
     let text = match &parsed {
-        Statement::Insert(i) if i.returning.is_some() || i.or.is_some() || i.ignore || i.on.is_some() => parsed.to_string(),
-        Statement::Update(u) if u.returning.is_some() || u.from.is_some() => parsed.to_string(),
-        Statement::Delete(d) if d.returning.is_some() || d.using.is_some() => parsed.to_string(),
+        Statement::Insert(i) if i.returning.is_some() || i.or.is_some() || i.ignore || i.on.is_some() => crate::text::sql(&parsed),
+        Statement::Update(u) if u.returning.is_some() || u.from.is_some() => crate::text::sql(&parsed),
+        Statement::Delete(d) if d.returning.is_some() || d.using.is_some() => crate::text::sql(&parsed),
         _ => String::new(),
     };
     Some(match parsed {

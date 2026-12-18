@@ -272,7 +272,7 @@ impl ast::VisitorMut for Walk {
     fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<Self::Break> {
         // (a WITH's tables up to the first that holds a generator: the ones a table holding it may read, as a later one
         // may read it, and its type isn't known yet)
-        let upto = |w: &ast::With| w.cte_tables.iter().map(|t| t.to_string()).take_while(|t| !crate::text::contains_ci(t, MARKER)).collect();
+        let upto = |w: &ast::With| w.cte_tables.iter().map(crate::text::print).take_while(|t| !crate::text::contains_ci(t, MARKER)).collect();
         self.withs.push(q.with.as_ref().map_or((false, vec![]), |w| (w.recursive, upto(w))));
         ControlFlow::Continue(())
     }
@@ -307,7 +307,7 @@ impl ast::VisitorMut for Walk {
                     s.projection.splice(i..=i, columns);
                 }
                 None => {
-                    let from = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+                    let from = s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
                     let others = s.projection.iter().enumerate().filter(|&(j, _)| j != i).filter_map(|(_, item)| named(item)).collect();
                     found = Some(Found { kind, names, args, from: if from.is_empty() { from } else { format!(" FROM {from}") }, with: with.clone(), others });
                 }
@@ -351,7 +351,7 @@ fn marked(item: &ast::SelectItem) -> Option<(String, Vec<String>, Vec<String>)> 
         }).collect::<Option<Vec<_>>>()?,
         _ => vec![],
     };
-    Some((text(kind)?.to_lowercase(), names, args.iter().map(|a| a.to_string()).collect()))
+    Some((text(kind)?.to_lowercase(), names, args.iter().map(|a| crate::text::print(*a)).collect()))
 }
 
 /// A string of Pondra's SQL.

@@ -143,7 +143,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
                 parts.push(Part { reads: with_name(relations(&*c.query), &table), write: Some(Write { said: format!("{} {table}", word(stmt)), table }) });
             }
             None if before_last || (after_last && tail_steps) => {
-                steps.push(Step::Rows { name, sql: format!("WITH {}{} SELECT * FROM {}", if with.recursive { "RECURSIVE " } else { "" }, c, c.alias.name) });
+                steps.push(Step::Rows { name, sql: format!("WITH {}{} SELECT * FROM {}", if with.recursive { "RECURSIVE " } else { "" }, crate::text::print(c), c.alias.name) });
                 parts.push(Part { reads: relations(&*c.query), write: None });
             }
             None if after_last => tail.push(c.clone()),

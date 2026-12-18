@@ -1520,7 +1520,7 @@ fn at_args(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<(String
     if !["version", "timestamp", "offset"].contains(&at.as_str()) || !p.consume_token(&Token::RArrow) {
         return None;
     }
-    let expr = p.parse_expr().ok()?.to_string();
+    let expr = crate::text::print(&p.parse_expr().ok()?);
     if !p.consume_token(&Token::RParen) {
         return None;
     }
@@ -1539,7 +1539,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
     let invalid = |e: String| Some(crate::write::Stmt::Invalid(format!("COPY … TO 'url' (FORMAT parquet, …): {e}")));
     let (query, table) = match p.consume_token(&Token::LParen) {
         true => match p.parse_query().and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
-            Ok(q) => (q.to_string(), None),
+            Ok(q) => (crate::text::print(&*q), None),
             Err(e) => return invalid(e.to_string()),
         },
         false => match p.parse_object_name(false) {
@@ -1655,7 +1655,7 @@ fn copy_into_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Op
     }
     let from = if p.consume_token(&Token::LParen) {
         match p.parse_query().and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
-            Ok(q) => Source::Query(q.to_string()),
+            Ok(q) => Source::Query(crate::text::print(&*q)), // (`text::print`: its values' `''` and `\'` read back as written)
             Err(e) => return invalid(e.to_string()),
         }
     } else {

@@ -135,11 +135,11 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                 // EXECUTE (`diff::rewrite`) is checked here as the front answers it, and the text kept still calls it)
                 crate::context::scope(async {
                     let (body, checked) = match crate::diff::mentioned(sql) {
-                        false => (statement.to_string(), sql.to_string()),
+                        false => (crate::text::sql(&statement), sql.to_string()),
                         true => {
-                            let body = crate::routines::expand(lake, &statement.to_string(), scope).await?;
+                            let body = crate::routines::expand(lake, &crate::text::sql(&statement), scope).await?;
                             let Some(answered) = Parser::parse_sql(&GenericDialect {}, &body)?.pop() else { bail!("PREPARE {name}: its statement reads as none") };
-                            let checked = Statement::Prepare { name: name.clone(), data_types: data_types.clone(), statement: Box::new(answered) }.to_string();
+                            let checked = crate::text::sql(&Statement::Prepare { name: name.clone(), data_types: data_types.clone(), statement: Box::new(answered) });
                             (body, checked)
                         }
                     };
@@ -164,7 +164,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             if let Some(e) = args.wrong {
                 bail!(e);
             }
-            Done::Run(statement.to_string())
+            Done::Run(crate::text::sql(&statement)) // (`text::sql`: a value's `''` and `\'` read back as written)
         }
         Statement::Execute { .. } => bail!("EXECUTE statement requires a name (EXECUTE name, or EXECUTE name(1, 'a') with its values)"),
         Statement::Deallocate { name, .. } => {
@@ -753,7 +753,7 @@ pub fn executed(sql: &str) -> Option<String> {
     let name = name.to_string().to_lowercase();
     let kept = crate::temp::peek(&crate::temp::current()?, |s| s.prepared.get(&name).cloned())?; // (read: a session isn't made for it)
     match Parser::parse_sql(&GenericDialect {}, &kept).ok()?.pop()? {
-        Statement::Prepare { statement, .. } => Some(statement.to_string()),
+        Statement::Prepare { statement, .. } => Some(crate::text::sql(&statement)),
         _ => None,
     }
 }
