@@ -30735,6 +30735,14 @@ def rollups():
         except psycopg.Error as e:
             return f"error {e.sqlstate}: {e}"[:300]
 
+    def tried(s):
+        """None once `s` is done, else its refusal (SQLSTATE, words)."""
+        try:
+            on.execute(s)
+            return None
+        except psycopg.Error as e:
+            return (e.sqlstate, str(e)[:300])
+
     def alike(after):
         """Every query answers the same in both sessions (rows, names, types); a difference is kept in info."""
         same = True
@@ -30790,16 +30798,23 @@ def rollups():
         checks["the Kafka door takes 60 rows for t"] = p.flush(30) == 0
         count = lambda: int(answer(off, "SELECT count(*) FROM t WHERE batch = 5")[1][0][0])
         checks["...all 60 land, and every query answers alike"] = until(count, 60, 30) == 60 and alike("kafka")
-        on.execute("ALTER TABLE t SWAP WITH t2")
-        checks["after ALTER TABLE t SWAP WITH t2: every query answers alike"] = alike("swap")
-        on.execute("ALTER TABLE t SWAP WITH t2")
-        checks["...and after swapping back"] = alike("swap back")
+        # (a swap or a drop is refused while a view follows t, or done: either way every query answers alike after it)
+        swap = info["swap"] = tried("ALTER TABLE t SWAP WITH t2")
+        checks["after ALTER TABLE t SWAP WITH t2 (refused while by_day follows t, or done): every query answers alike"] = alike("swap")
+        if swap is None:
+            checks["...and after swapping back"] = tried("ALTER TABLE t SWAP WITH t2") is None and alike("swap back")
         on.execute("TRUNCATE t")
         checks["after a TRUNCATE: every query answers alike (counts 0, sums NULL)"] = alike("truncate")
         on.execute(f"INSERT INTO t VALUES {values(rows(900, 80, 6))}")
-        on.execute("DROP TABLE t")
-        on.execute("UNDROP TABLE t")
-        checks["after DROP TABLE t and UNDROP TABLE t: every query answers alike"] = alike("undrop")
+        dropped = info["drop"] = tried("DROP TABLE t")
+        info["undrop"] = tried("UNDROP TABLE t") if dropped is None else None
+        checks["after DROP TABLE t and UNDROP TABLE t (or the DROP refused while by_day follows t): every query answers alike"] = \
+            info["undrop"] is None and alike("undrop")
+        # (a new table by the old name: a view that followed the dropped one must not answer for it)
+        if tried("DROP TABLE t") is None:
+            on.execute("CREATE TABLE t (id BIGINT, region VARCHAR, day DATE, qty BIGINT, price DECIMAL(10, 2), batch BIGINT)")
+            on.execute(f"INSERT INTO t VALUES {values(rows(2000, 30, 7))}")
+            checks["a new t made after the old one's DROP: every query answers alike"] = alike("a new t")
         on.close()
         off.close()
     except Exception as e:
