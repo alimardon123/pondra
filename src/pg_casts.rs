@@ -153,7 +153,9 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
 pub(crate) async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Result<bool> {
     let mut read = false;
     for s in stmts.iter_mut() {
-        read |= crate::pg_functions::from_calls(s)?; // (Postgres's FROM calls as DataFusion plans them: `pg_catalog.generate_series(…)`, `unnest`, `pg_options_to_table`, `pg_partition_tree`; first, so the passes below see bare names and UNNEST)
+        // (Postgres's FROM calls as DataFusion plans them: `pg_catalog.generate_series(…)`, `unnest`, `pg_options_to_table`,
+        // `pg_partition_tree`; first, so the passes below see bare names and UNNEST)
+        read |= crate::pg_functions::from_calls(s)?;
         // (a bare name of a JSON call's rows is its value unless a relation has a column of that name: the catalog is asked
         // only for a statement with such a name)
         let columns = match crate::pg_json_sets::bare_aliases(s) {
@@ -373,8 +375,9 @@ pub fn placed(sql: &str) -> bool {
 /// Could `sql` name a type of one's own, in a cast or one of the enum functions? (Only then is
 /// it parsed for one: the built-in types' names are left alone.) A cast to uuid, json or jsonb,
 /// an array type, a set function (which may read a column: `lateral::functions`; Postgres's `pg_options_to_table` and
-/// `pg_partition_tree` are among them, as `from_calls` writes them), a JSON maker's call, a `||` that may meet a jsonb document, a string compared with a column that reads it as jsonb (a document, or JSON
-/// written otherwise than jsonb writes it) are parsed too (a compared placeholder: `placed`).
+/// `pg_partition_tree` are among them, as `from_calls` writes them), a JSON maker's call, a `||` that may meet a jsonb
+/// document, a string compared with a column that reads it as jsonb (a document, or JSON written otherwise than jsonb
+/// writes it) are parsed too (a compared placeholder: `placed`).
 pub fn names_a_type(sql: &str) -> bool { names_a_type_with(sql, true) }
 
 /// `names_a_type`'s body, with its two first looks where `first_looks` (`no_string_reads_as_jsonb`, `may_name_a_type`): the
