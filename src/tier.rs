@@ -1017,11 +1017,19 @@ async fn deal_body(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> R
     Ok(written)
 }
 
-/// `job` done on `node` (`POST /cluster/job`), its answer read as `T`. None when the node isn't reached (a member counted
-/// live that is gone since, killed or no longer answering, until its lease runs out) or answers one of the statuses
-/// `passed` (it didn't take the job): the caller does it elsewhere.
+/// `job` done on `node` (`POST /cluster/job`), its answer read as `T`. None when the node didn't take it (`replied`): the
+/// caller does it elsewhere.
 async fn on<T: serde::de::DeserializeOwned>(lake: &Lake, node: &str, job: &Job, passed: &[u16]) -> Result<Option<T>> {
-    match crate::calls::call(&lake.node, node, crate::calls::Call::json("/cluster/job", job)?).await {
+    match replied(lake, node, crate::calls::Call::json("/cluster/job", job)?, passed).await? {
+        Some(r) => Ok(Some(r.json().await?)),
+        None => Ok(None),
+    }
+}
+
+/// A job's `call` to `node`, answered. None when the node isn't reached (a member counted live that is gone since, killed
+/// or no longer answering, until its lease runs out) or answers one of the statuses `passed` (it didn't take the job).
+async fn replied(lake: &Lake, node: &str, call: crate::calls::Call, passed: &[u16]) -> Result<Option<crate::calls::Reply>> {
+    match crate::calls::call(&lake.node, node, call).await {
         Err(e) if lake.node.dial.unreached(&e) => Ok(None),
         r => {
             let r = r?;
@@ -1029,14 +1037,43 @@ async fn on<T: serde::de::DeserializeOwned>(lake: &Lake, node: &str, job: &Job, 
                 return Ok(None);
             }
             anyhow::ensure!(r.ok(), "job on {node}: {}", r.text().await?);
-            Ok(Some(r.json().await?))
+            Ok(Some(r))
         }
     }
 }
 
 /// A view's run handed to `node` (`views::placed`): what it did, or None when it didn't take it: not reached, busy or
-/// behind (53300: 429), stopping or catching up (503).
-pub async fn hand(lake: &Lake, node: &str, run: crate::views::Away) -> Result<Option<crate::views::Ran>> { on(lake, node, &Job::view(run), &[429, 503]).await }
+/// behind (53300: 429), stopping or catching up (503). It takes the answer framed (`framed`), and reads it by what the
+/// answer says it is: framed, or JSON (a member that doesn't frame it, or a refusal).
+pub async fn hand(lake: &Lake, node: &str, run: crate::views::Away) -> Result<Option<crate::views::Ran>> {
+    let call = crate::calls::Call::json("/cluster/job", &Job::view(run))?.header("accept", crate::request_body::CONTENT_TYPE);
+    let Some(r) = replied(lake, node, call, &[429, 503]).await? else { return Ok(None) };
+    match r.headers.get("content-type").is_some_and(|t| t.as_bytes() == crate::request_body::CONTENT_TYPE.as_bytes()) {
+        true => read_framed(r.bytes().await?).map(Some),
+        false => r.json().await.map(Some),
+    }
+}
+
+/// A view run's answer (`peers::job`) for a caller that takes it framed (`hand`): its JSON with its change's streams taken
+/// out (`rerun::Changed::streams`), then those streams as they are, in `request_body`'s layout. No base64 and no JSON over
+/// its rows: a split run's member hands its parts on as they came.
+#[cfg(feature = "doors")]
+pub fn framed(mut ran: crate::views::Ran) -> Result<bytes::Bytes> {
+    let streams = ran.changed.as_mut().map(crate::rerun::Changed::streams).unwrap_or_default();
+    Ok(crate::request_body::write(&serde_json::to_vec(&ran)?, &streams))
+}
+
+/// A framed answer (`framed`) read: its change's streams are slices of `body`, not copies.
+pub fn read_framed(body: bytes::Bytes) -> Result<crate::views::Ran> {
+    let (head, streams) = crate::request_body::read(&body)?;
+    let mut ran: crate::views::Ran = serde_json::from_slice(head)?;
+    let mut streams = streams.into_iter().map(|s| body.slice_ref(s));
+    if let Some(changed) = ran.changed.as_mut() {
+        changed.refill(&mut streams)?;
+    }
+    anyhow::ensure!(streams.next().is_none(), "a view run's answer came with more rows than its change has");
+    Ok(ran)
+}
 
 /// Do one job here; returns the Parquet files written.
 pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate::rights::Scope) -> Result<Vec<DataFile>> {
