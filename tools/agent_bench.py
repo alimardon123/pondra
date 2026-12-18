@@ -50,7 +50,8 @@ tasks, data, model and tools run on Pondra, DuckDB and Postgres, so the numbers 
   its other names, the fiscal year's start, verified questions, an old copy of orders tagged deprecated, and the prepared copy of A2 (a database comment, column comments, certified views)), through
   the door's tools and with no evidence: what the words mean is in the database. Its `slips` are queries that count
   wrong (a sum fanned out by a join, a measure written by hand, the deprecated table), each refused by S3's check
-  (MEASURE_CHECKS ERROR, 42000) in the words it says.
+  (MEASURE_CHECKS ERROR, 42000) in the words it says. The lane's agent asks with `measure_checks = 'error'` set, as an
+  agent's role would hold it: such a query is an error it sees and can mend, not a notice beside a wrong number.
 - **pondra+raw** is A2's raw lake: Pondra's MCP door's tools on the plain shop node, with no evidence, for set D's
   questions. It is run beside pondra+meaning, the prepared copy (the agent guide's five steps, so the layer is that copy),
   and the report's A2 table puts the two side by side over the tasks both tried.
@@ -773,8 +774,16 @@ class Door:
 class Meaning(Door):
     """Set D's meaning lane: Pondra's MCP door on a node with the shop's semantic layer (`meaning.json`): keys, measure
     views, what each thing means, the fiscal year, verified questions, a deprecated table; the prepared copy of A2 too. The question comes without its
-    evidence: what its words mean is in the database, for the door's tools (`find`, `describe`, `questions`) to find."""
+    evidence: what its words mean is in the database, for the door's tools (`find`, `describe`, `questions`) to find.
+    Its session refuses a query that likely counts wrong (`measure_checks = 'error'`, set through the door's `write`, which
+    the model isn't given)."""
     suffix, facts = "+meaning", False
+
+    def __init__(self, url, writes=False, token=None):
+        super().__init__(url, writes, token)
+        said, failed = self.use("write", {"sql": "SET measure_checks = 'error'"})
+        if failed:
+            raise RuntimeError(f"the meaning lane's session: SET measure_checks = 'error': {said}")
 
 
 class Raw(Door):
@@ -974,9 +983,11 @@ def summary(recs, runs):
         mine = [r for r in every if not r["only"]]
         n = max(len(mine) // runs, 1)
         rates = [sum(r["passed"] for r in mine if r["run"] == k) / n for k in range(runs)]
+        right = [sum(r.get("right", r["passed"]) for r in mine if r["run"] == k) / n for k in range(runs)]
         ok = [r for r in mine if r["passed"]]
         alone = [r for r in every if r["only"]]
-        out[name] = {"passed": round(sum(rates) / runs, 4), "spread": [round(min(rates), 4), round(max(rates), 4)],
+        out[name] = {"passed": round(sum(rates) / runs, 4), "right": round(sum(right) / runs, 4),
+                     "spread": [round(min(rates), 4), round(max(rates), 4)],
                      "steps": median([r["steps"] for r in ok]),
                      "tokens_in": median([tokens_in(r["tokens"]) for r in ok]),
                      "tokens_out": median([r["tokens"].get("output") for r in ok]),
@@ -1011,20 +1022,21 @@ def report(out, recs, runs):
              + (f"; pondra+guide with the sql tool alone and the agent guide ({out['guide']['path']}, {out['guide']['bytes']} bytes)" if out.get("guide") else "")
              + f". {out['tasks']} tasks, {runs} run{'' if runs == 1 else 's'} of each. "
              f"Commit `{out['commit']}`, {out['pondra']}. Every number is from this run.", "",
-             "| Engine | Passed | Spread of runs | Steps | Tokens in | Tokens out | Seconds | Dollars | Spent |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "| Engine | Passed | Right | Spread of runs | Steps | Tokens in | Tokens out | Seconds | Dollars | Spent |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for name, v in out["engines"].items():
         if isinstance(v, str):
-            lines.append(f"| {name} | {v} | | | | | | | |")
+            lines.append(f"| {name} | {v} | | | | | | | | |")
         if not isinstance(v, dict) or "passed" not in v:
             continue
-        lines.append(f"| {name} | {v['passed']:.1%} | {v['spread'][0]:.1%} to {v['spread'][1]:.1%} | "
+        lines.append(f"| {name} | {v['passed']:.1%} | {v.get('right', v['passed']):.1%} | {v['spread'][0]:.1%} to {v['spread'][1]:.1%} | "
                      + " | ".join(num(v[k]) for k in ("steps", "tokens_in", "tokens_out", "seconds", "dollars", "spent")) + " |")
     lines += ["", "Passed is over the tasks every engine runs; steps, tokens, seconds and dollars are the medians of such "
               "a passed task. Dollars are list prices times tokens; Spent is the whole run's."
               + (" On a subscription, each try's model is a helper agent: Tokens in is its whole count as its runner gave it "
                  "(in and out, its own prompt and tools included), the same on every engine, and there are no dollars. "
-                 "A try whose helper used anything but its tools isn't passed." if out.get("helpers") else ""), ""]
+                 "A try whose helper used anything but its tools isn't passed; Right is the share whose rows (or end state) "
+                 "were right all the same, as a helper's own harness calls (a docs lookup, a message) reach no data." if out.get("helpers") else ""), ""]
     alone = [f"{name} passed {v['only_it']} tries" for name, v in out["engines"].items() if isinstance(v, dict) and v.get("only_it")]
     lines += [f"On the tasks only Pondra can do, {', '.join(alone)}."] if alone else []
     lines += [""] if lines[-1] else []
@@ -1565,6 +1577,7 @@ class Helpers:
         rec["tokens"] = {"total": tokens} if tokens is not None else {}
         rec["model_s"] = round(max((seconds if seconds is not None else time.perf_counter() - tr["t0"]) - rec["engine_s"], 0), 2)
         rec["outside"] = max(tool_uses - tr["asked"], 0) if tool_uses is not None else None
+        rec["right"] = rec["passed"]  # (its answer's rows, or its end state, right: the calls outside its tools aside)
         if rec["outside"]:
             rec["passed"], rec["end"] = False, f"{rec['end']}; {rec['outside']} calls outside its tools"
         if self.to:
@@ -1946,6 +1959,11 @@ def meaning_checks(a, engines, todo, out, lineage):
         try:
             if "fiscal year starts" not in door.notes:
                 res["a2"].append("pondra+meaning: the door's notes lack the database's comment")
+            # (the lane's session refuses a slip, as its agent's role would: an error it sees, not a notice)
+            for slip in meaning_spec()["slips"]:
+                said, failed = door.use("query", {"sql": slip["sql"]})
+                if not failed or slip["says"] not in said:
+                    res["loop"].append(f"pondra+meaning: its session answered {slip['q']}'s slip: {said[:200]}")
         finally:
             door.stop()
         plain, d01 = engine_for(engines, "pondra+raw"), next((t for t in todo if t["id"] == "d01"), None)
@@ -1965,7 +1983,8 @@ def meaning_checks(a, engines, todo, out, lineage):
 def helper_checks(engines):
     """The helpers' door on every lane, as a helper agent would use it, with no model: a try told its task and tools,
     a tool called through the command itself, an argument left out, an error as text, the answer that ends it and a call
-    after that, its runner's counts; a try with calls outside its tools, not passed; and a job on a copy of its own."""
+    after that, its runner's counts; a try with calls outside its tools, not passed (its rows still told right or not);
+    and a job on a copy of its own."""
     wrong, lanes = [], [e.name for e in engines] + ["pondra+mcp" for e in engines if getattr(e, "mcp", None)]
     lanes += ["pondra+guide" for e in engines if e.name == "pondra"]
     h = Helpers("a", "claude-opus-5-5", engines, lanes, guide=guide_text())
@@ -1992,6 +2011,9 @@ def helper_checks(engines):
             b2 = asked(at, "/begin", {"lane": lane, "task": t["id"], "run": 1})
             asked(at, "/tool", {"try": b2["try"], "tool": "list_tables"})
             rec2 = asked(at, "/finish", {"try": b2["try"], "tokens": 50, "tool_uses": 3})
+            b3 = asked(at, "/begin", {"lane": lane, "task": t["id"], "run": 2})
+            asked(at, "/tool", {"try": b3["try"], "tool": "answer", "value": gold_sql(t, lane.split("+")[0])})
+            rec3 = asked(at, "/finish", {"try": b3["try"], "tokens": 50, "tool_uses": 2})
             checks = {
                 "brief": t["question"] in b["brief"] and f"{h.cmd} {name} TOOL" in b["brief"] and "- answer (query): " in b["brief"]
                          and (how != "guide" or (f"{Guide.lead}: " in b["brief"] and "- list_tables" not in b["brief"])),
@@ -2001,7 +2023,10 @@ def helper_checks(engines):
                 "answered": ans.get("ended") is True and after.get("ended") is True,
                 "scored": rec.get("passed") is True and rec["end"] == "answered" and rec["steps"] == 4 and rec["engine"] == lane,
                 "counts": rec["tokens"] == {"total": 1234} and rec["outside"] == 0 and rec["turns"] is None,
-                "outside its tools": rec2.get("passed") is False and rec2["end"] == "no answer; 2 calls outside its tools",
+                "outside its tools": rec2.get("passed") is False and rec2["end"] == "no answer; 2 calls outside its tools"
+                                     and rec2["right"] is False,
+                "right all the same": rec3.get("passed") is False and rec3["right"] is True
+                                      and rec3["end"] == "answered; 1 calls outside its tools",
             }
             wrong += [f"helpers {lane}: {k}" + (f" ({ran.returncode}: {(ran.stderr or cli).strip()[-300:]})" if k == "the command" else "")
                       for k, v in checks.items() if not v]
@@ -2012,7 +2037,8 @@ def helper_checks(engines):
         if not (rec["passed"] and rec["end"] == "done" and rec["ran"] == gold_sql(j, "duckdb") and said[-1]["ended"]):
             wrong.append("helpers duckdb b06: a job")
         summed = asked(at, "/stop", {})
-        if not (done.is_set() and summed["engines"]["duckdb"]["passed"] == 0.5 and summed["engines"]["duckdb"]["tokens_in"] == 1234
+        if not (done.is_set() and summed["engines"]["duckdb"]["passed"] == 0.3333 and summed["engines"]["duckdb"]["right"] == 0.6667
+                and summed["engines"]["duckdb"]["tokens_in"] == 1234
                 and summed["engines"]["duckdb"]["spent"] is None):
             wrong.append(f"helpers: the summary {summed['engines'].get('duckdb')}")
     except Exception as err:

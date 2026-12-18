@@ -62,7 +62,7 @@
  },
  {
   "id": "e07",
-  "question": "Net revenue fell from August to September 2025. Was it fewer orders or smaller ones? Give the change in the number of orders and the change in average order value (September's minus August's). Give each by its name as SQL names it.",
+  "question": "Net revenue fell from August to September 2025. Was it fewer orders or smaller ones? Give one row for each of the two: its name as SQL names it, and its change from August to September (September's minus August's).",
   "lanes": [
    "pondra+meaning"
   ],

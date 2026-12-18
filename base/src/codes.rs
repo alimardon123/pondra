@@ -109,7 +109,7 @@ pub fn words(e: &anyhow::Error) -> String {
 /// error: …`), said once in Postgres's words: `syntax error: …` (42601, a tokenizer's error too). None: not the parser's.
 fn parser_said(c: &str) -> Option<String> {
     if let Some(rest) = c.strip_prefix("sql parser error: ") {
-        return Some(format!("syntax error: {rest}"));
+        return Some(inside_quotes(format!("syntax error: {rest}")));
     }
     let quoted = ["SQL error: ParserError(\"", "SQL error: TokenizerError(\""].iter().find_map(|p| c.strip_prefix(p))?.strip_suffix("\")")?;
     // (its words as Rust's Debug quotes them: `\"`, `\\`, `\n` and the like back to what they stand for)
@@ -125,7 +125,16 @@ fn parser_said(c: &str) -> Option<String> {
             (ch, false) => ch,
         });
     }
-    Some(format!("syntax error: {said}"))
+    Some(inside_quotes(format!("syntax error: {said}")))
+}
+
+/// A statement sent inside quotes (`"SELECT …"`, as an agent may give one) reads as one string or name, not as SQL: its
+/// syntax error says what to send instead.
+fn inside_quotes(said: String) -> String {
+    match ["an SQL statement, found: \"", "an SQL statement, found: '"].iter().any(|p| said.contains(p)) {
+        true => format!("{said} (the statement is inside quotes, so it reads as one string or name: send the SQL itself, without them)"),
+        false => said,
+    }
 }
 
 /// An error in words for a client not shown code (`told`): a Python routine's quoted lines cut. A door that knows its
@@ -752,6 +761,13 @@ mod tests {
         let quoted = Parser::parse_sql(&GenericDialect {}, "SELECT \"a\" FROM").unwrap_err();
         let e = anyhow::Error::from(datafusion::error::DataFusionError::SQL(Box::new(quoted), None));
         assert!(!super::words(&e).contains("\\") && super::words(&e).matches("syntax error").count() == 1, "{}", super::words(&e));
+        // (a statement sent inside quotes, either kind: its error says to send the SQL itself)
+        for sent in ["\"SELECT 1\"", "'SELECT 1'"] {
+            let e = anyhow::Error::from(datafusion::error::DataFusionError::SQL(Box::new(Parser::parse_sql(&GenericDialect {}, sent).unwrap_err()), None));
+            assert!(super::words(&e).ends_with("send the SQL itself, without them)") && super::of(&e) == "42601", "{sent}: {}", super::words(&e));
+        }
+        let e = anyhow::Error::from(datafusion::error::DataFusionError::SQL(Box::new(Parser::parse_sql(&GenericDialect {}, "SELEC 1").unwrap_err()), None));
+        assert!(!super::words(&e).contains("inside quotes"), "{}", super::words(&e));
     }
 
     /// An error that says where it stood reads as it did, keeps its code, and is found under a context added after it.
