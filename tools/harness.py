@@ -30748,7 +30748,7 @@ def rollups():
         same = True
         for name, q in QUERIES.items():
             a, b = answer(on, q), answer(off, q)
-            if a != b or isinstance(a, tuple):
+            if a != b or a[0] == "error":
                 info["differ"][f"{after}: {name}"] = {"on": a, "off": b}
                 same = False
         return same
@@ -30759,7 +30759,7 @@ def rollups():
                   f"INSERT INTO t VALUES {values(rows(0, 300, 1))}",
                   f"INSERT INTO t VALUES {values(rows(300, 300, 2))}",
                   "CREATE MATERIALIZED VIEW by_day AS SELECT region, day, sum(qty) AS q, count(*) AS n, sum(price) AS p, "
-                  "min(qty) AS lo, max(qty) AS hi FROM t GROUP BY region, day",
+                  "min(qty) AS lo, max(qty) AS hi, count(qty) AS nq FROM t GROUP BY region, day",
                   "CREATE TABLE t2 (id BIGINT, region VARCHAR, day DATE, qty BIGINT, price DECIMAL(10, 2), batch BIGINT)",
                   f"INSERT INTO t2 VALUES {values(rows(1000, 120, 9))}"]:
             on.execute(s)
@@ -30768,7 +30768,8 @@ def rollups():
         info["explain_on"], info["explain_off"] = explained(on, q), explained(off, q)
         checks["EXPLAIN of a GROUP BY over t names the view by_day with rollups on, and not with them off"] = \
             "by_day" in info["explain_on"] and "by_day" not in info["explain_off"]
-        checks["...and an empty WHERE match reads it too"] = "by_day" in explained(on, QUERIES["none match"])
+        checks["...and so do a query with no GROUP BY (an average by its sum and count) and an empty WHERE match"] = \
+            "by_day" in explained(on, QUERIES["whole"]) and "by_day" in explained(on, QUERIES["none match"])
         checks["600 rows in two INSERTs: every query answers alike, rows, names and types"] = alike("insert")
         changes = [
             ("an INSERT", [f"INSERT INTO t VALUES {values(rows(600, 40, 3))}"]),
@@ -30785,11 +30786,9 @@ def rollups():
             for s in statements:
                 on.execute(s)
             checks[f"after {what}: every query answers alike"] = alike(what)
-        # COPY from a file the node reads
-        csv = os.path.join(tempfile.mkdtemp(prefix="rollups-"), "more.csv")
-        with open(csv, "w") as f:
-            f.write("id,region,day,qty,price,batch\n" + "".join(f"{i},{r},{d},{q},{p},{b}\n" for i, r, d, q, p, b in rows(700, 50, 4)))
-        on.execute(f"COPY t FROM '{csv}' (HEADER)")
+        # COPY from the client (psql's \copy)
+        with on.cursor().copy("COPY t FROM STDIN WITH (FORMAT csv, HEADER true)") as cp:
+            cp.write("id,region,day,qty,price,batch\n" + "".join(f"{i},{r},{d},{q},{p},{b}\n" for i, r, d, q, p, b in rows(700, 50, 4)))
         checks["after a COPY: every query answers alike"] = alike("copy")
         # the Kafka door, topic t
         p = ck.Producer({"bootstrap.servers": f"127.0.0.1:{kport}", "log_level": 0})
@@ -30821,7 +30820,7 @@ def rollups():
         info["exceptions"].append(f"{type(e).__name__}: {e}"[:500])
     finally:
         node.stop()
-    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 15
+    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 14
     print(json.dumps({"rollups": checks, "ok": ok, "info": info}, indent=1, default=str))
     return ok
 

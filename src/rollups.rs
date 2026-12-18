@@ -83,12 +83,16 @@ impl Agg {
         }
     }
 
-    /// How a view's rows combine the column that keeps it (`TableMeta::merge`).
-    fn merge(self) -> &'static str {
+    /// Whether a view's column combined as `merge` (`TableMeta::merge`) keeps this aggregate: a sum or a count by a sum
+    /// (`count(x)` is kept so), a count also by a count (`count(*)`, kept so to tell a group its rows emptied), a min by
+    /// a min, a max by a max.
+    fn kept_by(self, merge: &str) -> bool {
         match self {
-            Agg::Sum | Agg::Count | Agg::Avg => "sum",
-            Agg::Min => "min",
-            Agg::Max => "max",
+            Agg::Sum => merge == "sum",
+            Agg::Count => merge == "sum" || merge == "count",
+            Agg::Avg => false,
+            Agg::Min => merge == "min",
+            Agg::Max => merge == "max",
         }
     }
 }
@@ -218,7 +222,7 @@ fn kept<'r>(r: &'r Rollup, table: &str, lake: &str) -> Option<Kept<'r>> {
             let Some((agg, of)) = call(f, col) else { continue };
             let name = named.unwrap_or_else(|| df_name(agg, of.as_deref(), &quals[0]));
             match shown.get(name.as_str()) {
-                Some((t, Some(m))) if *m == agg.merge() && agg != Agg::Avg => {
+                Some((t, Some(m))) if agg.kept_by(m) => {
                     aggs.insert((agg, of), (name, t.to_string()));
                 }
                 _ => {}
@@ -578,7 +582,7 @@ mod tests {
                 ("day", "Date32", None),
                 ("region", "Utf8", None),
                 ("amount", "Decimal128(22, 2)", Some("sum")),
-                ("n", "Int64", Some("sum")),
+                ("n", "Int64", Some("count")), // (as the catalog keeps a count(*): `views.rs`, a group its rows emptied)
                 ("na", "Int64", Some("sum")),
                 ("lo", "Decimal128(12, 2)", Some("min")),
                 ("hi", "Decimal128(12, 2)", Some("max")),
