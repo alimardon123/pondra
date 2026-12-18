@@ -9,7 +9,7 @@
 //! turns it off for a session; EXPLAIN shows the view's scan.
 
 use crate::front::{Facts, Front, Rolled, Rollup, TreePass};
-use crate::settings::{session, Kind, Setting, Unset};
+use crate::settings::{session, Kind, Setting, Topic, Unset};
 use crate::text;
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::{
@@ -20,7 +20,8 @@ use futures::future::BoxFuture;
 use std::collections::HashMap;
 
 /// `SET rollups = off`: a session's queries read their tables, never a view in their place (on by default).
-pub const SETTINGS: &[Setting] = &[session("rollups", Kind::Bool, Unset::Is("on"))];
+pub const SETTINGS: &[Setting] = &[session("rollups", Kind::Bool, Unset::Is("on"))
+    .on(Topic::Session, r#"whether a query that aggregates a table may read a grouped view of it that answers it, in the table's place (`on` or `off`)"#)];
 
 /// The pass, after the expander's (a view's or a measure's GROUP BY over a table is read too) and Postgres's casts.
 pub fn tree_pass() -> TreePass { TreePass { name: "rollups.read", order: 80, looks: &[], run } }
