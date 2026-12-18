@@ -25,6 +25,7 @@ pub struct Principal {
     /// The client's own name, as it says it: Postgres's `application_name`, MCP's `initialize.clientInfo`, HTTP's
     /// `User-Agent`, Flight's header. None where its door doesn't tell it (none does yet: the sign-in's room for it, so
     /// `pondra.history` can name which client sent a statement after the redesign).
+    #[allow(dead_code)] // (read once history keeps it)
     pub client_name: Option<std::sync::Arc<str>>,
     pub operator: bool, // (whoever runs the nodes: one of their tokens, their key, the program that started this one; `users::across`)
     /// The lake's rights version it was made at (`Catalog::rights_version`; 0: not made from the lake's records, as a
