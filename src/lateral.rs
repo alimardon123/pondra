@@ -490,37 +490,54 @@ fn call_of(f: &ast::TableFactor) -> Option<Call> {
 }
 
 /// Each element's position in its list, from 1 (`WITH ORDINALITY`): a second unnest zipped beside the list's own, over `generate_series` since `range` types the count DECIMAL.
-pub fn positions(list: &str) -> String { format!("unnest(generate_series(1, CAST(cardinality({list}) AS BIGINT)))") }
+pub fn positions(list: &str) -> String { numbered(&format!("cardinality({list})")) }
 
-/// The derived table a FROM item becomes, when it's one of the set functions: a LATERAL one when it reads a column, and
-/// one of its own under `WITH ORDINALITY` (which numbers each row's position in the call's list). A call this doesn't take
-/// is refused by name under `WITH ORDINALITY` (DataFusion would drop the flag); otherwise `None`, DataFusion's.
+/// The positions 1 to `len` (an expression of a count), one a row, zipped beside the lists' own unnests.
+fn numbered(len: &str) -> String { format!("unnest(generate_series(1, CAST({len} AS BIGINT)))") }
+
+/// The derived table a FROM item becomes, when it's one of the set functions: a LATERAL one when it reads a column, one of
+/// its own under `WITH ORDINALITY` (which numbers each row's position in the call's list), and one of its own for
+/// `unnest` of several lists (`unnest(a, b) AS u(x, y)`), which Postgres zips: a row for each position of the longest list,
+/// a shorter one's NULL past its end. A call this doesn't take is refused by name under `WITH ORDINALITY` (DataFusion
+/// would drop the flag); otherwise `None`, DataFusion's.
 fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     let Some(call) = call_of(f) else { return Ok(None) };
     let lower = call.name.value.to_lowercase();
-    let set = match (lower.as_str(), call.args.as_slice()) {
-        ("unnest", [arg]) => Some(crate::text::print(arg)),
-        ("unnest", _) => None,
-        _ if SET_FUNCTIONS.contains(&lower.as_str()) => Some(format!("{}({})", call.name, call.args.iter().map(crate::text::print).collect::<Vec<_>>().join(", "))),
-        _ => None,
+    // (the lists the rows are made of: each of unnest's arguments, or a set function's one call)
+    let lists: Vec<String> = match lower.as_str() {
+        "unnest" => call.args.iter().map(crate::text::print).collect(),
+        _ if SET_FUNCTIONS.contains(&lower.as_str()) => vec![format!("{}({})", call.name, call.args.iter().map(crate::text::print).collect::<Vec<_>>().join(", "))],
+        _ => vec![],
     };
     let reads = call.args.iter().any(reads_column);
-    let Some(set) = set.filter(|_| call.ordinality || reads) else {
+    if lists.is_empty() || !(call.ordinality || reads || lists.len() > 1) {
         if call.ordinality {
             return Err(crate::codes::coded("0A000", format!("WITH ORDINALITY over {}(…) is not supported yet: write the function's rows in a subquery, and number them with ROW_NUMBER() OVER ()", call.name)));
         }
         return Ok(None);
-    };
-    let col = match &call.alias {
-        Some(a) => a.columns.first().map_or_else(|| a.name.clone(), |c| c.name.clone()),
-        None => call.name.clone(),
-    };
-    // The list is computed once, in the FROM of the body, so its elements and their positions come from the same list.
-    let body = if call.ordinality {
-        let ord = call.alias.as_ref().and_then(|a| a.columns.get(1)).map_or_else(|| ast::Ident::new("ordinality"), |c| c.name.clone());
-        format!("SELECT unnest(l) AS {col}, {} AS {ord} FROM (SELECT {set} AS l) AS __l", positions("l"))
+    }
+    // Each list's column is named as Postgres names it: the alias's column, else (the first) the alias's name or the
+    // function's, and the others after it with their place (`unnest_2`), where Postgres would name two alike.
+    let named = |i: usize| call.alias.as_ref().and_then(|a| a.columns.get(i)).map(|c| c.name.clone());
+    let base = call.alias.as_ref().map_or_else(|| call.name.clone(), |a| a.name.clone());
+    let col = |i: usize| named(i).unwrap_or_else(|| if i == 0 { base.clone() } else { ast::Ident::new(format!("{}_{}", base.value, i + 1)) });
+    let n = lists.len();
+    let body = if n == 1 && !call.ordinality {
+        format!("SELECT unnest({}) AS {}", lists[0], col(0))
     } else {
-        format!("SELECT unnest({set}) AS {col}")
+        // The lists are computed once, in the FROM of the body, so the elements and their positions come from the same
+        // lists; DataFusion zips the unnests of one SELECT as Postgres zips unnest's lists.
+        let l = |i: usize| if n == 1 { "l".to_string() } else { format!("l{}", i + 1) };
+        let mut items: Vec<String> = (0..n).map(|i| format!("unnest({}) AS {}", l(i), col(i))).collect();
+        if call.ordinality {
+            let ord = named(n).unwrap_or_else(|| ast::Ident::new("ordinality"));
+            let at = match n {
+                1 => positions(&l(0)),
+                _ => numbered(&format!("greatest({})", (0..n).map(|i| format!("cardinality({})", l(i))).collect::<Vec<_>>().join(", "))),
+            };
+            items.push(format!("{at} AS {ord}"));
+        }
+        format!("SELECT {} FROM (SELECT {}) AS __l", items.join(", "), (0..n).map(|i| format!("{} AS {}", lists[i], l(i))).collect::<Vec<_>>().join(", "))
     };
     let alias = match call.alias {
         Some(a) => ast::TableAlias { explicit: a.explicit, name: a.name, columns: vec![], at: None },
@@ -796,7 +813,6 @@ mod tests {
     #[test]
     fn with_ordinality_refused_by_name_where_not_taken() {
         for (sql, call) in [
-            ("SELECT * FROM t, unnest(t.xs, t.xs) WITH ORDINALITY AS u(x, y, o)", "unnest(…)"),
             ("SELECT * FROM t, my_function(t.n) WITH ORDINALITY", "my_function(…)"),
         ] {
             let mut stmt = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").pop().expect("one");
