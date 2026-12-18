@@ -789,10 +789,11 @@ pub enum Described {
     /// A write sent as a query (DB-API's `execute`): its answer is the count it wrote, once it has run.
     Count,
     /// It answers no rows (the Postgres door's): a transaction's or a session's word, SET, a variable's change, REFRESH,
-    /// CHECKPOINT.
+    /// CHECKPOINT, a text of only comments.
     Nothing,
     /// Known only by running it: a CALL or DO, a script, several statements (and, for Flight, a write with RETURNING and
-    /// everything above but a query and a write).
+    /// everything above but a query and a write). The Postgres door's Describe says it answers none, and its Execute
+    /// keeps to that (`pg::unsent`).
     Runs,
 }
 
@@ -849,8 +850,10 @@ pub(crate) async fn described_here(app: &App, read: &str, scope: &crate::rights:
     if routines::runs_procedure(read) {
         return Ok(Described::Runs);
     }
-    if single_statement(read).is_none() {
-        return Err(crate::codes::coded("42601", "cannot insert multiple commands into a prepared statement")); // (Postgres's words)
+    match routines::split(read).len() {
+        0 => return Ok(Described::Nothing), // (only comments or blanks: Postgres's NoData, then its EmptyQueryResponse)
+        1 => {}
+        _ => return Err(crate::codes::coded("42601", "cannot insert multiple commands into a prepared statement")), // (Postgres's words)
     }
     let Some(one) = front_of(app, read, false, scope).await? else { return Ok(Described::Runs) }; // (an extension's statement)
     if let Some(w) = crate::with_writes::of(&one.text) {

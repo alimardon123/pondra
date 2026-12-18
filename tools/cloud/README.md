@@ -174,6 +174,24 @@ checked against its query. It passes when every fill ends `ok`, every view equal
 query was stopped for memory, and the GROUP BY spread. A smaller `--tb` shows whether the peaks
 stay flat as the source grows. The source stays in the bucket until `gcp.sh down --bucket`.
 
+## One big by-key run, split over the members or not (split_run.py)
+
+Step 11 J8's measure: whether J7's split (`rerun::split`) pays on real machines. On one box it
+lost, 0.71 s against 0.57 s for 200,000 keys (#1584), so it is off until a measure says otherwise.
+From the client, against a fresh lake:
+
+```
+tools/cloud/split_run.py --nodes ip:8080,ip:8080,ip:8080 [--sellers 4000000 --per 4 --touched 250000]
+```
+
+It loads `bids JOIN sellers` (bids in seller order, so the run weighs its change from the files'
+spans), makes a view kept by key over it (`count(DISTINCT …)`, a daily SCHEDULE), gives
+`--touched` sellers a bid each, and times the REFRESH that works them out again: one JSON line
+with its wall time, its run's, its `why` (a split one names its parts), whether the view equals
+its query, and each node's counters that moved. The arms are the nodes' setting: start every
+node with `PONDRA_SPLIT_KEYS=1` (split) or without it (whole on the member that takes the run),
+fresh nodes and lake per round, ABBA; `PONDRA_TRACE_RERUN=1` puts each phase's time in their logs.
+
 ## On a Google Cloud free trial, from a Claude session
 
 The trial allows 8 vCPUs running at once and no quota increase, so SF100 on 6 nodes does not fit;
