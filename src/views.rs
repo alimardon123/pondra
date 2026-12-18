@@ -2025,9 +2025,8 @@ impl Away {
     /// A member's part of a split run (`rerun::split`): the keys `keys` (a batch), worked out as of `now`; `at`: the leader's
     /// commit the run is at.
     pub(crate) fn part(view: &str, v: &View, at: u64, now: u64, keys: &RecordBatch) -> Result<Away> {
-        use base64::Engine;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(std::slice::from_ref(keys))?);
-        Ok(Away { view: view.to_string(), of: identity(v).to_string(), at, run: Run::Part { now, keys: encoded } })
+        let keys = crate::answer::ipc(std::slice::from_ref(keys))?.into();
+        Ok(Away { view: view.to_string(), of: identity(v).to_string(), at, run: Run::Part { now, keys } })
     }
 }
 
@@ -2041,9 +2040,14 @@ enum Run {
     /// lock when the view's rows still stand as that node read them (`rerun::worked`, `rerun::commit`).
     Rerun { done: Option<u64>, now: u64, due: bool },
     /// One member's part of a view kept by key's run, split by key range on the member that took the run (`rerun::worked`):
-    /// the keys it works out (Arrow IPC, base64), as of `now`, which it reads at the run's version `at` first. It answers
-    /// a `Changed` for those keys alone; the member that split the run unions the parts.
-    Part { now: u64, keys: String },
+    /// the keys it works out (an Arrow IPC stream, base64 text in JSON as a change's are), as of `now`, which it reads at
+    /// the run's version `at` first. It answers a `Changed` for those keys alone, which the member that split the run hands
+    /// on with its own.
+    Part {
+        now: u64,
+        #[serde(with = "crate::rerun::as_text")]
+        keys: bytes::Bytes,
+    },
 }
 
 /// What a run did (`Away`): the rows it appended, and a session view's bound for its next read (`open_key`), which only

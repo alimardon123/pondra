@@ -3,6 +3,7 @@
 //! stream, in the JSON's order. The JSON's own length comes first (4 bytes, little-endian). A node's `/sql` reads it
 //! (`routines::Request::read`); a page sends it to its node with the rows of its own tables the query names
 //! (`page::Page`); the Python client writes the same bytes. A request with no tables of its own is plain SQL or JSON.
+//! A member answers a view's run in the same layout (`tier::framed`): its JSON, then its change's rows.
 
 /// The content type of a body with tables of its own (`write`, `read`).
 pub const CONTENT_TYPE: &str = "application/vnd.pondra.request";

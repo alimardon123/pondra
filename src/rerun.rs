@@ -29,6 +29,7 @@ use crate::text::{CREATED, ROW_ID, VERSION};
 use crate::top::Top;
 use crate::views::View;
 use anyhow::{bail, ensure, Context, Result};
+use bytes::Bytes;
 use datafusion::arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, Transformed};
@@ -2708,13 +2709,17 @@ fn kept_diff(meta: &TableMeta, r: &Rerun, work: &Work, none: bool, read: &[Recor
 /// A run's change worked out on a member of the cluster (`worked`) for its leader to commit
 /// (`commit_away`): the view's rows it replaces and the rows in their place (`diff`), each as an
 /// Arrow IPC stream, and the version of the view's rows it read them from (`seen`).
+/// A member answers it in a frame (`tier::framed`): its JSON without the streams, then the streams as they are (`streams`).
+/// In JSON alone, as an answer that isn't framed has it, a stream is base64 text (`as_text`).
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Changed {
     seen: u64,
     /// Its rows, old and new, its `more` parts' too.
     pub rows: usize,
-    old: String,
-    new: String,
+    #[serde(with = "as_text")]
+    old: Bytes,
+    #[serde(with = "as_text")]
+    new: Bytes,
     /// The pick's words (`to_run`) for the run this change is of (a member from before sends none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -2727,9 +2732,25 @@ pub struct Changed {
 
 impl Changed {
     fn of(seen: u64, (old, new): (RecordBatch, RecordBatch), why: Option<String>) -> Result<Changed> {
-        use base64::Engine;
-        let code = |b: RecordBatch| -> Result<String> { Ok(base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(&[b])?)) };
-        Ok(Changed { seen, rows: old.num_rows() + new.num_rows(), old: code(old)?, new: code(new)?, why, more: vec![] })
+        let rows = old.num_rows() + new.num_rows();
+        Ok(Changed { seen, rows, old: crate::answer::ipc(&[old])?.into(), new: crate::answer::ipc(&[new])?.into(), why, more: vec![] })
+    }
+
+    /// Its streams taken out, in order: its own old and new, then each `more` part's (a frame carries them after its JSON:
+    /// `tier::framed`). `refill` puts them back.
+    #[cfg(feature = "doors")]
+    pub(crate) fn streams(&mut self) -> Vec<Bytes> {
+        let mut all = vec![std::mem::take(&mut self.old), std::mem::take(&mut self.new)];
+        all.extend(self.more.iter_mut().flat_map(Changed::streams));
+        all
+    }
+
+    /// Its streams put back, in the order `streams` took them out (`tier::read_framed`).
+    pub(crate) fn refill(&mut self, streams: &mut impl Iterator<Item = Bytes>) -> Result<()> {
+        for stream in [&mut self.old, &mut self.new] {
+            *stream = streams.next().context("a run's change came without all of its rows")?;
+        }
+        self.more.iter_mut().try_for_each(|part| part.refill(streams))
     }
 
     /// A split run's one change (`split`): its parts, each as it was worked out, the first carrying the others (`more`).
@@ -2760,10 +2781,23 @@ impl Changed {
     }
 }
 
-/// One batch of a run's change, from its base64 Arrow IPC (`Changed::of`).
-fn read_batch(s: &str) -> Result<RecordBatch> {
+/// A change's stream as JSON writes it (`Changed`, and a part's keys: `views::Away::part`): base64 text, as every release
+/// has written it.
+pub(crate) mod as_text {
     use base64::Engine;
-    let mut batches = crate::query::read_ipc(&base64::engine::general_purpose::STANDARD.decode(s)?)?;
+    use serde::Deserialize;
+
+    pub fn serialize<S: serde::Serializer>(stream: &bytes::Bytes, s: S) -> Result<S::Ok, S::Error> { s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(stream)) }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bytes::Bytes, D::Error> {
+        let text = String::deserialize(d)?;
+        base64::engine::general_purpose::STANDARD.decode(text).map(bytes::Bytes::from).map_err(serde::de::Error::custom)
+    }
+}
+
+/// One batch of a run's change, from its Arrow IPC stream (`Changed::of`) or a part's keys (`views::Away::part`).
+fn read_batch(stream: &[u8]) -> Result<RecordBatch> {
+    let mut batches = crate::query::read_ipc(stream)?;
     ensure!(batches.len() == 1, "a run's change came as {} batches", batches.len());
     Ok(batches.remove(0))
 }
@@ -2885,7 +2919,7 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
 }
 
 /// A member's part of a split run (`views::Run::Part`): the keys given, worked out as of `now`, without a `to_run` of its own.
-pub(crate) async fn worked_part(lake: &Lake, view: &str, v: &View, now: u64, keys: &str) -> Result<Changed> {
+pub(crate) async fn worked_part(lake: &Lake, view: &str, v: &View, now: u64, keys: &[u8]) -> Result<Changed> {
     worked_part_of(lake, view, v, now, vec![read_batch(keys)?], None).await
 }
 
@@ -5158,6 +5192,50 @@ mod tests {
         let ks = |b: &RecordBatch| b.column(0).as_primitive::<Int64Type>().values().to_vec();
         assert_eq!((seen, ks(&old), ks(&new)), (5, vec![1, 3, 4], vec![1, 2, 3, 6]));
         assert!(Changed::joined(vec![], "none".into()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_changes_json_is_the_one_every_release_writes() -> Result<()> {
+        use base64::Engine;
+        let rows = |k: &[i64]| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(k.to_vec())) as ArrayRef)]).unwrap();
+        let text = |k: &[i64]| base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(&[rows(k)]).unwrap());
+        // (as a release whose streams were base64 text wrote it)
+        let before = serde_json::json!({"seen": 7, "rows": 6, "old": text(&[1]), "new": text(&[1, 2]), "why": "split",
+            "more": [{"seen": 5, "rows": 3, "old": text(&[3, 4]), "new": text(&[3])}]});
+        let read: Changed = serde_json::from_value(before.clone())?;
+        assert_eq!(serde_json::to_value(&read)?, before, "read and written again: the same JSON");
+        let now = Changed::joined(vec![Changed::of(7, (rows(&[1]), rows(&[1, 2])), None)?, Changed::of(5, (rows(&[3, 4]), rows(&[3])), None)?], "split".into());
+        assert_eq!(serde_json::to_value(now.context("parts")?)?, before, "written now: the same JSON");
+        Ok(())
+    }
+
+    #[cfg(feature = "doors")]
+    #[test]
+    fn a_framed_answer_carries_a_split_runs_parts_as_they_came() -> Result<()> {
+        let rows = |k: &[i64]| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(k.to_vec())) as ArrayRef)]).unwrap();
+        let part = |seen, old: &[i64], new: &[i64]| Changed::of(seen, (rows(old), rows(new)), None).unwrap();
+        let ks = |b: &RecordBatch| b.column(0).as_primitive::<Int64Type>().values().to_vec();
+        let ran = |changed: Option<Changed>| -> Result<crate::views::Ran> {
+            let mut ran: crate::views::Ran = serde_json::from_value(serde_json::json!({"rows": changed.as_ref().map_or(3, |c| c.rows)}))?;
+            ran.changed = changed;
+            Ok(ran)
+        };
+        let joined = Changed::joined(vec![part(7, &[1], &[1, 2]), part(5, &[3, 4], &[3]), part(9, &[], &[6])], "split".into()).context("parts")?;
+        let json = serde_json::to_value(&joined)?;
+        let body = crate::tier::framed(ran(Some(joined))?)?;
+        assert_eq!(crate::request_body::read(&body)?.1.len(), 6, "each part's old and new rows, a stream each");
+        let back = crate::tier::read_framed(body.clone())?;
+        let changed = back.changed.context("its change")?;
+        assert_eq!((back.rows, serde_json::to_value(&changed)?), (7, json), "the same change");
+        let (seen, old, new) = changed.parts()?;
+        assert_eq!((seen, ks(&old), ks(&new)), (5, vec![1, 3, 4], vec![1, 2, 3, 6]));
+        assert!(crate::tier::read_framed(body.slice(..body.len() - 1)).is_err(), "an answer cut short");
+        // (a run that changed nothing, or appended rows: its JSON alone; a stream more than its change has is refused)
+        let plain = crate::tier::read_framed(crate::tier::framed(ran(None)?)?)?;
+        assert_eq!((plain.rows, plain.changed.is_none()), (3, true));
+        let one_more = crate::request_body::write(&serde_json::to_vec(&ran(None)?)?, &[vec![1u8]]);
+        assert!(crate::tier::read_framed(one_more).is_err());
         Ok(())
     }
 }
