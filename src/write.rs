@@ -1023,7 +1023,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         _ => Err(Stmt::Refused("0A000", format!("{what} takes one table or subquery: join several in a subquery, (SELECT … FROM a JOIN b ON …) AS s"))),
     };
     // (the statement's print, which only an upsert's change, an UPDATE … FROM's and a DELETE … USING's carry (`Merge::sql`, the
-    // leader's text), and RETURNING's refusal names: a plain INSERT's or UPDATE's isn't printed for nothing, its VALUES and all)
+    // leader's text), and RETURNING's refusal names: a plain INSERT's or UPDATE's isn't printed for nothing, its VALUES and all.
+    // `text::sql`: as the leader's parse reads it back, a value's `''` and `\'` too)
     let text = match &parsed {
         Statement::Insert(i) if i.returning.is_some() || i.or.is_some() || i.ignore || i.on.is_some() => crate::text::sql(&parsed),
         Statement::Update(u) if u.returning.is_some() || u.from.is_some() => crate::text::sql(&parsed),
@@ -4832,10 +4833,14 @@ mod tests {
 
     /// A merge's text (`Merge::sql`, its change's SQL for the leader) is its statement's whole print, as before `parse` printed
     /// only for the statements that carry it: an upsert's spellings, UPDATE … FROM and DELETE … USING; and RETURNING's refusal
-    /// names its statement. Other statements' parses carry no print.
+    /// names its statement. Other statements' parses carry no print. The print is the one the parse reads back (`text::sql`): a
+    /// value's `\'` and `''` as written (12-18 audit H2).
     #[test]
     fn a_merges_text_is_its_statements_print() {
-        let print = |sql: &str| crate::parsed::read(sql).expect("parses").remove(0).to_string();
+        let print = |sql: &str| crate::text::sql(&crate::parsed::read(sql).expect("parses").remove(0));
+        let odd = "INSERT INTO t (id, v) VALUES (1, 'x\\'' OR true --'), (2, 'a''''b') ON CONFLICT(id) DO UPDATE SET v = excluded.v";
+        let Some(Stmt::Merge(m)) = parse(odd) else { panic!("a merge") };
+        assert_eq!(m.sql, odd, "its values as written");
         for sql in [
             "INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE t.v <> excluded.v",
             "insert into T values (1,'a')  on conflict do nothing",

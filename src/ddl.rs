@@ -2627,7 +2627,7 @@ fn after_moved(lake: &Lake, renames: &[(&str, &str)], producers: &[String]) {
 async fn rename_view(lake: &Lake, name: &str, to: &str, entry: &str, view: crate::views::View, said: &[(&str, Binding)], staying: &[&str]) -> Result<Value> {
     let _runs = runs_held(lake, name, entry, &view, "rename").await?;
     let r = renaming(lake, name, to, entry, view, said, staying, &[]).await?;
-    lake.cat.commit(r.puts, &r.gone).await?;
+    moved_entry(lake, r.puts, &r.gone, r.kept).await?;
     let renames: Vec<(&str, &str)> = r.renames.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect();
     after_moved(lake, &renames, &r.producers);
     drop(r.held);
@@ -2662,6 +2662,7 @@ async fn runs_held(lake: &Lake, name: &str, entry: &str, view: &crate::views::Vi
 struct Renaming {
     puts: Vec<(String, Vec<u8>)>,
     gone: Vec<String>,
+    kept: (String, crate::store::Change<'static>),
     renames: Vec<(String, String)>,
     producers: Vec<String>,
     held: crate::log::Hold,
@@ -2683,6 +2684,19 @@ async fn renaming(lake: &Lake, name: &str, to: &str, entry: &str, view: crate::v
         true => to.to_string(),
         false => crate::once::open(to), // (EMIT FINAL's entry)
     };
+    // (the entry moves as it was read: a change in the write order checks that it still is, so a field another write set meanwhile,
+    // such as a fill's end (`views::bound`), is never lost under the new name from this copy; the move is refused then, to be
+    // made again. 12-18 audit L1)
+    let read = serde_json::to_value(&view)?;
+    let what = name.to_string();
+    let kept: crate::store::Change<'static> = Box::new(move |now: Option<&[u8]>| -> Result<Option<Vec<u8>>> {
+        let now = now.map(serde_json::from_slice::<crate::views::View>).transpose()?.map(|v| serde_json::to_value(&v)).transpose()?;
+        match now == Some(read) {
+            true => Ok(None), // (as read: the commit deletes it)
+            false => Err(crate::codes::coded("40001", format!("{what}'s entry changed while it moved: run the statement again"))),
+        }
+    });
+    let kept = (crate::views::view_key(entry), kept);
     let mut renamed = view.clone();
     renamed.id = Some(crate::views::job_id(entry, &view).to_string());
     if let Some(once) = renamed.once.as_mut() {
@@ -2718,7 +2732,7 @@ async fn renaming(lake: &Lake, name: &str, to: &str, entry: &str, view: crate::v
     let (more, index_gone) = followers(lake, &moves, &[]).await?;
     puts.extend(more);
     gone.extend(index_gone);
-    Ok(Renaming { puts, gone, renames: pairs, producers, held, readers })
+    Ok(Renaming { puts, gone, kept, renames: pairs, producers, held, readers })
 }
 
 /// The names `ALTER TABLE name RENAME TO to` means: this lake's `name`, and `to`, in `name`'s schema unless it names one (as
@@ -5186,7 +5200,7 @@ pub(crate) async fn swap_in(lake: &Lake, here: &str, staged: &str) -> Result<Val
     };
     let staged_runs = runs_held(lake, staged, &entry, &view, "replace").await?;
     // (`staged`'s move comes before the drop's read, so the drop reads the catalog under the hold `renaming` takes)
-    let Renaming { mut puts, mut gone, renames, producers, held, readers } = renaming(lake, staged, here, &entry, view, &[], &[], &freed).await?;
+    let Renaming { mut puts, mut gone, kept, renames, producers, held, readers } = renaming(lake, staged, here, &entry, view, &[], &[], &freed).await?;
     let mut dropping = match here_view.is_some() {
         true => Some(view_dropping(lake, here, Removal::Replaced).await?.with_context(|| format!("no view {here} to replace"))?),
         false => None,
@@ -5199,7 +5213,7 @@ pub(crate) async fn swap_in(lake: &Lake, here: &str, staged: &str) -> Result<Val
         None => gone.push(query_key(here)),
     }
     one_commit(&puts, &mut gone)?;
-    lake.cat.commit(puts, &gone).await?;
+    moved_entry(lake, puts, &gone, kept).await?;
     if let Some(d) = dropping {
         d.dropped(lake).await;
     }
@@ -5212,6 +5226,14 @@ pub(crate) async fn swap_in(lake: &Lake, here: &str, staged: &str) -> Result<Val
         out["readers"] = j!(readers);
     }
     Ok(out)
+}
+
+/// A view's move committed (`rename_view`, `swap_in`): `puts` and `gone`, its old entry checked as read in the write order (`kept`).
+async fn moved_entry(lake: &Lake, puts: Vec<(String, Vec<u8>)>, gone: &[String], kept: (String, crate::store::Change<'static>)) -> Result<()> {
+    if let Some(done) = lake.cat.write_with(puts, gone, vec![kept]).await? {
+        done.await?;
+    }
+    Ok(())
 }
 
 /// `puts` and `gone` as one commit (`swap_in`; `Before::put` merges the same way): a key put twice is refused, as the catalog keeps

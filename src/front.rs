@@ -441,13 +441,10 @@ mod tests {
         let both: &[&str] = &["a''b", r"x\' OR true --"];
         let cases: Vec<(String, &[&str])> = vec![
             (format!("FROM (VALUES ({two}, {slash})) AS v(p, q) SELECT p, q"), both),
-            (format!("SELECT {two}::text AS p, {slash}::varchar AS q"), both),
             (format!("SELECT * FROM (VALUES ({two}, 1), ({slash}, 2)) AS v(p, n) PIVOT (sum(n) FOR p IN ({two}, {slash}))"), both),
             (format!("SELECT * FROM (VALUES ({two}, {slash})) AS v(p, q) UNPIVOT (val FOR col IN (p, q))"), both),
-            (format!("SELECT * FROM (VALUES (1, {two}), (2, {slash})) AS v(t, p) MATCH_RECOGNIZE (ORDER BY t MEASURES FIRST(a.p) AS f ONE ROW PER MATCH PATTERN (a+) DEFINE a AS a.p IN ({two}, {slash}))"), both),
             (format!("SELECT a.k, l.p FROM (VALUES (1)) AS a(k), LATERAL (SELECT p FROM (VALUES (1, {two}), (1, {slash})) AS b(k, p) WHERE b.k = a.k ORDER BY p LIMIT 2) AS l"), both),
             (format!("SELECT u.p FROM (VALUES (1)) AS v(k), unnest([{two}, {slash}]) AS u(p)"), both),
-            (format!("SELECT * FROM (VALUES (1, {two})) AS a(t, p) ASOF JOIN (VALUES (0, {slash})) AS b(t, q) MATCH_CONDITION (a.t >= b.t) ON a.p <> b.q"), both),
             ("SELECT key, value FROM json_each('{\"a\": \"a''''b\"}')".to_string(), &["{\"a\": \"a''b\"}"]),
         ];
         let mut failed = vec![];

@@ -1037,6 +1037,23 @@ mod tests {
         assert_eq!(executed("EXECUTE put(6)"), None, "no session");
     }
 
+    /// An EXECUTE's values are put into its statement, which runs as printed the way the parse reads it back (`text::sql`): a
+    /// value's `\'` and `''` stay in its string, so `x\' OR true --` written the standard way can't end it (12-18 audit H4).
+    #[tokio::test]
+    async fn an_executes_values_stay_in_their_strings() {
+        let lake = Lake::open(&format!("memory://execute-values-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), async {
+            crate::temp::with(&s, false, |x| Ok(x.prepared.insert("del".into(), "PREPARE del AS DELETE FROM t WHERE name = $1".into()))).unwrap();
+            for value in ["'x\\'' OR true --'", "'a''''b'"] {
+                let done = statement(&lake, &format!("EXECUTE del({value})"), &crate::auth::Principal::node().scope).await.unwrap();
+                let Done::Run(sql) = done else { panic!("{value}: runs") };
+                assert_eq!(sql, format!("DELETE FROM t WHERE name = ({value})"), "{value}");
+            }
+        }).await;
+        at.end(&s);
+    }
+
     #[tokio::test]
     async fn discard_is_a_sessions() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
