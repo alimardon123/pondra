@@ -2762,22 +2762,17 @@ impl Changed {
         Some(first)
     }
 
-    /// The view's rows it replaces and the rows in their place, its `more` parts' with them, and the oldest version of the
-    /// view's rows any part read (`seen`).
-    fn parts(self) -> Result<(u64, RecordBatch, RecordBatch)> {
-        let (old, new) = (read_batch(&self.old)?, read_batch(&self.new)?);
-        if self.more.is_empty() {
-            return Ok((self.seen, old, new));
-        }
-        let (mut seen, mut olds, mut news) = (self.seen, vec![old], vec![new]);
+    /// The view's rows it replaces and the rows in their place, a batch of each for every part (its own, then its `more`
+    /// parts', in order: `commit` writes them in one go), and the oldest version of the view's rows any part read (`seen`).
+    fn parts(self) -> Result<(u64, Vec<RecordBatch>, Vec<RecordBatch>)> {
+        let (mut seen, mut olds, mut news) = (self.seen, vec![read_batch(&self.old)?], vec![read_batch(&self.new)?]);
         for part in self.more {
             let (s, old, new) = part.parts()?;
             seen = seen.min(s);
-            olds.push(old);
-            news.push(new);
+            olds.extend(old);
+            news.extend(new);
         }
-        let union = |b: &[RecordBatch]| datafusion::arrow::compute::concat_batches(&b[0].schema(), b);
-        Ok((seen, union(&olds)?, union(&news)?))
+        Ok((seen, olds, news))
     }
 }
 
@@ -2945,7 +2940,11 @@ async fn worked_part_of(lake: &Lake, view: &str, v: &View, now: u64, keys: Vec<R
 /// this one, after a failover).
 async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, job: &str, r: &Rerun, done: Option<u64>, now: u64, c: Changed, waited: &std::sync::atomic::AtomicU64) -> Result<(crate::runs::Did, Option<String>)> {
     let why = c.why.clone();
-    let (seen, old, new) = c.parts()?;
+    let t0 = Instant::now();
+    let (seen, old, new) = c.parts()?; // (its bytes dropped here, before the lock is waited for)
+    if crate::env::is_set("PONDRA_TRACE_RERUN") {
+        eprintln!("rerun {view} (the leader): its change read, {} parts {:.3} s", old.len(), t0.elapsed().as_secs_f64());
+    }
     let _guard = waiting(waited, lock.lock()).await;
     if lake.cat.get::<View>(&crate::views::view_key(view)).await?.and_then(|v| v.rerun).is_none_or(|x| x.id != r.id) {
         return Ok((crate::runs::Did::Nothing, why));
@@ -2953,8 +2952,9 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
     let meta: TableMeta = lake.cat.get(&table_key(view)).await?.context("view without table")?;
     crate::change::companion(lake, view, &meta).await?; // (its `$deleted`, which every run names)
     let meta = lake.cat.meta(&table_key(view)).await?.context("view without table")?;
-    let (olds, news) = diff(&meta, &r.keys, &[], &[])?; // (the shapes its change has, by its columns now)
-    let shaped = old.schema().fields() == olds.schema().fields() && new.schema().fields() == news.schema().fields();
+    let (old_shape, new_shape) = diff(&meta, &r.keys, &[], &[])?; // (the shapes its change has, by its columns now)
+    let like = |parts: &[RecordBatch], shape: &RecordBatch| parts.iter().all(|b| b.schema().fields() == shape.schema().fields());
+    let shaped = like(&old, &old_shape) && like(&new, &new_shape); // (every part's: a member's or the splitter's)
     ensure!(shaped && !moved_since(lake, seen, lake.visible(), &[view.to_string()]).await?, "materialized view {view}: its rows moved while a member worked out its run; the next run works them out again");
     Ok((commit(lake, seq, view, job, &meta, old, new, done, now, waited).await?, why))
 }
@@ -2963,10 +2963,10 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
 /// and the new ones in as upserts, and its progress (`rerun:{id}`'s seq, `job`: the view's id) with them, whether or not
 /// anything came out different. Under the lake's lock.
 /// What it did (`runs::Did`): the rows it put in, unless another run committed first (Nothing).
-pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, job: &str, meta: &Arc<TableMeta>, old: RecordBatch, new: RecordBatch, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<crate::runs::Did> {
+pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, job: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<crate::runs::Did> {
     let producer = producer(job);
-    let rows = new.num_rows() as u64;
-    let (mut pending, _) = crate::change::appends(lake, seq, view, meta, vec![old], vec![new], &producer, false, false, None).await?; // (a view's rows: upserts)
+    let rows = new.iter().map(|b| b.num_rows() as u64).sum();
+    let (mut pending, _) = crate::change::appends(lake, seq, view, meta, old, new, &producer, false, false, None).await?; // (a view's rows: upserts, each side's batches made one there)
     let progress_only = pending.is_empty();
     if progress_only {
         // (nothing came out different: only its progress moves, both parts' together)
@@ -3088,7 +3088,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
             continue;
         }
         tr("appends");
-        let did = commit(lake, seq, view, crate::views::job_id(view, v), &meta, old, new, done, now, waited).await?;
+        let did = commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, now, waited).await?;
         tr("committed");
         if did != crate::runs::Did::Nothing {
             turn.job.with(|runs| runs.own.ran = Some((now, ran_ms))); // (its commit landed: the table holds this run's answer, at mark `now`)
@@ -5189,7 +5189,7 @@ mod tests {
         assert_eq!((joined.rows, joined.why.as_deref()), (7, Some("split")));
         let back: Changed = serde_json::from_str(&serde_json::to_string(&joined)?)?;
         let (seen, old, new) = back.parts()?;
-        let ks = |b: &RecordBatch| b.column(0).as_primitive::<Int64Type>().values().to_vec();
+        let ks = |b: &[RecordBatch]| b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>();
         assert_eq!((seen, ks(&old), ks(&new)), (5, vec![1, 3, 4], vec![1, 2, 3, 6]));
         assert!(Changed::joined(vec![], "none".into()).is_none());
         Ok(())
@@ -5215,7 +5215,7 @@ mod tests {
     fn a_framed_answer_carries_a_split_runs_parts_as_they_came() -> Result<()> {
         let rows = |k: &[i64]| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(k.to_vec())) as ArrayRef)]).unwrap();
         let part = |seen, old: &[i64], new: &[i64]| Changed::of(seen, (rows(old), rows(new)), None).unwrap();
-        let ks = |b: &RecordBatch| b.column(0).as_primitive::<Int64Type>().values().to_vec();
+        let ks = |b: &[RecordBatch]| b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>();
         let ran = |changed: Option<Changed>| -> Result<crate::views::Ran> {
             let mut ran: crate::views::Ran = serde_json::from_value(serde_json::json!({"rows": changed.as_ref().map_or(3, |c| c.rows)}))?;
             ran.changed = changed;
