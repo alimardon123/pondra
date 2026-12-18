@@ -636,14 +636,20 @@ fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
     live_frame(meta, kept)
 }
 
-/// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition).
+/// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition), read in a filter's dialect: a
+/// frame's state is its caller's session's, which may read SQL in another (`row_filter::in_filters_dialect`; MySQL's reads
+/// `"_deleted"` as a string), as a kept filter never is (12-18 audit M1).
 fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
     let w = live(meta);
     match w.strip_prefix(" WHERE ") {
         None => Ok(df),
         Some(cond) => {
-            let e = df.parse_sql_expr(cond)?;
-            Ok(df.filter(e)?)
+            let (state, plan) = df.into_parts();
+            let e = match crate::row_filter::in_filters_dialect(&state) {
+                Some(own) => own.create_logical_expr(cond, plan.schema())?,
+                None => state.create_logical_expr(cond, plan.schema())?,
+            };
+            Ok(DataFrame::new(state, plan).filter(e)?)
         }
     }
 }

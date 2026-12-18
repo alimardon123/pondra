@@ -151,11 +151,11 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
             // (its left operand is the left table's: written the other way round, it is turned)
             let theirs = |e: &Expr| matches!(e, Expr::CompoundIdentifier(p) if p.len() > 1 && Some(p[0].value.to_lowercase()) == name(&j.relation));
             let marker = match theirs(left) {
-                true => format!("{MARKER}({right} {flipped} {left})"),
-                false => format!("{MARKER}({left} {op} {right})"),
+                true => format!("{MARKER}({} {flipped} {})", crate::text::print(right), crate::text::print(left)),
+                false => format!("{MARKER}({} {op} {})", crate::text::print(left), crate::text::print(right)),
             };
             let on = match constraint {
-                JoinConstraint::On(e) => format!("({e}) AND {marker}"),
+                JoinConstraint::On(e) => format!("({}) AND {marker}", crate::text::print(e)),
                 JoinConstraint::None => marker,
                 _ => anyhow::bail!("ASOF JOIN: its keys go in ON a.k = b.k (not USING or NATURAL)"),
             };

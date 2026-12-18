@@ -112,9 +112,9 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
             None => sets.push(Set { filter: key, mods: &p.mods, context, over: p.over.as_deref(), names: vec![p.measure.as_str()] }),
         }
     }
-    let from = &d.select.from[0];
+    let from = crate::text::print(&d.select.from[0]);
     let selects: Vec<String> = sets.iter().map(|set| {
-        let conditions = d.select.selection.iter().map(|w| format!("({w})")).chain(set.filter.iter().map(|f| format!("({f})"))).collect::<Vec<_>>();
+        let conditions = d.select.selection.iter().map(|w| format!("({})", crate::text::print(w))).chain(set.filter.iter().map(|f| format!("({f})"))).collect::<Vec<_>>();
         let measures = format!("'{}'", set.names.join(", ").replace('\'', "''"));
         let mut q = format!("SELECT {measures} AS _measure, {}{table} AS _table, {r}._row_id AS _row_id, {r}._version AS _version FROM {from}", select.iter().map(|s| format!("{s}, ")).collect::<String>(), r = item.refer);
         if !conditions.is_empty() {
@@ -127,7 +127,7 @@ pub fn sql(d: &Definition, a: &Behind, columns: &HashMap<String, Vec<String>>) -
     debug_assert!(a.cell.is_empty(), "a cell is the WHERE after the call");
     let mut conditions = vec![];
     if let Some(w) = a.filter.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
-        conditions.push(format!("({})", condition(w)?));
+        conditions.push(format!("({})", crate::text::print(&condition(w)?)));
     }
     // A set at a changed context, or of a measure over time, is the cell's rows as its context leaves the cell (the
     // rows of last year's cell for `revenue AT (SET year = CURRENT year - 1)`), and for `last` or `first` those at the

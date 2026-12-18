@@ -1754,7 +1754,7 @@ impl VisitorMut for Friendly {
         // ORDER BY ALL over `*`: how many columns the answer has
         let n = match all_of(q) == Some(true) {
             true => {
-                let probe = self.over(format!("SELECT * FROM ({}) AS __all LIMIT 0", q.body));
+                let probe = self.over(format!("SELECT * FROM ({}) AS __all LIMIT 0", crate::text::print(&*q.body)));
                 self.ask(|| Ask::Columns(probe)).map(|c| c.len())
             }
             false => None,
@@ -1885,7 +1885,7 @@ impl VisitorMut for Friendly {
                 or_break(pivot(t, values).map(|p| *t = p))
             }
             TableFactor::Unpivot { columns, table, .. } => {
-                let probe = columns.iter().any(|c| columns_call(&c.expr).is_some()).then(|| self.over(format!("SELECT * FROM {table} LIMIT 0")));
+                let probe = columns.iter().any(|c| columns_call(&c.expr).is_some()).then(|| self.over(format!("SELECT * FROM {} LIMIT 0", crate::text::print(&**table))));
                 let cols = probe.and_then(|p| self.ask(|| Ask::Columns(p)));
                 if self.collecting() {
                     return ControlFlow::Continue(());
@@ -3764,14 +3764,14 @@ fn unpivot(t: &TableFactor, cols: Option<Vec<Column>>) -> Result<TableFactor> {
                     (None, Expr::Identifier(i)) => i.value.clone(),
                     (None, e) => e.to_string(),
                 };
-                list.push((c.expr.to_string(), label));
+                list.push((crate::text::print(&c.expr), label));
             }
         }
     }
     ensure!(!list.is_empty(), "UNPIVOT: no columns to unpivot");
     let names = list.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ");
     let labels = list.iter().map(|(_, l)| quote(l)).collect::<Vec<_>>().join(", ");
-    let inner = format!("SELECT * EXCLUDE ({names}), unnest([{labels}]) AS {n}, unnest([{names}]) AS {value} FROM {table}");
+    let inner = format!("SELECT * EXCLUDE ({names}), unnest([{labels}]) AS {n}, unnest([{names}]) AS {value} FROM {}", crate::text::print(&**table));
     let q = match null_inclusion {
         Some(NullInclusion::IncludeNulls) => inner,
         _ => format!("SELECT * FROM ({inner}) AS __unpivot WHERE {value} IS NOT NULL"),

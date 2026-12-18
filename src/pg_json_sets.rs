@@ -597,7 +597,7 @@ fn reads(args: &Vec<FunctionArg>) -> bool { look(args, is_column).is_some() }
 /// `ordinality`: WITH ORDINALITY, so the table's last column is each row's position in the list (named `ordinality`; the
 /// alias's column list may rename it). A record's columns take none (`Scan::factor` refuses that).
 fn derived(set: &Set, args: &[FunctionArg], alias: Option<&TableAlias>, reads: bool, ordinality: bool) -> anyhow::Result<TableFactor> {
-    let list = format!("{}({})", set.list, args.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+    let list = format!("{}({})", set.list, args.iter().map(crate::text::print).collect::<Vec<_>>().join(", "));
     let name = alias.map_or_else(|| ast::Ident::new(set.name), |a| a.name.clone());
     // Under WITH ORDINALITY the list is computed once, in a FROM of its own, and each row's position in it is unnested beside
     // its elements (`random()` in the list is read once). Without it the bodies are as they were.

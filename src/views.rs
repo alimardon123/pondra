@@ -1727,7 +1727,7 @@ fn sessionized(sql: &str) -> Result<String> {
             by.push(e);
         }
     }
-    Ok(stmts[0].to_string())
+    Ok(crate::text::sql(&stmts[0]))
 }
 
 /// The source column a window column is cut from: the one column its GROUP BY expression reads.

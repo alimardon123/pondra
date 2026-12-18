@@ -175,7 +175,7 @@ fn ended(q: &str) -> Option<String> {
 }
 
 /// `q` read back as one query, printed as Pondra keeps a view's query.
-pub(crate) fn reprint(q: &str) -> Option<String> { Parser::new(&GenericDialect {}).try_with_sql(q).and_then(|mut p| p.parse_query()).map(|q| q.to_string()).ok() }
+pub(crate) fn reprint(q: &str) -> Option<String> { Parser::new(&GenericDialect {}).try_with_sql(q).and_then(|mut p| p.parse_query()).map(|q| crate::text::print(&q)).ok() }
 
 /// Does `text` read as exactly `query`? As it is (its comments and layout left out), or, for a statement the front reads
 /// in Pondra's words (another database's forms: `friendly.rs`), once read so. A text that calls a routine isn't taken

@@ -427,6 +427,63 @@ mod tests {
         Ok(())
     }
 
+    /// A value written in a query comes out of the front as it went in, whichever pass rewrote it. sqlparser's own print
+    /// keeps a value's `''` and `\'` as they are, which the front's parse reads as another value, or as the string's end and
+    /// more SQL (12-18 audit H1-H4): a pass writes its SQL with `text::print`. Each query here goes through a pass that writes
+    /// text (none is the caller's own as it came), with `a''b` and `x\' OR true --` in it.
+    #[tokio::test]
+    async fn a_value_comes_out_of_every_pass_as_it_went_in() -> Result<()> {
+        use datafusion::sql::sqlparser::{ast::{Expr, Value}, dialect::GenericDialect, parser::Parser};
+        let lake = crate::store::Lake::open(&format!("memory://quotes-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let scope = crate::auth::Principal::node().scope;
+        let (host, views) = (crate::host::Asking::of(&lake, &scope), HashMap::new());
+        let (two, slash) = ("'a''''b'", r"'x\'' OR true --'");
+        let both: &[&str] = &["a''b", r"x\' OR true --"];
+        let cases: Vec<(String, &[&str])> = vec![
+            (format!("FROM (VALUES ({two}, {slash})) AS v(p, q) SELECT p, q"), both),
+            (format!("SELECT {two}::text AS p, {slash}::varchar AS q"), both),
+            (format!("SELECT * FROM (VALUES ({two}, 1), ({slash}, 2)) AS v(p, n) PIVOT (sum(n) FOR p IN ({two}, {slash}))"), both),
+            (format!("SELECT * FROM (VALUES ({two}, {slash})) AS v(p, q) UNPIVOT (val FOR col IN (p, q))"), both),
+            (format!("SELECT * FROM (VALUES (1, {two}), (2, {slash})) AS v(t, p) MATCH_RECOGNIZE (ORDER BY t MEASURES FIRST(a.p) AS f ONE ROW PER MATCH PATTERN (a+) DEFINE a AS a.p IN ({two}, {slash}))"), both),
+            (format!("SELECT a.k, l.p FROM (VALUES (1)) AS a(k), LATERAL (SELECT p FROM (VALUES (1, {two}), (1, {slash})) AS b(k, p) WHERE b.k = a.k ORDER BY p LIMIT 2) AS l"), both),
+            (format!("SELECT u.p FROM (VALUES (1)) AS v(k), unnest([{two}, {slash}]) AS u(p)"), both),
+            (format!("SELECT * FROM (VALUES (1, {two})) AS a(t, p) ASOF JOIN (VALUES (0, {slash})) AS b(t, q) MATCH_CONDITION (a.t >= b.t) ON a.p <> b.q"), both),
+            ("SELECT key, value FROM json_each('{\"a\": \"a''''b\"}')".to_string(), &["{\"a\": \"a''b\"}"]),
+        ];
+        let mut failed = vec![];
+        for (sql, want) in &cases {
+            let x = match crate::context::scope(expand_front(&host, sql, &views)).await {
+                Ok(x) => x,
+                Err(e) => {
+                    failed.push(format!("{sql}: {e:#}"));
+                    continue;
+                }
+            };
+            if x.sent == Places::Sent {
+                failed.push(format!("{sql}: no pass wrote it"));
+            }
+            let mut got = vec![];
+            match Parser::parse_sql(&GenericDialect {}, &x.text) {
+                Ok(stmts) => {
+                    let _ = crate::walk::visit_expressions(&stmts, |e| {
+                        if let Expr::Value(v) = e {
+                            if let Value::SingleQuotedString(s) = &v.value {
+                                got.push(s.clone());
+                            }
+                        }
+                        std::ops::ControlFlow::<()>::Continue(())
+                    });
+                }
+                Err(e) => failed.push(format!("{sql}: its text doesn't read back ({e}): {}", x.text)),
+            }
+            for w in want.iter().filter(|w| !got.iter().any(|g| g == *w)) {
+                failed.push(format!("{sql}: {w:?} isn't in {}", x.text));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+        Ok(())
+    }
+
     /// The build's tree passes, in the order the front runs them: each extension's own, added by it. Two passes of one
     /// order, or of one name, are refused as the registry is built.
     #[test]

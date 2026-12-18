@@ -271,7 +271,7 @@ pub async fn apply(app: &App, c: Change, scope: &crate::rights::Scope) -> Result
                         _ => None,
                     };
                     let to = ty.as_deref().map(Cast::Sql).or(arrow.as_deref().map(Cast::Arrow));
-                    evaluate(app, &crate::routines::literal(&given)?.to_string(), to, scope).await.with_context(|| format!("the value given for ${name}"))?
+                    evaluate(app, &crate::text::print(&crate::routines::literal(&given)?), to, scope).await.with_context(|| format!("the value given for ${name}"))?
                 }
                 (None, Some(d)) => evaluate(app, d, ty.as_deref().map(Cast::Sql), scope).await.with_context(|| format!("${name}"))?,
                 (None, None) if !parameter => evaluate(app, "NULL", ty.as_deref().map(Cast::Sql), scope).await?, // (its own, no value yet: NULL, as SQL's DECLARE)

@@ -313,9 +313,9 @@ fn answer(steps: &[Step], rows_a: &HashMap<String, i64>, rows_b: &HashMap<String
 /// The query one plan of a side comes from: its steps, then a count of each step's rows and of the query's, in order
 /// (`counted` runs its parts, not it).
 fn counting(q: &ast::Query) -> String {
-    let with = q.with.as_ref().map(|w| format!("{w} ")).unwrap_or_default();
+    let with = q.with.as_ref().map(|w| format!("{} ", crate::text::print(w))).unwrap_or_default();
     let mut counts: Vec<String> = ctes(q).iter().enumerate().map(|(i, (_, c))| format!("(SELECT count(*) FROM {}) AS n{i}", c.alias.name)).collect();
-    counts.push(format!("(SELECT count(*) FROM ({}) AS f) AS n{}", body(q), counts.len()));
+    counts.push(format!("(SELECT count(*) FROM ({}) AS f) AS n{}", crate::text::print(&body(q)), counts.len()));
     format!("{with}SELECT {}", counts.join(", "))
 }
 

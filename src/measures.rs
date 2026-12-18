@@ -1369,8 +1369,8 @@ pub(crate) fn calls_in(stmts: &mut [Statement], view: &dyn Fn(&str) -> Option<Ar
                     let (d, mut a) = crate::behind::asked(&parts, &cte, self.view)?;
                     if let Some(w) = self.cells.last_mut().and_then(Option::take) {
                         a.filter = Some(match a.filter.take() {
-                            Some(f) => format!("({f}) AND ({w})"),
-                            None => w.to_string(),
+                            Some(f) => format!("({f}) AND ({})", crate::text::print(&w)),
+                            None => crate::text::print(&w),
                         });
                     }
                     crate::behind::sql(&d, &a, self.columns)
@@ -1462,13 +1462,13 @@ fn calendar_call(args: &[ast::FunctionArg], view: &dyn Fn(&str) -> Option<Arc<De
     let (step, value) = match grain {
         Some(g) => {
             let step = crate::at::step_of(&g).ok_or_else(|| coded("22023", format!("pondra.calendar: no grain '{g}': {FORM}")))?;
-            let value = if own == Some(step) { e.to_string() } else { format!("date_trunc('{}', {e})", g.trim().to_lowercase()) };
+            let value = if own == Some(step) { crate::text::print(e) } else { format!("date_trunc('{}', {})", g.trim().to_lowercase(), crate::text::print(e)) };
             (step, value)
         }
-        None => (own.ok_or_else(|| coded("22023", format!("pondra.calendar: {name}'s time column {t} ({e}) says no grain: name one, pondra.calendar({name}, 'day')")))?, e.to_string()),
+        None => (own.ok_or_else(|| coded("22023", format!("pondra.calendar: {name}'s time column {t} ({e}) says no grain: name one, pondra.calendar({name}, 'day')")))?, crate::text::print(e)),
     };
-    let from = d.select.from.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(", ");
-    let kept = d.select.selection.as_ref().map(|w| format!(" WHERE {w}")).unwrap_or_default();
+    let from = d.select.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
+    let kept = d.select.selection.as_ref().map(|w| format!(" WHERE {}", crate::text::print(w))).unwrap_or_default();
     Ok(crate::at::periods(&format!("min({value})"), &format!("max({value})"), step, &crate::measure_query::ident(t), &format!("FROM {from}{kept}")))
 }
 

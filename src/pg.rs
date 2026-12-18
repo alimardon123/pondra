@@ -1793,7 +1793,7 @@ impl Copy {
         let mut c = Copy { table: String::new(), columns: vec![], query: None, to, format: "text".into(), header: false, delimiter: None, null: None };
         match source {
             CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.into_iter().map(|i| i.value).collect()),
-            CopySource::Query(q) => c.query = Some(q.to_string()),
+            CopySource::Query(q) => c.query = Some(crate::text::print(&*q)), // (as written, its values' quotes too: `text::print`)
         }
         for o in options {
             match o {

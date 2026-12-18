@@ -499,9 +499,9 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     let Some(call) = call_of(f) else { return Ok(None) };
     let lower = call.name.value.to_lowercase();
     let set = match (lower.as_str(), call.args.as_slice()) {
-        ("unnest", [arg]) => Some(arg.to_string()),
+        ("unnest", [arg]) => Some(crate::text::print(arg)),
         ("unnest", _) => None,
-        _ if SET_FUNCTIONS.contains(&lower.as_str()) => Some(format!("{}({})", call.name, call.args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "))),
+        _ if SET_FUNCTIONS.contains(&lower.as_str()) => Some(format!("{}({})", call.name, call.args.iter().map(crate::text::print).collect::<Vec<_>>().join(", "))),
         _ => None,
     };
     let reads = call.args.iter().any(reads_column);

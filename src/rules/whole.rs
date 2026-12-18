@@ -174,7 +174,7 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
             if f.over.is_none() && lower(&f.name) == "sum" {
                 let mut count = f.clone();
                 count.name = ast::ObjectName::from(vec![ast::Ident::new("count")]);
-                let guarded = format!("(CASE WHEN {count} = 0 THEN NULL ELSE {f} END)");
+                let guarded = format!("(CASE WHEN {} = 0 THEN NULL ELSE {} END)", crate::text::print(&count), crate::text::print(&*f));
                 if let Ok(g) = Parser::new(&GenericDialect {}).try_with_sql(&guarded).and_then(|mut p| p.parse_expr()) {
                     *x = g;
                     return ControlFlow::<()>::Continue(()); // (not into what it put: the sum inside is the one it guards)
@@ -183,7 +183,7 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
         }
         ControlFlow::Continue(())
     });
-    let sql = format!("SELECT true AS {KEY}, (({e}) IS NOT FALSE) AS {HOLDS} FROM {SOURCE} GROUP BY {KEY}");
+    let sql = format!("SELECT true AS {KEY}, (({}) IS NOT FALSE) AS {HOLDS} FROM {SOURCE} GROUP BY {KEY}", crate::text::print(&e));
     let split = match crate::finish::split(&sql, &[KEY.to_string(), HOLDS.to_string()], &aggregates(base), false) {
         Ok(Some(s)) => s,
         Ok(None) => bail!("EXPECT ({check}): its aggregates couldn't be split into running totals"),
