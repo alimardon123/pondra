@@ -7,15 +7,19 @@
 
 use crate::pg_json::is_text;
 use crate::{pg_formats, pg_text};
+use datafusion::arrow::array::builder::{ListBuilder, StringBuilder};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array, StringArray};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::MemTable;
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::{ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------- the builder
@@ -150,6 +154,8 @@ pub fn register(ctx: &SessionContext) {
     }));
     let one_or_two = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
     ctx.register_udf(function("parse_ident", one_or_two, |_| DataType::new_list(DataType::Utf8, true), parse_ident));
+    ctx.register_udf(function("pondra_options", pure(2), |_| DataType::new_list(DataType::Utf8, true), options));
+    ctx.register_udtf("pg_partition_tree", Arc::new(PartitionTree)); // (nothing here is partitioned: see `PartitionTree`)
     ctx.register_udf(crate::similar_to::udf().as_ref().clone()); // (Postgres's own name for it: `similar_to` rewrites SIMILAR TO with it)
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
@@ -375,9 +381,173 @@ fn stamp(t: chrono::NaiveDateTime, want: &DataType) -> Result<i64, String> {
     n.ok_or_else(|| format!("to_timestamp: {} is outside the years a timestamp holds here (1677 to 2262)", t.naive_utc()))
 }
 
+/// `pondra_options(opts, 'name')` and `pondra_options(opts, 'value')`: the two columns of `pg_options_to_table(opts)` (a `text[]`
+/// of `name=value` options), which `from_calls` unnests side by side. Each element is split at its first `=`: its name is the
+/// text before it (the whole element when there is none), its value the text after it (NULL when there is none). A NULL list
+/// or element is NULL. The part is `name` or `value`, and nothing else.
+fn options(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+    if n == 0 {
+        return Ok(datafusion::arrow::array::new_empty_array(&DataType::new_list(DataType::Utf8, true)));
+    }
+    let part = text_arg(&a[1])?.into_iter().next().flatten();
+    let name = match part.as_deref() {
+        Some("name") => true,
+        Some("value") => false,
+        _ => return exec_err!("pondra_options takes 'name' or 'value', not {part:?}"),
+    };
+    let mut out = ListBuilder::new(StringBuilder::new());
+    for i in 0..n {
+        let Some(items) = list_at(&a[0], i).filter(|_| !a[0].is_null(i)) else {
+            out.append(false);
+            continue;
+        };
+        for item in text_arg(&items)? {
+            let part = item.and_then(|s| match s.split_once('=') {
+                Some((key, value)) => {
+                    let text = if name { key } else { value };
+                    Some(text.to_string())
+                }
+                None => name.then(|| s.clone()),
+            });
+            out.values().append_option(part);
+        }
+        out.append(true);
+    }
+    let arr: ArrayRef = Arc::new(out.finish());
+    Ok(arr)
+}
+
+/// `pg_partition_tree(regclass)`: a relation's partition tree, as Postgres answers it, `(relid, parentrelid, isleaf, level)`.
+/// Nothing here is partitioned, so every relation's tree is empty, as Postgres's is for a table that is neither a partition
+/// nor partitioned.
+#[derive(Debug)]
+struct PartitionTree;
+
+impl TableFunctionImpl for PartitionTree {
+    fn call_with_args(&self, _: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("relid", DataType::UInt32, true),
+            Field::new("parentrelid", DataType::UInt32, true),
+            Field::new("isleaf", DataType::Boolean, true),
+            Field::new("level", DataType::Int32, true),
+        ]));
+        let table: Arc<dyn TableProvider> = Arc::new(MemTable::try_new(schema, vec![vec![]])?);
+        Ok(table)
+    }
+}
+
+/// Whether a function of Postgres's set (a JSON set function, or one of the FROM calls `from_calls` writes) is named `n`.
+fn postgres_set(n: &str) -> bool {
+    crate::pg_json_sets::is_set_name(n) || ["generate_series", "unnest", "pg_options_to_table", "pg_partition_tree"].iter().any(|f| f.eq_ignore_ascii_case(n))
+}
+
+/// Rewrites the calls in a statement's FROM that DataFusion would plan under other names, or refuse, into the forms it plans,
+/// in place (before the passes that read bare names and `UNNEST`). Four steps, each for a call of one of Postgres's set
+/// functions, in a FROM item, the LATERAL form too:
+/// 1. `pg_catalog.f(…)` is `f(…)`: DataFusion reads the first name part as the function's, so a schema is refused.
+/// 2. `unnest(…)` with plain arguments is sqlparser's own `UNNEST`: a function named `unnest` is a table function DataFusion
+///    doesn't have, and `UNNEST` is planned as its own, LATERAL when it reads a column (`lateral::functions`).
+/// 3. `pg_partition_tree(x)` takes no argument: its answer is the same for every relation, so nothing reads `x`.
+/// 4. `pg_options_to_table(x)` is an `UNNEST` of `pondra_options(x, 'name')` and `pondra_options(x, 'value')`, its two
+///    columns side by side (named `option_name` and `option_value` unless the alias names its columns).
+///
+/// Another argument count, or `WITH ORDINALITY` where it would be lost, stays as written. Whether anything changed.
+pub(crate) fn from_calls(s: &mut ast::Statement) -> anyhow::Result<bool> {
+    struct FromCalls {
+        changed: bool,
+    }
+    impl ast::VisitorMut for FromCalls {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
+            if let Some(new) = rewritten(f) {
+                *f = new;
+                self.changed = true;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut v = FromCalls { changed: false };
+    let _ = crate::walk::visit_mut(s, &mut v);
+    Ok(v.changed)
+}
+
+/// The FROM item `f` becomes under `from_calls`, when one of its steps applies.
+fn rewritten(f: &ast::TableFactor) -> Option<ast::TableFactor> {
+    let (name, mut args, alias, with_ordinality, function) = match f {
+        ast::TableFactor::Table { name, args: Some(a), alias, with_ordinality, .. } => (name, a.args.clone(), alias.clone(), *with_ordinality, false),
+        ast::TableFactor::Function { name, args, alias, with_ordinality, .. } => (name, args.clone(), alias.clone(), *with_ordinality, true),
+        _ => return None,
+    };
+    // (1. the schema goes, when the name is a Postgres set function's)
+    let short = match name.0.as_slice() {
+        [ast::ObjectNamePart::Identifier(schema), ast::ObjectNamePart::Identifier(last)] if schema.value.eq_ignore_ascii_case("pg_catalog") && postgres_set(&last.value) => Some(last.clone()),
+        _ => None,
+    };
+    let stripped = short.is_some();
+    let name = match short {
+        Some(last) => ast::ObjectName::from(vec![last]),
+        None => name.clone(),
+    };
+    let called = match name.0.as_slice() {
+        [ast::ObjectNamePart::Identifier(one)] => one.value.to_lowercase(),
+        _ => String::new(),
+    };
+    let plain: Option<Vec<ast::Expr>> = args
+        .iter()
+        .map(|arg| match arg {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e.clone()),
+            _ => None,
+        })
+        .collect();
+    // (2. unnest, as the FROM's own UNNEST)
+    if called == "unnest" && (stripped || function) {
+        if let Some(array_exprs) = &plain {
+            return Some(ast::TableFactor::UNNEST { alias, array_exprs: array_exprs.clone(), with_offset: false, with_offset_alias: None, with_ordinality });
+        }
+    }
+    let mut changed = stripped;
+    // (3. the partition tree takes no argument)
+    if called == "pg_partition_tree" && args.len() == 1 {
+        args.clear();
+        changed = true;
+    }
+    // (4. the options as UNNEST of their two parts, side by side)
+    if called == "pg_options_to_table" && !with_ordinality {
+        if let Some([list]) = plain.as_deref() {
+            let option = |part: &str| crate::text::function("pondra_options", vec![list.clone(), ast::Expr::value(ast::Value::SingleQuotedString(part.to_string()))]);
+            let columns = vec![ast::TableAliasColumnDef::from_name("option_name"), ast::TableAliasColumnDef::from_name("option_value")];
+            let alias = match alias {
+                Some(a) if a.columns.is_empty() => ast::TableAlias { columns, ..a },
+                Some(a) => a,
+                None => ast::TableAlias { explicit: true, name: ast::Ident::new("pg_options_to_table"), columns, at: None },
+            };
+            return Some(ast::TableFactor::UNNEST { alias: Some(alias), array_exprs: vec![option("name"), option("value")], with_offset: false, with_offset_alias: None, with_ordinality: false });
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut out = f.clone();
+    match &mut out {
+        ast::TableFactor::Table { name: n, args: Some(a), .. } => {
+            *n = name;
+            a.args = args;
+        }
+        ast::TableFactor::Function { name: n, args: a, .. } => {
+            *n = name;
+            *a = args;
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionConfig;
 
     async fn one(sql: &str) -> String {
         let ctx = SessionContext::new();
@@ -429,5 +599,83 @@ mod tests {
         register(&ctx);
         let refused = async { ctx.sql("SELECT to_date(CAST(NULL AS VARCHAR), 12345)").await?.collect().await };
         assert!(refused.await.is_err());
+    }
+
+    /// The statement after `from_calls`, as text, and whether it changed.
+    fn from_sql(sql: &str) -> (String, bool) {
+        let mut st = crate::parsed::read(sql).unwrap().remove(0);
+        let changed = from_calls(&mut st).unwrap();
+        (st.to_string(), changed)
+    }
+
+    #[test]
+    fn from_calls_writes_the_calls_a_statement_makes() {
+        assert_eq!(from_sql("SELECT * FROM pg_catalog.generate_series(1, 3)"), ("SELECT * FROM generate_series(1, 3)".to_string(), true));
+        assert_eq!(from_sql("SELECT * FROM pg_catalog.pg_class"), ("SELECT * FROM pg_catalog.pg_class".to_string(), false));
+        assert_eq!(from_sql("SELECT * FROM pg_catalog.files()"), ("SELECT * FROM pg_catalog.files()".to_string(), false));
+        let (s, changed) = from_sql("SELECT * FROM pg_catalog.unnest(ARRAY[1, 2]) AS u(x)");
+        assert!(changed && s.contains("FROM UNNEST(ARRAY[1, 2]) AS u (x)"), "{s}");
+        let (s, changed) = from_sql("SELECT * FROM pg_options_to_table(ARRAY['a=1']) AS o");
+        assert!(changed && s.contains("FROM UNNEST(pondra_options(ARRAY['a=1'], 'name'), pondra_options(ARRAY['a=1'], 'value')) AS o (option_name, option_value)"), "{s}");
+        assert_eq!(from_sql("SELECT * FROM pg_catalog.pg_partition_tree(c.oid) AS t"), ("SELECT * FROM pg_partition_tree() AS t".to_string(), true));
+        let (s, changed) = from_sql("SELECT * FROM t LEFT JOIN LATERAL pg_catalog.pg_options_to_table(t.opts) AS o ON true");
+        assert!(changed && s.contains("LEFT JOIN UNNEST(pondra_options(t.opts, 'name'), pondra_options(t.opts, 'value')) AS o (option_name, option_value) ON true"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn partition_tree_has_no_rows_and_its_columns() {
+        assert!(one("SELECT count(*) AS n FROM pg_partition_tree()").await.contains("| 0 |"));
+        let ctx = SessionContext::new();
+        register(&ctx);
+        let df = ctx.sql("SELECT * FROM pg_partition_tree()").await.unwrap();
+        let names: Vec<&str> = df.schema().fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, vec!["relid", "parentrelid", "isleaf", "level"]);
+    }
+
+    #[tokio::test]
+    async fn options_split_each_element_at_its_first_equals() {
+        let names = one("SELECT pondra_options(make_array('fillfactor=70', 'a=b=c', 'noeq'), 'name') AS n").await;
+        assert!(names.contains("[fillfactor, a, noeq]"), "{names}");
+        // (the value of 'noeq' is NULL: the third element of the list is NULL)
+        let values = one("SELECT pondra_options(make_array('fillfactor=70', 'a=b=c', 'noeq'), 'value')[3] IS NULL AS z, pondra_options(make_array('fillfactor=70', 'a=b=c', 'noeq'), 'value')[2] AS v").await;
+        assert!(values.contains("| true | b=c |"), "{values}");
+        let pairs = one("SELECT count(*) AS n FROM unnest(pondra_options(make_array('fillfactor=70', 'noeq'), 'name'), pondra_options(make_array('fillfactor=70', 'noeq'), 'value')) AS o(option_name, option_value)").await;
+        assert!(pairs.contains("| 2 |"), "{pairs}");
+        let null = one("SELECT pondra_options(CAST(NULL AS TEXT[]), 'name') AS n").await;
+        assert!(null.contains("|   |"), "{null}");
+    }
+
+    #[tokio::test]
+    async fn the_options_lateral_form_answers_through_the_lateral_rule() {
+        // (the client's form: a set function of a column, LEFT JOINed LATERAL; if DataFusion or `lateral::functions` refuses
+        // it, that refusal is the answer to report, not a case to work around here)
+        let state = SessionStateBuilder::new()
+            .with_config(crate::optimize::config(SessionConfig::new()))
+            .with_default_features()
+            .with_analyzer_rules(crate::optimize::analyzer_rules())
+            .with_optimizer_rules(crate::optimize::rules())
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        register(&ctx);
+        let ft = ctx.sql("SELECT * FROM (VALUES (CAST(1 AS INT), make_array('fillfactor=70', 'noeq')), (CAST(2 AS INT), CAST(NULL AS TEXT[]))) AS ft(id, opts)").await.unwrap();
+        ctx.register_table("ft", ft.into_view()).unwrap();
+        let sql = "SELECT ft.id, o.option_name, o.option_value FROM ft LEFT JOIN LATERAL pg_catalog.pg_options_to_table(ft.opts) AS o ON true ORDER BY ft.id, o.option_name";
+        let mut st = crate::parsed::read(sql).unwrap().remove(0);
+        from_calls(&mut st).unwrap();
+        crate::lateral::functions(&mut st).unwrap();
+        let text = st.to_string();
+        let batches = ctx.sql(&text).await.unwrap().collect().await.unwrap();
+        let mut rows = vec![];
+        for b in &batches {
+            for r in 0..b.num_rows() {
+                let cells: Vec<String> = b
+                    .columns()
+                    .iter()
+                    .map(|c| if c.is_null(r) { "NULL".to_string() } else { datafusion::arrow::util::display::array_value_to_string(c, r).unwrap_or_default() })
+                    .collect();
+                rows.push(cells.join(","));
+            }
+        }
+        assert_eq!(rows, vec!["1,fillfactor,70", "1,noeq,NULL", "2,NULL,NULL"], "{text}");
     }
 }
