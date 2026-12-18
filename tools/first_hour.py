@@ -4,15 +4,18 @@
   python3 tools/first_hour.py --form server (--wheel PATH | --bin PATH) [--rows 100000] [--port 20900] [--json OUT] [--keep]
   python3 tools/first_hour.py --form inprocess (--wheel PATH | --lib PATH) [--rows 100000] [--json OUT] [--keep]
   python3 tools/first_hour.py --form memory (--wheel PATH | --lib PATH) [--rows 100000] [--json OUT] [--keep]
+  python3 tools/first_hour.py --form cluster (--wheel PATH | --bin PATH) [--rows 100000] [--port 20900] [--json OUT] [--keep]
 
   --form    server: one `pondra serve` over HTTP and the Kafka door; inprocess: a program's `pondra.connect(<folder>)`;
-            memory: a program's `pondra.connect()`, a lake in memory
+            memory: a program's `pondra.connect()`, a lake in memory; cluster: three `pondra serve` nodes on one lake,
+            each query spread over them
   --wheel   install into a fresh venv (python -m venv, then pip install the wheel); the step is timed
-  --bin     (server) a binary already built: no install (the install step reports ms null)
+  --bin     (server, cluster) a binary already built: no install (the install step reports ms null)
   --lib     (inprocess, memory) the library (libpondra.so) already built: no install; the program runs with this
             checkout's python/ first on its path and PONDRA_LIBRARY=PATH (the install step reports ms null)
   --rows    rows of orders.csv (at least 30; the same every run: seeded)
-  --port    (server) the node's HTTP port; its Kafka door is port + 1
+  --port    (server) the node's HTTP port; its Kafka door is port + 1. (cluster) the nodes' HTTP ports are port,
+            port + 2 and port + 4, each one's Kafka door the port above it (20900-20905 by default)
   --json    write the steps, the measures and the lab's stated setup as one JSON object
   --keep    keep the temp folders (the venv, the lake) instead of removing them
 
@@ -42,6 +45,19 @@ install is the parent's, as the server's is. What differs from the server's step
   keep its history   1,000 rows by one INSERT ... SELECT over VALUES; the same scd = 2 view; two UPDATEs of id 1 (rome,
                      then oslo), each waiting for its version before the next
   stop               inprocess: the lake folder's bytes are left on disk; memory: the work folder holds no lake folder
+
+The cluster form runs three `pondra serve` nodes on ONE lake folder (ports port, port + 2, port + 4; each Kafka door
+one above) and does the server form's steps, each step asking or writing on a node it chooses:
+  start              every node answers GET /stats 200, exactly one leads and the others follow it (the note names the leader's port)
+  load a file        PUT and CREATE TABLE on the leader; the count read on a follower
+  query              read on a follower (the other follower than the load's, which is said in the note)
+  a live view        CREATE MATERIALIZED VIEW and the INSERT on a follower (passed to the leader); the view row read on the other follower
+  a dashboard        the SQL file PUT on the leader, read back from a follower and run there (from the leader if a follower does not serve /files: the note says so)
+  follow a Postgres  CREATE TABLE on the leader; the events through a producer bootstrapped with the three Kafka doors;
+    table            the first row and the final table read on a follower (the same events and checks as the server's)
+  keep its history   the view made on the leader; the versions read on a follower, through the same producer
+  stop               the two followers, then the leader: SIGTERM, each waited 30 s, else SIGKILL (the note says how each exited)
+The sampler counts all three nodes as this script's descendants (processes 3, pondra 3 in the summary).
 
 From the start step on (the install's own processes left out), a sampler thread (every 100 ms) watches the script's
 descendant processes: the most at once, how many are pondra, the most their VmRSS sums to. At the end the lake's bytes (and the venv's) are counted.
@@ -314,6 +330,87 @@ def check_history(ask, initial):
     return seen
 
 
+def dbz(op, before, after):
+    """A Debezium-shaped change event's value (plain JSON, no SASL: the Kafka door's)."""
+    return json.dumps({"schema": {}, "payload": {"op": op, "before": before, "after": after, "source": {}}})
+
+
+def follow_table(a, producer, do, ask):
+    """The follow-a-Postgres-table step, shared by the server and cluster forms: CREATE TABLE customers through `do`;
+    a snapshot of 1,000 rows (op r) on topic customers through `producer`; the first row `ask` sees is the headline;
+    then 100 new ids, 80 city changes and 20 deletes with their tombstones; the table equals the events.
+    Returns (first_ms from a.t0, model: the events' end state by id, expect: its row count)."""
+    do("CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, city VARCHAR)")
+    model = {}
+    for i in range(1, 1001):  # the snapshot
+        model[i] = {"id": i, "name": f"n{i}", "city": CITIES[i % 4]}
+        producer.produce("customers", key=json.dumps({"id": i}), value=dbz("r", None, model[i]))
+    if producer.flush(60):
+        raise RuntimeError("the Kafka door did not take the snapshot within 60 s")
+    count = lambda: int(ask("SELECT count(*) AS n FROM customers")[0]["n"])
+    wait_for(lambda: count() > 0, 60, "the first followed row")  # (the headline: before the changes are sent)
+    first_ms = round((time.monotonic() - a.t0) * 1000)
+    for i in range(1001, 1101):  # 100 new ids
+        model[i] = {"id": i, "name": f"n{i}", "city": CITIES[i % 4]}
+        producer.produce("customers", key=json.dumps({"id": i}), value=dbz("c", None, model[i]))
+    for i in range(1, 81):  # 80 city changes
+        before = model[i]
+        model[i] = {"id": i, "name": before["name"], "city": CITIES[(i + 1) % 4]}
+        producer.produce("customers", key=json.dumps({"id": i}), value=dbz("u", before, model[i]))
+    for i in range(901, 921):  # 20 deletes, each with its tombstone
+        before = model.pop(i)
+        producer.produce("customers", key=json.dumps({"id": i}), value=dbz("d", before, None))
+        producer.produce("customers", key=json.dumps({"id": i}), value=None)
+    if producer.flush(60):
+        raise RuntimeError("the Kafka door did not take every event within 60 s")
+    expect = len(model)
+    wait_for(lambda: count() == expect, 60, f"{expect} rows")
+    got = ask("SELECT id, name, city FROM customers ORDER BY id")
+    want = [model[i] for i in sorted(model)]
+    if got != want:
+        bad = next((g, w) for g, w in zip(got, want) if g != w) if len(got) == len(want) else None
+        raise RuntimeError(f"the table ({len(got)} rows) differs from the events ({len(want)}): {bad}")
+    return first_ms, model, expect
+
+
+def key_history(producer, do, ask, model):
+    """The keep-its-per-key-history step, shared by the server and cluster forms: a view (SCD 2, tracking city) made
+    through `do`; id 1 moved twice through `producer`, each move seen as a version (read through `ask`) before the
+    next is sent. Returns the versions as (city, current) pairs, the last one current."""
+    do("CREATE MATERIALIZED VIEW customer_history (PRIMARY KEY (id)) WITH (scd = 2, track = (city)) "
+       "AS SELECT id, name, city FROM customers")
+    initial = model[1]["city"]
+    prev = model[1]
+    for versions, city in ((2, "rome"), (3, "oslo")):
+        after = {"id": 1, "name": prev["name"], "city": city}
+        producer.produce("customers", key=json.dumps({"id": 1}), value=dbz("u", prev, after))
+        if producer.flush(30):
+            raise RuntimeError("the Kafka door did not take a move within 30 s")
+        # (each move seen as a version before the next is sent: two in one commit would be one version)
+        wait_versions(ask, versions)
+        prev = after
+    return check_history(ask, initial)
+
+
+def leader_port(ports):
+    """The port of the one node leading, when every node answers GET /stats 200, exactly one says role leader, and
+    every node names the same leader (resilience_check's one_leader rule); else None."""
+    stats = []
+    for port in ports:
+        status, body = http(port, "GET", "/stats", timeout=2)
+        if status != 200:
+            return None
+        try:
+            stats.append((port, json.loads(body)))
+        except ValueError:
+            return None
+    leads = [port for port, x in stats if x.get("role") == "leader"]
+    if len(leads) != 1:
+        return None
+    named = {x.get("leader") for _, x in stats}
+    return leads[0] if len(named) == 1 else None
+
+
 def make_venv(a):
     """A fresh venv with the wheel pip-installed into it (timed by the caller's install step)."""
     venv = os.path.join(a.work, "venv")
@@ -393,58 +490,13 @@ def server(a):
             s.note = f"a SQL file saved, read back and run as its Chart tab runs it: {len(rows)} rows, one a day"
 
         with Step("follow a Postgres table", a, steps) as s:
-            sql(a.port, "CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, city VARCHAR)")
             producer = ck.Producer({"bootstrap.servers": f"127.0.0.1:{a.port + 1}", "log_level": 0})  # no client log lines
-
-            def dbz(op, before, after):
-                return json.dumps({"schema": {}, "payload": {"op": op, "before": before, "after": after, "source": {}}})
-
-            model = {}
-            for i in range(1, 1001):  # the snapshot
-                model[i] = {"id": i, "name": f"n{i}", "city": CITIES[i % 4]}
-                producer.produce("customers", key=json.dumps({"id": i}), value=dbz("r", None, model[i]))
-            if producer.flush(60):
-                raise RuntimeError("the Kafka door did not take the snapshot within 60 s")
-            count = lambda: int(sql(a.port, "SELECT count(*) AS n FROM customers")[0]["n"])
-            wait_for(lambda: count() > 0, 60, "the first followed row")  # (the headline: before the changes are sent)
-            first_ms = round((time.monotonic() - a.t0) * 1000)
-            for i in range(1001, 1101):  # 100 new ids
-                model[i] = {"id": i, "name": f"n{i}", "city": CITIES[i % 4]}
-                producer.produce("customers", key=json.dumps({"id": i}), value=dbz("c", None, model[i]))
-            for i in range(1, 81):  # 80 city changes
-                before = model[i]
-                model[i] = {"id": i, "name": before["name"], "city": CITIES[(i + 1) % 4]}
-                producer.produce("customers", key=json.dumps({"id": i}), value=dbz("u", before, model[i]))
-            for i in range(901, 921):  # 20 deletes, each with its tombstone
-                before = model.pop(i)
-                producer.produce("customers", key=json.dumps({"id": i}), value=dbz("d", before, None))
-                producer.produce("customers", key=json.dumps({"id": i}), value=None)
-            if producer.flush(60):
-                raise RuntimeError("the Kafka door did not take every event within 60 s")
-            expect = len(model)
-            wait_for(lambda: count() == expect, 60, f"{expect} rows")
-            got = sql(a.port, "SELECT id, name, city FROM customers ORDER BY id")
-            want = [model[i] for i in sorted(model)]
-            if got != want:
-                bad = next((g, w) for g, w in zip(got, want) if g != w) if len(got) == len(want) else None
-                raise RuntimeError(f"the table ({len(got)} rows) differs from the events ({len(want)}): {bad}")
+            first_ms, model, expect = follow_table(a, producer, do, ask)
             s.note = (f"first followed row at {first_ms} ms; {expect} rows equal the events "
                       f"(1000 snapshot, 100 new, 80 moved, 20 deleted)")
 
         with Step("keep its per-key history", a, steps) as s:
-            do("CREATE MATERIALIZED VIEW customer_history (PRIMARY KEY (id)) WITH (scd = 2, track = (city)) "
-               "AS SELECT id, name, city FROM customers")
-            initial = model[1]["city"]
-            prev = model[1]
-            for versions, city in ((2, "rome"), (3, "oslo")):
-                after = {"id": 1, "name": prev["name"], "city": city}
-                producer.produce("customers", key=json.dumps({"id": 1}), value=dbz("u", prev, after))
-                if producer.flush(30):
-                    raise RuntimeError("the Kafka door did not take a move within 30 s")
-                # (each move seen as a version before the next is sent: two in one commit would be one version)
-                wait_versions(ask, versions)
-                prev = after
-            seen = check_history(ask, initial)
+            seen = key_history(producer, do, ask, model)
             s.note = f"id 1: {', '.join(c for c, _ in seen)}; only the last current"
 
         with Step("stop", a, steps) as s:
@@ -461,6 +513,147 @@ def server(a):
             node.wait()
         if errf is not None and not errf.closed:
             errf.close()
+    return {"steps": steps, "first_answer_ms": first_answer_ms, "first_followed_row_ms": first_ms, "binary": binary,
+            "lake": lake, "venv": venv, "given": "--bin"}
+
+
+def patient(port, secs=10):
+    """`ask` on a follower: a statement it refuses because it hasn't caught up yet (a table or view the leader made
+    a moment ago) is asked again for up to `secs`; then the refusal stands."""
+    def ask(text):
+        deadline = time.monotonic() + secs
+        while True:
+            try:
+                return sql(port, text)
+            except RuntimeError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+    return ask
+
+
+def caught_up(ask, rows, port):
+    """Waits until `ask` (a follower's) counts `rows` rows of orders: what the leader committed has reached it. Returns
+    the ms it waited."""
+    t = time.monotonic()
+    wait_for(lambda: int(ask("SELECT count(*) AS n FROM orders")[0]["n"]) == rows, 30, f"{rows} rows of orders on {port}")
+    return round((time.monotonic() - t) * 1000)
+
+
+def cluster(a):
+    """The cluster form: three `pondra serve` nodes on one lake folder, each query spread over them. The leader is
+    found first; writes go to the leader (a follower passes its own on), reads go to followers. Returns the steps and
+    the headline, as the server's does."""
+    import confluent_kafka as ck
+
+    steps, nodes, errs = [], [], []
+    binary = venv = None
+    first_ms = first_answer_ms = None
+    lake = os.path.join(a.work, "lake")
+    ports = [a.port + 2 * i for i in range(3)]
+    doors = [port + 1 for port in ports]
+    try:
+        with Step("install", a, steps, timed=bool(a.wheel)) as s:
+            if a.wheel:
+                venv = make_venv(a)
+                binary = os.path.join(venv, "bin", "pondra")
+                if not os.path.isfile(binary):
+                    raise RuntimeError("the wheel put no bin/pondra in the venv")
+                s.note = f"venv and pip install {os.path.basename(a.wheel)}"
+            else:
+                if not os.path.isfile(a.bin):
+                    raise RuntimeError(f"no file at {a.bin}")
+                binary = a.bin
+                s.note = "given --bin: no install"
+
+        a.sampler.measuring = True
+        with Step("start", a, steps) as s:
+            for port in ports + doors:
+                if not port_free(port):
+                    raise RuntimeError(f"port {port} is already in use")
+            os.makedirs(lake)
+            for i, port in enumerate(ports):
+                errs.append(os.path.join(a.work, f"node-{i}.err"))
+                with open(errs[-1], "w") as err:
+                    nodes.append(subprocess.Popen([binary, "serve", "--dir", lake, "--addr", f"127.0.0.1:{port}",
+                                                   f"--kafka=127.0.0.1:{port + 1}"],
+                                                  stdout=subprocess.DEVNULL, stderr=err))
+
+            def ready():
+                for i, nd in enumerate(nodes):
+                    if nd.poll() is not None:
+                        raise RuntimeError(f"node {i} (port {ports[i]}) exited ({nd.returncode}): {tail(errs[i])}")
+                return leader_port(ports)
+
+            leader = wait_for(ready, 60, "one leader that every node follows")
+            s.note = f"3 nodes on one lake; {leader} leads"
+        first_answer_ms = steps[-1]["ms"]  # (the end of the start step)
+        procs = dict(zip(ports, nodes))
+        followers = [port for port in ports if port != leader]
+        f1, f2 = followers
+        to_leader = lambda text: sql(leader, text)
+        on_f1, on_f2 = patient(f1), patient(f2)
+
+        with Step("load a file", a, steps) as s:
+            data, sums = make_orders(a.rows)
+            put_file(leader, "orders.csv", data)
+            to_leader("CREATE TABLE orders AS SELECT * FROM read_csv('orders.csv', header => true)")
+            waited = caught_up(on_f1, a.rows, f1)
+            n = check_loaded(on_f1, a.rows)
+            s.note = (f"{n} rows from orders.csv ({len(data) // 1024} KB): PUT and CREATE on {leader}, counted on {f1} "
+                      f"({waited} ms after the CREATE's answer)")
+
+        with Step("query", a, steps) as s:
+            caught_up(on_f2, a.rows, f2)
+            groups, total = check_query(on_f2, sums, a.rows)
+            s.note = f"{groups} groups on {f2}; counts sum to {total}; sums equal the script's to the cent"
+
+        with Step("a live view", a, steps) as s:
+            lag = check_live_view(on_f1, on_f2, a.rows)
+            s.note = f"view and INSERT sent to {f1} (passed to {leader}); its row read on {f2} {lag} ms after the INSERT's answer"
+
+        with Step("a dashboard", a, steps) as s:
+            put_file(leader, "first-hour.sql", b"SELECT day, s FROM daily ORDER BY day\n")
+            status, body = http(f2, "GET", "/files/first-hour.sql")
+            served = f2
+            if status != 200:  # (a follower that does not serve /files: the leader's copy is read)
+                served = leader
+                status, body = http(leader, "GET", "/files/first-hour.sql")
+            if status != 200:
+                raise RuntimeError(f"GET /files/first-hour.sql answered {status}")
+            rows = check_dashboard(on_f2, body)
+            s.note = (f"the SQL file put on {leader}, read back from {served} and run on {f2}: {len(rows)} rows, one a day"
+                      + ("" if served == f2 else f" ({f2} does not serve /files)"))
+
+        with Step("follow a Postgres table", a, steps) as s:
+            producer = ck.Producer({"bootstrap.servers": ",".join(f"127.0.0.1:{d}" for d in doors),
+                                    "log_level": 0})  # no client log lines
+            first_ms, model, expect = follow_table(a, producer, to_leader, on_f1)
+            s.note = (f"CREATE on {leader}; first followed row on {f1} at {first_ms} ms; {expect} rows equal the events "
+                      f"(1000 snapshot, 100 new, 80 moved, 20 deleted)")
+
+        with Step("keep its per-key history", a, steps) as s:
+            seen = key_history(producer, to_leader, on_f2, model)
+            s.note = f"view on {leader}, versions read on {f2}; id 1: {', '.join(c for c, _ in seen)}; only the last current"
+
+        with Step("stop", a, steps) as s:
+            notes = []
+            for port in followers + [leader]:  # the two followers, then the leader
+                nd = procs[port]
+                nd.terminate()
+                try:
+                    how = f"exited {nd.wait(30)} on SIGTERM"
+                except subprocess.TimeoutExpired:
+                    nd.kill()
+                    nd.wait()
+                    how = "no exit 30 s after SIGTERM: SIGKILL"
+                notes.append(f"{port}{' (leader)' if port == leader else ''} {how}")
+            s.note = "; ".join(notes)
+    finally:
+        for nd in nodes:
+            if nd.poll() is None:
+                nd.kill()
+                nd.wait()
     return {"steps": steps, "first_answer_ms": first_answer_ms, "first_followed_row_ms": first_ms, "binary": binary,
             "lake": lake, "venv": venv, "given": "--bin"}
 
@@ -616,7 +809,7 @@ def python_form(a):
             "binary": binary, "lake": result["lake"], "venv": venv, "given": "--lib"}
 
 
-FORMS = {"server": server, "inprocess": python_form, "memory": python_form}
+FORMS = {"server": server, "cluster": cluster, "inprocess": python_form, "memory": python_form}
 
 
 def summary(res, m):
@@ -643,13 +836,14 @@ def summary(res, m):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="A new user's first hour with Pondra, scripted and timed.")
-    ap.add_argument("--form", choices=sorted(FORMS), help="server, inprocess or memory (required)")
+    ap.add_argument("--form", choices=sorted(FORMS), help="server, cluster, inprocess or memory (required)")
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--wheel", help="install this wheel into a fresh venv (timed)")
-    src.add_argument("--bin", help="run this pondra binary (no install; the server form only)")
+    src.add_argument("--bin", help="run this pondra binary (no install; the server and cluster forms only)")
     src.add_argument("--lib", help="run with this built libpondra.so (no install; the inprocess and memory forms only)")
     ap.add_argument("--rows", type=int, default=100000, help="rows of orders.csv (default 100000, at least 30)")
-    ap.add_argument("--port", type=int, default=20900, help="the node's HTTP port; the Kafka door is port + 1")
+    ap.add_argument("--port", type=int, default=20900,
+                    help="the node's HTTP port; the Kafka door is port + 1 (cluster: nodes at port, port + 2, port + 4)")
     ap.add_argument("--json", metavar="OUT", help="write the result as one JSON object")
     ap.add_argument("--keep", action="store_true", help="keep the temp folders")
     ap.add_argument("--child", choices=PY_FORMS, help=argparse.SUPPRESS)  # (the Python forms' child: internal)
@@ -660,13 +854,13 @@ def main(argv=None):
         a.form = a.child
         return child_main(a)
     if not a.form:
-        ap.error("--form is required (server, inprocess or memory)")
+        ap.error("--form is required (server, cluster, inprocess or memory)")
     if not (a.wheel or a.bin or a.lib):
-        ap.error("give --wheel, or --bin (server) or --lib (inprocess, memory)")
-    if a.form == "server" and a.lib:
-        ap.error("--lib is for the Python forms (inprocess, memory); --form server takes --wheel or --bin")
-    if a.form != "server" and a.bin:
-        ap.error(f"--bin is the server form's; --form {a.form} takes --wheel or --lib")
+        ap.error("give --wheel, or --bin (server, cluster) or --lib (inprocess, memory)")
+    if a.form in ("server", "cluster") and a.lib:
+        ap.error(f"--lib is for the Python forms (inprocess, memory); --form {a.form} takes --wheel or --bin")
+    if a.form not in ("server", "cluster") and a.bin:
+        ap.error(f"--bin is the server and cluster forms'; --form {a.form} takes --wheel or --lib")
     if a.rows < 30:
         ap.error("--rows must be at least 30 (the view's days)")
     a.bin = os.path.abspath(a.bin) if a.bin else None
