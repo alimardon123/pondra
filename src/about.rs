@@ -831,7 +831,7 @@ fn measure_keys(c: &Change, name: &str, column: &str, measure: bool) -> Result<(
 async fn lists_kept(lake: &Lake) -> Result<()> {
     let format = crate::format::of(&lake.cat).await?.format;
     if format < crate::format::LISTS {
-        return Err(crate::codes::coded("0A000", format!("what a table means is kept from lake format {}, and this lake is format {format}: it rises once every node runs this release", crate::format::LISTS)));
+        return Err(crate::codes::coded("0A000", format!("what a table means is kept from lake format {}, and this lake is format {format}: run this release on every node, and it rises", crate::format::LISTS)));
     }
     Ok(())
 }

@@ -507,7 +507,7 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     let reads = call.args.iter().any(reads_column);
     let Some(set) = set.filter(|_| call.ordinality || reads) else {
         if call.ordinality {
-            return Err(crate::codes::coded("0A000", format!("WITH ORDINALITY over {}(…) is not supported yet", call.name)));
+            return Err(crate::codes::coded("0A000", format!("WITH ORDINALITY over {}(…) is not supported yet: write the function's rows in a subquery, and number them with ROW_NUMBER() OVER ()", call.name)));
         }
         return Ok(None);
     };

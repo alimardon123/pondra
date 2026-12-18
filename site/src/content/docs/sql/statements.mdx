@@ -1432,14 +1432,14 @@ follow this table, as the node lists them.
 | a change to a table a window, session, join or min/max view follows | refused, with the view's name, because such a view cannot take a row back |
 | a `FOREIGN KEY` or `REFERENCES` without `NOT ENFORCED` | refused: a reference is checked by the child's writes (`NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]`), never enforced on its parent |
 | `UNIQUE NULLS NOT DISTINCT` | a parser error: `Expected: ',' or ')' after column definition, found: NULLS` |
-| `DEFERRABLE` | refused: `DEFERRABLE: a constraint is checked at each statement` |
+| `DEFERRABLE` | refused: `DEFERRABLE: a constraint is checked at each statement; leave it out, as it is by default` |
 | `ALTER TABLE … ADD PRIMARY KEY` | refused: `a table's key is made with it (CREATE TABLE … PRIMARY KEY)`; `PRIMARY KEY (…) NOT ENFORCED` adds it as a fact |
 | `POST /append`, `COPY … FROM STDIN`, Kafka, Flight or another engine's commit into a table with a `UNIQUE` | refused, by name: only SQL's writes are checked on the leader |
 | `CREATE UNIQUE INDEX` on an expression, or with `WHERE` or `INCLUDE`; `CREATE INDEX … USING hnsw \| ivfflat \| bm25` | refused by name ([Indexes](#indexes): a unique index on columns is a `UNIQUE` constraint; any other index is kept, nothing is built) |
 | `SAVEPOINT` or `RELEASE` outside a transaction | refused (`25P01`): `SAVEPOINT can only be used in transaction blocks` |
 | `ROLLBACK TO` an unknown savepoint | refused (`3B001`) and the transaction fails until its `ROLLBACK` |
 | `SERIALIZABLE`, in `BEGIN`, `SET TRANSACTION` or a session's default | refused (`0A000`): REPEATABLE READ is snapshot isolation, which allows write skew |
-| `SKIP LOCKED` | refused (`0A000`): a locked row is waited for, or refused at once with `NOWAIT` (`55P03`) |
+| `SKIP LOCKED` | refused (`0A000`): a locked row is waited for, or write `NOWAIT`, which refuses it at once (`55P03`) |
 | `CREATE`, `ALTER`, `DROP` inside `BEGIN` … `COMMIT` on a table the transaction has written, or under `REPEATABLE READ` | refused (`0A000`): `COMMIT` first, or run it before `BEGIN`. A plain `CREATE TABLE` is the transaction's until `COMMIT`, as in Postgres; other DDL runs at once, as its own commit, with a notice, and `ROLLBACK` doesn't undo it |
 | `ON CONFLICT ON CONSTRAINT name` | refused: `name the columns instead, ON CONFLICT (id) …` |
 | `INSERT OR ABORT` | refused: `Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …` |
@@ -1525,7 +1525,7 @@ stands in a script. The node lists them with what it takes in
 | `EXPLAIN PIPELINE` | `EXPLAIN PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `EXPLAIN USING TEXT SELECT 1` | `EXPLAIN USING TEXT is Snowflake's: write EXPLAIN query, or EXPLAIN FORMAT pgjson query for JSON` (`0A000`) |
 | `EXPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
-| `GRANT EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
+| `GRANT EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
 | `GRANT SELECT ON PIPELINE nightly TO analyst` | `GRANT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `IMPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
 | `LISTEN` | `LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
@@ -1533,7 +1533,7 @@ stands in a script. The node lists them with what it takes in
 | `PRAGMA table_info('orders')` | `PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders` (`0A000`) |
 | `PREPARE by_status FROM 'SELECT id FROM orders WHERE status = ?'` | `PREPARE … FROM is MySQL's: write PREPARE by_status AS statement, with $1, $2 … for its ? marks` (`0A000`) |
 | `REPLACE INTO orders (id, note) VALUES (1, 'refund')` | `REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
-| `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
+| `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
 | `REVOKE SELECT ON DASHBOARD sales FROM analyst` | `REVOKE ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `SET @min_amount = 50` | `SET @min_amount is MySQL's for a variable: here a variable is $min_amount = …, and $min_amount reads it` (`0A000`) |
 | `SHOW CREATE DASHBOARD` | `SHOW CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |

@@ -175,6 +175,28 @@ fn taken_in(_: &Registry, _: &str) -> usize { 0 }
 #[cfg(all(test, feature = "lake"))]
 mod tests {
     use super::*;
+
+    /// The phrases a refusal's fix names (`names_a_fix`), lower-cased: a verb of what to write, use or run instead, or a timing
+    /// that says when the refused thing comes.
+    const FIX_WORDS: &[&str] = &[
+        "write", "use", "run", "turn on", "set", "give", "name", "join", "read", "call", "add", "grant", "drop", "create", "alter", "install",
+        "load", "copy", "declare", "cast", "move", "narrow", "leave", "keep", "open", "attach", "split", "send", "put", "define", "filter",
+        "group", "order", "select", "change", "make", "start", "list", "try", "instead", "until then", "comes in", "comes after", "coming in",
+        "planned for",
+    ];
+
+    /// Whether a refusal's `text` names its fix (step 12's gate): one of `FIX_WORDS` as whole words, in any case, or no text at all.
+    fn names_a_fix(text: &str) -> bool {
+        if text.trim().is_empty() {
+            return true;
+        }
+        let words: Vec<String> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+        FIX_WORDS.iter().any(|fix| {
+            let fix: Vec<&str> = fix.split(' ').collect();
+            words.windows(fix.len()).any(|w| w.iter().zip(&fix).all(|(a, b)| a.as_str() == *b))
+        })
+    }
+
     use crate::registry::BuiltIn;
     use crate::statements::{Parsed, Read, Right, Run, Statement, Statements};
 
@@ -273,5 +295,63 @@ mod tests {
         static TWICE: BuiltIn = BuiltIn { name: "twice", requires: &[], register: |r| r.section_mut::<Refusals>().add(&AGAIN) };
         static LATER: BuiltIn = BuiltIn { name: "later", requires: &[], register: |r| r.section_mut::<Refusals>().add(&PLANS) };
         Registry::build(&[&LATER, &TWICE]);
+    }
+
+    /// Every refusal names its fix: each entry's words (`all`) and each refused name (`names`) passes `names_a_fix`, and the
+    /// failure lists each one that doesn't, with its words.
+    #[test]
+    fn every_refusal_names_its_fix() {
+        let refusals = crate::registry::get().section::<Refusals>();
+        let mut bad: Vec<String> = refusals
+            .all()
+            .iter()
+            .map(|e| (e.words.join(" "), e.said()))
+            .chain(refusals.names().iter().map(|n| (n.name.to_string(), n.said())))
+            .filter(|(_, said)| !names_a_fix(said))
+            .map(|(what, said)| format!("{what}: {said}"))
+            .collect();
+        bad.sort();
+        assert!(bad.is_empty(), "refusals that name no fix:\n{}", bad.join("\n"));
+    }
+
+    /// Every refusal the code writes with SQLSTATE 0A000 (`coded("0A000", "…")` or `coded("0A000", format!("…"`) names its fix,
+    /// in every source file but Spark SQL's (`sparksql.rs`: Spark's own words), and but a refusal whose line says it is in
+    /// Postgres's own words (the Postgres door answers them exactly, and a client may match them). A text that is only
+    /// placeholders and punctuation, or ends in `{why}`, `{e:#}`, `{hint}`, `{first}` or `{what}`, passes its caller's words
+    /// through, and is skipped.
+    #[test]
+    fn the_codes_refusals_name_their_fix() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("a source folder") {
+                let path = entry.expect("a folder entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let site = regex::Regex::new(r#"coded\(\s*"0A000",\s*(?:format!\(\s*)?"((?:[^"\\]|\\.)*)""#).expect("a valid pattern");
+        let placeholder = regex::Regex::new(r"\{[^{}]*\}").expect("a valid pattern");
+        let mut bad = Vec::new();
+        for file in files.iter().filter(|f| f.file_name().is_some_and(|n| n != "sparksql.rs")) {
+            let src = std::fs::read_to_string(file).expect("a source file");
+            for cap in site.captures_iter(&src) {
+                let text = &cap[1];
+                let words = placeholder.replace_all(text, "");
+                // (one ending in a caller's own words, or in `IN_THE_STANDARD_BUILD`'s "use the standard pondra program")
+                let rest = src[cap.get(0).expect("the match").end()..].lines().next().unwrap_or("");
+                let standard = text.ends_with("{}") && rest.contains("IN_THE_STANDARD_BUILD");
+                if !words.chars().any(char::is_alphanumeric) || standard || rest.contains("Postgres's own words") || ["{why}", "{e:#}", "{hint}", "{first}", "{what}"].iter().any(|end| text.ends_with(end)) {
+                    continue;
+                }
+                if !names_a_fix(text) {
+                    bad.push(format!("{}: {text}", file.display()));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "refusals that name no fix:\n{}", bad.join("\n"));
     }
 }

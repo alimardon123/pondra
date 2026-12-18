@@ -402,7 +402,7 @@ fn inet_text(raw: &[u8]) -> anyhow::Result<String> {
         return Err(crate::codes::coded("22P03", "invalid bits in external \"inet\" value"));
     }
     if *cidr != 0 {
-        return Err(crate::codes::coded("0A000", format!("{ip}/{bits}: an INET holds one address, a host: a network comes with CIDR, later")));
+        return Err(crate::codes::coded("0A000", format!("{ip}/{bits}: an INET holds one address, a host: write the host alone, as {ip}; a network comes with CIDR, later")));
     }
     Ok(if *bits == host { ip.to_string() } else { format!("{ip}/{bits}") })
 }

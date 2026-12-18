@@ -193,7 +193,7 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `EXPLAIN PIPELINE` | `EXPLAIN PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `EXPLAIN USING TEXT SELECT 1` | `EXPLAIN USING TEXT is Snowflake's: write EXPLAIN query, or EXPLAIN FORMAT pgjson query for JSON` (`0A000`) |
 | `EXPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
-| `GRANT EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
+| `GRANT EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
 | `GRANT SELECT ON PIPELINE nightly TO analyst` | `GRANT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `IMPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
 | `LISTEN` | `LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
@@ -201,7 +201,7 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `PRAGMA table_info('orders')` | `PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders` (`0A000`) |
 | `PREPARE by_status FROM 'SELECT id FROM orders WHERE status = ?'` | `PREPARE … FROM is MySQL's: write PREPARE by_status AS statement, with $1, $2 … for its ? marks` (`0A000`) |
 | `REPLACE INTO orders (id, note) VALUES (1, 'refund')` | `REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
-| `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines` (`0A000`) |
+| `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
 | `REVOKE SELECT ON DASHBOARD sales FROM analyst` | `REVOKE ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `SET @min_amount = 50` | `SET @min_amount is MySQL's for a variable: here a variable is $min_amount = …, and $min_amount reads it` (`0A000`) |
 | `SHOW CREATE DASHBOARD` | `SHOW CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
