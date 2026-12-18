@@ -574,7 +574,7 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     let lake = app.lake.clone(); // (the node's: whether the session holds anything here, `held_session`)
     // (the session answers its client until its reply's last byte is written, an answer in pieces read slowly included: its
     // transaction isn't idle meanwhile, `txn::Talking`)
-    let talking = crate::txn::talking(crate::temp::named(&lake, crate::temp::of(&lake, &headers, &who.0.name).ok().flatten()));
+    let talking = crate::statement::talking(&lake, &headers, &who.0.name);
     let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
     let held = said.held(&lake); // (asked before its reply is taken apart below)
     let mut r = match said.reply {

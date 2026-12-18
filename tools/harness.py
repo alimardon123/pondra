@@ -20211,7 +20211,8 @@ def begin():
     second is refused with 40001; transfers between accounts from 8 clients at once (READ COMMITTED,
     the default: they wait for each other's rows), retried on 40001 or 40P01, keep the total; a view
     follows every commit; constraints and errors with their SQLSTATE on every door. `waits` checks the
-    locks themselves. On the Postgres wire, by hand: "a big answer read slowly is not idle", "a suspended portal
+    locks themselves. On the Postgres wire, by hand: "a big answer read slowly is not idle", "a portal's later Execute read slowly is not
+    idle", "a suspended portal
     left past the timeout ends the connection" and "idle past the timeout ends the connection with FATAL 25P03"."""
     import psycopg
     lake = new_lake()
@@ -21733,6 +21734,19 @@ def begin():
     answer = big.until_z(slow_until=time.time() + 1.5)  # (read in 4 KB pieces for 1.5 s, the server blocked writing; then at once)
     commit_big = big.query("COMMIT")
     big.s.close()
+    rest = Wire(pga, rcvbuf=4096)  # (a portal read in parts, as a JDBC fetch size or a psycopg named cursor reads one)
+    rest.query(limit)
+    rest.query("BEGIN")
+    rest.send("P", b"\0SELECT value AS g, '" + b"x" * 55 + b"' AS pad FROM range(1, 400001)\0" + struct.pack("!H", 0))
+    rest.send("B", b"pr\0\0" + struct.pack("!HHH", 0, 0, 0))
+    rest.send("E", b"pr\0" + struct.pack("!I", 100))
+    rest.send("S")
+    rest_first = rest.until_z()
+    rest.send("E", b"pr\0" + struct.pack("!I", 0))  # (the rest: its rows come from the portal, no statement runs)
+    rest.send("S")
+    rest_rest = rest.until_z(slow_until=time.time() + 2)
+    commit_rest = rest.query("COMMIT")
+    rest.s.close()
     portal = Wire(pga)
     portal.query(limit)
     portal.query("BEGIN")
@@ -21756,6 +21770,9 @@ def begin():
     idle.s.close()
     checks["a big answer read slowly is not idle: 400,000 rows read in 4 KB pieces for 1.5 s, then COMMIT answers C COMMIT (500 ms idle limit)"] = \
         answer["rows"] == 400000 and answer["err"] is None and commit_big["tag"] == "COMMIT" and commit_big["err"] is None
+    checks["a portal's later Execute read slowly is not idle: 100 rows and PortalSuspended, then the other 399,900 read in 4 KB pieces for 2 s, then COMMIT answers C COMMIT (500 ms idle limit)"] = \
+        rest_first["rows"] == 100 and rest_first["suspended"] and rest_rest["rows"] == 399900 and rest_rest["err"] is None \
+        and commit_rest["tag"] == "COMMIT" and commit_rest["err"] is None
     checks["a suspended portal left past the timeout ends the connection: two rows and PortalSuspended, then its next Execute gets FATAL 25P03 and no row, and the socket closes"] = \
         first["rows"] == 2 and first["suspended"] and first["err"] is None and second["rows"] == 0 \
         and (second["err"] or {}).get("S") == "FATAL" and (second["err"] or {}).get("C") == "25P03" and closed_portal
@@ -22139,6 +22156,15 @@ def waits():
         th = threading.Thread(target=go)
         th.start()
         return th, out
+
+    def gone(c):
+        """Whether the server closed `c` (a FATAL error ends the connection): its next statement finds it lost. libpq
+        learns of it only then, as the server may send ReadyForQuery before it closes."""
+        try:
+            c.execute("SELECT 1")
+        except psycopg.OperationalError:
+            pass
+        return c.broken
 
     def failure(c, stmt):
         """The statement's SQLSTATE and its message, or ("ok", "") when it ran."""
@@ -22608,7 +22634,7 @@ def waits():
     th_p.join(30)
     waiter_p.execute("COMMIT")  # (its +1 commits: its transaction isn't idle)
     refused_p = code(hold_p, "UPDATE held_k SET v = v + 100 WHERE id = 2")  # (FATAL 25P03: the connection closes with it)
-    closed_p = bool(hold_p.closed or hold_p.broken)
+    closed_p = gone(hold_p)
     v2 = sql(A.port + 4, "SELECT v FROM held_k WHERE id = 2")[0]["v"]
     info["idle_end"] = {"http_waiter": {"secs": got_h.get("secs"), "status": got_h.get("r", (None,))[0]},
                         "http_refused": refused_h[1], "http_refused_read": refused_read_h[1], "http_rollback": rolled_h[0],
@@ -22636,7 +22662,7 @@ def waits():
     refused_commit_h = http(A.port + 5, "COMMIT", commit_h)
     rolled_commit_h = http(A.port + 5, "ROLLBACK", commit_h)
     refused_commit_p = failure(commit_p, "COMMIT")
-    closed_commit_p = bool(commit_p.closed or commit_p.broken)
+    closed_commit_p = gone(commit_p)
     info["idle_commit"] = {"http_commit": refused_commit_h[:2], "http_message": refused_commit_h[2], "http_rollback": rolled_commit_h[0],
                            "pg_commit": refused_commit_p[0], "pg_message": refused_commit_p[1], "pg_closed": closed_commit_p}
     checks["a COMMIT after the idle end is refused 25P03 and says nothing was committed, over HTTP and the Postgres port, never a success; over HTTP a ROLLBACK after it answers ROLLBACK; on the port the connection is closed; no row changed"] = \
