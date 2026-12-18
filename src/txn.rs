@@ -683,7 +683,10 @@ fn at<R>(s: &str, f: impl FnOnce(&mut Txn) -> R) -> Option<R> {
 fn with_txn<R>(f: impl FnOnce(&mut Txn) -> R) -> Option<R> { at(&crate::temp::current()?, f) }
 
 /// The idle limit that ended session `s`'s transaction, if the idle timeout ended it, with no transaction word since.
-fn ended(s: &str) -> Option<Idle> { crate::temp::here().and_then(|n| n.at.book.lock().unwrap().txns.get(s).filter(|t| t.state != State::Open).map(|t| t.idle)) }
+fn ended(s: &str) -> Option<Idle> { crate::temp::here().and_then(|n| ended_in(&n.at, s)) }
+
+/// `ended`, for session `s` of the node's sessions `at`.
+fn ended_in(at: &crate::temp::Sessions, s: &str) -> Option<Idle> { at.book.lock().unwrap().txns.get(s).filter(|t| t.state != State::Open).map(|t| t.idle) }
 
 /// The session's open transaction's snapshot, if it has one: every read in it is as of then.
 pub fn snapshot() -> Option<u64> { with_txn(|t| t.snapshot) }
@@ -1982,13 +1985,16 @@ impl Drop for Busy {
 }
 
 /// A session answering its client (`talking`): a door's message in progress, its answer's rows being written included
-/// (the Postgres door's `on_query`, `on_execute`, a COPY FROM STDIN until it ends). Its transaction isn't idle while one
+/// (the Postgres door's `on_query`, `on_execute`, a COPY FROM STDIN until it ends; an HTTP reply until its last byte is
+/// written, `server::sql`). Its transaction isn't idle while one
 /// lasts, as Postgres counts only the time a session waits for its client; when the last one ends, the idle time starts
 /// again (a portal suspended between Executes is idle, as Postgres has it). Parse, Bind, Describe and Sync take no mark:
 /// they answer at once.
+#[cfg(feature = "doors")] // (the doors mark their sessions: pg.rs, server.rs)
 pub struct Talking(Option<crate::temp::Named>);
 
 /// A `Talking` mark on session `named` (None: no session, no mark).
+#[cfg(feature = "doors")]
 pub fn talking(named: Option<crate::temp::Named>) -> Talking {
     if let Some(n) = &named {
         *n.at.book.lock().unwrap().talking.entry(n.name.clone()).or_default() += 1;
@@ -1996,6 +2002,7 @@ pub fn talking(named: Option<crate::temp::Named>) -> Talking {
     Talking(named)
 }
 
+#[cfg(feature = "doors")]
 impl Drop for Talking {
     fn drop(&mut self) {
         let Some(n) = self.0.take() else { return };
@@ -2028,11 +2035,9 @@ fn idle_from_now(book: &mut Book, s: &str, idle: Idle) {
 /// The error a session's suspended portal gets when its transaction ended while idle (25P03, `Idle::ended`), if it did: the
 /// Postgres door asks before a portal goes on, since that Execute never reaches a statement's gate. None when the session's
 /// transaction is open, or it has none.
+#[cfg(feature = "doors")]
 pub fn ended_while_idle(named: &Option<crate::temp::Named>) -> Option<anyhow::Error> {
-    let n = named.as_ref()?;
-    let book = n.at.book.lock().unwrap();
-    let t = book.txns.get(&n.name)?;
-    (t.state != State::Open).then(|| t.idle.ended())
+    named.as_ref().and_then(|n| ended_in(&n.at, &n.name)).map(Idle::ended)
 }
 
 /// Before each statement, at each door (ADR-067 §1, §2): the gate (`gate`). The statement runs while the guard it returns

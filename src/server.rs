@@ -572,13 +572,14 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
     let lake = app.lake.clone(); // (the node's: whether the session holds anything here, `held_session`)
-    // (the session answering its client, its answer's rows in pieces included: not idle in its transaction, `txn::Talking`)
+    // (the session answers its client until its reply's last byte is written, an answer in pieces read slowly included: its
+    // transaction isn't idle meanwhile, `txn::Talking`)
     let talking = crate::txn::talking(crate::temp::named(&lake, crate::temp::of(&lake, &headers, &who.0.name).ok().flatten()));
     let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
     let held = said.held(&lake); // (asked before its reply is taken apart below)
     let mut r = match said.reply {
         Ok(crate::answer::Settled::Said(v)) => Json(v).into_response(),
-        Ok(r) => respond(r, format.as_deref(), &node, trailers, talking),
+        Ok(r) => respond(r, format.as_deref(), &node, trailers),
         Err(e) => E::from(e).into_response(),
     };
     r = held_session(r, held);
@@ -588,7 +589,23 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     if let Some(n) = crate::answer::cut_heard(&said.heard) {
         r.headers_mut().insert("x-pondra-cut", n.into()); // (`MAX_ROWS`: the rows the answer was cut at)
     }
-    r
+    r.map(|body| Body::new(Holding { body, _held: talking }))
+}
+
+/// A body that holds `_held` until it is written to its end, or dropped with its client (a session's `txn::Talking` mark).
+struct Holding<T> {
+    body: Body,
+    _held: T,
+}
+
+impl<T: Unpin + Send + 'static> http_body::Body for Holding<T> {
+    type Data = Bytes;
+    type Error = axum::Error;
+    fn poll_frame(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        http_body::Body::poll_frame(std::pin::Pin::new(&mut self.get_mut().body), cx)
+    }
+    fn is_end_stream(&self) -> bool { http_body::Body::is_end_stream(&self.body) }
+    fn size_hint(&self) -> http_body::SizeHint { http_body::Body::size_hint(&self.body) } // (a whole body keeps its Content-Length)
 }
 
 /// The header that keeps a client to this node while its session holds temporary tables (`statement::Said::held`).
@@ -627,14 +644,14 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
 
 /// An answer as the HTTP door sends it, in `format`'s content type: its bytes, or its pieces (`pieces`), or no body for
 /// `Sent` (its answer went to the door in pieces as its plan made them, `query::collect_or_send`, and the door has it).
-fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState, trailers: bool, talking: crate::txn::Talking) -> Response {
+fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState, trailers: bool) -> Response {
     use crate::answer::Settled;
     let body = match r {
         Settled::Whole(bytes) => Body::from(bytes),
         Settled::Pieces(h) if trailers => {
-            return ([("content-type", crate::answer::content_type(format)), ("trailer", TRAILERS)], pieces_with_trailers(h, node, talking)).into_response();
+            return ([("content-type", crate::answer::content_type(format)), ("trailer", TRAILERS)], pieces_with_trailers(h, node)).into_response();
         }
-        Settled::Pieces(h) => pieces(h, node, talking),
+        Settled::Pieces(h) => pieces(h, node),
         Settled::Said(v) => return Json(v).into_response(),
         Settled::Sent => return StatusCode::NO_CONTENT.into_response(),
     };
@@ -654,16 +671,16 @@ fn takes_trailers(headers: &HeaderMap) -> bool {
 /// statement said after its first piece in `x-pondra-notices`; or an error's code, with its words in `x-pondra-error` (JSON),
 /// for one that stopped after its first piece, whose rows before it were sent (12-01 audit L8). A client that doesn't take
 /// trailers has its body fail instead (`pieces`), so it never takes a cut answer for a whole one.
-fn pieces_with_trailers(answer: crate::answer::Answer, node: &crate::node_state::NodeState, talking: crate::txn::Talking) -> Body {
+fn pieces_with_trailers(answer: crate::answer::Answer, node: &crate::node_state::NodeState) -> Body {
     use http_body::Frame;
     let busy = node.drain.carried(); // (as `pieces`)
     let ended = crate::answer::Ended::default();
     let header = |v: String| axum::http::HeaderValue::from_str(&v).ok();
-    let frames = futures::stream::unfold(Some((answer.encoded_then(ended.clone()), busy, ended, talking)), move |state| async move {
-        let (mut bytes, busy, ended, talking) = state?;
+    let frames = futures::stream::unfold(Some((answer.encoded_then(ended.clone()), busy, ended)), move |state| async move {
+        let (mut bytes, busy, ended) = state?;
         let mut trailers = HeaderMap::new();
         match bytes.next().await {
-            Some(Ok(piece)) => return Some((Ok::<_, std::io::Error>(Frame::data(piece)), Some((bytes, busy, ended, talking)))),
+            Some(Ok(piece)) => return Some((Ok::<_, std::io::Error>(Frame::data(piece)), Some((bytes, busy, ended)))),
             Some(Err(e)) => {
                 let (_, code, words) = crate::codes::answer(&e, false);
                 trailers.insert("x-pondra-sqlstate", axum::http::HeaderValue::from_static(code));
@@ -680,7 +697,6 @@ fn pieces_with_trailers(answer: crate::answer::Answer, node: &crate::node_state:
             }
         }
         drop(busy); // (the count goes with the last frame)
-        drop(talking); // (and so does the session's mark)
         Some((Ok(Frame::trailers(trailers)), None))
     });
     Body::new(http_body_util::StreamBody::new(frames))
@@ -689,14 +705,14 @@ fn pieces_with_trailers(answer: crate::answer::Answer, node: &crate::node_state:
 /// The body of an answer in pieces (`query::Pieces`): its bytes as they are written (`Answer::encoded`). One that stops
 /// before its `End`, or with an error, fails the body, so a client never takes a cut answer for a whole one; a client
 /// that goes mid-answer drops it, which stops the plan's search still running.
-fn pieces(answer: crate::answer::Answer, node: &crate::node_state::NodeState, talking: crate::txn::Talking) -> Body {
+fn pieces(answer: crate::answer::Answer, node: &crate::node_state::NodeState) -> Body {
     // (counted until the body's last piece is read, not until its writer ends: the pieces still in the channel are what
     // a node stopping after the writer would cut short, so a node told to stop waits for them: `Drain::carried`)
     let busy = node.drain.carried();
-    let bytes = futures::stream::unfold(Some((answer.encoded(), busy, talking)), |state| async move {
-        let (mut bytes, busy, talking) = state?;
+    let bytes = futures::stream::unfold(Some((answer.encoded(), busy)), |state| async move {
+        let (mut bytes, busy) = state?;
         match bytes.next().await {
-            Some(Ok(piece)) => Some((Ok(piece), Some((bytes, busy, talking)))),
+            Some(Ok(piece)) => Some((Ok(piece), Some((bytes, busy)))),
             Some(Err(e)) => Some((Err(std::io::Error::other(format!("{e:#}"))), None)),
             None => None, // (its End: the count goes with the state here)
         }

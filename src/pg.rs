@@ -2382,8 +2382,8 @@ impl ExtendedQueryHandler for Backend {
         let _talking = crate::txn::talking(self.named()); // (nor is the session idle in its transaction while this message is answered: rows a slow client takes slowly included)
         // (a suspended portal's next Execute never reaches a statement, so its transaction's idle end is asked here: the portal
         // goes on only as Postgres has it, and a fresh one (`Initial`) keeps the statement path's words)
-        let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
-        if let Some(portal) = client.portal_store().get_portal(&name).and_then(|e| e.value().cloned()) {
+        let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+        if let Some(portal) = client.portal_store().get_portal(name).and_then(|e| e.value().cloned()) {
             let state = portal.state();
             if !matches!(*state.lock().await, PortalExecutionState::Initial) {
                 if let Some(e) = crate::txn::ended_while_idle(&self.named()) {
