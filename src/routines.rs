@@ -231,7 +231,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
     r.language = match r.language.as_str() {
         "" | "sql" => "sql".into(),
         "python" | "python3" | "plpython3u" | "plpythonu" | "plpython" => "python".into(),
-        l => return Err(crate::codes::coded("0A000", format!("LANGUAGE sql or python, not {l}"))),
+        l => return Err(crate::codes::coded("0A000", format!("LANGUAGE sql or python, not {l}: write the body in SQL or Python"))),
     };
     ensure!(!expression || r.language == "sql", "an expression's language is SQL: LANGUAGE python AS $$ … $$ for Python");
     ensure!(!rest || r.language == "sql", "a Python procedure's body is a string: LANGUAGE python AS $$ … $$");

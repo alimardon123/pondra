@@ -539,7 +539,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                         0 // (no EXPIRING: none, so an ALTER without it clears an earlier one)
                     });
                 } else if w.is("max_model_calls") {
-                    return Err(crate::codes::coded("0A000", "MAX_MODEL_CALLS comes with ai_agent, in 1.1: a role's model calls aren't counted yet"));
+                    return Err(crate::codes::coded("0A000", "MAX_MODEL_CALLS comes with ai_agent, in 1.1: a role's model calls aren't counted yet; until then, leave MAX_MODEL_CALLS out"));
                 } else if w.is("statement_timeout") {
                     w.sym('=');
                     limits.timeout_secs = Some(match w.next() {
@@ -2425,7 +2425,7 @@ mod tests {
         assert_eq!(said("ALTER USER bot WITH READ WRITE"), "ok");
         assert_eq!(said("ALTER USER bot MAX_QUERIES 2 READ ONLY MAX_QUERIES 3"), "42601: MAX_QUERIES is given twice: each option once");
         assert_eq!(said("ALTER USER bot LOGIN NOLOGIN"), "42601: NOLOGIN is given twice: each option once");
-        assert_eq!(said("ALTER USER bot MAX_MODEL_CALLS 10"), "0A000: MAX_MODEL_CALLS comes with ai_agent, in 1.1: a role's model calls aren't counted yet");
+        assert_eq!(said("ALTER USER bot MAX_MODEL_CALLS 10"), "0A000: MAX_MODEL_CALLS comes with ai_agent, in 1.1: a role's model calls aren't counted yet; until then, leave MAX_MODEL_CALLS out");
         assert_eq!(said("ALTER ROLE agent MAX_ROWS 'many'"), "22023: MAX_ROWS is a whole number: 1000 (0: no limit)");
         assert_eq!(said("ALTER ROLE agent MEASURE_CHECKS maybe"), "22023: MEASURE_CHECKS is ERROR, NOTICE or OFF");
         assert_eq!(said("ALTER ROLE agent MEASURE_CHECKS = 'Error'"), "ok");

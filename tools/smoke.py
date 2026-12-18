@@ -20,7 +20,7 @@ LEAN = "--lean" in sys.argv[1:]
 FULL = os.path.abspath(sys.argv[sys.argv.index("--full") + 1]) if "--full" in sys.argv else None
 ARGS = [a for i, a in enumerate(sys.argv[1:], 1) if a != "--lean" and a != "--full" and sys.argv[i - 1] != "--full"]
 BIN = os.path.abspath(ARGS[0] if ARGS else "target/release/pondra")
-STANDARD = "the standard pondra program has it, and opens the same lake and settings as they are"  # (codes::IN_THE_STANDARD_BUILD)
+STANDARD = "use the standard pondra program, which has it and opens the same lake and settings as they are"  # (codes::IN_THE_STANDARD_BUILD)
 direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # (this machine's own node: never a proxy)
 
 

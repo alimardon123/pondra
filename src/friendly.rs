@@ -1916,7 +1916,7 @@ impl VisitorMut for Friendly {
         if let Statement::Delete(Delete { limit: Some(Expr::Function(f)), .. }) | Statement::Update(Update { limit: Some(Expr::Function(f)), .. }) = &*s {
             if function_name(f) == "pondra_limit_percent" {
                 let share = args(f).first().map(|a| a.to_string()).unwrap_or_default();
-                return ControlFlow::Break(crate::codes::coded("0A000", format!("LIMIT {share}%: a share of the rows is a query's; a DELETE's or an UPDATE's LIMIT takes a number of rows")));
+                return ControlFlow::Break(crate::codes::coded("0A000", format!("LIMIT {share}%: a share of the rows is a query's; a DELETE's or an UPDATE's LIMIT takes a number of rows; write LIMIT n")));
             }
         }
         match s {
@@ -2849,7 +2849,7 @@ fn top(q: &mut Query) -> Result<()> {
 fn fetch(q: &mut Query) -> Result<()> {
     let Some(f) = q.fetch.take() else { return Ok(()) };
     if f.with_ties || f.percent {
-        return Err(crate::codes::coded("0A000", format!("FETCH FIRST … {}: not taken; LIMIT n", if f.percent { "PERCENT" } else { "WITH TIES" })));
+        return Err(crate::codes::coded("0A000", format!("FETCH FIRST … {}: not taken; write LIMIT n", if f.percent { "PERCENT" } else { "WITH TIES" })));
     }
     let n = f.quantity.unwrap_or_else(|| expr("1").expect("a literal"));
     match &mut q.limit_clause {
@@ -3614,7 +3614,7 @@ fn table_sample(t: &mut TableFactor) -> Result<()> {
         None => return Ok(()),
     };
     if s.seed.is_some() || s.bucket.is_some() || s.offset.is_some() {
-        return Err(crate::codes::coded("0A000", "a sample with a seed, a bucket or an offset isn't taken"));
+        return Err(crate::codes::coded("0A000", "a sample with a seed, a bucket or an offset isn't taken: leave them out, as TABLESAMPLE takes a size alone"));
     }
     let q = s.quantity.context("TABLESAMPLE (n PERCENT) or (n ROWS)")?;
     let rows = matches!(q.unit, Some(TableSampleUnit::Rows));
@@ -4083,7 +4083,7 @@ fn full_match(p: &str) -> String {
 
 /// What a `COLUMNS(c -> …)` body may be written with, for a part it can't read.
 fn refused_body(e: &Expr) -> anyhow::Error {
-    crate::codes::coded("0A000", format!("COLUMNS(c -> …) reads {e} nowhere: its body takes c with LIKE, ILIKE, SIMILAR TO, =, <>, <, >, IN, ||, starts_with, ends_with, contains, regexp_matches, regexp_full_match, lower, upper, length, IS NULL, NOT, AND and OR"))
+    crate::codes::coded("0A000", format!("COLUMNS(c -> …) reads {e} nowhere: write its body to take c with LIKE, ILIKE, SIMILAR TO, =, <>, <, >, IN, ||, starts_with, ends_with, contains, regexp_matches, regexp_full_match, lower, upper, length, IS NULL, NOT, AND and OR"))
 }
 
 /// A column as the query should name it: by its table too where two have its name.

@@ -63,7 +63,7 @@ pub(crate) fn final_options(o: &Options, each: &str) -> Result<()> {
         return Err(coded("0A000", format!("EMIT FINAL keeps {each}: put checks on a view of the rows before it")));
     }
     if o.lag_secs.is_some() || !o.moves.is_empty() {
-        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not on a schedule or after tasks")));
+        return Err(coded("0A000", format!("EMIT FINAL keeps {each}, from the rows as they come: not on a schedule or after tasks; leave SCHEDULE and AFTER out")));
     }
     Ok(())
 }

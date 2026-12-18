@@ -150,8 +150,8 @@ fn asked(method: &str, query: &[(String, String)], headers: &[(String, Vec<Strin
 /// rewrites a committed file's rows), an upload's start and a whole PUT with the lake's encryption
 /// (`AWS_SSE_KMS_KEY_ID`) where it has one.
 pub async fn sign(lake: &Lake, table: &str, asked_for: &Value) -> Result<Value> {
-    let (name, prefix) = on_s3(lake).ok_or_else(|| crate::codes::coded("0A000", format!("{} isn't in a bucket: an engine reads its files where they are (Iceberg signs S3's requests)", lake.url)))?;
-    let read_only = as_env(lake).ok_or_else(|| crate::codes::coded("0A000", format!("{} is reached with a secret's key: the catalog signs with the one the environment gives the node alone", lake.url)))?;
+    let (name, prefix) = on_s3(lake).ok_or_else(|| crate::codes::coded("0A000", format!("{} isn't in a bucket: an engine reads its files where they are (Iceberg signs S3's requests); give the lake an s3:// URL", lake.url)))?;
+    let read_only = as_env(lake).ok_or_else(|| crate::codes::coded("0A000", format!("{} is reached with a secret's key: the catalog signs with the one the environment gives the node alone; leave the secret out, and let the environment's key sign", lake.url)))?;
     let b = bucket(name)?;
     let said = |what: String| crate::codes::coded("22023", what);
     let method = asked_for["method"].as_str().ok_or_else(|| said("a request to sign names its method".into()))?.to_ascii_uppercase();

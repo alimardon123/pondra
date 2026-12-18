@@ -974,7 +974,7 @@ async fn writing_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Res
 pub(crate) async fn followed(lake: &Lake, table: &str) -> Result<String> {
     let (other, source) = crate::ddl::resolve(lake, table).await?;
     if other.is_some() {
-        return Err(coded("0A000", "a view follows a table of this lake"));
+        return Err(coded("0A000", "a view follows a table of this lake: name a table here, or make the view on that database's node"));
     }
     if let Some(f) = lake.cat.get::<TableMeta>(&table_key(&source)).await?.as_ref().and_then(|m| m.kept_by()) {
         return Err(TableMeta::kept_elsewhere(&source, f, "a view doesn't follow it: its rows aren't in Pondra's log"));

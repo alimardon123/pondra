@@ -1061,11 +1061,14 @@ mod tests {
         (pointer, v)
     }
 
-    /// Every kept drop of `name` past its time (`dt/{name}/…` kept for none): the next `tier::expire` lets it go.
+    /// Every kept drop of `name` past its time (`dt/{name}/…` kept until now): the next `tier::expire` lets it go.
     async fn drop_past_its_time(app: &crate::app::App, name: &str) {
         let kept = app.lake.cat.scan::<crate::ddl::Dropped>(&format!("dt/{name}/"), &format!("dt/{name}0")).await.unwrap();
         assert!(!kept.is_empty(), "{name}'s drop is kept");
-        let puts = kept.into_iter().map(|(k, mut d)| { d.keep_ms = 0; (k, crate::store::json(&d)) }).collect();
+        // (each ends now, not at the drop: what its folder got while it was kept goes with it at expiry, as with a real keep
+        // (`tier::own_folder_gone`), such as the version hint a write's task puts a moment after the DROP: `put_hint`)
+        let now = crate::log::now_ms();
+        let puts = kept.into_iter().map(|(k, mut d)| { d.keep_ms = now.saturating_sub(d.at_ms); (k, crate::store::json(&d)) }).collect();
         app.lake.cat.commit(puts, &[]).await.unwrap();
     }
 

@@ -46,11 +46,11 @@ static FUNCTIONS: &[RefusedName] = &[
         "ai_agent(…): comes with models in 1.1; until then, a task calls ai_complete(…) on a SCHEDULE, and an agent outside works through the MCP server",
     ),
     #[cfg(not(feature = "spark"))]
-    spark_absent("spark_sql", "spark_sql(…) runs Spark SQL, which this lean build leaves out (built without the spark feature): the standard pondra program has it, and opens the same lake and settings as they are"),
+    spark_absent("spark_sql", "spark_sql(…) runs Spark SQL, which this lean build leaves out (built without the spark feature): use the standard pondra program, which has it and opens the same lake and settings as they are"),
     #[cfg(not(feature = "spark"))]
-    spark_absent("spark_expr", "spark_expr(…) reads a Spark SQL expression, and this lean build leaves out Spark SQL (built without the spark feature): the standard pondra program has it, and opens the same lake and settings as they are"),
+    spark_absent("spark_expr", "spark_expr(…) reads a Spark SQL expression, and this lean build leaves out Spark SQL (built without the spark feature): use the standard pondra program, which has it and opens the same lake and settings as they are"),
     #[cfg(not(feature = "spark"))]
-    spark_absent("spark_sql_text", "spark_sql_text(…) reads Spark SQL, which this lean build leaves out (built without the spark feature): the standard pondra program has it, and opens the same lake and settings as they are"),
+    spark_absent("spark_sql_text", "spark_sql_text(…) reads Spark SQL, which this lean build leaves out (built without the spark feature): use the standard pondra program, which has it and opens the same lake and settings as they are"),
 ];
 
 /// A function of Spark SQL's, refused by name where the build leaves Spark SQL out (`FUNCTIONS`).
@@ -69,12 +69,12 @@ const PIPELINE: &str = "{}: pipelines come in 1.1; until then, tasks that follow
 /// What a dashboard's statements say; `{}` is the statement's words.
 const DASHBOARD: &str = "{}: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer";
 /// A pipeline's STEP, where a script's statement starts.
-const STEP: &str = "STEP: pipelines come in 1.1";
+const STEP: &str = "STEP: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)";
 /// A pipeline's PARALLEL, where a script's statement starts.
 const PARALLEL: &str = "PARALLEL … END PARALLEL is a pipeline's, coming in 1.1; in a script, ASYNC … AWAIT ALL runs statements side by side, and FOR … PARALLEL n a loop's passes";
 /// A pipeline's WAIT FOR, where a script's statement starts.
-const WAIT_FOR: &str = "WAIT FOR is a pipeline's, coming in 1.1";
-const GRANT_EXECUTE: &str = "GRANT EXECUTE comes in 1.1, with pipelines";
+const WAIT_FOR: &str = "WAIT FOR is a pipeline's, coming in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)";
+const GRANT_EXECUTE: &str = "GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes";
 /// What a Postgres advisory-lock function says; `{}` is its name. Migration tools take one first (Rails, Prisma Migrate,
 /// Flyway, golang-migrate), so the answer says what locks a row instead.
 const ADVISORY: &str = "{}: advisory locks aren't built yet (planned for 1.1); until then, a transaction locks a row: SELECT … FROM a lock table WHERE … FOR UPDATE, held until its COMMIT";

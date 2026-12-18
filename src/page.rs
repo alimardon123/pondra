@@ -474,7 +474,7 @@ impl Page {
             return Answer::ok(TEXT, "ready");
         }
         if !lake_route(method, route) {
-            let mut answer = failed(crate::codes::coded("0A000", format!("a page has no route {method} {route}")));
+            let mut answer = failed(crate::codes::coded("0A000", format!("a page has no route {method} {route}: call GET /ready, /objects or /files/…, the routes a page has")));
             answer.status = 404;
             return answer;
         }
