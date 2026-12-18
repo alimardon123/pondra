@@ -20,11 +20,19 @@ use std::sync::{Arc, Mutex};
 pub struct Asking {
     pub lake: Arc<Lake>,
     pub scope: Scope,
+    /// Reading stored SQL for its reader (a view's query, `routines::expand_stored`): its author's text, not the asker's,
+    /// so the checks on what a query says (semantic S3-7) tell it nothing. A measure view's own query is its measures'
+    /// hand form (`sum(list_price) AS MEASURE stock_value` over `products` alone), and under ERROR every read of the view,
+    /// and `pondra.find`'s plan of it, was refused (12-18, the agent bench's meaning lane).
+    stored: bool,
 }
 
 impl Asking {
     /// `lake` as the host of a statement planned for `scope`.
-    pub fn of(lake: &Lake, scope: &Scope) -> Asking { Asking { lake: lake.arc(), scope: scope.clone() } }
+    pub fn of(lake: &Lake, scope: &Scope) -> Asking { Asking { lake: lake.arc(), scope: scope.clone(), stored: false } }
+
+    /// `of`, reading stored SQL for `scope` (`stored`).
+    pub fn stored(lake: &Lake, scope: &Scope) -> Asking { Asking { stored: true, ..Asking::of(lake, scope) } }
 }
 
 impl Asking {
@@ -88,8 +96,13 @@ impl Host for Asking {
         Ok(Arc::new(all.iter().filter(|(name, _)| sees(name)).map(|(k, d)| (k.clone(), d.clone())).collect()))
     }
 
-    // (the checks the asker's role and this session set on measures: the strictest, `set::measure_checks`)
-    fn measure_checks(&self) -> crate::users::Checks { crate::set::measure_checks(self.scope.limits().as_ref()) }
+    // (the checks the asker's role and this session set on measures: the strictest, `set::measure_checks`; none on stored SQL)
+    fn measure_checks(&self) -> crate::users::Checks {
+        match self.stored {
+            true => crate::users::Checks::Off,
+            false => crate::set::measure_checks(self.scope.limits().as_ref()),
+        }
+    }
 
     async fn key_facts(&self, tables: BTreeSet<String>) -> Result<HashMap<String, Vec<crate::table_record::Constraint>>> {
         let (mut out, sees) = (HashMap::new(), self.sees());

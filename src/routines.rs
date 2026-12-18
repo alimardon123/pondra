@@ -1058,14 +1058,15 @@ async fn expand_front_body(lake: &Lake, input: &str, scope: &Scope) -> Result<cr
 /// the session's path. A view made under `USE crm` kept `crm.t` when it was made; one made without a
 /// path reads `t` as public, whoever reads it. Its `current_schema()` and the like are its reader's
 /// (`path::currents`), as Postgres reads a view's. Its functions are the lake's: a session's temporary one of the same
-/// name never changes it (`temp::stored`), so it reads the same for every reader and may be kept for them.
+/// name never changes it (`temp::stored`), so it reads the same for every reader and may be kept for them. It is its
+/// author's text, not its reader's query: the checks on what a query says tell it nothing (`host::Asking::stored`).
 pub async fn expand_stored(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { crate::temp::stored(read_stored(lake, sql, scope)).await }
 
 /// `expand_stored` for a temporary view: the session's own, so it calls the session's temporary functions too.
 pub async fn expand_temp_view(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { read_stored(lake, sql, scope).await }
 
 async fn read_stored(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
-    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::of(lake, scope), &crate::path::currents(lake, sql), &HashMap::new()).await?))
+    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::stored(lake, scope), &crate::path::currents(lake, sql), &HashMap::new()).await?))
 }
 
 /// `SHOW <kind>s [LIKE 'pattern']` for a kind an extension adds (`objects::Kind::shown`: `SHOW CONNECTIONS`): its
