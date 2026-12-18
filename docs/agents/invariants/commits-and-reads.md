@@ -1,0 +1,253 @@
+# Commits, reads and leadership
+
+The invariants to read before changing the log and the sequencer, the catalog store, replicas, terms and the lease, the lake's format, the bucket's request budget (`store.rs`, `log.rs`, `terms.rs`, `format.rs`, `replica.rs`, `cluster.rs`, `budget.rs`).
+
+Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a new one is added: the root
+`AGENTS.md`, "Invariants".
+
+1. **A read never goes back in time.** A follower combines its catalog view with streamed commits
+   only when it can prove the result is a prefix of the lake: it reads its view's commit number
+   before *and* after the data, decides under the overlay lock, and pins what it needs so pruning
+   can't drop it mid-read (`Catalog::scan`, `refresh`, `apply` in `catalog/src/store.rs`).
+2. **"How far can I read" comes from the same view as the read** (`Lake::visible`), never from the
+   `hwm` watch (which only wakes readers and may be ahead on a follower). A task that reads
+   `(done, hwm]` while its view can't see all of it would commit progress past rows it never read.
+   On the leader `visible()` is the committed high-water mark, *not* `last_n`, which counts
+   in-flight commits.
+3. **Only committed data is visible.** The leader reads its in-memory catalog, which only ever
+   holds committed writes (applied in `Lake::commits`), never ones in flight. Followers apply a
+   change only at the `Committed` frame that covers it. Committed = durable, or with replicated
+   acks (`--ack replicated`, or `auto` in a lake of 3+ nodes) held by `replicas − 1` member
+   followers or durable (invariant 15).
+7. **Expire only what everyone has consumed**, using the floor as of `retain_secs` ago, so a query
+   that started earlier still finds its segments.
+8. **While the mirror is on, commits reach it only through the stream.** Its reads never consult
+   the view, so the view must not mark commits as "already seen" (`pruned`) — that skipped them
+   and lost rows (round 6). Gaps are judged against what the mirror holds (`streamed`), not the
+   view. Seeding is one attempt per refresh, off the startup path — never a retry loop (a busy
+   lake on slow storage kept one from ever finishing, so a restarted node never came up).
+11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed,
+   plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
+   level-0 file; flushing on every tiering call stalled writes for 9 s at a time (round 6). The WAL
+   is another matter: a local lake's writer flushes it at each write (`Catalog::write`: `flush_now`),
+   since a commit waited about a millisecond for `flush_interval`'s tick; a bucket keeps the tick, so
+   writes made together share one PUT (principle 7).
+15. **Replicated commits** (`--ack replicated`, and `--ack auto` once two followers count (`Catalog::need`), `replica.rs`). Break one of these and acked writes
+   vanish in a failover:
+   - A follower acks only a run of *consecutive* changes it holds, and never for a term older
+     than the newest it has heard of (a new leader's `/cluster/replica` fetch raises that mark).
+   - Only members listed in the catalog (`m`), durably, count. A follower is listed before it
+     counts; it stops counting, and everything is made durable, before it leaves the list. Under
+     `--ack auto` none is listed until two are live (`Catalog::counted`), so the next leader of a
+     2-node lake waits for nobody.
+   - A new leader recovers before it takes writes (`replica::recover`, before `Sequencer::start`
+     and before its HTTP server): it asks every member (20 s), re-commits the longest chain
+     (terms never going down), and waits until it's durable.
+   - At most `AHEAD` (256) commits are acknowledged ahead of the bucket; past that, acks wait for
+     it (a hung PUT on real R2 once let 279 pile up).
+   - `failover --flag ack=replicated` on simulated R2 is the test that exercises recovery: its
+     leaders die with commits the bucket doesn't have yet.
+16. **Only durable state leaves the catalog.** Delta/Iceberg publishing and deleting objects
+   (retention) first wait for everything committed so far to be durable
+   (`Catalog::wait_durable`). With replicated acks, a commit that recovery can't find must never
+   have reached another engine or deleted a file.
+17. **Nobody deposes a live leader from outside the cluster.** A node joining, or a `pondra sql`
+   INSERT, claims a new term only if the latest term's `cluster/alive` mark is over 30 s old, or
+   its claimer didn't answer the bell. A follower that has never reached its leader
+   (`Cluster::heard`) waits for that too; only members that lost a leader they were talking to
+   use the 5 s lease.
+   A one-off writer claims with an empty address, keeps its mark fresh while it works, and
+   deletes it when done. Nodes and other writers wait for it; they never follow it. On the
+   claimer's own machine nobody waits: a term names its lock file (invariant 370), and a free one
+   means its process ended, so the next node or writer there claims at once. Elsewhere, a claimer
+   that says so in its term (`Term::bell`) looks at the inbox's bell every second and marks its
+   term when it rang (`terms::listen`), on bucket turns of its own (`budget::urgent`), so a scan
+   holding every other turn doesn't stop it. A writer that would wait rings and watches the mark
+   (`terms::deaf`, `terms::Ear`, `terms::wait_for`): none in 5 s, by its own clock, means the claimer is gone (a
+   process killed or a machine lost: nothing marks for it), and it claims. One that answered isn't
+   rung again by that process for 30 s. `harness.py serverless`: a writer elsewhere that can't
+   reach a live leader writes through the inbox and leaves its term; after the leader is killed,
+   the next writer there leads in about 6 s (30 s before).
+18. **The inbox is just another door to the leader.** Its requests carry the same exactly-once
+   keys as HTTP (a bulk INSERT's job id, a flush's `(producer, seq)`), and only a process that
+   leads answers them (`inbox::drain`, from the leader loop or a one-off writer that leads). A
+   writer that gives up waiting withdraws its request first; a late answer is then a duplicate.
+29. **Flushes reach the sequencer in the order they were cut** (`log::send`'s turn), so a
+   producer's pipelined batches commit in order. Over HTTP from a follower they may still
+   overtake each other; a door that pipelines (Flight, Kafka) re-queues a batch refused as out of
+   order. Answered OUT_OF_ORDER_SEQUENCE, an idempotent librdkafka producer on a follower stopped for
+   good ("sequence desynchronization"): `kafka_bench.py --s3 --nodes 3 --steady 30` on `sim_r2.py`
+   lost two of its 24 producers in their first seconds without the Kafka door's re-queue.
+76. **The sequencer holds every flush to the inline views** (`log::commit`, `views::Inline` as the views' `log::Owes`): a
+   flush with rows of a table views follow carries a part for each (empty if none derived), and no
+   part for a view the table doesn't have; otherwise it goes back to be packed again. A view's
+   filling ends at the first commit that holds flushes to it, written in that commit
+   (`views::bound`); the fill covers `_version ≤ upto`, as of `upto`. A row-by-row or GROUP BY view's fill streams its
+   query over the source into the view's files, recorded in one file commit under `fill:{view}` (`views::Streamed`):
+   its rows never go through the log, so they are never held in memory whole. It runs off the leader's loop and
+   outside the lake's lock, taken again only to record, once the view is still the one it began for.
+   `harness.py fills`: with the
+   check off, all 12 checks fail. Making a view waits for its fill, which commits: a crash there
+   drops the call, and asking again (the same view) is the answer — `harness.py crash`'s setup
+   does, or CI fails now and then. The log names no view: the views are a commit hook
+   (`log::CommitHooks`, `views::hook`, added by the engine), and the log calls each hook's `derive`, `refused`,
+   `commit` (the `Owes` above, and the fills' ends) and `led`. Anything else that keeps rows in step with a commit is
+   another hook, not a call from the log (`log`'s tests: "commits call the hooks the registry has").
+78. **A producer whose progress leaves the catalog leaves the sequencer's memory too**
+   (`log::forget_producers`, from `drop_view`): a view dropped and made again under its name had
+   its fill taken for a duplicate of the old one's, and never filled (`harness.py fills`: made
+   again).
+155. **Row ids and log places can't wrap** (ADR-029 §11): row-id blocks come from their own counter
+   (catalog `b`, moving only when a node or a bulk write takes a block: `log::To::block`,
+   `reserve`), never from commit numbers; a log row's place is `log::ord` (segment << 24, then its
+   row), and a segment with more of a table's rows than that takes the numbers after it
+   (`log::span`), which a Kafka fetch looks back over. `harness.py ids`.
+182. **A cold start waits only for what serving needs, and the bucket is never stormed** (C5): the
+   catalog's compactor and garbage collector start at `store::serving()`; work that can go beside
+   serving (a checkpoint, the lake's keys, the leader's mark) does. Every request to a bucket goes
+   through its `budget.rs` turns (a new store builder gets `.with_http_connector(Budget::of(…))`);
+   keys many writers add have a random first part; nothing lists the whole bucket on a schedule;
+   no key is written by many writers faster than once a second. `tools/cold_trace.sh`,
+   `tools/c5_check.py`.
+197. **A node that just started answers only once it holds what its leader had** (`cluster::catch_up`,
+   `Lake::caught_up`, in `query::session_for` and `write::on_node_as`): restarted after a failover,
+   its catalog view reads no WAL, and what the new leader took over from the old one's is flushed a
+   moment after it leads, so a table made just before the kill was "not found" there. Only a node
+   reading the commit stream catches up (a view that replays the WAL has it all). It asks its leader
+   for 30 s (a new one answers once it has recovered, up to 20 s), a request waits 10 s, and then it
+   is refused with 57P03 (`store::CATCHING_UP`: the clients ask again, or another node), never
+   answered from the older catalog. Nor may the two wait on each other: a new leader asks its
+   members with the nodes' key (`users::node_key_made`, before `replica::recover`), and a lake's keys
+   reach every node's view as soon as they are made (a checkpoint), or a follower restarted soon
+   after the lake was made held the new leader's call 10 s, gave up catching up, and answered from
+   its older catalog. A Flight log stream that follows a table skips the commits to other tables
+   instead of sending them as empty chunks. The website's `guides/clusters.mdx` (a leader killed
+   seconds after the lake was made, then a node asked to INSERT into its table) failed one run in
+   three without it (PR #50's CI); `cluster.py failover`. A leader whose mark is old by the time a
+   node gives up asking died before the node started: it waits on (60 s at most) for whoever takes
+   over, which starts it again. The shell, `pondra run` and the project commands send nothing until
+   their node is ready (`shell::up`: `/ready`), so a shell opened on a lake whose only node was killed
+   answers once the lake is led again (`harness.py functions`' shell check, after every node is
+   killed, failed on PR #50's CI without both).
+207. **A lake newer than this build is refused before its tables are read** (`format::check` in
+   `Lake::open`), by name, at every door; a node that would lead it gives the term back first, and
+   a follower whose lake moves past it stops (`format::watch`). `upgrade_check.py format`.
+208. **The lake's format moves only to what every live node knows** (`format::raise`: followers'
+   heartbeats and the commit streams' `x-pondra-format`, after two leases; a node from before
+   formats is 0), except a lake the process made, which is its build's at once. A change an older
+   release would read wrongly is written only at its format. `upgrade_check.py format` ("…only to
+   the newest format every node knows").
+209. **Every release's lake since 0.22 opens in this build and answers as it did**
+   (`upgrade_check.py lakes`, `upgrade.yml` on every pull request): row ids and versions included,
+   then written on.
+214. **A leader cut off from its bucket steps aside, and only then** (`cluster::keep_alive`,
+   `budget::answered`): cut off is 15 s with no mark written and no answer from the bucket but
+   server errors (slow, or asking to slow down, is still there). It answers heartbeats
+   `x-pondra-cut-off` and turns requests away (503, 57P03) while another node is there; a follower
+   takes the next term once it has reached the bucket for 3 s, so a bucket down for everyone keeps
+   its leader. `resilience_check.py` storage and cutoff.
+220. **A lake on local disk lets its catalog's garbage go within a minute** (`store::Catalog::writer`,
+   `unpin`): the write-ahead log goes every 5 s, and a compaction's replaced files a minute on, once
+   the compactor's 15-minute checkpoint is let go. A small disk the catalog filled otherwise had no
+   room to flush, so nothing could clear it. A bucket keeps its minute (C5). `tools/resilience_check.py
+   disk` on 64 MB.
+224. **A quiet commit doesn't move the version remembered answers are keyed by** (`store::quiet`,
+   `Catalog::loud`): one that only adds the node's records' rows (the history's and the audit log's:
+   `store::RECORDS`), moves their producers or their tables' entries, writes the lake's own keys
+   (`users::KEYS`), takes numbers (sequences' and row ids' blocks, a bulk write's commit:
+   `log::commit`'s `takes`), or lets segments go and moves marks (`tier::expire`'s `QUIET`). Anything
+   else a read could see is loud: a new kind of periodic commit must be quiet, or every remembered
+   answer is forgotten at its pace (history's commits every second made a repeated query 12× slower on
+   a lake only read; the audit log's line 50 ms after a `CREATE TABLE` made `harness.py remembered`'s
+   five asks run twice now and then). The leader's version is the smaller of `loud` and `committed`
+   (`apply` comes first).
+265. **A query reads a table as of one commit, its entry and its log alike** (`Catalog::settle`,
+   `Pruned::scan`, `query::current`). A node with no in-memory catalog (an attached lake, a follower
+   between seeds) reads entries as its reader holds them now, while its log's end (`visible`) moves
+   at each refresh; so right after a query reads them, the end is brought up to them (marks only:
+   pruning and seeding stay `refresh`'s, invariant 8). A scan then fixes its log's end before asking
+   whether a table its entry says never changed has a `{t}$deleted` now (a change makes it in or
+   before its commit), and the old rows it leaves out are those up to that same end. With the end
+   behind the entries an attached lake's changed row went missing (336 of 607 reads on main
+   2801b4d); with an entry read before a table's first UPDATE and its log read past it, a leader too
+   kept both versions. `harness.py attached` (55 wrong reads on 0.33.0). And a query fixes that end once
+   for every table it reads (`session_for`: this lake's, and each attached lake's after its `settle`), so a
+   self-join or a window read twice sees one commit under ingest: `harness.py tails`' pairs (1,296 wrong of
+   1,562 reads on the build before, 0 now) and `attached` (3 of 429 before, 0 of 418).
+271. **Another database's files are read with a quarter of the node's turns at that bucket**
+   (`budget::share`, from `store::add_base`), so a branch's reads never take more than that from its
+   base's bucket. `environments_check.py --across`: "ali reads prod's files with a quarter of a node's
+   turns…".
+370. **A term's lock file says at once, on its machine only, that its claimer's process ended**
+   (`terms::new_lock`, `gone_here`, `relock`). A claim takes an OS lock (`File::try_lock`) on
+   `{id}.lock` in the user's own folder of the temporary folder (`pondra-terms-{uid}`, 0700, used
+   only while it is the user's alone), and names `id` in its term (`Term.lock`, 32 hex characters,
+   never a path). The OS lets go when the process ends, however it ends. A node or writer on that
+   machine that finds the latest term's lock free takes the term as over without waiting out its
+   mark (invariant 17's 30 s), unless the file says `restarting` from the last 30 s: a leader that
+   execs to rejoin (`restart`) says so first and takes the lock back (`relock`). Another machine, or
+   another user, finds no file, and the mark decides as before; a member that heard its leader keeps
+   the 5 s lease. `smoke.py`: "a node killed, the next writer on this machine writes at once (the OS
+   let go of its term)"; `harness.py serverless`: the INSERT after the leader's kill under 10 s, and
+   "a writer with another temporary folder still waits".
+384. **A leader killed and started again takes the next term; only its own restart takes its term back**
+   (`cluster::coming_back`): a node whose address leads the latest term takes it back only when the
+   term's lock file here is still held or says `restarting` (invariant 370's file: an exec, Windows'
+   new process, the supervisor's restart). Killed and started again by its service, or in a new
+   container (no file here), it claims the next term as it starts. Taken back, its followers' lease ran
+   out while it opened the lake on a bucket, one of them claimed the next term, and both opened the
+   lake as leader in turn, the first fenced (writes waited 12–15 s on simulated R2, 21 s on R2).
+   `resilience_check.py restart`: "kill 1: …and no node opened the lake as leader only to be fenced".
+426. **A segment the catalog lists has its rows, so a reader that misses them waits** (`Catalog::inline`): a segment
+   and its inline rows (`d/`) are written in one commit and expired in one, but a follower's view can hold less than
+   its commit number for a moment while a new writer opens the lake, after its mirror let its streamed copy go. A
+   reader then reads again (20 ms, doubling to 500 ms, 10 s in all), its marks moved on between tries; a writer's miss,
+   or one past the wait, is still an error. A failover's reader once got "500: missing inline segment 19178".
+   `cargo test --lib store::tests::a_listed_segment_waits_for_its_inline_rows` (fails at its first read without it).
+429. **A table's entry is parsed once a version, wherever a request reads it** (`Catalog::parsed`, `Catalog::meta`): an
+   LRU of parsed entries by key (256, 16 MB of raw bytes), a hit when the bytes are the ones it was parsed from. A
+   per-request read of one table's entry goes through `cat.meta`, not `cat.get::<TableMeta>`; whole scans of every
+   entry, writes and restarts parse as before. `cargo test --lib store::`.
+430. **A write's retry mark goes once no resend can come** (`store::kept_ms(producer, now)`, `log::Producers`): a job a
+   client named is remembered for `copy::retention_ms` (64 days), unless its name starts `auto-`; an id that starts
+   `auto-` (a client's own: `log::auto_job`'s `auto-` and 32 hex digits, an older client's `auto-{producer}-{n}`, or a
+   user's `auto-` name) is remembered for `store::retry_ms` (twice the lock lease), as are a transaction's COMMIT and
+   a COPY's chunks; an `auto-until<S>-…` id (the Python and JS clients') until `S` (its last resend time, unix
+   seconds) plus the retry window, counted from the commit, a day at most. Every other producer is kept for good. A mark goes by the expiry key it was committed with, only while its seq
+   still matches, never in a sequencer's first retry window; at most 10 000 a commit (`Catalog::scan_first`), and expiries leave
+   a commit quiet. A mark that is due but not yet expired by a commit still answers a resend as a duplicate (`commit`
+   checks before `settle`). A job's request answers `{"duplicate":true}` before its statement runs when its mark is kept
+   (`write::run_listed`). A new kind of producer names its window in `kept_ms`.
+   `cargo test --release --lib log:: store::`, harness `writes`.
+432. **A lake's folder takes conditional overwrites** (`store::Local`): SlateDB's collector advances its manifest and
+   compactions boundary files with `PutMode::Update` before it deletes, and on a store that refuses one it deletes no
+   old manifest or compaction record, so the catalog grows for good (5 h at 25 inserts a second: 206 → 13,373 objects,
+   commits' p95 0.4 → 5.2 ms). A store a catalog opens on takes them; the boundary files stay on. SlateDB's errors
+   reach the `pondra` command's stderr (`cli::main`). `cargo test --lib store::`, harness `versions`.
+434. **A lake keeps its newest 16 to 32 leadership records, and a claim that finds a newer term lets go** (`terms::claim`,
+   `prune`). After its put, a claim lists `cluster/term` while it writes its `alive` mark, one round trip for both: a term
+   above its own number means a newer leader holds the lake, so the claim deletes its own `alive` mark, lets its lock go,
+   and returns no term (its record stays; a later prune removes it). Above 32 terms, the claim also lists `alive` and `left`
+   (one round trip) and deletes everything below the newest 16, awaited and capped at 10 s, so a one-off writer's prune
+   finishes before it exits. A lake of 32 or fewer pays no more than the term listing. The superseded check holds
+   (`terms::superseded`): a leader is superseded when term m+1 exists or its own `term/m` is gone, and a record goes only
+   once 16 newer terms exist, so a gone record means a newer leader. `cargo test --lib terms::`; harness `serverless`
+   (34 one-off INSERTs, which cross 32: at most 32 terms kept, the newest among them, the table reads back 34 rows, and
+   nothing below the oldest kept in `alive` or `left`).
+460. **A log segment's entry is parsed once a version** (`Catalog::segments`): every reader of the log's segments goes
+   through `cat.segments`, never `cat.scan::<Segment>`: the tier loop, a table's log tail at each query, key lookups
+   (`Lake::segments_after`), Kafka fetches, the change feed, live queries, reruns, tasks and expiry. One cache: the
+   same LRU as invariant 429 (`Parsed`), by key, a hit only for the bytes it was parsed from, bounded at 65,536
+   segments and 64 MB charged raw and parsed (`segment_charge`); a pass over more entries than it keeps doesn't
+   push the tail's out. A search for where the log starts reads keys only. `cargo test --lib store::tests::a_segment`
+485. **A `pondra sql` read opens the catalog from its snapshot only while the bucket shows nothing newer** (`kv::snapshot`,
+   l1-wip/catalog-plan.md piece 2). A leader writes `catalog/snapshot/{commit}-{term}-{mark}` (every record a read of the
+   whole store finds at that commit, zstd) only with nothing in flight, the commit turn held for a moment: at its clean
+   stop once its tasks end (`Held::stop`), and a minute after the last try at most while its catalog changes (once after
+   it starts, then never while idle). `mark` is the last WAL file its writer wrote (`kv::slate::WholeWal`): every write
+   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
+   terms side by side, then reads the newest and lists the WAL after its mark side by side, and trusts it only when its
+   term is the latest and the WAL holds nothing after the mark: every commit, and every writer's open (its fence), adds
+   a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
+   Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
+   waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
