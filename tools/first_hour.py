@@ -5,14 +5,17 @@
   python3 tools/first_hour.py --form inprocess (--wheel PATH | --lib PATH) [--rows 100000] [--json OUT] [--keep]
   python3 tools/first_hour.py --form memory (--wheel PATH | --lib PATH) [--rows 100000] [--json OUT] [--keep]
   python3 tools/first_hour.py --form cluster (--wheel PATH | --bin PATH) [--rows 100000] [--port 20900] [--json OUT] [--keep]
+  python3 tools/first_hour.py --form page --pkg DIR [--rows 100000] [--port 20900] [--json OUT] [--keep]
 
   --form    server: one `pondra serve` over HTTP and the Kafka door; inprocess: a program's `pondra.connect(<folder>)`;
             memory: a program's `pondra.connect()`, a lake in memory; cluster: three `pondra serve` nodes on one lake,
-            each query spread over them
+            each query spread over them; page: web/pkg's module (a page) in Node behind a port, its lake in memory
   --wheel   install into a fresh venv (python -m venv, then pip install the wheel); the step is timed
   --bin     (server, cluster) a binary already built: no install (the install step reports ms null)
   --lib     (inprocess, memory) the library (libpondra.so) already built: no install; the program runs with this
             checkout's python/ first on its path and PONDRA_LIBRARY=PATH (the install step reports ms null)
+  --pkg     (page) the folder holding pondra_web.js and pondra_web_bg.wasm (web/pkg): no install, the step reports
+            ms null and the two files' size
   --rows    rows of orders.csv (at least 30; the same every run: seeded)
   --port    (server) the node's HTTP port; its Kafka door is port + 1. (cluster) the nodes' HTTP ports are port,
             port + 2 and port + 4, each one's Kafka door the port above it (20900-20905 by default)
@@ -46,6 +49,19 @@ install is the parent's, as the server's is. What differs from the server's step
                      then oslo), each waiting for its version before the next
   stop               inprocess: the lake folder's bytes are left on disk; memory: the work folder holds no lake folder
 
+The page form runs web/pkg's module (`pondra_web.js` + `pondra_web_bg.wasm`, from --pkg) as a page: tools/page_serve.mjs
+puts it behind --port in Node, and the server form's HTTP helpers (`sql`, `http`, `put_file`) drive it unchanged. The
+steps are the server form's, named the same, with these differences:
+  install            --pkg: the two files are checked and their size noted; no install (ms null)
+  start              node (on PATH) runs page_serve.mjs; the JSON line with its url is read (60 s); then SELECT 1 answers 1.
+                     A page has no GET /stats, so readiness is that line and that answer
+  follow a Postgres  not this form's: a page opens no Kafka door (ms null and the reason; it does not fail the run)
+    table
+  keep its history   the Python forms' steps (1,000 rows by one INSERT ... VALUES; the scd = 2 view; two UPDATEs of id 1),
+                     through the same `sql_history` helper
+  stop               SIGTERM; SIGKILL after 10 s. The page's lake is in memory: it ends with the process
+The page's sampler line counts the `node` process (processes 1, pondra 0); its lake is in memory, so disk is 0.
+
 The cluster form runs three `pondra serve` nodes on ONE lake folder (ports port, port + 2, port + 4; each Kafka door
 one above) and does the server form's steps, each step asking or writing on a node it chooses:
   start              every node answers GET /stats 200, exactly one leads and the others follow it (the note names the leader's port)
@@ -67,6 +83,7 @@ import datetime
 import json
 import os
 import random
+import select
 import shutil
 import signal
 import socket
@@ -392,6 +409,26 @@ def key_history(producer, do, ask, model):
     return check_history(ask, initial)
 
 
+def sql_history(do, ask):
+    """The keep-its-per-key-history step of the SQL-only forms (the Python forms, the page): 1,000 customers by one
+    INSERT ... VALUES, the scd = 2 view tracking city, id 1 moved twice, each move seen (through `ask`) before the next.
+    Returns the versions as (city, current) pairs, the last one current."""
+    do("CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, city VARCHAR)")
+    model = {i: {"id": i, "name": f"n{i}", "city": CITIES[i % 4]} for i in range(1, 1001)}
+    values = ", ".join(f"({r['id']}, '{r['name']}', '{r['city']}')" for r in model.values())
+    do(f"INSERT INTO customers SELECT * FROM (VALUES {values}) AS v(id, name, city)")
+    count = int(ask("SELECT count(*) AS n FROM customers")[0]["n"])
+    if count != 1000:
+        raise RuntimeError(f"customers has {count} rows, not 1000")
+    do("CREATE MATERIALIZED VIEW customer_history (PRIMARY KEY (id)) WITH (scd = 2, track = (city)) "
+       "AS SELECT id, name, city FROM customers")
+    initial = model[1]["city"]
+    for versions, city in ((2, "rome"), (3, "oslo")):
+        do(f"UPDATE customers SET city = '{city}' WHERE id = 1")
+        wait_versions(ask, versions)
+    return check_history(ask, initial)
+
+
 def leader_port(ports):
     """The port of the one node leading, when every node answers GET /stats 200, exactly one says role leader, and
     every node names the same leader (resilience_check's one_leader rule); else None."""
@@ -658,6 +695,108 @@ def cluster(a):
             "lake": lake, "venv": venv, "given": "--bin"}
 
 
+def page_url(proc, errf, secs=60):
+    """The one JSON line tools/page_serve.mjs prints once it listens: its url. Raises if the process exits first (with
+    its page.err's tail) or the line does not come in `secs`."""
+    deadline = time.monotonic() + secs
+    while True:
+        if select.select([proc.stdout], [], [], 0.1)[0]:
+            line = proc.stdout.readline()
+            if not line:  # (end of the pipe: the process ended before its line)
+                proc.wait()
+                raise RuntimeError(f"page_serve.mjs exited ({proc.returncode}) before its url: {tail(errf)}")
+            return json.loads(line)["url"]
+        if proc.poll() is not None:
+            raise RuntimeError(f"page_serve.mjs exited ({proc.returncode}) before its url: {tail(errf)}")
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"no url line from page_serve.mjs in {secs} s")
+
+
+def page(a):
+    """The page form: web/pkg's module, a page on its own lake in memory, behind a port in Node (tools/page_serve.mjs)
+    and driven over HTTP as the server form drives a node. Returns the steps and the headline, as the server's does."""
+    steps, proc, errf = [], None, None
+    first_answer_ms = None
+    lake_note = "the page's lake is in memory: it ends with the process"
+    ask = do = (lambda text: sql(a.port, text))
+    try:
+        with Step("install", a, steps, timed=False) as s:
+            files = [os.path.join(a.pkg, name) for name in ("pondra_web.js", "pondra_web_bg.wasm")]
+            for path in files:
+                if not os.path.isfile(path):
+                    raise RuntimeError(f"no file at {path}")
+            size = round(sum(os.path.getsize(path) for path in files) / MB, 1)
+            s.note = f"given --pkg: the module's files ({size} MB), no install"
+
+        a.sampler.measuring = True
+        with Step("start", a, steps) as s:
+            if not port_free(a.port):
+                raise RuntimeError(f"port {a.port} is already in use")
+            if shutil.which("node") is None:
+                raise RuntimeError("node is not on PATH: the page form runs tools/page_serve.mjs in Node")
+            errf = open(os.path.join(a.work, "page.err"), "w")
+            proc = subprocess.Popen(["node", os.path.join(REPO, "tools", "page_serve.mjs"), "--pkg", a.pkg,
+                                     "--port", str(a.port)],
+                                    stdout=subprocess.PIPE, stderr=errf, text=True)
+            errf.close()
+            url = page_url(proc, errf.name)
+            if url != f"http://127.0.0.1:{a.port}":
+                raise RuntimeError(f"page_serve.mjs listens at {url}, not on port {a.port}")
+            one = ask("SELECT 1 AS one")
+            if int(one[0]["one"]) != 1:
+                raise RuntimeError(f"SELECT 1 answered {one!r}")
+            s.note = f"a page in Node on 127.0.0.1:{a.port}"
+        first_answer_ms = steps[-1]["ms"]  # (the end of the start step)
+
+        with Step("load a file", a, steps) as s:
+            data, sums = make_orders(a.rows)
+            put_file(a.port, "orders.csv", data)
+            do("CREATE TABLE orders AS SELECT * FROM read_csv('orders.csv', header => true)")
+            n = check_loaded(ask, a.rows)
+            s.note = f"{n} rows from orders.csv ({len(data) // 1024} KB)"
+
+        with Step("query", a, steps) as s:
+            groups, total = check_query(ask, sums, a.rows)
+            s.note = f"{groups} groups; counts sum to {total}; sums equal the script's to the cent"
+
+        with Step("a live view", a, steps) as s:
+            lag = check_live_view(do, ask, a.rows)
+            s.note = f"the INSERT's row in the view {lag} ms after its answer"
+
+        with Step("a dashboard", a, steps) as s:
+            put_file(a.port, "first-hour.sql", b"SELECT day, s FROM daily ORDER BY day\n")
+            status, body = http(a.port, "GET", "/files/first-hour.sql")
+            if status != 200:
+                raise RuntimeError(f"GET /files/first-hour.sql answered {status}")
+            rows = check_dashboard(ask, body)
+            s.note = f"a SQL file saved, read back and run as its Chart tab runs it: {len(rows)} rows, one a day"
+
+        why = "Debezium's events come through a server's Kafka door; a page opens no doors (its one request API is all it answers)"
+        print(f"--   {'follow a Postgres table':<26}{'-':>10}  not this form's: {why}", flush=True)
+        steps.append({"step": "follow a Postgres table", "ms": None, "ok": None, "note": why})
+
+        with Step("keep its per-key history", a, steps) as s:
+            seen = sql_history(do, ask)
+            s.note = f"id 1: {', '.join(c for c, _ in seen)}; only the last current"
+
+        with Step("stop", a, steps) as s:
+            proc.terminate()
+            try:
+                s.note = f"exited {proc.wait(10)} on SIGTERM; {lake_note}"
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                s.note = f"no exit 10 s after SIGTERM: SIGKILL; {lake_note}"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if errf is not None and not errf.closed:
+            errf.close()
+    return {"steps": steps, "first_answer_ms": first_answer_ms, "first_followed_row_ms": None, "binary": None,
+            "lake": None, "venv": None, "given": "--pkg"}
+
+
 def python_steps(a, steps):
     """The Python forms' steps, in this process (the child): `pondra.connect()` and what it answers. Returns the
     result the parent reads: the steps, first_answer_ms and the lake's folder (inprocess) or None (memory)."""
@@ -711,20 +850,7 @@ def python_steps(a, steps):
         steps.append({"step": "follow a Postgres table", "ms": None, "ok": None, "note": why})
 
         with Step("keep its per-key history", a, steps) as s:
-            do("CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, city VARCHAR)")
-            model = {i: {"id": i, "name": f"n{i}", "city": CITIES[i % 4]} for i in range(1, 1001)}
-            values = ", ".join(f"({r['id']}, '{r['name']}', '{r['city']}')" for r in model.values())
-            do(f"INSERT INTO customers SELECT * FROM (VALUES {values}) AS v(id, name, city)")
-            count = int(ask("SELECT count(*) AS n FROM customers")[0]["n"])
-            if count != 1000:
-                raise RuntimeError(f"customers has {count} rows, not 1000")
-            do("CREATE MATERIALIZED VIEW customer_history (PRIMARY KEY (id)) WITH (scd = 2, track = (city)) "
-               "AS SELECT id, name, city FROM customers")
-            initial = model[1]["city"]
-            for versions, city in ((2, "rome"), (3, "oslo")):
-                do(f"UPDATE customers SET city = '{city}' WHERE id = 1")
-                wait_versions(ask, versions)
-            seen = check_history(ask, initial)
+            seen = sql_history(do, ask)
             s.note = f"id 1: {', '.join(c for c, _ in seen)}; only the last current"
 
         with Step("stop", a, steps) as s:
@@ -809,7 +935,7 @@ def python_form(a):
             "binary": binary, "lake": result["lake"], "venv": venv, "given": "--lib"}
 
 
-FORMS = {"server": server, "cluster": cluster, "inprocess": python_form, "memory": python_form}
+FORMS = {"server": server, "cluster": cluster, "inprocess": python_form, "memory": python_form, "page": page}
 
 
 def summary(res, m):
@@ -836,11 +962,12 @@ def summary(res, m):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="A new user's first hour with Pondra, scripted and timed.")
-    ap.add_argument("--form", choices=sorted(FORMS), help="server, cluster, inprocess or memory (required)")
+    ap.add_argument("--form", choices=sorted(FORMS), help="server, cluster, inprocess, memory or page (required)")
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--wheel", help="install this wheel into a fresh venv (timed)")
     src.add_argument("--bin", help="run this pondra binary (no install; the server and cluster forms only)")
     src.add_argument("--lib", help="run with this built libpondra.so (no install; the inprocess and memory forms only)")
+    ap.add_argument("--pkg", metavar="DIR", help="the page form's module folder (pondra_web.js, pondra_web_bg.wasm: web/pkg)")
     ap.add_argument("--rows", type=int, default=100000, help="rows of orders.csv (default 100000, at least 30)")
     ap.add_argument("--port", type=int, default=20900,
                     help="the node's HTTP port; the Kafka door is port + 1 (cluster: nodes at port, port + 2, port + 4)")
@@ -854,18 +981,27 @@ def main(argv=None):
         a.form = a.child
         return child_main(a)
     if not a.form:
-        ap.error("--form is required (server, cluster, inprocess or memory)")
-    if not (a.wheel or a.bin or a.lib):
-        ap.error("give --wheel, or --bin (server, cluster) or --lib (inprocess, memory)")
-    if a.form in ("server", "cluster") and a.lib:
-        ap.error(f"--lib is for the Python forms (inprocess, memory); --form {a.form} takes --wheel or --bin")
-    if a.form not in ("server", "cluster") and a.bin:
-        ap.error(f"--bin is the server and cluster forms'; --form {a.form} takes --wheel or --lib")
+        ap.error("--form is required (server, cluster, inprocess, memory or page)")
+    if a.form == "page":
+        if not a.pkg:
+            ap.error("--form page needs --pkg DIR (the folder holding pondra_web.js and pondra_web_bg.wasm)")
+        if a.wheel or a.bin or a.lib:
+            ap.error("--form page takes only --pkg: the module is a file, with no install, binary or library")
+    else:
+        if a.pkg:
+            ap.error(f"--pkg is the page form's; --form {a.form} takes --wheel, or --bin (server, cluster) or --lib (inprocess, memory)")
+        if not (a.wheel or a.bin or a.lib):
+            ap.error("give --wheel, or --bin (server, cluster) or --lib (inprocess, memory)")
+        if a.form in ("server", "cluster") and a.lib:
+            ap.error(f"--lib is for the Python forms (inprocess, memory); --form {a.form} takes --wheel or --bin")
+        if a.form not in ("server", "cluster") and a.bin:
+            ap.error(f"--bin is the server and cluster forms'; --form {a.form} takes --wheel or --lib")
     if a.rows < 30:
         ap.error("--rows must be at least 30 (the view's days)")
     a.bin = os.path.abspath(a.bin) if a.bin else None
     a.lib = os.path.abspath(a.lib) if a.lib else None
     a.wheel = os.path.abspath(a.wheel) if a.wheel else None
+    a.pkg = os.path.abspath(a.pkg) if a.pkg else None
     a.t0 = time.monotonic()
     a.work = tempfile.mkdtemp(prefix="first-hour-")
     sampler = a.sampler = Sampler()
