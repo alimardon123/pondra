@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, OnceLock};
 use std::time::Duration;
-use crate::settings::{node, Kind, Setting, Settings, Unset};
+use crate::settings::{node, Kind, Setting, Settings, Topic, Unset};
 use crate::telemetry::{kv, kv_int, SpanKind};
 
 const EMBEDS: usize = 64; // texts in one embeddings request
@@ -69,12 +69,18 @@ static REQUESTS: crate::node_metrics::Metric = crate::node_metrics::Metric {
 
 /// The endpoint the AI functions call, and how (the registry's settings section, `settings.rs`).
 pub const SETTINGS: &[Setting] = &[
-    node("PONDRA_AI_CALLS", Kind::Int, Unset::Is("16")),
-    node("PONDRA_AI_KEY", Kind::Secret, Unset::No),
-    node("PONDRA_AI_MODEL", Kind::Text, Unset::Is("llama3.2")),
-    node("PONDRA_AI_TIMEOUT_SECS", Kind::Secs, Unset::Is("300")),
-    node("PONDRA_AI_URL", Kind::Url, Unset::Is("http://127.0.0.1:11434/v1")),
-    node("PONDRA_EMBED_MODEL", Kind::Text, Unset::Is("nomic-embed-text")),
+    node("PONDRA_AI_CALLS", Kind::Int, Unset::Is("16"))
+        .on(Topic::Ai, r#"requests a node has in flight to that endpoint at most, from all its queries together"#),
+    node("PONDRA_AI_KEY", Kind::Secret, Unset::No)
+        .on(Topic::Ai, r#"sent as a bearer token to that endpoint, if it wants one"#),
+    node("PONDRA_AI_MODEL", Kind::Text, Unset::Is("llama3.2"))
+        .on(Topic::Ai, r#"the model `ai_complete` uses when the call names none"#),
+    node("PONDRA_AI_TIMEOUT_SECS", Kind::Secs, Unset::Is("300"))
+        .on(Topic::Ai, r#"how long one request may take before its rows are `NULL`"#),
+    node("PONDRA_AI_URL", Kind::Url, Unset::Is("http://127.0.0.1:11434/v1"))
+        .on(Topic::Ai, r#"the OpenAI-compatible endpoint that [`ai_complete` and `ai_embed`](/pondra/sql/functions/#models) call"#),
+    node("PONDRA_EMBED_MODEL", Kind::Text, Unset::Is("nomic-embed-text"))
+        .on(Topic::Ai, r#"the model `ai_embed` uses when the call names none"#),
 ];
 
 pub fn register(ctx: &SessionContext) {
