@@ -380,20 +380,20 @@ pub const CORE: &[Setting] = &[
     // (`pondra serve --ack`, auto by default there; unset: PONDRA_REPLICAS decides, `replica::Ack`. A session may ask for
     // durable acks alone: `set::durable`)
     node("PONDRA_ACK", Text, No).session().only(&["durable"], "22023", "a session may ask for durable acks alone, each write acknowledged once it is in the bucket (SET ack = 'durable'); RESET ack leaves it to the node's --ack")
-        .on(Topic::SetByPondra, r#"Set by `pondra serve`, from `--ack` (`auto` by default): when a write is acknowledged: `auto`, `durable` or `replicated`. Like `PONDRA_REPLICAS`, `serve` sets it from its flag: use the flag. A session may ask for durable acks alone: `SET ack = 'durable'`"#),
+        .on(Topic::SetByPondra, r#"set by `pondra serve`, from `--ack` (`auto` by default): when a write is acknowledged: `auto`, `durable` or `replicated`. Like `PONDRA_REPLICAS`, `serve` sets it from its flag: use the flag. A session may ask for durable acks alone: `SET ack = 'durable'`"#),
     node("PONDRA_ADMIN_TOKEN", Secret, No).flag("write-token", "")
         .on(Topic::Access, r#"the admin token, when `--admin-token` is not given. A node also sends it when it calls other nodes. With no `PONDRA_SECRET_KEY`, it is the master key too, so every node needs the same one"#),
     node("PONDRA_ADMIN_TOKEN_PREVIOUS", Secret, No)
         .on(Topic::Access, r#"the admin token before it changed, while it is the master key: what it sealed still opens, and the leader rewraps it with the new one when it starts"#),
     node("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", Bool, No)
-        .on(Topic::Access, r#"`true`: this node may install and run an extension whose file no one signed (`INSTALL name FROM 'file or URL'`). Every extension is unsigned for now, so an admin starts each node that should run one with it."#)
+        .on(Topic::Access, r#"`true`: this node may install and run an extension whose file no one signed (`INSTALL name FROM 'file or URL'`). Every extension is unsigned for now, so an admin starts each node that should run one with it"#)
         .says_default(r#"off"#),
     node("PONDRA_AUDIT", List, Is("role,ddl,function"))
         .on(Topic::Access, r#"what the [audit log](/pondra/guides/security/#the-audit-log) keeps, by class: `role`, `ddl`, `function`, `write`, `read`, `misc`, `all`, or `off`. Refusals are always kept, and a protected database's row writes unless `off`"#),
     node("PONDRA_AUDIT_DAYS", Days, Is("90"))
         .on(Topic::Access, r#"how many days `pondra.audit` keeps. Read when the log is first made"#),
     node("PONDRA_BACKGROUND_SHARE", Float, Is("0.25"))
-        .on(Topic::Memory, r#"the share of a node's time its merges and compactions take while it answers statements or takes writes: after one that ran beside them, the next waits three times as long as it took (at a quarter)."#), // (`pace`: R1)
+        .on(Topic::Memory, r#"the share of a node's time its merges and compactions take while it answers statements or takes writes: after one that ran beside them, the next waits three times as long as it took (at a quarter)"#), // (`pace`: R1)
     node("PONDRA_BLOCKING_THREADS", Int, Of(blocking_threads)).process()
         .on(Topic::Memory, r#"the most blocking threads a node keeps for file reads and writes. Each one goes after a second idle"#)
         .says_default(r#"four a core, at least 16 (512 on Windows)"#), // (the runtime's: `spawns::runtime`)
@@ -490,32 +490,32 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_HISTORY_RATE", Int, Is("500"))
         .on(Topic::Access, r#"at most this many rows a second a node in `pondra.history`; past it, fast statements that went well are counted in one row (`class = 'skipped'`). Slow and failed ones are always written"#),
     node("PONDRA_HOT_GB", Gb, No)
-        .on(Topic::Memory, r#"the most the cache of hot columns (the columns queries read lately, kept decoded) may hold."#)
+        .on(Topic::Memory, r#"the most the cache of hot columns (the columns queries read lately, kept decoded) may hold"#)
         .says_default(r#"half of the machine's memory; a page, and `pondra sql`: within the query memory"#),
     node("PONDRA_ICEBERG_FILES", Text, Is("round"))
-        .on(Topic::Housekeeping, r#"when a table published in Iceberg has a version's manifest list and metadata file written. `round`: as the version is published, for engines that read the table's folder (Snowflake, Athena, `iceberg_scan`)."#),
+        .on(Topic::Housekeeping, r#"when a table published in Iceberg has a version's manifest list and metadata file written. `round`: as the version is published, for engines that read the table's folder (Snowflake, Athena, `iceberg_scan`)"#),
     node("PONDRA_INLINE_KB", Kb, No)
         .on(Topic::Housekeeping, r#"a write smaller than this is carried inside the commit. A bigger one is written as its own object first. Setting it fixes the value"#)
         .says_default(r#"`64`, or `1024` while acks are replicated (`--ack replicated`, or `auto` in a lake of 3 or more nodes)"#), // (64, or 1024 while acks count followers' copies: `log::inline_bytes`)
     node("PONDRA_JOIN_ORDER", Int, Is("2"))
         .on(Topic::Spread, r#"how much cheaper a new join order must look before it is taken. `0` turns join reordering off"#),
     node("PONDRA_KAFKA_GROUP_DAYS", Days, Is("7"))
-        .on(Topic::Housekeeping, r#"a Kafka consumer group that has committed an offset keeps the log's records of its topic it hasn't read yet, up to this many days old, so a consumer that stops and comes back reads every record it missed. Older ones go with retention, as Kafka's would."#),
+        .on(Topic::Housekeeping, r#"a Kafka consumer group that has committed an offset keeps the log's records of its topic it hasn't read yet, up to this many days old, so a consumer that stops and comes back reads every record it missed. Older ones go with retention, as Kafka's would"#),
     node("PONDRA_MONITOR_DAYS", Days, Is("90"))
         .on(Topic::Access, r#"how many days the hourly versions the monitors keep, which `pondra.table_metrics` shows past the ones a table's record tells, are kept. Read when they are first kept"#),
     test("PONDRA_KEEP_AT_ONCE", Int, No),
     test("PONDRA_KEEP_PARQUET", Text, No),
     node("PONDRA_KEYED_PAST", Text, No)
-        .on(Topic::Housekeeping, r#"A keyed table nobody else reads keeps, for its retention, the versions of its rows that its merges replace, in history files of its own, so `AT (VERSION => n)`, `AT (TIMESTAMP => t)` and `RESTORE` read it as it was then"#)
+        .on(Topic::Housekeeping, r#"a keyed table nobody else reads keeps, for its retention, the versions of its rows that its merges replace, in history files of its own, so `AT (VERSION => n)`, `AT (TIMESTAMP => t)` and `RESTORE` read it as it was then"#)
         .says_default(r#"on"#), // (on unless set off, as PONDRA_HISTORY: `tier::keyed_past_on`)
     node("PONDRA_KMS_COMMAND", Text, No)
         .on(Topic::Access, r#"a key service in place of the master key: a command run with `wrap` or `unwrap` and a data key on its input, answering on its output (a script over `aws kms`, `gcloud kms`, `az keyvault key` or Vault's transit)"#),
     test("PONDRA_LATE_ROWS", Text, No),
     node("PONDRA_LANGUAGE", Text, No).session()
-        .on(Topic::Spread, r#"the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect=spark` in `PONDRA_SQL_OPTIONS` names Spark SQL too."#)
+        .on(Topic::Spread, r#"the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect=spark` in `PONDRA_SQL_OPTIONS` names Spark SQL too"#)
         .says_default(r#"`pondra`"#),
     node("PONDRA_LAUNCHER", Path, No)
-        .on(Topic::SetByPondra, r#"Set by `pondra.connect()`, for the node it opens in the process: the `pondra` executable the node starts its helpers with (a `pondra lead` of a lake nobody leads). A library has no executable of its own to start again"#),
+        .on(Topic::SetByPondra, r#"set by `pondra.connect()`, for the node it opens in the process: the `pondra` executable the node starts its helpers with (a `pondra lead` of a lake nobody leads). A library has no executable of its own to start again"#),
     node("PONDRA_LEARN", Bool, No)
         .on(Topic::Access, r#"`on`: the planner uses what runs learned (`pondra.learned`); by default they are learned and listed, not used"#)
         .says_default(r#"off"#),
@@ -542,13 +542,13 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_MEMORY_CACHE_MB", Mb, Is("1024")).was(&["PONDRA_CACHE_MB"])
         .on(Topic::Memory, r#"the query read cache in memory (a bucket's byte ranges; half as much again for lookups' row groups). Set, it is that cache's own budget, beside `PONDRA_MEMORY_GB`; unset, the cache sits inside `PONDRA_MEMORY_GB`"#), // (beside PONDRA_CACHE_GB, the SSD tier)
     node("PONDRA_MEMORY_LAKE_GB", Gb, No)
-        .on(Topic::Memory, r#"what a lake held in memory (`connect()`, `:memory:`) keeps in memory."#)
+        .on(Topic::Memory, r#"what a lake held in memory (`connect()`, `:memory:`) keeps in memory"#)
         .says_default(r#"a quarter of the machine's memory"#),
     node("PONDRA_MEMORY_MAX_GB", Gb, No).process()
-        .on(Topic::Memory, r#"the memory (GB) past which the node stops the query that grew it (SQLSTATE `53200`) rather than be killed, in every form, a program's own process too (a lake opened with `connect()` in Python or JavaScript)."#)
+        .on(Topic::Memory, r#"the memory (GB) past which the node stops the query that grew it (SQLSTATE `53200`) rather than be killed, in every form, a program's own process too (a lake opened with `connect()` in Python or JavaScript)"#)
         .says_default(r#"85% of the machine's or container's memory; a page: 3 GB, or 3/8 of the device's memory when the browser says it (`navigator.deviceMemory`), or 1 GB on a phone or tablet whose browser doesn't"#), // (the process's line: its memory root and its watch, `ledger::Root`, `oom`)
     node("PONDRA_PAGES_MB", Mb, Is("256"))
-        .on(Topic::Memory, r#"the memory for answers of more than 10,000 rows that a node keeps, so the console turns their pages (`GET /sql/pages/{id}`) without running them again. Each is kept 20 minutes after it was last read; past this size, the least lately read go first."#),
+        .on(Topic::Memory, r#"the memory for answers of more than 10,000 rows that a node keeps, so the console turns their pages (`GET /sql/pages/{id}`) without running them again. Each is kept 20 minutes after it was last read; past this size, the least lately read go first"#),
     node("PONDRA_PIN_LEASE_SECS", Secs, Is("1209600"))
         .on(Topic::Memory, r#"on a base: a branch on another server's pin that isn't renewed for this long goes, and with it what the base kept for that branch ([branches across servers](/pondra/guides/environments/#production-on-a-server-of-its-own))"#)
         .says_default(r#"`1209600` (14 days)"#),
@@ -564,7 +564,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_PURGE_ROWS", Int, Is("100000"))
         .on(Topic::Housekeeping, r#"after `UPDATE`, `DELETE` and `MERGE` on an append table, its files are rewritten without the old rows once this many, or a tenth of the table, are waiting. A table that publishes a format is rewritten every round"#),
     node("PONDRA_PYTHON", Path, No)
-        .on(Topic::Finding, r#"the first Python that `--python auto` tries. It needs the `pondra` package and pyarrow."#),
+        .on(Topic::Finding, r#"the first Python that `--python auto` tries. It needs the `pondra` package and pyarrow"#),
     node("PONDRA_PYTHON_PROBE_SECS", Secs, Is("15"))
         .on(Topic::Finding, r#"how long `--python auto` (and the console's **Choose the Python…**) waits for each Python it tries. One that doesn't answer in time, such as a broken install, is passed over"#),
     node("PONDRA_QUERIES", Int, Of(queries))
@@ -579,17 +579,17 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_REJOIN_DRAIN_SECS", Secs, Is("10"))
         .on(Topic::Stopping, r#"how long a node that restarts to rejoin its cluster (after its leader is gone, or a newer one leads) waits for the requests it is running to answer, at most 15 s. A node that only follows a newer leader waits `PONDRA_FOLLOW_DRAIN_SECS` instead. `0`: it restarts at once"#),
     node("PONDRA_REPLICAS", Int, Is("1"))
-        .on(Topic::SetByPondra, r#"Set by `pondra serve`, from `--ack` and `--replicas` (1 with `--ack durable`): how many nodes hold a write before it is acknowledged, for the rest of the node. Setting it in the environment has no effect: `serve` overwrites it. Use the flags"#),
+        .on(Topic::SetByPondra, r#"set by `pondra serve`, from `--ack` and `--replicas` (1 with `--ack durable`): how many nodes hold a write before it is acknowledged, for the rest of the node. Setting it in the environment has no effect: `serve` overwrites it. Use the flags"#),
     node("PONDRA_RUNS_DAYS", Days, Is("30"))
         .on(Topic::Housekeeping, r#"how many days the run log, `pondra.runs`, keeps. Read when the log is first made"#),
     node("PONDRA_SECRET_KEY", Secret, No)
-        .on(Topic::Access, r#"the master key that wraps each [secret's](/pondra/sql/statements/#files-and-secrets) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one."#)
+        .on(Topic::Access, r#"the master key that wraps each [secret's](/pondra/sql/statements/#files-and-secrets) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one"#)
         .says_default(r#"one made for the machine"#),
     node("PONDRA_SECRET_KEY_PREVIOUS", Secret, No)
         .on(Topic::Access, r#"the master key before it changed: secrets' keys and the lake's own keys it wrapped still open, and the leader rewraps them with the new one when it starts"#),
     node("PONDRA_SERVE_STORE", Bool, No).flag("reader", "Serve this lake's store to nodes on other machines, which open it as \
         pondra://host:port. Needs an admin token, the same on every node; this node leads the lake. A folder or :memory: only.")
-        .on(Topic::Objects, r#"Serve this lake's store to nodes on other machines, which open it as `pondra://host:port`. Needs an admin token, the same on every node; this node leads the lake. A folder or `:memory:` only."#),
+        .on(Topic::Objects, r#"serve this lake's store to nodes on other machines, which open it as `pondra://host:port`. Needs an admin token, the same on every node; this node leads the lake. A folder or `:memory:` only"#),
     node("PONDRA_SESSION_HOURS", Hours, Is("12"))
         .on(Topic::Access, r#"how long a user's session lasts (`POST /login`, a Flight handshake)"#),
     node("PONDRA_SESSION_IDLE_SECS", Secs, Is("3600"))
@@ -616,7 +616,7 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Spread, r#"how many spilled runs a merge (a sort's, a GROUP BY's) reads at once: one pass when its memory holds them all, and each pass more writes the rows again. Set, it is both numbers; `0` is DataFusion's own, no limit, where a sort's merge can take all of the query memory"#)
         .says_default(r#"512 over the partitions, from 4 to 64; for the sorts feeding a window, the query memory a partition has in 8 MB, from 4 to 64"#),
     node("PONDRA_SPILL_GB", Gb, No)
-        .on(Topic::Spread, r#"how much a node's queries may spill, written compressed (LZ4: `datafusion.execution.spill_compression=uncompressed` in `PONDRA_SQL_OPTIONS` writes it as it is). Past it a query is refused with SQLSTATE `53100`, saying to raise this."#)
+        .on(Topic::Spread, r#"how much a node's queries may spill, written compressed (LZ4: `datafusion.execution.spill_compression=uncompressed` in `PONDRA_SQL_OPTIONS` writes it as it is). Past it a query is refused with SQLSTATE `53100`, saying to raise this"#)
         .says_default(r#"that disk's free space, less what the lake keeps for itself"#),
     node("PONDRA_SPREAD_MB", Mb, Is("256"))
         .on(Topic::Spread, r#"tables smaller than this are not spread over nodes"#),
@@ -655,7 +655,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_TRACE_START", Switch, No)
         .on(Topic::Debugging, r#"`1`: a cold start's steps and their times (`tools/cold_trace.sh`)"#),
     node("PONDRA_TRUSTED_PROXIES", List, No)
-        .on(Topic::Access, r#"your own load balancers, ingresses or reverse proxies, as addresses and ranges (`10.0.0.0/8,192.168.1.5`)."#),
+        .on(Topic::Access, r#"your own load balancers, ingresses or reverse proxies, as addresses and ranges (`10.0.0.0/8,192.168.1.5`)"#),
     node("PONDRA_TXN_IDLE_SECS", Secs, Is("600"))
         .on(Topic::Memory, r#"a transaction idle this long ends, rolled back ([Transactions](/pondra/guides/change-rows/#transactions))"#),
     node("PONDRA_USER_QUERIES", Int, No)
@@ -668,9 +668,9 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_VIEW_RUN_SECS", Secs, Is("3600"))
         .on(Topic::Memory, r#"how long one run of a materialized view may take before it is stopped (57014) and tried again later; `0` is no limit. A view run whole whose run takes longer is stopped every time: raise this for it. A view whose runs keep failing shows the error in `pondra.flows`' `error`"#),
     node("PONDRA_WEB_ORIGINS", List, No)
-        .on(Topic::Access, r#"the origins whose pages may call this node from a browser (a page with a node, `new Page({node})`), separated by commas (`https://app.example, http://localhost:5173`), or `*` for any. The node answers their preflights and names them in `Access-Control-Allow-Origin`."#),
+        .on(Topic::Access, r#"the origins whose pages may call this node from a browser (a page with a node, `new Page({node})`), separated by commas (`https://app.example, http://localhost:5173`), or `*` for any. The node answers their preflights and names them in `Access-Control-Allow-Origin`"#),
     node("PONDRA_WEB_SEND_MB", Mb, Is("64"))
-        .on(Topic::Memory, r#"a page's setting (`new Page({ web_send_mb })`), which a node doesn't read: the rows of a page's own tables that a page in a browser sends its node with one query, in MB. Past it the query is refused with SQLSTATE `54000`, before anything is sent."#),
+        .on(Topic::Memory, r#"a page's setting (`new Page({ web_send_mb })`), which a node doesn't read: the rows of a page's own tables that a page in a browser sends its node with one query, in MB. Past it the query is refused with SQLSTATE `54000`, before anything is sent"#),
     node("PONDRA_WORKER_IDLE_SECS", Secs, Is("60"))
         .on(Topic::Python, r#"a Python worker idle this long is stopped"#),
     node("PONDRA_WORKER_MB", Mb, Is("2048"))
@@ -695,17 +695,17 @@ pub const CORE: &[Setting] = &[
     command("PONDRA_TOKEN", Secret, No)
         .on(Topic::Access, r#"the token a program presents: `pondra run` (`--token`), a write made with `pondra sql`, and a node's calls to other nodes, which use it before the admin token"#),
     command("PONDRA_TRIES", Int, Is("0"))
-        .on(Topic::SetByPondra, r#"Set by `pondra sql`: how many times a write has started over after another node took the lake"#),
+        .on(Topic::SetByPondra, r#"set by `pondra sql`: how many times a write has started over after another node took the lake"#),
     starter("PONDRA_NODE_KEY", Secret, No)
-        .on(Topic::SetByPondra, r#"Set by `pondra serve`, from the lake's own key, when this isn't set: the key nodes call each other with when no admin or other token is set. Every node of a lake has the same one"#),
+        .on(Topic::SetByPondra, r#"set by `pondra serve`, from the lake's own key, when this isn't set: the key nodes call each other with when no admin or other token is set. Every node of a lake has the same one"#),
     starter("PONDRA_OWNER_KEY", Secret, No)
-        .on(Topic::SetByPondra, r#"Set by the shell, `pondra.connect("lake")`, and `connect("lake")` in JavaScript: a random key: the node answers only the program that started it (and tokens and signed-in users), and lets that program read files on this machine through it. Nobody else may"#),
+        .on(Topic::SetByPondra, r#"set by the shell, `pondra.connect("lake")`, and `connect("lake")` in JavaScript: a random key: the node answers only the program that started it (and tokens and signed-in users), and lets that program read files on this machine through it. Nobody else may"#),
     starter("PONDRA_REACH", Secret, No)
-        .on(Topic::SetByPondra, r#"Set by a node, for a `pondra lead` it starts to write a backup: the places this node reaches with a secret (a backup in another bucket), and how, so the process it starts reaches them the same way"#),
+        .on(Topic::SetByPondra, r#"set by a node, for a `pondra lead` it starts to write a backup: the places this node reaches with a secret (a backup in another bucket), and how, so the process it starts reaches them the same way"#),
     starter("PONDRA_SERVER_URL", Url, No)
-        .on(Topic::SetByPondra, r#"Set by `pondra serve` on a folder of lakes, in each database's node's settings (its nodes run in its process): where the process that serves the folder is, for `DROP DATABASE`"#),
+        .on(Topic::SetByPondra, r#"set by `pondra serve` on a folder of lakes, in each database's node's settings (its nodes run in its process): where the process that serves the folder is, for `DROP DATABASE`"#),
     starter("PONDRA_SUPERVISED", Switch, No)
-        .on(Topic::SetByPondra, r#"Set by `pondra server`, for the node it starts: `1`: a service manager runs the node. A node that must restart to rejoin exits with status 75, and the manager starts it again"#),
+        .on(Topic::SetByPondra, r#"set by `pondra server`, for the node it starts: `1`: a service manager runs the node. A node that must restart to rejoin exits with status 75, and the manager starts it again"#),
     test("PONDRA_CRASH", Text, No),
     test("PONDRA_DROP_BEATS", Path, No),
     test("PONDRA_NO_DIRECT", Switch, No),
@@ -822,7 +822,7 @@ fn rows(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
     section.all.iter().filter(|s| s.who != Who::Test).map(|s| serde_json::json!({
         "name": s.name(), "variable": (s.who != Who::Session).then_some(s.var), "type": word(&s.kind), "default_value": s.default(), "value": now(s),
         "scope": word(&s.scope), "change": word(&s.change), "who": word(&s.who), "session": s.session,
-        "about": s.about, "topic": s.topic.map_or("", Topic::word),
+        "about": s.about, "topic": s.topic.map(Topic::word),
         "shown_default": s.default_said.map(str::to_string).or_else(|| s.default()).unwrap_or_else(|| "none".to_string()),
     })).collect()
 }
@@ -1187,13 +1187,11 @@ mod tests {
     /// Each of the node's own settings (`CORE`; the build's, in built_tests.rs) says what it is: a topic, and an about of one line (no newline, at most 300 chars);
     /// one the docs show a worked-out default of says it (`says_default`); a set by Pondra is a starter's or one that
     /// `serve`, `sql` or `connect` sets.
+    /// (Its topic and about: `built_tests::every_setting_says_what_it_is`, over the whole build's settings.)
     #[test]
-    fn every_setting_says_what_it_is() {
+    fn a_setting_that_works_its_default_out_says_what_the_docs_show() {
         for s in CORE.iter().filter(|s| s.who != Who::Test) {
-            assert!(s.topic.is_some(), "{} has no topic", s.var);
-            assert!(!s.about.is_empty() && !s.about.contains('\n') && s.about.chars().count() <= 300, "{} says {:?}", s.var, s.about);
             assert!(!matches!(s.unset, Unset::Of(_)) || s.default_said.is_some(), "{} works its default out, and says none", s.var);
-            assert!(s.topic != Some(Topic::SetByPondra) || s.who == Who::Starter || ["PONDRA_ACK", "PONDRA_REPLICAS", "PONDRA_LAUNCHER", "PONDRA_TRIES"].contains(&s.var), "{} is set by Pondra", s.var);
         }
     }
 }

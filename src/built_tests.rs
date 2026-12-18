@@ -2262,7 +2262,7 @@ mod entries {
         for row in rows.iter().filter(|x| x["who"] != "test") {
             let name = row["name"].as_str().unwrap_or_default();
             let about = row["about"].as_str().unwrap_or_default();
-            assert!(!row["topic"].as_str().unwrap_or_default().is_empty(), "{name} has no topic");
+            assert!(row["topic"].is_string(), "{name} has no topic");
             assert!(!about.is_empty() && !about.contains('\n') && about.chars().count() <= 300, "{name} says {about:?}");
             if row["topic"] == "set_by_pondra" {
                 assert!(row["who"] == "starter" || matches!(row["variable"].as_str(), Some("PONDRA_ACK" | "PONDRA_REPLICAS" | "PONDRA_LAUNCHER" | "PONDRA_TRIES")), "{name} is told as set by Pondra");
