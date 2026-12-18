@@ -2,11 +2,17 @@
 """A new user's first hour with Pondra, scripted and timed (redesign step 12, M1).
 
   python3 tools/first_hour.py --form server (--wheel PATH | --bin PATH) [--rows 100000] [--port 20900] [--json OUT] [--keep]
+  python3 tools/first_hour.py --form inprocess (--wheel PATH | --lib PATH) [--rows 100000] [--json OUT] [--keep]
+  python3 tools/first_hour.py --form memory (--wheel PATH | --lib PATH) [--rows 100000] [--json OUT] [--keep]
 
+  --form    server: one `pondra serve` over HTTP and the Kafka door; inprocess: a program's `pondra.connect(<folder>)`;
+            memory: a program's `pondra.connect()`, a lake in memory
   --wheel   install into a fresh venv (python -m venv, then pip install the wheel); the step is timed
-  --bin     a binary already built: no install (the install step reports ms null)
+  --bin     (server) a binary already built: no install (the install step reports ms null)
+  --lib     (inprocess, memory) the library (libpondra.so) already built: no install; the program runs with this
+            checkout's python/ first on its path and PONDRA_LIBRARY=PATH (the install step reports ms null)
   --rows    rows of orders.csv (at least 30; the same every run: seeded)
-  --port    the node's HTTP port; its Kafka door is port + 1
+  --port    (server) the node's HTTP port; its Kafka door is port + 1
   --json    write the steps, the measures and the lab's stated setup as one JSON object
   --keep    keep the temp folders (the venv, the lake) instead of removing them
 
@@ -24,6 +30,18 @@ The server form runs one `pondra serve` and does these steps, each timed from th
                      Server in place of the script's events, as tools/cdc_check.py runs them, come with a later piece.)
   keep its history   CREATE MATERIALIZED VIEW ... WITH (scd = 2, track = (city)); two moves of id 1; three versions, last current
   stop               SIGTERM; SIGKILL after 10 s
+
+The Python forms run the same steps in a child process (this file, `--child`) that calls `pondra.connect()`; the
+install is the parent's, as the server's is. What differs from the server's steps:
+  install            (inprocess, memory) the venv and the wheel, or --lib: no install
+  start              connect(<work>/lake) (inprocess) or connect() (memory), then SELECT 1 answers 1
+  load a file        the file is written to <work>/orders.csv; read_csv by its absolute path
+  a dashboard        the SQL file is written to <work>/first-hour.sql, read back and run: 31 rows
+  follow a Postgres  not this form's: Debezium's events come through a server's Kafka door (its step is recorded
+    table            with ms null and the reason; it does not fail the run)
+  keep its history   1,000 rows by one INSERT ... SELECT over VALUES; the same scd = 2 view; two UPDATEs of id 1 (rome,
+                     then oslo), each waiting for its version before the next
+  stop               inprocess: the lake folder's bytes are left on disk; memory: the work folder holds no lake folder
 
 From the start step on (the install's own processes left out), a sampler thread (every 100 ms) watches the script's
 descendant processes: the most at once, how many are pondra, the most their VmRSS sums to. At the end the lake's bytes (and the venv's) are counted.
@@ -49,6 +67,9 @@ LAB = {"services": 15, "memory_gb": 8, "disk_gb": 25, "first_build_min": (15, 30
        "source": "reviews/lakebase-cdf-2026-11-09.md (the lab's README)"}
 MB = 1024 * 1024
 CITIES = ["paris", "lyon", "nice", "lille"]
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PY_FORMS = ("inprocess", "memory")
+HERE_FILES = {"orders.csv", "first-hour.sql", "program.err", "venv"}  # what the memory form's work folder may hold (no lake folder)
 
 
 class StepFailed(Exception):
@@ -69,7 +90,7 @@ class Step:
         ms = round((time.monotonic() - self.a.t0) * 1000) if self.timed else None
         if exc is None:
             shown = "-" if ms is None else f"{ms} ms"
-            print(f"ok   {self.name:<22}{shown:>10}  {self.note}", flush=True)
+            print(f"ok   {self.name:<26}{shown:>10}  {self.note}", flush=True)
             self.steps.append({"step": self.name, "ms": ms, "ok": True, "note": self.note})
             return False
         why = str(exc) or type(exc).__name__
@@ -226,21 +247,95 @@ def make_orders(rows):
     return ("\n".join(lines) + "\n").encode(), sums
 
 
+# ------------------------------------------------------------ the steps both forms share (`ask` returns rows,
+# `do` runs a statement; the server form's are its HTTP /sql, the Python forms' are `db.sql`)
+
+def check_loaded(ask, rows):
+    """orders has `rows` rows (raises otherwise); returns the count."""
+    n = int(ask("SELECT count(*) AS n FROM orders")[0]["n"])
+    if n != rows:
+        raise RuntimeError(f"orders has {n} rows, not {rows}")
+    return n
+
+
+def check_query(ask, sums, rows):
+    """The GROUP BY, checked against the script's own sums; returns (groups, total)."""
+    got = ask("SELECT customer_id % 10 AS g, count(*) AS n, sum(amount) AS s "
+              "FROM orders GROUP BY 1 ORDER BY 1")
+    if sorted(int(r["g"]) for r in got) != sorted(sums):
+        raise RuntimeError("the groups differ from the script's")
+    total = 0
+    for r in got:
+        g = int(r["g"])
+        n, cents = sums[g]
+        if int(r["n"]) != n:
+            raise RuntimeError(f"group {g}: {r['n']} rows, the script counted {n}")
+        if round(float(r["s"]), 2) != round(cents / 100, 2):
+            raise RuntimeError(f"group {g}: sum {r['s']}, the script has {cents / 100:.2f}")
+        total += n
+    if total != rows:
+        raise RuntimeError(f"the counts sum to {total}, not {rows}")
+    return len(got), total
+
+
+def check_live_view(do, ask, rows):
+    """A materialized view, one INSERT on a new day, the view row seen; returns the lag in ms after the INSERT's answer."""
+    do("CREATE MATERIALIZED VIEW daily AS SELECT CAST(placed AS DATE) AS day, count(*) AS n, "
+       "sum(amount) AS s FROM orders GROUP BY 1")
+    do(f"INSERT INTO orders VALUES ({rows + 1}, 1, 9.5, DATE '2026-12-01')")
+    answered = time.monotonic()
+    wait_for(lambda: [r["n"] for r in ask("SELECT n FROM daily WHERE day = DATE '2026-12-01'")] == [1],
+             30, "the view row for 2026-12-01")
+    return round((time.monotonic() - answered) * 1000)
+
+
+def check_dashboard(ask, text):
+    """The SQL file's text run: 31 rows, one a day (raises otherwise); returns the rows."""
+    rows = ask(text)
+    if not isinstance(rows, list) or len(rows) != 31:
+        raise RuntimeError(f"the SQL file gave {len(rows) if isinstance(rows, list) else rows!r} rows, not 31")
+    return rows
+
+
+def history_rows(ask):
+    return ask("SELECT city, __end_at IS NULL AS current FROM customer_history WHERE id = 1 ORDER BY __start_at")
+
+
+def wait_versions(ask, versions):
+    wait_for(lambda: len(history_rows(ask)) >= versions, 30, f"{versions} versions of id 1")
+
+
+def check_history(ask, initial):
+    """id 1's three versions, only the last current; returns them as (city, current) pairs."""
+    seen = [(r["city"], r["current"]) for r in history_rows(ask)]
+    want_h = [(initial, False), ("rome", False), ("oslo", True)]
+    if seen != want_h:
+        raise RuntimeError(f"id 1's versions are {seen}, expected {want_h}")
+    return seen
+
+
+def make_venv(a):
+    """A fresh venv with the wheel pip-installed into it (timed by the caller's install step)."""
+    venv = os.path.join(a.work, "venv")
+    run([sys.executable, "-m", "venv", venv])
+    run([os.path.join(venv, "bin", "python"), "-m", "pip", "install", "--quiet",
+         "--disable-pip-version-check", a.wheel])
+    return venv
+
+
 def server(a):
     """The server form: one `pondra serve`, driven over HTTP and the Kafka door. Returns the steps and the headline."""
     import confluent_kafka as ck
 
     steps, node, errf = [], None, None
     binary = venv = None
-    first_ms = None
+    first_ms = first_answer_ms = None
     lake = os.path.join(a.work, "lake")
+    ask = do = (lambda text: sql(a.port, text))
     try:
         with Step("install", a, steps, timed=bool(a.wheel)) as s:
             if a.wheel:
-                venv = os.path.join(a.work, "venv")
-                run([sys.executable, "-m", "venv", venv])
-                run([os.path.join(venv, "bin", "python"), "-m", "pip", "install", "--quiet",
-                     "--disable-pip-version-check", a.wheel])
+                venv = make_venv(a)
                 binary = os.path.join(venv, "bin", "pondra")
                 if not os.path.isfile(binary):
                     raise RuntimeError("the wheel put no bin/pondra in the venv")
@@ -270,42 +365,21 @@ def server(a):
 
             wait_for(ready, 60, "GET /stats")
             s.note = f"GET /stats 200 on 127.0.0.1:{a.port}; Kafka door on {a.port + 1}"
+        first_answer_ms = steps[-1]["ms"]  # (the end of the start step)
 
         with Step("load a file", a, steps) as s:
             data, sums = make_orders(a.rows)
             put_file(a.port, "orders.csv", data)
-            sql(a.port, "CREATE TABLE orders AS SELECT * FROM read_csv('orders.csv', header => true)")
-            n = int(sql(a.port, "SELECT count(*) AS n FROM orders")[0]["n"])
-            if n != a.rows:
-                raise RuntimeError(f"orders has {n} rows, not {a.rows}")
+            do("CREATE TABLE orders AS SELECT * FROM read_csv('orders.csv', header => true)")
+            n = check_loaded(ask, a.rows)
             s.note = f"{n} rows from orders.csv ({len(data) // 1024} KB)"
 
         with Step("query", a, steps) as s:
-            got = sql(a.port, "SELECT customer_id % 10 AS g, count(*) AS n, sum(amount) AS s "
-                              "FROM orders GROUP BY 1 ORDER BY 1")
-            if sorted(int(r["g"]) for r in got) != sorted(sums):
-                raise RuntimeError("the groups differ from the script's")
-            total = 0
-            for r in got:
-                g = int(r["g"])
-                n, cents = sums[g]
-                if int(r["n"]) != n:
-                    raise RuntimeError(f"group {g}: {r['n']} rows, the script counted {n}")
-                if round(float(r["s"]), 2) != round(cents / 100, 2):
-                    raise RuntimeError(f"group {g}: sum {r['s']}, the script has {cents / 100:.2f}")
-                total += n
-            if total != a.rows:
-                raise RuntimeError(f"the counts sum to {total}, not {a.rows}")
-            s.note = f"{len(got)} groups; counts sum to {total}; sums equal the script's to the cent"
+            groups, total = check_query(ask, sums, a.rows)
+            s.note = f"{groups} groups; counts sum to {total}; sums equal the script's to the cent"
 
         with Step("a live view", a, steps) as s:
-            sql(a.port, "CREATE MATERIALIZED VIEW daily AS SELECT CAST(placed AS DATE) AS day, count(*) AS n, "
-                        "sum(amount) AS s FROM orders GROUP BY 1")
-            sql(a.port, f"INSERT INTO orders VALUES ({a.rows + 1}, 1, 9.5, DATE '2026-12-01')")
-            answered = time.monotonic()
-            wait_for(lambda: [r["n"] for r in sql(a.port, "SELECT n FROM daily WHERE day = DATE '2026-12-01'")] == [1],
-                     30, "the view row for 2026-12-01")
-            lag = round((time.monotonic() - answered) * 1000)
+            lag = check_live_view(do, ask, a.rows)
             s.note = f"the INSERT's row in the view {lag} ms after its answer"
 
         with Step("a dashboard", a, steps) as s:
@@ -315,9 +389,7 @@ def server(a):
             status, body = http(a.port, "GET", "/files/first-hour.sql")
             if status != 200:
                 raise RuntimeError(f"GET /files/first-hour.sql answered {status}")
-            rows = sql(a.port, body)
-            if not isinstance(rows, list) or len(rows) != 31:
-                raise RuntimeError(f"the SQL file gave {len(rows) if isinstance(rows, list) else rows!r} rows, not 31")
+            rows = check_dashboard(ask, body)
             s.note = f"a SQL file saved, read back and run as its Chart tab runs it: {len(rows)} rows, one a day"
 
         with Step("follow a Postgres table", a, steps) as s:
@@ -360,10 +432,8 @@ def server(a):
                       f"(1000 snapshot, 100 new, 80 moved, 20 deleted)")
 
         with Step("keep its per-key history", a, steps) as s:
-            sql(a.port, "CREATE MATERIALIZED VIEW customer_history (PRIMARY KEY (id)) WITH (scd = 2, track = (city)) "
-                        "AS SELECT id, name, city FROM customers")
-            history = lambda: sql(a.port, "SELECT city, __end_at IS NULL AS current FROM customer_history "
-                                          "WHERE id = 1 ORDER BY __start_at")
+            do("CREATE MATERIALIZED VIEW customer_history (PRIMARY KEY (id)) WITH (scd = 2, track = (city)) "
+               "AS SELECT id, name, city FROM customers")
             initial = model[1]["city"]
             prev = model[1]
             for versions, city in ((2, "rome"), (3, "oslo")):
@@ -372,13 +442,9 @@ def server(a):
                 if producer.flush(30):
                     raise RuntimeError("the Kafka door did not take a move within 30 s")
                 # (each move seen as a version before the next is sent: two in one commit would be one version)
-                wait_for(lambda: len(history()) >= versions, 30, f"{versions} versions of id 1")
+                wait_versions(ask, versions)
                 prev = after
-            rows = history()
-            seen = [(r["city"], r["current"]) for r in rows]
-            want_h = [(initial, False), ("rome", False), ("oslo", True)]
-            if seen != want_h:
-                raise RuntimeError(f"id 1's versions are {seen}, expected {want_h}")
+            seen = check_history(ask, initial)
             s.note = f"id 1: {', '.join(c for c, _ in seen)}; only the last current"
 
         with Step("stop", a, steps) as s:
@@ -395,19 +461,174 @@ def server(a):
             node.wait()
         if errf is not None and not errf.closed:
             errf.close()
-    return {"steps": steps, "first_followed_row_ms": first_ms, "binary": binary, "lake": lake, "venv": venv}
+    return {"steps": steps, "first_answer_ms": first_answer_ms, "first_followed_row_ms": first_ms, "binary": binary,
+            "lake": lake, "venv": venv, "given": "--bin"}
 
 
-FORMS = {"server": server}
+def python_steps(a, steps):
+    """The Python forms' steps, in this process (the child): `pondra.connect()` and what it answers. Returns the
+    result the parent reads: the steps, first_answer_ms and the lake's folder (inprocess) or None (memory)."""
+    import pondra
+
+    lake = os.path.join(a.work, "lake") if a.form == "inprocess" else None
+    db = None
+    try:
+        with Step("start", a, steps) as s:
+            db = pondra.connect(lake) if lake else pondra.connect()
+            db.echo = False  # (a view's "how it is kept" notice stays in db.notices, off the step lines)
+            one = db.sql("SELECT 1 AS one").rows()[0]["one"]
+            if int(one) != 1:
+                raise RuntimeError(f"SELECT 1 answered {one!r}")
+            s.note = (f"connect({lake}), a lake in a folder" if lake else "connect(), a lake in memory") + "; SELECT 1 answers 1"
+        first_answer_ms = steps[-1]["ms"]
+
+        def ask(text):
+            return db.sql(text).rows()
+
+        def do(text):
+            db.sql(text)
+
+        with Step("load a file", a, steps) as s:
+            data, sums = make_orders(a.rows)
+            path = os.path.join(a.work, "orders.csv")
+            with open(path, "wb") as f:
+                f.write(data)
+            do(f"CREATE TABLE orders AS SELECT * FROM read_csv('{path}', header => true)")
+            n = check_loaded(ask, a.rows)
+            s.note = f"{n} rows from orders.csv ({len(data) // 1024} KB)"
+
+        with Step("query", a, steps) as s:
+            groups, total = check_query(ask, sums, a.rows)
+            s.note = f"{groups} groups; counts sum to {total}; sums equal the script's to the cent"
+
+        with Step("a live view", a, steps) as s:
+            lag = check_live_view(do, ask, a.rows)
+            s.note = f"the INSERT's row in the view {lag} ms after its answer"
+
+        with Step("a dashboard", a, steps) as s:
+            path = os.path.join(a.work, "first-hour.sql")
+            with open(path, "w") as f:
+                f.write("SELECT day, s FROM daily ORDER BY day\n")
+            with open(path) as f:
+                rows = check_dashboard(ask, f.read())
+            s.note = f"a SQL file beside the program, read back and run: {len(rows)} rows, one a day"
+
+        why = "Debezium's events come through a server's Kafka door (`pondra serve --kafka`); a program's own node opens no doors"
+        print(f"--   {'follow a Postgres table':<26}{'-':>10}  not this form's: {why}", flush=True)
+        steps.append({"step": "follow a Postgres table", "ms": None, "ok": None, "note": why})
+
+        with Step("keep its per-key history", a, steps) as s:
+            do("CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, city VARCHAR)")
+            model = {i: {"id": i, "name": f"n{i}", "city": CITIES[i % 4]} for i in range(1, 1001)}
+            values = ", ".join(f"({r['id']}, '{r['name']}', '{r['city']}')" for r in model.values())
+            do(f"INSERT INTO customers SELECT * FROM (VALUES {values}) AS v(id, name, city)")
+            count = int(ask("SELECT count(*) AS n FROM customers")[0]["n"])
+            if count != 1000:
+                raise RuntimeError(f"customers has {count} rows, not 1000")
+            do("CREATE MATERIALIZED VIEW customer_history (PRIMARY KEY (id)) WITH (scd = 2, track = (city)) "
+               "AS SELECT id, name, city FROM customers")
+            initial = model[1]["city"]
+            for versions, city in ((2, "rome"), (3, "oslo")):
+                do(f"UPDATE customers SET city = '{city}' WHERE id = 1")
+                wait_versions(ask, versions)
+            seen = check_history(ask, initial)
+            s.note = f"id 1: {', '.join(c for c, _ in seen)}; only the last current"
+
+        with Step("stop", a, steps) as s:
+            db.close()
+            db = None
+            if lake:
+                s.note = f"closed; the lake folder keeps {round(tree_bytes(lake) / MB, 1)} MB on disk"
+            else:
+                held = sorted(os.listdir(a.work))
+                extra = [name for name in held if name not in HERE_FILES]
+                if extra:
+                    raise RuntimeError(f"a memory lake left {extra} in the work folder")
+                s.note = f"closed; the work folder holds {', '.join(held)}: no lake folder"
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+    return {"steps": steps, "first_answer_ms": first_answer_ms, "first_followed_row_ms": None, "lake": lake}
+
+
+def child_main(a):
+    """`--child FORM`: the Python forms' steps, run by the parent with its t0; prints the steps, then RESULT <json>."""
+    steps = []
+    try:
+        res = python_steps(a, steps)
+    except StepFailed:
+        return 1
+    except Exception as e:
+        print(f"FAIL {a.form}: {e}", flush=True)
+        return 1
+    print("RESULT " + json.dumps(res), flush=True)
+    return 0
+
+
+def python_form(a):
+    """The Python forms' parent: the install (as the server's), then the child that runs the steps."""
+    steps, venv = [], None
+    with Step("install", a, steps, timed=bool(a.wheel)) as s:
+        if a.wheel:
+            venv = make_venv(a)
+            python = os.path.join(venv, "bin", "python")
+            s.note = f"venv and pip install {os.path.basename(a.wheel)}"
+        else:
+            if not os.path.isfile(a.lib):
+                raise RuntimeError(f"no file at {a.lib}")
+            python = sys.executable
+            s.note = "given --lib: no install"
+
+    a.sampler.measuring = True
+    env = dict(os.environ)
+    if a.lib:
+        env["PONDRA_LIBRARY"] = a.lib
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (os.path.join(REPO, "python"), env.get("PYTHONPATH")) if p)
+    else:
+        env.pop("PONDRA_LIBRARY", None)
+        env.pop("PYTHONPATH", None)
+    errf = os.path.join(a.work, "program.err")
+    with open(errf, "w") as err:
+        child = subprocess.Popen([python, os.path.abspath(__file__), "--child", a.form, "--t0", repr(a.t0),
+                                  "--work", a.work, "--rows", str(a.rows)],
+                                 stdout=subprocess.PIPE, stderr=err, text=True, env=env)
+        result = None
+        try:
+            for line in child.stdout:  # (its step lines as they come; its RESULT line read, not printed)
+                if line.startswith("RESULT "):
+                    result = json.loads(line[len("RESULT "):])
+                else:
+                    print(line, end="", flush=True)
+            code = child.wait(900)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    if result is None or code:
+        raise RuntimeError(f"the {a.form} program ended with exit {code} before its result "
+                           f"(its FAIL line is above): {tail(errf)[-300:]}")
+    steps += result["steps"]
+    binary = os.path.join(venv, "bin", "pondra") if venv and os.path.isfile(os.path.join(venv, "bin", "pondra")) else None
+    return {"steps": steps, "first_answer_ms": result["first_answer_ms"], "first_followed_row_ms": None,
+            "binary": binary, "lake": result["lake"], "venv": venv, "given": "--lib"}
+
+
+FORMS = {"server": server, "inprocess": python_form, "memory": python_form}
 
 
 def summary(res, m):
-    first = res["first_followed_row_ms"]
+    first, answer = res["first_followed_row_ms"], res["first_answer_ms"]
     install = next(s for s in res["steps"] if s["step"] == "install")
-    mine_install = f"{install['ms'] / 1000:.1f} s" if install["ms"] is not None else "given --bin"
+    mine_install = f"{install['ms'] / 1000:.1f} s" if install["ms"] is not None else f"given {res['given']}"
     lab_build = f"{LAB['first_build_min'][0]}-{LAB['first_build_min'][1]} min"
+    from_ = "install" if install["ms"] is not None else "the script's start"
     rows = [
-        ("first followed row", f"{first / 1000:.2f} s from " + ("install" if install["ms"] is not None else "the script's start"), "-"),
+        ("first answer", f"{answer / 1000:.2f} s from " + from_, "-"),
+        ("first followed row", "not this form's: no Kafka door" if first is None
+         else f"{first / 1000:.2f} s from " + from_, "-"),
         ("install", mine_install, f"first build {lab_build}"),
         ("peak memory", f"{m['peak_rss_mb']} MB", f"{LAB['memory_gb']} GB"),
         ("processes", f"{m['processes']} (pondra: {m['pondra_processes']})", f"{LAB['services']} services"),
@@ -422,18 +643,34 @@ def summary(res, m):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="A new user's first hour with Pondra, scripted and timed.")
-    ap.add_argument("--form", choices=sorted(FORMS), required=True)
-    src = ap.add_mutually_exclusive_group(required=True)
+    ap.add_argument("--form", choices=sorted(FORMS), help="server, inprocess or memory (required)")
+    src = ap.add_mutually_exclusive_group()
     src.add_argument("--wheel", help="install this wheel into a fresh venv (timed)")
-    src.add_argument("--bin", help="run this pondra binary (no install)")
+    src.add_argument("--bin", help="run this pondra binary (no install; the server form only)")
+    src.add_argument("--lib", help="run with this built libpondra.so (no install; the inprocess and memory forms only)")
     ap.add_argument("--rows", type=int, default=100000, help="rows of orders.csv (default 100000, at least 30)")
     ap.add_argument("--port", type=int, default=20900, help="the node's HTTP port; the Kafka door is port + 1")
     ap.add_argument("--json", metavar="OUT", help="write the result as one JSON object")
     ap.add_argument("--keep", action="store_true", help="keep the temp folders")
+    ap.add_argument("--child", choices=PY_FORMS, help=argparse.SUPPRESS)  # (the Python forms' child: internal)
+    ap.add_argument("--t0", type=float, help=argparse.SUPPRESS)
+    ap.add_argument("--work", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.child:
+        a.form = a.child
+        return child_main(a)
+    if not a.form:
+        ap.error("--form is required (server, inprocess or memory)")
+    if not (a.wheel or a.bin or a.lib):
+        ap.error("give --wheel, or --bin (server) or --lib (inprocess, memory)")
+    if a.form == "server" and a.lib:
+        ap.error("--lib is for the Python forms (inprocess, memory); --form server takes --wheel or --bin")
+    if a.form != "server" and a.bin:
+        ap.error(f"--bin is the server form's; --form {a.form} takes --wheel or --lib")
     if a.rows < 30:
         ap.error("--rows must be at least 30 (the view's days)")
     a.bin = os.path.abspath(a.bin) if a.bin else None
+    a.lib = os.path.abspath(a.lib) if a.lib else None
     a.wheel = os.path.abspath(a.wheel) if a.wheel else None
     a.t0 = time.monotonic()
     a.work = tempfile.mkdtemp(prefix="first-hour-")
@@ -451,18 +688,22 @@ def main(argv=None):
         sampler.quit.set()
         sampler.join()
     if code == 0:
-        lake_mb = round(tree_bytes(res["lake"]) / MB, 1)
+        lake_mb = round(tree_bytes(res["lake"]) / MB, 1) if res["lake"] else 0.0
         venv_mb = round(tree_bytes(res["venv"]) / MB, 1) if res["venv"] else 0.0
         measures = {"peak_rss_mb": round(sampler.rss_max_kb / 1024, 1), "processes": sampler.procs_max,
                     "pondra_processes": sampler.pondra_max, "disk_mb": round(lake_mb + venv_mb, 1)}
-        try:
-            bin_version = run([res["binary"], "--version"], secs=20).strip()
-        except (RuntimeError, OSError, subprocess.TimeoutExpired):
-            bin_version = None
+        bin_version = None
+        if res["binary"]:
+            try:
+                bin_version = run([res["binary"], "--version"], secs=20).strip()
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                bin_version = None
         summary(res, measures)
-        print(f"(disk: lake {lake_mb} MB" + (f", venv {venv_mb} MB" if res["venv"] else "") + ")")
+        parts = ([f"lake {lake_mb} MB"] if res["lake"] else []) + ([f"venv {venv_mb} MB"] if res["venv"] else [])
+        print(f"(disk: {', '.join(parts) or 'nothing kept'})")
         if a.json:
-            out = {"form": a.form, "steps": res["steps"], "first_followed_row_ms": res["first_followed_row_ms"],
+            out = {"form": a.form, "steps": res["steps"], "first_answer_ms": res["first_answer_ms"],
+                   "first_followed_row_ms": res["first_followed_row_ms"],
                    "peak_rss_mb": measures["peak_rss_mb"], "processes": measures["processes"],
                    "pondra_processes": measures["pondra_processes"], "disk_mb": measures["disk_mb"],
                    "lab": LAB, "bin_version": bin_version}
