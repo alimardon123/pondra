@@ -7892,11 +7892,11 @@ def procedures():
         q(bound_typed, path="/sql?spread=0", headers={"content-type": "application/json"}) == q(bound_typed, headers={"content-type": "application/json"}) == written
     # A value with `''` or `\'` in it, bound or written, comes out as it went in through each statement written again as text
     # (an upsert, UPDATE … FROM and DELETE … USING as a MERGE, sent on from a follower; a DECLARE PARAMETER given it; EXECUTE;
-    # a procedure's argument; COPY INTO … FROM (query); RETURNING): sqlparser's own print kept those as they are, and the parse
+    # a procedure's argument; RETURNING; COPY INTO … FROM (query) in ext.rs's unit test): sqlparser's own print kept those as they are, and the parse
     # read another value, or the string's end and more SQL (12-18 audit H1-H4, M2).
     odd = ["a''b", "x\\' OR true --"]
     lit = lambda v: "'" + v.replace("'", "''") + "'"
-    bound = lambda s, port=A.port, **params: q(json.dumps({"sql": s, "params": params}), port=port, headers={"content-type": "application/json"})
+    bound = lambda text, port=A.port, **params: q(json.dumps({"sql": text, "params": params}), port=port, headers={"content-type": "application/json"})
     q("CREATE TABLE qk (id BIGINT PRIMARY KEY, s VARCHAR)")
     q("CREATE TABLE qs (id BIGINT, tag VARCHAR)")
     q(f"INSERT INTO qs VALUES (1, {lit(odd[1])})")
@@ -7915,14 +7915,13 @@ def procedures():
     q("CREATE PROCEDURE qput(n BIGINT, v VARCHAR) AS $$ INSERT INTO qk VALUES ($n, $v) $$")
     q(f"CALL qput(10, {lit(odd[0])})")
     q(f"CALL qput(11, {lit(odd[1])})")
-    q(f"COPY INTO qk FROM (SELECT 12 AS id, {lit(odd[1])} AS s)")
-    got["called and copied"] = q("SELECT id, s FROM qk WHERE id >= 10 ORDER BY id")
+    got["called"] = q("SELECT id, s FROM qk WHERE id >= 10 ORDER BY id")  # (COPY INTO … FROM (query) reads files: ext.rs's unit test)
     got["returning"] = q(f"INSERT INTO qk VALUES (13, 'r') RETURNING id, {lit(odd[0])} AS a, {lit(odd[1])} AS b")
-    kept = "a value with '' or \\' in it comes out as it went in: upsert, UPDATE … FROM, DELETE … USING (from a follower), DECLARE PARAMETER, EXECUTE, a procedure's argument, COPY INTO … FROM (query), RETURNING"
+    kept = "a value with '' or \\' in it comes out as it went in: upsert, UPDATE … FROM, DELETE … USING (from a follower), DECLARE PARAMETER, EXECUTE, a procedure's argument, RETURNING"
     checks[kept] = \
         got["upsert"] == [{"id": 1, "s": odd[0]}, {"id": 2, "s": odd[1]}] and got["update from"] == [{"id": 1, "s": "u" + odd[0]}, {"id": 2, "s": odd[1]}] \
         and got["delete using"] == [{"id": 2, "s": odd[1]}] and got["parameter"] == [[{"p": v}] for v in odd] and got["execute"] == [[{"p": v}] for v in odd] \
-        and got["called and copied"] == [{"id": 10, "s": odd[0]}, {"id": 11, "s": odd[1]}, {"id": 12, "s": odd[1]}] \
+        and got["called"] == [{"id": 10, "s": odd[0]}, {"id": 11, "s": odd[1]}] \
         and got["returning"] == [{"id": 13, "a": odd[0], "b": odd[1]}]
     if not checks[kept]:
         print(json.dumps(got), file=sys.stderr)

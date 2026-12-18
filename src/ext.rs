@@ -2163,6 +2163,22 @@ impl datafusion::catalog::TableProvider for Secrets {
 mod tests {
     use super::*;
 
+    /// `COPY INTO t FROM (SELECT …)` keeps its query's values as written: `''` and `\'` in a string parse back to the
+    /// same query (12-18 audit M2: sqlparser's own print lost a quote, or ended the string early).
+    #[test]
+    fn a_copy_into_querys_values_stay_in_their_strings() -> Result<()> {
+        use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+        let query = r"SELECT 'a''''b' AS s, 'x\''' AS t FROM read_csv('s3://b/x/*.csv')";
+        let q = match copy_into(&format!("COPY INTO t FROM ({query})"))? {
+            crate::write::Stmt::CopyInto(_, crate::copy::Source::Query(q), _) => q,
+            crate::write::Stmt::Invalid(e) => anyhow::bail!("{e}"),
+            _ => anyhow::bail!("not a COPY INTO from a query"),
+        };
+        let parse = |s: &str| Parser::new(&GenericDialect {}).try_with_sql(s).and_then(|mut p| p.parse_query());
+        assert_eq!(parse(&q)?, parse(query)?, "{q}");
+        Ok(())
+    }
+
     /// `said` names no caller, so it words an error as for one not shown code, whoever the task runs as: a routine's
     /// quoted line is cut even for an admin's task (S27, M8). A door that knows its caller words it with `codes::told`.
     #[tokio::test]
