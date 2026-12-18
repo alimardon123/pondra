@@ -17,7 +17,9 @@
 //! CREATE TABLE is the transaction's until COMMIT (`kept_ddl`, `Made`), the rest of DDL runs at once (`ddl_at_once`);
 //! savepoints are `Mark`s; a READ ONLY transaction refuses its writes (25006). An idle
 //! transaction ends after `PONDRA_TXN_IDLE_SECS` (600), or its session's `idle_in_transaction_session_timeout` where that
-//! is shorter (`Idle`): its writes are dropped, its locks let go, and its session's statements are refused (25P03) until
+//! is shorter (`Idle`): idle is the time its session waits for its client, so a statement in progress and a door's message
+//! being answered, its rows written included (`Busy`, `Talking`), are not idle. Its writes are dropped, its locks let go, and
+//! its session's statements are refused (25P03; the Postgres door ends the connection with it, as Postgres does) until
 //! a transaction word ends it.
 use crate::store::*;
 use crate::locks::{lock_wait, passes, Hold, Locks, Place, LOCK_MAX};
@@ -627,6 +629,7 @@ impl Read {
 pub(crate) struct Book {
     txns: HashMap<String, Txn>,
     upkeep: bool,
+    talking: HashMap<String, usize>, // (the sessions with a door's message in progress, by name: `talking`)
     wake: Arc<tokio::sync::Notify>, // (a transaction's idle limit got shorter: the upkeep loop looks again now, `upkeep`)
 }
 
@@ -1799,8 +1802,8 @@ const IDLE_SETTING: &str = "idle_in_transaction_session_timeout";
 /// How long a transaction may sit idle, and what says so: the node's `PONDRA_TXN_IDLE_SECS`, or its session's
 /// `idle_in_transaction_session_timeout` where that is shorter (0, unset or `DEFAULT`: the node's). Read as a transaction
 /// begins and as each of its statements ends (`Busy`), so a SET in it or a startup option (`set::at_start`) holds from
-/// then. The session ends nothing more here than the node's limit does: its transaction ends, 25P03 (Postgres ends the
-/// connection too).
+/// then. The session ends nothing more here than the node's limit does: its transaction ends, 25P03 (the Postgres door ends
+/// the connection too, as Postgres does; over HTTP the session stays).
 #[derive(Clone, Copy, PartialEq)]
 struct Idle {
     after: Duration,
@@ -1974,16 +1977,62 @@ impl Drop for Busy {
         let mut book = at.book.lock().unwrap();
         let Some(t) = book.txns.get_mut(&s).filter(|t| t.id == id) else { return };
         t.busy -= 1; // (given back whatever ended the transaction meanwhile: `next` took it)
-        if t.state != State::Open {
-            return;
-        }
-        t.used = Instant::now();
-        let shorter = idle.after < t.idle.after;
-        t.idle = idle;
-        if shorter {
-            book.wake.notify_one();
-        }
+        idle_from_now(&mut book, &s, idle);
     }
+}
+
+/// A session answering its client (`talking`): a door's message in progress, its answer's rows being written included
+/// (the Postgres door's `on_query`, `on_execute`, a COPY FROM STDIN until it ends). Its transaction isn't idle while one
+/// lasts, as Postgres counts only the time a session waits for its client; when the last one ends, the idle time starts
+/// again (a portal suspended between Executes is idle, as Postgres has it). Parse, Bind, Describe and Sync take no mark:
+/// they answer at once.
+pub struct Talking(Option<crate::temp::Named>);
+
+/// A `Talking` mark on session `named` (None: no session, no mark).
+pub fn talking(named: Option<crate::temp::Named>) -> Talking {
+    if let Some(n) = &named {
+        *n.at.book.lock().unwrap().talking.entry(n.name.clone()).or_default() += 1;
+    }
+    Talking(named)
+}
+
+impl Drop for Talking {
+    fn drop(&mut self) {
+        let Some(n) = self.0.take() else { return };
+        let idle = Idle::of(&n.at, &n.name); // (as the message left it, as `Busy` reads it)
+        let mut book = n.at.book.lock().unwrap();
+        let book = &mut *book;
+        let left = book.talking.get_mut(&n.name).map(|c| {
+            *c -= 1;
+            *c
+        });
+        if left == Some(0) {
+            book.talking.remove(&n.name);
+        }
+        idle_from_now(book, &n.name, idle);
+    }
+}
+
+/// Starts session `s`'s transaction's idle time from now, under `idle` as its limit (a statement or a message ended: `Busy`,
+/// `Talking`). Nothing unless that transaction is open; the upkeep loop looks again now when the limit got shorter.
+fn idle_from_now(book: &mut Book, s: &str, idle: Idle) {
+    let Some(t) = book.txns.get_mut(s).filter(|t| t.state == State::Open) else { return };
+    t.used = Instant::now();
+    let shorter = idle.after < t.idle.after;
+    t.idle = idle;
+    if shorter {
+        book.wake.notify_one();
+    }
+}
+
+/// The error a session's suspended portal gets when its transaction ended while idle (25P03, `Idle::ended`), if it did: the
+/// Postgres door asks before a portal goes on, since that Execute never reaches a statement's gate. None when the session's
+/// transaction is open, or it has none.
+pub fn ended_while_idle(named: &Option<crate::temp::Named>) -> Option<anyhow::Error> {
+    let n = named.as_ref()?;
+    let book = n.at.book.lock().unwrap();
+    let t = book.txns.get(&n.name)?;
+    (t.state != State::Open).then(|| t.idle.ended())
 }
 
 /// Before each statement, at each door (ADR-067 §1, §2): the gate (`gate`). The statement runs while the guard it returns
@@ -2117,9 +2166,11 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
         let Some(at) = sessions.upgrade() else { return };
         let (gone, holding, done) = {
             let mut book = at.book.lock().unwrap();
-            // (a statement in progress, a wait for a lock included, makes a transaction busy, not idle)
+            // (a statement in progress, a wait for a lock included, or its session answering its client (`Talking`), makes a transaction busy, not idle)
+            let book = &mut *book;
+            let (txns, talking) = (&mut book.txns, &book.talking);
             let mut gone = vec![];
-            for t in book.txns.values_mut().filter(|t| t.state == State::Open && t.busy == 0 && t.used.elapsed() >= t.idle.after) {
+            for t in txns.iter_mut().filter(|(s, t)| t.state == State::Open && t.busy == 0 && !talking.contains_key(*s) && t.used.elapsed() >= t.idle.after).map(|(_, t)| t) {
                 if t.locked {
                     gone.push(place(t));
                     t.locked = false;
