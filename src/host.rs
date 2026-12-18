@@ -121,7 +121,7 @@ impl Host for Asking {
     async fn relation(&self, name: &str) -> Option<Relation<Self>> {
         Some(match relation(&self.lake, name).await? {
             Relation::Columns(c) => Relation::Columns(c),
-            Relation::View { sql, lake } => Relation::View { sql, lake: lake.map(|lake| Arc::new(Asking { lake, scope: self.scope.clone() })) }, // (another lake's view: traced there, for the same asker)
+            Relation::View { sql, lake } => Relation::View { sql, lake: lake.map(|lake| Arc::new(Asking { lake, scope: self.scope.clone(), stored: self.stored })) }, // (another lake's view: traced there, for the same asker)
         })
     }
 
