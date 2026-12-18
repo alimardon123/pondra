@@ -1010,6 +1010,9 @@ class Load:
         self.seg = 0  # (the newest acknowledged batch's segment: `finish` reads after it)
         self.waits = collections.deque(maxlen=500_000)  # (wait, sent at): the recent ones
         self.sending = {}  # producer -> when its batch still waiting was first sent
+        # (each batch that waited over a second: when, and each try's node, start, length and answer, so a failed bound
+        # says where the wait went: `stalls`; `trying`: each producer's batch still waiting, its seq and tries so far)
+        self.slow, self.trying = collections.deque(maxlen=50), {}
         self.threads = [threading.Thread(target=self.write, args=(f"p{i}",), daemon=True) for i in range(producers)]
         self.threads += [threading.Thread(target=self.read, daemon=True) for _ in range(readers)]
 
@@ -1023,14 +1026,21 @@ class Load:
             seq += 1
             body = "".join(json.dumps({"producer": producer, "seq": seq, "i": i}) + "\n" for i in range(self.size))
             t0 = self.sending[producer] = time.time()
+            tries, sent = [], f"POST /append/{self.table}?producer={producer}&seq={seq} {body}: "  # (`Failed` names what was sent first)
+            self.trying[producer] = (seq, tries)
             while True:
+                n, a0 = random.choice(self.nodes), time.time()
                 try:
-                    ack = random.choice(self.nodes).call("POST", f"/append/{self.table}?producer={producer}&seq={seq}", body, timeout=20)
+                    ack = n.call("POST", f"/append/{self.table}?producer={producer}&seq={seq}", body, timeout=20)
                     self.seg = max(self.seg, ack.get("seg", 0) if isinstance(ack, dict) else 0)
+                    tries.append((n.port, a0, time.time() - a0, "ok"))
                     break
-                except Exception:
+                except Exception as e:
+                    tries.append((n.port, a0, time.time() - a0, str(e).removeprefix(sent)[:160]))
                     time.sleep(0.1)
             self.waits.append((time.time() - t0, t0))
+            if self.waits[-1][0] > 1:
+                self.slow.append((self.waits[-1][0], t0, producer, seq, tries))
             del self.sending[producer]
             self.acked[producer] = seq
             if self.rate:
@@ -1068,6 +1078,24 @@ class Load:
         w = [t0 + d - max(t0, since) for d, t0 in list(self.waits) if t0 + d >= since and (until_ is None or t0 <= until_)]
         w += [now - max(t0, since) for t0 in sent if until_ is None or t0 <= until_]
         return round(max(w, default=0), 2)
+
+    def stalls(self, since, most=3):
+        """The longest of the batches that waited over a second and were answered after `since`, times in seconds from
+        `since`: when each was sent, how long it waited, and its tries, those in a row to one node with one answer as
+        one: [the node's port, when the first began, when the last ended, how many, the answer]. A batch still waiting
+        counts with its wait so far, as in `longest`."""
+        def runs(tries):
+            out = []
+            for port, a0, took, said in tries:
+                if out and out[-1][0] == port and out[-1][4] == said:
+                    out[-1][2], out[-1][3] = round(a0 + took - since, 2), out[-1][3] + 1
+                else:
+                    out.append([port, round(a0 - since, 2), round(a0 + took - since, 2), 1, said])
+            return out
+        now, waiting = time.time(), [(p, *self.trying.get(p, (None, []))) for p in list(self.sending)]
+        waiting = [(now - t0, t0, p, q, list(tries)) for p, q, tries in waiting if (t0 := self.sending.get(p)) and now - t0 > 1]
+        slow = sorted([s for s in list(self.slow) if s[1] + s[0] >= since] + waiting, key=lambda s: -s[0])[:most]
+        return [{"producer": p, "seq": q, "sent": round(t0 - since, 2), "waited": round(w, 2), "tries": runs(tries)} for w, t0, p, q, tries in slow]
 
     def waiting(self, since, until_=None):
         """Whether a batch sent from `since` on (to `until_`) still waits for its acknowledgement."""
@@ -1572,21 +1600,29 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     checks[f"a tier round with nodes of both releases: every job done, Pondra {old_v}'s and this build's entries each read by the other"] = bool(rounds) and all(r["every job done"] for r in rounds)
     raised = until(lambda: all(y.get("/stats", timeout=5)["format"] == OBJECT_IDS for y in live), 60)
     # The next upgrade, from this build: each node drained and its leader stepping down.
-    restarting = time.time()
+    restarting, timeline = time.time(), []  # (timeline: each step's moments, in seconds from `restarting`)
+    at = lambda what: timeline.append([round(time.time() - restarting, 2), what])
     for x in sorted(list(live), key=lambda x: role(x) == "leader"):
         time.sleep(3)
         settled(live)
         live.remove(x)
         was = role(x)
+        at(f"{was} {x.port} stops")
         x.stop()
+        at(f"{x.port} stopped")
         if was == "leader":
             until(lambda: any(role(y) == "leader" for y in live), 60)
+            at(f"{next((y.port for y in live if role(y) == 'leader'), None)} leads")
         y = Node(new_bin, lake, x.port, work).start()
         until(lambda: y.plain("GET", "/ready")[0] == 200, 30)
+        at(f"{y.port} ready")
         live.append(y)
     time.sleep(2)
     settled(live)
     restarted = load.longest(restarting)
+    if restarted >= 2:  # (where the wait went, to read a failure by: each try's node and answer against the steps)
+        info["then restarted from this build, the steps, s"] = timeline
+        info["…and the batches that waited longest, s"] = load.stalls(restarting)
     result = load.finish(live[0])
     leader = next(y for y in live if role(y) == "leader")
     # (the leader lists a node's release from its beats within the lease, `cluster::releases`: the node restarted last, or one
