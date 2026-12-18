@@ -47,7 +47,7 @@
   ],
   "ordered": false,
   "sql": "SELECT target FROM pondra.lineage WHERE source = 'orders' AND how = 'view'",
-  "duckdb": "SELECT * FROM (VALUES ('shop.sales'), ('shop.delivered')) t(target)"
+  "duckdb": "SELECT * FROM (VALUES ('shop.sales'), ('shop.delivered'), ('shop.placed')) t(target)"
  },
  {
   "id": "e06",
