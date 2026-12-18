@@ -22,6 +22,10 @@ pub struct Principal {
     pub scope: crate::rights::Scope,
     pub door: &'static str,                  // (which door it came in by, and from where: the audit log's)
     pub from: Option<std::net::SocketAddr>,
+    /// The client's own name, as it says it: Postgres's `application_name`, MCP's `initialize.clientInfo`, HTTP's
+    /// `User-Agent`, Flight's header. None where its door doesn't tell it (none does yet: the sign-in's room for it, so
+    /// `pondra.history` can name which client sent a statement after the redesign).
+    pub client_name: Option<std::sync::Arc<str>>,
     pub operator: bool, // (whoever runs the nodes: one of their tokens, their key, the program that started this one; `users::across`)
     /// The lake's rights version it was made at (`Catalog::rights_version`; 0: not made from the lake's records, as a
     /// token's). A session makes it again once the version moved (`stale`).
@@ -52,7 +56,7 @@ impl Principal {
             Role::None => crate::rights::Scope::nothing(),
             _ => crate::rights::Scope::everything(),
         };
-        Principal { name: name.into(), role, scope, door: "node", from: None, operator: false, epoch: 0, until: None, reads: false, provider: None }.asking()
+        Principal { name: name.into(), role, scope, door: "node", from: None, client_name: None, operator: false, epoch: 0, until: None, reads: false, provider: None }.asking()
     }
 
     /// The same, its scope told whom it is for (`rights::Scope::asked_by`): its name, whether its role is admin, and
@@ -900,7 +904,7 @@ mod tests {
     /// other key, a token's and a caller with no name are all refused.
     #[test]
     fn a_page_stages_only_its_own_files() {
-        let user = |name: &str| Principal { name: name.into(), role: Role::Admin, scope: crate::rights::Scope::everything(), door: "http", from: None, operator: false, epoch: 0, until: None, reads: false, provider: None };
+        let user = |name: &str| Principal { name: name.into(), role: Role::Admin, scope: crate::rights::Scope::everything(), door: "http", from: None, client_name: None, operator: false, epoch: 0, until: None, reads: false, provider: None };
         assert_eq!(slug(&user("ali")).as_deref(), Some("616c69"), "a user's slug is its name in hex");
         assert!(slug(&Principal::token(Role::Admin)).is_none(), "a token has no slug");
         let long = format!("stage/616c69/{}/0.parquet", "j".repeat(65));
