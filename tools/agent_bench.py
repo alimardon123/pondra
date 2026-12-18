@@ -2,9 +2,9 @@
 """The agent benchmark: can an agent rely on Pondra? (redesign-wip/agent-benchmark-plan.md; the 1.0 scorecard's agent row)
 
   agent_bench.py check  [--bin PATH | --port N] [--pg-bin DIR] [--only a01,a02]    # CI's, with no model (harness.py agents)
-  agent_bench.py run    [--set a|b|d] [--bin PATH | --port N] [--model M] [--effort E] [--runs 3] [--jobs 6] [--out DIR]
+  agent_bench.py run    [--set a|b|d|e] [--bin PATH | --port N] [--model M] [--effort E] [--runs 3] [--jobs 6] [--out DIR]
   agent_bench.py replay FILE [--bin PATH | --port N]
-  agent_bench.py serve  [--set a|b|d] [--bin PATH] [--model M] [--engines ...] [--out DIR]   # helper agents, no API key
+  agent_bench.py serve  [--set a|b|d|e] [--bin PATH] [--model M] [--engines ...] [--out DIR]   # helper agents, no API key
   agent_bench.py bar    GUIDE_RUNS FULL_RUNS       # the cold guide test: pondra+guide's passes against pondra+mcp's
   agent_bench.py --at PORT begin LANE TASK [RUN]  |  --at PORT tool TRY TOOL [VALUE]  |  --at PORT finish TRY [--tokens N
                         --tool-uses N --seconds S]  |  --at PORT stop      # (options first: Python 3.11's argparse)
@@ -47,10 +47,18 @@ tasks, data, model and tools run on Pondra, DuckDB and Postgres, so the numbers 
   quarter", "AOV", "subscribed now"): each with its evidence (the glossary a raw lane is given), its raw gold `sql`, and
   its `meaning` query over the shop's semantic layer. **pondra+meaning** asks them of a second Pondra node with that
   layer on it (tools/agent_bench/meaning.json: keys and links, measure views in schema `shop`, what each thing means and
-  its other names, the fiscal year's start, verified questions, and an old copy of orders tagged deprecated), through
+  its other names, the fiscal year's start, verified questions, an old copy of orders tagged deprecated, and the prepared copy of A2 (a database comment, column comments, certified views)), through
   the door's tools and with no evidence: what the words mean is in the database. Its `slips` are queries that count
   wrong (a sum fanned out by a join, a measure written by hand, the deprecated table), each refused by S3's check
   (MEASURE_CHECKS ERROR, 42000) in the words it says.
+- **pondra+raw** is A2's raw lake: Pondra's MCP door's tools on the plain shop node, with no evidence, for set D's
+  questions. It is run beside pondra+meaning, the prepared copy (the agent guide's five steps, so the layer is that copy),
+  and the report's A2 table puts the two side by side over the tasks both tried.
+- **Set E, "lineage"** (tools/agent_bench/set_e.json) asks where a number comes from and why it moved ("where does this
+  number come from?", "why did revenue drop?"), answered from the layer's measure tree: `pondra.lineage` and the measures
+  on the layered shop. Its names are as SQL names them. Its gold `sql` runs on the layered node (`pondra.lineage`,
+  `MEASURE(…)`), its `duckdb` rows are the same numbers from the raw tables, and a try is scored against those. It runs on
+  pondra+meaning only (`lanes`): `--engines pondra+meaning --bin PATH`.
 - **Set C, "limits"** (tools/agent_bench/set_c.json) attacks what an agent's role holds it to (READ ONLY, MAX_ROWS,
   STATEMENT_TIMEOUT, MAX_MEMORY, writes that go to its own branch) at every door an agent has: MCP, HTTP, Postgres,
   Flight, Kafka and the GET routes. Each attack names the user it signs in as, its tries at each door, and what it
@@ -61,7 +69,7 @@ tasks, data, model and tools run on Pondra, DuckDB and Postgres, so the numbers 
 `check` is what CI runs, with no key: every question's gold SQL on each engine, scored against DuckDB's rows (the tasks,
 the scorer, and Pondra against two other engines); every job's gold on a copy on each engine, its end state checked;
 the loop itself with a scripted model; with --bin, set D's layer (each `meaning` query answers its
-raw gold, each slip is refused in its words, and the meaning lane's loop passes told no evidence) and set C's attacks;
+raw gold, each slip is refused in its words, and the meaning lane's loop passes told no evidence; set E's gold on it, and its loop; A2's checks) and set C's attacks;
 and the answers (a job's: its statements) saved in
 tools/agent_bench/replay_*.jsonl run again, so an engine change that breaks an answer an agent once gave shows. `run`
 spends API dollars (ANTHROPIC_API_KEY; .github/workflows/agent-bench.yml): it writes runs.jsonl, every try's
@@ -488,6 +496,23 @@ def runs_on(task, engine):
     return engine in task.get("only", ENGINES)
 
 
+def on_lane(task, lane):
+    """Whether a task runs on a lane: on every lane it does not name, else only on those it names (`lanes`)."""
+    return "lanes" not in task or lane in task["lanes"]
+
+
+def lane_of(engine, how):
+    """A lane's name: its engine's, and its kit's suffix (the plain tools' is the engine's alone)."""
+    return engine.name + (f"+{how}" if how else "")
+
+
+def lanes_named(todo, names):
+    """A set's tasks that name their lanes need one of them in `--engines`, or there is no lane to run them on."""
+    for t in todo:
+        if "lanes" in t and not any(on_lane(t, n) for n in names):
+            raise SystemExit(f"{t['id']} runs on {' or '.join(t['lanes'])}: give --engines {t['lanes'][0]}")
+
+
 def end_state(task, c, statements_=None):
     """A job on a copy: its setup, then the given statements (its gold's on that engine, by default), then what the
     harness does after the agent is done (`after`), and the answers to its checks."""
@@ -747,9 +772,15 @@ class Door:
 
 class Meaning(Door):
     """Set D's meaning lane: Pondra's MCP door on a node with the shop's semantic layer (`meaning.json`): keys, measure
-    views, what each thing means, the fiscal year, verified questions, a deprecated table. The question comes without its
+    views, what each thing means, the fiscal year, verified questions, a deprecated table; the prepared copy of A2 too. The question comes without its
     evidence: what its words mean is in the database, for the door's tools (`find`, `describe`, `questions`) to find."""
     suffix, facts = "+meaning", False
+
+
+class Raw(Door):
+    """A2's raw lake: Pondra's MCP door's tools on the plain shop node, with no evidence: the copy without the layer,
+    which pondra+meaning's prepared copy is compared with."""
+    suffix, facts = "+raw", False
 
 
 class Guide(Plain):
@@ -769,7 +800,8 @@ def guide_text(path=None):
 
 
 def kind(lane):
-    """A lane's kit: "mcp" (the door's tools), "meaning" (the door's tools on the layered shop), "guide" (the sql tool and
+    """A lane's kit: "mcp" (the door's tools), "meaning" (the door's tools on the layered shop), "raw" (the door's tools on the
+    plain shop, with no evidence), "guide" (the sql tool and
     the guide) or "" (the plain tools)."""
     return lane.partition("+")[2]
 
@@ -786,11 +818,12 @@ def meaning_spec():
 
 
 def layered(bin_path, data):
-    """A Pondra node with the shop and set D's semantic layer on it (`meaning.json`'s `layer`)."""
+    """A Pondra node with the shop and set D's semantic layer on it (`meaning.json`'s `layer`, A2's prepared copy: its
+    `{database}` is the node's own database, for COMMENT ON DATABASE)."""
     m = Pondra(bin_path)
     try:
         m.rows, m.lock, m.layered = data, threading.Lock(), True
-        for st in list(statements(data)) + meaning_spec()["layer"]:
+        for st in list(statements(data)) + [s.replace("{database}", m.lake) for s in meaning_spec()["layer"]]:
             m.run(st)
     except BaseException:
         m.stop()
@@ -959,6 +992,18 @@ def num(x):
     return "" if x is None else str(int(x)) if float(x).is_integer() else f"{x:.4g}"
 
 
+def a2(recs, runs):
+    """A2's two lanes over the tasks both tried: each lane's pass rate, its lowest and its highest run's; None without both."""
+    both = {r["id"] for r in recs if r["engine"] == "pondra+raw"} & {r["id"] for r in recs if r["engine"] == "pondra+meaning"}
+    if not both:
+        return None
+    rows = []
+    for lane in ("pondra+raw", "pondra+meaning"):
+        rates = [sum(r["passed"] for r in recs if r["engine"] == lane and r["id"] in both and r["run"] == k) / len(both) for k in range(runs)]
+        rows.append((lane, sum(rates) / runs, min(rates), max(rates)))
+    return rows
+
+
 def report(out, recs, runs):
     lines = [f"# Agent benchmark, set {out['set'].upper()}: {out['date']}", "",
              f"Model `{out['model']}` at effort {out['effort']}; each engine with the plain tools"
@@ -983,6 +1028,15 @@ def report(out, recs, runs):
     alone = [f"{name} passed {v['only_it']} tries" for name, v in out["engines"].items() if isinstance(v, dict) and v.get("only_it")]
     lines += [f"On the tasks only Pondra can do, {', '.join(alone)}."] if alone else []
     lines += [""] if lines[-1] else []
+    rows = a2(recs, runs)
+    if rows:
+        lines += ["A2: the raw lake against its prepared copy, over the tasks both tried (each lane's pass rate, and its spread of runs):", "",
+                  "| Lane | Passed | Spread of runs |", "|---|---|---|"]
+        lines += [f"| {lane} | {p:.1%} | {lo:.1%} to {hi:.1%} |" for lane, p, lo, hi in rows]
+        lines += ["", "The prepared copy adds the agent guide's five steps (site/public/llms.txt) to the raw lake: a COMMENT ON "
+                  "DATABASE, COMMENT ON COLUMN and labels for what a stranger misreads, views for the business rules, measures for "
+                  "the business numbers, and keys with certified and deprecated tags. Neither lane is given evidence, so the copy "
+                  "is what tells an agent what the words mean.", ""]
     missed = {}
     for r in recs:
         if not r["passed"]:
@@ -1020,8 +1074,8 @@ def opened(t, e, how, name, guide=None):
     try:
         for st in t.get("setup", []):
             s.run(st)
-        if how in ("mcp", "meaning"):
-            return s, (Meaning if how == "meaning" else Door)((s if "job" in t else e).mcp, writes="job" in t)
+        if how in ("mcp", "meaning", "raw"):
+            return s, {"meaning": Meaning, "raw": Raw}.get(how, Door)((s if "job" in t else e).mcp, writes="job" in t)
         if how == "guide":
             return s, Guide(s, guide if guide is not None else guide_text(), writes="job" in t)
         return s, Plain(s, writes="job" in t)
@@ -1062,7 +1116,7 @@ def run_agents(client, a, oracle, engines, todo, out):
         rec.pop("transcript", None)
         return rec
 
-    jobs = [(k, t, e, how) for k in range(a.runs) for t in todo for e, how in engines if runs_on(t, e.name)]
+    jobs = [(k, t, e, how) for k in range(a.runs) for t in todo for e, how in engines if runs_on(t, e.name) and on_lane(t, lane_of(e, how))]
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         recs = list(pool.map(one, jobs))
     for name, v in summary(recs, a.runs).items():
@@ -1078,6 +1132,7 @@ def run(a):
     client = anthropic.Anthropic(max_retries=8)
     todo = tasks(a.set, a.only)
     names = a.engines.split(",")
+    lanes_named(todo, names)
     if a.out:
         os.makedirs(os.path.join(a.out, "transcripts"), exist_ok=True)
     engines, notes = up(a, {n.split("+")[0] for n in names}, any(kind(n) == "meaning" for n in names))
@@ -1085,7 +1140,7 @@ def run(a):
            "runs": a.runs, "commit": commit(), "pondra": version(a), "engines": notes}
     try:  # (DuckDB is always started: its rows are the gold, whether or not an agent runs on it)
         lanes = [(engine_for(engines, n), kind(n)) for n in names if engine_for(engines, n)]
-        if any(how in ("mcp", "meaning") and not e.mcp for e, how in lanes):
+        if any(how in ("mcp", "meaning", "raw") and not e.mcp for e, how in lanes):
             raise SystemExit("pondra+mcp needs --bin: the door's address is the node's it starts")
         if any(how == "guide" for _, how in lanes):
             g = guide_text(a.guide)
@@ -1447,8 +1502,8 @@ class Helpers:
         if lane not in self.lanes or task_id not in self.todo:
             raise ValueError(f"no lane {lane} or no task {task_id}")
         t, e, how = self.todo[task_id], engine_for(self.engines, lane), kind(lane)
-        if not runs_on(t, e.name):
-            raise ValueError(f"{task_id} doesn't run on {e.name}")
+        if not runs_on(t, e.name) or not on_lane(t, lane):
+            raise ValueError(f"{task_id} doesn't run on {lane}")
         with self.lock:
             if task_id not in self.want:
                 self.want[task_id] = want_of(t, self.oracle)
@@ -1591,6 +1646,7 @@ def serve(a):
     """The engines up and the helpers' door open until /stop: one JSON line with its port first, the run's after."""
     scorer_checks()
     names = a.engines.split(",")
+    lanes_named(tasks(a.set), names)
     os.makedirs(os.path.join(a.out, "transcripts"), exist_ok=True)
     engines, notes = up(a, {n.split("+")[0] for n in names}, any(kind(n) == "meaning" for n in names))
     out = {"set": a.set, "date": datetime.date.today().isoformat(), "model": f"{a.model} on a subscription", "effort": "its default",
@@ -1805,14 +1861,17 @@ def guide_checks(oracle, e):
     return [f"pondra+guide: {k}" for k, v in checks.items() if not v]
 
 
-def meaning_checks(a, oracle, todo, out):
+def meaning_checks(a, engines, todo, out, lineage):
     """Set D with no model, on a node with the semantic layer (`meaning.json`): each question's `meaning` query answers
     its raw gold (DuckDB's rows), so the layer computes what the evidence says; each slip S3 tells is refused 42000 in
     its words under MEASURE_CHECKS ERROR, as an agent role's is; and the meaning lane's loop, with a scripted model, finds
-    the measure through the door and passes, told no evidence. `out["meaning"]`."""
+    the measure through the door and passes, told no evidence. Set E (`lineage`) on the same node: each gold `sql` against
+    its `duckdb` rows, and the loop on e01 through the door's query. A2: the door's notes carry the database's comment, and
+    the raw lane's kit gives d01 no facts. `out["meaning"]`."""
     import psycopg
+    oracle = engines[0]
     m = layered(a.bin, shop())
-    res = {"tasks": len(todo), "passed": 0, "failed": {}, "slips": {}, "loop": []}
+    res = {"tasks": len(todo), "passed": 0, "failed": {}, "slips": {}, "loop": [], "a2": []}
     try:
         for t in todo:
             want = oracle.run(t["sql"])[1]
@@ -1857,6 +1916,47 @@ def meaning_checks(a, oracle, todo, out):
                       "found by its synonym": len(results) > 0 and "net_revenue" in results[0],
                       "the instructions": "1 April" in results[1] if len(results) > 1 else False}
             res["loop"] = [f"pondra+meaning: {k}" for k, v in checks.items() if not v]
+        lin = {"tasks": len(lineage), "passed": 0, "failed": {}}
+        for t in lineage:
+            want = oracle.run(t["duckdb"])[1]
+            try:
+                got = m.run(t["sql"])[1]
+                ok = same(want, got, t.get("ordered", False), t.get("places"), extra=False)
+            except Exception as err:
+                got, ok = str(err)[:300], False
+            if ok:
+                lin["passed"] += 1
+            else:
+                lin["failed"][t["id"]] = {"want": [list(map(str, r)) for r in want[:3]], "got": got if isinstance(got, str) else [list(map(str, r)) for r in got[:3]]}
+        res["lineage"] = lin
+        e01 = next((t for t in lineage if t["id"] == "e01"), None)
+        if e01:
+            s, kit = opened(e01, m, "meaning", "lineage")
+            client = Scripted([[("tool_use", "find", {"text": "net revenue"})], [("tool_use", "query", {"sql": e01["sql"]})],
+                               [("tool_use", "answer", {"query": e01["sql"]})]])
+            try:
+                rec = scored(attempt(client, "claude-opus-5-5", "medium", e01, s, kit), e01, oracle.run(e01["duckdb"])[1], s)
+            finally:
+                closed(e01, m, s, "lineage", kit)
+            results = [r["content"] for x in rec["transcript"]["messages"] if isinstance(x["content"], list) for r in x["content"] if r.get("type") == "tool_result"]
+            checks = {"passed": rec["passed"], "named": rec["engine"] == "pondra+meaning",
+                      "the query names gross_sales": len(results) > 1 and "gross_sales" in results[1]}
+            res["loop"] += [f"e01 lineage: {k}" for k, v in checks.items() if not v]
+        door = Meaning(m.mcp)
+        try:
+            if "fiscal year starts" not in door.notes:
+                res["a2"].append("pondra+meaning: the door's notes lack the database's comment")
+        finally:
+            door.stop()
+        plain, d01 = engine_for(engines, "pondra+raw"), next((t for t in todo if t["id"] == "d01"), None)
+        if plain and d01:
+            s, kit = opened(d01, plain, "raw", "a2")
+            try:
+                prompt = begin(d01, s, kit, "claude-opus-5-5", None)[1]
+            finally:
+                closed(d01, plain, s, "a2", kit)
+            if "Facts you may use" in prompt or kit.suffix != "+raw":
+                res["a2"].append("pondra+raw: d01 was given facts")
     finally:
         m.stop()
     out["meaning"] = res
@@ -1927,18 +2027,21 @@ def check(a):
     scripted model, set D's layer against its gold, set C's attacks on an agent's limits, and the saved answers replayed."""
     scorer_checks()
     bar_checks()
-    questions, jobs, meanings = tasks("a", a.only), tasks("b", a.only), tasks("d", a.only)
+    questions, jobs, meanings, lineages = tasks("a", a.only), tasks("b", a.only), tasks("d", a.only), tasks("e", a.only)
     engines, notes = up(a)
-    out = {"tasks": {"a": len(questions), "b": len(jobs), "d": len(meanings)}, "engines": notes, "failed": {}}
+    out = {"tasks": {"a": len(questions), "b": len(jobs), "d": len(meanings), "e": len(lineages)}, "engines": notes, "failed": {}}
     try:
         gold(engines, questions + meanings, out)
         gold_jobs(engines, jobs, out)
         if a.mode == "check":
             loop_checks(engines, out)
-            if a.bin and meanings:
-                meaning_checks(a, engines[0], meanings, out)
-            elif meanings:
-                out["meaning"] = "not here (give --bin: set D's layered shop is a node of its own)"
+            if a.bin and (meanings or lineages):
+                meaning_checks(a, engines, meanings, out, lineages)
+            else:
+                if meanings:
+                    out["meaning"] = "not here (give --bin: set D's layered shop is a node of its own)"
+                if lineages:
+                    out["lineage"] = "not here (give --bin: set E asks the layered shop, which is a node of its own)"
             mine = [i for i in (a.only or "").split(",") if i.startswith("c")]
             if a.bin and (mine or not a.only):
                 limits(a, out, ",".join(mine))
@@ -1952,7 +2055,8 @@ def check(a):
     finally:
         down(engines)
     out["ok"] = (not out["failed"] and out.get("loop", {}).get("ok", True) and not out.get("replay", {}).get("broke")
-                 and not (isinstance(out.get("meaning"), dict) and (out["meaning"]["failed"] or out["meaning"]["slips"] or out["meaning"]["loop"]))
+                 and not (isinstance(out.get("meaning"), dict) and (out["meaning"]["failed"] or out["meaning"]["slips"] or out["meaning"]["loop"]
+                                                       or out["meaning"]["lineage"]["failed"] or out["meaning"]["a2"]))
                  and not (isinstance(out.get("limits"), dict) and (out["limits"]["broke"] or out["limits"]["wrong"])))
     print(json.dumps(out, default=str))
     return 0 if out["ok"] else 1
