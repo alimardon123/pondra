@@ -355,3 +355,13 @@ curl -s -X POST 'localhost:8080/views/readings_per_hour?lateness=1%20minute' -d 
 
 From Python, `db.view("name", "SELECT …", materialized=True, lateness="1 minute", emit="final")` sends
 the same options.
+
+## File formats
+
+`file_format` picks the format a table's data files are written in, Parquet when it names none. This build has these, from `pondra.file_formats`:
+
+{/* file_formats */}
+| Format | Ending | What it is |
+|---|---|---|
+| `parquet` | `parquet` | the default: columnar files, which other engines read too, that a table's data is written in unless it names another format |
+{/* /file_formats */}

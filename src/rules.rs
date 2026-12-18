@@ -167,7 +167,7 @@ pub trait Host: Sync {
     /// (a page) refuses.
     fn held(&self, parent: &str, _keys: &[String], _values: RecordBatch) -> impl Future<Output = Result<BooleanArray>> + Send {
         let parent = parent.to_string();
-        async move { Err(crate::codes::coded("0A000", format!("a reference to {parent} is checked on a node"))) }
+        async move { Err(crate::codes::coded("0A000", format!("a reference to {parent} is checked on a node: write the rows from a node, which holds the links"))) }
     }
 
     /// Whether the write this host serves spans more batches than the one being decided (a bulk write's streams): then a

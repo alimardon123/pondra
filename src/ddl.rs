@@ -4075,7 +4075,7 @@ async fn carried_views(lake: &Lake, name: &str, m: &TableMeta, column: &str, to:
             continue;
         }
         let Some(put) = rewritten_view(lake, &key, v, &edit, &over, &[]).await? else {
-            return Err(crate::codes::coded("0A000", format!("{column} can't be renamed to {to}: {view}'s query would plan to other columns")));
+            return Err(crate::codes::coded("0A000", format!("{column} can't be renamed to {to}: {view}'s query would plan to other columns; drop {view}, rename the column, and create {view} again")));
         };
         puts.push(put);
         readers.remove(&key);

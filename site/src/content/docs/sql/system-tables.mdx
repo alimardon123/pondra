@@ -1,6 +1,6 @@
 ---
 title: System columns and tables
-description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.table_metrics, pondra.anomalies, pondra.health, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.statements, pondra.settings and pondra.metrics tables.
+description: The columns every row has, the change feed's change types, and the pondra.runs, pondra.routines, pondra.tasks, pondra.tables, pondra.objects, pondra.depends, pondra.lineage, pondra.usage, pondra.table_metrics, pondra.anomalies, pondra.health, pondra.kinds, pondra.parts, pondra.tags, pondra.find, pondra.describe, pondra.dropped, pondra.flows, pondra.checks, pondra.rejects, pondra.functions, pondra.file_formats, pondra.statements, pondra.settings and pondra.metrics tables.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -792,6 +792,8 @@ SELECT name, follows, kind FROM pondra.flows WHERE name = 'sold_by_item';
 `pondra.functions` lists every function a query can call, one row each: `name`, `kind` (`scalar`,
 `aggregate`, `window` or `table`) and `source`, which part of Pondra gives it: `datafusion` for the
 engine's built-in functions, `engine` for Pondra's own, `spark`, `postgres`, `match_recognize` or `ai`.
+`about` says what it does and `example` shows a call, where the function documents itself (null where
+it doesn't, and for a table function).
 Where two parts name one function, the later one's is the function, as `source` says. Your own
 functions are in [`pondra.routines`](#routines-and-tasks). It lists the names refused where they
 are called too, each with what it says in `refused` and its SQLSTATE in `code` (both null for the
@@ -801,6 +803,26 @@ for 1.1 (`ai_agent`).
 ```sql
 SELECT name, kind FROM pondra.functions WHERE source = 'postgres' ORDER BY name;
 SELECT name, refused FROM pondra.functions WHERE refused IS NOT NULL;
+```
+
+## File formats
+
+`pondra.file_formats` lists every format a table's data files can be written in (its
+[`file_format`](/pondra/sql/table-options/#file-formats) option), one row each, and what each can do:
+
+| Column | Meaning |
+|---|---|
+| `name` | the word `file_format` says: `parquet` |
+| `ending` | what its files' names end in, after the dot |
+| `about` | what it is, in one line |
+| `late_rows` | a top-N of a wide scan sorts on its own columns and reads the others only for the rows it keeps; false: it reads every column as it sorts |
+| `key_lookups` | a lookup by a table's key reads only the blocks of its files that hold the key; false: a lookup can't read its files |
+| `hot_tier` | its files' columns can be kept in memory, in the hot tier; false: its files aren't kept there |
+| `row_ids` | a scan gives each row's place in its file, which the lake's own row ids are read by; false: such a scan is refused, naming the format |
+| `split_files` | one big file is shared out among a cluster's members by ranges of its bytes; false: each file is read whole by one member |
+
+```sql
+SELECT name, about FROM pondra.file_formats WHERE NOT key_lookups;
 ```
 
 ## Statements

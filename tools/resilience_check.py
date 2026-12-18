@@ -180,15 +180,24 @@ class Load:
         [t.join(30) for t in self.threads]
 
     def exactly_once(self, where):
-        """Every acknowledged batch once, nothing else, read on every node."""
-        wrong = {}
-        for nd in self.nodes:
-            got = {r["producer"]: r for r in call(nd.port, "POST", "/sql", self.Q.encode(), timeout=60)}
-            for p, seq in self.acked.items():
-                r = got.get(p, {"n": 0, "d": 0, "mx": 0})
-                if r["d"] != r["mx"] or r["n"] != r["mx"] * self.size or r["mx"] < seq:
-                    wrong[f"{nd.port}/{p}"] = {**r, "acked": seq}
-        return check(f"{where}: every acknowledged batch is there once, on every node", not wrong, dict(list(wrong.items())[:6]))
+        """Every acknowledged batch once, nothing else, read on every node. A follower has the last batches a moment
+        after the node that took them (guides/clusters.mdx), so a node that only lacks the newest is read again until it
+        has them, 30 s at most: 12-15, a follower read 0.1 s after the last ack lacked each writer's last 40-92 batches
+        (run 49612419638). A batch twice, or one missing below the newest, fails at once: waiting never mends that."""
+        def wrong():
+            out = {}
+            for nd in self.nodes:
+                got = {r["producer"]: r for r in call(nd.port, "POST", "/sql", self.Q.encode(), timeout=60)}
+                for p, seq in self.acked.items():
+                    r = got.get(p, {"n": 0, "d": 0, "mx": 0})
+                    if r["d"] != r["mx"] or r["n"] != r["mx"] * self.size or r["mx"] < seq:
+                        out[f"{nd.port}/{p}"] = {**r, "acked": seq}
+            return out
+        behind = lambda bad: all(r["d"] == r["mx"] and r["n"] == r["mx"] * self.size for r in bad.values())  # (each a whole prefix, short of the newest)
+        deadline = time.time() + 30
+        while (bad := wrong()) and behind(bad) and time.time() < deadline:
+            time.sleep(0.25)
+        return check(f"{where}: every acknowledged batch is there once, on every node", not bad, dict(list(bad.items())[:6]))
 
 
 def bucket():

@@ -483,3 +483,4 @@ const _: registry::Extensions = pondra_built_in;
 
 // The base floor's tests that read the whole build's registry (their floors fill it; base's own binary links none).
 #[cfg(test)] mod built_tests;
+#[cfg(test)] mod entry_templates; // (one copy of each entry's template: `entry_templates/mod.rs`)

@@ -1,0 +1,38 @@
+//! The file format template. Its register line goes in `engine::ENGINE` (src/engine.rs), beside the Parquet and Vortex
+//! entries. Copy this file to `catalog/src/file_formats/<name>.rs` (where those two are), add its `pub mod` line in
+//! catalog/src/file_formats.rs, and rename what it names.
+use crate::file_formats::parquet::PARQUET;
+use crate::file_formats::{Blocks, Columns, Rows, TableFileFormat, TableWriter, Take};
+use anyhow::Result;
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::catalog::Session;
+use datafusion::datasource::file_format::FileFormat;
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::physical_plan::ExecutionPlan;
+use std::sync::Arc;
+
+/// What the docs say the format is, in one line (`pondra.file_formats`' `about`).
+pub const ABOUT: &str = "a template: Parquet's files under the name and ending `template`, to copy and rename";
+
+/// The template format: Parquet's files, under another name and ending.
+#[derive(Debug)]
+pub struct TemplateFormat;
+
+/// The entry (`TEMPLATES`, in mod.rs, registers it).
+pub const TEMPLATE: TemplateFormat = TemplateFormat;
+
+impl TableFileFormat for TemplateFormat {
+    fn name(&self) -> &'static str { "template" }
+    fn ending(&self) -> &'static str { "template" }
+    fn about(&self) -> &'static str { ABOUT }
+    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { PARQUET.writer(schema, keys) }
+    fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { PARQUET.reader(state) }
+    fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> { PARQUET.select(file, rows) }
+    fn take(&self) -> Option<&dyn Take> { PARQUET.take() }
+    fn filtering(&self, scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { PARQUET.filtering(scan) }
+    fn blocks(&self) -> Option<&dyn Blocks> { PARQUET.blocks() }
+    fn columns(&self) -> Option<&dyn Columns> { PARQUET.columns() }
+    fn numbers(&self) -> bool { PARQUET.numbers() }
+    fn ranges(&self) -> bool { PARQUET.ranges() }
+}

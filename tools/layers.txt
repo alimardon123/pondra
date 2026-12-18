@@ -381,3 +381,4 @@ shell hosts
 sync hosts
 served_tests hosts
 built_tests hosts
+entry_templates hosts

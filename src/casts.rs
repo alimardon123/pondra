@@ -777,7 +777,7 @@ pub fn list_literal(s: &str) -> anyhow::Result<Vec<Option<String>>> {
     }
     loop {
         if rest.starts_with('{') || rest.starts_with('[') {
-            return Err(crate::codes::coded("0A000", format!("nested array literals are not supported yet: \"{s}\"")));
+            return Err(crate::codes::coded("0A000", format!("nested array literals are not supported yet: \"{s}\"; write it as ARRAY[ARRAY[…], ARRAY[…]]")));
         }
         let (item, after) = if rest.starts_with('"') { quoted_item(rest) } else { bare_item(rest) }.ok_or_else(malformed)?;
         items.push(item);

@@ -2740,7 +2740,7 @@ pub async fn record_pointer(lake: &Lake, seq: &Sequencer, ps: Vec<crate::adopt::
     for p in ps {
         let meta = lake.cat.get::<TableMeta>(&table_key(&p.table)).await?.ok_or_else(|| no_table(&p.table))?;
         let Some(now) = meta.ext.as_ref().filter(|s| s.format == "iceberg").and_then(|s| s.urls.first()).cloned() else {
-            return Err(crate::codes::coded("0A000", format!("{}: not a table this lake keeps in Iceberg", p.table)));
+            return Err(crate::codes::coded("0A000", format!("{}: not a table this lake keeps in Iceberg; create it with USING iceberg, or name a table this lake keeps in Iceberg", p.table)));
         };
         first.get_or_insert(now.clone());
         if recorded(lake, &p.job).await? {
