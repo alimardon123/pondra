@@ -457,6 +457,42 @@ def make_venv(a):
     return venv
 
 
+def http_basics(a, steps):
+    """The steps a node and a page answer alike over HTTP on `a.port`: load a file (PUT /files), query, a live view and
+    a dashboard (a SQL file saved to the workspace, read back and run as its Chart tab runs it)."""
+    ask = do = (lambda text: sql(a.port, text))
+    with Step("load a file", a, steps) as s:
+        data, sums = make_orders(a.rows)
+        put_file(a.port, "orders.csv", data)
+        do("CREATE TABLE orders AS SELECT * FROM read_csv('orders.csv', header => true)")
+        n = check_loaded(ask, a.rows)
+        s.note = f"{n} rows from orders.csv ({len(data) // 1024} KB)"
+
+    with Step("query", a, steps) as s:
+        groups, total = check_query(ask, sums, a.rows)
+        s.note = f"{groups} groups; counts sum to {total}; sums equal the script's to the cent"
+
+    with Step("a live view", a, steps) as s:
+        lag = check_live_view(do, ask, a.rows)
+        s.note = f"the INSERT's row in the view {lag} ms after its answer"
+
+    with Step("a dashboard", a, steps) as s:
+        # (dashboards come in 1.1: until then, as CREATE DASHBOARD's refusal says, a SQL file's Chart tab in the
+        # console draws an answer. The file is saved to the workspace, read back, and run as the tab runs it.)
+        put_file(a.port, "first-hour.sql", b"SELECT day, s FROM daily ORDER BY day\n")
+        status, body = http(a.port, "GET", "/files/first-hour.sql")
+        if status != 200:
+            raise RuntimeError(f"GET /files/first-hour.sql answered {status}")
+        rows = check_dashboard(ask, body)
+        s.note = f"a SQL file saved, read back and run as its Chart tab runs it: {len(rows)} rows, one a day"
+
+
+def not_this_forms(steps, name, why):
+    """A step this form doesn't offer: its line and its record (ms null, ok None), with why; the run goes on."""
+    print(f"--   {name:<26}{'-':>10}  not this form's: {why}", flush=True)
+    steps.append({"step": name, "ms": None, "ok": None, "note": why})
+
+
 def server(a):
     """The server form: one `pondra serve`, driven over HTTP and the Kafka door. Returns the steps and the headline."""
     import confluent_kafka as ck
@@ -501,30 +537,7 @@ def server(a):
             s.note = f"GET /stats 200 on 127.0.0.1:{a.port}; Kafka door on {a.port + 1}"
         first_answer_ms = steps[-1]["ms"]  # (the end of the start step)
 
-        with Step("load a file", a, steps) as s:
-            data, sums = make_orders(a.rows)
-            put_file(a.port, "orders.csv", data)
-            do("CREATE TABLE orders AS SELECT * FROM read_csv('orders.csv', header => true)")
-            n = check_loaded(ask, a.rows)
-            s.note = f"{n} rows from orders.csv ({len(data) // 1024} KB)"
-
-        with Step("query", a, steps) as s:
-            groups, total = check_query(ask, sums, a.rows)
-            s.note = f"{groups} groups; counts sum to {total}; sums equal the script's to the cent"
-
-        with Step("a live view", a, steps) as s:
-            lag = check_live_view(do, ask, a.rows)
-            s.note = f"the INSERT's row in the view {lag} ms after its answer"
-
-        with Step("a dashboard", a, steps) as s:
-            # (dashboards come in 1.1: until then, as CREATE DASHBOARD's refusal says, a SQL file's Chart tab in the
-            # console draws an answer. The file is saved to the workspace, read back, and run as the tab runs it.)
-            put_file(a.port, "first-hour.sql", b"SELECT day, s FROM daily ORDER BY day\n")
-            status, body = http(a.port, "GET", "/files/first-hour.sql")
-            if status != 200:
-                raise RuntimeError(f"GET /files/first-hour.sql answered {status}")
-            rows = check_dashboard(ask, body)
-            s.note = f"a SQL file saved, read back and run as its Chart tab runs it: {len(rows)} rows, one a day"
+        http_basics(a, steps)
 
         with Step("follow a Postgres table", a, steps) as s:
             producer = ck.Producer({"bootstrap.servers": f"127.0.0.1:{a.port + 1}", "log_level": 0})  # no client log lines
@@ -748,32 +761,10 @@ def page(a):
             s.note = f"a page in Node on 127.0.0.1:{a.port}"
         first_answer_ms = steps[-1]["ms"]  # (the end of the start step)
 
-        with Step("load a file", a, steps) as s:
-            data, sums = make_orders(a.rows)
-            put_file(a.port, "orders.csv", data)
-            do("CREATE TABLE orders AS SELECT * FROM read_csv('orders.csv', header => true)")
-            n = check_loaded(ask, a.rows)
-            s.note = f"{n} rows from orders.csv ({len(data) // 1024} KB)"
-
-        with Step("query", a, steps) as s:
-            groups, total = check_query(ask, sums, a.rows)
-            s.note = f"{groups} groups; counts sum to {total}; sums equal the script's to the cent"
-
-        with Step("a live view", a, steps) as s:
-            lag = check_live_view(do, ask, a.rows)
-            s.note = f"the INSERT's row in the view {lag} ms after its answer"
-
-        with Step("a dashboard", a, steps) as s:
-            put_file(a.port, "first-hour.sql", b"SELECT day, s FROM daily ORDER BY day\n")
-            status, body = http(a.port, "GET", "/files/first-hour.sql")
-            if status != 200:
-                raise RuntimeError(f"GET /files/first-hour.sql answered {status}")
-            rows = check_dashboard(ask, body)
-            s.note = f"a SQL file saved, read back and run as its Chart tab runs it: {len(rows)} rows, one a day"
+        http_basics(a, steps)
 
         why = "Debezium's events come through a server's Kafka door; a page opens no doors (its one request API is all it answers)"
-        print(f"--   {'follow a Postgres table':<26}{'-':>10}  not this form's: {why}", flush=True)
-        steps.append({"step": "follow a Postgres table", "ms": None, "ok": None, "note": why})
+        not_this_forms(steps, "follow a Postgres table", why)
 
         with Step("keep its per-key history", a, steps) as s:
             seen = sql_history(do, ask)
@@ -846,8 +837,7 @@ def python_steps(a, steps):
             s.note = f"a SQL file beside the program, read back and run: {len(rows)} rows, one a day"
 
         why = "Debezium's events come through a server's Kafka door (`pondra serve --kafka`); a program's own node opens no doors"
-        print(f"--   {'follow a Postgres table':<26}{'-':>10}  not this form's: {why}", flush=True)
-        steps.append({"step": "follow a Postgres table", "ms": None, "ok": None, "note": why})
+        not_this_forms(steps, "follow a Postgres table", why)
 
         with Step("keep its per-key history", a, steps) as s:
             seen = sql_history(do, ask)
