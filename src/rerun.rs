@@ -2771,12 +2771,13 @@ fn read_batch(s: &str) -> Result<RecordBatch> {
 /// A by-key run whose touched keys are at least this many splits by key range over the members that work runs
 /// (`split`): under it nothing changes, the run is worked out whole on the member that took it. `PONDRA_SPLIT_KEYS` (a
 /// test setting) sets another line.
-/// Where it pays, measured on 3 machines (3 x e2-highmem-2 on a bucket, tools/cloud/split_run.py, ABBA twice, 12-15): at
-/// 1,000,000 keys every split run beat every whole one, run 6.19 s against 7.25 s by median (-14.6%); at 250,000 they tied
-/// (1.76 against 1.88 s, inside the machines' noise). On one box split loses (0.71 against 0.57 s at 200,000, #1584). Its
-/// cost is a part's changed rows carried back to the member that split the run, about 1.2-1.5 us a key: a lower line
-/// waits for that to shrink and a measure under 1,000,000 (l7-wip/gcp-2026-12-15-split{,1m}/results.md).
-pub(crate) const SPLIT_KEYS: usize = 1_000_000;
+/// Where it pays, measured on 3 machines (3 x e2-highmem-2 on a bucket, tools/cloud/split_run.py, ABBA twice, nodes started
+/// again for each arm): since its parts are handed on as they came (#1819), every split run beat every whole one at 250,000
+/// keys (run 1.48 against 1.86 s by median, -20%; REFRESH -19%), 500,000 (-21%, REFRESH -27%) and 1,000,000 (-15% before
+/// #1819). At 100,000 the run is still faster in every pair (0.71 against 0.88 s), but a REFRESH, its run under a second,
+/// is not: one pair was slower and one a tie, so the line stays where a user's REFRESH is faster every time
+/// (l7-wip/gcp-2026-12-18-split{100k,250k,500k}/results.md). On one box split loses (0.71 against 0.57 s at 200,000, #1584).
+pub(crate) const SPLIT_KEYS: usize = 250_000;
 
 fn split_line() -> usize { crate::env::parse::<usize>("PONDRA_SPLIT_KEYS").unwrap_or(SPLIT_KEYS) }
 
