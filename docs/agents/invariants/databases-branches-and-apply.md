@@ -106,6 +106,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `ask_node`): a branch and test are cloned with `CREATE DATABASE IF NOT EXISTS … CLONE`, so a second
    apply finds test as QA left it; only `--fresh` drops it first; prod is made empty on its first
    apply. `project_check.py`: "apply test: kept…", "--fresh…", "prod: a new database…".
+271. **Another database's files are read with a quarter of the node's turns at that bucket**
+   (`budget::share`, from `store::add_base`), so a branch's reads never take more than that from its
+   base's bucket. `environments_check.py --across`: "ali reads prod's files with a quarter of a node's
+   turns…".
 272. **A token is never on a command line** (`ci::gh`): `pondra ci init` gives `gh` each token on its
    standard input, where `ps` can't see it. `project_check.py`: "no token in gh's arguments".
 273. **Whoever may clone an attached database lends its key** (`ext::lent`, ADR-058): the branch keeps

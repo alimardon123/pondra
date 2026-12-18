@@ -1,9 +1,10 @@
 # src/: the engine (crate `pondra`)
 
 ```
-src/      82,000 lines of Rust in 131 files, one per concern (see the table in README.md); `lib.rs` lists
+src/      one file per concern (see the table in README.md); `lib.rs` lists
           the modules: the ones every build has (`finish`, `fsum`, `avg`, `casts`, `intervals`, `xlsx`, …: no lake, so a
-          browser build shares them) and the rest under feature `server` (on by default: the node);
+          browser build shares them) and the rest under feature `lake` (what answers a statement) or `doors`
+          (what listens and runs a node; `server` is both, on by default);
           `cli.rs` is the command line (its subcommands and what each starts) and `main.rs` sets the
           allocator and calls it (ADR-061); `node.rs` is a node's lake half (`stop`, `say`, the host's state) and
           `node/run.rs` a node started and stopped as an object,
@@ -103,14 +104,14 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 - `docs/agents/invariants/sql-where-it-comes-in.md` (14): what is rewritten before planning: macros, statements split, DuckDB's and Spark's spellings, the search path, variables, scripts (`routines.rs`, `friendly.rs`, `sparksql/`, `path.rs`, `vars.rs`, `script.rs`)
 - `docs/agents/invariants/sql-and-optimizer.md` (30): optimizer rules, joins, as-of joins, row patterns, numbers and their rounding, what runs learned (`optimize.rs`, `learned.rs`, `asof.rs`, `fsum.rs`, `literals.rs`, `matcher/`, `in_turn.rs`)
 - `docs/agents/invariants/views.md` (26): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
-- `docs/agents/invariants/writes-and-ddl.md` (37): writes, changes, DDL, the registry of kinds, sequences, indexes, constraints, COPY (`write.rs`, `ddl.rs`, `change.rs`, `objects.rs`, `seq.rs`, `index.rs`, `constraints.rs`, `copy.rs`, `defaults.rs`)
+- `docs/agents/invariants/writes-and-ddl.md` (36): writes, changes, DDL, the registry of kinds, sequences, indexes, constraints, COPY (`write.rs`, `ddl.rs`, `change.rs`, `objects.rs`, `seq.rs`, `index.rs`, `constraints.rs`, `copy.rs`, `defaults.rs`)
 - `docs/agents/invariants/sessions-and-transactions.md` (7): a session's settings and temporary tables, transactions and row locks (`txn.rs`, `locks.rs`, `set.rs`, `temp.rs`)
 - `docs/agents/invariants/types-and-values.md` (6): enum, VARCHAR(n), uuid and JSON columns, casts, a value its column can't take (`types.rs`, `casts.rs`, `pg_json*.rs`, `defaults.rs`)
 - `docs/agents/invariants/other-engines-and-files.md` (28): Iceberg and Delta, files read by name, adopted files, catalogs attached from outside (`iceberg.rs`, `adopt.rs`, `ext.rs`, `catalogs.rs`, `cache.rs`)
 - `docs/agents/invariants/procedures-python-and-workspace.md` (26): procedures and functions, Python workers, tasks and their runs, the workspace's files (`routines.rs`, `python.rs`, `pyfn.rs`, `runs.rs`, `workspace.rs`, `files.rs`)
-- `docs/agents/invariants/doors-and-sign-in.md` (38): the HTTP, Postgres, Kafka and Flight doors, the one check at every door, users, tokens, TLS, single sign-on, error codes (`server.rs`, `auth.rs`, `users.rs`, `pg.rs`, `pg_catalog.rs`, `kafka.rs`, `tls.rs`, `sso.rs`, `codes.rs`)
-- `docs/agents/invariants/databases-branches-and-apply.md` (28): clones and branches, apply and projects, protected databases, Git folders, sharing, backups (`branch.rs`, `apply.rs`, `project.rs`, `protect.rs`, `git.rs`, `shares.rs`, `sharing.rs`, `backup.rs`)
+- `docs/agents/invariants/doors-and-sign-in.md` (37): the HTTP, Postgres, Kafka and Flight doors, the one check at every door, users, tokens, TLS, single sign-on, error codes (`server.rs`, `auth.rs`, `users.rs`, `pg.rs`, `pg_catalog.rs`, `kafka.rs`, `tls.rs`, `sso.rs`, `codes.rs`)
+- `docs/agents/invariants/databases-branches-and-apply.md` (29): clones and branches, apply and projects, protected databases, Git folders, sharing, backups (`branch.rs`, `apply.rs`, `project.rs`, `protect.rs`, `git.rs`, `shares.rs`, `sharing.rs`, `backup.rs`)
 - `docs/agents/invariants/history-and-audit.md` (6): `pondra.history`, `pondra.audit`, the requests a statement made (`history.rs`, `audit.rs`, `requests.rs`)
-- `docs/agents/invariants/nodes-and-the-library.md` (25): starting and stopping a node, settings, runtimes and threads, the command line, services, draining, the library in a host's process (`node.rs`, `node/`, `lifecycle.rs`, `spawns.rs`, `env.rs`, `cli.rs`, `library.rs`, `drain.rs`, `capi/`)
+- `docs/agents/invariants/nodes-and-the-library.md` (26): starting and stopping a node, settings, runtimes and threads, the command line, services, draining, the library in a host's process (`node.rs`, `node/`, `lifecycle.rs`, `spawns.rs`, `env.rs`, `cli.rs`, `library.rs`, `drain.rs`, `capi/`)
 - `docs/agents/invariants/memory-and-spill.md` (11): the memory line, what a window, sort or median holds, spilling, giving memory back (`oom.rs`, `held.rs`, `frugal.rs`, `spill.rs`)
 - `docs/agents/invariants/console-and-page.md` (9): the console's files, budget, registry and settings, what loads later (`console.rs`, `src/console/`)

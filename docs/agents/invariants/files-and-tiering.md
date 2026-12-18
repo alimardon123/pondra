@@ -144,6 +144,16 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    table in it is guarded as a plain read of it is; a table's, view's or subquery's own AT in it keeps its moment
    (`query::at_read`, which reads each name inside before registering any). `cargo test --lib past_names::
    a_view_is_read_at_a_moment`; tests/forms/past.slt; `harness.py schemas`, `users` (W50)
+483. **A database attached at a moment is its database's tables read AT that moment, and nothing more** (`attach_at.rs`;
+   V4 of the views design, his yes 12-02). `ATTACH shop AS nov1 AT (VERSION | TIMESTAMP | OFFSET => …)` names this
+   database or an attached Pondra one; its moment is worked out once, on the leader (VERSION is shop's commit, up to its
+   newest; a time still to come is refused), and kept in the attachment (`ddl::Attachment::at`, `dir` empty). No lake is
+   opened for it (`ddl::sync` skips it): `query::session_reading` registers each table and view a statement names under
+   nov1 as the `"at:…"` read of `shop.t AT (…)` (`Moment::read`, `query::at_read`), by the grants that read shop's, and
+   a table made after the moment isn't there (`past::there`). Anything that takes it for a lake of its own (a write, DDL
+   into it, `nov1.t AT (…)`) is refused at `ddl::attached` (25006). The text pass leaves an ATTACH alone. Another
+   database's view through it is refused as `shop.v AT (…)` is, for now. `cargo test --lib attach_at::`,
+   `node::tests::a_database_is_attached_as_it_was_at_a_moment`
 488. **Background work takes a share of a busy node, all of an idle one** (`pace.rs`, R1a, step 11). Each merge,
    compaction, squash, history merge and purge is timed as a slice (`pace::slice`); when the node's foreground moved
    meanwhile (statements begun or ended, rows taken in), merges and compactions wait d·(1−s)/s before the next

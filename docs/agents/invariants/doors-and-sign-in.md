@@ -106,21 +106,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`Lake::caught_up`, 10 s at most); the cluster's own calls and the paths that need no sign-in are
    never held. `harness.py secrets`: "a follower that joins once users sign in … answering nothing
    unsigned meanwhile".
-299. **The node that serves a lake's store leads it, and the nodes that reach it through that node never
-   claim a term** (`served.rs`, `Cluster::may_lead`, ADR-072 §8): their store is in the holder's process, so a
-   holder that followed would restart itself on the next leader change (an exec) and take every node's store
-   with it, and a lake in memory would be gone. One check (`served::checked`, from the command line and
-   `Node::start`) refuses a holder that is a `--reader`, has its lake on a bucket or has no admin token, and a
-   `pondra://` node with no admin token; a holder that didn't win the term stops. A `pondra://` node waits for
-   the holder to answer and to lead (`served::wait_up`, `join`), its `follow` only heartbeats, and it starts
-   again when its holder answers after the lease (a lake in memory started again is another lake of the same
-   term). A holder is never cut off (invariant 214: nobody else could lead). The door answers only
-   `auth::operator()` (the nodes' admin token, or the program that started the node; never a user's, a
-   superuser's included). Two departures from ADR-072 §8: the flag is `--serve-store` (Delta Sharing has
-   "share"), and the nodes open the store with the admin token, not the nodes' key, which a follower can't read
-   until it opens the store. `harness.py served`: "a follower that loses its holder for 10 s claims no term",
-   "a follower whose holder stops waits, and answers again once it is back", "a lake in memory started again:
-   its follower shows none of the old lake's rows", "a superuser's token is refused".
 345. **`pondra.parts` and `pondra.find` show only what the caller may see** (`find::parts`, `find::found`):
    parts come only from the objects `objects::list` gave the caller; a user granted some columns of a table
    sees those columns and no other part of it, and that table's definition is not shown. Neither is a

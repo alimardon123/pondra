@@ -20,5 +20,5 @@ lint is `tools/layers.py`: the catalog uses `base/`, never `src/`. The lake's on
 
 ## Invariants, by topic
 
-- `docs/agents/invariants/commits-and-reads.md` (33): the log and the sequencer, the catalog store, replicas, terms and the lease, the lake's format, the bucket's request budget (`store.rs`, `log.rs`, `terms.rs`, `format.rs`, `replica.rs`, `cluster.rs`, `budget.rs`)
-- `docs/agents/invariants/files-and-tiering.md` (26): tiering rounds, folds, merges and compactions, manifests and sketches, a table's past, background work (`tier.rs`, `manifest.rs`, `sketch.rs`, `file_formats`, `past.rs`)
+- `docs/agents/invariants/commits-and-reads.md` (32): the log and the sequencer, the catalog store, replicas, terms and the lease, the lake's format, the bucket's request budget (`store.rs`, `log.rs`, `terms.rs`, `format.rs`, `replica.rs`, `cluster.rs`, `budget.rs`)
+- `docs/agents/invariants/files-and-tiering.md` (27): tiering rounds, folds, merges and compactions, manifests and sketches, a table's past, background work (`tier.rs`, `manifest.rs`, `sketch.rs`, `file_formats`, `past.rs`)

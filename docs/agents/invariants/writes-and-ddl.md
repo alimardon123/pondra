@@ -280,13 +280,3 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
    `cargo test --lib undrop::`
-483. **A database attached at a moment is its database's tables read AT that moment, and nothing more** (`attach_at.rs`;
-   V4 of the views design, his yes 12-02). `ATTACH shop AS nov1 AT (VERSION | TIMESTAMP | OFFSET => …)` names this
-   database or an attached Pondra one; its moment is worked out once, on the leader (VERSION is shop's commit, up to its
-   newest; a time still to come is refused), and kept in the attachment (`ddl::Attachment::at`, `dir` empty). No lake is
-   opened for it (`ddl::sync` skips it): `query::session_reading` registers each table and view a statement names under
-   nov1 as the `"at:…"` read of `shop.t AT (…)` (`Moment::read`, `query::at_read`), by the grants that read shop's, and
-   a table made after the moment isn't there (`past::there`). Anything that takes it for a lake of its own (a write, DDL
-   into it, `nov1.t AT (…)`) is refused at `ddl::attached` (25006). The text pass leaves an ATTACH alone. Another
-   database's view through it is refused as `shop.v AT (…)` is, for now. `cargo test --lib attach_at::`,
-   `node::tests::a_database_is_attached_as_it_was_at_a_moment`

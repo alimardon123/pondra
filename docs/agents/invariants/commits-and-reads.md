@@ -174,10 +174,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    for every table it reads (`session_for`: this lake's, and each attached lake's after its `settle`), so a
    self-join or a window read twice sees one commit under ingest: `harness.py tails`' pairs (1,296 wrong of
    1,562 reads on the build before, 0 now) and `attached` (3 of 429 before, 0 of 418).
-271. **Another database's files are read with a quarter of the node's turns at that bucket**
-   (`budget::share`, from `store::add_base`), so a branch's reads never take more than that from its
-   base's bucket. `environments_check.py --across`: "ali reads prod's files with a quarter of a node's
-   turns…".
 370. **A term's lock file says at once, on its machine only, that its claimer's process ended**
    (`terms::new_lock`, `gone_here`, `relock`). A claim takes an OS lock (`File::try_lock`) on
    `{id}.lock` in the user's own folder of the temporary folder (`pondra-terms-{uid}`, 0700, used

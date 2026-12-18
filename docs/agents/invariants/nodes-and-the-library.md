@@ -111,6 +111,21 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`Catalog::writes`), so a loop holding the lake strongly kept a lake a process opened to write (a
    backup taken in it: `backup::take_here`) for the process's life, its catalog never closed.
    `cargo test --lib store::tests::a_lake_opened_to_write_goes`.
+299. **The node that serves a lake's store leads it, and the nodes that reach it through that node never
+   claim a term** (`served.rs`, `Cluster::may_lead`, ADR-072 §8): their store is in the holder's process, so a
+   holder that followed would restart itself on the next leader change (an exec) and take every node's store
+   with it, and a lake in memory would be gone. One check (`served::checked`, from the command line and
+   `Node::start`) refuses a holder that is a `--reader`, has its lake on a bucket or has no admin token, and a
+   `pondra://` node with no admin token; a holder that didn't win the term stops. A `pondra://` node waits for
+   the holder to answer and to lead (`served::wait_up`, `join`), its `follow` only heartbeats, and it starts
+   again when its holder answers after the lease (a lake in memory started again is another lake of the same
+   term). A holder is never cut off (invariant 214: nobody else could lead). The door answers only
+   `auth::operator()` (the nodes' admin token, or the program that started the node; never a user's, a
+   superuser's included). Two departures from ADR-072 §8: the flag is `--serve-store` (Delta Sharing has
+   "share"), and the nodes open the store with the admin token, not the nodes' key, which a follower can't read
+   until it opens the store. `harness.py served`: "a follower that loses its holder for 10 s claims no term",
+   "a follower whose holder stops waits, and answers again once it is back", "a lake in memory started again:
+   its follower shows none of the old lake's rows", "a superuser's token is refused".
 300. **A node is started and stopped as an object, and a stop at any point gives back what it took**
    (`node/run.rs`: `Node::start`, `stop`, `Held`): its term when it leads, then its lake. Stopped once it
    serves, it drains, makes what it committed durable, checkpoints, ends what it started
