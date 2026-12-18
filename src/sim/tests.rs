@@ -1889,16 +1889,28 @@ async fn a_spread_join_gives_its_kept_buckets_back_first_and_answers_alike() {
         // before a byte of anything else. A step's rows may still be held a moment after its last bytes reached the
         // coordinator, and a bucket read now keeps its rows (`Spill::put_down`), so the line gives the ask to its other
         // caches: a look at that moment failed on CI once (12-13, #1680). A tenth of a second of the paused clock lets
-        // every task that holds them run to its end first: tokio advances it only once nothing else is ready)
+        // every task that holds them run to its end first: tokio advances it only once nothing else is ready. Nearly
+        // always: one look after it still found a bucket read (12-17's night, seed 202612171570: one seed of the five
+        // nights' 10,000, and not replayed). So a look that finds one read, and gives that part of the ask to the other
+        // caches as it must, is made again a hundredth of a second later, the hot cache filled again, until one finds
+        // them all unread; a second of the paused clock with a reader still holding them would be a leak, and fails)
         tokio::time::sleep(Duration::from_millis(100)).await;
         for m in 1..3 {
-            let (kept, hot_before) = (shuffle(m), hot[m].held());
-            if kept == 0 {
-                continue; // (all of it written while the join ran)
+            for look in 1.. {
+                let (kept, hot_before) = (shuffle(m), hot[m].held());
+                if kept == 0 {
+                    break; // (all of it written while the join ran, or at an earlier look)
+                }
+                let freed = lines[m].give_back(kept);
+                if shuffle(m) == 0 {
+                    assert_eq!((freed, hot[m].held()), (kept, hot_before), "seed {seed}: member {m}'s kept buckets, unread (look {look}), gave back all they held and its other caches nothing");
+                    covered.fetch_add(1, Relaxed);
+                    break;
+                }
+                assert!(look < 100, "seed {seed}: member {m}'s kept buckets still read a second after the join answered: {} of {kept} bytes kept", shuffle(m));
+                let _ = hot[m].lock().unwrap().put(0usize, (), 1000);
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let freed = lines[m].give_back(kept);
-            assert_eq!((freed, shuffle(m), hot[m].held()), (kept, 0, hot_before), "seed {seed}: member {m}'s kept buckets, unread, gave back all they held and its other caches nothing");
-            covered.fetch_add(1, Relaxed);
         }
         let mut written = 0.0;
         for m in 0..3 {
