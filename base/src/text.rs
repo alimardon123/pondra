@@ -205,10 +205,12 @@ pub fn sql(s: &Statement) -> String { printed(s).0 }
 
 /// A node as SQL text, the way the front reads it back: sqlparser's print, except where sqlparser would write a string
 /// literal or a quoted name so that it reads back as another value (each written as `own` or `own_ident` says; a node
-/// with none prints as its `to_string()`). Covered: every quoted name in a statement or expression (relations, columns,
-/// aliases of every table factor and projection item, CTE names and columns, RETURNING and USING, a statement's own
-/// column lists, function names, qualified wildcards), and every string literal. Not covered: a reader with backslash
-/// escapes in a plain string.
+/// with none prints as its `to_string()`). Covered: every string literal, and the quoted names of relations, columns
+/// and expressions; every table factor's and projection item's alias; CTEs and their columns; RETURNING and USING;
+/// INSERT, ON CONFLICT, UPDATE SET and MERGE column lists; CREATE VIEW and CREATE TABLE columns; function names and
+/// qualified wildcards. Not covered: names other statements keep as bare names (ALTER TABLE's ADD, RENAME and DROP
+/// COLUMN names, a FOREIGN KEY's columns and the ones it refers to, COMMENT ON, GRANT, SET, DECLARE and PREPARE names),
+/// and a reader with backslash escapes in a plain string.
 pub fn print<N: ast::Visit + ast::VisitMut + Clone + Display>(node: &N) -> String { print_own(node).0 }
 
 /// A CTE as SQL text by itself (a `WITH {cte} …` built as text): `print`, with its own name and columns written as a whole
@@ -253,7 +255,10 @@ fn kept(s: &str, q: char) -> bool { s.contains(&format!("{q}{q}")) || s.contains
 
 /// Whether a print holds a doubled or backslashed quote of any kind. sqlparser keeps such a name as it is (`own_ident`
 /// writes it), so a print without one has no name to write its own way. A string literal holding one counts too.
-fn held_quote(text: &str) -> bool { ['\'', '"', '`'].iter().any(|&q| kept(text, q)) }
+/// (one pass over the bytes, no allocation: it runs on every print that holds a quote character)
+fn held_quote(text: &str) -> bool {
+    text.as_bytes().windows(2).any(|w| matches!(w[1], b'\'' | b'"' | b'`') && (w[0] == w[1] || w[0] == b'\\'))
+}
 
 /// Whether `v` holds its closing text `close`, or ends with a part of it (`$$a$$$`): a reader would close the literal early.
 fn ends_early(v: &str, close: &str) -> bool { format!("{v}{close}").find(close) != Some(v.len()) }
