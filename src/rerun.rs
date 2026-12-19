@@ -2805,10 +2805,28 @@ fn read_batch(stream: &[u8]) -> Result<RecordBatch> {
 /// keys (run 1.48 against 1.86 s by median, -20%; REFRESH -19%), 500,000 (-21%, REFRESH -27%) and 1,000,000 (-15% before
 /// #1819). At 100,000 the run is still faster in every pair (0.71 against 0.88 s), but a REFRESH, its run under a second,
 /// is not: one pair was slower and one a tie, so the line stays where a user's REFRESH is faster every time
-/// (l7-wip/gcp-2026-12-18-split{100k,250k,500k}/results.md). On one box split loses (0.71 against 0.57 s at 200,000, #1584).
+/// (l7-wip/gcp-2026-12-18-split{100k,250k,500k}/results.md). On one box split loses (0.71 against 0.57 s at 200,000, #1584;
+/// at 250,000 on 12-18, split 0.73-0.76 s against whole 0.66-0.72 s), so a run splits only over members on machines of
+/// their own (`one_a_machine`; the owner's pick 12-19).
 pub(crate) const SPLIT_KEYS: usize = 250_000;
 
 fn split_line() -> usize { crate::env::parse::<usize>("PONDRA_SPLIT_KEYS").unwrap_or(SPLIT_KEYS) }
+
+/// Of `members`, the first on each machine, `me` for its own: a split run's parts go to machines of their own, as members
+/// sharing one box share its cores and a split run there loses to a whole one (`SPLIT_KEYS`). A machine is the host of a
+/// member's address, every loopback name one; members in containers of one host, each with an address of its own, count
+/// as machines of their own. `PONDRA_SPLIT_ON_ONE_MACHINE` (a test setting) keeps them all (`split`).
+fn one_a_machine(members: Vec<String>, me: &str) -> Vec<String> {
+    let host = |m: &str| -> String {
+        let h = m.rsplit_once(':').map_or(m, |(h, _)| h).trim_start_matches('[').trim_end_matches(']');
+        match h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+            true => "loopback".to_string(),
+            false => h.to_ascii_lowercase(),
+        }
+    };
+    let mut taken = std::collections::HashSet::from([host(me)]);
+    members.into_iter().filter(|m| m == me || taken.insert(host(m))).collect()
+}
 
 /// A member's part of the leader's run of `view` (`views::taken`, `run`): what commits (`done`,
 /// `now`] change in its rows, worked out here, or None when nothing (no commit). The leader commits
@@ -2844,7 +2862,7 @@ enum Split { Whole, Done(Option<Changed>) }
 /// leaves meanwhile can't split one key two ways): each other member's keys handed to it (`views::fanned`), this member's
 /// own and every part not worked out there worked out here in one go, and the parts handed on as they came in the one
 /// `Changed` the leader commits (`Changed::joined`: none read and written again here). `Split::Whole` when the run doesn't split:
-/// fewer keys than the line (`split_line`), or fewer than two members to split over.
+/// fewer keys than the line (`split_line`), or fewer than two machines to split over (`one_a_machine`).
 #[allow(clippy::too_many_arguments)]
 async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, keys: &[RecordBatch], rows: Option<&[u64]>, why: &str) -> Result<Split> {
     let n: usize = keys.iter().map(|b| b.num_rows()).sum();
@@ -2856,6 +2874,7 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
     // (and of those, the ones that offer what its functions need, `spmd::offering`: a member without it can't work out its part)
     let alike: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|m| *m != leader).collect();
     let (over, ..) = crate::spmd::offering(&*app.members, &app.lake, &v.sql, None, alike).await?;
+    let over = if crate::env::is_set("PONDRA_SPLIT_ON_ONE_MACHINE") { over } else { one_a_machine(over, me) };
     if over.len() < 2 || !over.iter().any(|m| m == me) {
         return Ok(Split::Whole);
     }
@@ -5108,6 +5127,18 @@ mod tests {
             assert_eq!(got, want.map(|w| w.iter().map(|s| s.to_string()).collect::<Vec<String>>()), "{sql}");
         }
         Ok(())
+    }
+
+    /// A split run's parts go one to a machine: of the members sharing a host, the first (this member for its own);
+    /// loopback names are one machine, and the order dealt over is the members' own.
+    #[test]
+    fn a_split_run_takes_one_member_a_machine() {
+        let of = |m: &[&str], me: &str| one_a_machine(m.iter().map(|m| m.to_string()).collect(), me);
+        let three = ["10.0.0.1:8090", "10.0.0.2:8090", "10.0.0.3:8090"];
+        assert_eq!(of(&three, "10.0.0.2:8090"), three, "three machines: all three");
+        assert_eq!(of(&["127.0.0.1:9721", "127.0.0.1:9722", "localhost:9723", "[::1]:9724"], "127.0.0.1:9722"), ["127.0.0.1:9722"], "one box: this member alone");
+        assert_eq!(of(&["10.0.0.1:1", "10.0.0.1:2", "10.0.0.2:1", "10.0.0.2:2"], "10.0.0.1:2"), ["10.0.0.1:2", "10.0.0.2:1"], "two boxes: one each, this one on its own");
+        assert_eq!(of(&["Box-A:1", "box-a:2", "box-b:1"], "box-b:1"), ["Box-A:1", "box-b:1"], "a host name is one machine whatever its case");
     }
 
     #[test]

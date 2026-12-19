@@ -714,6 +714,7 @@ pub const CORE: &[Setting] = &[
     test("PONDRA_SIM_SEEDS", Int, Is("2")),
     test("PONDRA_SIM_TRIPS", Switch, No),
     test("PONDRA_SPLIT_KEYS", Int, No),
+    test("PONDRA_SPLIT_ON_ONE_MACHINE", Switch, No),
     test("PONDRA_TEST_AUTOCOMMIT_PAUSE_MS", Ms, No),
     test("PONDRA_TEST_EVERY_SECS", Int, No),
     test("PONDRA_TEST_FILL_PAUSE_MS", Ms, No),
