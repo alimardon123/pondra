@@ -535,11 +535,11 @@ pub async fn call(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Resu
     if let Some((n, _)) = a.named.iter().find(|(n, _)| !named_by(verb).contains(&n.as_str())) {
         bail!("{name} has no {n}: by name it takes {}", named_by(verb).join(", "));
     }
-    let mut select = vec![format!("CAST(({}) AS VARCHAR) AS folder", given[0])];
+    let mut select = vec![format!("CAST(({}) AS VARCHAR) AS folder", crate::text::print(given[0]))];
     if given.len() == 2 {
-        select.push(format!("CAST(({}) AS VARCHAR) AS message", given[1]));
+        select.push(format!("CAST(({}) AS VARCHAR) AS message", crate::text::print(given[1])));
     }
-    select.extend(a.named.iter().map(|(n, e)| format!("({e}) AS {n}")));
+    select.extend(a.named.iter().map(|(n, e)| format!("({}) AS {n}", crate::text::print(*e))));
     let rows = app.query(&format!("SELECT {}", select.join(", ")), None, &who.scope).await?;
     let v = crate::apply::rows_json(&rows, 1)?.into_iter().next().unwrap_or_default();
     let folder = folder_of(v["folder"].as_str().unwrap_or_default())?;

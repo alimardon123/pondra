@@ -532,7 +532,7 @@ fn read_carried(l: &crate::languages::Language, text: &str, settings: &[Option<&
     let item = match &stmts[..] {
         [Statement::Query(q)] => match q.body.as_ref() {
             SetExpr::Select(s) if s.projection.len() == 1 => match &s.projection[0] {
-                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.to_string()),
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(crate::text::print(e)),
                 _ => None,
             },
             _ => None,

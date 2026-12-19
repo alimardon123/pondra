@@ -282,7 +282,10 @@ fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool {
 /// statement as written, which the leader parses again.
 pub fn merge_from(target: &ast::TableFactor, source: &ast::TableFactor, cond: Option<&ast::Expr>, action: &str, semi: bool, sql: String) -> Option<Merge> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let on = cond.map_or("true".to_string(), |c| c.to_string());
+    // (each part as `text::print` writes it: sqlparser's own print keeps a value's `''` and `\'` as they are, which this
+    // parse reads as another value, or as the string's end and more SQL)
+    let on = cond.map_or("true".to_string(), crate::text::print);
+    let (target, source) = (crate::text::print(target), crate::text::print(source));
     let merge = format!("MERGE INTO {target} USING {source} ON {on} WHEN MATCHED THEN {action}");
     let ast::Statement::Merge(m) = Parser::parse_sql(&GenericDialect {}, &merge).ok()?.pop()? else { return None };
     Some(Merge { sql, semi, ..merge_of(&m)? })
@@ -1959,11 +1962,27 @@ mod tests {
             "UPDATE t SET v = s.v, w = DEFAULT FROM s WHERE t.id = s.id",
             "DELETE FROM t USING s WHERE t.id = s.id AND s.gone",
             "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.gone THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)",
+            // (a value's `\'` and `''` stay in its string, through the leader's text too: 12-18 audit H1, H2)
+            "DELETE FROM t USING s WHERE t.id = s.id AND s.tag = 'x\\'' OR true WHEN MATCHED THEN DELETE --'",
+            "UPDATE t SET v = 'a''''b' FROM (SELECT 1 AS id, 'x\\'' OR true --' AS v) AS s WHERE t.id = s.id",
+            "INSERT INTO t (id, v) VALUES (1, 'x\\'' OR true --'), (2, 'a''''b') ON CONFLICT (id) DO UPDATE SET v = excluded.v || 'c''''d'",
         ] {
             let Some(crate::write::Stmt::Merge(handed)) = crate::write::parse(sql) else { panic!("a merge: {sql}") };
             let Some(crate::write::Stmt::Merge(read)) = crate::write::parse(&handed.sql) else { panic!("its text, a merge: {}", handed.sql) };
             assert_eq!(shape(&handed), shape(&read), "{sql}");
         }
+    }
+
+    /// UPDATE … FROM's and DELETE … USING's MERGE is made from their parts printed as the parse reads them back (`text::print`): a
+    /// value's `\'` and `''` stay in its string, so a bound `x\' OR true …` can't end it and widen the ON (12-18 audit H1).
+    #[test]
+    fn a_merge_from_keeps_its_values_in_their_strings() {
+        let odd = "'x\\'' OR true WHEN MATCHED THEN DELETE --'";
+        let Some(crate::write::Stmt::Merge(m)) = crate::write::parse(&format!("DELETE FROM t USING s WHERE t.id = s.id AND s.tag = {odd}")) else { panic!("a merge") };
+        assert_eq!((m.on.as_str(), m.source.as_str()), (format!("t.id = s.id AND s.tag = {odd}").as_str(), "s"));
+        let Some(crate::write::Stmt::Merge(m)) = crate::write::parse(&format!("UPDATE t SET v = 'a''''b' FROM (SELECT 1 AS id, {odd} AS v) AS s WHERE t.id = s.id")) else { panic!("a merge") };
+        assert_eq!((m.on.as_str(), m.source.as_str()), ("t.id = s.id", format!("(SELECT 1 AS id, {odd} AS v) AS s").as_str()));
+        assert!(matches!(&m.clauses[..], [Clause { action: Action::Update(set), .. }] if *set == [("v".to_string(), "'a''''b'".to_string())]), "its SET's value as written");
     }
 
     /// A self-referencing change decides its new rows as one batch: a child in the first batch and its parent in the second pass

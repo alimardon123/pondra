@@ -7890,6 +7890,41 @@ def procedures():
     # (typed only where the query runs here anyway: `spread=0`, or a lake of one node; spread, they are bound into its text)
     checks["$name and $1 bound typed (spread=0) and into the text (spread): the answer of their values written in"] = \
         q(bound_typed, path="/sql?spread=0", headers={"content-type": "application/json"}) == q(bound_typed, headers={"content-type": "application/json"}) == written
+    # A value with `''` or `\'` in it, bound or written, comes out as it went in through each statement written again as text
+    # (an upsert, UPDATE … FROM and DELETE … USING as a MERGE, sent on from a follower; a DECLARE PARAMETER given it; EXECUTE;
+    # a procedure's argument; RETURNING; COPY INTO … FROM (query) in ext.rs's unit test): sqlparser's own print kept those as they are, and the parse
+    # read another value, or the string's end and more SQL (12-18 audit H1-H4, M2).
+    odd = ["a''b", "x\\' OR true --"]
+    lit = lambda v: "'" + v.replace("'", "''") + "'"
+    bound = lambda text, port=A.port, **params: q(json.dumps({"sql": text, "params": params}), port=port, headers={"content-type": "application/json"})
+    q("CREATE TABLE qk (id BIGINT PRIMARY KEY, s VARCHAR)")
+    q("CREATE TABLE qs (id BIGINT, tag VARCHAR)")
+    q(f"INSERT INTO qs VALUES (1, {lit(odd[1])})")
+    for i, v in enumerate(odd):
+        bound("INSERT INTO qk (id, s) VALUES ($i, 'first') ON CONFLICT (id) DO UPDATE SET s = excluded.s", port=A.port + 2, i=i + 1)
+        bound("INSERT INTO qk (id, s) VALUES ($i, $s) ON CONFLICT (id) DO UPDATE SET s = excluded.s", port=A.port + 2, i=i + 1, s=v)
+    got = {"upsert": q("SELECT id, s FROM qk ORDER BY id")}
+    bound("UPDATE qk SET s = $s FROM qs WHERE qk.id = qs.id AND qs.tag = $t", port=A.port + 2, s="u" + odd[0], t=odd[1])
+    got["update from"] = q("SELECT id, s FROM qk ORDER BY id")
+    bound("DELETE FROM qk USING qs WHERE qk.id = qs.id AND qs.tag = $t", t=odd[1])
+    got["delete using"] = q("SELECT id, s FROM qk ORDER BY id")
+    got["parameter"] = [bound("BEGIN DECLARE PARAMETER $p VARCHAR; SELECT $p AS p; END", p=v) for v in odd]
+    session = {"x-pondra-session": "harness-quotes"}
+    q("PREPARE qp (VARCHAR) AS SELECT $1 AS p", headers=session)
+    got["execute"] = [q(f"EXECUTE qp({lit(v)})", headers=session) for v in odd]
+    q("CREATE PROCEDURE qput(n BIGINT, v VARCHAR) AS $$ INSERT INTO qk VALUES ($n, $v) $$")
+    q(f"CALL qput(10, {lit(odd[0])})")
+    q(f"CALL qput(11, {lit(odd[1])})")
+    got["called"] = q("SELECT id, s FROM qk WHERE id >= 10 ORDER BY id")  # (COPY INTO … FROM (query) reads files: ext.rs's unit test)
+    got["returning"] = q(f"INSERT INTO qk VALUES (13, 'r') RETURNING id, {lit(odd[0])} AS a, {lit(odd[1])} AS b")
+    kept = "a value with '' or \\' in it comes out as it went in: upsert, UPDATE … FROM, DELETE … USING (from a follower), DECLARE PARAMETER, EXECUTE, a procedure's argument, RETURNING"
+    checks[kept] = \
+        got["upsert"] == [{"id": 1, "s": odd[0]}, {"id": 2, "s": odd[1]}] and got["update from"] == [{"id": 1, "s": "u" + odd[0]}, {"id": 2, "s": odd[1]}] \
+        and got["delete using"] == [{"id": 2, "s": odd[1]}] and got["parameter"] == [[{"p": v}] for v in odd] and got["execute"] == [[{"p": v}] for v in odd] \
+        and got["called"] == [{"id": 10, "s": odd[0]}, {"id": 11, "s": odd[1]}] \
+        and got["returning"] == [{"id": 13, "a": odd[0], "b": odd[1]}]
+    if not checks[kept]:
+        print(json.dumps(got), file=sys.stderr)
     # Python procedures
     q("""CREATE PROCEDURE py_top(k BIGINT DEFAULT 3) LANGUAGE python AS $$
 print("running on", con.url)

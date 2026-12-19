@@ -266,11 +266,11 @@ fn plan(q: &Query) -> Result<Option<Plan>> {
         Some(_) => return Ok(None),
     };
     let names: Option<Vec<Ident>> = projection.iter().map(output).collect();
-    let items = projection.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
-    let from_text = from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+    let items = projection.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
+    let from_text = from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
     let filter = match rest.is_empty() {
         true => String::new(),
-        false => format!(" WHERE {}", rest.iter().map(|c| format!("({c})")).collect::<Vec<_>>().join(" AND ")),
+        false => format!(" WHERE {}", rest.iter().map(|c| format!("({})", crate::text::print(c))).collect::<Vec<_>>().join(" AND ")),
     };
     let key_exprs: Vec<String> = keys.iter().map(|(k, _)| operand(k)).collect();
     let key_cols: Vec<String> = key_exprs.iter().enumerate().map(|(i, k)| format!("{k} AS __lk{}", i + 1)).collect();
@@ -280,7 +280,7 @@ fn plan(q: &Query) -> Result<Option<Plan>> {
             let Some(names) = names.filter(|v| !repeated(v)) else { return Ok(None) };
             let window = match order.is_empty() {
                 true => format!("PARTITION BY {}", key_exprs.join(", ")),
-                false => format!("PARTITION BY {} ORDER BY {}", key_exprs.join(", "), order.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(", ")),
+                false => format!("PARTITION BY {} ORDER BY {}", key_exprs.join(", "), order.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
             };
             let inner_query = format!("SELECT {items}, {}, row_number() OVER ({window}) AS __lrn FROM {from_text}{filter}", key_cols.join(", "));
             // (the answer's own columns, then the keys; __lrn is not one of them)
@@ -312,8 +312,8 @@ fn repeated(names: &[Ident]) -> bool {
 /// A key's expression as text in a list: a name as it is, anything else in parentheses.
 fn operand(e: &Expr) -> String {
     match e {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Nested(_) | Expr::Function(_) => e.to_string(),
-        _ => format!("({e})"),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Nested(_) | Expr::Function(_) => crate::text::print(e),
+        _ => format!("({})", crate::text::print(e)),
     }
 }
 

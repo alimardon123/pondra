@@ -434,7 +434,7 @@ impl Across<'_> {
             }
             ControlFlow::<()>::Continue(())
         });
-        let sql = e.to_string();
+        let sql = crate::text::print(&e);
         let hidden = match self.sides[k].uses.iter().find(|(u, _)| *u == sql) {
             Some((_, h)) => h.clone(),
             None => {
@@ -476,7 +476,7 @@ impl Across<'_> {
         if items.is_empty() {
             return "SELECT 1 AS __pondra_one".to_string(); // (a side the query reads nothing of: one row, so a join keeps the others)
         }
-        let w = kept.map(|w| format!(" WHERE {w}")).unwrap_or_default();
+        let w = kept.map(|w| format!(" WHERE {}", crate::text::print(w))).unwrap_or_default();
         let g = if dims.is_empty() { String::new() } else { format!(" GROUP BY {}", dims.join(", ")) };
         format!("SELECT {} FROM {}{w}{g}", items.join(", "), side.name)
     }

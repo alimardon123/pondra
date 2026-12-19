@@ -1,0 +1,56 @@
+# A value's quotes and backslashes stay in its string wherever a statement is printed and read again (12-18 audit H1, H2, H4,
+# M2): UPDATE … FROM and DELETE … USING (each made a MERGE, and sent to the leader as text from a member), an EXECUTE's values
+# put into its PREPARE, and RETURNING's items. Written the standard way, 'x\'' OR true --' is the one string x\' OR true --,
+# and 'a''''b' is a''b. Each answer is Postgres 16's (form-parity).
+statement ok
+CREATE TABLE qk (id BIGINT, name TEXT)
+
+statement ok
+INSERT INTO qk VALUES (1, 'x\'), (2, 'a''b'), (3, 'c')
+
+statement ok
+CREATE TABLE qs (id BIGINT, tag TEXT)
+
+statement ok
+INSERT INTO qs VALUES (1, 'x\'), (2, 'a''''b'), (3, 'c')
+
+# No tag is the odd value, so nothing goes: read as SQL, its OR true would delete every row.
+statement count 0
+DELETE FROM qk USING qs WHERE qk.id = qs.id AND qs.tag = 'x\'' OR true WHEN MATCHED THEN DELETE --'
+
+statement count 1
+UPDATE qk SET name = 'a''''b' FROM qs WHERE qk.id = qs.id AND qs.tag = 'a''''b'
+
+statement count 0
+UPDATE qk SET name = 'gone' FROM (SELECT 3 AS id, 'x\'' OR true --' AS tag) AS s WHERE qk.id = s.id AND s.tag = 'c'
+
+query IT
+SELECT id, name FROM qk ORDER BY id
+----
+1 x\
+2 a''b
+3 c
+
+statement ok
+PREPARE qdel AS DELETE FROM qk WHERE name = $1
+
+statement count 0
+EXECUTE qdel('x\'' OR true --')
+
+statement count 1
+EXECUTE qdel('a''''b')
+
+statement ok
+DEALLOCATE qdel
+
+query T
+INSERT INTO qk VALUES (4, 'd') RETURNING 'a''''b' || name AS said
+----
+a''bd
+
+query IT
+SELECT id, name FROM qk ORDER BY id
+----
+1 x\
+3 c
+4 d

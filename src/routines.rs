@@ -1166,7 +1166,7 @@ pub fn rows_apart(sql: &str) -> std::borrow::Cow<'_, str> {
     }
     match parse_query(sql) {
         Ok(mut q) => match values_apart(&mut q, 0) {
-            true => q.to_string().into(),
+            true => crate::text::print(&q).into(),
             false => sql.into(),
         },
         Err(_) => sql.into(),
@@ -1800,8 +1800,8 @@ async fn prepared(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Resu
     let r = listed(&app.lake).await?.get(&local).filter(|r| r.kind == Kind::Procedure).cloned().ok_or_else(missing)?;
     let values = arguments(name, &r, args)?;
     let select = r.params.iter().map(|p| match &p.ty {
-        Some(t) if !crate::text::loose(Some(t)) => format!("CAST(({}) AS {t}) AS \"{}\"", values[&p.name], p.name),
-        _ => format!("({}) AS \"{}\"", values[&p.name], p.name), // (any value, as it is)
+        Some(t) if !crate::text::loose(Some(t)) => format!("CAST(({}) AS {t}) AS \"{}\"", crate::text::print(&values[&p.name]), p.name),
+        _ => format!("({}) AS \"{}\"", crate::text::print(&values[&p.name]), p.name), // (any value, as it is)
     });
     let row = match r.params.is_empty() {
         true => RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::empty())),
