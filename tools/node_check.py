@@ -27,7 +27,7 @@ term given back from one kept.
 Only the standard library. Every node is this script's child: it is stopped by its standard input,
 and killed by its own pid if that doesn't end it. No other process is touched.
 """
-import argparse, http.client, itertools, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import argparse, http.client, itertools, json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # (this machine's own node: never a proxy)
@@ -193,7 +193,6 @@ def role(port):
     """The node's role as its /stats says it (`leader` or `follower`), or None while it doesn't answer."""
     try:
         with direct.open(f"http://127.0.0.1:{port}/stats", timeout=2) as r:
-            import json
             return json.load(r).get("role")
     except (OSError, ValueError):
         return None

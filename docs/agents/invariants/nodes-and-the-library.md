@@ -191,7 +191,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    restarts within a minute. The program (`pondra serve <lake>`, `Host::program`) restarts its node in place
    the same way, unless its executable file changed since it started (an upgrade put another binary there:
    then the restart runs the new one by exec), and it never gives up: it keeps the last pause; a failure
-   ends the program with its reason, as `node/kept.rs`'s supervisor says. A process static that is a `Mutex` is read with
+   ends the program with its reason, as `node/kept.rs`'s supervisor says (ADR-077). A process static that is a `Mutex` is read with
    `lock().unwrap_or_else(PoisonError::into_inner)`, since a restart unwinds through it.
    `tests/node_library.rs`: a node in process follows a leader that is killed, restarts and leads,
    and its write lands once; `PONDRA_CRASH` in a vital loop is 57P03, then the lake opens again with
