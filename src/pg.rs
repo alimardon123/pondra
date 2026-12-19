@@ -48,10 +48,13 @@ pub async fn serve(app: App, listener: tokio::net::TcpListener, tls: Option<toki
         tokio::select! {
             biased;
             _ = &mut closing => return Ok(()),
-            r = listener.accept() => {
-                let (socket, _) = r?;
-                door.take(socket);
-            }
+            r = listener.accept() => match r {
+                Ok((socket, _)) => door.take(socket),
+                // (a client gone before its accept: the next one. The socket outlives the node, so an error ends neither
+                // the door nor, with it, the node: out of file handles, a moment, as `tls::Doors::serve` waits)
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset) => {}
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            },
         }
     }
 }

@@ -103,8 +103,9 @@ async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, m
 async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Slot, told: &mut super::Told, first: &mut Option<std::sync::mpsc::Sender<Result<(), String>>>, closing: &mut bool) -> Ended {
     let super::Told { events, moves } = told; // (its nodes': their failures, restarts and the close; their lakes' moves)
     let program = options.host.as_ref().filter(|h| h.ends()).cloned(); // (the program's host: a failure ends the program)
-    // (a final stop lets its host's ports go first, `options.ports = None`, before its slow steps: a connection is then refused,
-    // not left in the backlog of a node that won't start again; a restart and a move keep them for the next start)
+    // (a final stop lets its host's ports go first, `options.ports = None`, before its slow steps: a connection is refused once
+    // the running node's accept loops end at its door's close, instead of waiting in the backlog of a node that won't start
+    // again; a restart and a move keep them for the next start)
     let quiet = program.as_ref().map_or(Duration::ZERO, Host::idle_exit); // (`--idle-exit`: zero for never)
     // (its doors are there exactly while the node runs: a request at any other time is told why)
     let set = |s: State| {
