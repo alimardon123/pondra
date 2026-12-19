@@ -287,9 +287,14 @@ pub(crate) fn listing_url(u: &str) -> Result<ListingTableUrl> {
     Ok(ListingTableUrl::try_new(url::Url::parse(prefix)?, Some(glob::Pattern::new(glob)?))?)
 }
 
+/// Does `sql` name a table of files (`names`)? (A cheap test, before anything is parsed.)
+pub fn mentioned(sql: &str) -> bool { NAMES.is_match(sql) }
+
+/// A quoted `ext:` name (`names`, `mentioned`).
+static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""(ext:[A-Za-z0-9_-]+)""#).expect("a regex"));
+
 /// The tables of files named in `sql` (after `routines::expand`).
 pub fn names(sql: &str) -> Vec<String> {
-    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""(ext:[A-Za-z0-9_-]+)""#).expect("a regex"));
     let mut out: Vec<String> = NAMES.captures_iter(sql).map(|c| c[1].to_string()).collect();
     out.sort();
     out.dedup();

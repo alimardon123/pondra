@@ -221,6 +221,23 @@ pub(crate) fn postgres_catalog(query: &str) -> bool { catalog_reads(query).0 }
 /// results cache keeps their answers under who asks and from where too (`App::version_for`).
 fn catalog_reads(query: &str) -> (bool, bool) { crate::pg_catalog::reads(query) }
 
+/// The words that make an answer move, as `moves` finds them: the clock, random values, the session's user, sequences, the
+/// catalog's views that change without a commit. A word that is one of a longer name's end (`mynow()`) isn't one.
+const MOVING: &[&str] = &["now()", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
+
+/// Does `text` name a word that makes its answer move (`MOVING`), an `AT (OFFSET => …)` (a moment that moves: n seconds before
+/// now) or a file's `ext:` name? A word counts only where a word starts (`pondra_uuid(x)` reads its argument, `uuid()` makes one),
+/// and every occurrence of every word is seen (`find_overlapping_iter`), so one rejected doesn't hide another. ASCII case only:
+/// a non-ASCII letter whose lower case is ASCII (the Kelvin sign) no longer matches its ASCII word here, as `to_lowercase` let it.
+fn moves(text: &str) -> bool {
+    // (AT (OFFSET => -n) is n seconds before now: a moment that moves. Expanded, a table as it was is named `"at:…"`, which holds
+    // its AT (…) as written: `past_names::spelled`)
+    static OFFSET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*OFFSET\s*=>").expect("a regex"));
+    static WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(MOVING).expect("the words"));
+    let starts = |i: usize| !text[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+    WORDS.find_overlapping_iter(text).any(|m| starts(m.start())) || OFFSET.is_match(text) || crate::ext_names::mentioned(text)
+}
+
 impl App {
     pub fn log(&self) -> anyhow::Result<&Log> { self.log.as_deref().ok_or_else(|| anyhow::anyhow!("read-only node")) }
 
@@ -987,16 +1004,7 @@ impl App {
     /// as HTTP and the Postgres port remember them: same query, same versions of what it reads, same answer. None when it may
     /// answer otherwise next time. A user granted some tables has its answers kept under what it may read (`Scope::key`).
     pub(crate) async fn remembers(&self, query: &str, scope: &crate::rights::Scope) -> Option<u64> {
-        let asks = |text: &str| {
-            // (AT (OFFSET => -n) is n seconds before now: a moment that moves. Expanded, a table as it was
-            // is named `"at:…"`, which holds its AT (…) as written: `past_names::spelled`)
-            static OFFSET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*OFFSET\s*=>").expect("a regex"));
-            let text = &format!("{text} {}", crate::past_names::spelled(text));
-            let q = text.to_lowercase();
-            // (a name counts where a word starts: `pondra_uuid(x)` reads its argument, `uuid()` makes one)
-            let named = |f: &str| q.match_indices(f).any(|(i, _)| !q[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
-            (q.contains("offset") && OFFSET.is_match(text)) || !crate::ext_names::names(text).is_empty() || ["now()", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("].iter().any(|f| named(f)) // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
-        };
+        let asks = |text: &str| moves(text) || (crate::past_names::mentioned(text) && moves(&crate::past_names::spelled(text)));
         let volatile = asks(query) // (a catalog's answer is kept under its speaker too, or not at all: `version_for`)
             || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
@@ -1079,5 +1087,23 @@ impl App {
             slot.1 = Some(body);
         }
         Ok(Kept::Own(own))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moves;
+
+    /// Each word is found where a word starts, and only there: `now()` in `now()` and `NOW()`, `pondra.history` in a
+    /// table's name, `uuid(` after a space but not in `pondra_uuid(`.
+    #[test]
+    fn moves_finds_each_word_where_a_word_starts() {
+        for sql in ["select now()", "SELECT NOW()", "select x from pondra.history", "select * from t at (offset => -5)", r#"select * from "ext:abc""#] {
+            assert!(moves(sql), "{sql}");
+        }
+        for sql in ["select 1", "select mynow() from t", "select x_uuid(1)", "select pondra_uuid(x)"] {
+            assert!(!moves(sql), "{sql}");
+        }
+        assert!(moves("select pondra_uuid(x), uuid()"), "the second one starts a word");
     }
 }
