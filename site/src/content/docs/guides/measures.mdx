@@ -693,7 +693,8 @@ A measure is refused where it would count a row twice or has no single value per
 what to write instead, and carries a code a client can read at every door: 42P17 for a view with measures that
 can't be as written (its shape, a join not onto a key, measures that name each other), 42803 for a measure where it
 has no value (in a `WHERE` or a `GROUP BY`, inside an aggregate, beside a `*`), 42703 for a measure the view doesn't
-have, and 0A000 for what isn't taken yet (a join beside a measure, a measure with `AT (…)` in a materialized view):
+have, and 0A000 for what isn't taken yet (a join beside a measure, a measure with a `FILTER`, a measure with `AT (…)` in a
+materialized view):
 
 | You write | Refused with | Write instead |
 |---|---|---|
@@ -707,6 +708,7 @@ have, and 0A000 for what isn't taken yet (a join beside a measure, a measure wit
 | `SELECT status, region AT (ALL) FROM sales GROUP BY status, region` | `AT (…) follows a measure of sales, not region` | `AT` after `MEASURE(…)`: a plain column has one value per row already |
 | `SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 50 GROUP BY region` | `AT (…) gives a measure's value: use it in the SELECT list, HAVING or ORDER BY, not WHERE` | `HAVING MEASURE(revenue) AT (ALL) > 50` |
 | `SELECT region, MEASURE(revenue) AT (ALL city) FROM sales GROUP BY region` | `AT (ALL city): no dimension city in sales (its dimensions: day, region, status)` | One of the view's dimensions |
+| `SELECT region, MEASURE(revenue) FILTER (WHERE status = 'paid') AS paid FROM sales GROUP BY region` | `MEASURE(revenue) FILTER (WHERE …) isn't taken: a measure is read over its group's context, so write MEASURE(revenue) AT (SET d = v) for one value of a dimension …` | `MEASURE(revenue) AT (SET status = 'paid')`, or a boolean dimension in the view and `AT (SET that = true)` |
 | `SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS r FROM sales GROUP BY region` | `CURRENT day needs day in GROUP BY, or WHERE day = …: it is the group's value of day` | `GROUP BY region, day`, or a `WHERE day = …` that pins the day |
 | `SELECT region, balance FROM accounts GROUP BY region` (no time column) | `measure balance adds up over time as over_time = 'last' says, and accounts has no time column to say which time is last: ALTER VIEW accounts SET (time = 'day')` | Name the view's time column |
 | `SELECT region, revenue, tickets FROM sales JOIN support USING (region) GROUP BY region` (no fact on `support`) | `views with measures join on dimensions that link to one key: support.region has no link to regions.code, as sales.region has: ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED` | Add the fact the message names |

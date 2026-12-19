@@ -649,6 +649,11 @@ impl<'a> Uses<'a> {
         }
         let Expr::Function(f) = e else { return Ok(None) };
         let name = text::object(&f.name);
+        if let (Some(_), Some(m)) = (&f.filter, lone_arg(f).and_then(|a| self.measure_ref(a))) {
+            if measure_call(f, self.routine) || listed_in(PLAIN_USES, &name) {
+                return Err(crate::codes::coded("0A000", format!("{name}({m}) FILTER (WHERE …) isn't taken: a measure is read over its group's context, so write MEASURE({m}) AT (SET d = v) for one value of a dimension (the rest of the context kept), or make the condition a boolean dimension of {} (… AS d) and write MEASURE({m}) AT (SET d = true)", self.alias)));
+            }
+        }
         let arg = single_arg(f);
         if measure_call(f, self.routine) {
             let Some(arg) = arg else { return Err(crate::codes::coded("42883", format!("{name}() takes one measure of {}", self.alias))) };
@@ -726,8 +731,13 @@ fn measure_call(f: &ast::Function, routine: &dyn Fn(&str) -> bool) -> bool {
 }
 
 fn single_arg(f: &ast::Function) -> Option<&Expr> {
+    lone_arg(f).filter(|_| f.filter.is_none())
+}
+
+/// `single_arg`, a FILTER let through: a measure's use with one, refused by name (`Uses::use_of`).
+fn lone_arg(f: &ast::Function) -> Option<&Expr> {
     let ast::FunctionArguments::List(list) = &f.args else { return None };
-    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() || f.filter.is_some() || f.over.is_some() {
+    if list.duplicate_treatment.is_some() || !list.clauses.is_empty() || f.over.is_some() {
         return None;
     }
     match list.args.as_slice() {
@@ -1799,6 +1809,9 @@ mod tests {
             ("SELECT MEASURE(nothing) FROM sales", "no measure nothing", "42703"),
             ("SELECT MEASURE() FROM sales", "takes one measure", "42883"),
             ("SELECT MEASURE(revenue) FROM orders", "reads none", "42883"),
+            // (a measure keeps its group's context: a FILTER is said as AT (SET …), never read as the aggregate's own)
+            ("SELECT region, MEASURE(revenue) FILTER (WHERE day < DATE '2026-01-01') AS paid, MEASURE(revenue) FILTER (WHERE day >= DATE '2026-01-01') AS open FROM sales GROUP BY region", "MEASURE(revenue) AT (SET d = v)", "0A000"),
+            ("SELECT region, sum(revenue) FILTER (WHERE day < DATE '2026-01-01') FROM sales GROUP BY region", "sum(revenue) FILTER (WHERE …) isn't taken", "0A000"),
         ] {
             let err = rewritten(sql).expect_err(sql);
             assert!(err.to_string().contains(why), "{sql}: {err}");
