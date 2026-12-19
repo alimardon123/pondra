@@ -119,6 +119,8 @@ impl Opened {
     pub fn open(mut options: Options) -> anyhow::Result<Opened> {
         options.dir = crate::memory_lake::place(&options.dir); // (`:memory:`: a new lake in this process's memory)
         let memory = crate::memory_lake::in_memory(&options.dir).then(|| options.dir.clone());
+        // (the ports bound before the claim: a failed bind changes nothing, and needs no `release`)
+        crate::node::Ports::bind(&mut options)?;
         claim()?;
         let (host, told) = crate::node::Host::new();
         options.host = Some(host.clone()); // (every start of the node is under this supervisor: `Lifecycle::stop`, `restart`, `move_lake`)
@@ -173,10 +175,8 @@ impl Opened {
         o.retain(|_, v| !v.is_null());
         let text = |v: serde_json::Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
         let lake = o.remove("lake").map(text).unwrap_or_else(|| ":memory:".into());
-        let addr = match o.remove("addr").map(text) {
-            Some(a) => a,
-            None => std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string(), // (a free port, let go for the node)
-        };
+        // (no address given: a free port, bound by `Opened::open` and kept for the node: `Ports::bind`)
+        let addr = o.remove("addr").map(text).unwrap_or_else(|| "127.0.0.1:0".into());
         let owner = o.remove("owner").map(text).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         anyhow::ensure!(owner.len() >= 16, "an owner key has 16 characters at least");
         let python = o.remove("python").map(text);

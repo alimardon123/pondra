@@ -32,6 +32,57 @@ pub struct Options {
     pub(crate) host: Option<crate::node::Host>,
     /// What its host gives it beside its process's own (`node_state::Given`): nothing, but for the sim's member.
     pub(crate) given: crate::node_state::Given,
+    /// The ports its host bound once, for every start of the node (`Ports`): None where no host binds them (a database
+    /// of a folder, a member, a guest, a test), and each start binds its own as it did before.
+    pub(crate) ports: Option<Arc<Ports>>,
+}
+
+/// The ports a kept node's host binds once, for every start of the node (ADR-077): a restart in place serves the same
+/// sockets, so a connection that comes between two starts waits in the backlog instead of being refused.
+#[derive(Default)]
+pub(crate) struct Ports { http: Option<std::net::TcpListener>, pg: Option<std::net::TcpListener>, kafka: Option<std::net::TcpListener>, flight: Option<std::net::TcpListener> }
+
+impl Ports {
+    /// Binds the ports `o` gives and makes `o.ports` hold them. A port given as 0 (`127.0.0.1:0`) is rewritten to the one its
+    /// socket got, so the node's address is the real one. A host name is kept as given: only an IP address is rewritten.
+    /// Its errors are said as the start said them: the HTTP door's `listening on …`, and `--{flag} {addr}: …` for the others.
+    pub(crate) fn bind(o: &mut Options) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let mut p = Ports::default();
+        if !o.listen.is_empty() {
+            p.http = Some(std::net::TcpListener::bind(&o.listen).with_context(|| format!("listening on {}", o.listen))?);
+            rewrite(&mut o.listen, &p.http)?;
+        }
+        for (flag, given, bound) in [("pg", &mut o.pg, &mut p.pg), ("kafka", &mut o.kafka, &mut p.kafka), ("flight", &mut o.flight, &mut p.flight)] {
+            if let Some(a) = given.as_mut() {
+                *bound = Some(std::net::TcpListener::bind(a.as_str()).map_err(|e| anyhow::anyhow!("--{flag} {a}: {e}"))?);
+                rewrite(a, bound)?;
+            }
+        }
+        for l in [&p.http, &p.pg, &p.kafka, &p.flight].into_iter().flatten() {
+            l.set_nonblocking(true)?; // (tokio's `from_std` panics on a blocking socket, and each clone is made from these)
+        }
+        o.ports = Some(Arc::new(p));
+        Ok(())
+    }
+}
+
+/// The address a given port 0 becomes: the one its socket got. An address that isn't an IP one (a host name) is kept as given.
+fn rewrite(given: &mut String, bound: &Option<std::net::TcpListener>) -> anyhow::Result<()> {
+    let Some(l) = bound else { return Ok(()) };
+    if given.parse::<std::net::SocketAddr>().is_ok_and(|a| a.port() == 0) {
+        *given = l.local_addr()?.to_string();
+    }
+    Ok(())
+}
+
+/// A clone of a bound port, made tokio's: the node's serve takes it (`Doors::serve`, `pg::serve`), and the socket stays the
+/// host's, so the next start takes the same one. None where the host binds no such port.
+pub(crate) fn taken(l: &Option<std::net::TcpListener>) -> anyhow::Result<Option<tokio::net::TcpListener>> {
+    let Some(l) = l else { return Ok(None) };
+    let l = l.try_clone()?;
+    l.set_nonblocking(true)?; // (a clone shares the socket's flags, but tokio's `from_std` needs this set on the clone it takes)
+    Ok(Some(tokio::net::TcpListener::from_std(l)?))
 }
 
 impl Options {
@@ -39,7 +90,7 @@ impl Options {
     /// library opens (ADR-061 §2).
     pub fn local(dir: &str, listen: &str) -> Options {
         Options { dir: dir.into(), listen: listen.into(), advertise: None, start: Start::default(),
-                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach: vec![], attach_found: None, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default() }
+                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach: vec![], attach_found: None, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None }
     }
 
     /// The sim's member `name` of the lake at `dir` (`sim::Cluster`): a node that lives, and what the sim gives it (`given`).
@@ -59,7 +110,7 @@ impl Options {
         let guest = if crate::memory_lake::in_memory(dir) { Guest::Writes } else { guest };
         let auth = auth::Auth::from_env().owned_by(Some(uuid::Uuid::new_v4().simple().to_string()));
         Options { dir: dir.into(), listen: String::new(), advertise: None, start: Start { tier_secs: 0.0, auth: Arc::new(auth), ..Start::default() },
-                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach, attach_found: None, guest: Some(guest), settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default() }
+                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach, attach_found: None, guest: Some(guest), settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None }
     }
 
     /// Database `dir` of a folder of lakes (`pondra serve <folder>`, `dbserver.rs`): a node that lives in its server's
@@ -73,7 +124,7 @@ impl Options {
     pub(crate) fn database(dir: &str, advertise: String, folder: &str, start: Start, server: &str, host: crate::node::Host, kafka: Option<String>) -> Options {
         let settings = crate::settings::Values::now().with("PONDRA_SERVER_URL", format!("http://{server}")).without("PONDRA_IDLE_EXIT_SECS");
         Options { dir: dir.into(), listen: String::new(), advertise: Some(advertise), start, pg: None, kafka: None, kafka_advertise: kafka, flight: None,
-                  attach: vec![], attach_found: Some(folder.into()), guest: None, settings, move_failed: None, host: Some(host), given: Default::default() }
+                  attach: vec![], attach_found: Some(folder.into()), guest: None, settings, move_failed: None, host: Some(host), given: Default::default(), ports: None }
     }
 }
 
@@ -235,7 +286,7 @@ impl Node {
 
     /// `start`'s body, as its box polls it.
     async fn start_body(o: Options, held: Arc<Held>) -> anyhow::Result<Node> {
-        let Options { dir, listen, advertise, start, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest, settings, move_failed, host, given } = o;
+        let Options { dir, listen, advertise, start, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest, settings, move_failed, host, given, ports } = o;
         // (a guest answers one program's statements and ends: none of the loops and doors a node that lives keeps, so
         // every `lives` below keeps them for a node that lives only)
         let lives = guest.is_none();
@@ -384,23 +435,30 @@ impl Node {
         }
         // A door whose port is taken stops the start, as HTTP's does: beside a Postgres on 5432, psql would
         // otherwise talk to that one. (Each door binds again a moment later; handing it this listener is cleaner.)
-        for (flag, door) in [("pg", &pg), ("kafka", &kafka), ("flight", &flight)] {
-            if let Some(a) = door {
-                std::net::TcpListener::bind(a.as_str()).map_err(|e| anyhow::anyhow!("--{flag} {a}: {e}"))?;
+        // (with a host's bound ports, the host said any error already: `Ports::bind`)
+        if ports.is_none() {
+            for (flag, door) in [("pg", &pg), ("kafka", &kafka), ("flight", &flight)] {
+                if let Some(a) = door {
+                    std::net::TcpListener::bind(a.as_str()).map_err(|e| anyhow::anyhow!("--{flag} {a}: {e}"))?;
+                }
             }
         }
+        let (pg_bound, kafka_bound, flight_bound) = match &ports {
+            Some(p) => (taken(&p.pg)?, taken(&p.kafka)?, taken(&p.flight)?),
+            None => (None, None, None),
+        };
         if let Some(pg_addr) = pg {
             let a = app.clone();
-            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { pg::serve(a, pg_addr, crate::tls::pg(), crate::tls::listening()).await.map_err(|e| eprintln!("postgres protocol: {e:#}")) });
+            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { pg::serve(a, pg_addr, crate::tls::pg(), crate::tls::listening(), pg_bound).await.map_err(|e| eprintln!("postgres protocol: {e:#}")) });
         }
         if let Some(kafka_addr) = kafka {
             let advertise = kafka::advertised(&kafka_addr, &addr, kafka_advertise.clone())?; // (the address clients are told: `--kafka-advertise`, else the host of `--addr` with this port; a database's node has no `kafka`)
             let a = app.clone();
-            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { kafka::serve(a, kafka_addr, advertise).await.map_err(|e| eprintln!("kafka protocol: {e:#}")) });
+            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { kafka::serve(a, kafka_addr, advertise, kafka_bound).await.map_err(|e| eprintln!("kafka protocol: {e:#}")) });
         }
         if let Some(flight_addr) = flight {
             let a = app.clone();
-            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { flight::serve(a, flight_addr).await.map_err(|e| eprintln!("flight: {e:#}")) });
+            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { flight::serve(a, flight_addr, flight_bound).await.map_err(|e| eprintln!("flight: {e:#}")) });
         }
         if let (true, Some(seq)) = (lives, &app.seq) {
             inbox::serve(lake.clone(), seq.clone(), app.lock.clone(), cluster.rings()); // writers that can't reach us
@@ -439,8 +497,16 @@ impl Node {
         // No Nagle: a small answer goes out at once, not after the client's delayed ACK (the
         // Postgres, Kafka and Flight ports do the same).
         tr("listening");
+        let http_bound = match &ports {
+            Some(p) => taken(&p.http)?,
+            None => None,
+        };
         let listener = match lives && !routed {
-            true => Some(tls::Doors::bind(&listen, tls::Door::Http, &here.tasks, crate::auth::Door).await?.for_node(here.clone())), // (TLS too: `tls.rs`)
+            // (a host's bound port is served with the node's close as its stop: the next start takes the same socket)
+            true => Some(match http_bound {
+                Some(l) => tls::Doors::serve(l, tls::Door::Http, &here.tasks, crate::auth::Door, here.drain.closing()).await?.for_node(here.clone()),
+                None => tls::Doors::bind(&listen, tls::Door::Http, &here.tasks, crate::auth::Door).await?.for_node(here.clone()), // (TLS too: `tls.rs`)
+            }),
             false => None,
         };
         let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening()))); // (its host hands it the connections: `Node::pg`)

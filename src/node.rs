@@ -19,7 +19,7 @@ use crate::members::Members;
 #[cfg(feature = "doors")] pub(crate) mod kept;
 #[cfg(feature = "doors")] pub use run::{Node, Options};
 #[cfg(feature = "doors")] pub use kept::State;
-#[cfg(feature = "doors")] pub(crate) use run::{request, Held};
+#[cfg(feature = "doors")] pub(crate) use run::{request, Held, Ports};
 
 pub use crate::lifecycle::{Guest, Restarting};
 

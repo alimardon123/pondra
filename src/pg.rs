@@ -40,12 +40,24 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// Accept Postgres clients on `addr`, with the TLS its host hands it (`Door::new`).
-pub async fn serve(app: App, addr: String, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+/// (`bound`: the socket the host bound for it, which the next start serves too; else `addr` is bound here.) The loop ends
+/// when the node's door closes, so the next start's loop is the only one taking connections from that socket.
+pub async fn serve(app: App, addr: String, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, bound: Option<tokio::net::TcpListener>) -> anyhow::Result<()> {
+    let mut closing = Box::pin(app.lake.node.drain.closing()); // (taken before `Door::new` moves `app`)
+    let listener = match bound {
+        Some(l) => l,
+        None => tokio::net::TcpListener::bind(&addr).await?,
+    };
     let door = Door::new(app, tls, listening);
     loop {
-        let (socket, _) = listener.accept().await?;
-        door.take(socket);
+        tokio::select! {
+            biased;
+            _ = &mut closing => return Ok(()),
+            r = listener.accept() => {
+                let (socket, _) = r?;
+                door.take(socket);
+            }
+        }
     }
 }
 

@@ -42,8 +42,15 @@ use tonic::{Request, Response, Status, Streaming};
 
 type Out<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-pub async fn serve(app: App, addr: String) -> anyhow::Result<()> {
-    let doors = crate::tls::Doors::bind(&addr, crate::tls::Door::Flight, &app.lake.node.tasks, crate::auth::Door).await?; // (TLS too: `tls.rs`)
+/// (`bound`: the socket the host bound for it, served again by the next start. Its accept loop ends when the node's door
+/// closes: tonic keeps the connections' stream open past that, so the loop can't wait for the stream to end.)
+pub async fn serve(app: App, addr: String, bound: Option<tokio::net::TcpListener>) -> anyhow::Result<()> {
+    let until = app.lake.node.drain.closing(); // (the accept loop's stop; taken before `door(app)` moves `app`)
+    let listener = match bound {
+        Some(l) => l,
+        None => tokio::net::TcpListener::bind(&addr).await.map_err(|e| anyhow::anyhow!("listening on {addr}: {e}"))?,
+    };
+    let doors = crate::tls::Doors::serve(listener, crate::tls::Door::Flight, &app.lake.node.tasks, crate::auth::Door, until).await?; // (TLS too: `tls.rs`)
     // (it closes with the HTTP door, gracefully: the answers being written go out whole, and the node's stop waits for its
     // connections to close, `Drain::serving`, as an answer's last messages may still be in one when its stream has ended)
     let (_serving, closing) = (app.lake.node.drain.serving(), app.lake.node.drain.closing());

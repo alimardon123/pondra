@@ -115,6 +115,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             set(State::Restarting(format!("moving the lake to {}", m.to)));
                             node.stop().await;
                             if close_queued(&mut events) {
+                                options.ports = None;
                                 set(State::Closed);
                                 return Ended::Closed;
                             }
@@ -134,6 +135,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                         served = node.serving() => match served {
                             Err(e) => Some(Event::Failed(format!("{e:#}"))),
                             Ok(()) => {
+                                options.ports = None;
                                 set(State::Closed);
                                 return Ended::Closed;
                             }
@@ -150,11 +152,13 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             why
                         }
                         Some(Event::Failed(why)) => {
+                            options.ports = None; // (a failed node's ports close with it: `Ports`)
                             set(State::Failed(why.clone())); // (said at once: the stop may wait on the bucket)
                             failed_stop(&held, node.stop()).await;
                             return failed_until_closed(&set, why, &mut events, first.take(), program.is_some()).await;
                         }
                         Some(Event::Close) | None => {
+                            options.ports = None; // (a closed node's ports close with it: `Ports`)
                             let t0 = crate::clock::Instant::now();
                             {
                                 // (a second close while the requests drain hurries it: the door and the rest stop at once)
@@ -182,9 +186,11 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                 }
                 Ok(Err(e)) if program.is_some() && first.is_some() => {
                     // (the program's first start failed: said at once, with no retry, so `pondra serve` with its port taken fails with the error)
+                    options.ports = None;
                     return failed_until_closed(&set, format!("{e:#}"), &mut events, first.take(), true).await;
                 }
                 Ok(Err(e)) if e.downcast_ref::<crate::format::Newer>().is_some() || crate::memory_lake::torn(&e) => {
+                    options.ports = None;
                     return failed_until_closed(&set, format!("{e:#}"), &mut events, first.take(), program.is_some()).await; // (no try will open it: nor a place a move didn't finish)
                 }
                 Ok(Err(e)) => format!("{e:#}"), // (`Node::open` gave back what it took)
@@ -192,7 +198,10 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                     halt(&held, None);
                     match p.downcast::<Restarting>() {
                         Ok(r) => r.0,
-                        Err(p) => return failed_until_closed(&set, crate::spawns::said(&*p), &mut events, first.take(), program.is_some()).await,
+                        Err(p) => {
+                            options.ports = None;
+                            return failed_until_closed(&set, crate::spawns::said(&*p), &mut events, first.take(), program.is_some()).await;
+                        }
                     }
                 }
             },
@@ -202,10 +211,12 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                     why
                 }
                 Some(Event::Failed(why)) => {
+                    options.ports = None;
                     failed_stop(&held, held.stop()).await;
                     return failed_until_closed(&set, why, &mut events, first.take(), program.is_some()).await;
                 }
                 Some(Event::Close) | None => {
+                    options.ports = None;
                     held.stop().await; // (a leader gives back its term, so the next node leads at once)
                     set(State::Closed);
                     return Ended::Closed;
@@ -213,6 +224,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
             },
         };
         if close_queued(&mut events) {
+            options.ports = None;
             set(State::Closed);
             return Ended::Closed;
         }
@@ -221,7 +233,10 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
             Some(pause) => *pause,
             // (the program never gives up restarting, as exec didn't: it keeps the last pause)
             None if program.is_some() => PAUSES[PAUSES.len() - 1],
-            None => return failed_until_closed(&set, format!("restarted {} times within a minute; the last time: {why}", PAUSES.len()), &mut events, first.take(), false).await,
+            None => {
+                options.ports = None;
+                return failed_until_closed(&set, format!("restarted {} times within a minute; the last time: {why}", PAUSES.len()), &mut events, first.take(), false).await;
+            }
         };
         restarts.push(Instant::now());
         eprintln!("restarting the node in place: {why}");
@@ -229,6 +244,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs_f64(pause)) => {}
             e = events.recv() => if matches!(e, Some(Event::Close) | None) {
+                options.ports = None;
                 set(State::Closed);
                 return Ended::Closed;
             },
