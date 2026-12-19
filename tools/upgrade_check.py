@@ -13,7 +13,9 @@
       must equal a lake this build made the same way from the start; other engines read the
       published tables' new versions; every row id is still unique. Other engines read the published
       table's last versions by id (Delta versions, Iceberg snapshot ids) before the upgrade and after
-      it: the same rows, and new versions continue the ids.
+      it: the same rows, and new versions continue the ids. They are delta-rs, PyIceberg and DuckDB, and
+      Spark 4 with --spark PYTHON and Trino with --trino IMAGE (step 14's gate; Trino reads Iceberg
+      through the REST door, in Docker, and only a lake whose files it can open: PONDRA_CODEC=zstd).
 
   upgrade_check.py drain [--s3]
       A node told to stop drains (`drain.rs`); a leader stopped under load hands over sooner than
@@ -669,11 +671,19 @@ def outside_reads(lake):
     return got
 
 
-def versions_read(lake, last=3):
+# Engines that read a published table's versions by id besides delta-rs and PyIceberg (step 14's gate: Spark, Trino and
+# DuckDB read the same versions before and after the upgrade). Each reads the ids delta-rs and PyIceberg found.
+ENGINES = ("duckdb", "spark", "trino")
+
+
+def versions_read(lake, last=3, engines=True):
     """The published table's newest `last` versions as other engines read them by id: {"delta": {version: rows},
-    "iceberg": {snapshot_id: rows}}, each rows `canonical` of (id, v); an engine whose package isn't installed is None."""
+    "iceberg": {snapshot_id: rows}, "<engine> delta": …, "<engine> iceberg": …}, each rows `canonical` of (id, v); an
+    engine whose package isn't installed, or that wasn't asked for (--spark, --trino), is None; `engines` False: delta-rs
+    and PyIceberg alone. Iceberg's reads go through this lake's REST door for Trino (its node is up), and from the files
+    for the rest."""
     uri, meta = os.path.join(lake, "data", "pub"), os.path.join(lake, "data", "pub", "metadata")
-    got = {"delta": None, "iceberg": None, "iceberg_current": None}
+    got = {"delta": None, "iceberg": None, "iceberg_current": None, **{f"{e} {f}": None for e in ENGINES for f in ("delta", "iceberg")}}
     try:
         import deltalake, pyarrow as pa
         logs = os.path.join(uri, "_delta_log")
@@ -698,7 +708,102 @@ def versions_read(lake, last=3):
         pass
     except Exception as e:
         got["iceberg"] = f"error: {e}"[:300]
+    ids = {f: sorted(x) if isinstance(x, dict) else [] for f, x in (("delta", got["delta"]), ("iceberg", got["iceberg"]))}
+    newest = open(os.path.join(meta, "version-hint.text")).read().strip() if os.path.exists(os.path.join(meta, "version-hint.text")) else None
+    for engine, read in (("duckdb", duckdb_reads), ("spark", spark_reads), ("trino", trino_reads)) if engines else ():
+        try:
+            answer = read(lake, uri, newest and os.path.join(meta, f"v{newest}.metadata.json"), ids)
+        except ImportError:
+            continue
+        except Exception as e:
+            answer = {f: f"error: {e}"[:300] for f in ids}
+        for f, x in (answer or {}).items():
+            got[f"{engine} {f}"] = {int(k): canonical(rows) for k, rows in x.items()} if isinstance(x, dict) else x
     return got
+
+
+def duckdb_reads(lake, uri, metadata, ids):
+    """DuckDB's reads of `ids` ({"delta": versions, "iceberg": snapshot ids}): delta_scan(…, version => k) and
+    iceberg_scan(metadata, snapshot_from_id => id). Its extensions come from DuckDB's repository (no pip packages)."""
+    import duckdb
+    c = duckdb.connect()
+    for extension in ("delta", "iceberg"):
+        c.install_extension(extension)
+        c.load_extension(extension)
+    rows = lambda sql, *args: [{"id": i, "v": v} for i, v in c.execute(sql, list(args)).fetchall()]
+    return {"delta": caught(lambda: {k: rows("SELECT id, v FROM delta_scan(?, version => ?)", uri, k) for k in ids["delta"]}),
+            "iceberg": caught(lambda: {k: rows("SELECT id, v FROM iceberg_scan(?, snapshot_from_id => ?)", metadata, k) for k in ids["iceberg"]}) if metadata else None}
+
+
+def caught(read):
+    """`read()`, or what went wrong as "error: …": each format's reads fail alone, so one engine's refusal of a Delta
+    version still shows what it read of Iceberg's."""
+    try:
+        return read()
+    except Exception as e:
+        return f"error: {e}"[:300]
+
+
+SPARK_READS = r"""
+import json, sys
+from pyspark.sql import SparkSession
+uri, ids = sys.argv[1], json.loads(sys.argv[2])
+spark = (SparkSession.builder.master("local[2]").appName("upgrade_check").config("spark.ui.enabled", "false")
+         .config("spark.jars.packages", "io.delta:delta-spark_2.13:4.0.0,org.apache.iceberg:iceberg-spark-runtime-4.0_2.13:1.10.0")
+         .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+         .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog").getOrCreate())
+spark.sparkContext.setLogLevel("ERROR")
+read = lambda f, option, k: [r.asDict() for r in spark.read.format(f).option(option, k).load(uri).select("id", "v").collect()]
+def caught(f, option, keys):
+    try:
+        return {k: read(f, option, k) for k in keys}
+    except Exception as e:
+        return f"error: {str(e).strip().splitlines()[0]}"[:300]
+print(json.dumps({"delta": caught("delta", "versionAsOf", ids["delta"]), "iceberg": caught("iceberg", "snapshot-id", ids["iceberg"])}))
+"""
+
+
+def spark_reads(lake, uri, metadata, ids):
+    """Spark 4's reads of `ids` (Delta 4.0's versionAsOf, Iceberg 1.10's snapshot-id, the table by its folder), run
+    by --spark's Python (PySpark and delta-spark; the Iceberg runtime comes from Maven the first time). None without it."""
+    if not A or not A.spark:
+        return None
+    r = subprocess.run([A.spark, "-c", SPARK_READS, uri, json.dumps(ids)], capture_output=True, text=True, timeout=900)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f"exit {r.returncode}")
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def trino_reads(lake, uri, metadata, ids):
+    """Trino's reads of `ids` (--trino: its Docker image), started for this read with an Iceberg catalog on this lake's
+    REST door (`FOR VERSION AS OF` a snapshot id), the way Trino reads Pondra's tables. The lake's folder is mounted at
+    its own path, as the door names its files. Not Delta: Trino's Delta connector refuses deletion vectors kept inline
+    in the log, as ours are (12-19). None without --trino."""
+    if not A or not A.trino:
+        return None
+    catalogs = os.path.join(os.path.dirname(os.path.abspath(lake)), "trino", f"catalog-{os.getpid()}")
+    os.makedirs(catalogs, exist_ok=True)
+    with open(os.path.join(catalogs, "ice.properties"), "w") as f:
+        f.write(f"connector.name=iceberg\niceberg.catalog.type=rest\niceberg.rest-catalog.uri=http://127.0.0.1:{A.port}\n"
+                f"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.token={TOKEN}\nfs.hadoop.enabled=true\n")
+    name = f"upgrade-check-trino-{os.getpid()}"
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    folder = os.path.dirname(os.path.abspath(lake))
+    subprocess.run(["docker", "run", "-d", "--name", name, "--user", "0:0", "--network", "host", "-v", f"{catalogs}:/etc/trino/catalog",
+                    "-v", f"{folder}:{folder}", A.trino], check=True, capture_output=True, text=True)
+    try:
+        logs = lambda: subprocess.run(["docker", "logs", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        if not until(lambda: "SERVER STARTED" in logs(), 180, 2):
+            raise RuntimeError("Trino didn't start in 3 minutes")
+
+        def sql(text):
+            r = subprocess.run(["docker", "exec", name, "trino", "--output-format", "JSON", "--execute", text], capture_output=True, text=True, timeout=300)
+            if r.returncode != 0:
+                raise RuntimeError((r.stderr.strip() or r.stdout.strip()).splitlines()[-1])
+            return [json.loads(line) for line in r.stdout.splitlines() if line.startswith("{")]
+        return {"iceberg": caught(lambda: {k: sql(f"SELECT id, v FROM ice.\"default\".pub FOR VERSION AS OF BIGINT '{int(k)}'") for k in ids["iceberg"]})}
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
 
 def stable_keys(versions):
@@ -744,7 +849,8 @@ def lake_check(v, old_bin, new_bin, work, port):
     opened_versions = versions_read(lake, last=10)
     kept = lambda e: before[e] is None or (isinstance(before[e], dict) and isinstance(opened_versions[e], dict)
                                           and all(k in opened_versions[e] and opened_versions[e][k] == rows for k, rows in before[e].items()))
-    checks["other engines read the release's versions by id after the upgrade (Delta version, Iceberg snapshot id): the same rows"] = all(kept(e) for e in ("delta", "iceberg"))
+    read_by = [e for e in before if e != "iceberg_current"]
+    checks["other engines read the release's versions by id after the upgrade (Delta version, Iceberg snapshot id): the same rows"] = all(kept(e) for e in read_by)
     if not checks["other engines read the release's versions by id after the upgrade (Delta version, Iceberg snapshot id): the same rows"]:
         info["versions by id"] = {"before": stable_keys(before), "opened": stable_keys(opened_versions)}
     else:
@@ -776,7 +882,7 @@ def lake_check(v, old_bin, new_bin, work, port):
     mine = canonical([{"id": r["id"], "v": r["v"]} for r in n.q("SELECT id, v FROM pub")])
     info["other engines"] = {k: ("not installed" if got is None else got == mine) for k, got in outside.items()}
     checks["other engines read the published table's new versions (delta-rs, PyIceberg)"] = all(got is None or got == mine for got in outside.values())
-    later = versions_read(lake, last=1)
+    later = versions_read(lake, last=1, engines=False)
     went_on = {
         "delta": before["delta"] is None or (isinstance(before["delta"], dict) and isinstance(later["delta"], dict)
                                              and max(later["delta"], default=-1) > max(before["delta"], default=-1)),
@@ -1668,6 +1774,8 @@ def main():
     ap.add_argument("--work", default="", help="where lakes and logs go (default: a new temporary folder, removed if every check passes)")
     ap.add_argument("--port", type=int, default=9720)
     ap.add_argument("--verbose", action="store_true", help="what each check measured, passed or not")
+    ap.add_argument("--spark", default="", help="`lakes`: a Python with PySpark 4.0 and delta-spark 4.0, for Spark's reads by version (step 14's gate)")
+    ap.add_argument("--trino", default="", help="`lakes`: a Trino Docker image (trinodb/trino:484), for Trino's reads by version (step 14's gate)")
     ap.add_argument("--s3", action="store_true", help="`drain`'s cluster, and `guests`' second lake, on s3://$PONDRA_BUCKET (AWS_* point at R2, MinIO or tools/sim_r2.py)")
     A = ap.parse_args()
     parts = {"lakes", "format", "drain", "rolling", "guests"} if A.what == "all" else set(A.what.split(","))
