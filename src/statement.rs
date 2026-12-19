@@ -1165,6 +1165,11 @@ impl Session {
     /// Has it a transaction open (begun, not yet ended)?
     pub fn in_transaction(&self) -> bool { self.at.as_ref().is_some_and(|at| crate::txn::held(at, &self.name)) }
 
+    /// The mark that it is answering its client (`txn::Talking`), for as long as the mark is held: a Flight answer's stream
+    /// holds it (`flight::answered`), as an HTTP reply holds `talking`'s.
+    #[cfg(feature = "doors")]
+    pub fn talking(&self) -> crate::txn::Talking { crate::txn::talking(self.at.clone().map(|at| temp::Named { name: self.name.clone(), at })) }
+
     /// How many times its temporary tables, views and settings have changed (0 for one that holds none): a query that reads
     /// them may answer otherwise once this moves.
     pub fn version(&self) -> u64 { self.at.as_ref().map_or(0, |at| at.version(Some(&self.name))) }

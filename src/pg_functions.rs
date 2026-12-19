@@ -668,6 +668,10 @@ mod tests {
         assert_eq!(rows, vec!["fillfactor,70,1", "autovacuum_enabled,off,2"]);
         let (_, rows) = options_rows("SELECT ft.id, o.n, o.i FROM ft, pg_options_to_table(ft.opts) WITH ORDINALITY AS o(n, v, i) ORDER BY ft.id, o.i").await;
         assert_eq!(rows, vec!["1,fillfactor,1", "1,noeq,2"]);
+        // (an alias that names the two option columns only: the number keeps its own name, as Postgres's does)
+        let (names, rows) = options_rows("SELECT * FROM pg_options_to_table(make_array('fillfactor=70')) WITH ORDINALITY AS o(n, v)").await;
+        assert_eq!(names, vec!["n", "v", "ordinality"]);
+        assert_eq!(rows, vec!["fillfactor,70,1"]);
     }
 
     /// The columns' names and the rows (each a line of its values, NULL by name) of `sql` after `from_calls` and

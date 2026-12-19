@@ -130,7 +130,7 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
 /// which made dashboards three times as costly while writes landed.
 #[derive(Clone)]
 pub struct Tail {
-    of: (u64, String),       // the table's `tiered` mark, and the schema and flags it was read with
+    of: (u64, Form),         // the table's `tiered` mark, and the flags and fields it was read with
     through: u64,            // every segment up to here is in it
     /// Its batches share one schema `Arc`, the first kept batch's, so a scan can compare them by pointer.
     rows: Vec<RecordBatch>,
@@ -138,6 +138,11 @@ pub struct Tail {
     ends: Vec<(u64, usize)>, // each segment with rows of the table, and the rows up to its end
     bytes: usize,
 }
+
+/// The flags (keyed, system columns) and the fields a tail was read with, compared field by field, never printed: a
+/// field's metadata is a map, which prints its entries in an order of its own in each copy, so a printed form told one
+/// read schema (a JSON column's, two entries) as two, and a table's queries rebuilt its tail every other time (12-19).
+type Form = (bool, bool, datafusion::arrow::datatypes::Fields);
 
 /// One tail batch's columns' bounds (`scan::bounds`), each worked out on the first scan whose filters ask for that
 /// column (`kept_by_bounds`) and kept for the next: a commit, and a scan whose filters ask for none, pays nothing.
@@ -237,7 +242,7 @@ pub(crate) fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, u
         fields.push(Arc::new(Field::new("_ord", DataType::UInt64, false)));
     }
     let s = Schema::new(fields);
-    let of = (meta.tiered, format!("{keyed} {sys} {:?}", s.fields()));
+    let of = (meta.tiered, (keyed, sys, s.fields().clone()));
     Ok(tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of && t.through >= upto).map(|t| t.between(after, upto))))
 }
 
@@ -246,7 +251,7 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
     if upto.is_some_and(|u| u <= after) {
         return Ok((vec![], vec![])); // (a slice of a spread query that reads no log)
     }
-    let of = (after, format!("{keyed} {sys} {:?}", s.fields()));
+    let of = (after, (keyed, sys, s.fields().clone()));
     let kept = tails_of(lake).lock().unwrap().get(table).and_then(|forms| forms.iter().find(|t| t.of == of).cloned());
     if let (Some(t), Some(u)) = (&kept, upto) {
         if u <= t.through {
@@ -289,6 +294,14 @@ fn keep(c: &mut Tails, table: &str, t: Arc<Tail>) {
     if !forms.is_empty() {
         let _ = c.put(table.to_string(), forms, bytes);
     }
+}
+
+/// What this node keeps of `table`'s tail: each form's mark, the segment it is read through, and its rows (a test's
+/// message, where one isn't kept).
+#[cfg(test)]
+pub(crate) fn kept_forms(lake: &Lake, table: &str) -> Vec<(u64, u64, usize)> {
+    let forms = |f: &Vec<Arc<Tail>>| f.iter().map(|t| (t.of.0, t.through, t.rows.iter().map(|b| b.num_rows()).sum())).collect();
+    tails_of(lake).lock().unwrap().peek(table).map(forms).unwrap_or_default()
 }
 
 /// Tables' tails as queries read them (`tails_of`): by table, one a form, each table charged its forms' bytes.
@@ -3245,7 +3258,7 @@ mod tests {
         use std::sync::Arc;
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let batch = |v: Vec<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(v))]).unwrap();
-        let mut t = super::Tail { of: (3, String::new()), through: 9, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
+        let mut t = super::Tail { of: (3, Default::default()), through: 9, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
         // (segments 4, 6 and 9 with rows of it, 7 with none; 6's in two batches)
         t.add(vec![(4, vec![batch(vec![1, 2])]), (6, vec![batch(vec![3]), batch(vec![4, 5])]), (7, vec![]), (9, vec![batch(vec![6])])], &schema).unwrap();
         let values = |bs: Vec<RecordBatch>| bs.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<i64>>();
@@ -4124,6 +4137,7 @@ mod tests {
     }
 
     use super::{exhausted, frugally, keep, peak_pool, retried, retrying, tails, task_with_peak, Facts, FactsMemo, Tail, Tails, TAILS};
+    use datafusion::arrow::datatypes::{DataType, Field};
     use crate::store::TableMeta;
     use datafusion::common::DataFusionError;
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
@@ -4308,9 +4322,12 @@ mod tests {
         }
     }
 
-    /// A tail of `form` at mark `of` through segment `through`, `bytes` long (the cache keeps only sizes here).
-    fn tail(form: &str, of: u64, through: u64, bytes: usize) -> Arc<Tail> {
-        Arc::new(Tail { of: (of, form.to_string()), through, rows: vec![], bounds: vec![], ends: vec![], bytes })
+    /// The form named `name` here: a read of one column of that name.
+    fn form(name: &str) -> super::Form { (false, false, vec![Field::new(name, DataType::Int64, true)].into()) }
+
+    /// A tail of form `name` at mark `of` through segment `through`, `bytes` long (the cache keeps only sizes here).
+    fn tail(name: &str, of: u64, through: u64, bytes: usize) -> Arc<Tail> {
+        Arc::new(Tail { of: (of, form(name)), through, rows: vec![], bounds: vec![], ends: vec![], bytes })
     }
 
     type Cache = Tails;
@@ -4318,7 +4335,7 @@ mod tests {
     fn cache() -> Cache { tails() }
 
     /// The tail kept for `table`'s `form`.
-    fn found<'a>(c: &'a Cache, table: &str, form: &str) -> Option<&'a Arc<Tail>> { c.peek(table)?.iter().find(|t| t.of.1 == form) }
+    fn found<'a>(c: &'a Cache, table: &str, name: &str) -> Option<&'a Arc<Tail>> { c.peek(table)?.iter().find(|t| t.of.1 == form(name)) }
 
     /// How many tails are kept, over every table and form.
     fn kept(c: &Cache) -> usize { c.iter().map(|(_, forms)| forms.len()).sum() }
@@ -4335,6 +4352,25 @@ mod tests {
         assert_eq!(found(&c, "t", "keyed").map(|t| t.bytes), Some(40), "found by its form");
         assert_eq!(c.bytes(), 140);
         assert_eq!(c.bytes(), kept_bytes(&c));
+    }
+
+    /// A read schema is one form however its fields print: a JSON column's field carries two metadata entries, and two
+    /// copies of its map can print them in either order (12-19: a keyed table's upserts rebuilt its tail every other time).
+    #[test]
+    fn a_json_columns_tail_is_one_form_however_its_metadata_prints() {
+        use datafusion::arrow::datatypes::Fields;
+        let json = || -> Fields {
+            let meta = std::collections::HashMap::from([("pg_type".to_string(), "json".to_string()), ("ARROW:extension:name".to_string(), "arrow.json".to_string())]);
+            vec![Field::new("doc", DataType::Utf8View, true).with_metadata(meta)].into()
+        };
+        let a = json();
+        // (each map hashes with keys of its own, so some copy prints its entries the other way round)
+        let b = (0..64).map(|_| json()).find(|b| format!("{b:?}") != format!("{a:?}")).expect("a copy that prints otherwise");
+        let mut c = cache();
+        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, a)), through: 9, rows: vec![], bounds: vec![], ends: vec![], bytes: 100 }));
+        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, b.clone())), through: 9, rows: vec![], bounds: vec![], ends: vec![], bytes: 100 }));
+        assert_eq!(kept(&c), 1, "one form: the second read found the first's tail, and keeps none of its own");
+        assert!(c.peek("t").unwrap()[0].of == (5, (true, true, b)), "found by the copy that prints otherwise");
     }
 
     #[test]
@@ -4420,7 +4456,7 @@ mod tests {
         // Two `Arc`s of one schema, as two segments' batches may carry them.
         let (first, second) = (fresh(), fresh());
         assert!(!Arc::ptr_eq(&first, &second));
-        let mut t = Tail { of: (1, "f".to_string()), through: 0, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
         t.add(vec![(1, vec![batch(&first, vec![1, 2])])], &first).unwrap();
         t.add(vec![(2, vec![batch(&second, vec![3])])], &fresh()).unwrap();
         assert_eq!(t.bounds.len(), t.rows.len());
@@ -4450,7 +4486,7 @@ mod tests {
             let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![from, from + 1])), Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Int64Array::from(vec![version, version]))];
             RecordBatch::try_new(schema.clone(), columns).unwrap()
         };
-        let mut t = Tail { of: (1, "f".to_string()), through: 0, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
         t.add(vec![(1, vec![b(1, 5)]), (2, vec![b(3, 6)]), (3, vec![b(5, 7)])], &schema).unwrap();
         assert_eq!(t.bounds.len(), 3);
         assert!(t.bounds.iter().all(|slots| slots.iter().all(|slot| slot.get().is_none())), "nothing is worked out before a scan asks");
@@ -4473,7 +4509,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let v = |range: std::ops::Range<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(range)) as ArrayRef]).unwrap();
         // Two small batches that fill `TAIL_BATCH` together: `add` re-cuts them at 8,192, so segment 1 ends inside the first.
-        let mut t = Tail { of: (1, "f".to_string()), through: 0, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 };
         t.add(vec![(1, vec![v(0..5000)]), (2, vec![v(5000..10000)])], &schema).unwrap();
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.bounds.len(), 2);
