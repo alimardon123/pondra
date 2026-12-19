@@ -350,6 +350,9 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
         derived: Vec<bool>,
         next_derived: bool,
         implicit: bool,
+        /// Whether the statement has a FROM call `correlated` could write (`over_columns`): without one, no select's plain
+        /// tables or WHERE terms are read, and no select is looked at.
+        calls: bool,
     }
     impl VisitorMut for Functions {
         type Break = ();
@@ -357,7 +360,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
         fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
             self.implicit |= implicit(s, &self.enclosing);
             let derived = self.derived.last().copied().unwrap_or(false);
-            match if derived { Ok(false) } else { correlated(s, &self.enclosing, &self.outer, &mut self.hidden) } {
+            match if derived || !self.calls { Ok(false) } else { correlated(s, &self.enclosing, &self.outer, &mut self.hidden) } {
                 Ok(changed) => self.changed |= changed,
                 Err(e) => {
                     self.failed = Some(e);
@@ -365,7 +368,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
                 }
             }
             self.enclosing.push(from_names(s));
-            self.outer.push(plain_tables(s));
+            self.outer.push(if self.calls { plain_tables(s) } else { vec![] });
             ControlFlow::Continue(())
         }
 
@@ -401,7 +404,18 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
             ControlFlow::Continue(())
         }
     }
-    let mut f = Functions { changed: false, failed: None, enclosing: vec![], outer: vec![], hidden: 0, derived: vec![], next_derived: false, implicit: false };
+    struct Calls;
+    impl Visitor for Calls {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, f: &ast::TableFactor) -> ControlFlow<()> {
+            match over_columns(f).is_some() {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        }
+    }
+    let calls = crate::walk::visit(&*stmt, &mut Calls).is_break();
+    let mut f = Functions { changed: false, failed: None, enclosing: vec![], outer: vec![], hidden: 0, derived: vec![], next_derived: false, implicit: false, calls };
     let _ = crate::walk::visit_mut(stmt, &mut f);
     if let Some(e) = f.failed {
         return Err(e);
@@ -564,16 +578,21 @@ struct Over {
     carried: Option<(String, ast::Ident, Vec<(String, String)>)>,
 }
 
+/// A FROM item's set-function call whose arguments read qualified columns, each NULL where a column is (`strict`), with
+/// the columns: what `correlated` writes over an outer select's rows. None for any other item.
+fn over_columns(f: &ast::TableFactor) -> Option<Vec<(ast::Ident, ast::Ident)>> {
+    let call = call_of(f)?;
+    let mut cols = vec![];
+    let fits = SET_FUNCTIONS.contains(&call.name.value.to_lowercase().as_str()) && call.args.iter().all(|a| strict(a, &mut cols));
+    (fits && !cols.is_empty()).then_some(cols)
+}
+
 /// One FROM item of `correlated`'s: the derived table of its rows over the distinct values of the outer columns it reads
 /// (with the others of their table that the select reads, `read`, where `first` says it is the first item over it), with
 /// those values beside them, and the `=` of each to its outer column. None where it isn't one.
 fn over_outer(f: &ast::TableFactor, here: &[String], enclosing: &[Vec<String>], outer: &[Vec<(String, ast::ObjectName, Vec<ast::Expr>)>], hidden: &mut usize, read: &[(ast::Ident, ast::Ident)], first: &dyn Fn(&str) -> bool) -> anyhow::Result<Option<Over>> {
-    let Some(call) = call_of(f) else { return Ok(None) };
-    let mut cols: Vec<(ast::Ident, ast::Ident)> = vec![];
-    if !SET_FUNCTIONS.contains(&call.name.value.to_lowercase().as_str()) || !call.args.iter().all(|a| strict(a, &mut cols)) {
-        return Ok(None);
-    }
-    let Some((q, _)) = cols.first().cloned() else { return Ok(None) };
+    let Some(mut cols) = over_columns(f) else { return Ok(None) };
+    let (q, _) = cols[0].clone();
     let qn = crate::text::ident(&q);
     if cols.iter().any(|(x, _)| crate::text::ident(x) != qn) || here.contains(&qn) {
         return Ok(None);
