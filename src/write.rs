@@ -231,7 +231,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         let fixed = crate::format::fixed(lake).await?;
         let columns = columns.iter().map(|(n, t)| Ok((n.clone(), crate::answer::fixed_name(&crate::answer::dtype(t)?, fixed)))).collect::<Result<Vec<_>>>()?;
         let ttl = ttl.map(|t| -> Result<(String, u64)> {
-            let (c, s) = t.split_once(':').ok_or_else(|| anyhow::anyhow!("ttl: \"column:seconds\""))?;
+            let (c, s) = t.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("ttl: \"column:seconds\""))?;
             ensure!(!key.is_empty() && columns.iter().any(|(n, ty)| n == c && (ty.starts_with("Timestamp") || ty.starts_with("Date"))), "TTL: a timestamp or date column of a keyed table");
             Ok((c.to_string(), s.trim().parse()?))
         }).transpose()?;
@@ -331,7 +331,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 i.sequence = crate::seq::owned(lake, owner, c, [vec![crate::seq::Opt::As(as_type.into())], i.declared.clone()].concat()).await?;
                 defaults.insert(c.clone(), crate::rules::create::identity_default(&i.sequence));
             }
-            { let mut entry = TableMeta::made(crate::store::Made { columns, not_null, defaults, identity, enums, sql_types, ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = publish.unwrap_or_else(default_publish); entry.cluster = cluster.unwrap_or_default(); entry.ttl = ttl; entry.partition = partition.filter(|p| !p.is_empty()); entry.order = order; entry.checks = checks; entry.expect = expect; entry.constraints = constraints; entry.folder = folder; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.made_by = made_by; entry.ids = true; entry.struct_ids = true; entry.properties = properties.unwrap_or_default(); entry.retention_secs = retention; entry.file_format = file_format.unwrap_or_default(); entry.past_from = crate::tier::past_from_making(lake, &entry).await; entry }
+            { let mut entry = TableMeta::made(crate::store::Made { columns, not_null, defaults, identity, enums, sql_types, ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = publish.unwrap_or_else(default_publish); entry.cluster = cluster.unwrap_or_default(); entry.ttl = ttl; entry.partition = partition.filter(|p| !p.is_empty()).map(|p| crate::partition::renamed(&p, |c| c.to_string())); entry.order = order; entry.checks = checks; entry.expect = expect; entry.constraints = constraints; entry.folder = folder; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.made_by = made_by; entry.ids = true; entry.struct_ids = true; entry.properties = properties.unwrap_or_default(); entry.retention_secs = retention; entry.file_format = file_format.unwrap_or_default(); entry.past_from = crate::tier::past_from_making(lake, &entry).await; entry }
         }
         Some(mut m) => {
             if let Some(f) = m.kept_by() {
@@ -790,7 +790,7 @@ fn renamed(body: &mut ast::SetExpr, names: &[ast::Ident]) -> bool {
 /// are the same partitions.
 pub fn partition_text(e: &ast::Expr) -> String {
     let column = |e: &ast::Expr| match e {
-        ast::Expr::Identifier(i) => ident(i),
+        ast::Expr::Identifier(i) => crate::objects::ident(&ident(i)), // (SQL's name, quoted where it needs: `partition::field` reads it back)
         e => crate::text::print(e),
     };
     let ast::Expr::Function(f) = e else { return column(e) };
@@ -803,6 +803,7 @@ pub fn partition_text(e: &ast::Expr) -> String {
     let (unit, col) = match (name.as_str(), &args[..]) {
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a @ ast::Expr::Value(_), b]) => (option_text(a), *b),
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a, b]) => (crate::text::print(*b), *a),
+        ("bucket" | "truncate", [n, c]) => return format!("{name}({}, {})", crate::text::print(*n), column(c)),
         (_, [a]) => (name.clone(), *a),
         _ => return crate::text::print(e),
     };
