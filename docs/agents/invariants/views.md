@@ -155,11 +155,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 490. **A view's rows read the tables it joins as of the commit they were packed as of** (`Flush::packed`, M18b2). A GROUP
    BY view that joins other tables (`View::looks_up`) derives an append's rows from them as its node has them; a flush
    packed before one of them was written since goes back to be packed again (`log::commit`, `Owes::joins`), and so does
-   a write to one that works the view's groups out again when the view's source was written since it was packed. While
-   such a write is packed and sequenced, the source's appends wait (`views::holding`: a `Sequencer::hold` that its own
-   flush passes), so it is never sent back for long. Rows for a joined table through a door (`Log::queued`) take the
-   leader's checked path (`constraints::queue`) and its lock, as an enforced UNIQUE's do, and rework the view there.
-   `cargo test --lib a_write_packed_before`
+   a write to one that works the view's groups out again, or adds the view's partial rows, when the view's source was
+   written since it was packed. While such a write is packed and sequenced, the source's appends wait (`views::holding`:
+   a `Sequencer::hold` that its own flush passes), so it is never sent back for long. Rows for a joined table through a
+   door (`Log::queued`) take the leader's checked path (`constraints::queue`) and its lock, as an enforced UNIQUE's do,
+   and reach the view there. An append to one plain table it joins, alone of its tables in the flush, adds its rows'
+   partial rows, as an append to its source does, where the table's rows reach the query only through inner joins or an
+   outer join's kept side (`rules_of_change::appends_alone`); any other write works the groups it touches out again (M18b).
+   `cargo test --lib a_write_packed_before`, `cargo test --lib an_append_to_a_joined_table`
 491. **A row view of the tables it joins keeps each row's source row id** (`views::by_source`, M18c). A view without GROUP BY
    over inner joins of this lake's plain tables gets `View::looks_up`, as a GROUP BY one does (M18b), and its `$deleted`
    when made: its rows carry their source row's `_row_id` and `_created_at`, one source row's as many as it matched. A
