@@ -2464,6 +2464,106 @@ mod tests {
         .await
     }
 
+    /// An append to a table a GROUP BY view inner-joins (or the kept side of an outer join) adds its rows' partial rows, as its
+    /// source's appends do: no group is worked out again (`rules_of_change::appends_alone`). Views of sums and counts, of a
+    /// max and min, of two joined tables, a rollup of the max view, and a LEFT JOIN each hold their query after every write
+    /// and tiering round; an append to m reworks neither n nor hi, an append to o reworks the LEFT JOIN, and a keyed write or
+    /// a DELETE from m still works its groups out again.
+    #[tokio::test]
+    async fn an_append_to_a_joined_table_adds_its_rows_alone() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            // (this lake's records of reworks, taken: cleared, and what was reworked since, by view name)
+            let mine = format!("{}/", lake.url);
+            let taken = || -> std::collections::BTreeSet<String> {
+                let mut set = crate::views::REWORKED.lock().unwrap();
+                let got = set.iter().filter_map(|k| k.strip_prefix(mine.as_str())).map(str::to_string).collect();
+                set.retain(|k| !k.starts_with(mine.as_str()));
+                got
+            };
+            run("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, v BIGINT)".into()).await;
+            run("CREATE TABLE m (g VARCHAR, who VARCHAR)".into()).await;
+            run("CREATE TABLE r (who VARCHAR PRIMARY KEY, w BIGINT)".into()).await;
+            run("INSERT INTO m VALUES ('east', 'p'), ('west', 'q')".into()).await;
+            let views = [
+                ("n", "c, n, s", "SELECT o.c, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g GROUP BY o.c", "c"),
+                ("hi", "who, hi, lo", "SELECT m.who, max(o.v) AS hi, min(o.v) AS lo FROM o JOIN m ON o.g = m.g GROUP BY m.who", "who"),
+                ("three", "w, n, s", "SELECT r.w, count(*) AS n, sum(o.v) AS s FROM o JOIN m ON o.g = m.g JOIN r ON m.who = r.who GROUP BY r.w", "w"),
+                ("lj", "g, n", "SELECT m.g, count(*) AS n FROM m LEFT JOIN o ON o.g = m.g GROUP BY m.g", "g"),
+            ];
+            for (name, _, sql, _) in views {
+                run(format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+            }
+            run("CREATE MATERIALIZED VIEW top AS SELECT who, max(hi) AS hi, min(lo) AS lo FROM hi GROUP BY who".into()).await;
+            let same = |after: String| {
+                let (rows, views) = (&rows, &views);
+                async move {
+                    for &(name, columns, query, by) in views.iter() {
+                        assert_eq!(rows(format!("SELECT {columns} FROM {name} ORDER BY {by}")).await, rows(format!("SELECT * FROM ({query}) ORDER BY {by}")).await, "{name}, after {after}");
+                    }
+                    assert_eq!(rows("SELECT who, hi, lo FROM top ORDER BY who".into()).await, rows(format!("SELECT * FROM ({}) ORDER BY who", views[1].2)).await, "the rollup, after {after}");
+                }
+            };
+            taken();
+            // Phase 1: appends (and a commit of files into m, and a transaction over o and m, which goes to M18b).
+            let mut filed = 0;
+            for sql in ["INSERT INTO o VALUES (1, 'east', 'a', 5), (2, 'west', 'b', 9), (3, 'north', 'a', 4), (4, 'east', 'b', 7)",
+                "INSERT INTO m VALUES ('north', 'r'), ('east', 'q'), ('east', 'r')", "INSERT INTO r VALUES ('p', 1), ('q', 2), ('r', 1)",
+                "INSERT INTO o VALUES (5, 'west', 'c', 3), (6, 'north', 'c', 2)", "files", "tier", "INSERT INTO m VALUES ('west', 'p'), ('east', 'p')",
+                "BEGIN; INSERT INTO o VALUES (7, 'west', 'a', 8); INSERT INTO m VALUES ('west', 'r'); COMMIT"] {
+                taken();
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    "files" => {
+                        // (files written apart and committed into m, as `/cluster/files` and Iceberg REST commits are: `adopt::file`)
+                        filed += 1;
+                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'south' AS g, 'q' AS who UNION ALL SELECT 'east', 'p'", &format!("files-{filed}"), None).await.unwrap().expect("files to record");
+                        app.record_files(f).await.unwrap();
+                    }
+                    s if s.starts_with("BEGIN") => _ = run_sql(&app, &node, s).await.unwrap(),
+                    _ => run(sql.into()).await,
+                }
+                let got = taken();
+                if sql.starts_with("INSERT INTO m") || sql == "files" {
+                    assert!(!got.contains("n") && !got.contains("hi"), "{sql}: an append to m alone reworked {got:?}");
+                }
+                if sql.starts_with("INSERT INTO o") {
+                    assert!(got.contains("lj"), "{sql}: lj, with o on its NULL side, reworks: {got:?}");
+                }
+                same(sql.to_string()).await;
+            }
+            // Phase 2: a keyed INSERT replacing a key, and a DELETE from m: both work their groups out again.
+            taken();
+            run("INSERT OR REPLACE INTO r VALUES ('p', 3)".into()).await;
+            assert!(taken().contains("three"), "three: r is keyed, its INSERT works three's groups out again");
+            same("INSERT INTO r replacing p".to_string()).await;
+            taken();
+            run("DELETE FROM m WHERE g = 'east'".into()).await;
+            assert!(taken().contains("n"), "n: a delete from m works its groups out again");
+            same("DELETE FROM m WHERE g = 'east'".to_string()).await;
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// M18c: a row view of tables it joins (no GROUP BY, inner joins) keeps each row's source row id, so an UPDATE, DELETE or
     /// MERGE of its source goes through and a write to a table it joins (an append one with two rows for a key, a keyed
     /// one) works the source rows it touches out again in its commit. Each view, a row view of one of them and two GROUP BYs
@@ -4232,7 +4332,8 @@ mod tests {
 
     /// M18b2: a flush whose GROUP BY view's rows read a joined table goes back to be packed again when that table was written
     /// after it was packed (an append to the view's source, packed before an UPDATE of the joined table commits); a write to the
-    /// joined table that works the view's groups out again goes back when the source was written after it was packed; and while
+    /// joined table that works the view's groups out again, or an append to it that adds the view's partial rows (an append
+    /// alone, `rules_of_change::appends_alone`), goes back when the source was written after it was packed; and while
     /// such a write is packed and sequenced, appends to the source wait (`views::holding`). Packed again, each is right.
     #[tokio::test]
     async fn a_write_packed_before_a_joined_table_changed_is_packed_again() {
@@ -4298,10 +4399,11 @@ mod tests {
             assert!(matches!(outcome(crate::log::pack(&lake, &[early]).await.unwrap()).await, Outcome::Acks(_)));
             right().await;
 
-            // A write to m that works w's groups out again, packed before an append to o commits: it goes back too.
+            // An append to m, which w joins as its own rows (partial rows, not its groups worked out again), packed before an
+            // append to o commits: w's rows of it go back too.
             let write = append("m", vec![("east", "r")]);
             let reworked = crate::views::LOCKED.scope(true, crate::log::pack(&lake, std::slice::from_ref(&write))).await.unwrap();
-            assert!(reworked.parts.iter().any(|p| p.table == "w" && p.rows > 0), "w's groups worked out again");
+            assert!(reworked.parts.iter().any(|p| p.table == "w" && p.rows > 0), "w's rows of m's append (partial rows) are packed with it");
             run("INSERT INTO o VALUES ('east', 100)").await;
             assert!(retried(&outcome(reworked).await), "o written since: packed again");
 
