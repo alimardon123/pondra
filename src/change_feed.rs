@@ -18,7 +18,7 @@ const SHAPE: &str = "changes(t) takes a table's name, written bare: changes(shop
 /// Whether `sql` may call `changes(…)`: the front then expands it (`front::expand_front`).
 pub(crate) fn mentioned(sql: &str) -> bool {
     static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bchanges\s*\(").expect("a regex"));
-    CALL.is_match(sql)
+    crate::text::contains_any_ci(sql, &["changes", "change\u{17f}"]) && CALL.is_match(sql) // (the regex only on a text with the word: its Unicode `(?i)` reads `ſ` as `s`, so that spelling is looked for too)
 }
 
 /// `changes(t)` in a FROM: its table named `"changes:<t>"` (this lake's name for it), read as the function's name unless
