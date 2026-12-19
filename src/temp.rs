@@ -344,8 +344,13 @@ pub fn routine_names() -> Vec<String> {
 /// One of the current session's temporary functions that `sql` calls (its name, unqualified, then `(`), if any.
 pub fn called(sql: &str) -> Option<String> {
     let s = current()?;
-    let text = sql.to_lowercase();
-    peek(&s, |x| x.routines.keys().find(|f| calls(&text, &f.to_lowercase())).cloned())
+    peek(&s, |x| {
+        if x.routines.is_empty() {
+            return None; // (nearly every session has none: its text is lower-cased only for one that has)
+        }
+        let text = sql.to_lowercase();
+        x.routines.keys().find(|f| calls(&text, &f.to_lowercase())).cloned()
+    })
 }
 
 /// Does `text` (lower case) call `f`: its name as a word not after a `.` (`s.f` is a schema's), then `(`?

@@ -477,7 +477,7 @@ pub async fn drop(lake: &Lake, name: &str, if_exists: bool, removal: Removal) ->
 /// What a lake keeps for its functions and procedures (invariant 301): them by name, as of the catalog's version they
 /// were read at (`listed`).
 #[derive(Default)]
-pub struct Kept(Mutex<Option<(u64, Arc<HashMap<String, Routine>>)>>);
+pub struct Kept(crate::lake_state::ByVersion<Arc<HashMap<String, Routine>>>);
 
 impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "routines";
@@ -490,17 +490,7 @@ impl crate::lake_state::LakeState for Kept {
 /// This lake's functions and procedures, by name: read again only after a commit (every query asks).
 pub async fn listed(lake: &Lake) -> Result<Arc<HashMap<String, Routine>>> {
     let kept = lake.state::<Kept>()?;
-    let version = lake.cat.version();
-    if let (Some(v), Some((at, all))) = (version, &*kept.0.lock().unwrap()) {
-        if *at == v {
-            return Ok(all.clone());
-        }
-    }
-    let all: Arc<HashMap<String, Routine>> = Arc::new(lake.cat.scan::<Routine>("r/", "r0").await?.into_iter().map(|(k, r)| (k[2..].to_string(), r)).collect());
-    if let Some(v) = version {
-        *kept.0.lock().unwrap() = Some((v, all.clone()));
-    }
-    Ok(all)
+    kept.0.get(lake.cat.version(), || async { Ok(Arc::new(lake.cat.scan::<Routine>("r/", "r0").await?.into_iter().map(|(k, r)| (k[2..].to_string(), r)).collect())) }).await
 }
 
 // ---------------------------------------------------------------- SQL made ready
