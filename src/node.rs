@@ -12659,6 +12659,11 @@ mod tests {
             run_sql(&app, &node, r#"CREATE TABLE q ("a\b" text) WITH (cluster_by = E'a\\b')"#).await.unwrap();
             let q = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("q")).await.unwrap().unwrap();
             assert_eq!(q.cluster, vec!["a\\b".to_string()], "the E-string's text is the column's name");
+            // (a WITH string's `column:…` splits at its last `:`, so a name may hold one)
+            run_sql(&app, &node, r#"CREATE TABLE r (id bigint PRIMARY KEY, "at:utc" timestamp) WITH (ttl = 'at:utc:3600')"#).await.unwrap_or_else(|e| panic!("{e:#}"));
+            run_sql(&app, &node, r#"CREATE TABLE m (id bigint PRIMARY KEY, "n:x" bigint) WITH (merge = 'n:x:sum')"#).await.unwrap_or_else(|e| panic!("{e:#}"));
+            let meta = |t: &str| { let app = &app; let t = t.to_string(); async move { app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(&t)).await.unwrap().unwrap() } };
+            assert_eq!((meta("r").await.ttl, meta("m").await.merge.get("n:x").cloned()), (Some(("at:utc".to_string(), 3600)), Some("sum".to_string())));
             marks.abort();
         })
         .await

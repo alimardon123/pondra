@@ -677,7 +677,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         return Err(crate::codes::coded("22023", format!("CREATE TABLE … WITH ({k} = …): tables take {}", OPTIONS.join(", ")))); // (invalid_parameter_value, as Postgres refuses an option it doesn't know)
     }
     let mut d = Declared { key, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
-    d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.split_once(':')).map(|(c, f)| (c.into(), f.into())).collect();
+    d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.rsplit_once(':')).map(|(c, f)| (c.into(), f.into())).collect(); // (the last `:`: a column's name may hold one, a function's never)
     d.constraints = constraints_of(c, &table, &links).map_err(definition)?;
     Ok(d)
 }
