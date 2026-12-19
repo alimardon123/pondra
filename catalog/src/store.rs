@@ -1690,7 +1690,7 @@ impl TableMeta {
 
     /// The TTL as a SQL condition that keeps live rows ("" if none).
     pub fn ttl_sql(&self) -> String {
-        self.ttl.as_ref().map(|(c, s)| format!("\"{c}\" >= now() - INTERVAL '{s} seconds'")).unwrap_or_default()
+        self.ttl.as_ref().map(|(c, s)| format!("{} >= now() - INTERVAL '{s} seconds'", crate::text::quoted(c))).unwrap_or_default()
     }
 
     /// Is `row` past the TTL, as `ttl_sql` keeps it out? A key lookup applies this to the row it found, so a lookup and a

@@ -69,7 +69,7 @@ pub fn table(t: &TableFactor, formats: &[FormatAdded]) -> Result<Option<String>>
     }
     for (name, e) in a.named {
         let value = match (name.to_lowercase().as_str(), e) {
-            ("columns" | "hive_types" | "types", Expr::Dictionary(d)) => d.iter().map(|c| Ok(format!("{} {}", quoted(&c.key.value), literal(&c.value)?))).collect::<Result<Vec<_>>>().map(|c| c.join(", ")),
+            ("columns" | "hive_types" | "types", Expr::Dictionary(d)) => d.iter().map(|c| Ok(format!("{} {}", crate::text::quoted(&c.key.value), literal(&c.value)?))).collect::<Result<Vec<_>>>().map(|c| c.join(", ")),
             ("types", _) => return Err(given(format!("{f}: types names each column's type in a struct, types => {{'zip': 'VARCHAR'}} (DuckDB's list form isn't read)"))),
             _ => literal(e),
         };
@@ -297,8 +297,6 @@ pub fn names(sql: &str) -> Vec<String> {
 }
 
 /// A name as SQL writes it, in double quotes (`"a"`; a quote inside doubled).
-pub(crate) fn quoted(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
-
 fn strings(e: &Expr) -> Option<Vec<String>> {
     match e {
         Expr::Array(a) => a.elem.iter().map(|e| literal(e).ok()).collect(),
