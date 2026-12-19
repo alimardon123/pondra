@@ -26,6 +26,29 @@ async fn count(c: &Cluster, m: usize, table: &str) -> Option<i64> {
     rows(&a).first()?["n"].as_i64()
 }
 
+/// Three members, each started, and the leader hearing both: where most scenarios begin.
+async fn three(seed: u64) -> Cluster {
+    let c = Cluster::new(seed, 3);
+    for m in 0..3 {
+        c.start(m).await.unwrap();
+    }
+    c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    c
+}
+
+/// Table `t` on `c`'s three members: 4,000 rows in four files (a file each: something to deal out), every member
+/// seeing them.
+async fn dealt_t(c: &Cluster, seed: u64) {
+    c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
+    for i in 0..4 {
+        c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+        c.ask(0, "POST", "/tier", vec![]).await.unwrap();
+    }
+    for m in 1..3 {
+        c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
 /// Two members: the first leads, the second follows it, and a write sent to the follower is the leader's.
 #[tokio::test(start_paused = true)]
 async fn a_second_member_follows_and_its_writes_go_to_the_leader() {
@@ -108,19 +131,8 @@ async fn a_frozen_leader_is_fenced_and_rejoins_as_a_follower() {
 async fn a_leaders_death_drops_no_query_a_member_is_running() {
     const FROZEN: Duration = Duration::from_secs(12);
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-        for i in 0..4 {
-            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-        }
-        for m in 1..3 {
-            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        }
+        let c = three(seed).await;
+        dealt_t(&c, seed).await;
         let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
         // (member 1 coordinates: it spreads over the members it knows of, which its leader's answers tell it)
         c.until("member 1 knows all three", Duration::from_secs(30), || async { c.known(1).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
@@ -1389,14 +1401,7 @@ async fn a_query_spreads_only_over_the_members_that_run_its_release() {
             c.start(m).await.unwrap();
         }
         c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-        for i in 0..4 {
-            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-        }
-        for m in 1..3 {
-            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        }
+        dealt_t(&c, seed).await;
         let q = "SELECT v, count(*) AS n, sum(k) AS s FROM t GROUP BY v ORDER BY v";
         let here = c.sql(0, q).await.unwrap();
         let (status, spread) = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
@@ -1452,14 +1457,7 @@ async fn a_statement_calling_a_python_function_spreads_only_over_the_members_tha
             c.start(m).await.unwrap();
         }
         c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-        for i in 0..4 {
-            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-        }
-        for m in 1..3 {
-            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        }
+        dealt_t(&c, seed).await;
         c.sql(0, "CREATE FUNCTION f(x bigint) RETURNS bigint LANGUAGE python AS 'return x'").await.unwrap();
         // (the leader and a follower each hear that one member offers Python, and no other one)
         for m in [0, 2] {
@@ -1511,19 +1509,8 @@ async fn a_statement_calling_a_python_function_spreads_only_over_the_members_tha
 #[tokio::test(start_paused = true)]
 async fn a_plain_explain_says_where_its_query_would_run_and_its_run_agrees() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-        for i in 0..4 {
-            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-        }
-        for m in 1..3 {
-            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        }
+        let c = three(seed).await;
+        dealt_t(&c, seed).await;
         let q = "SELECT count(*) AS n, sum(k) AS s FROM t WHERE v < 5";
         let said = |answer: &[u8]| -> Vec<(String, String)> {
             let answer: serde_json::Value = serde_json::from_slice(answer).unwrap_or_else(|e| panic!("seed {seed}: {e}: {}", String::from_utf8_lossy(answer)));
@@ -1573,19 +1560,8 @@ async fn a_plain_explain_says_where_its_query_would_run_and_its_run_agrees() {
 #[tokio::test(start_paused = true)]
 async fn explain_analyze_of_a_spread_join_shows_what_each_members_steps_ran() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-        for i in 0..4 {
-            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-        }
-        for m in 1..3 {
-            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        }
+        let c = three(seed).await;
+        dealt_t(&c, seed).await;
         let received = || async {
             let mut sum = 0.0;
             for m in 0..3 {
@@ -1628,11 +1604,7 @@ async fn explain_analyze_of_a_spread_join_shows_what_each_members_steps_ran() {
 #[tokio::test(start_paused = true)]
 async fn a_join_in_a_spread_step_prunes_the_scans_below_it_as_on_one_node() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = three(seed).await;
         c.sql(0, "CREATE TABLE sales (item BIGINT, store BIGINT, qty BIGINT)").await.unwrap();
         c.sql(0, "CREATE TABLE item (id BIGINT, color VARCHAR)").await.unwrap();
         for i in 0..4 {
@@ -1674,19 +1646,8 @@ async fn a_join_in_a_spread_step_prunes_the_scans_below_it_as_on_one_node() {
 #[tokio::test(start_paused = true)]
 async fn a_spread_querys_members_hold_their_share_hot_once_their_steps_ran() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-        for i in 0..4 {
-            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-        }
-        for m in 1..3 {
-            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        }
+        let c = three(seed).await;
+        dealt_t(&c, seed).await;
         let hot = |m: usize| {
             let c = &c;
             async move {
@@ -1717,11 +1678,7 @@ async fn a_spread_querys_members_hold_their_share_hot_once_their_steps_ran() {
 #[tokio::test(start_paused = true)]
 async fn a_spread_querys_subquery_leaves_its_share_hot_on_every_member_too() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = three(seed).await;
         for t in ["t", "u"] {
             c.sql(0, &format!("CREATE TABLE {t} (k BIGINT, v BIGINT)")).await.unwrap();
             for i in 0..4 {
@@ -1783,11 +1740,7 @@ async fn a_spread_querys_subquery_leaves_its_share_hot_on_every_member_too() {
 #[tokio::test(start_paused = true)]
 async fn a_join_in_a_spread_step_checks_its_keys_before_a_costly_filter_as_on_one_node() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = three(seed).await;
         c.sql(0, "CREATE TABLE sales (item BIGINT, store BIGINT, qty BIGINT)").await.unwrap();
         c.sql(0, "CREATE TABLE item (id BIGINT, color VARCHAR)").await.unwrap();
         for i in 0..4 {
@@ -1834,14 +1787,7 @@ async fn a_spread_join_gives_its_kept_buckets_back_first_and_answers_alike() {
             c.start(m).await.unwrap();
         }
         c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-        for i in 0..4 {
-            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-        }
-        for m in 1..3 {
-            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        }
+        dealt_t(&c, seed).await;
         let q = "SELECT a.v, count(*) AS n, sum(b.k) AS s FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v ORDER BY a.v";
         let here = c.sql(0, q).await.unwrap();
         // (on each member's line, a cache charged before any shuffle's, standing for its hot columns)
@@ -2082,19 +2028,8 @@ async fn a_spread_query_answers_alike_with_its_steps_at_once_or_one_after_anothe
 async fn a_member_frozen_mid_shuffle_is_stood_in_for_before_it_thaws() {
     const FROZEN: Duration = Duration::from_secs(120);
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-        for i in 0..4 {
-            c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-            c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-        }
-        for m in 1..3 {
-            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        }
+        let c = three(seed).await;
+        dealt_t(&c, seed).await;
         let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
         let here = c.sql(0, q).await.unwrap();
         c.faults(2).freeze_at("after_shuffle_put");
@@ -2130,19 +2065,8 @@ async fn a_member_frozen_mid_shuffle_is_stood_in_for_before_it_thaws() {
 async fn a_spread_insert_of_a_group_by_is_written_by_every_member_and_each_group_lands_once() {
     for seed in seeds() {
         for stopped in [false, true] {
-            let c = Cluster::new(seed, 3);
-            for m in 0..3 {
-                c.start(m).await.unwrap();
-            }
-            c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-            c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-            for i in 0..4 {
-                c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-                c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-            }
-            for m in 1..3 {
-                c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-            }
+            let c = three(seed).await;
+            dealt_t(&c, seed).await;
             let q = "SELECT k % 500 AS g, count(*) AS n, sum(v) AS s FROM t GROUP BY 1";
             c.sql(0, "CREATE TABLE spread (g BIGINT, n BIGINT, s BIGINT)").await.unwrap();
             let (_, here) = c.ask(0, "POST", "/sql?spread=0", format!("SELECT * FROM ({q}) ORDER BY g").into_bytes()).await.unwrap();
@@ -2271,14 +2195,7 @@ async fn a_member_gone_from_a_volatile_shuffle_is_not_stood_in_for() {
                 c.start(m).await.unwrap();
             }
             c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-            c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-            for i in 0..4 {
-                c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
-                c.ask(0, "POST", "/tier", vec![]).await.unwrap(); // (a file each: something to deal out)
-            }
-            for m in 1..3 {
-                c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-            }
+            dealt_t(&c, seed).await;
             c.faults(2).stop_at("after_shuffle_put", 1.0);
             let q = "SELECT count(*) AS n FROM (SELECT DISTINCT uuid() AS u FROM t)";
             let (status, body) = c.ask(0, "POST", "/sql?spread=1", q.as_bytes().to_vec()).await.unwrap();
@@ -2300,11 +2217,7 @@ async fn a_member_gone_from_a_volatile_shuffle_is_not_stood_in_for() {
 #[tokio::test(start_paused = true)]
 async fn a_spread_join_builds_its_smaller_side_by_rows() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = three(seed).await;
         c.sql(0, "CREATE TABLE orders (id BIGINT, cust BIGINT, qty BIGINT)").await.unwrap();
         c.sql(0, "CREATE TABLE customer (id BIGINT)").await.unwrap();
         for i in 0..4 {
@@ -2343,11 +2256,7 @@ async fn a_spread_join_builds_its_smaller_side_by_rows() {
 #[tokio::test(start_paused = true)]
 async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = three(seed).await;
         c.sql(0, "CREATE TABLE sales (item BIGINT, store BIGINT, qty BIGINT)").await.unwrap();
         c.sql(0, "CREATE TABLE item (id BIGINT, color VARCHAR)").await.unwrap();
         for i in 0..4 {
@@ -2400,11 +2309,7 @@ async fn a_cte_named_twice_runs_once_on_each_member_as_on_one_node() {
 #[tokio::test(start_paused = true)]
 async fn a_unions_total_every_node_has_whole_is_worked_out_by_the_first_member_alone() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = three(seed).await;
         c.sql(0, "CREATE TABLE a (k BIGINT, v BIGINT)").await.unwrap();
         for i in 0..4 {
             c.sql(0, &format!("INSERT INTO a SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
@@ -2438,11 +2343,7 @@ async fn a_unions_total_every_node_has_whole_is_worked_out_by_the_first_member_a
 #[tokio::test(start_paused = true)]
 async fn a_rank_over_all_rows_of_a_grouped_table_spreads_and_answers_once() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = three(seed).await;
         c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
         for i in 0..4 {
             c.sql(0, &format!("INSERT INTO t SELECT i, i % 97 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
@@ -2478,11 +2379,7 @@ async fn a_rank_over_all_rows_of_a_grouped_table_spreads_and_answers_once() {
 #[tokio::test(start_paused = true)]
 async fn a_cte_named_twice_and_grouped_by_a_shuffle_is_shuffled_once() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = three(seed).await;
         c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
         for i in 0..4 {
             c.sql(0, &format!("INSERT INTO t SELECT i, i % 97 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
@@ -2545,11 +2442,7 @@ async fn a_cte_named_twice_and_grouped_by_a_shuffle_is_shuffled_once() {
 #[tokio::test(start_paused = true)]
 async fn an_idle_followers_reader_asks_the_bucket_nothing_the_leaders_stream_answered() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 3);
-        for m in 0..3 {
-            c.start(m).await.unwrap();
-        }
-        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = three(seed).await;
         c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
         c.sql(0, "INSERT INTO t VALUES (1), (2)").await.unwrap();
         for m in 1..3 {
