@@ -36,6 +36,7 @@ pub mod in_task;
 #[cfg(feature = "lake")] pub mod page; // (a page is a member on the core's lake, one per module)
 pub mod request_body;
 pub use pondra_base::text;
+pub use pondra_base::hashes;
 use pondra_base::words;
 use pondra_base::ledger;
 pub use pondra_base::reaches;
