@@ -48,7 +48,9 @@ function importFile(into) {
 const name = async (title, label, value) => ((await prompt(title, label, value)) || '').trim();
 /** Who has access to it, given and taken back in place (access.js). */
 const access = (on, ok = true) => ok ? { label: 'Who has access…', icon: 'user', run: () => import('./access.js').then(m => m.access({ on })) } : null;
-const py = s => /"""/.test(s) ? `'''\n${s}\n'''` : `"""\n${s}\n"""`;
+/** A text as a Python string: `pys` on one line (JSON's escapes are Python's), `py` triple-quoted, its backslashes and """ escaped so Python reads it as written. */
+const pys = s => JSON.stringify(String(s));
+const py = s => `"""\n${s.replace(/\\/g, '\\\\').replace(/"""/g, '\\"\\"\\"')}\n"""`;
 
 /** A value to start a column with, by its type (an INSERT's template). */
 const sample = d => { const t = sqlType(d), k = typeKind(t); return /^(num|dec)$/.test(k) ? '0' : k === 'bool' ? 'false' : k === 'date' ? "DATE '2026-01-01'" : /^timestamp/i.test(t) ? "TIMESTAMP '2026-01-01 00:00:00'" : k === 'text' ? "''" : 'NULL'; }; // (by its kind: the catalog's one name, or Arrow's)
@@ -63,18 +65,19 @@ function ddl(t) {
   const nn = new Set(o.not_null || []), key = o.key || [];
   const lines = cols(t).map(c => `  ${ident(c.n)} ${sqlType(c.d)}${nn.has(c.n) && !key.includes(c.n) ? ' NOT NULL' : ''}${o.defaults?.[c.n] ? ` DEFAULT ${o.defaults[c.n]}` : ''}`);
   if (key.length) lines.push(`  PRIMARY KEY (${key.map(ident).join(', ')})`);
-  const opts = [o.partition && `partition_by = '${o.partition}'`, o.cluster?.length && `cluster_by = '${o.cluster.join(', ')}'`, o.publish?.length && `publish = '${o.publish.join(',')}'`,
-    o.ttl_secs && `ttl = '${o.ttl_secs[0]}:${o.ttl_secs[1]}'`, o.order_by && `order_by = '${o.order_by}'`, Object.keys(o.merge || {}).length && `merge = '${Object.entries(o.merge).map(([c, f]) => `${c}:${f}`).join(', ')}'`].filter(Boolean);
+  // (each a string, its quotes doubled: a column's name in it is as the catalog keeps it, `it's` too)
+  const opts = [o.partition && `partition_by = ${quote(o.partition)}`, o.cluster?.length && `cluster_by = ${quote(o.cluster.join(', '))}`, o.publish?.length && `publish = ${quote(o.publish.join(','))}`,
+    o.ttl_secs && `ttl = ${quote(`${o.ttl_secs[0]}:${o.ttl_secs[1]}`)}`, o.order_by && `order_by = ${quote(o.order_by)}`, Object.keys(o.merge || {}).length && `merge = ${quote(Object.entries(o.merge).map(([c, f]) => `${c}:${f}`).join(', '))}`].filter(Boolean);
   return `CREATE TABLE ${t.q} (\n${lines.join(',\n')}\n)${opts.length ? ` WITH (${opts.join(', ')})` : ''};`;
 }
 /** Every script of a table or view, in SQL and in Python: `[label, sql, python]`. */
 function scripts(t) {
   const cs = cols(t), names = cs.map(c => ident(c.n)), key = keyOf(t), rest = cs.filter(c => !key.includes(c.n)), table = t.o.kind === 'table';
   const where = key.map(k => `${ident(k)} = ${sample(cs.find(c => c.n === k)?.d || '')}`).join(' AND ');
-  const list = [['SELECT', `SELECT ${names.join(', ')}\nFROM ${t.q}\nLIMIT 100;`, `db.table("${t.q}").limit(100).to_pandas()`]];
+  const list = [['SELECT', `SELECT ${names.join(', ')}\nFROM ${t.q}\nLIMIT 100;`, `db.table(${pys(t.q)}).limit(100).to_pandas()`]];
   if (table) {
     const values = `(${cs.map(c => sample(c.d)).join(', ')})`;
-    list.push(['INSERT', `INSERT INTO ${t.q} (${names.join(', ')}) VALUES\n  ${values};`, `db.append("${t.q}", [${'{' + cs.map(c => `"${c.n}": ${sample(c.d).replace(/^(DATE|TIMESTAMP) /, '').replace(/^false$/, 'False').replace(/^NULL$/, 'None')}`).join(', ') + '}'}])`]);
+    list.push(['INSERT', `INSERT INTO ${t.q} (${names.join(', ')}) VALUES\n  ${values};`, `db.append(${pys(t.q)}, [${'{' + cs.map(c => `${pys(c.n)}: ${sample(c.d).replace(/^(DATE|TIMESTAMP) /, '').replace(/^false$/, 'False').replace(/^NULL$/, 'None')}`).join(', ') + '}'}])`]);
     if (t.o.key?.length) list.push(['Upsert', `INSERT INTO ${t.q} (${names.join(', ')}) VALUES\n  ${values}\nON CONFLICT (${key.map(ident).join(', ')}) DO UPDATE SET ${rest.map(c => `${ident(c.n)} = excluded.${ident(c.n)}`).join(', ') || `${names[0]} = excluded.${names[0]}`};`]);
     list.push(['UPDATE', `UPDATE ${t.q}\nSET ${rest.slice(0, 2).map(c => `${ident(c.n)} = ${sample(c.d)}`).join(', ') || `${names[0]} = ${names[0]}`}\nWHERE ${where};`],
       ['DELETE', `DELETE FROM ${t.q}\nWHERE ${where};`],
@@ -82,7 +85,7 @@ function scripts(t) {
       ['Load a file', `INSERT INTO ${t.q}\nSELECT * FROM read_csv('${S.filesAt || 'files/'}data/new.csv');`],
       ['Export', `COPY ${t.q} TO 's3://bucket/folder/' (FORMAT parquet);`]);
   }
-  list.push(['CREATE', ddl(t), t.o.kind === 'view' ? `db.view("${t.q}", ${py(t.o.sql || 'SELECT …')})` : t.o.kind === 'materialized view' ? `db.view("${t.q}", ${py(t.o.sql || 'SELECT …')}, materialized=True)` : null],
+  list.push(['CREATE', ddl(t), t.o.kind === 'view' ? `db.view(${pys(t.q)}, ${py(t.o.sql || 'SELECT …')})` : t.o.kind === 'materialized view' ? `db.view(${pys(t.q)}, ${py(t.o.sql || 'SELECT …')}, materialized=True)` : null],
     ['DROP', `DROP ${{ view: 'VIEW', files: 'VIEW', 'materialized view': 'MATERIALIZED VIEW' }[t.o.kind] || 'TABLE'} ${t.q};`]);
   return list.map(([label, sql, p]) => [label, sql, p || `db.sql(${py(sql)})`]);
 }
@@ -118,7 +121,7 @@ export function tableMenu(at, t) {
   const kind = t.o.kind, table = kind === 'table', word = { view: 'VIEW', files: 'VIEW', 'materialized view': 'MATERIALIZED VIEW' }[kind] || 'TABLE';
   menu(at, [{ label: table ? 'Open, to edit its rows' : 'Open', icon: 'table', keys: 'Double-click', run: () => H.openFile('table:' + t.q) },
     { label: 'Preview', icon: 'play', run: () => H.query(`SELECT * FROM ${t.q} LIMIT 100`) },
-    { label: 'Preview in Python', icon: 'filepy', run: () => tab(`db.table("${t.q}").limit(100)`, 'python') },
+    { label: 'Preview in Python', icon: 'filepy', run: () => tab(`db.table(${pys(t.q)}).limit(100)`, 'python') },
     { label: 'Details and data profile', icon: 'eye', run: () => H.pick({ type: 'object', t }) },
     { label: 'Watch it live', icon: 'refresh', run: () => H.query(`SELECT * FROM ${t.q} LIMIT 100`, true) }, '-',
     { label: 'Script as…', icon: 'filesql', run: () => scriptAs(t) }, ofIt(at, t),
@@ -130,7 +133,7 @@ export function tableMenu(at, t) {
     kind !== 'materialized view' ? { label: 'Rename…', icon: 'pencil', run: async () => { const n = await name('Rename', `The new name of ${t.q}`, t.t); if (n && n !== t.t) exec(`ALTER ${word === 'VIEW' ? 'VIEW' : 'TABLE'} ${t.q} RENAME TO ${ident(n)}`, `Renamed to ${n}`); } } : null,
     access({ kind: 'table', name: t.s === 'public' ? t.t : `${t.s}.${t.t}`, label: t.q }, t.c === home()),
     (table || kind === 'materialized view') && t.c === home() ? { label: 'Share with another company…', icon: 'user', run: () => import('./share.js').then(m => m.share(t)) } : null,
-    { label: 'Refresh', icon: 'refresh', run: () => H.refresh() }, ...copyName([t.c, t.s, t.t], t.q), { label: 'Copy the column names', run: () => copyText(cols(t).map(c => ident(c.n)).join(', '), 'Copied the column names') }, { label: 'Copy as Python', run: () => copyText(`db.table("${t.q}")`, 'Copied') }, '-',
+    { label: 'Refresh', icon: 'refresh', run: () => H.refresh() }, ...copyName([t.c, t.s, t.t], t.q), { label: 'Copy the column names', run: () => copyText(cols(t).map(c => ident(c.n)).join(', '), 'Copied the column names') }, { label: 'Copy as Python', run: () => copyText(`db.table(${pys(t.q)})`, 'Copied') }, '-',
     table ? { label: 'Truncate…', run: () => danger(`Delete every row of ${t.q}? This can't be undone.`, `TRUNCATE TABLE ${t.q}`, `Emptied ${t.q}`) } : null,
     { label: 'Drop…', icon: 'trash', run: () => danger(`Drop ${t.q}?${kind === 'files' ? ' (its files stay)' : ' This can\'t be undone.'}`, `DROP ${word} ${t.q}`, `Dropped ${t.q}`) }, ...more(kind === 'files' ? 'view' : kind.replace(' ', '_'), t)]);
 }
@@ -208,7 +211,7 @@ async function kafka(t) {
   let me = null;
   try { me = await (await call('/cluster/kafka')).json(); } catch { /* (no door) */ }
   const topic = t.s === 'public' ? t.t : `${t.s}.${t.t}`, at = me?.port ? `${me.host === '0.0.0.0' ? location.hostname : me.host}:${me.port}` : null;
-  const code = at ? `from confluent_kafka import Producer, Consumer\nimport json\n\np = Producer({"bootstrap.servers": "${at}", "enable.idempotence": True})\np.produce("${topic}", value=json.dumps({${cols(t).slice(0, 3).map(c => `"${c.n}": ${sample(c.d).replace(/^(DATE|TIMESTAMP) /, '').replace(/^false$/, 'False').replace(/^NULL$/, 'None')}`).join(', ')}}))\np.flush()\n\nc = Consumer({"bootstrap.servers": "${at}", "group.id": "mine", "auto.offset.reset": "earliest"})\nc.subscribe(["${topic}"])\nprint(c.poll(5))` : '';
+  const code = at ? `from confluent_kafka import Producer, Consumer\nimport json\n\np = Producer({"bootstrap.servers": ${pys(at)}, "enable.idempotence": True})\np.produce(${pys(topic)}, value=json.dumps({${cols(t).slice(0, 3).map(c => `${pys(c.n)}: ${sample(c.d).replace(/^(DATE|TIMESTAMP) /, '').replace(/^false$/, 'False').replace(/^NULL$/, 'None')}`).join(', ')}}))\np.flush()\n\nc = Consumer({"bootstrap.servers": ${pys(at)}, "group.id": "mine", "auto.offset.reset": "earliest"})\nc.subscribe([${pys(topic)}])\nprint(c.poll(5))` : '';
   pop(`${t.q} as a Kafka topic`, h('div', {}, h('p', { class: 'muted' }, at ? `Every table is a topic: producers append rows (a JSON row a record), consumers read them in order. One partition; tokens as SASL/PLAIN (the role as the user name, its token the password).` : 'This node has no Kafka door: start it with --kafka 0.0.0.0:9092.'),
     at ? h('dl', { class: 'facts' }, h('dt', {}, 'Bootstrap'), h('dd', {}, h('code', {}, at)), h('dt', {}, 'Topic'), h('dd', {}, h('code', {}, topic))) : null, at ? h('pre', { class: 'defn', html: highlighted(code, 'python') }) : null),
     at ? [['Copy the code', () => copyText(code), true], ['Copy the address', () => copyText(at)]] : []);

@@ -616,6 +616,8 @@ fn from_source(source: &str) -> std::result::Result<String, String> {
     let no = || "its source is neither a table's name nor one query that only reads".to_string();
     if let Ok(mut p) = Parser::new(&GenericDialect {}).try_with_sql(source) {
         if let (Ok(name), Token::EOF) = (p.parse_object_name(false), p.peek_token().token) {
+            // (each part as `print` writes a name: sqlparser's own print of one holding `""` or `\"` reads back as another)
+            let name = name.0.iter().map(|p| p.as_ident().map_or_else(|| p.to_string(), crate::text::print_name)).collect::<Vec<_>>().join(".");
             return Ok(format!("{name} AS source"));
         }
     }
@@ -1006,7 +1008,8 @@ mod tests {
             assert_eq!(statements(&rows), ["CREATE VIEW shop.orders AS SELECT id FROM t AS source"], "{smuggled}: {rows:#?}");
             assert!(outcome(&rows, "dataset", "shop.orders")[0].1.starts_with("its PONDRA statements hold one that isn't one SHOW CREATE writes for shop.orders"), "{rows:#?}");
         }
-        for (source, from) in [("sales.public.orders", "sales.public.orders AS source"), ("SELECT id FROM t WHERE x > 1", "(SELECT id FROM t WHERE x > 1) AS source"), ("\"Odd Name\"", "\"Odd Name\" AS source")] {
+        for (source, from) in [("sales.public.orders", "sales.public.orders AS source"), ("SELECT id FROM t WHERE x > 1", "(SELECT id FROM t WHERE x > 1) AS source"), ("\"Odd Name\"", "\"Odd Name\" AS source"),
+            (r#"s."a\""b""#, r#"s."a\""b" AS source"#), (r#""a""""b""#, r#""a""""b" AS source"#)] {
             assert_eq!(statements(&read(&doc(source, "GRANT x"), None).unwrap()), [format!("CREATE VIEW shop.orders AS SELECT id FROM {from}")], "{source}");
         }
         for source in ["orders AS source; DROP TABLE customers; --", "SELECT 1; DROP TABLE customers", "orders WHERE true", "WITH gone AS (DELETE FROM customers RETURNING *) SELECT * FROM gone"] {
