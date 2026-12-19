@@ -9,7 +9,8 @@
 //! is the view's exact sum over its count, where DataFusion's own sums in floats: the two agree while a sum stays under
 //! 2^53. A distinct count (`approx_distinct`) is the view's sketches of its column unioned (`hll_combine`): exactly the
 //! table's own. A view that finishes its answers as it reads them (an average, a distinct count) is read by the partial
-//! query its table keeps, from its parts (`Rollup::parts`). `SET rollups = off` turns it off for a session; EXPLAIN shows the
+//! query its table keeps, from its parts (`Rollup::parts`): an average there is its own state (`pondra_mean_parts`)
+//! combined, a whole number's or a decimal's, as the query's own answer. `SET rollups = off` turns it off for a session; EXPLAIN shows the
 //! view's scan.
 
 use crate::front::{Facts, Front, Rolled, Rollup, TreePass};
@@ -66,6 +67,9 @@ enum Agg {
     ApproxDistinct,
     /// A distinct count's sketch, `hll_accumulate(x)`: what a view keeps for one, merged by `hll_combine`.
     Sketch,
+    /// An average's own state, `pondra_mean_parts(x)` (`fvar`): what a view that finishes its averages keeps for one, merged
+    /// by itself. Read for an average; a query that asks for the state itself reads the table.
+    MeanParts,
 }
 
 impl Agg {
@@ -79,6 +83,7 @@ impl Agg {
             "max" => Agg::Max,
             "approx_distinct" => Agg::ApproxDistinct,
             "hll_accumulate" => Agg::Sketch,
+            crate::fvar::MEAN_PARTS => Agg::MeanParts,
             _ => return None,
         })
     }
@@ -92,12 +97,14 @@ impl Agg {
             Agg::Max => "max",
             Agg::ApproxDistinct => "approx_distinct",
             Agg::Sketch => "hll_accumulate",
+            Agg::MeanParts => crate::fvar::MEAN_PARTS,
         }
     }
 
     /// Whether a view's column combined as `merge` (`TableMeta::merge`) keeps this aggregate: a sum or a count by a sum
     /// (`count(x)` is kept so), a count also by a count (`count(*)`, kept so to tell a group its rows emptied), a min by
-    /// a min, a max by a max, a sketch by hll_combine (an average and a distinct count are read from those).
+    /// a min, a max by a max, a sketch by hll_combine, an average's state by itself (an average and a distinct count are read
+    /// from those).
     fn kept_by(self, merge: &str) -> bool {
         match self {
             Agg::Sum => merge == "sum",
@@ -106,6 +113,7 @@ impl Agg {
             Agg::Min => merge == "min",
             Agg::Max => merge == "max",
             Agg::Sketch => merge == "hll_combine",
+            Agg::MeanParts => merge == crate::fvar::MEAN_PARTS,
         }
     }
 }
@@ -671,6 +679,12 @@ fn rolled_up(f: &Function, agg: Agg, of: Option<(usize, String)>, k: &Kept, at: 
             let zero = Expr::Value(Value::Number("0".to_string(), false).into());
             called("coalesce", vec![called("sum", vec![at(c)]), zero])
         }
+        // (a view that finishes its averages keeps the query's own state: combined, it answers as the query does, type and all)
+        Agg::Avg if kept(Agg::MeanParts).is_some() => {
+            let (c, _) = kept(Agg::MeanParts)?;
+            let avg = Expr::Value(Value::SingleQuotedString("avg".to_string()).into());
+            called(crate::fvar::PARTS_ANSWER, vec![called(crate::fvar::MEAN_PARTS, vec![at(c)]), avg])
+        }
         Agg::Avg => {
             let ((s, t), (n, _)) = (kept(Agg::Sum)?, kept(Agg::Count)?);
             if float(t) || decimal(t).is_some() {
@@ -692,6 +706,7 @@ fn rolled_up(f: &Function, agg: Agg, of: Option<(usize, String)>, k: &Kept, at: 
             let (c, _) = kept(Agg::Sketch)?;
             called("hll_combine", vec![at(c)])
         }
+        Agg::MeanParts => return None,
     })
 }
 
@@ -710,6 +725,13 @@ fn alike(agg: Agg, t: &str, now: Option<&str>) -> bool {
         }
         Agg::Sum | Agg::Count | Agg::Avg => true,
         Agg::ApproxDistinct | Agg::Sketch => true, // (a widened column's values hash as they did: `hashes::value_hashes`)
+        // (an average's state of whole numbers, exact while its sum stays under 2^53; a DECIMAL(p, s)'s while it keeps the
+        // sum type the column has today, DECIMAL(p + 10, s); a float's could differ in its last bits, combined in another order)
+        Agg::MeanParts => match now {
+            Some(n) if n.starts_with("Decimal128(") => decimal(n).is_some_and(|(p, s)| t.contains(&format!("Decimal128({}, {s})", (p + 10).min(38)))),
+            Some(n) => n.starts_with("Int") || n.starts_with("UInt"),
+            None => false,
+        },
     }
 }
 
@@ -802,7 +824,7 @@ mod tests {
 
     /// S2-3: a view that finishes its answers as it reads them is read by the partial query its table keeps (grouped by
     /// position), from its parts: a distinct count is its sketches unioned, a sketch asked for its sketches combined, an
-    /// average its kept sum over its count.
+    /// average its kept state, combined (a whole number's and a decimal's: a float's reads the table).
     #[test]
     fn a_split_views_parts_answer_distinct_counts_and_averages() {
         let rolled = || {
@@ -810,21 +832,34 @@ mod tests {
                 parts: true,
                 ..rollup(
                     "seen",
-                    "SELECT region AS \"region\", hll_accumulate(customer) AS \"__hll_combine_1\", sum(qty) AS \"__sum_2\", count(qty) AS \"__count_3\", count(*) AS \"__count\" FROM orders GROUP BY 1",
-                    &[("region", "Utf8", None), ("__hll_combine_1", "Binary", Some("hll_combine")), ("__sum_2", "Int64", Some("sum")), ("__count_3", "Int64", Some("sum")), ("__count", "Int64", Some("count"))],
+                    "SELECT region AS \"region\", hll_accumulate(customer) AS \"__hll_combine_1\", pondra_mean_parts(qty) AS \"__mean_parts_2\", pondra_mean_parts(amount) AS \"__mean_parts_3\", \
+                     pondra_mean_parts(x) AS \"__mean_parts_4\", sum(qty) AS \"__sum_5\", count(*) AS \"__count\" FROM orders GROUP BY 1",
+                    &[
+                        ("region", "Utf8", None),
+                        ("__hll_combine_1", "Binary", Some("hll_combine")),
+                        ("__mean_parts_2", r#"Struct("count": Int64, "sum": Float64, "sum error": Float64)"#, Some("pondra_mean_parts")),
+                        ("__mean_parts_3", r#"Struct("count": Int64, "decimal": Decimal128(22, 2))"#, Some("pondra_mean_parts")),
+                        ("__mean_parts_4", r#"Struct("count": Int64, "sum": Float64, "sum error": Float64)"#, Some("pondra_mean_parts")),
+                        ("__sum_5", "Int64", Some("sum")),
+                        ("__count", "Int64", Some("count")),
+                    ],
                     10,
                 )
             };
             HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r], types: HashMap::from([("orders".to_string(), types())]) })])
         };
-        let got = read("SELECT approx_distinct(customer) AS n, hll_accumulate(customer), avg(qty), count(*) FROM orders", rolled());
+        let got = read("SELECT approx_distinct(customer) AS n, hll_accumulate(customer), avg(qty), avg(amount) AS a, sum(qty), count(*) FROM orders", rolled());
         assert_eq!(
             got.as_deref(),
             Some(
                 "SELECT hll_estimate(hll_combine(orders.\"__hll_combine_1\")) AS n, hll_combine(orders.\"__hll_combine_1\") AS \"hll_accumulate(orders.customer)\", \
-                 CAST(sum(orders.\"__sum_2\") AS DOUBLE) / sum(orders.\"__count_3\") AS \"avg(orders.qty)\", coalesce(sum(orders.\"__count\"), 0) AS \"count(*)\" FROM \"parts:seen\" AS orders"
+                 pondra_parts_answer(pondra_mean_parts(orders.\"__mean_parts_2\"), 'avg') AS \"avg(orders.qty)\", \
+                 pondra_parts_answer(pondra_mean_parts(orders.\"__mean_parts_3\"), 'avg') AS a, sum(orders.\"__sum_5\") AS \"sum(orders.qty)\", \
+                 coalesce(sum(orders.\"__count\"), 0) AS \"count(*)\" FROM \"parts:seen\" AS orders"
             )
         );
+        assert!(read("SELECT avg(x) FROM orders", rolled()).is_none(), "a float's average reads the table");
+        assert!(read("SELECT pondra_mean_parts(qty) FROM orders", rolled()).is_none(), "an average's state reads the table");
         assert!(read("SELECT region, approx_distinct(qty) FROM orders GROUP BY region", rolled()).is_none(), "no sketch of qty");
         assert!(read("SELECT region, approx_distinct(customer) FILTER (WHERE qty > 1) FROM orders GROUP BY region", rolled()).is_none(), "a FILTER the view doesn't keep");
     }
