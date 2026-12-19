@@ -16,7 +16,8 @@ done
 # The program's own crate (`pondra`: 91% of a release build, half of it the front end on one core, 12-19) with rustc's
 # parallel front end when PONDRA_RUSTC_THREADS says how many threads (build.yml's linux-x64 release build sets it).
 # `-Zthreads` is unstable, so RUSTC_BOOTSTRAP is for that one compile alone: every other crate, and every shipped
-# build (dist, never through this wrapper), compiles as stable Rust does.
+# build (dist, never through this wrapper), compiles as stable Rust does. The parallel front end has had deadlocks: a
+# build that stalls or dies in the root crate drops PONDRA_RUSTC_THREADS first.
 if [ "$name" = pondra ] && [ -n "$PONDRA_RUSTC_THREADS" ]; then
   RUSTC_BOOTSTRAP=1 exec "$rustc" "$@" -Zthreads="$PONDRA_RUSTC_THREADS"
 fi
