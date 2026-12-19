@@ -1373,6 +1373,7 @@ SELECT kind, name, comment FROM pondra.objects WHERE schema = 'public' ORDER BY 
 |---|---|
 | `CHECKPOINT` | tier every table's log into Parquet now, and write the catalog down, so other engines read what is current |
 | `ANALYZE [t]` | taken, and nothing to do: a table's statistics are kept with every write (BI tools send it) |
+| `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [t, …]`, `VACUUM (option, …) [t, …]` | taken, with a notice: each table's upkeep (compaction, tiering) runs on its own, and `CHECKPOINT` does it now (`pgbench -i` sends it). Refused in a transaction, as in Postgres |
 
 ```sql
 CHECKPOINT;
