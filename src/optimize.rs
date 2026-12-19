@@ -325,6 +325,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::casts::TextCasts(readers)), // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
         Arc::new(crate::window_exclude::Excluded), // (before type coercion: a marked window call becomes the call its frame's EXCLUDE makes)
         Arc::new(crate::similar_to::SimilarTo), // (before type coercion, which types regexp_like's text and pattern as any text)
+        Arc::new(crate::pg_regex::PgRegex), // (after SimilarTo: its regexp_like is made by then; a literal pattern is written in the regex crate's syntax)
         Arc::new(crate::column_sql::Casts), // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
     ];
@@ -4618,6 +4619,8 @@ mod tests {
             "SELECT CAST(TIMESTAMP '2024-01-02 03:04:05' AS TEXT) AS s",                                           // TextCasts
             "SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS s FROM b", // Excluded
             "SELECT 'abc' SIMILAR TO 'a%' AS m",                                                                   // SimilarTo
+            r"SELECT 'a b' ~ '\mb' AS m",                                                                           // PgRegex
+            r"SELECT substring('foo bar' FROM '\m(b..)') AS s",                                                     // PgRegex, a pattern substring plans
             "SELECT CAST('10.0.0.1' AS INET) AS ip",                                                               // column_types Casts
             "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
             "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // IntervalSpans

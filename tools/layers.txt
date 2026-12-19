@@ -261,6 +261,7 @@ string_agg engine
 sys engine
 signin engine
 similar_to engine
+pg_regex engine
 window_exclude engine
 tasks engine
 temp engine
