@@ -26,6 +26,7 @@ pub use pondra_base::lists;
 pub mod fsum;
 pub mod fvar;
 pub mod avg;
+mod hll;
 mod string_agg;
 pub mod casts;
 pub mod intervals;
