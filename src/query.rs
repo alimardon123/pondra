@@ -291,6 +291,14 @@ fn keep(c: &mut Tails, table: &str, t: Arc<Tail>) {
     }
 }
 
+/// What this node keeps of `table`'s tail: each form's mark, the segment it is read through, and its rows (a test's
+/// message, where one isn't kept).
+#[cfg(test)]
+pub(crate) fn kept_forms(lake: &Lake, table: &str) -> Vec<(u64, u64, usize)> {
+    let forms = |f: &Vec<Arc<Tail>>| f.iter().map(|t| (t.of.0, t.through, t.rows.iter().map(|b| b.num_rows()).sum())).collect();
+    tails_of(lake).lock().unwrap().peek(table).map(forms).unwrap_or_default()
+}
+
 /// Tables' tails as queries read them (`tails_of`): by table, one a form, each table charged its forms' bytes.
 pub type Tails = crate::ledger::ByteLru<String, Vec<Arc<Tail>>>;
 
