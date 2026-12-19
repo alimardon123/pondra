@@ -2815,7 +2815,7 @@ fn split_line() -> usize { crate::env::parse::<usize>("PONDRA_SPLIT_KEYS").unwra
 /// Of `members`, the first on each machine, `me` for its own: a split run's parts go to machines of their own, as members
 /// sharing one box share its cores and a split run there loses to a whole one (`SPLIT_KEYS`). A machine is the host of a
 /// member's address, every loopback name one; members in containers of one host, each with an address of its own, count
-/// as machines of their own. `PONDRA_SPLIT_ON_ONE_MACHINE` (a test setting) keeps them all (`split`).
+/// as machines of their own. `PONDRA_SPLIT_ON_ONE_MACHINE=1` (a test switch) keeps them all (`split`).
 fn one_a_machine(members: Vec<String>, me: &str) -> Vec<String> {
     let host = |m: &str| -> String {
         let h = m.rsplit_once(':').map_or(m, |(h, _)| h).trim_start_matches('[').trim_end_matches(']');
@@ -2874,7 +2874,7 @@ async fn split(app: &crate::app::App, view: &str, v: &View, at: u64, now: u64, k
     // (and of those, the ones that offer what its functions need, `spmd::offering`: a member without it can't work out its part)
     let alike: Vec<String> = app.members.alike(app.members.nodes()).into_iter().filter(|m| *m != leader).collect();
     let (over, ..) = crate::spmd::offering(&*app.members, &app.lake, &v.sql, None, alike).await?;
-    let over = if crate::env::is_set("PONDRA_SPLIT_ON_ONE_MACHINE") { over } else { one_a_machine(over, me) };
+    let over = if crate::env::flag("PONDRA_SPLIT_ON_ONE_MACHINE") { over } else { one_a_machine(over, me) };
     if over.len() < 2 || !over.iter().any(|m| m == me) {
         return Ok(Split::Whole);
     }
