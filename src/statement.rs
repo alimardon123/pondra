@@ -700,44 +700,42 @@ impl Lookup {
 }
 
 /// `name`'s current row of one key, for serving reads (HTTP's `GET /lookup/{table}/{key}`), as `SELECT … WHERE key = …`
-/// answers it for `scope`: `key` is the key's values, comma-separated, in its columns' order. The request being served needs
-/// SELECT on the whole row. An upsert table's row is read with no SQL (`serve::lookup`); a merge table's partial rows of the
-/// key are combined with a filter and a GROUP BY on one thread. Its columns as `SELECT *` shows them. No rows: no such key.
+/// answers it for `scope`: `key` is the key's values, comma-separated, in its columns' order, each read as its column's type
+/// (`serve::typed`: a quote, a date or a decimal is a value like any other; one its type can't read is refused). The request
+/// being served needs SELECT on the whole row. An upsert table's row is read with no SQL (`serve::lookup`); any other
+/// table's rows of the key (a filter of typed values, never text) are combined as every read combines them, on one thread.
+/// Its columns as `SELECT *` shows them. No rows: no such key.
 #[cfg(feature = "doors")]
 pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    use datafusion::prelude::{lit, Expr};
     crate::rights::may_via(None, crate::rights::Action::SelectAll, crate::rights::Object::Table(name), crate::rights::Via::Sql)?; // (a user's: the whole row. One row, an answer MAX_ROWS never cuts: asked as SQL, `rights::uncut`)
     let meta = lake.table_meta(name).await?;
     anyhow::ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
+    let parts: Vec<String> = key.split(',').map(str::to_string).collect();
+    if parts.len() != meta.key.len() {
+        // (invalid_parameter_value: a key of too few parts once read every row with the parts it had)
+        return Err(crate::codes::coded("22023", format!("the key of {name} has {} parts, comma-separated in its columns' order ({}): {key:?} has {}", meta.key.len(), meta.key.join(", "), parts.len())));
+    }
     // (SQL's order, for a table that moved a column: as `SELECT *` lists them)
     let in_order = |b: RecordBatch| meta.in_sql_order(&b);
     if meta.merge.is_empty() && meta.ttl.is_none() && meta.order.is_none() {
         let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
-        let row = crate::serve::lookup(lake, name, &meta, key).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
+        let row = crate::serve::lookup(lake, name, &meta, &parts).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
         let row = row.map(|r| meta.to_logical(&r).and_then(in_order)).transpose()?;
         return Ok(row.into_iter().collect());
     }
-    let mut where_ = vec![];
-    for (col, val) in meta.key.iter().zip(key.split(',')) {
-        let text = meta.columns().any(|(c, t)| c == col && (t == "Utf8" || t == "LargeUtf8"));
-        anyhow::ensure!(!val.contains('\''), "quote in key");
-        where_.push(match text {
-            true => format!("\"{col}\" = '{val}'"),
-            false => format!("\"{col}\" = {val}"),
-        });
-    }
-    let (ctx, where_) = (lake.session_with(1), where_.join(" AND "));
-    ctx.register_table("__raw", crate::query::raw(lake, &ctx, name, &meta, None, scope).await?.into_view())?;
-    let cols = meta.columns().map(|(c, _)| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    let on = crate::serve::typed(&meta, &parts)?.into_iter().map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
+    let ctx = lake.session_with(1);
+    ctx.register_table("__key", crate::query::raw(lake, &ctx, name, &meta, None, scope).await?.filter(on)?.into_view())?;
+    let named = |c: &str| crate::text::print_name(&datafusion::sql::sqlparser::ast::Ident::with_quote('"', c));
     let sql = match meta.merge.is_empty() {
         // Upsert table: the newest version of the key wins (no window over the whole table).
-        true => format!("SELECT * FROM (SELECT {cols} FROM __raw WHERE {where_} ORDER BY {}\"_ord\" DESC LIMIT 1){}", meta.order.as_ref().map(|o| format!("\"{o}\" DESC NULLS LAST, ")).unwrap_or_default(), crate::query::live(&meta)),
-        // Merge table: combine that key's partial rows.
-        false if !meta.resets => format!("{} ", crate::query::latest_sql(&meta, "__raw", false, false)).replace(" GROUP BY ", &format!(" WHERE {where_} GROUP BY ")),
-        // (one with markers, `_reset`: the key's rows, then combined as every read combines them)
-        false => {
-            ctx.register_table("__key", ctx.sql(&format!("SELECT * FROM __raw WHERE {where_}")).await?.into_view())?;
-            crate::query::latest_sql(&meta, "__key", false, false)
+        true => {
+            let (cols, newest) = (meta.columns().map(|(c, _)| named(c)).collect::<Vec<_>>().join(", "), meta.order.as_deref().map(|o| format!("{} DESC NULLS LAST, ", named(o))).unwrap_or_default());
+            format!("SELECT * FROM (SELECT {cols} FROM __key ORDER BY {newest}\"_ord\" DESC LIMIT 1){}", crate::query::live(&meta))
         }
+        // Merge table: the key's partial rows, combined as every read combines them (markers, `_reset`, too).
+        false => crate::query::latest_sql(&meta, "__key", false, false),
     };
     let shown = |b: &RecordBatch| b.project(&(0..b.num_columns()).filter(|&i| b.schema().field(i).name() != "_deleted").collect::<Vec<_>>());
     let batches = ctx.sql(&sql).await?.collect().await?.iter().map(|b| meta.to_logical(&shown(b)?).and_then(in_order)).collect::<Result<Vec<_>>>()?;
