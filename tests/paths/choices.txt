@@ -39,8 +39,19 @@ SELECT c_region, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP 
   Lean
     sort
       group by, Linear
+        group by, Linear
+          hash join Right, Partitioned
+            group by, Linear
+              scan hot (c_region, _reset), filtered
+            scan hot (c_region, n, _reset), filtered
+
+SELECT c_name, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP BY c_name ORDER BY c_name
+  here
+  Lean
+    sort
+      group by, Linear
         hash join Inner, CollectLeft, filters its probe side
-          scan hot (c_id, c_region, _deleted)
+          scan hot (c_id, c_name, _deleted)
           scan memory (o_customer)
           scan hot (o_customer), with a dynamic filter
 

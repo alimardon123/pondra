@@ -1,8 +1,8 @@
-//! Rollups (S2-1, the semantic plan's phase 2): a query that aggregates one table reads a view kept in each commit that
-//! writes the table instead, when the view holds every group and filter the query needs and fewer than half the table's
-//! rows. The host says which views are plain enough (`Host::rollups`: an inline GROUP BY view of the table alone, whose
-//! rows are the table's aggregated at the version a statement reads), and this pass reads the query's tree against each
-//! one's query as written. The rewrite is a tree's: the query's own parts are moved, never printed and read again. Its
+//! Rollups (S2-1, the semantic plan's phase 2): a query that aggregates one table, or one join of tables, reads a view kept
+//! in each commit that writes the table instead, when the view holds every group and filter the query needs and fewer than
+//! half the table's rows. The host says which views are plain enough (`Host::rollups`: an inline GROUP BY view of the table,
+//! alone or joined to tables it follows, whose rows are the table's aggregated at the version a statement reads), and this
+//! pass reads the query's tree against each one's query as written. The rewrite is a tree's: the query's own parts are moved, never printed and read again. Its
 //! answer is the query's: the same rows, column names (`DataFusion`'s, each unnamed aggregate given its own as an alias)
 //! and types (a decimal sum cast back to the view's sum's type, a count that is 0 over no rows). A sum or an average of
 //! floating point numbers is never rolled up: added in another order, its last bits could differ. An average of integers
@@ -15,10 +15,10 @@ use crate::text;
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::{
     self, BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
-    ObjectName, OrderByKind, Query, SelectItem, SetExpr, Statement, TableFactor, Value,
+    JoinConstraint, JoinOperator, ObjectName, OrderByKind, Query, SelectItem, SetExpr, Statement, TableFactor, Value,
 };
 use futures::future::BoxFuture;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// `SET rollups = off`: a session's queries read their tables, never a view in their place (on by default).
 pub const SETTINGS: &[Setting] = &[session("rollups", Kind::Bool, Unset::Is("on"))
@@ -100,27 +100,13 @@ impl Agg {
 
 /// A call of one of the aggregates over one plain column (`None`: `count(*)`): no DISTINCT, FILTER, ORDER BY, window or
 /// other argument (C4). None for any other call.
-fn call(f: &Function, column: impl Fn(&Expr) -> Option<String>) -> Option<(Agg, Option<String>)> {
+fn call<C>(f: &Function, column: impl Fn(&Expr) -> Option<C>) -> Option<(Agg, Option<C>)> {
     let agg = Agg::of(f)?;
     let FunctionArguments::List(list) = &f.args else { return None };
     let plain = list.duplicate_treatment.is_none() && list.clauses.is_empty() && f.filter.is_none() && f.null_treatment.is_none() && f.over.is_none() && f.within_group.is_empty() && matches!(f.parameters, FunctionArguments::None) && !f.uses_odbc_syntax;
     match (plain, &list.args[..]) {
         (true, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]) if agg == Agg::Count => Some((agg, None)),
         (true, [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))]) => Some((agg, Some(column(e)?))),
-        _ => None,
-    }
-}
-
-/// A column a query or a view reads, by its name in the table: `c`, or `q.c` where `q` is one of `qualifiers` (the
-/// relation's alias, or the last parts of its name). None for anything else.
-fn column(e: &Expr, qualifiers: &[Vec<String>]) -> Option<String> {
-    match e {
-        Expr::Identifier(i) => Some(text::ident(i)),
-        Expr::CompoundIdentifier(parts) => {
-            let (last, head) = parts.split_last()?;
-            let head: Vec<String> = head.iter().map(text::ident).collect();
-            qualifiers.contains(&head).then(|| text::ident(last))
-        }
         _ => None,
     }
 }
@@ -147,13 +133,125 @@ fn plain_table(f: &TableFactor) -> Option<(&ObjectName, Option<&ast::TableAlias>
     }
 }
 
-/// A SELECT with one plain table and nothing that reads its rows otherwise than its GROUP BY does.
+/// How a relation of a FROM joins the ones before it: the first, an INNER join (JOIN, INNER JOIN), or a LEFT join (LEFT,
+/// LEFT OUTER). Not `settings::Kind`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JoinKind {
+    First,
+    Inner,
+    Left,
+}
+
+/// A relation of a FROM: its table (its name inside the lake), the names its columns may be qualified by, how it joins,
+/// its ON terms (`Relations::on_terms`) and the columns it has.
+#[derive(Clone, Debug)]
+struct Relation {
+    table: String,
+    quals: Vec<Vec<String>>,
+    kind: JoinKind,
+    on: Vec<Expr>,
+    cols: BTreeSet<String>,
+}
+
+impl Relation {
+    /// A plain table of a FROM as a relation of `kind`, with the columns its types name (`types`, by table).
+    fn of(f: &TableFactor, lake: &str, types: &HashMap<String, HashMap<String, String>>, kind: JoinKind) -> Option<Relation> {
+        let (name, alias) = plain_table(f)?;
+        let table = text::local_in(lake, &text::object(name))?;
+        let cols = types.get(&table)?.keys().cloned().collect();
+        Some(Relation { quals: qualifiers(name, alias), table, kind, on: vec![], cols })
+    }
+}
+
+/// The relations of a SELECT's one FROM, in place order (their place is their index).
+#[derive(Clone, Debug)]
+struct Relations(Vec<Relation>);
+
+impl Relations {
+    /// The relations of a FROM of plain tables joined in order, each by a JOIN or an INNER JOIN, or a LEFT or LEFT OUTER
+    /// JOIN, with an ON; None for any other (a comma join, a GLOBAL join, RIGHT, FULL, CROSS, USING, NATURAL), and for a
+    /// table with no name in the lake or no types (`types`).
+    fn of(s: &ast::Select, lake: &str, types: &HashMap<String, HashMap<String, String>>) -> Option<Relations> {
+        let [from] = &s.from[..] else { return None };
+        let mut rels = Relations(vec![Relation::of(&from.relation, lake, types, JoinKind::First)?]);
+        for j in &from.joins {
+            let (kind, constraint) = match &j.join_operator {
+                JoinOperator::Join(c) | JoinOperator::Inner(c) if !j.global => (JoinKind::Inner, c),
+                JoinOperator::Left(c) | JoinOperator::LeftOuter(c) if !j.global => (JoinKind::Left, c),
+                _ => return None,
+            };
+            let JoinConstraint::On(e) = constraint else { return None };
+            rels.0.push(Relation::of(&j.relation, lake, types, kind)?);
+            let k = rels.0.len() - 1;
+            let on = rels.on_terms(e, k)?;
+            rels.0[k].on = on;
+        }
+        Some(rels)
+    }
+
+    /// The column an expression reads, as (its relation's place, its name), among the relations up to place `upto`: `q.c`
+    /// where exactly one of them has the qualifier `q` and the column `c`, or a bare `c` where exactly one has `c`.
+    fn column(&self, e: &Expr, upto: usize) -> Option<(usize, String)> {
+        let (hits, c): (Vec<usize>, String) = match e {
+            Expr::Identifier(i) => {
+                let c = text::ident(i);
+                (self.0.iter().enumerate().take(upto + 1).filter(|(_, r)| r.cols.contains(&c)).map(|(p, _)| p).collect(), c)
+            }
+            Expr::CompoundIdentifier(parts) => {
+                let (last, head) = parts.split_last()?;
+                let head: Vec<String> = head.iter().map(text::ident).collect();
+                let c = text::ident(last);
+                (self.0.iter().enumerate().take(upto + 1).filter(|(_, r)| r.quals.contains(&head) && r.cols.contains(&c)).map(|(p, _)| p).collect(), c)
+            }
+            _ => return None,
+        };
+        match hits[..] {
+            [p] => Some((p, c)),
+            _ => None,
+        }
+    }
+
+    /// The ON terms of relation `upto`, as a rollup compares them: each AND term normalized with the columns of the
+    /// relations up to it, an `a = b` of two columns with the smaller name first, and the terms sorted.
+    fn on_terms(&self, e: &Expr, upto: usize) -> Option<Vec<Expr>> {
+        let mut ts = Vec::new();
+        terms(e, &mut ts);
+        let mut out = Vec::new();
+        for t in &ts {
+            let mut n = normalized(t, &|x: &Expr| self.column(x, upto))?;
+            if let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = &mut n {
+                let flip = matches!((&**left, &**right), (Expr::Identifier(a), Expr::Identifier(b)) if a.value > b.value);
+                if flip {
+                    std::mem::swap(left, right);
+                }
+            }
+            out.push(n);
+        }
+        out.sort();
+        Some(out)
+    }
+
+    /// Whether two FROMs join the same tables, in the same order, each by the same kind and the same ON terms.
+    fn same_join(&self, other: &Relations) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| a.table == b.table && a.kind == b.kind && a.on == b.on)
+    }
+
+    /// DataFusion's name for an unnamed aggregate of the column `of` (`sum(o.amount)`, `count(*)`), by the qualifier of the
+    /// column's relation: what the query's column is called, given to its rewrite as an alias.
+    fn df_name(&self, agg: Agg, of: Option<&(usize, String)>) -> String {
+        match of {
+            Some((p, c)) => format!("{}({}.{c})", agg.word(), self.0[*p].quals[0].join(".")),
+            None => format!("{}(*)", agg.word()),
+        }
+    }
+}
+
+/// A SELECT with one FROM of plain tables and nothing that reads its rows otherwise than its GROUP BY does.
 fn plain_select(q: &Query) -> Option<&ast::Select> {
     let plain_query = q.with.is_none() && q.locks.is_empty() && q.for_clause.is_none() && q.settings.is_none() && q.format_clause.is_none() && q.pipe_operators.is_empty();
     let SetExpr::Select(s) = q.body.as_ref() else { return None };
     let plain = plain_query
         && s.from.len() == 1
-        && s.from[0].joins.is_empty()
         && s.top.is_none()
         && s.into.is_none()
         && s.exclude.is_none()
@@ -174,7 +272,7 @@ fn plain_select(q: &Query) -> Option<&ast::Select> {
 
 /// The plain columns a GROUP BY names (none for no GROUP BY), or None for any other grouping (ROLLUP, ALL, a position, an
 /// expression).
-fn grouped(g: &GroupByExpr, column: impl Fn(&Expr) -> Option<String>) -> Option<Vec<String>> {
+fn grouped<C>(g: &GroupByExpr, column: impl Fn(&Expr) -> Option<C>) -> Option<Vec<C>> {
     match g {
         GroupByExpr::Expressions(exprs, modifiers) if modifiers.is_empty() => exprs.iter().map(column).collect(),
         _ => None,
@@ -185,26 +283,33 @@ fn grouped(g: &GroupByExpr, column: impl Fn(&Expr) -> Option<String>) -> Option<
 /// and its WHERE (with its columns by their names in the table).
 struct Kept<'r> {
     rollup: &'r Rollup,
-    /// A table column the view groups by -> the view's column.
-    groups: HashMap<String, String>,
+    /// The view's FROM: the same join as the query's must be this one's (`Relations::same_join`).
+    rels: Relations,
+    /// A table column the view groups by (its relation's place and name) -> the view's column.
+    groups: HashMap<(usize, String), String>,
     /// An aggregate of a table column (None: `count(*)`) -> the view's column and its type.
-    aggs: HashMap<(Agg, Option<String>), (String, String)>,
+    aggs: HashMap<(Agg, Option<(usize, String)>), (String, String)>,
     filter: Option<Expr>,
 }
 
 /// A view's query read as a rollup of `table` (its name inside the lake), or None where it isn't one: a SELECT of `table`
-/// alone, grouped by plain columns it names each of, no HAVING or DISTINCT; each aggregate kept by a column that combines
-/// as it does (a sum and a count by a sum, a min by a min, a max by a max).
-fn kept<'r>(r: &'r Rollup, table: &str, lake: &str, types: &HashMap<String, String>) -> Option<Kept<'r>> {
+/// and the tables it joins (as `r.joins` names them, each by a join `Relations::of` reads), no HAVING or DISTINCT; grouped by
+/// plain columns it names each of; each aggregate kept by a column that combines as it does (a sum and a count by a sum, a
+/// min by a min, a max by a max), and each group a column whose type is the table's now.
+fn kept<'r>(r: &'r Rollup, table: &str, lake: &str, types: &HashMap<String, HashMap<String, String>>) -> Option<Kept<'r>> {
     let stmts = crate::parsed::pondra(&r.sql).ok()?;
     let [Statement::Query(q)] = &stmts[..] else { return None };
     let s = plain_select(q)?;
-    let (name, alias) = plain_table(&s.from[0].relation)?;
-    if text::local_in(lake, &text::object(name))? != table || q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || s.having.is_some() || s.distinct.is_some() {
+    let rels = Relations::of(s, lake, types)?;
+    // (the view follows its source and the tables its text joins, and no others: one whose text joins what it doesn't follow is none)
+    let joined: BTreeSet<&String> = rels.0[1..].iter().map(|x| &x.table).collect();
+    let follows: BTreeSet<&String> = r.joins.iter().collect();
+    if rels.0[0].table != table || joined != follows || q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some() || s.having.is_some() || s.distinct.is_some() {
         return None;
     }
-    let quals = qualifiers(name, alias);
-    let col = |e: &Expr| column(e, &quals);
+    let last = rels.0.len() - 1;
+    let col = |e: &Expr| rels.column(e, last);
+    let now = |c: &(usize, String)| types.get(&rels.0[c.0].table)?.get(&c.1).map(String::as_str);
     let by = grouped(&s.group_by, col)?;
     let shown: HashMap<&str, (&str, Option<&str>)> = r.columns.iter().map(|(c, t, m)| (c.as_str(), (t.as_str(), m.as_deref()))).collect();
     let (mut groups, mut aggs) = (HashMap::new(), HashMap::new());
@@ -215,15 +320,15 @@ fn kept<'r>(r: &'r Rollup, table: &str, lake: &str, types: &HashMap<String, Stri
             _ => continue,
         };
         if let Some(c) = col(e) {
-            let name = named.unwrap_or_else(|| c.clone());
-            if by.contains(&c) && shown.get(name.as_str()).is_some_and(|(_, m)| m.is_none()) {
+            let name = named.unwrap_or_else(|| c.1.clone());
+            if by.contains(&c) && shown.get(name.as_str()).is_some_and(|(t, m)| m.is_none() && now(&c) == Some(*t)) {
                 groups.insert(c, name);
             }
         } else if let Expr::Function(f) = e {
             let Some((agg, of)) = call(f, col) else { continue };
-            let name = named.unwrap_or_else(|| df_name(agg, of.as_deref(), &quals[0]));
+            let name = named.unwrap_or_else(|| rels.df_name(agg, of.as_ref()));
             match shown.get(name.as_str()) {
-                Some((t, Some(m))) if agg.kept_by(m) && alike(agg, t, of.as_ref().and_then(|c| types.get(c))) => {
+                Some((t, Some(m))) if agg.kept_by(m) && alike(agg, t, of.as_ref().and_then(|c| now(c))) => {
                     aggs.insert((agg, of), (name, t.to_string()));
                 }
                 _ => {}
@@ -238,27 +343,18 @@ fn kept<'r>(r: &'r Rollup, table: &str, lake: &str, types: &HashMap<String, Stri
         Some(w) => Some(normalized(w, &col)?),
         None => None,
     };
-    Some(Kept { rollup: r, groups, aggs, filter })
+    Some(Kept { rollup: r, rels, groups, aggs, filter })
 }
 
-/// DataFusion's name for an unnamed aggregate of a column of `qualifier` (`sum(o.amount)`, `count(*)`): what the query's
-/// column is called, given to its rewrite as an alias.
-fn df_name(agg: Agg, of: Option<&str>, qualifier: &[String]) -> String {
-    match of {
-        Some(c) => format!("{}({}.{c})", agg.word(), qualifier.join(".")),
-        None => format!("{}(*)", agg.word()),
-    }
-}
-
-/// `e` with each column by its name in the table, unqualified: what a view's WHERE and a query's AND term are compared as.
-/// None where it holds anything but columns, literals and operators (a call, a subquery).
-fn normalized(e: &Expr, col: &dyn Fn(&Expr) -> Option<String>) -> Option<Expr> {
+/// `e` with each column as its relation's place and name, `"place.name"`: what a view's WHERE, a query's AND term and an
+/// ON term are compared as. None where it holds anything but columns, literals and operators (a call, a subquery).
+fn normalized(e: &Expr, col: &dyn Fn(&Expr) -> Option<(usize, String)>) -> Option<Expr> {
     let mut e = e.clone();
     let mut ok = true;
     walk(&mut e, &mut |x: &mut Expr| match x {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => match col(x) {
-            Some(c) => {
-                *x = Expr::Identifier(Ident::with_quote('"', c));
+            Some((p, c)) => {
+                *x = Expr::Identifier(Ident::with_quote('"', format!("{p}.{c}")));
                 Walked::Done
             }
             None => Walked::Refused,
@@ -357,29 +453,33 @@ fn terms(e: &Expr, out: &mut Vec<Expr>) {
 /// None where no view does (and the query runs as written).
 fn rolled(q: &Query, facts: &Facts<'_>) -> Option<Query> {
     let s = plain_select(q)?;
-    let (name, alias) = plain_table(&s.from[0].relation)?;
+    let [from] = &s.from[..] else { return None };
+    let (name, _) = plain_table(&from.relation)?;
     let table = text::local_in(&facts.name, &text::object(name))?;
-    // (a request's own rows of the name, its client's frames or tables, shadow the lake's table: invariant 87)
-    if facts.views.keys().any(|v| text::local_in(&facts.name, v).as_deref() == Some(table.as_str())) {
+    let Rolled { rows, views, types } = facts.rollups.get(&table)?;
+    let rels = Relations::of(s, &facts.name, types)?;
+    // (a request's own rows of a name the query reads, its client's frames or tables, shadow the lake's table: invariant 87)
+    if rels.0.iter().any(|r| facts.views.keys().any(|v| text::local_in(&facts.name, v).as_deref() == Some(r.table.as_str()))) {
         return None;
     }
-    let Rolled { rows, views, types } = facts.rollups.get(&table)?;
-    let quals = qualifiers(name, alias);
-    let col = |e: &Expr| column(e, &quals);
+    let last = rels.0.len() - 1;
+    let col = |e: &Expr| rels.column(e, last);
     let by = grouped(&s.group_by, col)?;
     let mut fits: Vec<(&Kept, Query)> = Vec::new();
     let candidates: Vec<Kept> = views.iter().filter(|r| r.rows.saturating_mul(2) < *rows).filter_map(|r| kept(r, &table, &facts.name, types)).collect();
-    for k in &candidates {
-        if let Some(q) = rewritten(q, s, k, &quals, &by) {
+    for k in candidates.iter().filter(|k| k.rels.same_join(&rels)) {
+        if let Some(q) = rewritten(q, s, k, &rels, &by) {
             fits.push((k, q));
         }
     }
     fits.into_iter().min_by_key(|(k, _)| k.rollup.rows).map(|(_, q)| q)
 }
 
-/// `q` over view `k` in place of its table, or None where `k` can't answer it.
-fn rewritten(q: &Query, s: &ast::Select, k: &Kept, quals: &[Vec<String>], by: &[String]) -> Option<Query> {
-    let col = |e: &Expr| column(e, quals);
+/// `q` over view `k` in place of its table, or None where `k` can't answer it. `rels` is `q`'s FROM, which `k`'s has the
+/// same join as.
+fn rewritten(q: &Query, s: &ast::Select, k: &Kept, rels: &Relations, by: &[(usize, String)]) -> Option<Query> {
+    let last = rels.0.len() - 1;
+    let col = |e: &Expr| rels.column(e, last);
     if by.iter().any(|c| !k.groups.contains_key(c)) {
         return None;
     }
@@ -463,10 +563,10 @@ fn rewritten(q: &Query, s: &ast::Select, k: &Kept, quals: &[Vec<String>], by: &[
             SelectItem::UnnamedExpr(e) => {
                 // (an unnamed item keeps the name DataFusion gave it: a column its own, an aggregate `sum(o.amount)`)
                 let named = match &*e {
-                    Expr::Identifier(_) | Expr::CompoundIdentifier(_) => col(e)?,
+                    Expr::Identifier(_) | Expr::CompoundIdentifier(_) => col(e)?.1,
                     Expr::Function(f) => {
                         let (agg, of) = call(f, col)?;
-                        df_name(agg, of.as_deref(), &quals[0])
+                        rels.df_name(agg, of.as_ref())
                     }
                     _ => return None,
                 };
@@ -510,13 +610,14 @@ fn rewritten(q: &Query, s: &ast::Select, k: &Kept, quals: &[Vec<String>], by: &[
     let TableFactor::Table { name: n, alias: a, .. } = &mut select.from[0].relation else { return None };
     *n = view;
     *a = Some(ast::TableAlias { explicit: true, name: qualifier, columns: vec![], at: None });
+    select.from[0].joins.clear(); // (every column reads the view now: the join is the view's own)
     out.body = Box::new(SetExpr::Select(Box::new(select)));
     Some(out)
 }
 
 /// An aggregate of the query as the view's rows answer it (C3: its type and its value over no rows are the query's), or
 /// None where the view keeps none for it.
-fn rolled_up(f: &Function, agg: Agg, of: Option<String>, k: &Kept, at: &dyn Fn(&str) -> Expr) -> Option<Expr> {
+fn rolled_up(f: &Function, agg: Agg, of: Option<(usize, String)>, k: &Kept, at: &dyn Fn(&str) -> Expr) -> Option<Expr> {
     let kept = |a: Agg| k.aggs.get(&(a, of.clone()));
     let called = |name: &str, args: Vec<Expr>| {
         let mut g = f.clone();
@@ -566,11 +667,11 @@ fn rolled_up(f: &Function, agg: Agg, of: Option<String>, k: &Kept, at: &dyn Fn(&
 /// today (precision + 10, at most the type's most, scale kept). So a column that widened since the view was made (invariant
 /// 75), or one of no known type, is read from the table; a count, and an integer's sum (a 64-bit integer either way), are
 /// read from the view.
-fn alike(agg: Agg, t: &str, now: Option<&String>) -> bool {
+fn alike(agg: Agg, t: &str, now: Option<&str>) -> bool {
     match agg {
-        Agg::Min | Agg::Max => now.is_some_and(|n| n == t),
+        Agg::Min | Agg::Max => now == Some(t),
         Agg::Sum if decimal(t).is_some() => {
-            let Some((p, s)) = now.and_then(|n| decimal(n)) else { return false };
+            let Some((p, s)) = now.and_then(decimal) else { return false };
             let most = if now.is_some_and(|n| n.starts_with("Decimal256")) { 76 } else { 38 };
             decimal(t) == Some(((p + 10).min(most), s))
         }
@@ -592,7 +693,7 @@ mod tests {
     use std::sync::Arc;
 
     fn rollup(view: &str, sql: &str, columns: &[(&str, &str, Option<&str>)], rows: u64) -> Rollup {
-        Rollup { view: view.into(), sql: sql.into(), columns: columns.iter().map(|(c, t, m)| (c.to_string(), t.to_string(), m.map(str::to_string))).collect(), rows }
+        Rollup { view: view.into(), sql: sql.into(), columns: columns.iter().map(|(c, t, m)| (c.to_string(), t.to_string(), m.map(str::to_string))).collect(), rows, joins: vec![] }
     }
 
     /// `orders`'s columns and their types.
@@ -621,7 +722,7 @@ mod tests {
             ],
             100,
         );
-        HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r], types: types() })])
+        HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r], types: HashMap::from([("orders".to_string(), types())]) })])
     }
 
     /// The query as the pass leaves it: its text, or None where it reads its table as written.
@@ -723,7 +824,7 @@ mod tests {
     #[test]
     fn a_float_sum_and_a_decimal_average_read_the_table() {
         let r = rollup("f", "SELECT region, sum(x) AS x, count(x) AS n, sum(amount) AS a, count(amount) AS na FROM orders GROUP BY region", &[("region", "Utf8", None), ("x", "Float64", Some("sum")), ("n", "Int64", Some("sum")), ("a", "Decimal128(22, 2)", Some("sum")), ("na", "Int64", Some("sum"))], 10);
-        let rollups = || HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r.clone()], types: types() })]);
+        let rollups = || HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r.clone()], types: HashMap::from([("orders".to_string(), types())]) })]);
         for sql in ["SELECT region, sum(x) FROM orders GROUP BY region", "SELECT region, avg(x) FROM orders GROUP BY region", "SELECT region, avg(amount) FROM orders GROUP BY region"] {
             assert_eq!(read(sql, rollups()), None, "{sql}");
         }
@@ -737,9 +838,71 @@ mod tests {
         let (sum, min) = ("SELECT region, sum(amount) FROM orders GROUP BY region", "SELECT region, min(amount) FROM orders GROUP BY region");
         assert!(read(sum, daily()).is_some() && read(min, daily()).is_some(), "the premise: Decimal128(12, 2) sums as the view's Decimal128(22, 2)");
         let mut wide = daily();
-        wide.get_mut("orders").unwrap().types.insert("amount".into(), "Decimal128(14, 2)".into());
+        wide.get_mut("orders").unwrap().types.get_mut("orders").unwrap().insert("amount".into(), "Decimal128(14, 2)".into());
         assert_eq!(read(sum, wide.clone()), None);
         assert_eq!(read(min, wide.clone()), None);
         assert!(read("SELECT region, count(amount) FROM orders GROUP BY region", wide).is_some());
+    }
+
+    /// `customers`'s columns and their types.
+    fn customers() -> HashMap<String, String> {
+        [("id", "Int64"), ("region", "Utf8"), ("tier", "Utf8"), ("credit", "Decimal128(12, 2)")].into_iter().map(|(c, t)| (c.to_string(), t.to_string())).collect()
+    }
+
+    /// `orders` (1,000 rows) with a view of it joined by `from` (the join and its ON) to `customers`, grouped by the day and
+    /// the customer's region, with sums (one of the customer's credit) and a count; `joins` is what it follows.
+    fn joined(from: &str, joins: &[&str]) -> HashMap<String, Rolled> {
+        let sql = format!("SELECT o.day, c.region, sum(o.amount) AS amount, count(*) AS n, sum(c.credit) AS credit FROM orders o {from} GROUP BY o.day, c.region");
+        let columns = [("day", "Date32", None), ("region", "Utf8", None), ("amount", "Decimal128(22, 2)", Some("sum")), ("n", "Int64", Some("count")), ("credit", "Decimal128(22, 2)", Some("sum"))];
+        let r = Rollup { joins: joins.iter().map(|j| j.to_string()).collect(), ..rollup("sales_by_region", &sql, &columns, 50) };
+        HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r], types: HashMap::from([("orders".to_string(), types()), ("customers".to_string(), customers())]) })])
+    }
+
+    /// A query over the same join reads the view: its ON's sides and aliases as the query writes them, its ON terms in
+    /// another order, a sum of the joined table's decimal and a WHERE term on its group.
+    #[test]
+    fn a_query_over_the_same_join_reads_the_view() {
+        let left = "LEFT JOIN customers c ON o.customer = c.id";
+        let got = read("SELECT c.region, sum(x.amount) FROM orders AS x LEFT JOIN customers AS c ON c.id = x.customer GROUP BY c.region", joined(left, &["customers"]));
+        assert!(got.as_deref().is_some_and(|t| t.contains("\"sales_by_region\"") && t.contains("sum(x.amount)")), "{got:?}");
+        let inner = "INNER JOIN customers c ON c.tier = 'gold' AND o.customer = c.id";
+        let got = read("SELECT c.region, sum(o.amount) FROM orders o INNER JOIN customers c ON o.customer = c.id AND c.tier = 'gold' GROUP BY c.region", joined(inner, &["customers"]));
+        assert!(got.as_deref().is_some_and(|t| t.contains("sales_by_region")), "{got:?}");
+        let got = read("SELECT c.region, sum(c.credit) FROM orders o LEFT JOIN customers c ON o.customer = c.id GROUP BY c.region", joined(left, &["customers"]));
+        assert!(got.as_deref().is_some_and(|t| t.contains("CAST(sum(") && t.contains("credit")), "{got:?}");
+        let got = read("SELECT c.region, sum(o.amount) FROM orders o LEFT JOIN customers c ON o.customer = c.id WHERE c.region <> 'x' GROUP BY c.region", joined(left, &["customers"]));
+        assert!(got.as_deref().is_some_and(|t| t.contains("<> 'x'")), "{got:?}");
+        // (relation 1 with no alias: called by its name)
+        let got = read("SELECT customers.region, sum(o.amount) FROM orders o LEFT JOIN customers ON o.customer = customers.id GROUP BY customers.region", joined(left, &["customers"]));
+        assert!(got.is_some_and(|t| t.contains("sales_by_region")));
+    }
+
+    /// A query over another join reads the table: another ON, another kind, one more join, the query over orders alone, a
+    /// bare name both tables have, RIGHT, FULL, USING, CROSS and NATURAL joins; and a view whose text joins what its `joins`
+    /// doesn't name, or whose `facts.views` shadow customers.
+    #[test]
+    fn a_join_that_differs_reads_the_table() {
+        let left = "LEFT JOIN customers c ON o.customer = c.id";
+        let q = |join: &str| format!("SELECT c.region, sum(o.amount) FROM orders o {join} GROUP BY c.region");
+        let sqls = [
+            q("LEFT JOIN customers c ON o.region = c.region"),
+            q("INNER JOIN customers c ON o.customer = c.id"),
+            q("JOIN customers c ON o.customer = c.id"),
+            q("LEFT JOIN customers c ON o.customer = c.id LEFT JOIN customers c2 ON c2.id = o.customer"),
+            "SELECT o.day, sum(o.amount) FROM orders o GROUP BY o.day".to_string(),
+            "SELECT region, sum(o.amount) FROM orders o LEFT JOIN customers c ON o.customer = c.id GROUP BY region".to_string(),
+            q("RIGHT JOIN customers c ON o.customer = c.id"),
+            q("FULL JOIN customers c ON o.customer = c.id"),
+            q("LEFT JOIN customers c USING (id)"),
+            q("CROSS JOIN customers c"),
+            q("NATURAL LEFT JOIN customers c"),
+        ];
+        for sql in &sqls {
+            assert_eq!(read(sql, joined(left, &["customers"])), None, "{sql}");
+        }
+        let sql = q(left);
+        assert!(read(&sql, joined(left, &["customers"])).is_some(), "the premise: the same join is read from its view");
+        assert_eq!(read(&sql, joined(left, &[])), None, "a view whose text joins what it doesn't follow");
+        assert_eq!(read_with(&sql, joined(left, &["customers"]), HashMap::from([("customers".to_string(), "SELECT 1 AS id, 'x' AS region".to_string())])), None);
     }
 }
