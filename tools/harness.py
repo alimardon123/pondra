@@ -31087,7 +31087,7 @@ def rollups():
             "averages by region": "SELECT region, avg(qty) AS a, avg(price) AS ap, sum(qty) AS s, count(qty) AS c, count(*) AS n FROM u GROUP BY region ORDER BY region",
             "whole": "SELECT avg(qty), avg(price), sum(qty), count(qty), approx_distinct(who) FROM u",
             "distinct counts by region": "SELECT region, approx_distinct(who) AS d FROM u GROUP BY region ORDER BY region",
-            "a sketch's estimate": "SELECT region, hll_estimate(hll_accumulate(who)) AS d FROM u GROUP BY region ORDER BY region",
+            "sketches": "SELECT region, hll_accumulate(who) AS s FROM u GROUP BY region ORDER BY region",
         }
         FILTERED = "SELECT region, avg(qty) FILTER (WHERE id > 5) AS a FROM u GROUP BY region ORDER BY region"
 

@@ -2275,7 +2275,8 @@ mod tests {
     /// count from it. A sketch can't be taken back, so an UPDATE, DELETE or MERGE works the groups it touches out again. Sketches
     /// union exactly, in any order or split, so after each change and tiering round the view equals its query to the last
     /// digit, past the sparse form's 256 values too, and so do a view keeping hll_accumulate itself and a view of that one
-    /// combining its sketches by fewer keys (kept by key; an hll_accumulate of the sketches runs whole).
+    /// combining its sketches by fewer keys (kept by key; an hll_accumulate of the sketches runs whole). While a node knows
+    /// only the format before `format::SKETCHES`, such a view is made as before, and CREATE says so.
     #[tokio::test]
     async fn a_view_keeps_a_distinct_counts_sketch() {
         crate::auth::as_node(async {
@@ -2299,6 +2300,17 @@ mod tests {
             };
             run("CREATE TABLE d (id BIGINT, k VARCHAR, g BIGINT, v VARCHAR)".into()).await.unwrap();
             let counts = "SELECT k, g, approx_distinct(v) AS n, approx_distinct(v) FILTER (WHERE id > 2) AS f, count(*) AS c FROM d GROUP BY k, g";
+            // (while a node knows only the format before SKETCHES, the view is made as before, its query run again, and CREATE says
+            // so; the lake stays where that node reads it)
+            crate::format::as_if_a_node_knew(&lake, crate::format::SKETCHES - 1);
+            let (made, heard) = crate::routines::with_notices(run(format!("CREATE MATERIALIZED VIEW dv AS {counts}"))).await;
+            made.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(heard.iter().any(|n| n.text.contains(&format!("format {}", crate::format::SKETCHES))), "{heard:?}");
+            let v: crate::views::View = lake.cat.get(&crate::views::view_key("dv")).await.unwrap().unwrap();
+            assert!(v.rerun.is_some(), "dv runs its query again");
+            assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::SKETCHES, "the lake stays where that node reads it");
+            run("DROP MATERIALIZED VIEW dv".into()).await.unwrap();
+            crate::format::as_if_a_node_knew(&lake, crate::format::SKETCHES);
             run(format!("CREATE MATERIALIZED VIEW dv AS {counts}")).await.unwrap();
             run("CREATE MATERIALIZED VIEW ds AS SELECT k, g, hll_accumulate(v) AS s FROM d GROUP BY k, g".into()).await.unwrap();
             // (a view of the sketches combines them by fewer keys as its rows come; an hll_accumulate of them would count the
@@ -2310,6 +2322,7 @@ mod tests {
             run("DROP MATERIALIZED VIEW bad".into()).await.unwrap();
             let dv = lake.cat.meta(&crate::store::table_key("dv")).await.unwrap().unwrap();
             assert!(dv.merge.values().any(|m| m == "hll_combine") && !crate::views::subtracts(&dv), "{:?}", dv.merge);
+            assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::SKETCHES, "every node knows it: sketches kept");
             let by = |keys: &str| format!("SELECT {keys}, approx_distinct(v) AS n FROM d GROUP BY {keys} ORDER BY {keys}");
             for sql in ["INSERT INTO d VALUES (1, 'a', 1, 'x'), (2, 'a', 2, 'y'), (3, 'b', 1, 'x'), (4, 'a', 1, 'z'), (5, NULL, 1, 'w')",
                 "INSERT INTO d SELECT 100 + i, 'a', 1, CAST(i % 700 AS VARCHAR) FROM generate_series(1, 1000) AS s(i)", "tier",

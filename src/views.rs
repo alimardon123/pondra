@@ -1181,9 +1181,17 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     // key when it can be (`median`, …), else whole (`ORDER BY … LIMIT`, a window, `now()`, …).
     let plain = emit.is_none() && keep.is_none() && history.is_none() && expect.is_empty();
     let rerun = |rule: Rule, why: Option<String>, how: Vec<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, rule, why.unwrap_or_default(), how, lag_secs, moves.clone(), from.clone(), query_written.clone(), newest.clone(), versions.clone(), defined.clone(), scope); // (`way` says why whenever it runs the query again)
+    // (a view that keeps a distinct count's sketch needs every node to know format::SKETCHES: one from before can't plan
+    // hll_*. Until then it is made as before, its query run again, and CREATE says so; as JOINED_KEYS, 12-13 audit L11)
+    let unsketched = crate::rules_of_change::ChangeRules::get().sketched(&plan)
+        && !crate::format::reached(lake, crate::format::SKETCHES).await.map_err(|e| coded("0A000", format!("{e:#}")))?;
+    if unsketched {
+        crate::routines::heard(crate::answer::Notice::notice(format!("{name} keeps a distinct count's sketch (approx_distinct, hll_accumulate, hll_combine) once every node runs a release that knows the lake's format {}; until then its query runs again as changes come. Make it again then to keep its sketches", crate::format::SKETCHES)));
+    }
     // A GROUP BY whose answers need a last step (avg, HAVING, …): its table keeps the partial
     // query's rows, and reads finish them (`finish.rs`).
     let kept = async {
+        ensure!(!unsketched, "{name} keeps sketches once every node knows the lake's format {}", crate::format::SKETCHES);
         let (sql, planned, plan, finish) = match finished(lake, &ctx, sql, &plan, scope).await? {
             Some((partial_sql, partial_plan, f, ordered)) => {
                 ensure!(!partial, "{source} is a GROUP BY view, whose table keeps partial rows: a view of it adds up its sums and counts (a rollup), or make {name} from {source}'s own source");

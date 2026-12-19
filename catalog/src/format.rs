@@ -82,7 +82,9 @@ use std::time::Duration;
 /// files another engine's (`RELEASED`).
 /// 32: each catalog entry's lasting id (`store::OBJECT_ID`), minted new only from it, which a node from before drops when it
 /// writes the entry again, so the next write would mint another and split its history and lineage (`OBJECT_IDS`).
-pub const FORMAT: u32 = 32;
+/// 33: a materialized view that keeps a distinct count's sketch (S2-3: `hll_accumulate`, merged by `hll_combine`), which a node
+/// from before can't plan, and refuses at each change (`SKETCHES`).
+pub const FORMAT: u32 = 33;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -237,6 +239,13 @@ pub const RELEASED: u32 = 31;
 /// to it by itself once every node knows it (`by_itself`). (Main's FORMAT + 1 when it rides: renumbered with FORMAT and
 /// tools/upgrade_check.py if main moved first.)
 pub const OBJECT_IDS: u32 = 32;
+
+/// The format whose materialized views keep a distinct count's sketch (S2-3: `approx_distinct` kept as `hll_accumulate`, merged
+/// by `hll_combine` and read by `hll_estimate`; a view of `hll_accumulate` or `hll_combine` itself), which a node from before
+/// can't plan: it refuses each change such a view reads. A lake moves to it only as such a view is made, once every node knows
+/// it (`views::made_body`, `reached`); below it the view is made as before, its query run again. (Main's FORMAT + 1 when it
+/// rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
+pub const SKETCHES: u32 = 33;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

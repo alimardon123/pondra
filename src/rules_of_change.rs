@@ -128,6 +128,17 @@ impl ChangeRules {
     /// Aggregate `name`'s entry (by any of its names, in lower case), if it adds up.
     pub fn aggregate(&self, name: &str) -> Option<&'static AggregateRule> { self.aggregates.iter().copied().find(|a| a.names.contains(&name)) }
 
+    /// Whether `plan` aggregates into a distinct count's sketch (`Partial::Sketch`, or one merged by `hll_combine`): a view of
+    /// it keeps sketches, which a node needs `format::SKETCHES` to plan.
+    pub fn sketched(&self, plan: &LogicalPlan) -> bool {
+        use datafusion::common::tree_node::TreeNode;
+        let sketch = |e: &Expr| {
+            e.exists(|x| Ok(matches!(x, Expr::AggregateFunction(f) if self.aggregate(f.func.name()).is_some_and(|a| matches!(a.kept, Partial::Sketch { .. } | Partial::Merged("hll_combine"))))))
+                .unwrap_or(false)
+        };
+        plan.exists(|p| Ok(matches!(p, LogicalPlan::Aggregate(a) if a.aggr_expr.iter().any(sketch)))).unwrap_or(false)
+    }
+
     /// The aggregates a view keeps as rows arrive, by their first names, as a message lists them: "count, sum, … and bool_or".
     pub fn kept(&self) -> String { self.listed(|k| k != Partial::State) }
     /// Those a whole-table rule's running total keeps (`Partial::totals`), as a message lists them.
