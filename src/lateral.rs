@@ -476,7 +476,7 @@ fn over_outer(f: &ast::TableFactor, here: &[String], enclosing: &[Vec<String>], 
     let Some(Statement::Query(subquery)) = Parser::parse_sql(&GenericDialect {}, &body)?.pop() else { return Ok(None) };
     let matched = cols.iter().enumerate().map(|(j, (_, c))| Parser::new(&GenericDialect {}).try_with_sql(&format!("{k}.{} = {q}.{c}", hid(j)))?.parse_expr()).collect::<Result<Vec<_>, _>>()?;
     let alias = ast::TableAlias { explicit: true, name: k, columns: vec![], at: None };
-    Ok(Some((ast::TableFactor::Derived { lateral: false, subquery, alias: Some(alias) }, matched)))
+    Ok(Some((ast::TableFactor::Derived { lateral: false, subquery, alias: Some(alias), sample: None }, matched)))
 }
 
 /// Whether an argument gives NULL whenever a column it reads is NULL (a qualified column, a literal, and signs,
