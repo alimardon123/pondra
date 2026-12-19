@@ -30903,8 +30903,8 @@ def rollups():
     def values(rs):
         return ", ".join(f"({i}, '{r}', DATE '{d}', {q}, {p}, {b})" for i, r, d, q, p, b in rs)
 
-    def connect(off):
-        c = psycopg.connect(host="127.0.0.1", port=pg_port, user="pondra", dbname="pondra", connect_timeout=10, autocommit=True)
+    def connect(off, user="pondra", password=None):
+        c = psycopg.connect(host="127.0.0.1", port=pg_port, user=user, password=password, dbname="pondra", connect_timeout=10, autocommit=True)
         if off:
             c.execute("SET rollups = off")
         return c
@@ -31073,13 +31073,111 @@ def rollups():
             info["by_day over the new t"] = view()
             checks["a new t made after the old one's DROP (by_day's UNDROP tried too): every query answers alike, from t itself"] = \
                 alike("a new t", rolled=False)
+        # S2-2: a view that joins. orders has rows that match no customer (a NULL region group). A view of a LEFT JOIN and one of
+        # an INNER JOIN; a query over the same join reads its view, and answers as with `SET rollups = off`.
+        REGION_OF = lambda i: REGIONS[i % 4]
+        for s in ["CREATE TABLE customers (id BIGINT, region VARCHAR, tier VARCHAR, credit DECIMAL(10, 2))",
+                  "CREATE TABLE orders (id BIGINT, customer_id BIGINT, day DATE, qty BIGINT, amount DECIMAL(10, 2))",
+                  "CREATE TABLE staged (id BIGINT, region VARCHAR, tier VARCHAR, credit DECIMAL(10, 2))",
+                  "CREATE TABLE customers2 (id BIGINT, region VARCHAR, tier VARCHAR, credit DECIMAL(10, 2))",
+                  "INSERT INTO customers VALUES " + ", ".join(f"({i}, '{REGION_OF(i)}', '{'gold' if i % 2 == 0 else 'basic'}', {i}.50)" for i in range(1, 21)),
+                  "INSERT INTO customers2 VALUES " + ", ".join(f"({i}, 'far', 'basic', {i}.25)" for i in range(1, 21)),
+                  "INSERT INTO orders VALUES " + ", ".join(f"({i}, {i % 25}, DATE '2026-12-{1 + i % 10:02d}', {1 + i % 7}, {(i % 13) + 0.25:.2f})" for i in range(300)),
+                  "INSERT INTO staged VALUES (5, 'south', 'basic', 1.00), (27, 'east', 'gold', 2.00)",
+                  "CREATE MATERIALIZED VIEW by_region AS SELECT o.day, c.region, sum(o.amount) AS amount, count(*) AS n, sum(o.qty) AS qty, "
+                  "count(o.qty) AS nq, sum(c.credit) AS credit FROM orders o LEFT JOIN customers c ON o.customer_id = c.id GROUP BY o.day, c.region",
+                  "CREATE MATERIALIZED VIEW gold_by_day AS SELECT o.day, c.region, sum(o.amount) AS amount, count(*) AS n FROM orders o "
+                  "INNER JOIN customers c ON c.tier = 'gold' AND o.customer_id = c.id GROUP BY o.day, c.region"]:
+            on.execute(s)
+        JOINED = {
+            "left by region": ("by_region", "SELECT c.region, sum(o.amount) AS a, count(*) AS n FROM orders AS o LEFT JOIN customers AS c "
+                                             "ON c.id = o.customer_id GROUP BY c.region ORDER BY c.region"),
+            "left by day": ("by_region", "SELECT o.day, c.region, sum(c.credit) AS s, count(*) AS n FROM orders o LEFT JOIN customers c "
+                                         "ON o.customer_id = c.id WHERE o.day >= DATE '2026-12-03' GROUP BY o.day, c.region ORDER BY o.day, c.region"),
+            "inner gold": ("gold_by_day", "SELECT c.region, sum(o.amount) AS a, count(*) AS n FROM orders o INNER JOIN customers c "
+                                          "ON c.tier = 'gold' AND o.customer_id = c.id GROUP BY c.region ORDER BY c.region"),
+        }
+
+        def joined_alike(after, rolled=True):
+            """Every joined query answers alike in both sessions (rows, names, types); with `rolled` True the on session's
+            EXPLAIN of each names its view (waiting for the rows to reach the files), False it names none, None it isn't asked.
+            The off session's never names one. A difference is kept in info."""
+            if rolled:
+                until(lambda: all(view in explained(on, q) for view, q in JOINED.values()), True, 60)
+            plans = info.setdefault("joined explain", {})[after] = {name: explained(on, q) for name, (view, q) in JOINED.items()}
+            same = True
+            for name, (view, q) in JOINED.items():
+                a, b = answer(on, q), answer(off, q)
+                if a != b or a[0] == "error" or (rolled is not None and (view in plans[name]) != rolled) or view in explained(off, q):
+                    info["differ"][f"{after}: {name}"] = {"on": a, "off": b, "explain": plans[name][:300]}
+                    same = False
+            return same
+
+        checks["a LEFT JOIN view and an INNER JOIN view of orders and customers: every joined query answers alike, EXPLAIN naming its view"] = joined_alike("joins built")
+        jchanges = [
+            ("an INSERT into orders (a customer that is missing, one that is not)", ["INSERT INTO orders VALUES (1000, 25, DATE '2026-12-02', 3, 2.50), (1001, 3, DATE '2026-12-04', 2, 7.25)"]),
+            ("an UPDATE of an amount and of a customer_id", ["UPDATE orders SET amount = amount + 1 WHERE id % 7 = 0", "UPDATE orders SET customer_id = 22 WHERE id % 13 = 0"]),
+            ("a DELETE from orders", ["DELETE FROM orders WHERE id % 11 = 0"]),
+            ("an INSERT of the missing customer 25", ["INSERT INTO customers VALUES (25, 'north', 'gold', 9.75)"]),
+            ("an UPDATE of a customer's region, and of a customer's id", ["UPDATE customers SET region = 'west' WHERE id = 2", "UPDATE customers SET id = 26 WHERE id = 24"]),
+            ("a DELETE of a customer", ["DELETE FROM customers WHERE id = 5"]),
+            ("a MERGE into customers (one matched, one new)", ["MERGE INTO customers USING staged s ON customers.id = s.id "
+                                                             "WHEN MATCHED THEN UPDATE SET region = s.region WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.region, s.tier, s.credit)"]),
+        ]
+        for what, statements in jchanges:
+            for s in statements:
+                on.execute(s)
+            checks[f"after {what}: every joined query answers alike"] = joined_alike(what)
+        on.execute("TRUNCATE customers")
+        checks["after a TRUNCATE of customers: every joined query answers alike (the LEFT JOIN's groups have no region)"] = joined_alike("truncate")
+        on.execute("INSERT INTO customers VALUES " + ", ".join(f"({i}, '{REGION_OF(i)}', 'gold', {i}.50)" for i in range(1, 26)))
+        checks["...and after the customers are back: every joined query answers alike"] = joined_alike("customers back")
+        # (a table a view keeps rows of can't be swapped or dropped while the view reads it: 2BP01, L1 12-19)
+        swap = info["joined swap"] = tried("ALTER TABLE customers SWAP WITH customers2")
+        checks["ALTER TABLE customers SWAP WITH customers2 is refused while the views read customers (2BP01), and every joined query answers alike after"] = \
+            swap is not None and swap[0] == "2BP01" and joined_alike("joined swap")
+        drop = info["joined drop"] = tried("DROP TABLE customers")
+        checks["DROP TABLE customers is refused while the views read it (2BP01), and every joined query answers alike after"] = \
+            drop is not None and drop[0] == "2BP01" and joined_alike("joined drop")
+        # (not taken: a TEMP customers, customers written in a transaction still open, an asker with a row grant on customers)
+        tmpc = connect(False)
+        tmpc.execute("CREATE TEMP TABLE customers (id BIGINT, region VARCHAR, tier VARCHAR, credit DECIMAL(10, 2))")
+        tmpc.execute("INSERT INTO customers VALUES (1, 'temp', 'gold', 1.00)")
+        checks["a session's TEMP TABLE customers is read in the lake's place: no joined query names its view"] = \
+            all(view not in explained(tmpc, q) for view, q in JOINED.values())
+        tmpc.close()
+        txc = connect(False)
+        txc.execute("BEGIN")
+        txc.execute("INSERT INTO customers VALUES (28, 'east', 'gold', 3.00)")
+        checks["customers written in a transaction still open: no joined query names its view"] = \
+            all(view not in explained(txc, q) for view, q in JOINED.values())
+        txc.execute("ROLLBACK")
+        txc.close()
+        on.execute("CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER")  # (then everyone signs in)
+        on.close()
+        off.close()
+        on, off = connect(False, "boss", "boss-password-1"), connect(True, "boss", "boss-password-1")
+        on.execute("CREATE USER ann PASSWORD 'ann-password-1'")
+        for s in ["GRANT SELECT ON orders TO ann", "GRANT SELECT ON customers TO ann WHERE tier = 'gold'", "GRANT SELECT ON by_region TO ann",
+                  "GRANT SELECT ON gold_by_day TO ann"]:
+            on.execute(s)
+        try:
+            ann = psycopg.connect(host="127.0.0.1", port=pg_port, user="ann", password="ann-password-1", dbname="pondra", connect_timeout=10, autocommit=True)
+        except psycopg.Error as e:
+            ann = None
+            info["ann"] = str(e)[:300]
+        checks["an asker whose grant on customers is a row filter names no view, and answers its own rows"] = ann is not None and \
+            all(view not in explained(ann, q) for view, q in JOINED.values()) and answer(ann, JOINED["left by region"][1])[0] != "error"
+        if ann is not None:
+            ann.close()
+        checks["...and the same queries from a signed-in superuser read their views and answer alike: rows, names and types"] = joined_alike("after the asker")
         on.close()
         off.close()
     except Exception as e:
         info["exceptions"].append(f"{type(e).__name__}: {e}"[:500])
     finally:
         node.stop()
-    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 23
+    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 39
     print(json.dumps({"rollups": checks, "ok": ok, "info": info}, indent=1, default=str))
     return ok
 
@@ -41224,7 +41322,7 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
         "compacting": 34, "behind": 31, "copies": 31, "finals": 31, "users": 29, "pace": 26, "found": 24, "writes": 24,
         "begin": 22, "flows": 21, "tails": 21, "fence": 20, "load": 20, "objects": 20, "history": 18, "live": 17,
         "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 12,
-        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 14, "publishing": 12, "columns": 11, "followers": 11,
+        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 30, "publishing": 12, "columns": 11, "followers": 11,
         "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 9, "outside": 9,
         "temps": 9, "bykey": 8, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 7, "sequences": 7,
         "sso_flow": 7, "sso_pg": 7, "windows": 7, "dialects": 6, "find": 6, "recursive": 6, "unique_doors": 6,
