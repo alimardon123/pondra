@@ -632,7 +632,7 @@ pub fn head(sql: &str) -> Head {
     let n = word.bytes().take_while(u8::is_ascii_alphabetic).count();
     let mut h = Head::default();
     if n <= h.bytes.len() {
-        for (to, b) in h.bytes.iter_mut().zip(word.bytes()) {
+        for (to, b) in h.bytes.iter_mut().zip(word.bytes().take(n)) {
             *to = b.to_ascii_lowercase();
         }
         h.len = n as u8;
@@ -1487,6 +1487,7 @@ mod tests {
         assert_eq!(head(&"a".repeat(40)), "");
         assert_eq!(head("  /* c */ SELECT 1").to_string(), "select");
         assert!(head("SHOW x") == *"show");
+        assert_eq!(head("SELECT 1"), head("select 2"), "one word, whatever follows it");
     }
 
     /// A text's shape takes each string literal's content out, its prefix and its quotes kept, and leaves the rest as it is
