@@ -146,7 +146,11 @@ impl Host {
     #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
     pub fn program(idle_exit: Duration) -> (Host, Told) {
         let (mut host, told) = Host::new();
-        host.program = Some(Program { exe: std::env::current_exe().ok().and_then(|p| Exe::of(&p)), idle_exit });
+        let exe = std::env::current_exe().ok().and_then(|p| Exe::of(&p));
+        if exe.is_none() {
+            eprintln!("the program can't read its own file: its node restarts in place, so after an upgrade start it again");
+        }
+        host.program = Some(Program { exe, idle_exit });
         (host, told)
     }
 
