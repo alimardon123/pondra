@@ -30868,6 +30868,167 @@ def listings():
     print(json.dumps({"listings": checks, "ok": ok, **({} if ok else {"info": info})}, indent=1, default=str))
     return ok
 
+def rollups():
+    """Rollups (S2-1): a query that aggregates a table reads an inline GROUP BY view of it in its place, and answers as the
+    table does. Over Postgres, one session with rollups on (the default) and one with `SET rollups = off` ask the same
+    queries after each way the table's rows change (L1's C5: INSERT, UPDATE, DELETE, MERGE, a DELETE that drops whole
+    files, COPY, the Kafka door, TRUNCATE, ALTER TABLE ... SWAP WITH, DROP and UNDROP): the same rows, column names and
+    types (C3: a count over no rows is 0, a sum NULL; a decimal sum keeps its type). EXPLAIN in the on session names the
+    view; in the off session it doesn't."""
+    import psycopg
+    import confluent_kafka as ck
+    lake = new_lake()
+    pg_port, kport = A.port + 10, A.port + 1
+    node = Node(lake, A.port, pg=f"127.0.0.1:{pg_port}", kafka=f"127.0.0.1:{kport}").start()
+    checks, info = {}, {"exceptions": [], "differ": {}, "explain": {}}
+    QUERIES = {
+        "by region": "SELECT region, sum(qty) AS q, count(*) AS n, min(qty) AS lo, max(qty) AS hi FROM t GROUP BY region ORDER BY region",
+        "whole": "SELECT sum(price), count(*), avg(qty) FROM t",
+        "none match": "SELECT count(*), sum(qty), sum(price) FROM t WHERE region = 'nowhere'",
+        "east by day": "SELECT day, sum(price) AS p, count(*) AS n FROM t WHERE region = 'east' GROUP BY day ORDER BY day",
+    }
+    REGIONS = ["east", "west", "north", "south"]
+
+    def rows(start, n, batch):
+        return [(i, REGIONS[i % 4], f"2026-12-{1 + i % 10:02d}", 1 + i % 7, f"{(i % 13) + 0.25:.2f}", batch) for i in range(start, start + n)]
+
+    def values(rs):
+        return ", ".join(f"({i}, '{r}', DATE '{d}', {q}, {p}, {b})" for i, r, d, q, p, b in rs)
+
+    def connect(off):
+        c = psycopg.connect(host="127.0.0.1", port=pg_port, user="pondra", dbname="pondra", connect_timeout=10, autocommit=True)
+        if off:
+            c.execute("SET rollups = off")
+        return c
+
+    def answer(c, q):
+        try:
+            cur = c.execute(q)
+            return [(d.name, d.type_code, d.precision, d.scale) for d in cur.description], [tuple(str(v) for v in r) for r in cur.fetchall()]
+        except psycopg.Error as e:
+            return ("error", e.sqlstate, str(e)[:300])
+
+    def explained(c, q):
+        try:
+            return " ".join(str(r[-1]) for r in c.execute(f"EXPLAIN {q}").fetchall())
+        except psycopg.Error as e:
+            return f"error {e.sqlstate}: {e}"[:300]
+
+    def tried(s):
+        """None once `s` is done, else its refusal (SQLSTATE, words)."""
+        try:
+            on.execute(s)
+            return None
+        except psycopg.Error as e:
+            return (e.sqlstate, str(e)[:300])
+
+    def alike(after, rolled=True):
+        """Every query answers the same in both sessions (rows, names, types), and the on session's EXPLAIN of each names
+        by_day where `rolled` (waiting for the table's rows to reach its files, which a rewrite counts) and never where not:
+        so no check passes by comparing two answers of the table. A difference is kept in info, each EXPLAIN too."""
+        if rolled:
+            until(lambda: all("by_day" in explained(on, q) for q in QUERIES.values()), True, 60)
+        plans = info["explain"][after] = {name: explained(on, q) for name, q in QUERIES.items()}
+        same = True
+        for name, q in QUERIES.items():
+            a, b = answer(on, q), answer(off, q)
+            if a != b or a[0] == "error" or ("by_day" in plans[name]) != rolled:
+                info["differ"][f"{after}: {name}"] = {"on": a, "off": b, "explain": plans[name][:300]}
+                same = False
+        return same
+
+    try:
+        on, off = connect(False), connect(True)
+        for s in ["CREATE TABLE t (id BIGINT, region VARCHAR, day DATE, qty BIGINT, price DECIMAL(10, 2), batch BIGINT)",
+                  f"INSERT INTO t VALUES {values(rows(0, 300, 1))}",
+                  f"INSERT INTO t VALUES {values(rows(300, 300, 2))}",
+                  "CREATE MATERIALIZED VIEW by_day AS SELECT region, day, sum(qty) AS q, count(*) AS n, sum(price) AS p, "
+                  "min(qty) AS lo, max(qty) AS hi, count(qty) AS nq FROM t GROUP BY region, day",
+                  "CREATE TABLE t2 (id BIGINT, region VARCHAR, day DATE, qty BIGINT, price DECIMAL(10, 2), batch BIGINT)",
+                  f"INSERT INTO t2 VALUES {values(rows(1000, 120, 9))}"]:
+            on.execute(s)
+        q = QUERIES["by region"]
+        seen = until(lambda: "by_day" in explained(on, q), True, 60)
+        info["explain_on"], info["explain_off"] = explained(on, q), explained(off, q)
+        checks["EXPLAIN of a GROUP BY over t names the view by_day with rollups on, and not with them off"] = \
+            "by_day" in info["explain_on"] and "by_day" not in info["explain_off"]
+        checks["...and so do a query with no GROUP BY (an average by its sum and count) and an empty WHERE match"] = \
+            "by_day" in explained(on, QUERIES["whole"]) and "by_day" in explained(on, QUERIES["none match"])
+        checks["600 rows in two INSERTs: every query answers alike, rows, names and types"] = alike("insert")
+        # (a session's temporary table or view named t shadows the lake's t, so by_day never answers for it)
+        tmp, tv = connect(False), connect(False)
+        tmp.execute("CREATE TEMP TABLE t (id BIGINT, region VARCHAR, day DATE, qty BIGINT, price DECIMAL(10, 2), batch BIGINT)")
+        tmp.execute("INSERT INTO t VALUES (1, 'temp', DATE '2026-12-01', 5, 1.00, 0), (2, 'temp', DATE '2026-12-02', 7, 2.00, 0)")
+        tv.execute("CREATE TEMP VIEW t AS SELECT CAST(1 AS BIGINT) AS id, 'view' AS region, DATE '2026-12-01' AS day, CAST(3 AS BIGINT) AS qty, "
+                   "CAST(1.50 AS DECIMAL(10, 2)) AS price, CAST(0 AS BIGINT) AS batch")
+        info["temp"] = {"table": answer(tmp, q), "view": answer(tv, q), "explain table": explained(tmp, q)[:300], "explain view": explained(tv, q)[:300]}
+        checks["a session's TEMP TABLE t and TEMP VIEW t are read in the lake's t's place, never by_day"] = \
+            info["temp"]["table"][1:] == ([("temp", "12", "2", "5", "7")],) and info["temp"]["view"][1:] == ([("view", "3", "1", "3", "3")],) \
+            and "by_day" not in info["temp"]["explain table"] + info["temp"]["explain view"]
+        tmp.close()
+        tv.close()
+        changes = [
+            ("an INSERT", [f"INSERT INTO t VALUES {values(rows(600, 40, 3))}"]),
+            ("an UPDATE of qty, and one that moves rows to another group", ["UPDATE t SET qty = qty + 5 WHERE id % 9 = 0",
+                                                                            "UPDATE t SET region = 'west' WHERE id % 11 = 0"]),
+            ("a DELETE of some rows", ["DELETE FROM t WHERE id % 17 = 0"]),
+            ("a MERGE that updates, deletes and inserts",
+             ["MERGE INTO t USING (SELECT * FROM t2 WHERE id < 1040) s ON t.id = s.id - 1000 "
+              "WHEN MATCHED AND s.id % 2 = 0 THEN UPDATE SET qty = s.qty WHEN MATCHED THEN DELETE "
+              "WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.region, s.day, s.qty, s.price, s.batch)"]),
+            ("a DELETE of a whole INSERT's files", ["DELETE FROM t WHERE batch = 2"]),
+        ]
+        for what, statements in changes:
+            for s in statements:
+                on.execute(s)
+            checks[f"after {what}: every query answers alike"] = alike(what)
+        # COPY from the client (psql's \copy)
+        with on.cursor().copy("COPY t FROM STDIN WITH (FORMAT csv, HEADER true)") as cp:
+            cp.write("id,region,day,qty,price,batch\n" + "".join(f"{i},{r},{d},{q},{p},{b}\n" for i, r, d, q, p, b in rows(700, 50, 4)))
+        checks["after a COPY: every query answers alike"] = alike("copy")
+        # the Kafka door, topic t
+        p = ck.Producer({"bootstrap.servers": f"127.0.0.1:{kport}", "log_level": 0})
+        for i, r, d, qty, price, b in rows(800, 60, 5):
+            p.produce("t", value=json.dumps({"id": i, "region": r, "day": d, "qty": qty, "price": price, "batch": b}))
+        checks["the Kafka door takes 60 rows for t"] = p.flush(30) == 0
+        count = lambda: int(answer(off, "SELECT count(*) FROM t WHERE batch = 5")[1][0][0])
+        checks["...all 60 land, and every query answers alike"] = until(count, 60, 30) == 60 and alike("kafka")
+        # (a swap or a drop is refused while a view follows t, or done: either way every query answers alike after it)
+        swap = info["swap"] = tried("ALTER TABLE t SWAP WITH t2")
+        checks["after ALTER TABLE t SWAP WITH t2 (refused while by_day follows t, or done): every query answers alike"] = alike("swap")
+        if swap is None:
+            checks["...and after swapping back"] = tried("ALTER TABLE t SWAP WITH t2") is None and alike("swap back")
+        on.execute("TRUNCATE t")
+        checks["after a TRUNCATE: every query answers alike (counts 0, sums NULL), from by_day, emptied with t"] = alike("truncate")
+        on.execute(f"INSERT INTO t VALUES {values(rows(900, 80, 6))}")
+        checks["...and after an INSERT into the emptied t, from by_day: every query answers alike"] = alike("insert after truncate")
+        info["drop"] = tried("DROP TABLE t")
+        checks["DROP TABLE t is refused while by_day follows it (2BP01)"] = (info["drop"] or ("",))[0] == "2BP01"
+        # (a DROP ... CASCADE takes by_day too; t's UNDROP brings back t alone, read as itself)
+        info["cascade"], info["undrop"] = tried("DROP TABLE t CASCADE"), tried("UNDROP TABLE t")
+        view = lambda: answer(off, "SELECT count(*) FROM by_day")[0] != "error"
+        info["by_day after undrop"] = view()
+        checks["after DROP TABLE t CASCADE and UNDROP TABLE t: every query answers alike"] = \
+            info["cascade"] is None and info["undrop"] is None and alike("undrop", rolled=info["by_day after undrop"])
+        # (a new table by the old name, with by_day's own UNDROP: a view of the dropped t must never answer for the new one)
+        if tried("DROP TABLE t CASCADE") is None:
+            on.execute("CREATE TABLE t (id BIGINT, region VARCHAR, day DATE, qty BIGINT, price DECIMAL(10, 2), batch BIGINT)")
+            on.execute(f"INSERT INTO t VALUES {values(rows(2000, 300, 7))}")
+            info["undrop view"] = tried("UNDROP TABLE by_day")
+            info["by_day over the new t"] = view()
+            checks["a new t made after the old one's DROP (by_day's UNDROP tried too): every query answers alike, from t itself"] = \
+                alike("a new t", rolled=False)
+        on.close()
+        off.close()
+    except Exception as e:
+        info["exceptions"].append(f"{type(e).__name__}: {e}"[:500])
+    finally:
+        node.stop()
+    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 17
+    print(json.dumps({"rollups": checks, "ok": ok, "info": info}, indent=1, default=str))
+    return ok
+
+
 def measures():
     """Measures in views (ADR-065 §3, L5-3): `AS MEASURE` in a view's SELECT, `MEASURE(m)` at each query's own grain, against the GROUP BY written by hand, at every door; the refusals; what it costs."""
     import datetime, psycopg
@@ -41007,7 +41168,7 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
         "compacting": 34, "behind": 31, "copies": 31, "finals": 31, "users": 29, "pace": 26, "found": 24, "writes": 24,
         "begin": 22, "flows": 21, "tails": 21, "fence": 20, "load": 20, "objects": 20, "history": 18, "live": 17,
         "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 12,
-        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "publishing": 12, "columns": 11, "followers": 11,
+        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 14, "publishing": 12, "columns": 11, "followers": 11,
         "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 9, "outside": 9,
         "temps": 9, "bykey": 8, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 7, "sequences": 7,
         "sso_flow": 7, "sso_pg": 7, "windows": 7, "dialects": 6, "find": 6, "recursive": 6, "unique_doors": 6,
@@ -41026,7 +41187,7 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, upkeep, memory, fence, insert, serverless, clients, kafka, outbox, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, table_checks, measures, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, every_table, files_asked, own_iceberg, registered, telemetry)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, upkeep, memory, fence, insert, serverless, clients, kafka, outbox, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, table_checks, measures, rollups, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, every_table, files_asked, own_iceberg, registered, telemetry)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -41246,7 +41407,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "upkeep", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "outbox", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked", "own_iceberg", "registered", "telemetry"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "upkeep", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "outbox", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "rollups", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked", "own_iceberg", "registered", "telemetry"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -41260,7 +41421,7 @@ if __name__ == "__main__":
     ap.add_argument("--only", help="all: only these sections (comma-separated), dealt out by --shard as the whole suite is")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "outbox": outbox, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked, "own_iceberg": own_iceberg, "registered": registered, "telemetry": telemetry}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "outbox": outbox, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "rollups": rollups, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked, "own_iceberg": own_iceberg, "registered": registered, "telemetry": telemetry}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)

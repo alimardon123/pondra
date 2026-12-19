@@ -58,6 +58,14 @@ pub trait Host: Send + Sync {
         let _ = name;
         async { HashMap::new() }
     }
+    /// The views a statement's aggregates over a table may read instead (S2, `rollups.rs`), by the table's name inside the
+    /// lake (`text::local_in`): each kept in every commit that writes the table, so its rows are the table's aggregated at
+    /// the version the statement reads. Empty where the session turned them off (`SET rollups = off`), for a table the
+    /// asker can't read whole, and where no catalog runs (a page).
+    fn rollups(&self, sql: &str) -> impl Future<Output = Result<Arc<HashMap<String, Rolled>>>> + Send {
+        let _ = sql;
+        async { Ok(Arc::default()) }
+    }
     /// A query the front's passes ask before they can write theirs (`friendly`: a `PIVOT`'s values, the columns
     /// `COLUMNS(…)` and `SUMMARIZE` read), planned as the host plans a user's query, after its front. Its rows are
     /// read only if the pass needs them.
@@ -65,6 +73,31 @@ pub trait Host: Send + Sync {
     /// The rows of a frame `ask` gave, collected as the host collects a query's rows (a page stops the query that grows it
     /// past its memory line, `page::watched`).
     fn collect(&self, frame: DataFrame) -> impl Future<Output = Result<Vec<RecordBatch>>> + Send;
+}
+
+/// A table's rollups (`Host::rollups`): its rows, as its files count them, and the views a query over it may read instead.
+#[derive(Clone, Debug, Default)]
+pub struct Rolled {
+    pub rows: u64,
+    pub views: Vec<Rollup>,
+    /// Its columns now, each with its Arrow type as text: a view's decimal sum answers only while the query's sum has its
+    /// type (a column that widened since the view was made sums wider, invariant 75).
+    pub types: HashMap<String, String>,
+}
+
+/// A view a query over its source may read instead (`rollups.rs`): a plain GROUP BY over the source alone, kept in each commit
+/// that writes it (`views::inline`).
+#[derive(Clone, Debug)]
+pub struct Rollup {
+    /// Its name in the catalog (`local`).
+    pub view: String,
+    /// Its query as written.
+    pub sql: String,
+    /// Its columns as a read gives them, each with its Arrow type as text (`Decimal128(20, 2)`) and how its rows combine
+    /// (`sum`, `min`, `max`; None for a key column).
+    pub columns: Vec<(String, String, Option<String>)>,
+    /// Its rows, as its files count them.
+    pub rows: u64,
 }
 
 /// What the host's own statements made of one: a query to run in its place, or the text to go on with.
@@ -188,6 +221,8 @@ pub struct Facts<'f> {
     pub from_first: bool,
     /// A pass changed the tree with nothing put in that the text's looks don't see (`reshape`): it is printed.
     pub reshaped: AtomicBool,
+    /// The rollups of the tables the text names (`Host::rollups`).
+    pub rollups: Arc<HashMap<String, Rolled>>,
 }
 
 impl Facts<'_> {
@@ -338,8 +373,9 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     };
     let measure_views = Host::measure_views(host, sql).await?;
     let measured = crate::measure_views::Semantics::get().is_some_and(|s| (s.wanted)(sql, &measure_views)); // (a view with measures read, or a measure named)
+    let rollups = Host::rollups(host, sql).await?; // (empty unless a table the text names has one: `rollups.rs`)
     let mut wants = passes.wants_from(sql, fired);
-    if !expands && !from_first && !measured && !wants.any()? { // (a tree pass's look: friendly's forms, MATCH_RECOGNIZE, a type of one's own)
+    if !expands && !from_first && !measured && rollups.is_empty() && !wants.any()? { // (a tree pass's look: friendly's forms, MATCH_RECOGNIZE, a type of one's own)
         return as_written();
     }
     // (read as Pondra's SQL, the core's language, `parsed::pondra`: parsed once for the front's looks, a text generic refuses
@@ -369,7 +405,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         }
         false => false,
     };
-    let facts = Facts { name: Host::name(host), sql, views, routines, outside, formats, measure_views, measured, read_apart, expands: AtomicBool::new(expands), from_first, reshaped: AtomicBool::new(false) };
+    let facts = Facts { name: Host::name(host), sql, views, routines, outside, formats, measure_views, measured, read_apart, expands: AtomicBool::new(expands), from_first, reshaped: AtomicBool::new(false), rollups };
     // (the registry's tree passes, in order (`Trees`): `spark_sql('…')` as Pondra's SQL, `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
     // the expander, MATCH_RECOGNIZE as SQL around one window, Postgres's casts and JSON set functions, DuckDB's and
     // Snowflake's forms; each asks the host as a `Front`)
@@ -486,7 +522,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite", "wrap_order.outside", "past_names.queries"]);
+        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "friendly.rewrite", "rollups.read", "wrap_order.outside", "past_names.queries"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });

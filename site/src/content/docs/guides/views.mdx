@@ -92,6 +92,22 @@ user  n  mean  spread
 ann   3  3.0   1.632993161855452
 ```
 
+### Queries read a view in place of its table
+
+A query that aggregates a table can read a grouped view of it instead, when the view answers it: the query's groups
+are some of the view's, its `WHERE` is made of conditions on the view's group columns and holds the view's own
+`WHERE` if it has one, and the view has fewer than half the table's rows. `SELECT user, count(*), sum(amount) FROM clicks GROUP BY user` then reads
+`spend`'s groups, not every click. The answer is the table's own: the same rows, column names and types (a count over
+no rows is 0, a decimal sum keeps its type), at the same version, since such a view is kept in the commit that writes
+its table.
+
+Only a view that holds every row of its table counts: a view of that table alone, kept in its commit, with no `EXPECT`
+that drops rows, no history, versions or time to live, which the asker may read whole. The query's aggregates are
+`count`, `sum`, `avg`, `min` and `max` of a column, with no `FILTER` or `DISTINCT` and no `GROUPING SETS`, `ROLLUP` or
+`CUBE`. A sum or an average of floating point numbers, or an average of decimals, always reads the table, since summed
+in another order its last digits could differ. `EXPLAIN` shows which it reads, and `SET rollups = off` makes a
+session's queries read their tables.
+
 ### Medians and distinct counts: kept by key
 
 `count(DISTINCT …)`, `median`, percentiles, `string_agg` and `array_agg` need every row of a group,
