@@ -16,40 +16,53 @@ machine ([system tables](/pondra/sql/system-tables/#settings)).
 
 ## Access
 
+{/* settings:access */}
 | Variable | Default | Meaning |
 |---|---|---|
-| `PONDRA_READ_TOKEN` | none | the read token, when `--read-token` is not given. Reading needs any token |
-| `PONDRA_WRITE_TOKEN` | none | the write token, when `--write-token` is not given |
 | `PONDRA_ADMIN_TOKEN` | none | the admin token, when `--admin-token` is not given. A node also sends it when it calls other nodes. With no `PONDRA_SECRET_KEY`, it is the master key too, so every node needs the same one |
 | `PONDRA_ADMIN_TOKEN_PREVIOUS` | none | the admin token before it changed, while it is the master key: what it sealed still opens, and the leader rewraps it with the new one when it starts |
-| `PONDRA_TOKEN` | none | the token a program presents: `pondra run` (`--token`), a write made with `pondra sql`, and a node's calls to other nodes, which use it before the admin token |
-| `PONDRA_SECRET_KEY` | one made for the machine | the master key that wraps each [secret's](/pondra/sql/statements/#files-and-secrets) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one. Without it, the admin token is the master key when one is set; with neither, a key is made in `~/.pondra/secret.key` (from `HOME` or `USERPROFILE`), which is enough for nodes that share that machine's home |
-| `PONDRA_SECRET_KEY_PREVIOUS` | none | the master key before it changed: secrets' keys and the lake's own keys it wrapped still open, and the leader rewraps them with the new one when it starts |
-| `PONDRA_SHARED_KEY_FILE` | none | where neither `PONDRA_SECRET_KEY` nor an admin token is set, the master key is the one in this file (made there if it doesn't exist) instead of the machine's: nodes that mount the same file, as [Compose's](/pondra/guides/deploy/#a-cluster-with-compose) nodes do, share it, so the lake's own keys are sealed and the nodes sign each other in from their own containers |
-| `PONDRA_KMS_COMMAND` | none | a key service in place of the master key: a command run with `wrap` or `unwrap` and a data key on its input, answering on its output (a script over `aws kms`, `gcloud kms`, `az keyvault key` or Vault's transit) |
-| `PONDRA_PASSWORD` | none | a user's password for `pondra login --user` and the project commands' user sign-in, used instead of asking for it. Set it for one command, so it doesn't stay in your shell |
-| `PONDRA_SESSION_HOURS` | 12 | how long a user's session lasts (`POST /login`, a Flight handshake) |
-| `PONDRA_TLS_CERT`, `PONDRA_TLS_KEY` | none | a PEM certificate and its key, when `--tls-cert` and `--tls-key` are not given: every door takes [TLS](/pondra/guides/security/#tls), and nodes call each other over HTTPS |
-| `PONDRA_TLS_CA` | none | the authority that signed the nodes' certificates, when `--tls-ca` is not given: nodes show theirs to each other (mutual TLS), and the nodes' own key is taken only with one it signed |
-| `PONDRA_TLS` | plain from this machine only | `optional`: a node with a certificate takes plain connections from anywhere too, so clients can move to TLS: a token may cross them, a password never (HTTP Basic and `POST /login` get 403 there, naming https) |
-| `PONDRA_TRUSTED_PROXIES` | none | your own load balancers, ingresses or reverse proxies, as addresses and ranges (`10.0.0.0/8,192.168.1.5`). A request from one of them is counted by the client it names in `X-Forwarded-For` (the last address there that isn't one of these), so one client's failed sign-ins lock a user out only for that client. A name that isn't an address stops the node at start |
-| `PONDRA_WEB_ORIGINS` | none | the origins whose pages may call this node from a browser (a page with a node, `new Page({node})`), separated by commas (`https://app.example, http://localhost:5173`), or `*` for any. The node answers their preflights and names them in `Access-Control-Allow-Origin`. On a node with no sign-in, only origins named here pass its cross-site guard, never `*` |
+| `PONDRA_ALLOW_UNSIGNED_EXTENSIONS` | `off` | `true`: this node may install and run an extension whose file no one signed (`INSTALL name FROM 'file or URL'`). Every extension is unsigned for now, so an admin starts each node that should run one with it |
 | `PONDRA_AUDIT` | `role,ddl,function` | what the [audit log](/pondra/guides/security/#the-audit-log) keeps, by class: `role`, `ddl`, `function`, `write`, `read`, `misc`, `all`, or `off`. Refusals are always kept, and a protected database's row writes unless `off` |
 | `PONDRA_AUDIT_DAYS` | `90` | how many days `pondra.audit` keeps. Read when the log is first made |
-| `PONDRA_ALLOW_UNSIGNED_EXTENSIONS` | off | `true`: this node may install and run an extension whose file no one signed (`INSTALL name FROM 'file or URL'`). Every extension is unsigned for now, so an admin starts each node that should run one with it. Off, the install is refused by name, and so is a query calling a function of one another node installed (`0A000`) |
 | `PONDRA_EXTENSION_FILE_MB` | `64` | the most a `.wasm` extension file may be when it is installed |
 | `PONDRA_EXTENSION_MB` | `256` | the most memory one call of an extension's function may take; past it the call fails with `53200` and the node goes on |
 | `PONDRA_EXTENSION_SECS` | `30` | the longest one batch of an extension's function may run; past it the call fails with `57014` and the node goes on |
-| `PONDRA_HISTORY` | on | `off`: this node writes nothing to `pondra.history`, the row every statement leaves |
-| `PONDRA_HISTORY_RATE` | `500` | at most this many rows a second a node in `pondra.history`; past it, fast statements that went well are counted in one row (`class = 'skipped'`). Slow and failed ones are always written |
+| `PONDRA_HISTORY` | `on` | `off`: this node writes nothing to `pondra.history`, the row every statement leaves |
 | `PONDRA_HISTORY_DAYS` | `7` | how many days `pondra.history` keeps. Read when it is first made |
-| `PONDRA_MONITOR_DAYS` | `90` | how many days the hourly versions the monitors keep, which `pondra.table_metrics` shows past the ones a table's record tells, are kept. Read when they are first kept |
-| `PONDRA_SLOW_MS` | `1000` | a statement this slow keeps its plan and trace in `pondra.history` and writes a line to the node's log |
+| `PONDRA_HISTORY_RATE` | `500` | at most this many rows a second a node in `pondra.history`; past it, fast statements that went well are counted in one row (`class = 'skipped'`). Slow and failed ones are always written |
+| `PONDRA_KMS_COMMAND` | none | a key service in place of the master key: a command run with `wrap` or `unwrap` and a data key on its input, answering on its output (a script over `aws kms`, `gcloud kms`, `az keyvault key` or Vault's transit) |
+| `PONDRA_LEARN` | `off` | `on`: the planner uses what runs learned (`pondra.learned`); by default they are learned and listed, not used |
 | `PONDRA_LEARN_MS` | `100` | a query this slow notes in `pondra.history` how far its joins' rows were from what was expected (`misestimate`), ten times off keeping its plan too, and the filters it found 2× or more off (`learned`, `pondra.learned`) |
-| `PONDRA_LEARN` | off | `on`: the planner uses what runs learned (`pondra.learned`); by default they are learned and listed, not used |
+| `PONDRA_MONITOR_DAYS` | `90` | how many days the hourly versions the monitors keep, which `pondra.table_metrics` shows past the ones a table's record tells, are kept. Read when they are first kept |
+| `PONDRA_PASSWORD` | none | a user's password for `pondra login --user` and the project commands' user sign-in, used instead of asking for it. Set it for one command, so it doesn't stay in your shell |
+| `PONDRA_READ_TOKEN` | none | the read token, when `--read-token` is not given. Reading needs any token |
+| `PONDRA_SECRET_KEY` | one made for the machine | the master key that wraps each [secret's](/pondra/sql/statements/#files-and-secrets) own key, and seals the lake's own keys (sessions', the nodes'). Every node of a cluster needs the same one |
+| `PONDRA_SECRET_KEY_PREVIOUS` | none | the master key before it changed: secrets' keys and the lake's own keys it wrapped still open, and the leader rewraps them with the new one when it starts |
+| `PONDRA_SESSION_HOURS` | `12` | how long a user's session lasts (`POST /login`, a Flight handshake) |
+| `PONDRA_SHARED_KEY_FILE` | none | where neither `PONDRA_SECRET_KEY` nor an admin token is set, the master key is the one in this file (made there if it doesn't exist) instead of the machine's |
+| `PONDRA_SLOW_MS` | `1000` | a statement this slow keeps its plan and trace in `pondra.history` and writes a line to the node's log |
+| `PONDRA_STATEMENT_TIMEOUT` | `0` (none) | how long a statement may run when its session set no `statement_timeout`, as Postgres writes it (`30s`, `5min`; a bare number is milliseconds), for everyone: tokens, users and an open node's callers. A user's own limit, if shorter, wins |
+| `PONDRA_TLS` | plain from this machine only | `optional`: a node with a certificate takes plain connections from anywhere too, so clients can move to TLS: a token may cross them, a password never (HTTP Basic and `POST /login` get 403 there, naming https) |
+| `PONDRA_TLS_CA` | none | the authority that signed the nodes' certificates, when `--tls-ca` is not given: nodes show theirs to each other (mutual TLS), and the nodes' own key is taken only with one it signed |
+| `PONDRA_TLS_CERT` | none | a PEM certificate and its key, when `--tls-cert` and `--tls-key` are not given: every door takes [TLS](/pondra/guides/security/#tls), and nodes call each other over HTTPS |
+| `PONDRA_TLS_KEY` | none | the PEM key of `PONDRA_TLS_CERT`'s certificate, when `--tls-key` is not given |
+| `PONDRA_TOKEN` | none | the token a program presents: `pondra run` (`--token`), a write made with `pondra sql`, and a node's calls to other nodes, which use it before the admin token |
+| `PONDRA_TRUSTED_PROXIES` | none | your own load balancers, ingresses or reverse proxies, as addresses and ranges (`10.0.0.0/8,192.168.1.5`) |
 | `PONDRA_USER_QUERIES` | none | how many statements a user without its own `MAX_QUERIES` runs at once on a node ([quotas](/pondra/guides/security/#quotas)) |
 | `PONDRA_USER_STATEMENT_TIMEOUT` | none | how long a statement of a user without its own `STATEMENT_TIMEOUT` may run, as `PONDRA_STATEMENT_TIMEOUT` is written (`30s`, `5min`; a bare number is milliseconds) |
-| `PONDRA_STATEMENT_TIMEOUT` | `0` (none) | how long a statement may run when its session set no `statement_timeout`, as Postgres writes it (`30s`, `5min`; a bare number is milliseconds), for everyone: tokens, users and an open node's callers. A user's own limit, if shorter, wins |
+| `PONDRA_WEB_ORIGINS` | none | the origins whose pages may call this node from a browser (a page with a node, `new Page({node})`), separated by commas (`https://app.example, http://localhost:5173`), or `*` for any. The node answers their preflights and names them in `Access-Control-Allow-Origin` |
+| `PONDRA_WRITE_TOKEN` | none | the write token, when `--write-token` is not given |
+{/* /settings:access */}
+
+`PONDRA_SECRET_KEY`: without it, the admin token is the master key when one is set; with neither, a key is made in `~/.pondra/secret.key` (from `HOME` or `USERPROFILE`), which is enough for nodes that share that machine's home.
+
+`PONDRA_SHARED_KEY_FILE`: nodes that mount the same file, as [Compose's](/pondra/guides/deploy/#a-cluster-with-compose) nodes do, share it, so the lake's own keys are sealed and the nodes sign each other in from their own containers.
+
+`PONDRA_TRUSTED_PROXIES`: a request from one of them is counted by the client it names in `X-Forwarded-For` (the last address there that isn't one of these), so one client's failed sign-ins lock a user out only for that client. A name that isn't an address stops the node at start.
+
+`PONDRA_WEB_ORIGINS`: on a node with no sign-in, only origins named here pass its cross-site guard, never `*`.
+
+`PONDRA_ALLOW_UNSIGNED_EXTENSIONS`: off, the install is refused by name, and so is a query calling a function of one another node installed (`0A000`).
 
 An empty value counts as not set. See [HTTP](/pondra/reference/http/#roles) for what each token may do.
 
@@ -60,11 +73,13 @@ PONDRA_SECRET_KEY="$SECRET" pondra serve lake
 
 ## Projects and logins
 
+{/* settings:projects */}
 | Variable | Default | Meaning |
 |---|---|---|
 | `PONDRA_BROWSER` | the system's (`open`, `xdg-open`, Windows's handler) | the program `pondra login` opens its sign-in page with, given the address: a browser of your choice. The address is printed too, to open by hand in a browser on this machine (the sign-in comes back to `127.0.0.1`) |
 | `PONDRA_ENV` | the git branch's database | the environment the project commands use when none is named: `pondra apply`, `pondra plan`, `pondra status` and the rest. `--env` or the name after the command wins |
 | `PONDRA_HOME` | `~/.pondra` (from `HOME`, or `USERPROFILE` on Windows) | the folder where `pondra login` keeps the tokens it saved, in `login.json` |
+{/* /settings:projects */}
 
 [`pondra ci init`](/pondra/guides/projects/#continuous-integration) also makes three
 GitHub secrets. `PONDRA_DEV_TOKEN` is the repository's, for the server branches are made on.
@@ -78,124 +93,169 @@ writes hands each job the one it needs as `PONDRA_TOKEN`; Pondra itself never re
 |---|---|---|
 | `PONDRA_BIN` | the binary the package installed, or the one on `PATH` | the `pondra` executable that the Python and JavaScript clients start nodes with |
 | `PONDRA_LIBRARY` | the library the package installed (`pondra/_lib/`) | the Pondra library `pondra.connect()` loads into Python |
-| `PONDRA_PYTHON` | none | the first Python that `--python auto` tries. It needs the `pondra` package and pyarrow. `auto` then tries the one chosen in the [console](/pondra/start/console/#which-python), those beside the `pondra` binary, those on the `PATH`, Windows' `py` launcher's, and Anaconda's and Miniconda's (their environments too), all at once, and takes the first that works |
+
+{/* settings:finding */}
+| Variable | Default | Meaning |
+|---|---|---|
+| `PONDRA_PYTHON` | none | the first Python that `--python auto` tries. It needs the `pondra` package and pyarrow |
 | `PONDRA_PYTHON_PROBE_SECS` | `15` | how long `--python auto` (and the console's **Choose the Python…**) waits for each Python it tries. One that doesn't answer in time, such as a broken install, is passed over |
 | `PONDRA_WORKER_START_SECS` | `60` | how long a new Python worker has to start and answer. Past it, the error says so, with what the worker printed |
+{/* /settings:finding */}
+
+`PONDRA_PYTHON`: `auto` then tries the one chosen in the [console](/pondra/start/console/#which-python), those beside the `pondra` binary, those on the `PATH`, Windows' `py` launcher's, and Anaconda's and Miniconda's (their environments too), all at once, and takes the first that works.
 
 ## Memory and disk
 
+{/* settings:memory */}
 | Variable | Default | Meaning |
 |---|---|---|
-| `PONDRA_MEMORY_GB` | the memory watch's trim line (72% of the machine's memory); a page: 2 GB | memory for queries and every cache together (the hot columns, lookups' row groups, tables' tails, byte ranges, remembered answers, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys that lookups index, files read from outside the lake, functions' kept answers, the catalog's entries kept parsed), when `--memory-gb` is not given, as DuckDB's `memory_limit` holds its buffers and its queries to one number, except a cache you give a budget of its own (`PONDRA_HOT_GB`, `PONDRA_MEMORY_CACHE_MB`, `PONDRA_PAGES_MB`, `PONDRA_FILES_CACHE_MB`, `PONDRA_FUNCTION_CACHE_MB`), which keeps that budget beside it. A query that needs more takes it from the caches first; a sort, join or aggregation that needs more still spills to disk. Unset, it is the trim line of `PONDRA_MEMORY_MAX_GB` (72% of the machine's memory, under the 85% where a query is stopped): queries may use all of it, and the caches give theirs back when a query needs the room. With `PONDRA_MEMORY_MAX_GB=0`, where no watch stops a query, queries keep a third of the machine's memory inside it. An answer counts in it until it is sent, and one bigger than it is refused with SQLSTATE `53200`, saying so: ask for fewer rows, or write them out with `COPY (…) TO` |
-| `PONDRA_MEMORY_MAX_GB` | 85% of the machine's or container's memory; a page: 3 GB, or 3/8 of the device's memory when the browser says it (`navigator.deviceMemory`), or 1 GB on a phone or tablet whose browser doesn't | the memory (GB) past which the node stops the query that grew it (SQLSTATE `53200`) rather than be killed, in every form, a program's own process too (a lake opened with `connect()` in Python or JavaScript). A query stopped on its first try runs once more in a way that holds less (a median from a sort, a hash join as a merge join), and is stopped for good only if that passes the line too. `0` turns it off |
-| `PONDRA_MEMORY_LAKE_GB` | a quarter of the machine's memory | what a lake held in memory (`connect()`, `:memory:`) keeps in memory. Past it, its new files and log go to a folder of the process's own on disk (under `PONDRA_SPILL_DIR`, or `PONDRA_CACHE_DIR` when set, else the temporary directory, or the user's cache folder where that is held in memory), removed when the lake is closed, instead of the process running out of memory |
-| `PONDRA_QUERIES` | four a core, 16 at least | how many queries a node runs at once. The others wait their turn, in the order they came (`pondra_queries_running` and `pondra_queries_waiting` in [`/metrics`](/pondra/reference/http/)) |
-| `PONDRA_QUEUE_SECS` | `60` | how long a query waits for its turn. Past it, it is refused with SQLSTATE `53300`: try again, or ask another node |
-| `PONDRA_STREAM_MB` | `1` | an answer this big or bigger (as Arrow) is sent over HTTP in pieces as it is written, as JSON, CSV, TSV, NDJSON or Arrow, never as one body in memory. The bytes are the same either way |
+| `PONDRA_BACKGROUND_SHARE` | `0.25` | the share of a node's time its merges and compactions take while it answers statements or takes writes: after one that ran beside them, the next waits three times as long as it took (at a quarter) |
+| `PONDRA_BLOCKING_THREADS` | four a core, at least 16 (512 on Windows) | the most blocking threads a node keeps for file reads and writes. Each one goes after a second idle |
 | `PONDRA_CACHE_DIR` | `<temp dir>/pondra-cache-<uid>` (0700, the node's user's alone) | where a node keeps its local SSD copy of a lake's recent objects, what a shuffle spills, and a follower's copy of the log while acks are replicated. The same as `--cache-dir` |
 | `PONDRA_CACHE_GB` | with its own `PONDRA_CACHE_DIR` (the Docker image sets one), the disk's room, up to 80% of the disk, given back to spills as they grow; without one, or in a program's own process (`connect()`), a quarter of the disk's free room, 20 GB at most | the size of that SSD copy. Set, it caps it. `0` turns it off. The same as `--cache-gb` |
-| `PONDRA_MEMORY_CACHE_MB` | `1024` | the query read cache in memory (a bucket's byte ranges; half as much again for lookups' row groups). Set, it is that cache's own budget, beside `PONDRA_MEMORY_GB`; unset, the cache sits inside `PONDRA_MEMORY_GB` |
-| `PONDRA_HOT_GB` | half of the machine's memory; a page, and `pondra sql`: within the query memory | the most the cache of hot columns (the columns queries read lately, kept decoded) may hold. Set, it is the columns' own budget, beside `PONDRA_MEMORY_GB`; unset, the columns sit inside `PONDRA_MEMORY_GB` when that is set, and beside the queries' memory when it isn't, as an in-memory engine's tables do. They give way to queries: past 85% of `PONDRA_MEMORY_MAX_GB` (320 MB under a small one, never under 70%) the least lately read columns are let go, before any query is stopped. `0` turns it off |
+| `PONDRA_CODEC` | `lz4` | how data files are compressed: `lz4` (fastest to read), `zstd` (smaller files), `snappy` or `none` |
+| `PONDRA_CONFIG_DIR` | `%APPDATA%\pondra` on Windows, `~/Library/Application Support/pondra` on a Mac, `~/.config/pondra` elsewhere | where a node keeps what it keeps for its machine: the console's [settings](/pondra/start/console/#settings) (`console.json`) and the Python chosen in it (`python.txt`) |
+| `PONDRA_CONSOLE_DIR` | none | a folder the console's own files are read from on every request, instead of the built-in ones. For working on the console itself |
+| `PONDRA_CONSOLE_EXTENSIONS` | none | scripts the console loads after its own, separated as `PATH` is: an [extension](/pondra/start/console/#extend-it) adds sections, tabs, views of answers and actions. Served at `/console/ext/{n}.js` |
+| `PONDRA_CURSORS_MB` | the smaller of `1024` and a quarter of the node's memory | the memory a node's Postgres cursors (`DECLARE … CURSOR`) share, each answer kept whole until it is closed. A `DECLARE` that would pass it is refused (53200); a cursor already held is never dropped to make room |
+| `PONDRA_DATABASE_IDLE_SECS` | `600` | serving a [folder of lakes](/pondra/guides/server/): a database's node with no connection open and no request on its way, that nothing has used for this long, and that has nothing left to tier, stops. The next query starts it again |
 | `PONDRA_FILES_CACHE_MB` | `512` | the memory cache for files read from outside the lake, such as attached Delta and Iceberg tables and URLs. Set, it is that cache's own budget, beside `PONDRA_MEMORY_GB`; unset, the cache sits inside `PONDRA_MEMORY_GB` |
 | `PONDRA_FUNCTION_CACHE_MB` | `256` | the memory for answers a function keeps with `cache = '…'`. Set, it is their own budget, beside `PONDRA_MEMORY_GB`; unset, they sit inside `PONDRA_MEMORY_GB` |
-| `PONDRA_TEMP_MB` | `1024` | the memory all temporary tables on a node may hold together. A change past it is refused |
-| `PONDRA_PAGES_MB` | `256` | the memory for answers of more than 10,000 rows that a node keeps, so the console turns their pages (`GET /sql/pages/{id}`) without running them again. Each is kept 20 minutes after it was last read; past this size, the least lately read go first. Set, it is their own budget, beside `PONDRA_MEMORY_GB`; unset, they sit inside `PONDRA_MEMORY_GB` |
-| `PONDRA_WEB_SEND_MB` | `64` | a page's setting (`new Page({ web_send_mb })`), which a node doesn't read: the rows of a page's own tables that a page in a browser sends its node with one query, in MB. Past it the query is refused with SQLSTATE `54000`, before anything is sent. A node takes request bodies of up to 1 GB from any client |
-| `PONDRA_CURSORS_MB` | the smaller of `1024` and a quarter of the node's memory | the memory a node's Postgres cursors (`DECLARE … CURSOR`) share, each answer kept whole until it is closed. A `DECLARE` that would pass it is refused (53200); a cursor already held is never dropped to make room |
-| `PONDRA_MATCH_RUN_ROWS` | `1000000` | about the most new rows one run of a `MATCH_RECOGNIZE` view with `EMIT FINAL` reads: past it the run decides up to an earlier time and the next run goes on from there, so catching up a long backlog takes bounded memory |
+| `PONDRA_HOT_GB` | half of the machine's memory; a page, and `pondra sql`: within the query memory | the most the cache of hot columns (the columns queries read lately, kept decoded) may hold |
+| `PONDRA_IDLE_EXIT_SECS` | `off` | `pondra serve --idle-exit`: the node stops, as on SIGTERM, once nobody has used it for this long and it has nothing left to tier ([a node that runs only while used](/pondra/guides/deploy/#a-node-that-runs-only-while-used)) |
 | `PONDRA_MATCH_HELD_ROWS` | `1000000` | the most rows one key's open search may hold in a `MATCH_RECOGNIZE` view with `EMIT FINAL`: past it the view stops with 54000, and a `WITHIN` on the pattern bounds it |
-| `PONDRA_VIEW_RUNS` | half the node's cores, at least `2` | how many runs of materialized views (windows, sessions, patterns, stream joins, views run again) go at once on a node; the others wait their turn |
-| `PONDRA_VIEW_RUN_SECS` | `3600` | how long one run of a materialized view may take before it is stopped (57014) and tried again later; `0` is no limit. A view run whole whose run takes longer is stopped every time: raise this for it. A view whose runs keep failing shows the error in `pondra.flows`' `error` |
-| `PONDRA_CONFIG_DIR` | `%APPDATA%\pondra` on Windows, `~/Library/Application Support/pondra` on a Mac, `~/.config/pondra` elsewhere | where a node keeps what it keeps for its machine: the console's [settings](/pondra/start/console/#settings) (`console.json`) and the Python chosen in it (`python.txt`) |
-| `PONDRA_CONSOLE_EXTENSIONS` | none | scripts the console loads after its own, separated as `PATH` is: an [extension](/pondra/start/console/#extend-it) adds sections, tabs, views of answers and actions. Served at `/console/ext/{n}.js` |
-| `PONDRA_CONSOLE_DIR` | none | a folder the console's own files are read from on every request, instead of the built-in ones. For working on the console itself |
-| `PONDRA_SESSION_IDLE_SECS` | `3600` | a session idle this long ends. Its temporary tables go, and so does its [Python](/pondra/guides/functions-and-procedures/#cells-that-share-variables), with the variables its `DO LANGUAGE python` blocks made |
-| `PONDRA_TXN_IDLE_SECS` | `600` | a transaction idle this long ends, rolled back ([Transactions](/pondra/guides/change-rows/#transactions)) |
-| `PONDRA_IDLE_EXIT_SECS` | off | `pondra serve --idle-exit`: the node stops, as on SIGTERM, once nobody has used it for this long and it has nothing left to tier ([a node that runs only while used](/pondra/guides/deploy/#a-node-that-runs-only-while-used)) |
-| `PONDRA_DATABASE_IDLE_SECS` | `600` | serving a [folder of lakes](/pondra/guides/server/): a database's node with no connection open and no request on its way, that nothing has used for this long, and that has nothing left to tier, stops. The next query starts it again |
+| `PONDRA_MATCH_RUN_ROWS` | `1000000` | about the most new rows one run of a `MATCH_RECOGNIZE` view with `EMIT FINAL` reads: past it the run decides up to an earlier time and the next run goes on from there, so catching up a long backlog takes bounded memory |
+| `PONDRA_MEMORY_CACHE_MB` | `1024` | the query read cache in memory (a bucket's byte ranges; half as much again for lookups' row groups). Set, it is that cache's own budget, beside `PONDRA_MEMORY_GB`; unset, the cache sits inside `PONDRA_MEMORY_GB` |
+| `PONDRA_MEMORY_GB` | the memory watch's trim line (72% of the machine's memory); a page: 2 GB | memory for queries and every cache together, when `--memory-gb` is not given, as DuckDB's `memory_limit` holds its buffers and its queries to one number |
+| `PONDRA_MEMORY_LAKE_GB` | a quarter of the machine's memory | what a lake held in memory (`connect()`, `:memory:`) keeps in memory |
+| `PONDRA_MEMORY_MAX_GB` | 85% of the machine's or container's memory; a page: 3 GB, or 3/8 of the device's memory when the browser says it (`navigator.deviceMemory`), or 1 GB on a phone or tablet whose browser doesn't | the memory (GB) past which the node stops the query that grew it (SQLSTATE `53200`) rather than be killed, in every form, a program's own process too (a lake opened with `connect()` in Python or JavaScript) |
+| `PONDRA_PAGES_MB` | `256` | the memory for answers of more than 10,000 rows that a node keeps, so the console turns their pages (`GET /sql/pages/{id}`) without running them again. Each is kept 20 minutes after it was last read; past this size, the least lately read go first |
 | `PONDRA_PIN_LEASE_SECS` | `1209600` (14 days) | on a base: a branch on another server's pin that isn't renewed for this long goes, and with it what the base kept for that branch ([branches across servers](/pondra/guides/environments/#production-on-a-server-of-its-own)) |
 | `PONDRA_PIN_RENEW_SECS` | `3600` | on a branch: how often its node renews its pins in bases on other servers |
-| `PONDRA_BACKGROUND_SHARE` | `0.25` | the share of a node's time its merges and compactions take while it answers statements or takes writes: after one that ran beside them, the next waits three times as long as it took (at a quarter). An idle node runs them flat out, and a table whose small files pile up past twice a merge's width is never held back. `1` never holds them back |
-| `PONDRA_BLOCKING_THREADS` | four a core, at least 16 (512 on Windows) | the most blocking threads a node keeps for file reads and writes. Each one goes after a second idle |
-| `PONDRA_CODEC` | `lz4` | how data files are compressed: `lz4` (fastest to read), `zstd` (smaller files), `snappy` or `none` |
+| `PONDRA_QUERIES` | four a core, 16 at least | how many queries a node runs at once. The others wait their turn, in the order they came (`pondra_queries_running` and `pondra_queries_waiting` in [`/metrics`](/pondra/reference/http/)) |
+| `PONDRA_QUEUE_SECS` | `60` | how long a query waits for its turn. Past it, it is refused with SQLSTATE `53300`: try again, or ask another node |
+| `PONDRA_SESSION_IDLE_SECS` | `3600` | a session idle this long ends. Its temporary tables go, and so does its [Python](/pondra/guides/functions-and-procedures/#cells-that-share-variables), with the variables its `DO LANGUAGE python` blocks made |
+| `PONDRA_STREAM_MB` | `1` | an answer this big or bigger (as Arrow) is sent over HTTP in pieces as it is written, as JSON, CSV, TSV, NDJSON or Arrow, never as one body in memory. The bytes are the same either way |
+| `PONDRA_TEMP_MB` | `1024` | the memory all temporary tables on a node may hold together. A change past it is refused |
+| `PONDRA_TXN_IDLE_SECS` | `600` | a transaction idle this long ends, rolled back ([Transactions](/pondra/guides/change-rows/#transactions)) |
+| `PONDRA_VIEW_RUNS` | half the node's cores, at least `2` | how many runs of materialized views (windows, sessions, patterns, stream joins, views run again) go at once on a node; the others wait their turn |
+| `PONDRA_VIEW_RUN_SECS` | `3600` | how long one run of a materialized view may take before it is stopped (57014) and tried again later; `0` is no limit. A view run whole whose run takes longer is stopped every time: raise this for it. A view whose runs keep failing shows the error in `pondra.flows`' `error` |
+| `PONDRA_WEB_SEND_MB` | `64` | a page's setting (`new Page({ web_send_mb })`), which a node doesn't read: the rows of a page's own tables that a page in a browser sends its node with one query, in MB. Past it the query is refused with SQLSTATE `54000`, before anything is sent |
+{/* /settings:memory */}
+
+`PONDRA_MEMORY_GB`: of the caches it counts, `PONDRA_MEMORY_GB` takes (the hot columns, lookups' row groups, tables' tails, byte ranges, remembered answers, tables' manifests, Delta logs and Iceberg manifests read, answers kept for their pages, statements worked out as point queries, the log tails' keys that lookups index, files read from outside the lake, functions' kept answers, the catalog's entries kept parsed). Except a cache you give a budget of its own (`PONDRA_HOT_GB`, `PONDRA_MEMORY_CACHE_MB`, `PONDRA_PAGES_MB`, `PONDRA_FILES_CACHE_MB`, `PONDRA_FUNCTION_CACHE_MB`), which keeps that budget beside it. A query that needs more takes it from the caches first; a sort, join or aggregation that needs more still spills to disk. Unset, it is the trim line of `PONDRA_MEMORY_MAX_GB` (72% of the machine's memory, under the 85% where a query is stopped): queries may use all of it, and the caches give theirs back when a query needs the room. With `PONDRA_MEMORY_MAX_GB=0`, where no watch stops a query, queries keep a third of the machine's memory inside it. An answer counts in it until it is sent, and one bigger than it is refused with SQLSTATE `53200`, saying so: ask for fewer rows, or write them out with `COPY (…) TO`.
+
+`PONDRA_MEMORY_MAX_GB`: a query stopped on its first try runs once more in a way that holds less (a median from a sort, a hash join as a merge join), and is stopped for good only if that passes the line too. `0` turns it off.
+
+`PONDRA_MEMORY_LAKE_GB`: past it, its new files and log go to a folder of the process's own on disk (under `PONDRA_SPILL_DIR`, or `PONDRA_CACHE_DIR` when set, else the temporary directory, or the user's cache folder where that is held in memory), removed when the lake is closed, instead of the process running out of memory.
+
+`PONDRA_HOT_GB`: set, it is the columns' own budget, beside `PONDRA_MEMORY_GB`; unset, the columns sit inside `PONDRA_MEMORY_GB` when that is set, and beside the queries' memory when it isn't, as an in-memory engine's tables do. They give way to queries: past 85% of `PONDRA_MEMORY_MAX_GB` (320 MB under a small one, never under 70%) the least lately read columns are let go, before any query is stopped. `0` turns it off.
+
+`PONDRA_PAGES_MB`: set, it is their own budget, beside `PONDRA_MEMORY_GB`; unset, they sit inside `PONDRA_MEMORY_GB`.
+
+`PONDRA_WEB_SEND_MB`: a node takes request bodies of up to 1 GB from any client.
+
+`PONDRA_BACKGROUND_SHARE`: an idle node runs them flat out, and a table whose small files pile up past twice a merge's width is never held back. `1` never holds them back.
 
 ## Queries across nodes
 
 A query is spread over the nodes of a cluster when that is cheaper than running it on one.
 
+{/* settings:spread */}
 | Variable | Default | Meaning |
 |---|---|---|
-| `PONDRA_CORES` | this machine's cores | the number of cores a node counts: a query runs one partition for each. Set it to stand for another machine's count |
-| `PONDRA_SPREAD_MB` | `256` | tables smaller than this are not spread over nodes |
 | `PONDRA_BROADCAST_MB` | `64` | in a shuffle, tables smaller than this are read whole by every node, so a join broadcasts them. `0` slices every table |
+| `PONDRA_CORES` | this machine's cores | the number of cores a node counts: a query runs one partition for each. Set it to stand for another machine's count |
+| `PONDRA_JOIN_ORDER` | `2` | how much cheaper a new join order must look before it is taken. `0` turns join reordering off |
+| `PONDRA_LANGUAGE` | `pondra` | the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect=spark` in `PONDRA_SQL_OPTIONS` names Spark SQL too |
+| `PONDRA_LINK` | `measured` | the network between nodes as `ms,MB/s` (`0.5,1000`), instead of measuring it every 10 minutes |
+| `PONDRA_SHUFFLE_MEMORY_MB` | `64` | rows a shuffle's bucket holds in memory before they go to disk as a piece. All of a node's buckets together hold no more than its query memory lets them (`PONDRA_MEMORY_GB`): past that, the biggest go to disk first |
 | `PONDRA_SKEW_MB` | `64` | a partition bigger than this, and than twice the average, is shared out among nodes |
 | `PONDRA_SPILL_DIR` | `PONDRA_CACHE_DIR` when set, else the temporary folder (your cache folder where the temporary one is held in memory) | the folder a node's queries spill to when they need more than their memory: sorts, aggregations, joins and shuffles |
-| `PONDRA_SPILL_GB` | that disk's free space, less what the lake keeps for itself | how much a node's queries may spill, written compressed (LZ4: `datafusion.execution.spill_compression=uncompressed` in `PONDRA_SQL_OPTIONS` writes it as it is). Past it a query is refused with SQLSTATE `53100`, saying to raise this. `0`: nothing spills, and a query that needs to is refused with `53200` |
 | `PONDRA_SPILL_FAN_IN` | 512 over the partitions, from 4 to 64; for the sorts feeding a window, the query memory a partition has in 8 MB, from 4 to 64 | how many spilled runs a merge (a sort's, a GROUP BY's) reads at once: one pass when its memory holds them all, and each pass more writes the rows again. Set, it is both numbers; `0` is DataFusion's own, no limit, where a sort's merge can take all of the query memory |
-| `PONDRA_SHUFFLE_MEMORY_MB` | `64` | rows a shuffle's bucket holds in memory before they go to disk as a piece. All of a node's buckets together hold no more than its query memory lets them (`PONDRA_MEMORY_GB`): past that, the biggest go to disk first |
-| `PONDRA_LINK` | measured | the network between nodes as `ms,MB/s` (`0.5,1000`), instead of measuring it every 10 minutes |
-| `PONDRA_JOIN_ORDER` | `2` | how much cheaper a new join order must look before it is taken. `0` turns join reordering off |
-| `PONDRA_LANGUAGE` | `pondra` | the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect=spark` in `PONDRA_SQL_OPTIONS` names Spark SQL too. The Postgres port's sessions read Pondra's SQL whatever it says, until one sets its own |
+| `PONDRA_SPILL_GB` | that disk's free space, less what the lake keeps for itself | how much a node's queries may spill, written compressed (LZ4: `datafusion.execution.spill_compression=uncompressed` in `PONDRA_SQL_OPTIONS` writes it as it is). Past it a query is refused with SQLSTATE `53100`, saying to raise this |
+| `PONDRA_SPREAD_MB` | `256` | tables smaller than this are not spread over nodes |
 | `PONDRA_SQL_OPTIONS` | none | DataFusion settings, `key=value` separated by commas, applied after Pondra's own defaults |
+{/* /settings:spread */}
+
+`PONDRA_SPILL_GB`: `0`: nothing spills, and a query that needs to is refused with `53200`.
+
+`PONDRA_LANGUAGE`: the Postgres port's sessions read Pondra's SQL whatever it says, until one sets its own.
 
 ## Stopping
 
+{/* settings:stopping */}
 | Variable | Default | Meaning |
 |---|---|---|
 | `PONDRA_DRAIN_GRACE_SECS` | `0` | a node told to stop answers `GET /ready` with 503 for this long before it turns requests away, so a load balancer notices first ([upgrades](/pondra/guides/upgrades/#stop-a-node-without-dropping-work)) |
 | `PONDRA_DRAIN_SECS` | `30` | how long a stopping node waits for the requests that were running when it was told to stop to finish. Then a leader steps down and the node stops |
-| `PONDRA_REJOIN_DRAIN_SECS` | `10` | how long a node that restarts to rejoin its cluster (after its leader is gone, or a newer one leads) waits for the requests it is running to answer, at most 15 s. A node that only follows a newer leader waits `PONDRA_FOLLOW_DRAIN_SECS` instead. `0`: it restarts at once |
 | `PONDRA_FOLLOW_DRAIN_SECS` | `300` | how long a node whose leader changed, and that follows the new one, lets the requests and spread parts it is running answer before it restarts, as soon as they have; new ones go to other nodes meanwhile. `0`: it restarts as a node that claimed the term does (`PONDRA_REJOIN_DRAIN_SECS`) |
+| `PONDRA_REJOIN_DRAIN_SECS` | `10` | how long a node that restarts to rejoin its cluster (after its leader is gone, or a newer one leads) waits for the requests it is running to answer, at most 15 s. A node that only follows a newer leader waits `PONDRA_FOLLOW_DRAIN_SECS` instead. `0`: it restarts at once |
+{/* /settings:stopping */}
 
 ## Housekeeping
 
+{/* settings:housekeeping */}
 | Variable | Default | Meaning |
 |---|---|---|
-| `PONDRA_GC_SECS` | `5` for the write-ahead log and `60` for manifests on a local disk; `60` for both on a bucket | how often the catalog's write-ahead-log objects and old manifests are cleared, and how old they must be. Set it to use one value for both |
-| `PONDRA_RUNS_DAYS` | `30` | how many days the run log, `pondra.runs`, keeps. Read when the log is first made |
-| `PONDRA_STAGED_SECS` | `86400` (a day) | how old a table a `CREATE OR REPLACE TABLE` left half made may be before the leader drops it. A replace takes seconds; this is for a node that died between making the new table and putting it in place |
-| `PONDRA_LOAD_RETENTION_SECS` | `5529600` (64 days) | how long `COPY INTO` remembers the files it loaded, so a file loaded again within it, unchanged, is skipped (`pondra.loads` lists them), and how long a job id you name is remembered, so a job sent again within it is applied once. Shorter for tests |
 | `PONDRA_BUCKET_REQUESTS` | `256` | how many requests a node sends a bucket at once to start with. It halves when the bucket answers 503 or 429, and grows back, up to four times this |
+| `PONDRA_CHANGELOG_SECS` | `0` | keep the log this many seconds as a change feed: `/watch/{table}?after=N` and Kafka consumers can replay every change since then. The same as `--changelog-secs` |
+| `PONDRA_DEFAULT_FILE_FORMAT` | `parquet` | the file format a new table's files are written in when its `CREATE TABLE` names none. A session's `SET default_file_format` comes first. The same as `--default-file-format` |
+| `PONDRA_DEFAULT_TABLE_FORMAT` | `pondra` | the table format a new table is made in when its `CREATE TABLE` names none: `pondra` (`iceberg` comes with the lake's own Iceberg tables). A session's `SET default_table_format` comes first, and a table keeps the format it was made in. The same as `--default-table-format` |
 | `PONDRA_FILE_VERSIONS` | `50` | how many versions of each of the lake's files are kept ([versions](/pondra/reference/http/#files)) |
 | `PONDRA_FILE_VERSIONS_DAYS` | `90` | how many days a file's versions are kept (its newest always is) |
-| `PONDRA_KEYED_PAST` | on | A keyed table nobody else reads keeps, for its retention, the versions of its rows that its merges replace, in history files of its own, so `AT (VERSION => n)`, `AT (TIMESTAMP => t)` and `RESTORE` read it as it was then: from its making, or else from its first tier round with this on, once every node of the lake reads them (lake format 11). `off`: a keyed table keeps only each key's newest version, and `AT` refuses it. A keyed table with a `ttl` isn't read as it was yet |
-| `PONDRA_PURGE_ROWS` | `100000` | after `UPDATE`, `DELETE` and `MERGE` on an append table, its files are rewritten without the old rows once this many, or a tenth of the table, are waiting. A table that publishes a format is rewritten every round |
-| `PONDRA_LOCK_LEASE_SECS` | `60` | how long a row lock lasts on the leader without word from the transaction or write that holds it. A write whose answer was lost keeps its rows locked this long, since it may still land; another writer of those rows waits, or reaches its `lock_timeout` |
+| `PONDRA_FSYNC` | `off` | with `--ack replicated` (or `auto` in a lake of 3 or more nodes): followers flush each copy to disk before acknowledging it, so an acknowledged write survives a power loss of a follower too. The same as `--fsync` |
+| `PONDRA_GC_SECS` | `5` for the write-ahead log and `60` for manifests on a local disk; `60` for both on a bucket | how often the catalog's write-ahead-log objects and old manifests are cleared, and how old they must be. Set it to use one value for both |
+| `PONDRA_ICEBERG_FILES` | `round` | when a table published in Iceberg has a version's manifest list and metadata file written. `round`: as the version is published, for engines that read the table's folder (Snowflake, Athena, `iceberg_scan`) |
 | `PONDRA_INLINE_KB` | `64`, or `1024` while acks are replicated (`--ack replicated`, or `auto` in a lake of 3 or more nodes) | a write smaller than this is carried inside the commit. A bigger one is written as its own object first. Setting it fixes the value |
-| `PONDRA_KAFKA_GROUP_DAYS` | `7` | a Kafka consumer group that has committed an offset keeps the log's records of its topic it hasn't read yet, up to this many days old, so a consumer that stops and comes back reads every record it missed. Older ones go with retention, as Kafka's would. `0`: only `--retain-secs` and `PONDRA_CHANGELOG_SECS` keep them |
-| `PONDRA_CHANGELOG_SECS` | `0` | keep the log this many seconds as a change feed: `/watch/{table}?after=N` and Kafka consumers can replay every change since then. The same as `--changelog-secs` |
+| `PONDRA_KAFKA_GROUP_DAYS` | `7` | a Kafka consumer group that has committed an offset keeps the log's records of its topic it hasn't read yet, up to this many days old, so a consumer that stops and comes back reads every record it missed. Older ones go with retention, as Kafka's would |
+| `PONDRA_KEYED_PAST` | `on` | a keyed table nobody else reads keeps, for its retention, the versions of its rows that its merges replace, in history files of its own, so `AT (VERSION => n)`, `AT (TIMESTAMP => t)` and `RESTORE` read it as it was then |
+| `PONDRA_LOAD_RETENTION_SECS` | `5529600` (64 days) | how long `COPY INTO` remembers the files it loaded, so a file loaded again within it, unchanged, is skipped (`pondra.loads` lists them), and how long a job id you name is remembered, so a job sent again within it is applied once. Shorter for tests |
+| `PONDRA_LOCK_LEASE_SECS` | `60` | how long a row lock lasts on the leader without word from the transaction or write that holds it. A write whose answer was lost keeps its rows locked this long, since it may still land; another writer of those rows waits, or reaches its `lock_timeout` |
 | `PONDRA_PUBLISH` | none | open formats new tables are also published in, for engines that do not know Pondra: `delta`, `iceberg` or `delta,iceberg`. The same as `--publish` |
-| `PONDRA_ICEBERG_FILES` | `round` | when a table published in Iceberg has a version's manifest list and metadata file written. `round`: as the version is published, for engines that read the table's folder (Snowflake, Athena, `iceberg_scan`). `asked`: when a client of the [Iceberg REST catalog](/pondra/reference/iceberg-rest/) first loads that version, so a commit writes neither for clients that plan their scans on the server (PyIceberg, Spark and Trino through the catalog read the same rows, the files being written as they load) |
-| `PONDRA_DEFAULT_TABLE_FORMAT` | `pondra` | the table format a new table is made in when its `CREATE TABLE` names none: `pondra` (`iceberg` comes with the lake's own Iceberg tables). A session's `SET default_table_format` comes first, and a table keeps the format it was made in. The same as `--default-table-format` |
-| `PONDRA_DEFAULT_FILE_FORMAT` | `parquet` | the file format a new table's files are written in when its `CREATE TABLE` names none. A session's `SET default_file_format` comes first. The same as `--default-file-format` |
-| `PONDRA_FSYNC` | off | with `--ack replicated` (or `auto` in a lake of 3 or more nodes): followers flush each copy to disk before acknowledging it, so an acknowledged write survives a power loss of a follower too. The same as `--fsync` |
+| `PONDRA_PURGE_ROWS` | `100000` | after `UPDATE`, `DELETE` and `MERGE` on an append table, its files are rewritten without the old rows once this many, or a tenth of the table, are waiting. A table that publishes a format is rewritten every round |
+| `PONDRA_RUNS_DAYS` | `30` | how many days the run log, `pondra.runs`, keeps. Read when the log is first made |
+| `PONDRA_STAGED_SECS` | `86400` (a day) | how old a table a `CREATE OR REPLACE TABLE` left half made may be before the leader drops it. A replace takes seconds; this is for a node that died between making the new table and putting it in place |
+{/* /settings:housekeeping */}
+
+`PONDRA_KEYED_PAST`: from its making, or else from its first tier round with this on, once every node of the lake reads them (lake format 11). `off`: a keyed table keeps only each key's newest version, and `AT` refuses it. A keyed table with a `ttl` isn't read as it was yet.
+
+`PONDRA_KAFKA_GROUP_DAYS`: `0`: only `--retain-secs` and `PONDRA_CHANGELOG_SECS` keep them.
+
+`PONDRA_ICEBERG_FILES`: `asked`: when a client of the [Iceberg REST catalog](/pondra/reference/iceberg-rest/) first loads that version, so a commit writes neither for clients that plan their scans on the server (PyIceberg, Spark and Trino through the catalog read the same rows, the files being written as they load).
 
 ## Python workers
 
+{/* settings:python */}
 | Variable | Default | Meaning |
 |---|---|---|
 | `PONDRA_PROCEDURES` | four times the cores | how many Python procedures a node runs at once. Functions run one for each core |
-| `PONDRA_WORKER_MB` | `2048` | a Python worker that has grown past this many MB is stopped after its job. It also governs a session's Python: past it, the session's next cell starts empty, and a notice says so |
 | `PONDRA_WORKER_IDLE_SECS` | `60` | a Python worker idle this long is stopped |
+| `PONDRA_WORKER_MB` | `2048` | a Python worker that has grown past this many MB is stopped after its job. It also governs a session's Python: past it, the session's next cell starts empty, and a notice says so |
+{/* /settings:python */}
 
 ## AI functions
 
+{/* settings:ai */}
 | Variable | Default | Meaning |
 |---|---|---|
-| `PONDRA_AI_URL` | `http://127.0.0.1:11434/v1` | the OpenAI-compatible endpoint that [`ai_complete` and `ai_embed`](/pondra/sql/functions/#models) call |
+| `PONDRA_AI_CALLS` | `16` | requests a node has in flight to that endpoint at most, from all its queries together |
 | `PONDRA_AI_KEY` | none | sent as a bearer token to that endpoint, if it wants one |
 | `PONDRA_AI_MODEL` | `llama3.2` | the model `ai_complete` uses when the call names none |
-| `PONDRA_EMBED_MODEL` | `nomic-embed-text` | the model `ai_embed` uses when the call names none |
-| `PONDRA_AI_CALLS` | `16` | requests a node has in flight to that endpoint at most, from all its queries together |
 | `PONDRA_AI_TIMEOUT_SECS` | `300` | how long one request may take before its rows are `NULL` |
+| `PONDRA_AI_URL` | `http://127.0.0.1:11434/v1` | the OpenAI-compatible endpoint that [`ai_complete` and `ai_embed`](/pondra/sql/functions/#models) call |
+| `PONDRA_EMBED_MODEL` | `nomic-embed-text` | the model `ai_embed` uses when the call names none |
+{/* /settings:ai */}
 
 ## Sharing
 
+{/* settings:sharing */}
 | Variable | Default | Meaning |
 |---|---|---|
-| `PONDRA_SHARING_URL` | this node's `/delta-sharing` address | the address recipients reach the sharing door at, written into a profile. Set it to an address that outlives the nodes, such as a load balancer's |
-| `PONDRA_SHARE_URL_SECS` | `900` | how long a link to a shared file lasts, at most 7 days |
 | `PONDRA_SHARE_FILES_PER_MINUTE` | `10000` | the most file links a recipient may be given in a minute, from each node. More is `429` |
+| `PONDRA_SHARE_URL_SECS` | `900` | how long a link to a shared file lasts, at most 7 days |
+| `PONDRA_SHARING_URL` | this node's `/delta-sharing` address | the address recipients reach the sharing door at, written into a profile. Set it to an address that outlives the nodes, such as a load balancer's |
+{/* /settings:sharing */}
 
 ## Writes with `pondra sql`
 
@@ -246,17 +306,19 @@ They have no flag and no `PONDRA_` name. What each does, and their defaults:
 
 Do not set these. Pondra sets them for its own processes, and some are copies of flags.
 
-| Variable | Set by | Meaning |
-|---|---|---|
-| `PONDRA_OWNER_KEY` | the shell, `pondra.connect("lake")`, and `connect("lake")` in JavaScript | a random key: the node answers only the program that started it (and tokens and signed-in users), and lets that program read files on this machine through it. Nobody else may |
-| `PONDRA_ACK` | `pondra serve`, from `--ack` (`auto` by default) | when a write is acknowledged: `auto`, `durable` or `replicated`. Like `PONDRA_REPLICAS`, `serve` sets it from its flag: use the flag. A session may ask for durable acks alone: `SET ack = 'durable'` |
-| `PONDRA_REPLICAS` | `pondra serve`, from `--ack` and `--replicas` (1 with `--ack durable`) | how many nodes hold a write before it is acknowledged, for the rest of the node. Setting it in the environment has no effect: `serve` overwrites it. Use the flags |
-| `PONDRA_TRIES` | `pondra sql` | how many times a write has started over after another node took the lake |
-| `PONDRA_SERVER_URL` | `pondra serve` on a folder of lakes, in each database's node's settings (its nodes run in its process) | where the process that serves the folder is, for `DROP DATABASE` |
-| `PONDRA_NODE_KEY` | `pondra serve`, from the lake's own key, when this isn't set | the key nodes call each other with when no admin or other token is set. Every node of a lake has the same one |
-| `PONDRA_REACH` | a node, for a `pondra lead` it starts to write a backup | the places this node reaches with a secret (a backup in another bucket), and how, so the process it starts reaches them the same way |
-| `PONDRA_LAUNCHER` | `pondra.connect()`, for the node it opens in the process | the `pondra` executable the node starts its helpers with (a `pondra lead` of a lake nobody leads). A library has no executable of its own to start again |
-| `PONDRA_SUPERVISED` | `pondra server`, for the node it starts | `1`: a service manager runs the node. A node that must restart to rejoin exits with status 75, and the manager starts it again |
+{/* settings:set_by_pondra */}
+| Variable | Meaning |
+|---|---|
+| `PONDRA_ACK` | set by `pondra serve`, from `--ack` (`auto` by default): when a write is acknowledged: `auto`, `durable` or `replicated`. Like `PONDRA_REPLICAS`, `serve` sets it from its flag: use the flag. A session may ask for durable acks alone: `SET ack = 'durable'` |
+| `PONDRA_LAUNCHER` | set by `pondra.connect()`, for the node it opens in the process: the `pondra` executable the node starts its helpers with (a `pondra lead` of a lake nobody leads). A library has no executable of its own to start again |
+| `PONDRA_NODE_KEY` | set by `pondra serve`, from the lake's own key, when this isn't set: the key nodes call each other with when no admin or other token is set. Every node of a lake has the same one |
+| `PONDRA_OWNER_KEY` | set by the shell, `pondra.connect("lake")`, and `connect("lake")` in JavaScript: a random key: the node answers only the program that started it (and tokens and signed-in users), and lets that program read files on this machine through it. Nobody else may |
+| `PONDRA_REACH` | set by a node, for a `pondra lead` it starts to write a backup: the places this node reaches with a secret (a backup in another bucket), and how, so the process it starts reaches them the same way |
+| `PONDRA_REPLICAS` | set by `pondra serve`, from `--ack` and `--replicas` (1 with `--ack durable`): how many nodes hold a write before it is acknowledged, for the rest of the node. Setting it in the environment has no effect: `serve` overwrites it. Use the flags |
+| `PONDRA_SERVER_URL` | set by `pondra serve` on a folder of lakes, in each database's node's settings (its nodes run in its process): where the process that serves the folder is, for `DROP DATABASE` |
+| `PONDRA_SUPERVISED` | set by `pondra server`, for the node it starts: `1`: a service manager runs the node. A node that must restart to rejoin exits with status 75, and the manager starts it again |
+| `PONDRA_TRIES` | set by `pondra sql`: how many times a write has started over after another node took the lake |
+{/* /settings:set_by_pondra */}
 
 ## Renamed
 
@@ -274,20 +336,22 @@ an old name, so a value set under it is never dropped unseen.
 
 These print what a node does, on its standard error. Leave them off except when you are finding a problem.
 
+{/* settings:debugging */}
 | Variable | Default | Meaning |
 |---|---|---|
-| `PONDRA_DEBUG_SPREAD` | unset | `1`: why each query ran on one node, or across them, with the estimate that decided |
-| `PONDRA_DEBUG_JOIN_ORDER` | unset | `1`: each join order the planner weighs, with the rows the order written moves and the rows the order chosen moves |
-| `PONDRA_DEBUG_PG` | unset | `1`: each statement the Postgres port gets, as it arrives and as it runs |
-| `PONDRA_DEBUG_FAIL_STEP` | unset | a step's number: that step of every spread query fails once on each node, so its second try runs. It prints nothing; tests use it to check that a retried step answers as one node does |
-| `PONDRA_DEBUG_FAIL_STEP_AFTER` | unset | a step's number: as `PONDRA_DEBUG_FAIL_STEP`, but the step fails once after its shuffle's buckets are kept, so its second try reads buckets a first try left. Tests use it |
-| `PONDRA_DEBUG_OPEN_TWICE` | unset | `1`: a node opens each shuffle's job twice at once on its first step, as a retry beside a first try still planning it does; both opens share one job. Tests use it |
-| `PONDRA_DEBUG_STEPPED` | unset | `1`: a shuffle this node coordinates runs its steps one after another, each once every member answered the one before, never all at once. For comparing the two ways (the speed gate); every answer is the same |
-| `PONDRA_TRACE_COMMIT` | unset | `1`: where the leader's commits spend their time, each stage's p50 and p95 once a minute on stderr |
-| `PONDRA_TRACE_PG` | unset | `1`: where each Postgres statement's time goes |
-| `PONDRA_TRACE_QUERY` | unset | `1`: where each HTTP `/sql` statement's time goes, stage by stage, as one line on stderr |
-| `PONDRA_TRACE_RERUN` | unset | `1`: each step of a materialized view's run and its time (a view that runs its query again), and each of its queries' operators with their bytes: peak memory, spilled, read |
-| `PONDRA_TRACE_START` | unset | `1`: a cold start's steps and their times (`tools/cold_trace.sh`) |
+| `PONDRA_DEBUG_FAIL_STEP` | none | a step's number: that step of every spread query fails once on each node, so its second try runs. It prints nothing; tests use it to check that a retried step answers as one node does |
+| `PONDRA_DEBUG_FAIL_STEP_AFTER` | none | a step's number: as `PONDRA_DEBUG_FAIL_STEP`, but the step fails once after its shuffle's buckets are kept, so its second try reads buckets a first try left. Tests use it |
+| `PONDRA_DEBUG_JOIN_ORDER` | none | `1`: each join order the planner weighs, with the rows the order written moves and the rows the order chosen moves |
+| `PONDRA_DEBUG_OPEN_TWICE` | none | `1`: a node opens each shuffle's job twice at once on its first step, as a retry beside a first try still planning it does; both opens share one job. Tests use it |
+| `PONDRA_DEBUG_PG` | none | `1`: each statement the Postgres port gets, as it arrives and as it runs |
+| `PONDRA_DEBUG_SPREAD` | none | `1`: why each query ran on one node, or across them, with the estimate that decided |
+| `PONDRA_DEBUG_STEPPED` | none | `1`: a shuffle this node coordinates runs its steps one after another, each once every member answered the one before, never all at once. For comparing the two ways (the speed gate); every answer is the same |
+| `PONDRA_TRACE_COMMIT` | none | `1`: where the leader's commits spend their time, each stage's p50 and p95 once a minute on stderr |
+| `PONDRA_TRACE_PG` | none | `1`: where each Postgres statement's time goes |
+| `PONDRA_TRACE_QUERY` | none | `1`: where each HTTP `/sql` statement's time goes, stage by stage, as one line on stderr |
+| `PONDRA_TRACE_RERUN` | none | `1`: each step of a materialized view's run and its time (a view that runs its query again), and each of its queries' operators with their bytes: peak memory, spilled, read |
+| `PONDRA_TRACE_START` | none | `1`: a cold start's steps and their times (`tools/cold_trace.sh`) |
+{/* /settings:debugging */}
 
 <Aside type="caution">
 The variables the test suite sets to break things on purpose are not listed here. Don't set any

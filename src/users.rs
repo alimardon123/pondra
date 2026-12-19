@@ -1833,7 +1833,7 @@ async fn principal_with(lake: &Lake, user: &str, claimed: &[String], unmade: boo
     };
     // (READ ONLY: a reader's role, whatever it is granted; a superuser takes no option from a role or public)
     let role = if superuser { Role::Admin } else if access.writes() && !access.limits.read_only() { Role::Write } else { Role::Read };
-    Ok(Principal { name: user.to_string(), role, scope: if superuser { crate::rights::Scope::everything() } else { crate::rights::Scope::granted(access) }, door: "node", from: None, operator: false, epoch, until: None, reads: false, provider: None }.asking())
+    Ok(Principal { name: user.to_string(), role, scope: if superuser { crate::rights::Scope::everything() } else { crate::rights::Scope::granted(access) }, door: "node", from: None, client_name: None, operator: false, epoch, until: None, reads: false, provider: None }.asking())
 }
 
 /// Seconds as said: `90 seconds`, `5 minutes`, `1 hour`.

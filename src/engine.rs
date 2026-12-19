@@ -283,6 +283,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
+        r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "file_formats", columns: crate::file_formats::COLUMNS, rows: crate::lists::Rows::Built(crate::file_formats::rows) }); // (a table's data files' formats: `file_format`)
         crate::node_metrics::register(r); // (the node's metrics, which /metrics and pondra.metrics walk)
         #[cfg(feature = "lake")] // (how each kind of plan node takes a change, the aggregates that add up: `rules_of_change.rs`)
         crate::rules_of_change::register(r);
@@ -385,10 +386,11 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
 
 /// `pondra.functions`' columns: a function's name, whether it is a `scalar`, `aggregate`, `window` or `table` function,
 /// and the set that gives it, its `source` (`datafusion` for DataFusion's own, else its extension's: `engine`, `spark`, `postgres`…);
-/// a name refused where it is called has what it says in `refused` and its SQLSTATE in `code`.
+/// a name refused where it is called has what it says in `refused` and its SQLSTATE in `code`. `about` and `example` are
+/// its `documentation()`'s description and syntax example (null where it has none: a table function's, a refused name's).
 const FUNCTION_COLUMNS: &[(&str, crate::lists::Cell)] = {
     use crate::lists::Cell::Text;
-    &[("name", Text), ("kind", Text), ("source", Text), ("refused", Text), ("code", Text)]
+    &[("name", Text), ("kind", Text), ("source", Text), ("refused", Text), ("code", Text), ("about", Text), ("example", Text)]
 };
 
 /// One row per function a session has, made as `session` makes one: DataFusion's, then each set in turn, a name the
@@ -425,10 +427,22 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
             }
         }
     }
-    let mut rows: Vec<serde_json::Value> = set.iter().map(|((name, kind), (set, _))| serde_json::json!({"name": name, "kind": kind, "source": set, "refused": null, "code": null})).collect();
+    // (what each says of itself, read once from the session every set made: its function under a name is the one the
+    // last set to change it gave)
+    let last = ctx.state();
+    let documented = |name: &str, kind: &str| match kind {
+        "scalar" => last.scalar_functions().get(name).and_then(|f| f.documentation()),
+        "aggregate" => last.aggregate_functions().get(name).and_then(|f| f.documentation()),
+        "window" => last.window_functions().get(name).and_then(|f| f.documentation()),
+        _ => None, // (a table function has none)
+    };
+    let mut rows: Vec<serde_json::Value> = set.iter().map(|((name, kind), (set, _))| {
+        let d = documented(name, kind);
+        serde_json::json!({"name": name, "kind": kind, "source": set, "refused": null, "code": null, "about": d.map(|d| &d.description), "example": d.map(|d| &d.syntax_example)})
+    }).collect();
     // (and the names refused where they are called, with what each says: none is a function, a test checks)
     let refused = r.find::<crate::refusals::Refusals>().into_iter().flat_map(|f| f.names()).filter(|n| n.kind == crate::refusals::Named::Function);
-    rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said(), "code": n.code})));
+    rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said(), "code": n.code, "about": null, "example": null})));
     rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     rows
 }

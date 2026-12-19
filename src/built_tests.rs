@@ -2186,3 +2186,87 @@ mod store {
         Ok(())
     }
 }
+
+mod entries {
+    use crate::lists::{Lists, Rows};
+    use crate::registry::{Extension, Registry};
+    use serde_json::Value;
+
+    /// This build with each entry template: the registry the lists are read from.
+    fn registry() -> Registry {
+        let mut exts: Vec<&dyn Extension> = crate::built_in().extensions.to_vec();
+        exts.push(&crate::entry_templates::TEMPLATES);
+        Registry::build(&exts)
+    }
+
+    /// The rows of the list `name` in `r`, as its build gives them.
+    fn list_rows(r: &Registry, name: &str) -> Vec<Value> {
+        let list = r.section::<Lists>().all().iter().find(|l| l.name == name).unwrap_or_else(|| panic!("pondra.{name} is listed"));
+        let Rows::Built(rows) = list.rows else { panic!("pondra.{name} is the build's") };
+        rows(r)
+    }
+
+    /// The rows `agent:functions` (the agent guide) selects: an extension's, not refused, not `pondra_`-named.
+    fn own(f: &Value) -> bool {
+        f["refused"].is_null() && !matches!(f["source"].as_str(), Some("datafusion" | "postgres" | "spark")) && !f["name"].as_str().is_some_and(|n| n.starts_with("pondra_"))
+    }
+
+    /// One file and one register line reach every list: each template's entry is a row of its list with what its template
+    /// says, and passes the filters the generated tables select by (`agent:functions`, `statements:all`).
+    #[test]
+    fn one_file_and_one_register_line_reach_every_list() {
+        let r = registry();
+        let functions = list_rows(&r, "functions");
+        let f = functions.iter().find(|f| f["name"] == "template_double").expect("the function template is listed");
+        assert_eq!((f["kind"].as_str(), f["source"].as_str()), (Some("scalar"), Some("entry_templates")), "{f}");
+        assert_eq!(f["about"], crate::entry_templates::function::ABOUT, "{f}");
+        assert_eq!(f["example"], crate::entry_templates::function::EXAMPLE, "{f}");
+        assert!(own(f), "{f} is in the agent guide's functions");
+
+        let formats = list_rows(&r, "file_formats");
+        let t = formats.iter().find(|t| t["name"] == "template").expect("the file format template is listed");
+        let parquet = formats.iter().find(|t| t["name"] == "parquet").expect("Parquet is listed");
+        assert_eq!((t["ending"].as_str(), t["about"].as_str()), (Some("template"), Some(crate::entry_templates::file_format::ABOUT)), "{t}");
+        for flag in ["late_rows", "key_lookups", "hot_tier", "row_ids", "split_files"] {
+            assert_eq!(t[flag], parquet[flag], "{flag}: the template's is Parquet's, as it delegates");
+        }
+
+        #[cfg(feature = "lake")]
+        {
+            let statements = list_rows(&r, "statements");
+            let s = statements.iter().find(|s| s["statement"] == "TEMPLATE NOTE").expect("the statement template is listed");
+            assert_eq!((s["extension"].as_str(), s["about"].as_str(), s["example"].as_str()), (Some("entry_templates"), Some(crate::entry_templates::statement::ABOUT), Some(crate::entry_templates::statement::EXAMPLE)), "{s}");
+            assert!(s["refused"].is_null(), "{s} is taken, so on statements:all's page");
+        }
+    }
+
+    /// Each template's first doc line says where its register line goes, so a copy is one file and one line.
+    #[test]
+    fn each_kinds_template_says_where_its_line_goes() {
+        for (name, text) in [
+            ("function.rs", include_str!("entry_templates/function.rs")),
+            ("file_format.rs", include_str!("entry_templates/file_format.rs")),
+            ("statement.rs", include_str!("entry_templates/statement.rs")),
+        ] {
+            let first = text.lines().next().unwrap_or("");
+            assert!(first.starts_with("//!") && first.contains("register line"), "{name}: its first doc line says where its register line goes: {first}");
+        }
+    }
+
+    /// Every setting of this build but a test's says what it is, in `pondra.settings`: its topic, and an about of one line
+    /// (no newline, at most 300 chars). A set by Pondra is a starter's, or one `serve`, `sql` or `connect` sets.
+    #[test]
+    fn every_setting_says_what_it_is() {
+        let rows = list_rows(&registry(), "settings");
+        assert!(rows.len() > 150, "the build's settings are listed: {}", rows.len());
+        for row in rows.iter().filter(|x| x["who"] != "test") {
+            let name = row["name"].as_str().unwrap_or_default();
+            let about = row["about"].as_str().unwrap_or_default();
+            assert!(row["topic"].is_string(), "{name} has no topic");
+            assert!(!about.is_empty() && !about.contains('\n') && about.chars().count() <= 300, "{name} says {about:?}");
+            if row["topic"] == "set_by_pondra" {
+                assert!(row["who"] == "starter" || matches!(row["variable"].as_str(), Some("PONDRA_ACK" | "PONDRA_REPLICAS" | "PONDRA_LAUNCHER" | "PONDRA_TRIES")), "{name} is told as set by Pondra");
+            }
+        }
+    }
+}

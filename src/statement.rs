@@ -1092,6 +1092,13 @@ pub(crate) fn owner(home: &crate::store::Lake, auth: &crate::auth::Auth, headers
 /// node meanwhile. Each door adds it (HTTP's `held_session`, a page's `lake_sql`).
 pub const HELD_SESSION: (&str, &str) = ("x-pondra-session", "held");
 
+/// The mark that the session a request names is answering its client (`txn::Talking`): an HTTP reply holds it until its
+/// last byte is written (`server::sql`), so its transaction isn't idle meanwhile.
+#[cfg(feature = "doors")]
+pub fn talking(home: &crate::store::Lake, headers: &http::HeaderMap, user: &str) -> crate::txn::Talking {
+    crate::txn::talking(temp::named(home, temp::of(home, headers, user).ok().flatten()))
+}
+
 /// What a node says to every request but the cluster's own while it leads but can't reach the bucket
 /// (`members::CUT_OFF_SAYS`, 57P03): it can't commit, and another node leads in a moment. A door that turns requests away
 /// before they run says it (HTTP's `guard`).

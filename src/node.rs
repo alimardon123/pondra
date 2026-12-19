@@ -11914,6 +11914,34 @@ mod tests {
         crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map_err(|e| e.context(sql.to_string()))
     }
 
+    /// A measure view's own query is its measures' hand form (`sum(list_price) AS MEASURE stock_value` over `products`
+    /// alone): its author's text, read for its reader (`routines::expand_stored`), not the asker's query, so the checks
+    /// (semantic S3-7) tell it nothing. Under `measure_checks = 'error'` a read of the view answers and `pondra.find`
+    /// finds its measure by a synonym, while the asker's own hand form is still refused (12-18: the read was refused and
+    /// find listed nothing, as the agent bench's meaning lane found).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_measure_views_own_query_is_told_nothing_under_strict_checks() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let s = "strict-checks";
+            for sql in [
+                "CREATE TABLE products (id BIGINT, list_price DOUBLE)",
+                "INSERT INTO products VALUES (1, 2.5), (2, 4)",
+                "CREATE VIEW catalog AS SELECT id, sum(list_price) AS MEASURE stock_value WITH (synonyms = ['shelf worth']) FROM products",
+                "SET measure_checks = 'error'",
+            ] {
+                in_session(&app, s, sql).await.unwrap();
+            }
+            assert_eq!(in_session_rows(&app, s, "SELECT id FROM catalog ORDER BY id").await.unwrap(), "1\n2");
+            assert_eq!(in_session_rows(&app, s, "SELECT MEASURE(stock_value) FROM catalog").await.unwrap(), "6.5");
+            assert_eq!(in_session_rows(&app, s, "SELECT name, matched FROM pondra.find('shelf worth')").await.unwrap(), "stock_value synonyms");
+            let hand = in_session_rows(&app, s, "SELECT sum(list_price) FROM products").await.unwrap_err();
+            assert!(format!("{hand:#}").contains("is the measure stock_value of catalog"), "the asker's own hand form is refused: {hand:#}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// The run of each row left out (`pondra$rejects`' `run`), in the order `findings` reads them.
     async fn left_out_runs(app: &crate::app::App) -> Vec<String> {
         let (lake, scope) = (&app.lake, &crate::auth::Principal::node().scope);
@@ -14445,6 +14473,37 @@ mod tests {
             tokio::time::sleep(idle).await;
             in_session(&app, "c", "COMMIT").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t").await.unwrap(), "4", "the idle ones' writes dropped");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A session answering its client (`txn::talking`) isn't idle in its transaction, however long it answers: the idle time
+    /// starts when its last message ends, and a session that waits for its client ends as it did (25P03).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_answering_its_client_is_not_idle_in_its_transaction() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let limit = std::time::Duration::from_millis(400);
+            in_session(&app, "a", "BEGIN").await.unwrap();
+            in_session(&app, "a", "INSERT INTO t VALUES (1)").await.unwrap();
+            in_session(&app, "a", "SET idle_in_transaction_session_timeout = '400ms'").await.unwrap();
+            let talking = crate::txn::talking(crate::temp::named(&app.lake, Some("a".into())));
+            tokio::time::sleep(limit * 3).await; // (three limits: many upkeep ticks while it answers)
+            drop(talking);
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await; // (under the limit: a drop that didn't restart it would show)
+            in_session(&app, "a", "COMMIT").await.unwrap();
+            assert_eq!(in_session_rows(&app, "a", "SELECT count(*) AS n FROM t").await.unwrap(), "1");
+            in_session(&app, "b", "SET idle_in_transaction_session_timeout = '400ms'").await.unwrap();
+            in_session(&app, "b", "BEGIN").await.unwrap();
+            in_session(&app, "b", "INSERT INTO t VALUES (2)").await.unwrap();
+            drop(crate::txn::talking(crate::temp::named(&app.lake, Some("b".into()))));
+            tokio::time::sleep(limit * 3).await;
+            let e = in_session(&app, "b", "COMMIT").await.expect_err("idle since its mark ended");
+            assert_eq!(crate::codes::of(&e), "25P03", "{e:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

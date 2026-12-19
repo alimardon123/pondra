@@ -17,7 +17,7 @@
 //! - A prepared statement is kept as its text. `EXECUTE` puts its arguments where `$1`, `$2`, …
 //!   were (cast to the types `PREPARE` gave) and runs it as if it were sent: a query or a write.
 use crate::answer::Kind;
-use crate::settings::{session as own, Kind::{Bool, Int, List, Text, Time}, Scope, Setting, Unset::{Is, No}, Who};
+use crate::settings::{session as own, Kind::{Bool, Int, List, Text, Time}, Scope, Setting, Topic, Unset::{Is, No}, Who};
 use crate::store::Lake;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::datatypes::DataType;
@@ -288,25 +288,41 @@ const ON: &[&str] = &["on", "true", "1", "yes"];
 /// what is done one way here; the others' values are refused by name with their SQLSTATE). The node's settings a session may
 /// set over it are the node's entries (`Setting::session`: `statement_timeout`, `language`, the table and file formats).
 const SESSION: &[Setting] = &[
-    own("search_path", List, Is("public")), // (`path.rs`)
-    own("lock_timeout", Time, Is("0")),     // (`locks::lock_wait`)
-    own("idle_in_transaction_session_timeout", Time, Is("0")), // (`txn::Idle`: the shorter of it and PONDRA_TXN_IDLE_SECS; 0 is the node's)
-    own("default_transaction_read_only", Bool, Is("off")), // (`txn.rs`, as SET SESSION CHARACTERISTICS sets it)
-    own("default_transaction_isolation", Text, Is("read committed")).only(LEVELS, "0A000", SERIALIZABLE),
-    own("transaction_isolation", Text, Is("read committed")).only(LEVELS, "0A000", SERIALIZABLE),
-    own("timezone", Text, Is("UTC")).kept_as("datafusion.execution.time_zone").also(&["time zone", "time.zone"]),
+    own("search_path", List, Is("public"))
+        .on(Topic::Session, r#"the session's path of schemas: a name with one part is looked for in each, in order (`SET search_path TO crm, public`)"#), // (`path.rs`)
+    own("lock_timeout", Time, Is("0"))
+        .on(Topic::Session, r#"how long a statement waits for a lock before it is refused, as Postgres writes a time (`500ms`, `2s`, `1min`); 0 is none"#),     // (`locks::lock_wait`)
+    own("idle_in_transaction_session_timeout", Time, Is("0"))
+        .on(Topic::Session, r#"how long a session may sit idle in a transaction before it ends: the shorter of this and `PONDRA_TXN_IDLE_SECS`; 0 is the node's"#), // (`txn::Idle`: the shorter of it and PONDRA_TXN_IDLE_SECS; 0 is the node's)
+    own("default_transaction_read_only", Bool, Is("off"))
+        .on(Topic::Session, r#"whether a new transaction is read-only (`on` or `off`), as `SET SESSION CHARACTERISTICS` sets it"#), // (`txn.rs`, as SET SESSION CHARACTERISTICS sets it)
+    own("default_transaction_isolation", Text, Is("read committed")).only(LEVELS, "0A000", SERIALIZABLE)
+        .on(Topic::Session, r#"the isolation level a new transaction starts at: `read committed`, `read uncommitted` or `repeatable read`"#),
+    own("transaction_isolation", Text, Is("read committed")).only(LEVELS, "0A000", SERIALIZABLE)
+        .on(Topic::Session, r#"the isolation level of the current transaction, the same choice as `default_transaction_isolation`"#),
+    own("timezone", Text, Is("UTC")).kept_as("datafusion.execution.time_zone").also(&["time zone", "time.zone"])
+        .on(Topic::Session, r#"the time zone the session's times are read and shown in: a name, or hours east of Greenwich (`datafusion.execution.time_zone`)"#),
     // (DuckDB's: how many parts a query runs in at once; the node's, by its cores and memory, until set)
-    own("threads", Int, No).kept_as("datafusion.execution.target_partitions").also(&["worker_threads"]),
-    own("agent_answer_bytes", Int, Is("32768")), // (`answer.rs`'s `agent` format: the bytes an answer may take, the first row always sent)
+    own("threads", Int, No).kept_as("datafusion.execution.target_partitions").also(&["worker_threads"])
+        .on(Topic::Session, r#"how many parts a query runs in at once in this session, as DuckDB names it; the node's cores and memory decide it until set"#),
+    own("agent_answer_bytes", Int, Is("32768"))
+        .on(Topic::Session, r#"how many bytes an `?format=agent` answer may take in this session (32768 by default; the first row is always sent)"#), // (`answer.rs`'s `agent` format: the bytes an answer may take, the first row always sent)
     // (how a query that likely counts wrong is told, as its role's MEASURE_CHECKS says; the strictest of the two wins: `measure_checks`)
-    own("measure_checks", Text, Is("notice")).only(&["error", "notice", "off"], "22023", "it is 'error', 'notice' or 'off' (the stricter of this and the role's holds)"),
-    own("application_name", Text, No), // (`pg_catalog.rs`, the sessions' list)
-    own("client_encoding", Text, Is("UTF8")).only(&["utf8", "utf-8", "unicode", "utf8mb4", "utf8mb3"], "22023", "text is UTF-8 here: SET client_encoding = 'UTF8'"),
-    own("standard_conforming_strings", Bool, Is("on")).only(ON, "22023", "a backslash in '…' is itself here, as Postgres has it by default; E'a\\nb' writes an escape"),
-    own("autocommit", Bool, Is("on")).only(ON, "22023", "each statement commits on its own here: BEGIN … COMMIT makes several one"),
+    own("measure_checks", Text, Is("notice")).only(&["error", "notice", "off"], "22023", "it is 'error', 'notice' or 'off' (the stricter of this and the role's holds)")
+        .on(Topic::Session, r#"how a query that likely counts wrong is told in this session: `notice`, `error` (refused before it runs, `42000`) or `off`"#),
+    own("application_name", Text, No)
+        .on(Topic::Session, r#"the client's name for the session, which Postgres clients set as they connect; kept and shown by `SHOW`"#), // (`pg_catalog.rs`, the sessions' list)
+    own("client_encoding", Text, Is("UTF8")).only(&["utf8", "utf-8", "unicode", "utf8mb4", "utf8mb3"], "22023", "text is UTF-8 here: SET client_encoding = 'UTF8'")
+        .on(Topic::Session, r#"the text encoding of the session: `UTF8`, the only one here, since text is UTF-8; any other is refused"#),
+    own("standard_conforming_strings", Bool, Is("on")).only(ON, "22023", "a backslash in '…' is itself here, as Postgres has it by default; E'a\\nb' writes an escape")
+        .on(Topic::Session, r#"Postgres's option for backslashes in string literals, checked as it is set"#),
+    own("autocommit", Bool, Is("on")).only(ON, "22023", "each statement commits on its own here: BEGIN … COMMIT makes several one")
+        .on(Topic::Session, r#"whether a statement outside a transaction commits by itself, checked as it is set"#),
     // (by its name too, `SET role = …` or `set_config('role', …)`, which would only say so: 11-28 audit L1)
-    own("role", Text, Is("none")).only(&["none"], "0A000", ROLE_IS_SIGN_INS),
-    own("session_authorization", Text, No).only(&[], "0A000", AUTHORIZATION_IS_SIGN_INS),
+    own("role", Text, Is("none")).only(&["none"], "0A000", ROLE_IS_SIGN_INS)
+        .on(Topic::Session, r#"the role the session's statements run as, checked as it is set"#),
+    own("session_authorization", Text, No).only(&[], "0A000", AUTHORIZATION_IS_SIGN_INS)
+        .on(Topic::Session, r#"the user the session is authorized as, Postgres's name for it; kept and shown by `SHOW`"#),
 ];
 
 /// A session's settings in the registry (`core_statements`): its own (`SESSION`) in the settings section, and what each

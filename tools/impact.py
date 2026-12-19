@@ -78,7 +78,7 @@ UNITS = {
 INERT = re.compile(r"^(tools/(layers(\.txt|-baseline\.txt|\.py)|scope(_check\.py|-baseline\.txt)|per_node_check\.py|startup\.txt"
                    r"|train(_test)?\.py|soak\.py|impact_test\.py)|tests/.+|web/.+|python/dbt-pondra/.+|docs/forms\.json|[^/]+\.md|docs/.+\.md"
                    r"|\.github/workflows/(?!(build|upgrade|resilience)\.yml$).+)$")
-DOCS = re.compile(r"^(site/|examples/|docs/(surface\.json|glossary\.md)$)")  # (the website and its examples: docs_check)
+DOCS = re.compile(r"^(site/|examples/|docs/(surface\.json|glossary\.md)$|(.+/)?(AGENTS|CLAUDE)\.md$|docs/agents/.+\.md$)")  # (the website and its examples: docs_check; the agents' files: docs_check --agents)
 ALWAYS = ("brand",)  # (brand_check reads every tracked file, for a copy of the mark anywhere: under a second)
 UNREAD = {"harness.py", "impact.py", "impact_test.py", "cover.py"}  # (scripts `readers` doesn't look in: harness.py by its sections)
 

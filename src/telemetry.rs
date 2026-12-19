@@ -9,7 +9,7 @@ use crate::jobs::{self, On, Wakes};
 use crate::lake_state::LakeState;
 use crate::node_metrics::{self, Entries, Metric};
 use crate::registry;
-use crate::settings::{standard, Kind as Shape, Setting, Unset};
+use crate::settings::{standard, Kind as Shape, Setting, Topic, Unset};
 use crate::store::Lake;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -23,38 +23,56 @@ use std::time::Duration;
 /// The variables OpenTelemetry names, which a node reads as the standard does (the registry's settings section).
 pub const SETTINGS: &[Setting] = &[
     // The collector's base URL: `/v1/metrics` is added to it (`url`).
-    standard("OTEL_EXPORTER_OTLP_ENDPOINT", Shape::Url, Unset::No),
+    standard("OTEL_EXPORTER_OTLP_ENDPOINT", Shape::Url, Unset::No)
+        .on(Topic::Telemetry, r#"the collector's base URL. The node posts its metrics to `/v1/metrics` under it"#),
     // The full URL the metrics are sent to, taken as it is (it wins over the base one).
-    standard("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", Shape::Url, Unset::No),
+    standard("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", Shape::Url, Unset::No)
+        .on(Topic::Telemetry, r#"the full URL the metrics are posted to, taken as it is. It wins over the base URL"#),
     // Headers sent with each push, `k=v,k2=v2`, the values percent-decoded (`headers`).
-    standard("OTEL_EXPORTER_OTLP_HEADERS", Shape::Secret, Unset::No),
+    standard("OTEL_EXPORTER_OTLP_HEADERS", Shape::Secret, Unset::No)
+        .on(Topic::Telemetry, r#"headers sent with each push, as `k=v,k2=v2`. Each value is percent-decoded, so `abc%20d` is `abc d`. A push follows a redirect only on its endpoint's own scheme, host and port, so these headers never reach another host"#),
     // How often a node pushes, in ms.
-    standard("OTEL_METRIC_EXPORT_INTERVAL", Shape::Int, Unset::Is("60000")),
+    standard("OTEL_METRIC_EXPORT_INTERVAL", Shape::Int, Unset::Is("60000"))
+        .on(Topic::Telemetry, r#"how often a node pushes, in milliseconds"#),
     // How long a push may take, in ms.
-    standard("OTEL_EXPORTER_OTLP_TIMEOUT", Shape::Int, Unset::Is("10000")),
+    standard("OTEL_EXPORTER_OTLP_TIMEOUT", Shape::Int, Unset::Is("10000"))
+        .on(Topic::Telemetry, r#"how long a push may take, in milliseconds"#),
     // The wire protocol: a node sends `http/json` only, and a push with any other fails, saying so (`protocol`).
-    standard("OTEL_EXPORTER_OTLP_PROTOCOL", Shape::Text, Unset::Is("http/json")),
+    standard("OTEL_EXPORTER_OTLP_PROTOCOL", Shape::Text, Unset::Is("http/json"))
+        .on(Topic::Telemetry, r#"the protocol: the metrics' and the spans' own win over the general one. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails each metrics push, or for the spans sends none, saying so once in the node's log; the message names the variable"#),
     // The metrics' own protocol (it wins over the one above).
-    standard("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", Shape::Text, Unset::No),
+    standard("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", Shape::Text, Unset::No)
+        .on(Topic::Telemetry, r#"the protocol: the metrics' and the spans' own win over the general one. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails each metrics push, or for the spans sends none, saying so once in the node's log; the message names the variable"#)
+        .says_default(r#"`http/json`"#),
     // The spans' own protocol (it wins over the general one), the same `http/json` only.
-    standard("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", Shape::Text, Unset::No),
+    standard("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", Shape::Text, Unset::No)
+        .on(Topic::Telemetry, r#"the protocol: the metrics' and the spans' own win over the general one. A node sends `http/json` only: any other (an SDK's default `http/protobuf`, or `grpc`) fails each metrics push, or for the spans sends none, saying so once in the node's log; the message names the variable"#)
+        .says_default(r#"`http/json`"#),
     // `true` sends nothing, whatever else is set.
-    standard("OTEL_SDK_DISABLED", Shape::Bool, Unset::Is("false")),
+    standard("OTEL_SDK_DISABLED", Shape::Bool, Unset::Is("false"))
+        .on(Topic::Telemetry, r#"`true` sends nothing, whatever else is set"#),
     // The service's name in the resource.
-    standard("OTEL_SERVICE_NAME", Shape::Text, Unset::Is("pondra")),
+    standard("OTEL_SERVICE_NAME", Shape::Text, Unset::Is("pondra"))
+        .on(Topic::Telemetry, r#"the service's name in the resource"#),
     // Resource attributes, `k=v,…`, added to the resource after the node's own.
-    standard("OTEL_RESOURCE_ATTRIBUTES", Shape::List, Unset::No),
+    standard("OTEL_RESOURCE_ATTRIBUTES", Shape::List, Unset::No)
+        .on(Topic::Telemetry, r#"more resource attributes, as `k=v,k2=v2`"#),
     // The full URL the spans are sent to, taken as it is (it wins over the base one: `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/traces`).
-    standard("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", Shape::Url, Unset::No),
+    standard("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", Shape::Url, Unset::No)
+        .on(Topic::Telemetry, r#"the full URL the spans are posted to, taken as it is. It wins over the base URL, under which the spans go to `/v1/traces`"#),
     // How many finished spans may wait to be sent; one more is dropped and counted (`pondra_spans_dropped_total`).
-    standard("OTEL_BSP_MAX_QUEUE_SIZE", Shape::Int, Unset::Is("2048")),
+    standard("OTEL_BSP_MAX_QUEUE_SIZE", Shape::Int, Unset::Is("2048"))
+        .on(Topic::Telemetry, r#"how many finished spans may wait to be sent. One more is dropped and counted"#),
     // How many queued spans make a batch: once that many wait, the push runs at once, not at its next 10 s.
-    standard("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", Shape::Int, Unset::Is("512")),
+    standard("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", Shape::Int, Unset::Is("512"))
+        .on(Topic::Telemetry, r#"the most spans one POST carries; once this many wait, they are sent at once, not at the next 10-second look"#),
     // Which traces are kept: `always_on`, `always_off`, `traceidratio`, or one of these `parentbased_` ones, which follow the
     // caller's sampling flag where there is a caller (`Sampler::of`). Anything else is `parentbased_always_on`.
-    standard("OTEL_TRACES_SAMPLER", Shape::Text, Unset::Is("parentbased_always_on")),
+    standard("OTEL_TRACES_SAMPLER", Shape::Text, Unset::Is("parentbased_always_on"))
+        .on(Topic::Telemetry, r#"which traces are kept: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off` or `parentbased_traceidratio`. Any other name is the default"#),
     // The share of traces the ratio samplers keep, from 0 to 1.
-    standard("OTEL_TRACES_SAMPLER_ARG", Shape::Float, Unset::Is("1.0")),
+    standard("OTEL_TRACES_SAMPLER_ARG", Shape::Float, Unset::Is("1.0"))
+        .on(Topic::Telemetry, r#"the share of traces the ratio samplers keep, from 0 to 1"#),
 ];
 
 /// The telemetry extension: its settings, its push job and the state the push keeps for each lake.

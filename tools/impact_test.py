@@ -212,7 +212,7 @@ class Pick(unittest.TestCase):
         self.assertEqual(self.pick({"tools/something_new.py": "print(1)\n"}), set())  # (no check imports or runs it)
         with self.assertRaises(impact.Every):
             self.pick({"js/index.js": "x\n"})
-        self.assertEqual(self.pick({"AGENTS.md": "x\n", "tests/a.rs": "fn t() {}\n"}), set())
+        self.assertEqual(self.pick({"README.md": "x\n", "tests/a.rs": "fn t() {}\n"}), set())
 
     def test_a_module_a_section_imports_runs_that_section(self):
         h = HARNESS.replace("def windows():\n    return 2", "def windows():\n    import shapes\n    return 2")
@@ -223,7 +223,7 @@ class Pick(unittest.TestCase):
     def test_a_unit_that_failed_on_the_map_runs_always(self):
         self.map = impact.Map({"units": [{"unit": "harness.upsert", "ok": False, "processes": 1, "functions": 1},
                                          {"unit": "harness.windows", "ok": True, "processes": 1, "functions": 1}], "files": {}})
-        self.assertEqual(self.pick({"AGENTS.md": "y\n"}), {"harness.upsert"})
+        self.assertEqual(self.pick({"README.md": "y\n"}), {"harness.upsert"})
 
 
     def test_a_file_a_check_opens_as_text_runs_that_check(self):
@@ -243,7 +243,11 @@ class Pick(unittest.TestCase):
 
     def test_brand_runs_always(self):
         self.map = impact.Map({"units": [{"unit": u, "ok": True, "processes": 1, "functions": 1} for u in UNITS + ["brand"]], "files": FILES})
-        self.assertEqual(self.pick({"AGENTS.md": "z\n"}), {"brand"})
+        self.assertEqual(self.pick({"README.md": "z\n"}), {"brand"})
+
+    def test_the_agents_files_run_the_docs_part(self):
+        for f in ["AGENTS.md", "src/AGENTS.md", "web/CLAUDE.md", "docs/agents/invariants/views.md"]:
+            self.assertEqual(self.pick({f: "x\n"}), {"docs"})
 
 class Tokens(unittest.TestCase):
     def test_items_and_their_lines(self):
