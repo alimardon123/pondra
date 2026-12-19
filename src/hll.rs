@@ -3,14 +3,14 @@
 //! registers and the same estimator, with three changes. Every hash is `hashes::value_hashes` (a stable hash, the same on
 //! every build and machine), so a sketch written to disk merges right later. The estimate is a function of the set of
 //! distinct hashes alone, so one pass, a GROUP BY's groups and any merge of any split agree exactly. And the state is one
-//! BINARY in Pondra's format (`view`): a sparse list of hashes up to 256 of them, or 16,384 registers.
+//! BINARY in Pondra's format (`view`): a small table of up to 256 distinct hashes, or 16,384 registers.
 //!
 //! The estimator uses IEEE-exact operations only (no `powi`, no `ln`), so its answer is the same on every platform.
 
-use crate::hashes::{hashable, value_hashes};
+use crate::hashes::{bool_hash, hashable, int_hash, value_hashes};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, BinaryViewArray, BooleanArray, LargeBinaryArray, UInt64Array};
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, FieldRef, Int16Type, Int8Type, UInt16Type, UInt8Type};
 use datafusion::common::{exec_err, not_impl_err, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::format_state_name;
@@ -61,58 +61,138 @@ enum Gives {
     State,
 }
 
-/// One group's sketch: a sorted, deduplicated list of hashes while there are at most `SPARSE_LIMIT` of them (unsettled
-/// between compactions: duplicates may sit in it), else the registers.
+/// Up to `SPARSE_LIMIT` distinct hashes, in an open-addressing table (linear probing); 0 marks an empty slot, so the
+/// hash 0 is kept as a flag.
+#[derive(Debug, Default)]
+struct Small {
+    slots: Box<[u64]>,
+    len: u16,
+    zero: bool,
+}
+
+/// The index of `h`'s slot, and whether it holds `h`; else the empty slot `h` goes to. `slots` is never empty, has a
+/// power-of-two length, and is never full.
+#[inline]
+fn find(slots: &[u64], h: u64) -> (usize, bool) {
+    let n = slots.len();
+    let mut i = (h >> (64 - n.trailing_zeros())) as usize;
+    loop {
+        let s = slots[i];
+        if s == h || s == 0 {
+            return (i, s == h);
+        }
+        i = (i + 1) & (n - 1);
+    }
+}
+
+impl Small {
+    /// The held hashes, 0 included if held, sorted ascending.
+    fn sorted(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.slots.iter().copied().filter(|&h| h != 0).collect();
+        if self.zero {
+            v.push(0);
+        }
+        v.sort_unstable();
+        v
+    }
+
+    /// Re-hashes the held hashes into `n` slots (8 for an empty table); returns the change in heap bytes.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, n: usize) -> isize {
+        let old = std::mem::replace(&mut self.slots, vec![0u64; n].into_boxed_slice());
+        for &h in old.iter().filter(|&&h| h != 0) {
+            let (i, _) = find(&self.slots, h);
+            self.slots[i] = h;
+        }
+        ((n - old.len()) * size_of::<u64>()) as isize
+    }
+}
+
+/// One group's sketch: the distinct hashes while there are at most `SPARSE_LIMIT` of them (a small table, always exact),
+/// else the registers.
 #[derive(Debug)]
 enum GroupHll {
-    Sparse(Vec<u64>),
+    Sparse(Small),
     Dense(Box<Registers>),
 }
 
 impl Default for GroupHll {
     fn default() -> Self {
-        GroupHll::Sparse(Vec::new())
+        GroupHll::Sparse(Small::default())
     }
 }
 
 impl GroupHll {
     /// Adds one hash; returns the change in heap bytes (for `Hlls`'s accounting).
+    #[inline]
     fn add_hash(&mut self, hash: u64) -> isize {
         match self {
             GroupHll::Dense(regs) => {
                 add_hashed(regs, hash);
                 0
             }
-            GroupHll::Sparse(v) => {
-                let before = v.capacity();
-                v.push(hash);
-                let grew = ((v.capacity() - before) * size_of::<u64>()) as isize;
-                if v.len() >= 2 * SPARSE_LIMIT {
-                    grew + self.settle()
-                } else {
-                    grew
+            GroupHll::Sparse(s) => {
+                if hash != 0 && !s.slots.is_empty() && find(&s.slots, hash).1 {
+                    return 0; // already held
                 }
+                self.add_sparse(hash)
             }
         }
     }
 
-    /// Sorts and deduplicates a sparse list; past `SPARSE_LIMIT` distinct hashes it folds into registers, as adding
-    /// each hash one by one would. Returns the change in heap bytes.
+    /// Adds a hash a sparse sketch does not hold: a new slot (the table grows when it passes 3/4 full), or the registers
+    /// once the 257th distinct hash would come.
     #[cold]
-    fn settle(&mut self) -> isize {
-        let GroupHll::Sparse(v) = self else {
+    #[inline(never)]
+    fn add_sparse(&mut self, hash: u64) -> isize {
+        if let GroupHll::Dense(regs) = self {
+            add_hashed(regs, hash);
+            return 0;
+        }
+        let GroupHll::Sparse(s) = self else {
             return 0;
         };
-        v.sort_unstable();
-        v.dedup();
-        if v.len() <= SPARSE_LIMIT {
+        if hash == 0 && s.zero {
             return 0;
         }
-        let freed = v.capacity() * size_of::<u64>();
+        if usize::from(s.len) + usize::from(s.zero) == SPARSE_LIMIT {
+            return self.go_dense(hash);
+        }
+        if hash == 0 {
+            s.zero = true;
+            return 0;
+        }
+        let mut delta = 0;
+        let n = s.slots.len();
+        if n == 0 {
+            delta = s.grow(8);
+        } else if (usize::from(s.len) + 1) * 4 > n * 3 {
+            delta = s.grow(2 * n);
+        }
+        let (i, _) = find(&s.slots, hash);
+        s.slots[i] = hash;
+        s.len += 1;
+        delta
+    }
+
+    /// The sparse sketch and `hash` folded into registers: the group is dense from now on. Returns the change in heap
+    /// bytes.
+    #[cold]
+    #[inline(never)]
+    fn go_dense(&mut self, hash: u64) -> isize {
+        let GroupHll::Sparse(s) = self else {
+            return 0;
+        };
         let mut regs = Box::new([0u8; NUM_REGISTERS]);
-        for &h in v.iter() {
+        for &h in s.slots.iter().filter(|&&h| h != 0) {
             add_hashed(&mut regs, h);
         }
+        if s.zero {
+            add_hashed(&mut regs, 0);
+        }
+        add_hashed(&mut regs, hash);
+        let freed = s.slots.len() * size_of::<u64>();
         *self = GroupHll::Dense(regs);
         NUM_REGISTERS as isize - freed as isize
     }
@@ -140,12 +220,15 @@ impl GroupHll {
                 }
                 Ok(0)
             }
-            GroupHll::Sparse(v) => {
-                let freed = v.capacity() * size_of::<u64>();
+            GroupHll::Sparse(s) => {
+                let freed = s.slots.len() * size_of::<u64>();
                 let mut regs = Box::new([0u8; NUM_REGISTERS]);
                 regs.copy_from_slice(other);
-                for &h in v.iter() {
+                for &h in s.slots.iter().filter(|&&h| h != 0) {
                     add_hashed(&mut regs, h);
+                }
+                if s.zero {
+                    add_hashed(&mut regs, 0);
                 }
                 *self = GroupHll::Dense(regs);
                 Ok(NUM_REGISTERS as isize - freed as isize)
@@ -156,26 +239,26 @@ impl GroupHll {
     /// Heap bytes held by this sketch.
     fn heap_bytes(&self) -> usize {
         match self {
-            GroupHll::Sparse(v) => v.capacity() * size_of::<u64>(),
+            GroupHll::Sparse(s) => s.slots.len() * size_of::<u64>(),
             GroupHll::Dense(_) => NUM_REGISTERS,
         }
     }
 
-    /// The estimate. Settled first: a sparse list's length is then its distinct count, exact up to `SPARSE_LIMIT`.
+    /// The estimate: the distinct count while sparse, which is exact.
     fn count(&self) -> u64 {
         match self {
-            GroupHll::Sparse(v) => v.len() as u64,
+            GroupHll::Sparse(s) => u64::from(s.len) + u64::from(s.zero),
             GroupHll::Dense(regs) => count_from_histogram(&histogram(&regs[..])),
         }
     }
 
-    /// The sketch's bytes (`out` is cleared). Settled first.
+    /// The sketch's bytes (`out` is cleared).
     fn encode(&self, out: &mut Vec<u8>) {
         out.clear();
         match self {
-            GroupHll::Sparse(v) => {
+            GroupHll::Sparse(s) => {
                 out.push(SPARSE);
-                for h in v {
+                for h in s.sorted() {
                     out.extend_from_slice(&h.to_le_bytes());
                 }
             }
@@ -335,6 +418,24 @@ fn valid_at(valid: &Option<NullBuffer>, row: usize) -> bool {
     valid.as_ref().is_none_or(|n| n.is_valid(row))
 }
 
+/// Calls `f` for each counted row: every row of `len`, or only the valid ones when there are nulls to skip.
+#[inline]
+fn each_counted(len: usize, valid: Option<&NullBuffer>, mut f: impl FnMut(usize) -> Result<()>) -> Result<()> {
+    match valid {
+        None => {
+            for row in 0..len {
+                f(row)?;
+            }
+        }
+        Some(n) => {
+            for row in n.valid_indices() {
+                f(row)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A state column, whichever of the three BINARY types it is (DataFusion reads Parquet BINARY as BinaryView).
 #[derive(Clone, Copy)]
 enum Bytes<'a> {
@@ -390,7 +491,8 @@ impl Hlls {
         self.allocated = (self.allocated as isize).saturating_add(delta).max(0) as usize;
     }
 
-    fn update(&mut self, values: &[ArrayRef], group_indices: &[usize], filter: Option<&BooleanArray>, total: usize) -> Result<()> {
+    /// Adds the counted rows of `values[0]`, each into the group `group_of` gives its row.
+    fn update(&mut self, values: &[ArrayRef], group_of: impl Fn(usize) -> usize, filter: Option<&BooleanArray>, total: usize) -> Result<()> {
         self.ensure(total);
         let array = values[0].as_ref();
         let filter_nulls = filter.map(filter_to_nulls);
@@ -400,19 +502,21 @@ impl Hlls {
         match self.adds {
             Adds::Values => {
                 value_hashes(array, &mut self.hashes)?;
-                for row in 0..array.len() {
-                    if valid_at(&valid, row) {
-                        delta += self.groups[group_indices[row]].add_hash(self.hashes[row]);
-                    }
-                }
+                let (groups, hashes) = (&mut self.groups, &self.hashes);
+                each_counted(array.len(), valid.as_ref(), |row| {
+                    delta += groups[group_of(row)].add_hash(hashes[row]);
+                    Ok(())
+                })?;
             }
             Adds::States => {
                 let states = Bytes::of(array)?;
-                for row in 0..array.len() {
-                    if let (true, Some(state)) = (valid_at(&valid, row), states.get(row)) {
-                        delta += self.groups[group_indices[row]].merge_state(state)?;
+                let groups = &mut self.groups;
+                each_counted(array.len(), valid.as_ref(), |row| {
+                    if let Some(state) = states.get(row) {
+                        delta += groups[group_of(row)].merge_state(state)?;
                     }
-                }
+                    Ok(())
+                })?;
             }
         }
         self.apply(delta);
@@ -433,23 +537,11 @@ impl Hlls {
         Ok(())
     }
 
-    /// Group `i`'s sketch, settled (sorted, deduplicated) and its heap accounting kept.
-    fn settled(&mut self, i: usize) -> &GroupHll {
-        self.ensure(i + 1); // (an accumulator's evaluate may come before any row)
-        let delta = self.groups[i].settle();
-        self.apply(delta);
-        &self.groups[i]
-    }
-
-    /// The groups `emit_to` takes, each settled, and their heap bytes given back.
+    /// The groups `emit_to` takes, and their heap bytes given back.
     fn take(&mut self, emit_to: EmitTo) -> Vec<GroupHll> {
-        let mut groups = emit_to.take_needed(&mut self.groups);
-        let (mut delta, mut freed) = (0isize, 0usize);
-        for g in groups.iter_mut() {
-            delta += g.settle();
-            freed += g.heap_bytes();
-        }
-        self.allocated = (self.allocated as isize + delta - freed as isize).max(0) as usize;
+        let groups = emit_to.take_needed(&mut self.groups);
+        let freed: usize = groups.iter().map(GroupHll::heap_bytes).sum();
+        self.apply(-(freed as isize));
         groups
     }
 
@@ -460,30 +552,103 @@ impl Hlls {
 
 /// One group's sketch, for an accumulator (no GROUP BY): the same `Hlls`, with its one group at index 0.
 #[derive(Debug)]
-struct One(Hlls);
+struct One {
+    hlls: Hlls,
+    /// For a SMALLINT, TINYINT or their unsigned kinds (`Adds::Values`): which values were hashed, one bit per value
+    /// (65,536 bits), made on first use. The sketch is a function of the hash set, so the bitmap changes the work only.
+    seen: Option<Box<[u64; 1024]>>,
+}
+
+impl One {
+    fn new(hlls: Hlls) -> Self {
+        Self { hlls, seen: None }
+    }
+
+    /// The one group, made first (an accumulator may be read before any row).
+    fn group(&mut self) -> &GroupHll {
+        self.hlls.ensure(1);
+        &self.hlls.groups[0]
+    }
+
+    /// A batch of one small integer type: each valid value's hash added once, across all batches.
+    fn small<T: ArrowPrimitiveType>(&mut self, a: &dyn Array) -> Result<()>
+    where
+        T::Native: Into<i64>,
+    {
+        self.hlls.ensure(1);
+        let seen = self.seen.get_or_insert_with(|| Box::new([0u64; 1024]));
+        let hlls = &mut self.hlls;
+        let values = a.as_primitive::<T>().values();
+        let nulls = a.logical_nulls();
+        let mut delta = 0;
+        each_counted(a.len(), nulls.as_ref(), |row| {
+            let w: i64 = values[row].into();
+            let idx = w as u16 as usize; // injective over each of these four types
+            let bit = 1u64 << (idx % 64);
+            if seen[idx / 64] & bit == 0 {
+                seen[idx / 64] |= bit;
+                delta += hlls.groups[0].add_hash(int_hash(w));
+            }
+            Ok(())
+        })?;
+        hlls.apply(delta);
+        Ok(())
+    }
+
+    /// A batch of booleans: each value that occurs (of the two) hashed once.
+    fn boolean(&mut self, a: &BooleanArray) {
+        self.hlls.ensure(1);
+        let mut delta = 0;
+        let group = &mut self.hlls.groups[0];
+        if a.has_false() {
+            delta += group.add_hash(bool_hash(false));
+        }
+        if a.has_true() {
+            delta += group.add_hash(bool_hash(true));
+        }
+        self.hlls.apply(delta);
+    }
+}
 
 impl Accumulator for One {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.0.update(values, &vec![0; values[0].len()], None, 1)
+        if self.hlls.adds == Adds::Values {
+            let array = values[0].as_ref();
+            match array.data_type() {
+                DataType::Boolean => {
+                    self.boolean(array.as_boolean());
+                    return Ok(());
+                }
+                DataType::Int8 => return self.small::<Int8Type>(array),
+                DataType::UInt8 => return self.small::<UInt8Type>(array),
+                DataType::Int16 => return self.small::<Int16Type>(array),
+                DataType::UInt16 => return self.small::<UInt16Type>(array),
+                _ => {}
+            }
+        }
+        self.hlls.update(values, |_| 0, None, 1)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        self.0.merge(states, &vec![0; states[0].len()], 1)
+        self.hlls.merge(states, &vec![0; states[0].len()], 1)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        Ok(match self.0.gives {
-            Gives::Count => ScalarValue::UInt64(Some(self.0.settled(0).count())),
-            Gives::State => ScalarValue::Binary(Some(encoded(self.0.settled(0)))),
+        let gives = self.hlls.gives;
+        let group = self.group();
+        Ok(match gives {
+            Gives::Count => ScalarValue::UInt64(Some(group.count())),
+            Gives::State => ScalarValue::Binary(Some(encoded(group))),
         })
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        Ok(vec![ScalarValue::Binary(Some(encoded(self.0.settled(0))))])
+        let bytes = encoded(self.group());
+        Ok(vec![ScalarValue::Binary(Some(bytes))])
     }
 
     fn size(&self) -> usize {
-        self.0.size()
+        self.hlls.size() + self.seen.as_ref().map_or(0, |_| size_of::<[u64; 1024]>())
     }
 }
 
@@ -495,7 +660,7 @@ fn encoded(g: &GroupHll) -> Vec<u8> {
 
 impl GroupsAccumulator for Hlls {
     fn update_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], opt_filter: Option<&BooleanArray>, total_num_groups: usize) -> Result<()> {
-        self.update(values, group_indices, opt_filter, total_num_groups)
+        self.update(values, |r| group_indices[r], opt_filter, total_num_groups)
     }
 
     fn merge_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], total_num_groups: usize) -> Result<()> {
@@ -573,8 +738,6 @@ impl GroupsAccumulator for Hlls {
 }
 
 /// The aggregates: `approx_distinct` (a value's hash in, the estimate out), `hll_accumulate` (in, the sketch out),
-/// `hll_combine` (sketches in, the sketch out).
-/// The aggregates: `approx_distinct` (a value's hash in, the estimate out), `hll_accumulate` (in, the sketch out),
 /// `hll_combine` (sketches in, the sketch out). Each carries its doc, in the "Approximate Functions" section.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Distinct {
@@ -592,7 +755,7 @@ impl Distinct {
             adds: Adds::Values,
             gives: Gives::Count,
             signature: Signature::any(1, Volatility::Immutable),
-            docs: doc("Returns the approximate number of distinct input values calculated using the HyperLogLog algorithm. Exact up to 256 distinct values, and an estimate past that (standard error 0.8%), for every type, SMALLINT, TINYINT and BOOLEAN included (DataFusion's bitmap counts for those were exact). The same on every build and machine: the hash is a stable one.", "approx_distinct(expression)"),
+            docs: doc("Returns the approximate number of distinct input values calculated using the HyperLogLog algorithm. Exact up to 256 distinct values, and an estimate past that (standard error 0.8%), for every type. The same on every build and machine: the hash is a stable one.", "approx_distinct(expression)"),
         }
     }
 
@@ -663,7 +826,7 @@ impl AggregateUDFImpl for Distinct {
         if !hashable(t) {
             return not_impl_err!("{} has no stable hash for {t}", self.name);
         }
-        Ok(Box::new(One(Hlls::new(self.adds, self.gives))))
+        Ok(Box::new(One::new(Hlls::new(self.adds, self.gives))))
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -740,7 +903,7 @@ impl ScalarUDFImpl for Estimate {
 mod tests {
     use super::*;
     use crate::hashes::{mix, xxh64};
-    use datafusion::arrow::array::{Float64Array, Int64Array, StringArray, TimestampMicrosecondArray};
+    use datafusion::arrow::array::{Float64Array, Int16Array, Int64Array, Int8Array, StringArray, TimestampMicrosecondArray, UInt16Array, UInt8Array};
     use datafusion::arrow::compute::cast;
     use datafusion::arrow::datatypes::TimeUnit;
     use datafusion::arrow::record_batch::RecordBatch;
@@ -1020,7 +1183,6 @@ mod tests {
             for i in range {
                 g.add_hash(mix(i));
             }
-            g.settle();
             let mut out = Vec::new();
             g.encode(&mut out);
             out
@@ -1033,13 +1195,188 @@ mod tests {
             let mut ba = GroupHll::default();
             ba.merge_state(&sb).unwrap();
             ba.merge_state(&sa).unwrap();
-            ab.settle();
-            ba.settle();
             let (mut x, mut y) = (Vec::new(), Vec::new());
             ab.encode(&mut x);
             ba.encode(&mut y);
             assert_eq!(x, y);
             assert_eq!(x, state(a.start..b.end));
+        }
+    }
+
+    /// `x_i = (i * 97) % 257 + 1` for i in 0..256: distinct and non-zero. Their complements start at the table's last slot,
+    /// so their probes wrap around to the first.
+    fn table_hashes() -> (Vec<u64>, Vec<u64>) {
+        let xs: Vec<u64> = (0..256u64).map(|i| (i * 97) % 257 + 1).collect();
+        let complements = xs.iter().map(|&x| !x).collect();
+        (xs, complements)
+    }
+
+    fn is_sparse(g: &GroupHll) -> bool {
+        matches!(g, GroupHll::Sparse(_))
+    }
+
+    /// A sparse sketch's held hashes, as its bytes say them: the format byte, then the words.
+    fn sparse_words(g: &GroupHll) -> Vec<u64> {
+        let mut out = Vec::new();
+        g.encode(&mut out);
+        assert_eq!(out[0], SPARSE);
+        assert_eq!((out.len() - 1) % 8, 0);
+        out[1..].chunks_exact(8).map(read_word).collect()
+    }
+
+    /// The estimate of `hashes` as one dense sketch counts them.
+    fn dense_count(hashes: &[u64]) -> u64 {
+        let mut regs = Box::new([0u8; NUM_REGISTERS]);
+        for &h in hashes {
+            add_hashed(&mut regs, h);
+        }
+        count_from_histogram(&histogram(&regs[..]))
+    }
+
+    fn sorted(mut v: Vec<u64>) -> Vec<u64> {
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn a_zero_then_255_hashes_stay_sparse_and_the_257th_goes_dense() {
+        let (xs, _) = table_hashes();
+        let mut g = GroupHll::default();
+        assert_eq!(g.add_hash(0), 0);
+        for &x in &xs[..255] {
+            g.add_hash(x);
+            assert_eq!(g.add_hash(x), 0, "a held hash re-inserted changes nothing");
+        }
+        assert!(is_sparse(&g));
+        assert_eq!(g.count(), 256);
+        let mut want = vec![0];
+        want.extend_from_slice(&xs[..255]);
+        assert_eq!(sparse_words(&g), sorted(want.clone()));
+        // one more absent hash makes 257 distinct: dense
+        let delta = g.add_hash(xs[255]);
+        assert!(!is_sparse(&g));
+        assert_eq!(delta, NUM_REGISTERS as isize - 512 * 8, "the 512-slot table is freed");
+        want.push(xs[255]);
+        assert_eq!(g.count(), dense_count(&want));
+    }
+
+    #[test]
+    fn two_hundred_fifty_six_hashes_then_zero_go_dense() {
+        let (xs, _) = table_hashes();
+        let mut g = GroupHll::default();
+        for &x in &xs {
+            g.add_hash(x);
+        }
+        assert!(is_sparse(&g));
+        assert_eq!(g.count(), 256);
+        assert_eq!(sparse_words(&g), sorted(xs.clone()));
+        g.add_hash(0);
+        assert!(!is_sparse(&g));
+        let mut all = xs;
+        all.push(0);
+        assert_eq!(g.count(), dense_count(&all));
+    }
+
+    #[test]
+    fn complements_wrap_and_stay_sparse_and_sorted() {
+        let (_, cs) = table_hashes();
+        let mut g = GroupHll::default();
+        for &c in &cs {
+            g.add_hash(c);
+        }
+        assert!(is_sparse(&g));
+        assert_eq!(g.count(), 256);
+        assert_eq!(sparse_words(&g), sorted(cs.clone()));
+        for &c in &cs {
+            assert_eq!(g.add_hash(c), 0);
+        }
+        assert_eq!(sparse_words(&g), sorted(cs));
+    }
+
+    /// `One` over `batches` (the bitmap path for the small types) and `Hlls` as one group over the same rows (no bitmap)
+    /// give the same state bytes; a count of at most 256 is exact.
+    fn assert_one_equals_grouped(batches: &[ArrayRef], distinct: u64) {
+        let mut one = One::new(Hlls::new(Adds::Values, Gives::State));
+        let mut grouped = Hlls::new(Adds::Values, Gives::State);
+        for b in batches {
+            one.update_batch(std::slice::from_ref(b)).unwrap();
+            grouped.update_batch(std::slice::from_ref(b), &vec![0; b.len()], None, 1).unwrap();
+        }
+        let ScalarValue::Binary(Some(a)) = one.evaluate().unwrap() else {
+            panic!("a binary state")
+        };
+        let g = grouped.evaluate(EmitTo::All).unwrap();
+        assert_eq!(a, g.as_binary::<i32>().value(0));
+        if distinct <= 256 {
+            assert_eq!(estimate(&a).unwrap(), distinct);
+        }
+    }
+
+    /// Rows cut into three batches, each made into an array.
+    fn in_three<T: Clone>(rows: &[T], make: impl Fn(Vec<T>) -> ArrayRef) -> Vec<ArrayRef> {
+        rows.chunks(rows.len() / 3 + 1).map(|c| make(c.to_vec())).collect()
+    }
+
+    fn distinct_of<T: std::hash::Hash + Eq + Copy>(rows: &[Option<T>]) -> u64 {
+        rows.iter().flatten().copied().collect::<std::collections::HashSet<T>>().len() as u64
+    }
+
+    /// The seen bitmap of SMALLINT, TINYINT and BOOLEAN in `One` gives the grouped path's bytes, with nulls in each batch
+    /// and (for the first rows of each type) a value 0 that only the nulls' storage holds.
+    #[test]
+    fn small_domains_hash_each_value_once_and_agree_with_the_grouped_path() {
+        // SMALLINT and USMALLINT: 200 and 1,000 distinct values; a null every fourth row; 0 is never a value.
+        for d in [200i64, 1_000] {
+            let signed: Vec<Option<i16>> = (0..3_000i64)
+                .map(|r| {
+                    (r % 4 != 0).then(|| {
+                        let k = (r * 7) % d;
+                        (if k < d / 2 { k - d / 2 } else { k - d / 2 + 1 }) as i16
+                    })
+                })
+                .collect();
+            assert_one_equals_grouped(&in_three(&signed, |v| Arc::new(Int16Array::from(v)) as ArrayRef), distinct_of(&signed));
+            let unsigned: Vec<Option<u16>> = (0..3_000i64).map(|r| (r % 4 != 0).then(|| ((r * 7) % d + 1) as u16)).collect();
+            assert_one_equals_grouped(&in_three(&unsigned, |v| Arc::new(UInt16Array::from(v)) as ArrayRef), distinct_of(&unsigned));
+        }
+        // TINYINT and UTINYINT with all 256 values (the signed one's 0 included), and the signed one without 0.
+        let all_signed: Vec<Option<i8>> = (0..1_000i64).map(|r| (r % 5 != 0).then(|| ((r * 3) % 256 - 128) as i8)).collect();
+        assert_one_equals_grouped(&in_three(&all_signed, |v| Arc::new(Int8Array::from(v)) as ArrayRef), distinct_of(&all_signed));
+        let no_zero_signed: Vec<Option<i8>> = (0..1_000i64)
+            .map(|r| {
+                (r % 5 != 0).then(|| {
+                    let k = (r * 7) % 255;
+                    (if k < 128 { k - 128 } else { k - 127 }) as i8
+                })
+            })
+            .collect();
+        assert_one_equals_grouped(&in_three(&no_zero_signed, |v| Arc::new(Int8Array::from(v)) as ArrayRef), distinct_of(&no_zero_signed));
+        let all_unsigned: Vec<Option<u8>> = (0..1_000i64).map(|r| (r % 5 != 0).then(|| ((r * 3) % 256) as u8)).collect();
+        assert_one_equals_grouped(&in_three(&all_unsigned, |v| Arc::new(UInt8Array::from(v)) as ArrayRef), distinct_of(&all_unsigned));
+        let no_zero_unsigned: Vec<Option<u8>> = (0..1_000i64).map(|r| (r % 5 != 0).then(|| ((r * 7) % 255 + 1) as u8)).collect();
+        assert_one_equals_grouped(&in_three(&no_zero_unsigned, |v| Arc::new(UInt8Array::from(v)) as ArrayRef), distinct_of(&no_zero_unsigned));
+        // BOOLEAN: both values, and each one alone
+        let both: Vec<Option<bool>> = (0..900i64).map(|r| (r % 3 != 0).then(|| r % 2 == 0)).collect();
+        assert_one_equals_grouped(&in_three(&both, |v| Arc::new(BooleanArray::from(v)) as ArrayRef), distinct_of(&both));
+        let only_true: Vec<Option<bool>> = (0..900i64).map(|r| (r % 3 != 0).then_some(true)).collect();
+        assert_one_equals_grouped(&in_three(&only_true, |v| Arc::new(BooleanArray::from(v)) as ArrayRef), distinct_of(&only_true));
+        let only_false: Vec<Option<bool>> = (0..900i64).map(|r| (r % 3 != 0).then_some(false)).collect();
+        assert_one_equals_grouped(&in_three(&only_false, |v| Arc::new(BooleanArray::from(v)) as ArrayRef), distinct_of(&only_false));
+    }
+
+    /// Text and decimal values count within the margin at 1,000 and at 100,000 distinct values: the bytes and decimal
+    /// hashes are as good as the integers' (scales move with `v / 100.0`).
+    #[tokio::test]
+    async fn text_and_decimal_values_count_within_the_margin() {
+        let ctx = ctx();
+        for n in [1_000u64, 100_000] {
+            let values = format!("(SELECT unnest(generate_series(1, {n})) AS v)");
+            for expr in ["CAST(v AS VARCHAR)", "arrow_cast(CAST(v AS VARCHAR), 'Utf8View')", "CAST(v AS DECIMAL(15,2))", "CAST(v / 100.0 AS DECIMAL(15,2))"] {
+                let got = count(&ctx, &format!("SELECT approx_distinct({expr}) FROM {values} t")).await;
+                let via_sketch = count(&ctx, &format!("SELECT hll_estimate(hll_accumulate({expr})) FROM {values} t")).await;
+                assert_eq!(got, via_sketch, "{expr}, n = {n}");
+                assert!(((got as f64) - n as f64).abs() <= margin() * n as f64, "{expr}, n = {n}: got {got}");
+            }
         }
     }
 }

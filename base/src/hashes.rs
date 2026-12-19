@@ -1,12 +1,13 @@
-//! The hashes that are the same on every build and machine, which kept data (sketches) depends on: `xxh64` over bytes,
-//! `mix` over one word, and every Arrow value's hash (`value_hashes`), one rule per type. A sketch written to disk is
+//! The hashes that are the same on every build and machine, which kept data (sketches) depends on: `bytes_hash` over bytes
+//! (up to 16 of them by the wyhash-style `words` step, longer ones by `xxh64`), `mix` over one word, and every Arrow
+//! value's hash (`value_hashes`), one rule per type. A sketch written to disk is
 //! merged by a later build, so a rule here is never changed for a type already taken: a change needs a new sketch
 //! format byte, not an edit. `text::fnv` stays in text.rs (names and fingerprints, one byte at a time, used across
 //! crates); this module is for values.
 
-use datafusion::arrow::array::{Array, AsArray, ListLikeArray, RunArray};
+use datafusion::arrow::array::{Array, AsArray, GenericByteViewArray, ListLikeArray, RunArray};
 use datafusion::arrow::datatypes::{
-    i256, DataType, Date32Type, Date64Type, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type,
+    i256, ByteViewType, DataType, Date32Type, Date64Type, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type,
     DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type,
     Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, IntervalDayTimeType, IntervalMonthDayNanoType,
     IntervalUnit, IntervalYearMonthType, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
@@ -27,6 +28,50 @@ pub fn mix(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+/// The 128-bit product's two halves xor'ed: one multiply moves every input bit into the answer.
+#[inline]
+fn fold(a: u64, b: u64) -> u64 {
+    let p = u128::from(a) * u128::from(b);
+    (p as u64) ^ ((p >> 64) as u64)
+}
+
+const K0: u64 = 0xa076_1d64_78bd_642f;
+const K1: u64 = 0xe703_7ed1_a0b4_28db;
+const K2: u64 = 0x8ebc_6af0_9c88_c6e3;
+
+/// Up to 16 bytes, as two little-endian words zero-padded, and a third word (the length, or a tag): wyhash's
+/// short-input step (one wide multiply kept with its inputs, so no word is lost to a zero product; then one fold).
+#[inline]
+fn words(w0: u64, w1: u64, n: u64) -> u64 {
+    let (a, b) = (w0 ^ K1, w1 ^ K2);
+    let p = u128::from(a) * u128::from(b);
+    fold(a ^ (p as u64) ^ K0 ^ n, b ^ ((p >> 64) as u64) ^ K1)
+}
+
+/// Bytes' hash: up to 16 of them by `words` (zero-padded words and the length), longer ones by `xxh64`.
+#[inline]
+pub fn bytes_hash(b: &[u8]) -> u64 {
+    if b.len() <= 16 {
+        let mut buf = [0u8; 16];
+        buf[..b.len()].copy_from_slice(b);
+        words(u64::from_le_bytes(buf[..8].try_into().expect("8 bytes")), u64::from_le_bytes(buf[8..].try_into().expect("8 bytes")), b.len() as u64)
+    } else {
+        xxh64(b)
+    }
+}
+
+/// An integer's hash, at every width: its value as 64 bits.
+#[inline]
+pub fn int_hash(v: i64) -> u64 {
+    mix(v as u64)
+}
+
+/// A boolean's hash.
+#[inline]
+pub fn bool_hash(b: bool) -> u64 {
+    mix(u64::from(b))
 }
 
 const P1: u64 = 0x9E37_79B1_85EB_CA87;
@@ -128,7 +173,7 @@ fn fill(a: &dyn Array, out: &mut Vec<u64>) -> Result<()> {
     let start = out.len();
     match a.data_type() {
         DataType::Null => out.resize(start + a.len(), NULL_HASH),
-        DataType::Boolean => out.extend(a.as_boolean().values().iter().map(|b| mix(u64::from(b)))),
+        DataType::Boolean => out.extend(a.as_boolean().values().iter().map(bool_hash)),
         DataType::Int8 => ints::<Int8Type>(a, out),
         DataType::Int16 => ints::<Int16Type>(a, out),
         DataType::Int32 => ints::<Int32Type>(a, out),
@@ -142,31 +187,25 @@ fn fill(a: &dyn Array, out: &mut Vec<u64>) -> Result<()> {
         DataType::Float64 => out.extend(a.as_primitive::<Float64Type>().values().iter().map(|&v| float_hash(v))),
         DataType::Utf8 => {
             let s = a.as_string::<i32>();
-            out.extend((0..s.len()).map(|i| xxh64(s.value(i).as_bytes())));
+            out.extend((0..s.len()).map(|i| bytes_hash(s.value(i).as_bytes())));
         }
         DataType::LargeUtf8 => {
             let s = a.as_string::<i64>();
-            out.extend((0..s.len()).map(|i| xxh64(s.value(i).as_bytes())));
+            out.extend((0..s.len()).map(|i| bytes_hash(s.value(i).as_bytes())));
         }
-        DataType::Utf8View => {
-            let s = a.as_string_view();
-            out.extend((0..s.len()).map(|i| xxh64(s.value(i).as_bytes())));
-        }
+        DataType::Utf8View => view_hashes(a.as_string_view(), out),
         DataType::Binary => {
             let b = a.as_binary::<i32>();
-            out.extend((0..b.len()).map(|i| xxh64(b.value(i))));
+            out.extend((0..b.len()).map(|i| bytes_hash(b.value(i))));
         }
         DataType::LargeBinary => {
             let b = a.as_binary::<i64>();
-            out.extend((0..b.len()).map(|i| xxh64(b.value(i))));
+            out.extend((0..b.len()).map(|i| bytes_hash(b.value(i))));
         }
-        DataType::BinaryView => {
-            let b = a.as_binary_view();
-            out.extend((0..b.len()).map(|i| xxh64(b.value(i))));
-        }
+        DataType::BinaryView => view_hashes(a.as_binary_view(), out),
         DataType::FixedSizeBinary(_) => {
             let b = a.as_fixed_size_binary();
-            out.extend((0..b.len()).map(|i| xxh64(b.value(i))));
+            out.extend((0..b.len()).map(|i| bytes_hash(b.value(i))));
         }
         // Instants: (seconds, nanoseconds) since the epoch, the zone ignored.
         DataType::Date32 => out.extend(a.as_primitive::<Date32Type>().values().iter().map(|&d| instant(i64::from(d) * 86_400, 0))),
@@ -308,6 +347,23 @@ fn run_hashes<R: RunEndIndexType>(r: &RunArray<R>, out: &mut Vec<u64>) -> Result
     Ok(())
 }
 
+/// A byte-view array's hashes, read from the views: an inline value (12 bytes or fewer) is hashed from the view's own
+/// bytes, so no buffer is touched; a longer one from its buffer. The same answer as `bytes_hash` of the same bytes.
+fn view_hashes<T: ByteViewType>(a: &GenericByteViewArray<T>, out: &mut Vec<u64>) {
+    for (i, &view) in a.views().iter().enumerate() {
+        let len = view as u32; // the low 32 bits of a view are its length
+        out.push(if len <= 12 {
+            // inline: the bytes follow the length in the view (masked: the padding is not trusted)
+            let data = (view >> 32) & ((1u128 << (len * 8)) - 1);
+            words(data as u64, (data >> 64) as u64, u64::from(len))
+        } else if a.is_null(i) {
+            NULL_HASH // a null's view may point nowhere
+        } else {
+            bytes_hash(a.value(i).as_ref()) // 13..=16 bytes also go through `words`, the same answer
+        });
+    }
+}
+
 /// Integers hash as their 64 bits: an `i64` (or a `u64`) as its bits, so widths agree.
 trait Wide: Copy {
     fn wide(self) -> i64;
@@ -322,7 +378,7 @@ fn ints<T: ArrowPrimitiveType>(a: &dyn Array, out: &mut Vec<u64>)
 where
     T::Native: Wide,
 {
-    out.extend(a.as_primitive::<T>().values().iter().map(|&v| mix(v.wide() as u64)));
+    out.extend(a.as_primitive::<T>().values().iter().map(|&v| int_hash(v.wide())));
 }
 
 /// Floats as f64, -0.0 as 0.0, every NaN as one bit pattern.
@@ -359,13 +415,13 @@ fn interval(months: i32, days: i32, nanos: i64) -> u64 {
     mix(mix(mix(i64::from(months) as u64) ^ i64::from(days) as u64) ^ nanos as u64)
 }
 
+/// A decimal's tag word, so a decimal's hash never equals a bytes hash of the same mantissa.
+const DECIMAL_TAG: u64 = 0x6465_6369_6d61_6c00;
+
 /// A decimal's hash: its mantissa with trailing zeros taken off and its scale, so 1.0 and 1.00 hash alike.
 fn decimal(m: i128, scale: i32) -> u64 {
     let (m, s) = strip_zeros(m, scale);
-    let mut b = [0u8; 20];
-    b[..16].copy_from_slice(&m.to_le_bytes());
-    b[16..].copy_from_slice(&s.to_le_bytes());
-    xxh64(&b)
+    words(m as u64, (m >> 64) as u64, DECIMAL_TAG ^ u64::from(s as u32))
 }
 
 fn strip_zeros(mut m: i128, mut s: i32) -> (i128, i32) {
@@ -410,9 +466,9 @@ fn decimal256(m: i256, scale: i32) -> u64 {
 mod tests {
     use super::*;
     use datafusion::arrow::array::{
-        ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Float16Array,
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Float16Array,
         Float32Array, Float64Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, IntervalYearMonthArray,
-        ListArray, NullArray, StringArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+        ListArray, NullArray, StringArray, StringViewArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
         TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UnionArray,
     };
     use datafusion::arrow::datatypes::{ArrowPrimitiveType, Field, Float16Type, IntervalMonthDayNano, UnionFields};
@@ -501,11 +557,29 @@ mod tests {
     #[test]
     fn strings_and_binaries_hash_by_their_bytes() {
         let s = hashes_of(&StringArray::from(vec![Some("abc"), None]));
-        assert_eq!(s, vec![xxh64(b"abc"), NULL_HASH]);
-        assert_eq!(hashes_of(&BinaryArray::from(vec![b"abc".as_ref()])), vec![xxh64(b"abc")]);
+        assert_eq!(s, vec![bytes_hash(b"abc"), NULL_HASH]);
+        assert_eq!(hashes_of(&BinaryArray::from(vec![b"abc".as_ref()])), vec![bytes_hash(b"abc")]);
         assert_eq!(hashes_of(&BooleanArray::from(vec![Some(true), None])), vec![mix(1), NULL_HASH]);
     }
 
+    /// Every byte-view length from 0 to 40 (inline, and past the 12-byte inline limit, and past 16): the view arrays hash
+    /// as `bytes_hash` of the same bytes, and as the Utf8 and Binary arrays of the same values.
+    #[test]
+    fn byte_views_hash_as_their_bytes_at_every_length() {
+        let strings: Vec<String> = (0..=40usize).map(|n| (0..n).map(|i| char::from(b'a' + (i * 7 % 26) as u8)).collect()).collect();
+        let blobs: Vec<Vec<u8>> = (0..=40usize).map(|n| (0..n).map(|i| (i * 37 + n) as u8).collect()).collect();
+        let want_s: Vec<u64> = strings.iter().map(|s| bytes_hash(s.as_bytes())).collect();
+        let want_b: Vec<u64> = blobs.iter().map(|b| bytes_hash(b)).collect();
+        let utf8 = hashes_of(&StringArray::from(strings.iter().map(String::as_str).collect::<Vec<_>>()));
+        let binary = hashes_of(&BinaryArray::from(blobs.iter().map(Vec::as_slice).collect::<Vec<_>>()));
+        assert_eq!(utf8, want_s);
+        assert_eq!(binary, want_b);
+        assert_eq!(hashes_of(&StringViewArray::from(strings.iter().map(String::as_str).collect::<Vec<_>>())), want_s);
+        assert_eq!(hashes_of(&BinaryViewArray::from(blobs.iter().map(Vec::as_slice).collect::<Vec<_>>())), want_b);
+        // a null inside a view array is NULL_HASH, whatever its view says
+        let nulled: StringViewArray = vec![Some("short"), None, Some("a string past twelve bytes")].into_iter().collect();
+        assert_eq!(hashes_of(&nulled), vec![bytes_hash(b"short"), NULL_HASH, bytes_hash(b"a string past twelve bytes")]);
+    }
     #[test]
     fn a_dictionary_hashes_as_its_values() {
         let dict: DictionaryArray<Int32Type> = vec!["a", "b", "a"].into_iter().collect();
@@ -532,18 +606,24 @@ mod tests {
             ("bigint 1", Arc::new(Int64Array::from(vec![1])), 0x910A_2DEC_8902_5CC1),
             ("double 1.5", Arc::new(Float64Array::from(vec![1.5])), 0xD6DA_B18E_1392_608A),
             ("nan", Arc::new(Float64Array::from(vec![f64::NAN])), 0xC729_71D8_2E15_BB46),
-            ("utf8 abc", Arc::new(StringArray::from(vec!["abc"])), 0x44BC_2CF5_AD77_0999),
+            ("utf8 abc", Arc::new(StringArray::from(vec!["abc"])), 0x09E3_44EB_83D5_77D6),
+            ("utf8 empty", Arc::new(StringArray::from(vec![""])), 0xF6F2_6AD4_286A_BA95),
+            ("utf8 12 bytes", Arc::new(StringArray::from(vec!["abcdefghijkl"])), 0x1304_13DA_300C_5C58),
+            ("utf8 13 bytes", Arc::new(StringArray::from(vec!["abcdefghijklm"])), 0x1B14_AE0D_BBE6_000A),
+            ("utf8 16 bytes", Arc::new(StringArray::from(vec!["abcdefghijklmnop"])), 0xB849_B3BB_E849_2C1C),
+            ("utf8 17 bytes", Arc::new(StringArray::from(vec!["abcdefghijklmnopq"])), 0x8FEF_F49D_8F62_F402),
             ("timestamp us", Arc::new(TimestampMicrosecondArray::from(vec![1_700_000_000_123_456i64])), 0x6750_1BDB_17A3_23BD),
             ("date32", Arc::new(Date32Array::from(vec![19_675])), 0x2366_A339_33A8_00EB),
             ("time64 us", Arc::new(Time64MicrosecondArray::from(vec![45_240_000_000i64])), 0x6E76_2C0F_A9B6_E975),
-            ("decimal(10,2) 1.50", Arc::new(Decimal128Array::from(vec![150i128]).with_precision_and_scale(10, 2).expect("valid")), 0x3471_B27F_4C45_E934),
+            ("decimal(10,2) 1.50", Arc::new(Decimal128Array::from(vec![150i128]).with_precision_and_scale(10, 2).expect("valid")), 0x7B0D_245F_63D4_0177),
+            ("decimal(15,2) 123.40", Arc::new(Decimal128Array::from(vec![12_340i128]).with_precision_and_scale(15, 2).expect("valid")), 0x3AE9_B8BB_AAC9_B054),
             ("interval mdn", Arc::new(IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(14, 3, 4_000)])), 0xB016_4E92_93B2_64E9),
             ("struct {1, NULL}", Arc::new(StructArray::from(vec![
                 (field("a", DataType::Int32), Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef),
                 (field("b", DataType::Int32), Arc::new(Int32Array::from(vec![None::<i32>])) as ArrayRef),
             ])), 0x282B_7BFC_4FA9_6E95),
             ("list [1, NULL]", Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), None])])), 0xE3FA_5EE5_794B_4172),
-            ("dictionary a,b", Arc::new(DictionaryArray::<Int32Type>::from_iter(vec!["a", "b"])), 0xD24E_C4F1_A98C_6E5B),
+            ("dictionary a,b", Arc::new(DictionaryArray::<Int32Type>::from_iter(vec!["a", "b"])), 0x4166_2DAB_1B8F_B323),
             ("union", Arc::new(UnionArray::try_new(
                 UnionFields::try_new(vec![0i8], vec![Field::new("i", DataType::Int32, true)]).expect("fields"),
                 vec![0i8].into(),
