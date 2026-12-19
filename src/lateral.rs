@@ -344,6 +344,10 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
         outer: Vec<Vec<(String, ast::ObjectName)>>,
         /// The correlated set functions written so far (`correlated`), so each one's hidden names are its own.
         hidden: usize,
+        /// For each query this one is inside, whether it is a FROM's derived table (`correlated` writes only an
+        /// expression's subquery: a LATERAL derived table's left side is the Lateral rule's), and whether the next query is.
+        derived: Vec<bool>,
+        next_derived: bool,
         implicit: bool,
     }
     impl VisitorMut for Functions {
@@ -351,7 +355,8 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
 
         fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
             self.implicit |= implicit(s, &self.enclosing);
-            match correlated(s, &self.enclosing, &self.outer, &mut self.hidden) {
+            let derived = self.derived.last().copied().unwrap_or(false);
+            match if derived { Ok(false) } else { correlated(s, &self.enclosing, &self.outer, &mut self.hidden) } {
                 Ok(changed) => self.changed |= changed,
                 Err(e) => {
                     self.failed = Some(e);
@@ -369,22 +374,33 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
             ControlFlow::Continue(())
         }
 
+        fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+            self.derived.push(std::mem::take(&mut self.next_derived));
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+            self.derived.pop();
+            ControlFlow::Continue(())
+        }
+
         fn pre_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
             match written(f) {
                 Ok(Some(lateral)) => {
                     *f = lateral;
                     self.changed = true;
-                    ControlFlow::Continue(())
                 }
-                Ok(None) => ControlFlow::Continue(()),
+                Ok(None) => {}
                 Err(e) => {
                     self.failed = Some(e);
-                    ControlFlow::Break(())
+                    return ControlFlow::Break(());
                 }
             }
+            self.next_derived = matches!(f, ast::TableFactor::Derived { .. });
+            ControlFlow::Continue(())
         }
     }
-    let mut f = Functions { changed: false, failed: None, enclosing: vec![], outer: vec![], hidden: 0, implicit: false };
+    let mut f = Functions { changed: false, failed: None, enclosing: vec![], outer: vec![], hidden: 0, derived: vec![], next_derived: false, implicit: false };
     let _ = crate::walk::visit_mut(stmt, &mut f);
     if let Some(e) = f.failed {
         return Err(e);
@@ -395,7 +411,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
     Ok(f.changed || f.implicit)
 }
 
-/// A select's FROM items that call a set function over columns of an enclosing select alone, as a subquery's `FROM
+/// An expression's subquery's FROM items that call a set function over columns of an enclosing select alone, as `FROM
 /// generate_series(1, c.relnatts) AS k` reads its outer query's `c`: Postgres makes the function's rows again for each
 /// outer row, and DataFusion can't plan a function's rows over an outer column. Each is written as the function's rows
 /// for each distinct value of those columns, read from their table again (`SELECT DISTINCT c.relnatts FROM pg_class AS
@@ -843,14 +859,19 @@ mod tests {
         }
     }
 
+    /// What `correlated` doesn't take, an argument that may not be NULL over a NULL column (`coalesce`, a list made of
+    /// it), stays refused by name, in its own words: no rule's name.
     #[tokio::test]
     async fn a_set_function_over_an_outer_column_is_refused_by_name() {
         let ctx = session().await.expect("a session");
-        for sql in ["SELECT t.id, (SELECT count(*) FROM unnest(t.xs)) FROM t", "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM unnest(t.xs) e WHERE e = 2)"] {
+        for (sql, col) in [
+            ("SELECT t.id, (SELECT count(*) FROM unnest(coalesce(t.xs, make_array(0)))) FROM t", "t.xs"),
+            ("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM unnest(make_array(t.n, 0)) e WHERE e = 2)", "t.n"),
+        ] {
             let err = run(&ctx, sql).await.expect_err(sql);
             let words = crate::codes::words(&err);
             assert_eq!(crate::codes::of(&err), "0A000", "{sql}");
-            assert!(words.contains("t.xs") && words.contains("aren't taken yet"), "{sql}: {words}");
+            assert!(words.contains(col) && words.contains("aren't taken yet") && !words.contains("pondra_"), "{sql}: {words}");
         }
     }
 
@@ -916,7 +937,7 @@ mod tests {
 
     /// A subquery over a set function of its outer query's columns (`generate_series(1, t.n)`, `unnest(t.xs)`) answers
     /// as Postgres's does, once for each outer row: a count over no rows is 0, a NULL or empty list gives none, and an
-    /// EXISTS, a join inside the subquery and a LATERAL subquery of the FROM read them too.
+    /// EXISTS and a join inside the subquery read them too.
     #[tokio::test]
     async fn a_subquery_over_a_function_of_its_outer_rows_answers_for_each() {
         let ctx = session().await.expect("a session");
@@ -926,21 +947,11 @@ mod tests {
             ("SELECT t.id, (SELECT string_agg(CAST(v AS VARCHAR), '-' ORDER BY v DESC) FROM generate_series(t.n - 1, t.n * 2) AS g(v) WHERE v > 1) FROM t", &["1,4-3-2", "2,2", "3,6-5-4-3-2"]),
             ("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM generate_series(1, t.n) AS g(v) WHERE v = 3)", &["3"]),
             ("SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS g(v) JOIN t AS u ON u.id = g.v + 1) FROM t", &["1,2", "2,1", "3,2"]),
-            ("SELECT t.id, s.c FROM t, LATERAL (SELECT count(*) AS c FROM generate_series(1, t.n) AS g(v) WHERE v > 1) AS s", &["1,1", "2,0", "3,2"]),
+            ("SELECT t.id, (SELECT count(*) FROM unnest(t.xs)) FROM t", &["1,3", "2,0", "3,0"]),
+            ("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM unnest(t.xs) e WHERE e = 2)", &["1"]),
         ] {
             assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
         }
-    }
-
-    /// One whose argument isn't NULL over a NULL column (`coalesce`) is refused as before, in its own words: no rule's name.
-    #[tokio::test]
-    async fn a_subquery_over_a_function_of_more_than_its_outer_columns_is_refused_by_name() {
-        let ctx = session().await.expect("a session");
-        let sql = "SELECT t.id, (SELECT count(*) FROM generate_series(1, coalesce(t.n, 0)) AS k) FROM t";
-        let err = run(&ctx, sql).await.expect_err(sql);
-        let words = crate::codes::words(&err);
-        assert_eq!(crate::codes::of(&err), "0A000", "{sql}");
-        assert!(words.starts_with("a function's rows over a column of an outer query") && !words.contains("pondra_"), "{sql}: {words}");
     }
 
     /// `unnest` of several lists zips them, as Postgres does: a row for each position of the longest, a shorter one's
