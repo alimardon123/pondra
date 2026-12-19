@@ -5668,6 +5668,44 @@ mod tests {
         Ok(texts(crate::statement::whole(ran).await?.rows).join("\n"))
     }
 
+    /// `/lookup`'s key (`statement::key_row`) is read as its columns' types, never written into SQL text: a merge table's date
+    /// key finds its row (it was read as `d = 2026-12-19`, a sum, and found none), a text key with a quote is a value like any
+    /// other (it was refused), an ordered table's two-part key, a column's name with a quote, gives the key's row, a key of the
+    /// wrong number of parts is refused (22023; it was read with the parts it had, every row of the rest), and a value its type can't read is
+    /// the asker's mistake (22P02).
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_lookups_key_is_read_as_its_columns_types() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE md (d DATE PRIMARY KEY, v BIGINT) WITH (merge = 'v:sum')",
+                "INSERT INTO md VALUES (DATE '2026-12-19', 1)",
+                "INSERT INTO md VALUES (DATE '2026-12-19', 2)",
+                "CREATE TABLE ms (s TEXT PRIMARY KEY, v BIGINT) WITH (merge = 'v:sum')",
+                "INSERT INTO ms VALUES ('it''s', 1)",
+                r#"CREATE TABLE oc (a BIGINT, "it's" TEXT, ts BIGINT, PRIMARY KEY (a, "it's")) WITH (order_by = 'ts')"#,
+                "INSERT INTO oc VALUES (1, 'x', 2), (1, 'y', 3)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let row = |t: &'static str, k: &'static str| {
+                let (lake, scope) = (&app.lake, node.scope.clone());
+                async move { crate::statement::key_row(lake, t, k, &scope).await.map(|rows| texts(rows).join("\n")) }
+            };
+            assert_eq!(row("md", "2026-12-19").await.unwrap(), "2026-12-19 3", "a date key: its partial rows combined");
+            assert_eq!(row("ms", "it's").await.unwrap(), "it's 1", "a quote in a text key");
+            assert_eq!(row("oc", "1,x").await.unwrap(), "1 x 2", "an ordered table's two-part key: its row, not its neighbour's");
+            let e = row("oc", "1").await.expect_err("a key of one part of two");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            let e = row("md", "not a date").await.expect_err("a value its column's type can't read");
+            assert_eq!(crate::codes::of(&e), "22P02", "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A schema's and a database's default table and file format (I11): CREATE SCHEMA's WITH and ALTER's SET and RESET keep the
     /// two keys and their formats, refuse the rest and a schema's meaning in the same list, and public has none of its own;
     /// `set::table_format` and `file_format` resolve each to the nearest that is set: the schema's, the database's, else Pondra's.
@@ -7961,7 +7999,18 @@ mod tests {
                     ctx.sql("SELECT * FROM kept WHERE fact IS NOT NULL").await.unwrap().count().await.unwrap()
                 }
             };
-            let sweep = || (crate::monitors::KIND.run)(app.clone());
+            // (a count owes the pacer a rest when the node's foreground ran meanwhile, and the rest of the facts then wait for the
+            // next sweep, `monitors::count_keys`: so a sweep here runs until none is left, the pacer let go before each run.
+            // A run with nothing to count writes nothing, so the counts below are a whole sweep's)
+            let sweep = || {
+                let app = app.clone();
+                async move {
+                    for _ in 0..4 {
+                        app.lake.node.pacer.hold(std::time::Duration::ZERO);
+                        (crate::monitors::KIND.run)(app.clone()).await.unwrap();
+                    }
+                }
+            };
             crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
             for sql in ["CREATE TABLE p (id BIGINT PRIMARY KEY)", "INSERT INTO p VALUES (1)",
                 "CREATE TABLE c (id BIGINT, code BIGINT, CONSTRAINT one_code UNIQUE (code) NOT ENFORCED)", "INSERT INTO c VALUES (1, 5), (2, 5), (3, NULL), (4, 6)",
@@ -7972,7 +8021,7 @@ mod tests {
             app.tier_all(0).await.unwrap(); // (each table's first version)
             let before = ask("SELECT name, rows, ok, detail FROM pondra.health WHERE fact = 'key' AND table_name = 'c'".into()).await;
             assert_eq!(before, j!([{"name": "one_code", "detail": "UNIQUE (code) NOT ENFORCED: not counted yet (the monitors count it within the hour)"}]));
-            sweep().await.unwrap();
+            sweep().await;
             assert_eq!(ask(keys.clone()).await, j!([
                 {"table_name": "c", "name": "one_code", "rows": 1, "ok": false},
                 {"table_name": "v", "name": "v_p", "rows": 1, "ok": false},
@@ -7984,15 +8033,15 @@ mod tests {
             assert_eq!(ask(shown(ask(next("c", "one_code")).await)).await, j!([{"code": 5, "n": 2}]));
             assert_eq!(ask(shown(ask(next("v", "v_p")).await)).await, j!([{"id": 3, "customer": 9}]));
             assert_eq!(counts().await, 3);
-            sweep().await.unwrap();
+            sweep().await;
             assert_eq!(counts().await, 3, "nothing moved: nothing counted again");
             Box::pin(in_session(&app, "s", "INSERT INTO o VALUES (3, 1)")).await.unwrap();
             app.tier_all(0).await.unwrap(); // (a new version of o: its rows in a file, as the next tier round writes them)
-            sweep().await.unwrap();
+            sweep().await;
             assert_eq!(counts().await, 5, "v's table moved: its two facts counted again, c's not");
             assert_eq!(ask(keys.clone()).await[2], j!({"table_name": "v", "name": "v_pk", "rows": 1, "ok": false}));
             crate::monitors::forget(&lake);
-            sweep().await.unwrap();
+            sweep().await;
             assert_eq!(counts().await, 5, "a node that starts to lead reads what was counted from the rows");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
@@ -9696,13 +9745,17 @@ mod tests {
             let held = || kept().is_some_and(|rows| rows.iter().map(|b| b.num_rows()).sum::<usize>() >= 1);
             // (read through again while it isn't kept: this process's other tests' lakes can make its caches give memory back,
             // `ledger::Charged`, and a weighing without it spans the same, as `unkept` below checks)
-            for _ in 0..5 {
+            // (each try that finds none says what was kept, so a failure shows why: 12-19 it failed once in CI, after its five)
+            let mut tries = vec![];
+            for i in 0..10 {
                 run("SELECT * FROM o".into()).await;
                 if held() {
                     break;
                 }
+                tries.push((lake.visible(), crate::query::kept_forms(&lake, "o")));
+                tokio::time::sleep(std::time::Duration::from_millis(10 * i)).await;
             }
-            assert!(held(), "o's tail kept through its INSERT");
+            assert!(held(), "o's tail kept through its INSERT: its mark {}; each try's (visible, kept forms (mark, through, rows)) {tries:?}", o.tiered);
             let w = weighed_bound(&lake, "jb", "an order in the log").await;
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (None, long(8, 8), long(8, 8), 1));
             assert_eq!((w.reads[1], &w.spans[1]), (w.reads[2], &w.spans[2]), "stage 2: tight");
@@ -12641,6 +12694,34 @@ mod tests {
         .await
     }
 
+    /// A partitioned table's SHOW CREATE TABLE reads back as the same partition, and an option's E'…' string reads as its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partitioned_tables_create_reads_back_and_options_take_any_quoting() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let key = crate::store::table_key("p");
+            run_sql(&app, &node, r#"CREATE TABLE p ("Region" text, "it's" bigint, "a""b" timestamp, "order" date, id bigint) PARTITION BY ("Region", bucket(4, "it's"), day("a""b"), month("order"), bucket(2, ID))"#).await.unwrap();
+            let first = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap().sql_partition();
+            let shown = run_sql(&app, &node, "SHOW CREATE TABLE p").await.unwrap();
+            assert!(shown.lines().any(|l| l.strip_suffix(';').unwrap_or(l) == r#"PARTITION BY ("Region", bucket(4, "it's"), day("a""b"), month("order"), bucket(2, id))"#), "{shown}");
+            run_sql(&app, &node, "DROP TABLE p").await.unwrap();
+            run_sql(&app, &node, shown.trim_end().trim_end_matches(';')).await.unwrap_or_else(|e| panic!("{e:#}"));
+            let second = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap().sql_partition();
+            assert_eq!(second, first, "the shown SQL makes the same partition");
+            run_sql(&app, &node, r#"CREATE TABLE q ("a\b" text) WITH (cluster_by = E'a\\b')"#).await.unwrap();
+            let q = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("q")).await.unwrap().unwrap();
+            assert_eq!(q.cluster, vec!["a\\b".to_string()], "the E-string's text is the column's name");
+            // (a WITH string's `column:…` splits at its last `:`, so a name may hold one)
+            run_sql(&app, &node, r#"CREATE TABLE r (id bigint PRIMARY KEY, "at:utc" timestamp) WITH (ttl = 'at:utc:3600')"#).await.unwrap_or_else(|e| panic!("{e:#}"));
+            run_sql(&app, &node, r#"CREATE TABLE m (id bigint PRIMARY KEY, "n:x" bigint) WITH (merge = 'n:x:sum')"#).await.unwrap_or_else(|e| panic!("{e:#}"));
+            let meta = |t: &str| { let app = &app; let t = t.to_string(); async move { app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(&t)).await.unwrap().unwrap() } };
+            assert_eq!((meta("r").await.ttl, meta("m").await.merge.get("n:x").cloned()), (Some(("at:utc".to_string(), 3600)), Some("sum".to_string())));
+            marks.abort();
+        })
+        .await
+    }
+
     /// Step 9 T4-2a: a table's FOREIGN KEY said NOT ENFORCED is a link, read from its words: checked on each write (counted, or
     /// left out with ON VIOLATION DROP ROW), kept with an id that CREATE OR ALTER keeps and SHOW CREATE writes back, and
     /// refused by name where a temporary table takes it.
@@ -14458,6 +14539,30 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT v FROM s.k").await.unwrap(), "a");
             run_sql(&app, &node, "CREATE TABLE s.t (a INT)").await.unwrap();
             assert_eq!(kept_as(&app, "s.t").await.as_deref(), Some("iceberg"));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A table made through the Iceberg catalog with a column named `it's`, partitioned by its day and sorted by it, is
+    /// partitioned and clustered by that column (audit 12-19, the doors' quotes: the door wrote `its`, another column or none).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_column_with_a_quote_in_its_name_partitions_and_sorts_a_table_made_through_the_iceberg_catalog() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
+            let asked = serde_json::json!({"name": "t", "schema": {"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "it's", "type": "date", "required": false}, {"id": 2, "name": "its", "type": "date", "required": false}]},
+                "partition-spec": {"spec-id": 0, "fields": [{"source-id": 1, "field-id": 1000, "name": "d", "transform": "day"}]},
+                "write-order": {"order-id": 1, "fields": [{"transform": "identity", "source-id": 1, "direction": "asc", "null-order": "nulls-first"}]}});
+            let made = crate::iceberg_rest::create_as(&app, &node, "s", &asked).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+            let m = &made.0["metadata"]; // (what an engine reads: the default spec and order on field 1, `it's`, not 2)
+            let default = |list: &str, id: &str, key: &str| m[list].as_array().into_iter().flatten().find(|x| x[key] == m[id]).map(|x| x["fields"][0]["source-id"].clone());
+            assert_eq!((default("partition-specs", "default-spec-id", "spec-id"), default("sort-orders", "default-sort-order-id", "order-id")), (Some(serde_json::json!(1)), Some(serde_json::json!(1))), "{}", made.0);
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("s.t")).await.unwrap().expect("its entry");
+            assert_eq!((meta.partition.as_deref(), meta.cluster.as_slice()), (Some("day(it's)"), ["it's".to_string()].as_slice()));
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

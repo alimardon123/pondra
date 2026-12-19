@@ -1023,7 +1023,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     let kept = m.list().columns.iter().filter(|c| c.default.is_some()).all(|c| defaults.contains_key(c.stored_name()));
     ensure!(defaults.iter().filter(|(c, _)| !added.contains(&c.as_str())).all(|(c, v)| had(c.as_str()) == Some(v)) && kept, "its DEFAULTs differ: a migration's");
     let mut set = vec![];
-    if partition != m.partition {
+    if partition != m.sql_partition() { // (both under SQL's names, as `renamed` writes them: write.rs's respec)
         set.push(format!("partition_by = {}", text(partition.as_deref().unwrap_or(""))));
     }
     let publish = opts.get("publish").filter(|v| !v.is_null()).map(list).unwrap_or_else(crate::store::default_publish);
@@ -1528,6 +1528,24 @@ mod tests {
             let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w")];
             let order: Vec<String> = readers_first(&lake, gone).await.unwrap().into_iter().map(|s| s.name).collect();
             assert_eq!(order, ["w", "pv", "mv", "t"], "each after what reads it");
+        })
+        .await
+    }
+
+    /// A table partitioned by names SQL quotes keeps its spec in one form, raw names (as ALTER does): an apply of the
+    /// statement that made it has nothing to change.
+    #[tokio::test]
+    async fn a_partition_of_quoted_names_is_kept_raw_and_applies_as_no_change() {
+        crate::auth::as_node(async {
+            let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            let scope = crate::rights::Scope::everything();
+            let sql = r#"CREATE TABLE p ("Region" text, "order" date, id bigint) PARTITION BY ("Region", month("order"), bucket(2, ID))"#;
+            let Some(crate::write::Stmt::Create(c)) = crate::write::parse(sql) else { panic!("{sql}") };
+            crate::write::create_table(&lake, "p", &crate::write::create_spec(&c, &lake, false, &scope).await.unwrap()).await.unwrap();
+            let m: TableMeta = lake.cat.get(&crate::store::table_key("p")).await.unwrap().expect("its entry");
+            assert_eq!(m.partition.as_deref(), Some("Region, month(order), bucket(2, id)"));
+            let d = Declared { kind: Kind::named("table"), name: "p".into(), sql: sql.into(), file: String::new(), print: String::new() };
+            assert_eq!(table_change(&lake, &d, &m, &scope).await.unwrap(), Vec::<String>::new());
         })
         .await
     }

@@ -1986,11 +1986,11 @@ impl Drop for Busy {
 
 /// A session answering its client (`talking`): a door's message in progress, its answer's rows being written included
 /// (the Postgres door's `on_query`, `on_execute`, a COPY FROM STDIN until it ends; an HTTP reply until its last byte is
-/// written, `server::sql`). Its transaction isn't idle while one
+/// written, `server::sql`; a Flight answer until its stream ends, `flight::answered`). Its transaction isn't idle while one
 /// lasts, as Postgres counts only the time a session waits for its client; when the last one ends, the idle time starts
 /// again (a portal suspended between Executes is idle, as Postgres has it). Parse, Bind, Describe and Sync take no mark:
 /// they answer at once.
-#[cfg(feature = "doors")] // (the doors mark their sessions: pg.rs, server.rs)
+#[cfg(feature = "doors")] // (the doors mark their sessions: pg.rs, server.rs, flight.rs)
 pub struct Talking(Option<crate::temp::Named>);
 
 /// A `Talking` mark on session `named` (None: no session, no mark).
@@ -2006,17 +2006,24 @@ pub fn talking(named: Option<crate::temp::Named>) -> Talking {
 impl Drop for Talking {
     fn drop(&mut self) {
         let Some(n) = self.0.take() else { return };
-        let idle = Idle::of(&n.at, &n.name); // (as the message left it, as `Busy` reads it)
-        let mut book = n.at.book.lock().unwrap();
-        let book = &mut *book;
-        let left = book.talking.get_mut(&n.name).map(|c| {
-            *c -= 1;
-            *c
-        });
-        if left == Some(0) {
-            book.talking.remove(&n.name);
+        let open = {
+            let mut book = n.at.book.lock().unwrap();
+            let left = book.talking.get_mut(&n.name).map(|c| {
+                *c -= 1;
+                *c
+            });
+            if left == Some(0) {
+                book.talking.remove(&n.name);
+            }
+            book.txns.get(&n.name).is_some_and(|t| t.state == State::Open)
+        };
+        // (its limit, as the message left it, only for a session in a transaction: most messages are in none, and the
+        // limit reads the node's setting and the session's. Read with the book unlocked, as `Idle::of` asks; a transaction
+        // that ended meanwhile is let be, `idle_from_now`)
+        if open {
+            let idle = Idle::of(&n.at, &n.name);
+            idle_from_now(&mut n.at.book.lock().unwrap(), &n.name, idle);
         }
-        idle_from_now(book, &n.name, idle);
     }
 }
 

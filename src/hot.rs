@@ -305,7 +305,7 @@ impl Hot {
     #[allow(clippy::too_many_arguments)]
     fn load(self: &Arc<Self>, lake: Arc<Lake>, file: DataFile, fields: Vec<FieldRef>, deletes: bool, gate: LoadGate, cut: Option<Vec<(u64, u64)>>, room: usize) -> bool {
         let read = cut.as_ref().map_or(file.bytes, |c| c.iter().map(|(from, to)| to - from).sum());
-        let guess = (read as usize).max(1 << 20) * 3; // decoded LZ4 Parquet: roughly 3x (checked after)
+        let guess = (read as usize).max(1 << 20) * 4; // decoded ZSTD Parquet: roughly 4x, LZ4's 3x (checked after)
         let key = cut.as_deref().map_or_else(|| key(&file, deletes), |c| cut_key(&file, c));
         let memory = self.memory;
         let fields: Vec<FieldRef> = {
@@ -544,9 +544,6 @@ impl State {
 /// Whether a column's arrays are held outside the cache too: by a scan's `Held`, or a batch of them by a query. The
 /// cache letting go of them frees nothing then.
 fn held_elsewhere(arrays: &Arc<Vec<ArrayRef>>) -> bool { Arc::strong_count(arrays) > 1 || arrays.iter().any(|a| Arc::strong_count(a) > 1) }
-
-/// Memory held by a column's arrays: each buffer once (string views of one page share its buffer).
-fn size(arrays: &[ArrayRef]) -> usize { Sizes::of(arrays).total() }
 
 /// A file's name here: its path, and for a file read without its deleted rows, which deletes it
 /// has (more rows deleted since: another entry, decoded again).
@@ -1502,6 +1499,9 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{AsArray, StringViewArray};
     use datafusion::arrow::datatypes::Int64Type;
+
+    /// Memory held by a column's arrays: each buffer once (string views of one page share its buffer).
+    fn size(arrays: &[ArrayRef]) -> usize { Sizes::of(arrays).total() }
 
     /// A file a scan read once is loaded the next time it is read; past `NEED` files read once since, it is forgotten (read
     /// once again). Each look is one lookup: a plan of 100,000 cold files took 14 s when each scanned the list.
