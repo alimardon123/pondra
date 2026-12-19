@@ -1802,6 +1802,16 @@ async fn taken_out_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>)
 
 // ---------------------------------------------------------------- a change for another leader (ADR-028)
 
+/// A relation a change reads, as written without its alias: the key `for_leader` keeps it under, and what `SELECT * FROM …`
+/// reads here; printed as the front reads it back (`text::print`: a bound path's quotes, 12-19 audit H2).
+fn relation_key(t: &ast::TableFactor) -> String {
+    let mut t = t.clone();
+    if let ast::TableFactor::Table { alias, .. } = &mut t {
+        *alias = None;
+    }
+    crate::text::print(&t)
+}
+
 /// Tables a change reads that its leader can't: their names, and their rows (Arrow IPC, base64).
 pub type Sent = Vec<(String, String)>;
 
@@ -1814,20 +1824,11 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
     use std::collections::{HashMap, HashSet};
     use std::ops::ControlFlow;
     let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
-    // A relation as written, without its alias: the key, and what `SELECT * FROM …` reads here.
-    let key = |t: &TableFactor| {
-        let mut t = t.clone();
-        if let TableFactor::Table { alias, .. } = &mut t {
-            *alias = None;
-        }
-        t.to_string()
-    };
-    struct Seen<F> {
+    struct Seen {
         ctes: HashSet<String>,
         tables: Vec<(String, ObjectName, bool)>, // (key, name, a file or a function's rows)
-        key: F,
     }
-    impl<F: Fn(&TableFactor) -> String> Visitor for Seen<F> {
+    impl Visitor for Seen {
         type Break = ();
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
             self.ctes.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.to_lowercase()));
@@ -1836,12 +1837,12 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
         fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
             if let TableFactor::Table { name, args, .. } = t {
                 let quoted = name.0.len() == 1 && name.0[0].as_ident().is_some_and(|i| i.quote_style == Some('\''));
-                self.tables.push(((self.key)(t), name.clone(), args.is_some() || quoted));
+                self.tables.push((relation_key(t), name.clone(), args.is_some() || quoted));
             }
             ControlFlow::Continue(())
         }
     }
-    let mut seen = Seen { ctes: HashSet::new(), tables: vec![], key };
+    let mut seen = Seen { ctes: HashSet::new(), tables: vec![] };
     let _ = crate::walk::visit(&stmts, &mut seen);
     let same = std::ptr::eq(query, target);
     let (mut renamed, mut sent, mut kept) = (HashMap::new(), vec![], HashMap::new());
@@ -1887,13 +1888,7 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
     impl VisitorMut for Rewrite<'_> {
         type Break = ();
         fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
-            let k = {
-                let mut c = t.clone();
-                if let TableFactor::Table { alias, .. } = &mut c {
-                    *alias = None;
-                }
-                c.to_string()
-            };
+            let k = relation_key(t);
             if let TableFactor::Table { name, alias, args, .. } = t {
                 let named = |n: &str| ObjectName::from(n.split('.').map(|p| Ident::with_quote('"', p)).collect::<Vec<_>>());
                 if let Some(local) = self.renamed.get(&k) {
@@ -2086,6 +2081,42 @@ mod tests {
         assert!(merge(&format!("MERGE INTO k t USING (SELECT 1 AS a, 2 AS b) s ON t.a = s.a AND s.b = t.b {insert}")).on_key(&k));
         assert!(!merge(&format!("MERGE INTO k t USING (SELECT 1 AS a, 2 AS b) s ON t.a = s.a {insert}")).on_key(&k), "one column of two");
         assert!(!merge(&format!("MERGE INTO k t USING (SELECT 1 AS a, 2 AS b) s ON t.a = s.a AND t.a = s.b {insert}")).on_key(&k), "a column twice");
+    }
+
+    /// The last table a statement names (an UPDATE's FROM relation, a SELECT's FROM one).
+    fn last_table(stmt: &ast::Statement) -> ast::TableFactor {
+        struct Last(Option<ast::TableFactor>);
+        impl ast::Visitor for Last {
+            type Break = ();
+            fn pre_visit_table_factor(&mut self, t: &ast::TableFactor) -> std::ops::ControlFlow<()> {
+                if let ast::TableFactor::Table { .. } = t {
+                    self.0 = Some(t.clone());
+                }
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+        let mut last = Last(None);
+        let _ = crate::walk::visit(stmt, &mut last);
+        last.0.expect("a table")
+    }
+
+    #[test]
+    fn a_relation_key_reads_back_as_the_relation() {
+        // (a path holding `''`, one holding `\'`, and a relation named by a quoted path: each key reads back as the relation)
+        for written in [
+            r"UPDATE t SET v = s.v FROM read_parquet('s3://b/O''''Neil/p.parquet') AS s WHERE t.id = s.id",
+            r"UPDATE t SET v = s.v FROM read_parquet('s3://b/x\''') AS s WHERE t.id = s.id",
+            r"UPDATE t SET v = s.v FROM 's3://b/O''''Neil/p.parquet' AS s WHERE t.id = s.id",
+        ] {
+            let stmt = Parser::parse_sql(&GenericDialect {}, written).expect("parses").pop().expect("a statement");
+            let mut want = last_table(&stmt);
+            if let ast::TableFactor::Table { alias, .. } = &mut want {
+                *alias = None;
+            }
+            let key = relation_key(&last_table(&stmt));
+            let read = Parser::parse_sql(&GenericDialect {}, &format!("SELECT * FROM {key}")).expect("the key parses").pop().expect("a statement");
+            assert_eq!(last_table(&read), want, "{written}: key {key}");
+        }
     }
 
     #[test]

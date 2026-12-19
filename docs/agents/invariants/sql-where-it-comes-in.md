@@ -131,3 +131,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    was planned at create: a task made after `ALTER COLUMN b FIRST` wrote each value into the other column (H5); what
    read the table before a move reads it by name since (`ddl::keep_readers`). `cargo test --lib
    friendly::tests::a_call_written`; `harness.py friendly`, `movereaders`
+495. **A tree printed back to SQL reads back as the same tree** (`text::print`): what writes a parsed statement, an
+   expression or a relation back as text for a later parse (a statement sent to the leader, a relation's key, a rewrite)
+   prints it through `text::print`, never through sqlparser's `Display` alone, which writes a string's value as it holds
+   it (`'O''Neil'` as `'O'Neil'`: 12-15, 12-18 and 12-19 audit Highs). One rule per string kind (`own`): a kind that
+   sqlparser's generic dialect reads back as itself is kept, with its quotes doubled; any other is written as a plain
+   `'…'`; a quoted relation part keeps its quote. The print reads back in the generic dialect, which takes no backslash
+   escapes: a session that parses in a dialect that does (MySQL, BigQuery) and plans the printed text again reads a
+   value ending in `\` otherwise, at worst an error or another value, never a second statement (rollups print nothing
+   for such a session). Aliases are still printed by `Display`. `cargo test --lib text::`,
+   `change::tests::a_relation_key_reads_back_as_the_relation`
