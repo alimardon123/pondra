@@ -1021,6 +1021,7 @@ mod tests {
             (r"field expression 'a\'' ; DROP TABLE customers; --'", doc_field(r"'a\'' ; DROP TABLE customers; --'")),
         ] {
             let rows = read(&text, None).unwrap();
+            assert!(statements(&rows).iter().any(|s| s.starts_with("CREATE VIEW shop.orders")), "{what}: the dataset is kept, as its draft: {rows:#?}");
             for s in statements(&rows) {
                 let n = Parser::parse_sql(&GenericDialect {}, &s).map_or(0, |v| v.len());
                 assert_eq!(n, 1, "{what}: a statement that isn't exactly one: {s}\n{rows:#?}");
