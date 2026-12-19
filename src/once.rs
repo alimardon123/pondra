@@ -387,7 +387,7 @@ async fn planned(lake: &Lake, source: &str, o: &Once) -> Result<Planned> {
     let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(&o.time, t, true)]));
     let df = datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
     let ctx = crate::query::session_for(lake, "", "", None, &crate::auth::Principal::node().scope).await?;
-    let e = ctx.parse_sql_expr(&o.bucket, &df).and_then(crate::optimize::whole_literals)?;
+    let e = bucket_expr(&ctx.state(), &o.bucket, &df)?;
     use datafusion::common::tree_node::TreeNode as _;
     let volatile = e.exists(|x| Ok(matches!(x, datafusion::logical_expr::Expr::ScalarFunction(f) if f.func.signature().volatility == datafusion::logical_expr::Volatility::Volatile)))?;
     let p = (crate::checked::physical(&*ctx.state_ref().read(), e, &df)?, schema);
@@ -395,6 +395,13 @@ async fn planned(lake: &Lake, source: &str, o: &Once) -> Result<Planned> {
         buckets.0.lock().unwrap().insert(key, p.clone()); // (one that calls a volatile function may hold its lake, `nextval`: kept, the lake would keep itself)
     }
     Ok(p)
+}
+
+/// A view's bucket (`Once::bucket`, as `window` and `hop` print it) over its time column, planned in `state`: read as it
+/// was printed, never in the node's other dialect (`PONDRA_SQL_OPTIONS`), where MySQL's reads `"ts"` as a string and every
+/// row's bucket as one constant (12-18 audit, the class of M1).
+fn bucket_expr(state: &datafusion::execution::SessionState, bucket: &str, df: &datafusion::common::DFSchema) -> Result<datafusion::logical_expr::Expr> {
+    Ok(crate::optimize::whole_literals(crate::row_filter::printed_expr(state, bucket, df)?)?)
 }
 
 /// The buckets of `times`, any timestamp type.
@@ -575,6 +582,23 @@ mod tests {
     fn bucket(sql: &str) -> Result<(String, String, String)> {
         let src = TableMeta::with_columns(vec![("ts".into(), "Timestamp(Microsecond, None)".into()), ("user".into(), "Utf8".into()), ("n".into(), "Int64".into())]);
         window(&select(sql)?.0, &src)
+    }
+
+    /// A view's bucket, as `window` prints it, reads its time column in a session of another dialect too: MySQL's reads
+    /// `"ts"` as a string, so every row's bucket would be one constant (12-18 audit, the class of M1).
+    #[test]
+    fn a_bucket_reads_its_time_column_in_a_session_of_another_dialect() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, TimeUnit};
+        let config = datafusion::prelude::SessionConfig::new().set_str("datafusion.sql_parser.dialect", "MySQL");
+        let ctx = crate::engine::session(config, Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let df = datafusion::common::DFSchema::try_from(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true)]))?;
+        let (_, _, printed) = bucket("SELECT date_trunc('minute', ts) AS m, count(*) AS n FROM c GROUP BY m")?;
+        // (the premise: this session's own reading names no column)
+        let theirs = ctx.state().create_logical_expr(&printed, &df)?;
+        assert!(theirs.column_refs().is_empty(), "MySQL's reading of {printed}: {theirs}");
+        let read = bucket_expr(&ctx.state(), &printed, &df)?;
+        assert_eq!(read.column_refs().len(), 1, "{read}");
+        Ok(())
     }
 
     #[test]
