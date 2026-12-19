@@ -1330,8 +1330,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         }
         // A view's rows that read a table the flush doesn't carry (a GROUP BY view's joins, M18b2) read it as of `packed`:
         // written since, it goes back to be packed again. And a flush that writes one works the groups it touches out again
-        // from the view's source as of `packed` (`views::rework`): written since too (rows that read the joined table as it
-        // was, past its markers), it goes back as well. (Packed before this leader's first commit but one: not known.)
+        // from the view's source as of `packed` (`views::rework`), or adds the view's partial rows of an append to it, read
+        // with the source as of `packed`: written since too, it goes back as well. (Packed before this leader's first commit but one: not known.)
         let since = |t: &str| f.packed > 0 && (f.packed + 1 < written.since || touched.contains(t) || written.tables.get(t).is_some_and(|at| *at > f.packed));
         for p in f.parts.iter().filter(|p| p.src.is_none()) {
             for (source, joins) in owes.iter().filter_map(|o| o.joins(&p.table)) {

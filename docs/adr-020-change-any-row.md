@@ -103,7 +103,10 @@ UPDATE/DELETE` on an append table:
   join (made since M18b: `View::looks_up`) works its groups out again the same way when a table
   it joins is written, the touched groups from the written rows, old and new, joined with the
   other tables as of the write; an INSERT into such a table runs as a change, under the lake's
-  lock, so no commit falls between the read and the write. What can't follow at all: a view that
+  lock, so no commit falls between the read and the write. An append alone to a plain table it
+  reaches only through inner joins (or an outer join's kept side) adds its rows' partial rows
+  instead, as an append to its source does (12-19: TPC-H Q5's 5 groups made every lineitem
+  append work the whole query out again). What can't follow at all: a view that
   emits windows or sessions once, one without GROUP BY that reads another table, or a GROUP BY
   view of a file or another lake's table (it would find that table as it is now, not as it was),
   and streaming tasks. While one of them follows a
