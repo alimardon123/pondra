@@ -627,8 +627,60 @@ pub fn words_of(sql: &str) -> std::collections::HashSet<String> {
 
 /// The statement's first word, lowercased (`create` for `CREATE TABLE …`, past comments): what a
 /// statement's own regexes are looked at for, so a query compiles none of them.
-pub fn head(sql: &str) -> String {
-    first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default().to_ascii_lowercase()
+pub fn head(sql: &str) -> Head {
+    let word = first_word(sql);
+    let n = word.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let mut h = Head::default();
+    if n <= h.bytes.len() {
+        for (to, b) in h.bytes.iter_mut().zip(word.bytes()) {
+            *to = b.to_ascii_lowercase();
+        }
+        h.len = n as u8;
+    }
+    h
+}
+
+/// A statement's first word, lowercased (`head`): held inline, so asking it makes no String (the front asks it some 13
+/// times a statement). A word longer than 31 letters is no statement's, and reads as "".
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Head {
+    len: u8,
+    bytes: [u8; 31],
+}
+
+impl Head {
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+impl std::ops::Deref for Head {
+    type Target = str;
+    fn deref(&self) -> &str { self.as_str() }
+}
+
+impl PartialEq<&str> for Head {
+    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+}
+
+impl PartialEq<str> for Head {
+    fn eq(&self, other: &str) -> bool { self.as_str() == other }
+}
+
+impl PartialEq<String> for Head {
+    fn eq(&self, other: &String) -> bool { self.as_str() == other.as_str() }
+}
+
+impl PartialEq<Head> for &str {
+    fn eq(&self, other: &Head) -> bool { *self == other.as_str() }
+}
+
+impl std::fmt::Debug for Head {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl Display for Head {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
 }
 
 /// The one of `names` a word that names none of them most likely meant, when one is near enough (pcli1202 C3): the one
@@ -1425,6 +1477,17 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `head` is a statement's first word, lowercased, past comments; a word of more than 31 letters is "".
+    #[test]
+    fn head_is_the_first_word_lowercased_held_inline() {
+        assert_eq!(head("  /* c */ SELECT 1"), "select");
+        assert_eq!(head("COPY(SELECT 1)"), "copy");
+        assert_eq!(head("1"), "");
+        assert_eq!(head(&"a".repeat(40)), "");
+        assert_eq!(head("  /* c */ SELECT 1").to_string(), "select");
+        assert!(head("SHOW x") == *"show");
+    }
 
     /// A text's shape takes each string literal's content out, its prefix and its quotes kept, and leaves the rest as it is
     /// written: a quote in a comment or in a quoted name is no literal's. A short text, one outside a statement, one with

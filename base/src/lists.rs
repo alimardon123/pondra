@@ -84,8 +84,14 @@ pub fn all() -> &'static [List] {
 
 /// The lists `sql` names (`pondra.settings`, …), which are all a query reads of them.
 pub fn mentioned(sql: &str) -> Vec<&'static List> {
+    // (most statements name no list: one look for `pondra.` first, then each list's name read where `pondra.` stands,
+    // no text made per list)
+    if !crate::text::contains_ci(sql, "pondra.") {
+        return vec![];
+    }
     let s = sql.to_lowercase();
-    all().iter().filter(|l| s.contains(&format!("pondra.{}", l.name))).collect()
+    let after: Vec<&str> = s.match_indices("pondra.").map(|(i, _)| &s[i + "pondra.".len()..]).collect();
+    all().iter().filter(|l| after.iter().any(|a| a.starts_with(l.name))).collect()
 }
 
 /// Does `sql` name a list read now (`Rows::Now`: `pondra.metrics`)? Its answer is another each time, and its reader's
