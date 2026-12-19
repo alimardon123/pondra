@@ -30708,7 +30708,7 @@ def rollups():
     lake = new_lake()
     pg_port, kport = A.port + 10, A.port + 1
     node = Node(lake, A.port, pg=f"127.0.0.1:{pg_port}", kafka=f"127.0.0.1:{kport}").start()
-    checks, info = {}, {"exceptions": [], "differ": {}}
+    checks, info = {}, {"exceptions": [], "differ": {}, "explain": {}}
     QUERIES = {
         "by region": "SELECT region, sum(qty) AS q, count(*) AS n, min(qty) AS lo, max(qty) AS hi FROM t GROUP BY region ORDER BY region",
         "whole": "SELECT sum(price), count(*), avg(qty) FROM t",
@@ -30750,13 +30750,18 @@ def rollups():
         except psycopg.Error as e:
             return (e.sqlstate, str(e)[:300])
 
-    def alike(after):
-        """Every query answers the same in both sessions (rows, names, types); a difference is kept in info."""
+    def alike(after, rolled=True):
+        """Every query answers the same in both sessions (rows, names, types), and the on session's EXPLAIN of each names
+        by_day where `rolled` (waiting for the table's rows to reach its files, which a rewrite counts) and never where not:
+        so no check passes by comparing two answers of the table. A difference is kept in info, each EXPLAIN too."""
+        if rolled:
+            until(lambda: all("by_day" in explained(on, q) for q in QUERIES.values()), True, 60)
+        plans = info["explain"][after] = {name: explained(on, q) for name, q in QUERIES.items()}
         same = True
         for name, q in QUERIES.items():
             a, b = answer(on, q), answer(off, q)
-            if a != b or a[0] == "error":
-                info["differ"][f"{after}: {name}"] = {"on": a, "off": b}
+            if a != b or a[0] == "error" or ("by_day" in plans[name]) != rolled:
+                info["differ"][f"{after}: {name}"] = {"on": a, "off": b, "explain": plans[name][:300]}
                 same = False
         return same
 
@@ -30778,6 +30783,18 @@ def rollups():
         checks["...and so do a query with no GROUP BY (an average by its sum and count) and an empty WHERE match"] = \
             "by_day" in explained(on, QUERIES["whole"]) and "by_day" in explained(on, QUERIES["none match"])
         checks["600 rows in two INSERTs: every query answers alike, rows, names and types"] = alike("insert")
+        # (a session's temporary table or view named t shadows the lake's t, so by_day never answers for it)
+        tmp, tv = connect(False), connect(False)
+        tmp.execute("CREATE TEMP TABLE t (id BIGINT, region VARCHAR, day DATE, qty BIGINT, price DECIMAL(10, 2), batch BIGINT)")
+        tmp.execute("INSERT INTO t VALUES (1, 'temp', DATE '2026-12-01', 5, 1.00, 0), (2, 'temp', DATE '2026-12-02', 7, 2.00, 0)")
+        tv.execute("CREATE TEMP VIEW t AS SELECT CAST(1 AS BIGINT) AS id, 'view' AS region, DATE '2026-12-01' AS day, CAST(3 AS BIGINT) AS qty, "
+                   "CAST(1.50 AS DECIMAL(10, 2)) AS price, CAST(0 AS BIGINT) AS batch")
+        info["temp"] = {"table": answer(tmp, q), "view": answer(tv, q), "explain table": explained(tmp, q)[:300], "explain view": explained(tv, q)[:300]}
+        checks["a session's TEMP TABLE t and TEMP VIEW t are read in the lake's t's place, never by_day"] = \
+            info["temp"]["table"][1:] == ([("temp", "12", "2", "5", "7")],) and info["temp"]["view"][1:] == ([("view", "3", "1", "3", "3")],) \
+            and "by_day" not in info["temp"]["explain table"] + info["temp"]["explain view"]
+        tmp.close()
+        tv.close()
         changes = [
             ("an INSERT", [f"INSERT INTO t VALUES {values(rows(600, 40, 3))}"]),
             ("an UPDATE of qty, and one that moves rows to another group", ["UPDATE t SET qty = qty + 5 WHERE id % 9 = 0",
@@ -30810,24 +30827,32 @@ def rollups():
         if swap is None:
             checks["...and after swapping back"] = tried("ALTER TABLE t SWAP WITH t2") is None and alike("swap back")
         on.execute("TRUNCATE t")
-        checks["after a TRUNCATE: every query answers alike (counts 0, sums NULL)"] = alike("truncate")
+        checks["after a TRUNCATE: every query answers alike (counts 0, sums NULL), from by_day, emptied with t"] = alike("truncate")
         on.execute(f"INSERT INTO t VALUES {values(rows(900, 80, 6))}")
-        dropped = info["drop"] = tried("DROP TABLE t")
-        info["undrop"] = tried("UNDROP TABLE t") if dropped is None else None
-        checks["after DROP TABLE t and UNDROP TABLE t (or the DROP refused while by_day follows t): every query answers alike"] = \
-            info["undrop"] is None and alike("undrop")
-        # (a new table by the old name: a view that followed the dropped one must not answer for it)
-        if tried("DROP TABLE t") is None:
+        checks["...and after an INSERT into the emptied t, from by_day: every query answers alike"] = alike("insert after truncate")
+        info["drop"] = tried("DROP TABLE t")
+        checks["DROP TABLE t is refused while by_day follows it (2BP01)"] = (info["drop"] or ("",))[0] == "2BP01"
+        # (a DROP ... CASCADE takes by_day too; t's UNDROP brings back t alone, read as itself)
+        info["cascade"], info["undrop"] = tried("DROP TABLE t CASCADE"), tried("UNDROP TABLE t")
+        view = lambda: answer(off, "SELECT count(*) FROM by_day")[0] != "error"
+        info["by_day after undrop"] = view()
+        checks["after DROP TABLE t CASCADE and UNDROP TABLE t: every query answers alike"] = \
+            info["cascade"] is None and info["undrop"] is None and alike("undrop", rolled=info["by_day after undrop"])
+        # (a new table by the old name, with by_day's own UNDROP: a view of the dropped t must never answer for the new one)
+        if tried("DROP TABLE t CASCADE") is None:
             on.execute("CREATE TABLE t (id BIGINT, region VARCHAR, day DATE, qty BIGINT, price DECIMAL(10, 2), batch BIGINT)")
-            on.execute(f"INSERT INTO t VALUES {values(rows(2000, 30, 7))}")
-            checks["a new t made after the old one's DROP: every query answers alike"] = alike("a new t")
+            on.execute(f"INSERT INTO t VALUES {values(rows(2000, 300, 7))}")
+            info["undrop view"] = tried("UNDROP TABLE by_day")
+            info["by_day over the new t"] = view()
+            checks["a new t made after the old one's DROP (by_day's UNDROP tried too): every query answers alike, from t itself"] = \
+                alike("a new t", rolled=False)
         on.close()
         off.close()
     except Exception as e:
         info["exceptions"].append(f"{type(e).__name__}: {e}"[:500])
     finally:
         node.stop()
-    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 14
+    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 17
     print(json.dumps({"rollups": checks, "ok": ok, "info": info}, indent=1, default=str))
     return ok
 

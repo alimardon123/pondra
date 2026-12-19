@@ -160,8 +160,14 @@ async fn rollups(lake: &Lake, scope: &Scope, sql: &str) -> Result<Arc<HashMap<St
         return Ok(Arc::default());
     }
     let mut out = HashMap::new();
+    let temporary = crate::temp::views(sql);
     for (table, names) in &inline.by_source {
         if !crate::text::mentions(sql, table) || crate::txn::touched(table) || !scope.reads_all(table) {
+            continue;
+        }
+        // (a session's temporary table or view of the name shadows the lake's, as `relation` reads it: the statement's
+        // name is that one, never the lake table its views follow)
+        if crate::temp::columns_of(table).is_some() || temporary.iter().any(|(n, _)| n == table) {
             continue;
         }
         let Some(t) = lake.cat.meta(&crate::store::table_key(table)).await? else { continue };
@@ -188,7 +194,8 @@ async fn rollups(lake: &Lake, scope: &Scope, sql: &str) -> Result<Arc<HashMap<St
             });
         }
         if !views.is_empty() {
-            out.insert(table.clone(), crate::front::Rolled { rows: rows_of(&t), views });
+            let types = t.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), c.sql_type().to_string())).collect();
+            out.insert(table.clone(), crate::front::Rolled { rows: rows_of(&t), views, types });
         }
     }
     Ok(Arc::new(out))

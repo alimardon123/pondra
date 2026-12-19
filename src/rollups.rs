@@ -5,8 +5,9 @@
 //! one's query as written. The rewrite is a tree's: the query's own parts are moved, never printed and read again. Its
 //! answer is the query's: the same rows, column names (`DataFusion`'s, each unnamed aggregate given its own as an alias)
 //! and types (a decimal sum cast back to the view's sum's type, a count that is 0 over no rows). A sum or an average of
-//! floating point numbers is never rolled up: added in another order, its last bits could differ. `SET rollups = off`
-//! turns it off for a session; EXPLAIN shows the view's scan.
+//! floating point numbers is never rolled up: added in another order, its last bits could differ. An average of integers
+//! is the view's exact sum over its count, where DataFusion's own sums in floats: the two agree while a sum stays under
+//! 2^53. `SET rollups = off` turns it off for a session; EXPLAIN shows the view's scan.
 
 use crate::front::{Facts, Front, Rolled, Rollup, TreePass};
 use crate::settings::{session, Kind, Setting, Topic, Unset};
@@ -194,7 +195,7 @@ struct Kept<'r> {
 /// A view's query read as a rollup of `table` (its name inside the lake), or None where it isn't one: a SELECT of `table`
 /// alone, grouped by plain columns it names each of, no HAVING or DISTINCT; each aggregate kept by a column that combines
 /// as it does (a sum and a count by a sum, a min by a min, a max by a max).
-fn kept<'r>(r: &'r Rollup, table: &str, lake: &str) -> Option<Kept<'r>> {
+fn kept<'r>(r: &'r Rollup, table: &str, lake: &str, types: &HashMap<String, String>) -> Option<Kept<'r>> {
     let stmts = crate::parsed::pondra(&r.sql).ok()?;
     let [Statement::Query(q)] = &stmts[..] else { return None };
     let s = plain_select(q)?;
@@ -222,7 +223,7 @@ fn kept<'r>(r: &'r Rollup, table: &str, lake: &str) -> Option<Kept<'r>> {
             let Some((agg, of)) = call(f, col) else { continue };
             let name = named.unwrap_or_else(|| df_name(agg, of.as_deref(), &quals[0]));
             match shown.get(name.as_str()) {
-                Some((t, Some(m))) if agg.kept_by(m) => {
+                Some((t, Some(m))) if agg.kept_by(m) && alike(agg, t, of.as_ref().and_then(|c| types.get(c))) => {
                     aggs.insert((agg, of), (name, t.to_string()));
                 }
                 _ => {}
@@ -358,12 +359,16 @@ fn rolled(q: &Query, facts: &Facts<'_>) -> Option<Query> {
     let s = plain_select(q)?;
     let (name, alias) = plain_table(&s.from[0].relation)?;
     let table = text::local_in(&facts.name, &text::object(name))?;
-    let Rolled { rows, views } = facts.rollups.get(&table)?;
+    // (a request's own rows of the name, its client's frames or tables, shadow the lake's table: invariant 87)
+    if facts.views.keys().any(|v| text::local_in(&facts.name, v).as_deref() == Some(table.as_str())) {
+        return None;
+    }
+    let Rolled { rows, views, types } = facts.rollups.get(&table)?;
     let quals = qualifiers(name, alias);
     let col = |e: &Expr| column(e, &quals);
     let by = grouped(&s.group_by, col)?;
     let mut fits: Vec<(&Kept, Query)> = Vec::new();
-    let candidates: Vec<Kept> = views.iter().filter(|r| r.rows.saturating_mul(2) < *rows).filter_map(|r| kept(r, &table, &facts.name)).collect();
+    let candidates: Vec<Kept> = views.iter().filter(|r| r.rows.saturating_mul(2) < *rows).filter_map(|r| kept(r, &table, &facts.name, types)).collect();
     for k in &candidates {
         if let Some(q) = rewritten(q, s, k, &quals, &by) {
             fits.push((k, q));
@@ -556,6 +561,23 @@ fn rolled_up(f: &Function, agg: Agg, of: Option<String>, k: &Kept, at: &dyn Fn(&
     })
 }
 
+/// Whether a view's column of type `t` answers the query's `agg` of a table column whose type is `now` with the query's own
+/// type: a min or a max while it is the column's type today, a decimal's sum while it is the type sum gives that column
+/// today (precision + 10, at most the type's most, scale kept). So a column that widened since the view was made (invariant
+/// 75), or one of no known type, is read from the table; a count, and an integer's sum (a 64-bit integer either way), are
+/// read from the view.
+fn alike(agg: Agg, t: &str, now: Option<&String>) -> bool {
+    match agg {
+        Agg::Min | Agg::Max => now.is_some_and(|n| n == t),
+        Agg::Sum if decimal(t).is_some() => {
+            let Some((p, s)) = now.and_then(|n| decimal(n)) else { return false };
+            let most = if now.is_some_and(|n| n.starts_with("Decimal256")) { 76 } else { 38 };
+            decimal(t) == Some(((p + 10).min(most), s))
+        }
+        Agg::Sum | Agg::Count | Agg::Avg => true,
+    }
+}
+
 /// A decimal's precision and scale from its Arrow type as text (`Decimal128(20, 2)`).
 fn decimal(t: &str) -> Option<(u64, i64)> {
     let inner = t.strip_prefix("Decimal128(").or_else(|| t.strip_prefix("Decimal256("))?.strip_suffix(')')?;
@@ -571,6 +593,14 @@ mod tests {
 
     fn rollup(view: &str, sql: &str, columns: &[(&str, &str, Option<&str>)], rows: u64) -> Rollup {
         Rollup { view: view.into(), sql: sql.into(), columns: columns.iter().map(|(c, t, m)| (c.to_string(), t.to_string(), m.map(str::to_string))).collect(), rows }
+    }
+
+    /// `orders`'s columns and their types.
+    fn types() -> HashMap<String, String> {
+        [("day", "Date32"), ("region", "Utf8"), ("amount", "Decimal128(12, 2)"), ("qty", "Int64"), ("x", "Float64"), ("status", "Utf8"), ("customer", "Int64"), ("discount", "Decimal128(12, 2)")]
+            .into_iter()
+            .map(|(c, t)| (c.to_string(), t.to_string()))
+            .collect()
     }
 
     /// `orders` (1,000 rows) with a daily rollup by region (100 rows): sums, counts, a min and a max.
@@ -591,13 +621,15 @@ mod tests {
             ],
             100,
         );
-        HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r] })])
+        HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r], types: types() })])
     }
 
     /// The query as the pass leaves it: its text, or None where it reads its table as written.
-    fn read(sql: &str, rollups: HashMap<String, Rolled>) -> Option<String> {
+    fn read(sql: &str, rollups: HashMap<String, Rolled>) -> Option<String> { read_with(sql, rollups, HashMap::new()) }
+
+    /// `read`, with the request's own rows (`Facts::views`: a client's frames or tables, by name).
+    fn read_with(sql: &str, rollups: HashMap<String, Rolled>, views: HashMap<String, String>) -> Option<String> {
         let mut stmts = crate::parsed::pondra(sql).expect("parses");
-        let views = HashMap::new();
         let facts = Facts {
             name: "lake".into(),
             sql,
@@ -668,6 +700,10 @@ mod tests {
         let mut big = daily();
         big.get_mut("orders").unwrap().views[0].rows = 500;
         assert_eq!(read("SELECT region, sum(amount) FROM orders GROUP BY region", big), None);
+        // (a request's own rows named orders shadow the lake's table, so its views answer nothing: invariant 87)
+        let sql = "SELECT region, sum(amount) FROM orders GROUP BY region";
+        assert!(read(sql, daily()).is_some(), "the premise: the lake's orders is read from its view");
+        assert_eq!(read_with(sql, daily(), HashMap::from([("orders".to_string(), "SELECT 1 AS region, 2 AS amount".to_string())])), None);
     }
 
     /// A view with a WHERE answers a query with that term among its ANDs, which then goes; the fewest-rowed view that fits
@@ -687,10 +723,23 @@ mod tests {
     #[test]
     fn a_float_sum_and_a_decimal_average_read_the_table() {
         let r = rollup("f", "SELECT region, sum(x) AS x, count(x) AS n, sum(amount) AS a, count(amount) AS na FROM orders GROUP BY region", &[("region", "Utf8", None), ("x", "Float64", Some("sum")), ("n", "Int64", Some("sum")), ("a", "Decimal128(22, 2)", Some("sum")), ("na", "Int64", Some("sum"))], 10);
-        let rollups = || HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r.clone()] })]);
+        let rollups = || HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r.clone()], types: types() })]);
         for sql in ["SELECT region, sum(x) FROM orders GROUP BY region", "SELECT region, avg(x) FROM orders GROUP BY region", "SELECT region, avg(amount) FROM orders GROUP BY region"] {
             assert_eq!(read(sql, rollups()), None, "{sql}");
         }
         assert!(read("SELECT region, count(x) FROM orders GROUP BY region", rollups()).is_some());
+    }
+
+    /// A decimal column that widened since its view was made sums wider in the query than the view keeps it, and its min is
+    /// of its new type, so both are read from the table; its count still from the view.
+    #[test]
+    fn a_decimal_that_widened_since_its_view_is_read_from_the_table() {
+        let (sum, min) = ("SELECT region, sum(amount) FROM orders GROUP BY region", "SELECT region, min(amount) FROM orders GROUP BY region");
+        assert!(read(sum, daily()).is_some() && read(min, daily()).is_some(), "the premise: Decimal128(12, 2) sums as the view's Decimal128(22, 2)");
+        let mut wide = daily();
+        wide.get_mut("orders").unwrap().types.insert("amount".into(), "Decimal128(14, 2)".into());
+        assert_eq!(read(sum, wide.clone()), None);
+        assert_eq!(read(min, wide.clone()), None);
+        assert!(read("SELECT region, count(amount) FROM orders GROUP BY region", wide).is_some());
     }
 }

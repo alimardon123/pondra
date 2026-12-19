@@ -80,6 +80,9 @@ pub trait Host: Send + Sync {
 pub struct Rolled {
     pub rows: u64,
     pub views: Vec<Rollup>,
+    /// Its columns now, each with its Arrow type as text: a view's decimal sum answers only while the query's sum has its
+    /// type (a column that widened since the view was made sums wider, invariant 75).
+    pub types: HashMap<String, String>,
 }
 
 /// A view a query over its source may read instead (`rollups.rs`): a plain GROUP BY over the source alone, kept in each commit
