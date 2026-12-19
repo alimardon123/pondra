@@ -416,18 +416,19 @@ async fn measure_views(lake: &Lake, sql: &str) -> Result<Arc<HashMap<String, Arc
 /// What `name` is to this node: a session's temporary table, a session's temporary view, or a table or stored view of
 /// this lake (or of the lake attached under its first part).
 async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
-    // (the catalog's own tables come first, as Postgres reads `pg_catalog` before the search path: a whole row of one, as
-    // `to_jsonb(a)` of `pg_attribute a`, is made of its columns)
-    if let Some(cols) = crate::pg_catalog::columns_of(name) {
-        return Some(Relation::Columns(cols.into_iter().map(|c| (c, None)).collect()));
-    }
     if let Some(cols) = crate::temp::columns_of(name) {
-        // (a session's temporary table shadows a lake table of its name, so its own columns and types come first)
+        // (a session's temporary table shadows a lake table of its name, and the catalog's, as Postgres searches pg_temp
+        // first: so its own columns and types come first)
         return Some(Relation::Columns(cols.into_iter().map(|(c, t)| (c, t.as_deref().and_then(Ty::of))).collect()));
     }
     // (a session's temporary view: its query, traced as a stored view's is)
     if let Some((_, sql)) = crate::temp::views(name).into_iter().find(|(n, _)| n == name) {
         return Some(Relation::View { sql, lake: None });
+    }
+    // (then the catalog's own tables, as Postgres reads `pg_catalog` before the search path: a whole row of one, as
+    // `to_jsonb(a)` of `pg_attribute a`, is made of its columns)
+    if let Some(cols) = crate::pg_catalog::columns_of(name) {
+        return Some(Relation::Columns(cols.into_iter().map(|c| (c, None)).collect()));
     }
     let (other, local) = crate::ddl::resolve(lake, name).await.ok()?;
     let lake = other.as_deref().unwrap_or(lake);
