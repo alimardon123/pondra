@@ -364,7 +364,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
                     return ControlFlow::Break(());
                 }
             }
-            self.enclosing.push(s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).flat_map(names).collect());
+            self.enclosing.push(from_names(s));
             self.outer.push(plain_tables(s));
             ControlFlow::Continue(())
         }
@@ -439,9 +439,9 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
     if enclosing.is_empty() || s.projection.iter().any(star) {
         return Ok(false);
     }
-    let here: Vec<String> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).flat_map(names).collect();
+    let here = from_names(s);
     // (every two-part column the select reads, by its qualifier: what an item over that qualifier carries)
-    let mut own = Own { nested: 0, read: vec![], carry: &[] };
+    let mut own = Own { names: vec![], read: vec![], carry: &[] };
     let _ = crate::walk::visit(&*s, &mut own);
     let read = own.read;
     // (each item's rows, made before any is put in, then the select's reads of what they carry, then the items)
@@ -463,7 +463,7 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
         }
     }
     let Some(on) = on.into_iter().reduce(|a, b| ast::Expr::BinaryOp { left: Box::new(a), op: ast::BinaryOperator::And, right: Box::new(b) }) else { return Ok(false) };
-    let _ = crate::walk::visit_mut(&mut *s, &mut Own { nested: 0, read: vec![], carry: &carry });
+    let _ = crate::walk::visit_mut(&mut *s, &mut Own { names: vec![], read: vec![], carry: &carry });
     for (i, j, rows) in made {
         match j {
             None => s.from[i].relation = rows,
@@ -478,26 +478,34 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
 }
 
 /// The two-part columns a select reads in its own expressions (`read`), and their reads put where an item carries them
-/// (`carry`: a qualifier, the item's alias, each column by its hidden name): never in a query nested in them, which may name
-/// a table of its own as the outer one is named (`(SELECT max(t.id) FROM t AS t)`, L3's review of #1842).
+/// (`carry`: a qualifier, the item's alias, each column by its hidden name). A read is the outer table's unless a select
+/// between it and the walk's root names that qualifier in its own FROM: `(SELECT max(t.id) FROM t AS t)` reads its own
+/// `t` (L3's review of #1842), while `EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id)` reads the outer `t` (L3's review
+/// of #1850). `names` holds the FROM names of each select the walk is inside.
 struct Own<'a> {
-    nested: usize,
+    names: Vec<Vec<String>>,
     read: Vec<(ast::Ident, ast::Ident)>,
     carry: &'a [(String, ast::Ident, Vec<(String, String)>)],
 }
 
+/// Whether a select between the walk and a read names the read's qualifier in its own FROM.
+fn shadowed(names: &[Vec<String>], q: &ast::Ident) -> bool {
+    let qn = crate::text::ident(q);
+    names.iter().flatten().any(|n| *n == qn)
+}
+
 impl Visitor for Own<'_> {
     type Break = ();
-    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        self.nested += 1;
+    fn pre_visit_select(&mut self, s: &ast::Select) -> ControlFlow<()> {
+        self.names.push(from_names(s));
         ControlFlow::Continue(())
     }
-    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        self.nested -= 1;
+    fn post_visit_select(&mut self, _: &ast::Select) -> ControlFlow<()> {
+        self.names.pop();
         ControlFlow::Continue(())
     }
     fn pre_visit_expr(&mut self, e: &ast::Expr) -> ControlFlow<()> {
-        if let Some((q, c)) = qualified(e).filter(|_| self.nested == 0) {
+        if let Some((q, c)) = qualified(e).filter(|(q, _)| !shadowed(&self.names, q)) {
             if !self.read.iter().any(|(rq, rc)| crate::text::ident(rq) == crate::text::ident(q) && crate::text::ident(rc) == crate::text::ident(c)) {
                 self.read.push((q.clone(), c.clone()));
             }
@@ -508,16 +516,17 @@ impl Visitor for Own<'_> {
 
 impl VisitorMut for Own<'_> {
     type Break = ();
-    fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
-        self.nested += 1;
+    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
+        self.names.push(from_names(s));
         ControlFlow::Continue(())
     }
-    fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
-        self.nested -= 1;
+    fn post_visit_select(&mut self, _: &mut ast::Select) -> ControlFlow<()> {
+        self.names.pop();
         ControlFlow::Continue(())
     }
     fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
-        let to = qualified(e).filter(|_| self.nested == 0).and_then(|(q, c)| {
+        let stack = &self.names;
+        let to = qualified(e).filter(|(q, _)| !shadowed(stack, q)).and_then(|(q, c)| {
             let (_, k, cols) = self.carry.iter().find(|(qn, _, _)| *qn == crate::text::ident(q))?;
             cols.iter().find(|(cn, _)| *cn == crate::text::ident(c)).map(|(_, h)| (k.clone(), ast::Ident::new(h.clone())))
         });
@@ -654,6 +663,11 @@ fn inner(o: &ast::JoinOperator) -> bool {
 /// or a LEFT one, which keeps the item's side whole (a RIGHT or FULL join keeps rows the item's `=` would drop).
 fn kept_after(joins: &[ast::Join]) -> bool {
     joins.iter().all(|j| inner(&j.join_operator) || matches!(j.join_operator, ast::JoinOperator::Left(_) | ast::JoinOperator::LeftOuter(_)))
+}
+
+/// The names a select's FROM gives its items, the joins' too: the qualifiers its columns may be read by.
+fn from_names(s: &ast::Select) -> Vec<String> {
+    s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).flat_map(names).collect()
 }
 
 /// The plain tables of a select's FROM, by the names they give their columns (`names`), with the terms of its WHERE each
@@ -1136,6 +1150,9 @@ mod tests {
             ("SELECT t.id, (SELECT string_agg(CAST(t.xs[k] AS VARCHAR), ',' ORDER BY k) FROM generate_series(1, t.n) AS k) FROM t", &["1,1,2", "2,", "3,"]),
             // (a query nested in it that names a table of its own as the outer one is named reads its own: Postgres's 4, 3, 5)
             ("SELECT t.id, (SELECT max(k) + (SELECT max(t.id) FROM t AS t WHERE t.id < 3) FROM generate_series(1, t.n) AS k) FROM t", &["1,4", "2,3", "3,5"]),
+            // (a query nested in it that names the outer table under another name reads the outer table's columns: its `t.id`
+            // is the outer row's, carried beside the rows, so the EXISTS plans as Postgres answers)
+            ("SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS k WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id + k)) FROM t", &["1,2", "2,1", "3,0"]),
             // (a LEFT join after the function keeps its rows with NULLs, so the rewrite is right; the outer WHERE's own terms are carried,
             // so the division runs over the rows the WHERE keeps only, as Postgres evaluates it)
             ("SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS g(v) LEFT JOIN t AS u ON u.id = g.v + 1) FROM t", &["1,2", "2,1", "3,3"]),
