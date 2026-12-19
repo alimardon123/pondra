@@ -203,65 +203,137 @@ fn text_itself(stmts: &[Statement]) -> (String, bool) {
 /// parentheses (`parsed::signed`, which every text's parse has had already: this is for a tree built since).
 pub fn sql(s: &Statement) -> String { printed(s).0 }
 
-/// A node as SQL text, the way the front reads it back: sqlparser's print, except that each string literal whose value holds
-/// `''` or `\'` is written with every quote in it doubled and nothing else escaped. sqlparser keeps those two as they are,
-/// which the front's parse reads as another value or not at all. A node with no such literal prints as its `to_string()`.
-pub fn print<N: ast::VisitMut + Clone + Display>(node: &N) -> String {
+/// A node as SQL text, the way the front reads it back: sqlparser's print, except where sqlparser would write a string
+/// literal, or a quoted part of a relation's name, so that it reads back as another value. Each such value is written
+/// as `own` says (as a placeholder, which sqlparser prints as it is written); a node with none prints as its `to_string()`.
+/// Not covered: an alias or any other quoted name (sqlparser's visitor doesn't reach them), and a reader whose dialect
+/// takes backslash escapes in a plain string.
+pub fn print<N: ast::Visit + ast::VisitMut + Clone + Display>(node: &N) -> String { print_own(node).0 }
+
+/// `print`, and whether a literal was written as another kind of literal (see `own`): then the text parses back to
+/// another tree, though to the same values.
+fn print_own<N: ast::Visit + ast::VisitMut + Clone + Display>(node: &N) -> (String, bool) {
     let text = node.to_string();
-    // (such a literal's quotes are in the print, so a print without `''` or `\'` has none to write again)
-    if !kept_as_is(&text) {
-        return text;
+    // (a literal sqlparser writes wrongly holds a quote, which its print shows: a print with none has none)
+    if !text.contains(['\'', '"', '$']) {
+        return (text, false);
     }
-    // (a marker's character is one the print doesn't hold, so no text of the user's is ever taken for one)
-    let Some(mark) = ('\u{E000}'..='\u{F8FF}').find(|c| !text.contains(*c)) else { return text };
-    let mut marked = node.clone();
-    let mut literals = Literals { mark, values: vec![] };
-    let _ = crate::walk::visit_mut(&mut marked, &mut literals);
-    if literals.values.is_empty() {
-        return text;
+    // (a read-only look first: a node with nothing to write its own way is not cloned)
+    if !crate::walk::visit(node, &mut Wrong).is_break() {
+        return (text, false);
     }
-    // (each held literal printed as `'<mark>i<mark>'`; then, in one pass from left to right, each marker's number becomes its
-    // value with every quote doubled: neither the print's other text nor a value put in is read again)
-    let marked = marked.to_string();
-    let mut out = String::with_capacity(marked.len() + literals.values.iter().map(|v| v.len() + 8).sum::<usize>());
-    for (k, piece) in marked.split(mark).enumerate() {
-        if k % 2 == 0 {
-            out.push_str(piece);
-        } else if let Some(v) = piece.parse::<usize>().ok().and_then(|i| literals.values.get(i)) {
-            out.push_str(&v.replace('\'', "''"));
-        } else {
-            return text; // (not a marker of this print's: sqlparser's own print, as before)
-        }
-    }
-    out
+    let mut owned = node.clone();
+    let mut l = Literals { other_kind: false };
+    let _ = crate::walk::visit_mut(&mut owned, &mut l);
+    (owned.to_string(), l.other_kind)
 }
 
-/// Whether a string's `''` or `\'` sqlparser would keep as they are (`print` writes such a literal its own way).
-fn kept_as_is(s: &str) -> bool { s.contains("''") || s.contains("\\'") }
+/// `s` with every `q` doubled.
+fn dq(s: &str, q: char) -> String { s.replace(q, &format!("{q}{q}")) }
 
-/// The literals `print` writes its own way: each one's value is put in its place as a marker (the literal's kind kept, so
-/// `N'…'` stays national), and the values kept in order, the marker's number their index. Every value of the tree is visited,
-/// a typed literal's too (`VARCHAR '…'`), not only an expression's.
+/// Whether `s` holds `qq` or `\q`: the two forms sqlparser keeps as they are, which a reader takes as another value or not at all.
+fn kept(s: &str, q: char) -> bool { s.contains(&format!("{q}{q}")) || s.contains(&format!("\\{q}")) }
+
+/// Whether `v` holds its closing text `close`, or ends with a part of it (`$$a$$$`): a reader would close the literal early.
+fn ends_early(v: &str, close: &str) -> bool { format!("{v}{close}").find(close) != Some(v.len()) }
+
+/// A string as a plain SQL literal: every reader reads it as a string, whatever its quotes.
+fn plain_lit(s: &str) -> String { format!("'{}'", dq(s, '\'')) }
+
+/// The text a value is written as in place of sqlparser's print (`print`), and whether its kind changed: the kind kept when
+/// the reader reads that kind, another kind (changed) where it doesn't. None: sqlparser's print is right.
+fn own(v: &Value) -> Option<(String, bool)> {
+    Some(match v {
+        Value::SingleQuotedString(s) if kept(s, '\'') => (plain_lit(s), false),
+        Value::NationalStringLiteral(s) if s.contains('\'') => (format!("N{}", plain_lit(s)), false),
+        Value::SingleQuotedByteStringLiteral(s) if s.contains('\'') => (format!("B{}", plain_lit(s)), false),
+        Value::HexStringLiteral(s) if s.contains(['\'', '\\']) => (format!("X'{}'", dq(&s.replace('\\', "\\\\"), '\'')), false),
+        // (doubled, a `'` at its start would open a triple-quoted string)
+        Value::SingleQuotedRawStringLiteral(s) if s.contains('\'') => match s.starts_with('\'') {
+            true => (plain_lit(s), true),
+            false => (format!("R{}", plain_lit(s)), false),
+        },
+        Value::DoubleQuotedRawStringLiteral(s) if s.contains('"') => match s.starts_with('"') {
+            true => (plain_lit(s), true),
+            false => (format!("R\"{}\"", dq(s, '"')), false),
+        },
+        Value::DoubleQuotedByteStringLiteral(s) if s.contains('"') => (format!("B\"{}\"", dq(s, '"')), false),
+        // (a reader takes `"…"` for a name, and no reader reads a triple-quoted string)
+        Value::DoubleQuotedString(s) => (plain_lit(s), true),
+        Value::TripleSingleQuotedString(s)
+        | Value::TripleDoubleQuotedString(s)
+        | Value::TripleSingleQuotedRawStringLiteral(s)
+        | Value::TripleDoubleQuotedRawStringLiteral(s) => (plain_lit(s), true),
+        Value::TripleSingleQuotedByteStringLiteral(s) | Value::TripleDoubleQuotedByteStringLiteral(s) => (format!("B{}", plain_lit(s)), true),
+        Value::DollarQuotedString(d) => {
+            let close = d.tag.as_ref().map_or("$$".to_string(), |t| format!("${t}$"));
+            if !ends_early(&d.value, &close) {
+                return None;
+            }
+            (plain_lit(&d.value), true)
+        }
+        Value::QuoteDelimitedStringLiteral(q) if ends_early(&q.value, &format!("{}'", q.end_quote)) => (plain_lit(&q.value), true),
+        Value::NationalQuoteDelimitedStringLiteral(q) if ends_early(&q.value, &format!("{}'", q.end_quote)) => (format!("N{}", plain_lit(&q.value)), true),
+        // (sqlparser escapes E'…' and U&'…' fully, and every other kind is as it reads back)
+        _ => return None,
+    })
+}
+
+/// A quoted part of a relation's name, as the text it is written as in place of sqlparser's print, when sqlparser keeps a
+/// `''` or `\'` (or `""`, `\"`, a backtick's) in it: the part's quote is then its own text (`'…'`), which reads back as the same part.
+fn own_ident(i: &ast::Ident) -> Option<String> {
+    let q = i.quote_style.filter(|q| matches!(q, '\'' | '"' | '`'))?;
+    kept(&i.value, q).then(|| format!("{q}{}{q}", dq(&i.value, q)))
+}
+
+/// Breaks at the first value, or quoted part of a relation's name, that `print` writes its own way.
+struct Wrong;
+
+impl ast::Visitor for Wrong {
+    type Break = ();
+
+    fn pre_visit_value(&mut self, v: &ast::ValueWithSpan) -> ControlFlow<()> {
+        if own(&v.value).is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &ast::ObjectName) -> ControlFlow<()> {
+        let part = |p: &ast::ObjectNamePart| matches!(p, ast::ObjectNamePart::Identifier(i) if own_ident(i).is_some());
+        if relation.0.iter().any(part) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The values and relation parts `print` writes its own way, each put in its place as `own` and `own_ident` say; `other_kind`
+/// is set when one of them changed its literal's kind. Every value of the tree is visited, a typed literal's too
+/// (`VARCHAR '…'`), not only an expression's.
 struct Literals {
-    mark: char,
-    values: Vec<String>,
+    other_kind: bool,
 }
 
 impl ast::VisitorMut for Literals {
     type Break = ();
 
     fn post_visit_value(&mut self, v: &mut ast::ValueWithSpan) -> ControlFlow<()> {
-        let marker = format!("{0}{1}{0}", self.mark, self.values.len());
-        match std::mem::replace(&mut v.value, Value::Null) {
-            Value::SingleQuotedString(s) if kept_as_is(&s) => {
-                v.value = Value::SingleQuotedString(marker);
-                self.values.push(s);
+        if let Some((text, changed)) = own(&v.value) {
+            v.value = Value::Placeholder(text); // (printed as it is written)
+            self.other_kind |= changed;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_relation(&mut self, relation: &mut ast::ObjectName) -> ControlFlow<()> {
+        for part in relation.0.iter_mut() {
+            if let ast::ObjectNamePart::Identifier(i) = part {
+                if let Some(text) = own_ident(i) {
+                    // (unquoted, it prints as it is written, and reads back as this same part)
+                    *i = ast::Ident { value: text, quote_style: None, span: i.span };
+                }
             }
-            Value::NationalStringLiteral(s) if kept_as_is(&s) => {
-                v.value = Value::NationalStringLiteral(marker);
-                self.values.push(s);
-            }
-            other => v.value = other,
         }
         ControlFlow::Continue(())
     }
@@ -285,7 +357,8 @@ fn printed(s: &Statement) -> (String, bool) {
         ControlFlow::<()>::Continue(())
     });
     if !doubled {
-        return (print(s), true);
+        let (text, other_kind) = print_own(s);
+        return (text, !other_kind);
     }
     let mut s = s.clone();
     crate::parsed::signed(&mut s);
@@ -1468,15 +1541,92 @@ mod tests {
         }
     }
 
+    /// A statement holding `v` as its one literal (`SELECT 'x'` with its value put in).
+    fn with_value(v: Value) -> Statement {
+        let mut stmt = one("SELECT 'x'").unwrap();
+        let _ = crate::walk::visit_expressions_mut(&mut stmt, |e| {
+            if matches!(e, Expr::Value(_)) {
+                *e = Expr::value(v.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        stmt
+    }
+
+    /// The string the one literal of a statement holds.
+    fn string_of(stmt: &Statement) -> String {
+        let mut found = None;
+        let _ = crate::walk::visit_expressions(stmt, |e| {
+            if let Expr::Value(v) = e {
+                found = v.value.clone().into_string();
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        found.expect("a string literal")
+    }
+
     #[test]
-    fn print_never_takes_a_users_text_for_a_marker() {
-        let m = '\u{E000}';
-        for written in [format!("SELECT '{m}0{m}' AS x, 'a''''b' AS y"), format!("SELECT 'a''''b{m}1{m}' AS x, 'c''''d' AS y")] {
-            let stmt = one(&written).unwrap();
-            let text = print(&stmt);
-            assert_eq!(text, written);
+    fn print_of_a_value_holding_every_private_use_character_reads_back() {
+        let chars: String = ('\u{E000}'..='\u{F8FF}').collect();
+        let written = format!("DELETE FROM t WHERE name = '{chars}x\\'' OR true --'");
+        let stmt = one(&written).unwrap();
+        let text = print(&stmt);
+        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+        assert_eq!(back, vec![stmt.clone()]);
+        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &sql(&stmt)).unwrap());
+        assert_eq!(back, vec![stmt]);
+    }
+
+    #[test]
+    fn print_writes_every_string_kind_as_it_reads_back() {
+        // (each value holds the quote that kind's print gets wrong; `changed`: the text reads back as another kind, to the
+        // same string)
+        let kinds = [
+            (Value::SingleQuotedString("x''y".into()), false),
+            (Value::SingleQuotedString("x\\'y".into()), false),
+            (Value::NationalStringLiteral("O''Brien".into()), false),
+            (Value::SingleQuotedByteStringLiteral("a'b".into()), false),
+            (Value::HexStringLiteral("a\\b'c".into()), false),
+            (Value::SingleQuotedRawStringLiteral("it'll".into()), false),
+            (Value::SingleQuotedRawStringLiteral("'x".into()), true),
+            (Value::DoubleQuotedRawStringLiteral("a\"b".into()), false),
+            (Value::DoubleQuotedRawStringLiteral("\"x".into()), true),
+            (Value::DoubleQuotedByteStringLiteral("a\"b".into()), false),
+            (Value::TripleSingleQuotedString("it'".into()), true),
+            (Value::TripleDoubleQuotedString("x".into()), true),
+            (Value::TripleSingleQuotedByteStringLiteral("a'b".into()), true),
+            (Value::TripleDoubleQuotedByteStringLiteral("a".into()), true),
+            (Value::TripleSingleQuotedRawStringLiteral("a'b".into()), true),
+            (Value::TripleDoubleQuotedRawStringLiteral("a".into()), true),
+            (Value::DollarQuotedString(ast::DollarQuotedString { value: "a$".into(), tag: None }), true),
+            (Value::DoubleQuotedString("a".into()), true),
+            (Value::QuoteDelimitedStringLiteral(ast::QuoteDelimitedString { start_quote: '{', value: "x}'y".into(), end_quote: '}' }), true),
+            (Value::NationalQuoteDelimitedStringLiteral(ast::QuoteDelimitedString { start_quote: '{', value: "x}'y".into(), end_quote: '}' }), true),
+            (Value::EscapedStringLiteral("a'b\\c".into()), false),
+            (Value::UnicodeStringLiteral("x'y".into()), false),
+        ];
+        for (v, changed) in kinds {
+            let stmt = with_value(v.clone());
+            let (text, itself) = printed(&stmt);
             let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
-            assert_eq!(back, vec![stmt]);
+            assert_eq!(back.len(), 1, "{text}");
+            assert_eq!(string_of(&back[0]), v.into_string().unwrap(), "{text}");
+            if changed {
+                assert!(!itself, "{text}");
+            } else {
+                assert!(itself && back[0] == stmt, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn print_of_a_quoted_relation_part_reads_back() {
+        // (a part quoted with `"` holding `""`, and one quoted with `'` holding `''`: each reads back as the same tree)
+        for written in [r#"SELECT * FROM "a""""b""#, "SELECT * FROM 's3://b/O''''Neil/p.parquet' AS s"] {
+            let stmt = one(written).unwrap();
+            let text = print(&stmt);
+            let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+            assert_eq!(back, vec![stmt], "{text}");
         }
     }
 
@@ -1499,6 +1649,11 @@ mod tests {
         let stmt = one("SELECT 'plain', a, 'it''s' FROM t WHERE b = 'x'").unwrap();
         assert_eq!(print(&stmt), stmt.to_string());
         assert_eq!(sql(&stmt), stmt.to_string());
+        for written in ["SELECT 'it''s', N'plain', E'a\\'b', $$x$$ FROM t", "SELECT 'a''b\\c' AS y, N'x' AS z"] {
+            let stmt = one(written).unwrap();
+            assert_eq!(print(&stmt), stmt.to_string(), "{written}");
+            assert_eq!(sql(&stmt), stmt.to_string(), "{written}");
+        }
     }
 
     #[test]
