@@ -161,24 +161,15 @@ async fn rollups(lake: &Lake, scope: &Scope, sql: &str) -> Result<Arc<HashMap<St
     }
     let mut out = HashMap::new();
     let temporary = crate::temp::views(sql);
+    let mut seen = Followed::new();
     for (table, names) in &inline.by_source {
-        if !crate::text::mentions(sql, table) || crate::txn::touched(table) || !scope.reads_all(table) {
+        if !crate::text::mentions(sql, table) {
             continue;
         }
-        // (a session's temporary table or view of the name shadows the lake's, as `relation` reads it: the statement's
-        // name is that one, never the lake table its views follow)
-        if crate::temp::columns_of(table).is_some() || temporary.iter().any(|(n, _)| n == table) {
-            continue;
-        }
-        let Some(t) = lake.cat.meta(&crate::store::table_key(table)).await? else { continue };
-        // (a table another engine or a folder of files changes, outside the commits its views follow, has none; nor one whose
-        // rows leave it by their age, `ttl`, with no commit)
-        if t.registered || t.outside.is_some() || t.ext.is_some() || !t.publish.is_empty() || t.ttl.is_some() {
-            continue;
-        }
+        let Some(t) = look(lake, scope, &temporary, &mut seen, table).await? else { continue };
         let mut views = Vec::new();
         for name in names {
-            if let Some(r) = rollup(lake, scope, &inline, table, name).await? {
+            if let Some(r) = rollup(lake, scope, &inline, table, name, &temporary, &mut seen).await? {
                 views.push(r);
             }
         }
@@ -194,30 +185,83 @@ async fn rollups(lake: &Lake, scope: &Scope, sql: &str) -> Result<Arc<HashMap<St
             });
         }
         if !views.is_empty() {
-            let types = t.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), c.sql_type().to_string())).collect();
+            // (each table the views join, as `followed` answered it: a view is kept only where all of them are)
+            let mut types = HashMap::from([(table.clone(), types_of(&t))]);
+            for j in views.iter().flat_map(|r| r.joins.iter()) {
+                if let Some(Some(m)) = seen.get(j) {
+                    types.entry(j.clone()).or_insert_with(|| types_of(m));
+                }
+            }
             out.insert(table.clone(), crate::front::Rolled { rows: rows_of(&t), views, types });
         }
     }
     Ok(Arc::new(out))
 }
 
-/// One inline view of `table` as a rollup (`rollups`), or None where it isn't one.
-async fn rollup(lake: &Lake, scope: &Scope, inline: &crate::views::Inline, table: &str, name: &str) -> Result<Option<crate::front::Rollup>> {
+/// The tables a statement's rollups looked at, by name, as `followed` answered each (a table a view and another join is
+/// looked at once).
+type Followed = HashMap<String, Option<Arc<TableMeta>>>;
+
+/// `followed`, once per table a statement's rollups look at (`seen`).
+async fn look(lake: &Lake, scope: &Scope, temporary: &[(String, String)], seen: &mut Followed, table: &str) -> Result<Option<Arc<TableMeta>>> {
+    if let Some(m) = seen.get(table) {
+        return Ok(m.clone());
+    }
+    let m = followed(lake, scope, temporary, table).await?;
+    seen.insert(table.to_string(), m.clone());
+    Ok(m)
+}
+
+/// Whether a rollup may follow `table` (the source of a view, or a table one joins): the asker reads it whole, no open
+/// transaction of the session wrote it, no temporary table or view of its name shadows it (as `relation` reads it), it is
+/// no view, and only Pondra's own commits change it: its meta, unless another engine or a folder of files changes it
+/// (`registered`, `outside`, `ext`), it publishes it, or its rows leave it by their age (`ttl`, with no commit).
+async fn followed(lake: &Lake, scope: &Scope, temporary: &[(String, String)], table: &str) -> Result<Option<Arc<TableMeta>>> {
+    if crate::txn::touched(table) || !scope.reads_all(table) {
+        return Ok(None);
+    }
+    if crate::temp::columns_of(table).is_some() || temporary.iter().any(|(n, _)| n == table) || crate::views::VIEWS.get(&lake.cat, table).await?.is_some() {
+        return Ok(None);
+    }
+    let Some(t) = lake.cat.meta(&crate::store::table_key(table)).await? else { return Ok(None) };
+    if t.registered || t.outside.is_some() || t.ext.is_some() || !t.publish.is_empty() || t.ttl.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(t))
+}
+
+/// A table's columns now (not dropped), each with its Arrow type as text (`rollups`'s `Rolled::types`).
+fn types_of(t: &TableMeta) -> HashMap<String, String> {
+    t.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), c.sql_type().to_string())).collect()
+}
+
+/// One inline view of `table` as a rollup (`rollups`), or None where it isn't one. A view that joins tables is one only where
+/// each of them is followed too (`followed`).
+async fn rollup(lake: &Lake, scope: &Scope, inline: &crate::views::Inline, table: &str, name: &str, temporary: &[(String, String)], seen: &mut Followed) -> Result<Option<crate::front::Rollup>> {
     if !scope.reads_all(name) || inline.unbounded.iter().any(|(n, _)| n == name) {
         return Ok(None);
     }
     let Some(v) = crate::views::VIEWS.get(&lake.cat, name).await? else { return Ok(None) };
     let keeps = |e: &crate::views::Expect| matches!(e.on, crate::views::OnViolation::Keep);
-    let plain = v.inline() && v.source == table && v.looks_up.is_empty() && v.defined.is_none() && v.emit.is_none() && v.once.is_none() && v.expect.iter().all(keeps);
+    let plain = v.inline() && v.source == table && v.defined.is_none() && v.emit.is_none() && v.once.is_none() && v.expect.iter().all(keeps);
     if !plain || crate::views::unfilled(lake, name, &v).await? {
         return Ok(None);
     }
+    let mut joins = v.looks_up.clone();
+    for j in &v.looks_up {
+        // (L1 Q1: a write to a joined table J reworks the view in J's own commit, for INSERT, UPDATE, DELETE, MERGE, COPY and the
+        // Kafka door; TRUNCATE, SWAP and DROP + UNDROP of J are not known yet, so L6 checks them here once L1 answers)
+        if look(lake, scope, temporary, seen, j).await?.is_none() {
+            return Ok(None);
+        }
+    }
+    joins.sort();
     let Some(m) = lake.cat.meta(&crate::store::table_key(name)).await? else { return Ok(None) };
     if m.merge.is_empty() || m.key.is_empty() || m.history.is_some() || !m.versions.is_empty() || m.ttl.is_some() {
         return Ok(None);
     }
     let columns = m.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), c.sql_type().to_string(), m.merge.get(c.stored_name()).cloned())).collect();
-    Ok(Some(crate::front::Rollup { view: name.to_string(), sql: v.written.clone().unwrap_or_else(|| v.sql.clone()), columns, rows: rows_of(&m) }))
+    Ok(Some(crate::front::Rollup { view: name.to_string(), sql: v.written.clone().unwrap_or_else(|| v.sql.clone()), columns, rows: rows_of(&m), joins }))
 }
 
 /// A table's rows as its entry counts them: its recent files' and its sealed ones' (the log's newest rows aren't counted).
