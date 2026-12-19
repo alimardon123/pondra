@@ -163,15 +163,16 @@ fn may_roll_up(stored: bool) -> bool {
 /// commits change, its inline views (`views::inline`, the commit hook's own list) plain enough that their rows, read by
 /// name, are the table's aggregated at the version a statement reads (L1's C2 for S2-1): one that follows the table, alone
 /// or joined to tables that pass the same checks (`rollup`), a GROUP BY kept by merging its rows, filled, with no EMIT,
-/// no MATCH_RECOGNIZE, no measures, no EXPECT that drops or fails rows, and no history, versions or time to live; one the asker reads whole too. A lake with no inline view, and a
-/// statement that calls no aggregate a rollup answers, pay one look. A statement `may_roll_up` refuses (stored SQL, rows
-/// bound by name, REPEATABLE READ, another dialect, `SET rollups = off`) reads its tables, and pays no look.
+/// no MATCH_RECOGNIZE, no measures, no EXPECT that drops or fails rows, and no history, versions or time to live; one the
+/// asker reads whole too. A statement that calls no aggregate a rollup answers pays one look at its text. A statement
+/// `may_roll_up` refuses (stored SQL, rows bound by name, REPEATABLE READ, another dialect, `SET rollups = off`) reads its
+/// tables, and pays no look more. A lake with no inline view pays one look more.
 async fn rollups(lake: &Lake, scope: &Scope, stored: bool, sql: &str) -> Result<Arc<HashMap<String, crate::front::Rolled>>> {
-    if !may_roll_up(stored) {
+    if !crate::text::has_word_ci(sql, &ROLLED_UP) || !may_roll_up(stored) {
         return Ok(Arc::default());
     }
     let inline = crate::views::inline(lake).await?;
-    if inline.by_source.is_empty() || !crate::text::has_word_ci(sql, &ROLLED_UP) {
+    if inline.by_source.is_empty() {
         return Ok(Arc::default());
     }
     let mut out = HashMap::new();

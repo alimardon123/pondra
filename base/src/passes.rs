@@ -282,21 +282,32 @@ impl Wants<'_> {
     /// Whether any `Wants` pass has something to do in the text; or, when a hook's trigger fired, whether GenericDialect
     /// refuses it, so the front reads it with the fallback dialect. It stops at the first that has, unless checked.
     pub fn any(&mut self) -> anyhow::Result<bool> {
+        let checked = checked();
+        if !checked {
+            // (unchecked, a pass whose trigger didn't fire has nothing to do (`says`): only the fired ones are asked, in order,
+            // as the loop below asks them)
+            let mut rest = self.fired.0;
+            while rest != 0 {
+                let i = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                if matches!(self.passes.all[i].run, Run::Wants(_) | Run::Parse(_)) && self.says(i)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         let mut wanted = false;
         for i in 0..self.passes.all.len() {
             let ask = match self.passes.all[i].run {
-                Run::Wants(_) => !wanted || checked(), // (checked: every look, so one whose trigger missed is refused)
-                Run::Parse(_) => !wanted,              // (a hook only when no look has: the text is parsed then anyway)
+                Run::Wants(_) => !wanted || checked, // (checked: every look, so one whose trigger missed is refused)
+                Run::Parse(_) => !wanted,            // (a hook only when no look has: the text is parsed then anyway)
                 _ => false,
             };
             if ask {
                 wanted |= self.says(i)?;
             }
-            if wanted && !checked() {
-                return Ok(true);
-            }
         }
-        if checked() && !wanted && crate::parsed::refuses(self.sql) {
+        if !wanted && crate::parsed::refuses(self.sql) {
             self.passes.hooks_fired(self.sql, &crate::dialect::parse(self.sql).1)?; // (a hook that would read the text: its trigger fired)
         }
         Ok(wanted)

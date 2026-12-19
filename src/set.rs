@@ -323,6 +323,25 @@ fn name(n: &str) -> String {
     }
 }
 
+/// `name(n)` without a String made, for a name written as the code asks it (ASCII, lowercase): a session setting's
+/// names and the name it is kept by, found once from the registry. Any other name is `name`'s.
+fn key(n: &str) -> std::borrow::Cow<'_, str> {
+    static KEPT: std::sync::LazyLock<std::collections::HashMap<String, String>> = std::sync::LazyLock::new(|| {
+        crate::settings::all()
+            .iter()
+            .filter(|s| s.scope == Scope::Session && matches!(s.who, Who::Node | Who::Session))
+            .flat_map(|s| {
+                let kept = s.kept_as.map_or_else(|| s.name(), str::to_string);
+                std::iter::once(s.name()).chain(s.also.iter().map(|a| a.to_ascii_lowercase())).map(move |n| (n, kept.clone()))
+            })
+            .collect()
+    });
+    if !n.is_ascii() || n.bytes().any(|b| b.is_ascii_uppercase()) {
+        return std::borrow::Cow::Owned(name(n));
+    }
+    KEPT.get(n).map_or(std::borrow::Cow::Borrowed(n), |k| std::borrow::Cow::Borrowed(k.as_str()))
+}
+
 /// A value as `SET` takes it: a string's text, a number, a word.
 fn text(e: &Expr) -> Result<String> {
     Ok(match e {
@@ -880,7 +899,7 @@ pub fn shown(n: &str) -> Option<String> {
 
 /// A setting session `s` of `at` set (`shown`), read where it isn't the current session (a statement's end: `txn::Busy`).
 pub fn shown_by(at: &crate::temp::Sessions, s: &str, n: &str) -> Option<String> {
-    at.peek(s, |x| x.settings.get(&name(n)).cloned()).filter(|v| !v.eq_ignore_ascii_case("default")) // (a peek: reading a setting makes no session)
+    at.peek(s, |x| x.settings.get(&*key(n)).cloned()).filter(|v| !v.eq_ignore_ascii_case("default")) // (a peek: reading a setting makes no session)
 }
 
 /// `EXECUTE`'s arguments put where `$1`, `$2`, … are.
@@ -914,6 +933,22 @@ impl VisitorMut for Arguments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `key` answers what `name` does for every name a session setting is read by: its own, its `also` names, lower and
+    /// upper case, so the lookup made without a String is the one `name` makes.
+    #[test]
+    fn key_answers_what_name_does() {
+        for s in crate::settings::all() {
+            let mut names = vec![s.name()];
+            names.extend(s.also.iter().map(|a| a.to_ascii_lowercase()));
+            for n in names.clone() {
+                names.push(n.to_ascii_uppercase());
+            }
+            for n in &names {
+                assert_eq!(&*key(n), name(n).as_str(), "{n}");
+            }
+        }
+    }
 
     /// `measure_checks` (semantic S3-7): NOTICE where neither the session nor the role says, else the strictest of the two,
     /// so an agent's ERROR can't be set off by a session.
