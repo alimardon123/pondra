@@ -205,16 +205,18 @@ pub fn sql(s: &Statement) -> String { printed(s).0 }
 
 /// A node as SQL text, the way the front reads it back: sqlparser's print, except where sqlparser would write a string
 /// literal or a quoted name so that it reads back as another value (each written as `own` or `own_ident` says; a node
-/// with none prints as its `to_string()`). Covered: names in expressions, select and table aliases, CTE names and their
-/// columns, relation parts (a CTE or a name alone: `print_cte`, `print_name`). Not covered: RETURNING aliases, USING columns, a statement's own column
-/// lists, function names, other table factors' aliases, and a reader with backslash escapes in a plain string.
+/// with none prints as its `to_string()`). Covered: every quoted name in a statement or expression (relations, columns,
+/// aliases of every table factor and projection item, CTE names and columns, RETURNING and USING, a statement's own
+/// column lists, function names, qualified wildcards), and every string literal. Not covered: a reader with backslash
+/// escapes in a plain string.
 pub fn print<N: ast::Visit + ast::VisitMut + Clone + Display>(node: &N) -> String { print_own(node).0 }
 
 /// A CTE as SQL text by itself (a `WITH {cte} …` built as text): `print`, with its own name and columns written as a whole
 /// query's are (`print` of a CTE alone reaches only its query).
 pub fn print_cte(c: &ast::Cte) -> String {
-    if !alias_names(&c.alias).any(ident_wrong) {
-        return print(c);
+    let text = print(c);
+    if !held_quote(&text) {
+        return text;
     }
     let mut c = c.clone();
     alias_names_mut(&mut c.alias).for_each(fix_ident);
@@ -232,8 +234,9 @@ fn print_own<N: ast::Visit + ast::VisitMut + Clone + Display>(node: &N) -> (Stri
     if !text.contains(['\'', '"', '$', '`']) {
         return (text, false);
     }
-    // (a read-only look first: a node with nothing to write its own way is not cloned)
-    if !crate::walk::visit(node, &mut Wrong).is_break() {
+    // (a read-only look first: a node with no value to write its own way, and no doubled or backslashed quote in its
+    // print (`held_quote`, where a quoted name shows), is not cloned)
+    if !held_quote(&text) && !crate::walk::visit(node, &mut Wrong).is_break() {
         return (text, false);
     }
     let mut owned = node.clone();
@@ -247,6 +250,10 @@ fn dq(s: &str, q: char) -> String { s.replace(q, &format!("{q}{q}")) }
 
 /// Whether `s` holds `qq` or `\q`: the two forms sqlparser keeps as they are, which a reader takes as another value or not at all.
 fn kept(s: &str, q: char) -> bool { s.contains(&format!("{q}{q}")) || s.contains(&format!("\\{q}")) }
+
+/// Whether a print holds a doubled or backslashed quote of any kind. sqlparser keeps such a name as it is (`own_ident`
+/// writes it), so a print without one has no name to write its own way. A string literal holding one counts too.
+fn held_quote(text: &str) -> bool { ['\'', '"', '`'].iter().any(|&q| kept(text, q)) }
 
 /// Whether `v` holds its closing text `close`, or ends with a part of it (`$$a$$$`): a reader would close the literal early.
 fn ends_early(v: &str, close: &str) -> bool { format!("{v}{close}").find(close) != Some(v.len()) }
@@ -300,9 +307,6 @@ fn own_ident(i: &ast::Ident) -> Option<String> {
     kept(&i.value, q).then(|| format!("{q}{}{q}", dq(&i.value, q)))
 }
 
-/// Whether `own_ident` writes this name its own way.
-fn ident_wrong(i: &ast::Ident) -> bool { own_ident(i).is_some() }
-
 /// Puts a name as `own_ident` says: unquoted, it prints as it is written, and reads back as this same name. Twice is once.
 fn fix_ident(i: &mut ast::Ident) {
     if let Some(text) = own_ident(i) {
@@ -311,14 +315,6 @@ fn fix_ident(i: &mut ast::Ident) {
 }
 
 /// The names of an expression: a column's, or a compound name's parts.
-fn expr_names(e: &Expr) -> &[ast::Ident] {
-    match e {
-        Expr::Identifier(i) => std::slice::from_ref(i),
-        Expr::CompoundIdentifier(parts) => parts,
-        _ => &[],
-    }
-}
-
 fn expr_names_mut(e: &mut Expr) -> &mut [ast::Ident] {
     match e {
         Expr::Identifier(i) => std::slice::from_mut(i),
@@ -327,33 +323,170 @@ fn expr_names_mut(e: &mut Expr) -> &mut [ast::Ident] {
     }
 }
 
-/// A table alias's names: its own, then each column alias's.
-fn alias_names(a: &ast::TableAlias) -> impl Iterator<Item = &ast::Ident> {
-    std::iter::once(&a.name).chain(a.columns.iter().map(|c| &c.name))
+/// The identifiers of a name's parts (a function's part is not a quoted name).
+fn object_name_idents_mut(n: &mut ast::ObjectName) -> impl Iterator<Item = &mut ast::Ident> {
+    n.0.iter_mut().filter_map(|p| match p {
+        ast::ObjectNamePart::Identifier(i) => Some(i),
+        ast::ObjectNamePart::Function(_) => None,
+    })
 }
 
+/// A table alias's names: its own, then each column alias's.
 fn alias_names_mut(a: &mut ast::TableAlias) -> impl Iterator<Item = &mut ast::Ident> {
     std::iter::once(&mut a.name).chain(a.columns.iter_mut().map(|c| &mut c.name))
 }
 
-/// A projection item's alias names: the one of `expr AS alias`, each of `expr AS (a, b)`.
-fn item_aliases(item: &SelectItem) -> &[ast::Ident] {
-    match item {
-        SelectItem::ExprWithAlias { alias, .. } => std::slice::from_ref(alias),
-        SelectItem::ExprWithAliases { aliases, .. } => aliases,
-        _ => &[],
+/// The alias of a table factor, whichever variant has one (`None` for the two that wrap a table sample).
+fn factor_alias_mut(tf: &mut ast::TableFactor) -> Option<&mut ast::TableAlias> {
+    use ast::TableFactor as T;
+    match tf {
+        T::Table { alias, .. }
+        | T::Derived { alias, .. }
+        | T::TableFunction { alias, .. }
+        | T::Function { alias, .. }
+        | T::UNNEST { alias, .. }
+        | T::JsonTable { alias, .. }
+        | T::OpenJsonTable { alias, .. }
+        | T::NestedJoin { alias, .. }
+        | T::Pivot { alias, .. }
+        | T::Unpivot { alias, .. }
+        | T::MatchRecognize { alias, .. }
+        | T::XmlTable { alias, .. }
+        | T::SemanticView { alias, .. } => alias.as_mut(),
     }
 }
 
-fn item_aliases_mut(item: &mut SelectItem) -> &mut [ast::Ident] {
-    match item {
-        SelectItem::ExprWithAlias { alias, .. } => std::slice::from_mut(alias),
-        SelectItem::ExprWithAliases { aliases, .. } => aliases,
-        _ => &mut [],
+/// The names a projection writes: each alias of `expr AS alias` and of `expr AS (a, b)`, and a qualified wildcard's
+/// name (`t.*`). Used for a SELECT's projection and a statement's RETURNING.
+fn items_fix(items: &mut [SelectItem]) {
+    for item in items {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => fix_ident(alias),
+            SelectItem::ExprWithAliases { aliases, .. } => aliases.iter_mut().for_each(fix_ident),
+            SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
+                object_name_idents_mut(n).for_each(fix_ident)
+            }
+            _ => {}
+        }
     }
 }
 
-/// Breaks at the first value, or quoted name (see `own_ident`), that `print` writes its own way.
+/// The USING columns of a list of tables with their joins: a FROM's, a UPDATE's table or FROM, a DELETE's USING.
+/// Each join's constraint is reached here, as sqlparser has no hook at a join.
+fn using_fix(tables: &mut [ast::TableWithJoins]) {
+    for t in tables {
+        for join in &mut t.joins {
+            let constraint = match &mut join.join_operator {
+                ast::JoinOperator::Join(c)
+                | ast::JoinOperator::Inner(c)
+                | ast::JoinOperator::Left(c)
+                | ast::JoinOperator::LeftOuter(c)
+                | ast::JoinOperator::Right(c)
+                | ast::JoinOperator::RightOuter(c)
+                | ast::JoinOperator::FullOuter(c)
+                | ast::JoinOperator::CrossJoin(c)
+                | ast::JoinOperator::Semi(c)
+                | ast::JoinOperator::LeftSemi(c)
+                | ast::JoinOperator::RightSemi(c)
+                | ast::JoinOperator::Anti(c)
+                | ast::JoinOperator::LeftAnti(c)
+                | ast::JoinOperator::RightAnti(c)
+                | ast::JoinOperator::StraightJoin(c) => c,
+                ast::JoinOperator::AsOf { constraint, .. } => constraint,
+                ast::JoinOperator::CrossApply
+                | ast::JoinOperator::OuterApply
+                | ast::JoinOperator::ArrayJoin
+                | ast::JoinOperator::LeftArrayJoin
+                | ast::JoinOperator::InnerArrayJoin => continue,
+            };
+            if let ast::JoinConstraint::Using(names) = constraint {
+                names.iter_mut().for_each(|n| object_name_idents_mut(n).for_each(fix_ident));
+            }
+        }
+    }
+}
+
+/// The column targets of a list of assignments: `SET a = …`, `SET (a, b) = …`.
+fn assignments_fix(assignments: &mut [ast::Assignment]) {
+    for a in assignments {
+        match &mut a.target {
+            ast::AssignmentTarget::ColumnName(n) => object_name_idents_mut(n).for_each(fix_ident),
+            ast::AssignmentTarget::Tuple(names) => {
+                names.iter_mut().for_each(|n| object_name_idents_mut(n).for_each(fix_ident))
+            }
+        }
+    }
+}
+
+/// The names a statement's own lists write, reached from its statement (a query's write body is a statement too):
+/// an INSERT's columns, its ON CONFLICT target and DO UPDATE SET, its ON DUPLICATE KEY SET and RETURNING; an UPDATE's
+/// SET, its table and FROM, and RETURNING; a DELETE's FROM and USING, and RETURNING; a MERGE's INSERT columns and
+/// UPDATE SET; a CREATE VIEW's and a CREATE TABLE's columns.
+fn statement_names_fix(s: &mut Statement) {
+    match s {
+        Statement::Insert(i) => {
+            i.columns.iter_mut().for_each(|c| object_name_idents_mut(c).for_each(fix_ident));
+            i.after_columns.iter_mut().for_each(fix_ident);
+            match &mut i.on {
+                Some(ast::OnInsert::DuplicateKeyUpdate(a)) => assignments_fix(a),
+                Some(ast::OnInsert::OnConflict(c)) => {
+                    match &mut c.conflict_target {
+                        Some(ast::ConflictTarget::Columns(cols)) => cols.iter_mut().for_each(fix_ident),
+                        Some(ast::ConflictTarget::OnConstraint(n)) => object_name_idents_mut(n).for_each(fix_ident),
+                        None => {}
+                    }
+                    if let ast::OnConflictAction::DoUpdate(d) = &mut c.action {
+                        assignments_fix(&mut d.assignments);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(r) = &mut i.returning {
+                items_fix(r);
+            }
+        }
+        Statement::Update(u) => {
+            assignments_fix(&mut u.assignments);
+            using_fix(std::slice::from_mut(&mut u.table));
+            match &mut u.from {
+                Some(ast::UpdateTableFromKind::BeforeSet(t)) | Some(ast::UpdateTableFromKind::AfterSet(t)) => {
+                    using_fix(t)
+                }
+                None => {}
+            }
+            if let Some(r) = &mut u.returning {
+                items_fix(r);
+            }
+        }
+        Statement::Delete(d) => {
+            match &mut d.from {
+                ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t) => using_fix(t),
+            }
+            if let Some(u) = &mut d.using {
+                using_fix(u);
+            }
+            if let Some(r) = &mut d.returning {
+                items_fix(r);
+            }
+        }
+        Statement::Merge(m) => {
+            for clause in &mut m.clauses {
+                match &mut clause.action {
+                    ast::MergeAction::Insert(e) => {
+                        e.columns.iter_mut().for_each(|c| object_name_idents_mut(c).for_each(fix_ident))
+                    }
+                    ast::MergeAction::Update(e) => assignments_fix(&mut e.assignments),
+                    ast::MergeAction::Delete { .. } => {}
+                }
+            }
+        }
+        Statement::CreateView(v) => v.columns.iter_mut().for_each(|c| fix_ident(&mut c.name)),
+        Statement::CreateTable(t) => t.columns.iter_mut().for_each(|c| fix_ident(&mut c.name)),
+        _ => {}
+    }
+}
+
+/// Breaks at the first value that `print` writes its own way (see `own`). Names are `Literals`' to write.
 struct Wrong;
 
 impl ast::Visitor for Wrong {
@@ -364,36 +497,6 @@ impl ast::Visitor for Wrong {
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
-    }
-
-    fn pre_visit_relation(&mut self, relation: &ast::ObjectName) -> ControlFlow<()> {
-        let part = |p: &ast::ObjectNamePart| matches!(p, ast::ObjectNamePart::Identifier(i) if ident_wrong(i));
-        if relation.0.iter().any(part) {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-        if expr_names(e).iter().any(ident_wrong) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-    }
-
-    fn pre_visit_select(&mut self, s: &ast::Select) -> ControlFlow<()> {
-        if s.projection.iter().flat_map(item_aliases).any(ident_wrong) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-    }
-
-    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-        let mut ctes = q.with.iter().flat_map(|w| &w.cte_tables).flat_map(|c| alias_names(&c.alias));
-        if ctes.any(ident_wrong) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-    }
-
-    fn pre_visit_table_factor(&mut self, tf: &ast::TableFactor) -> ControlFlow<()> {
-        match tf {
-            ast::TableFactor::Table { alias: Some(a), .. } | ast::TableFactor::Derived { alias: Some(a), .. } if alias_names(a).any(ident_wrong) => {
-                ControlFlow::Break(())
-            }
-            _ => ControlFlow::Continue(()),
-        }
     }
 }
 
@@ -415,22 +518,27 @@ impl ast::VisitorMut for Literals {
         ControlFlow::Continue(())
     }
 
+    fn post_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
+        statement_names_fix(s);
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_relation(&mut self, relation: &mut ast::ObjectName) -> ControlFlow<()> {
-        for part in relation.0.iter_mut() {
-            if let ast::ObjectNamePart::Identifier(i) = part {
-                fix_ident(i);
-            }
-        }
+        object_name_idents_mut(relation).for_each(fix_ident);
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         expr_names_mut(e).iter_mut().for_each(fix_ident);
+        if let Expr::Function(f) = e {
+            object_name_idents_mut(&mut f.name).for_each(fix_ident);
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
-        s.projection.iter_mut().flat_map(item_aliases_mut).for_each(fix_ident);
+        items_fix(&mut s.projection);
+        using_fix(&mut s.from);
         ControlFlow::Continue(())
     }
 
@@ -439,9 +547,18 @@ impl ast::VisitorMut for Literals {
         ControlFlow::Continue(())
     }
 
+    /// A table factor's alias, a UNNEST's offset alias, and a nested join's own joins (its USING columns). A factor
+    /// inside a nested join is visited on its own, so its alias is written there.
     fn post_visit_table_factor(&mut self, tf: &mut ast::TableFactor) -> ControlFlow<()> {
-        if let ast::TableFactor::Table { alias: Some(a), .. } | ast::TableFactor::Derived { alias: Some(a), .. } = tf {
+        if let Some(a) = factor_alias_mut(tf) {
             alias_names_mut(a).for_each(fix_ident);
+        }
+        match tf {
+            ast::TableFactor::UNNEST { with_offset_alias: Some(a), .. } => fix_ident(a),
+            ast::TableFactor::NestedJoin { table_with_joins, .. } => {
+                using_fix(std::slice::from_mut(&mut **table_with_joins))
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -1781,6 +1898,104 @@ mod tests {
     #[test]
     fn print_of_a_backtick_quoted_name_reads_back() {
         assert_reads_back(one(r"SELECT `a````b` FROM `c````d`").unwrap());
+    }
+
+    /// `written` parsed and printed by `d`, then read back by `d`: the same one statement.
+    fn assert_reads_back_in(d: &dyn datafusion::sql::sqlparser::dialect::Dialect, written: &str) {
+        let stmt = Parser::parse_sql(d, written).unwrap().pop().unwrap();
+        let text = print(&stmt);
+        let back = crate::parsed::signed_all(Parser::parse_sql(d, &text).unwrap());
+        assert_eq!(back, vec![stmt], "{text}");
+    }
+
+    #[test]
+    fn print_of_a_returning_alias_holding_a_backslash_quote_reads_back() {
+        for written in [
+            r#"INSERT INTO t (a) VALUES (1) RETURNING a AS "x\""y""#,
+            r#"UPDATE t SET a = 1 RETURNING a AS "x\""y""#,
+            r#"DELETE FROM t RETURNING a AS "x\""y""#,
+        ] {
+            assert_reads_back(one(written).unwrap());
+        }
+    }
+
+    #[test]
+    fn print_of_a_using_column_holding_a_backslash_quote_reads_back() {
+        for written in [
+            r#"SELECT * FROM t JOIN u USING ("c\""d")"#,
+            r#"SELECT * FROM t JOIN (u JOIN v USING ("c\""d")) ON true"#,
+            r#"UPDATE t SET a = 1 FROM u JOIN v USING ("c\""d")"#,
+            r#"DELETE FROM t USING u JOIN v USING ("c\""d")"#,
+        ] {
+            assert_reads_back(one(written).unwrap());
+        }
+    }
+
+    #[test]
+    fn print_of_a_statements_own_column_lists_holding_a_backslash_quote_reads_back() {
+        for written in [
+            r#"INSERT INTO t ("c\""d") VALUES (1)"#,
+            r#"INSERT INTO t (a) VALUES (1) ON CONFLICT ("c\""d") DO NOTHING"#,
+            r#"INSERT INTO t (a) VALUES (1) ON CONFLICT ON CONSTRAINT "c\""d" DO NOTHING"#,
+            r#"UPDATE t SET "c\""d" = 1"#,
+            r#"CREATE VIEW v ("c\""d") AS SELECT 1"#,
+            r#"CREATE TABLE t ("c\""d" INT)"#,
+            r#"MERGE INTO t USING s ON t.a = s.a WHEN NOT MATCHED THEN INSERT ("c\""d") VALUES (1)"#,
+            r#"MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN UPDATE SET "c\""d" = 1"#,
+        ] {
+            assert_reads_back(one(written).unwrap());
+        }
+    }
+
+    #[test]
+    fn print_of_a_function_name_holding_a_backslash_quote_reads_back() {
+        assert_reads_back(one(r#"SELECT "f\""g"(1)"#).unwrap());
+    }
+
+    #[test]
+    fn print_of_every_table_factor_alias_holding_quotes_reads_back() {
+        use datafusion::sql::sqlparser::dialect::{MsSqlDialect, SnowflakeDialect};
+        for written in [
+            r#"SELECT * FROM f(1) AS "x\""y""#,
+            r#"SELECT * FROM TABLE (f(1)) AS "x\""y""#,
+            r#"SELECT * FROM UNNEST(ARRAY[1]) AS "x\""y""#,
+            r#"SELECT * FROM (t JOIN u ON true) AS "x\""y""#,
+            r#"SELECT * FROM t PIVOT(SUM(a) FOR b IN (1)) AS "x\""y""#,
+            r#"SELECT * FROM t UNPIVOT(v FOR n IN (a, b)) AS "x\""y""#,
+            r#"SELECT * FROM t MATCH_RECOGNIZE(ORDER BY b MEASURES 1 AS m PATTERN (p) DEFINE p AS true) AS "x\""y""#,
+            r#"SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (c INT PATH '$')) AS "x\""y""#,
+        ] {
+            assert_reads_back(one(written).unwrap_or_else(|| panic!("{written}")));
+        }
+        assert_reads_back_in(&MsSqlDialect {}, r#"SELECT * FROM OPENJSON(@j) AS "x\""y""#);
+        let xml_table = r#"SELECT * FROM XMLTABLE('/a' PASSING x COLUMNS c INT PATH 'b') AS "x\""y""#;
+        assert_reads_back_in(&SnowflakeDialect {}, xml_table);
+    }
+
+    #[test]
+    fn print_of_an_unnest_offset_alias_holding_a_backslash_quote_reads_back() {
+        use datafusion::sql::sqlparser::dialect::BigQueryDialect;
+        // (BigQuery quotes names with backticks: its `"` is a string)
+        assert_reads_back_in(&BigQueryDialect {}, "SELECT * FROM UNNEST([1]) AS `x````y` WITH OFFSET AS `o````p`");
+    }
+
+    #[test]
+    fn print_of_a_qualified_wildcard_holding_a_backslash_quote_reads_back() {
+        assert_reads_back(one(r#"SELECT "x\""y".* FROM "x\""y""#).unwrap());
+    }
+
+    #[test]
+    fn print_of_a_compound_field_access_holding_a_backslash_quote_reads_back() {
+        assert_reads_back(one(r#"SELECT t."c\""d"[1] FROM t"#).unwrap());
+    }
+
+    #[test]
+    fn print_of_string_literals_holding_doubled_quotes_is_its_to_string() {
+        for written in ["SELECT 1 WHERE x = ''", "SELECT 'it''s'"] {
+            let stmt = one(written).unwrap();
+            assert_eq!(print(&stmt), stmt.to_string(), "{written}");
+            assert_eq!(sql(&stmt), stmt.to_string(), "{written}");
+        }
     }
 
     #[test]
