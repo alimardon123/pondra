@@ -340,7 +340,8 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
         failed: Option<anyhow::Error>,
         /// The FROM items' names of the selects this one is inside, outermost first.
         enclosing: Vec<Vec<String>>,
-        /// Their plain tables, by the names they give their columns, and the WHERE terms each carries (`plain_tables`), outermost first.
+        /// Their plain tables, by the names they give their columns, with the WHERE terms each carries (`plain_tables`),
+        /// outermost first.
         outer: Vec<Vec<(String, ast::ObjectName, Vec<ast::Expr>)>>,
         /// The correlated set functions written so far (`correlated`), so each one's hidden names are its own.
         hidden: usize,
@@ -422,8 +423,9 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
 /// place: DataFusion plans no other outer reference in such a subquery. One is matched by its text, NULL as its own
 /// (`carried`), as a NULL there is a value the outer row has. Only where a WHERE keeps the item's rows as its own place
 /// would (the FROM item, or one of an inner or cross join, with only inner, cross or left joins after it), the columns
-/// are one plain table's, and the select shows no `*` (which would show the hidden columns). Equal values are one distinct value, as `=` finds them: floats' -0 and 0,
-/// which DISTINCT may keep apart, are where the two could differ. Whether any was.
+/// are one plain table's, and the select shows no `*` (which would show the hidden columns). Equal values are one
+/// distinct value, as `=` finds them: floats' -0 and 0, which DISTINCT may keep apart, are where the two could differ.
+/// Whether any was.
 ///
 /// The derived table carries the outer select's own WHERE terms over its table (`over_outer`), so its distinct values
 /// are those of the rows the outer query keeps, and a term that fails on a row the outer query drops (`6 / (t.n - 1)`
@@ -676,21 +678,21 @@ fn plain_tables(s: &ast::Select) -> Vec<(String, ast::ObjectName, Vec<ast::Expr>
 
 /// Whether a WHERE term reads only `name`'s columns and can't fail on a row, so the derived table may carry it, and reads
 /// the same value there as in the outer WHERE. Its columns are two-part ones of `name` (an unqualified one may be another
-/// select's, and a function may be volatile, so neither is carried), its values but a placeholder (`$1` is the bind's,
-/// not the query's), and its operators ones that can't raise: comparisons, `+`, `-`, `*`, AND, OR, NOT and signs, the tests
-/// of NULL, TRUE and FALSE, IN, BETWEEN and LIKE. Not `/` or `%`: a row the outer query drops can have a zero divisor, and
-/// a term that raises on it would fail where Postgres never evaluates it (the bug this carries away). A cast only of a
-/// value, and a LIKE with no escape, are the same. A subquery and a function are not carried either.
+/// select's, and a function may be volatile, so neither is carried), its values any but a placeholder (`$1` is the
+/// bind's, not the query's), and its operators ones that can't raise on a row: comparisons, AND, OR and NOT, the tests of
+/// NULL, TRUE and FALSE, IN, BETWEEN and LIKE with no escape, a sign or a cast only of a value. No arithmetic: `/` and `%`
+/// by a zero, `+`, `-` and `*` past the type's end raise, and a row the outer query drops by a term not carried could
+/// raise here where Postgres never evaluates it (the bug this carries away). Nor a subquery or a function.
 fn carriable(e: &ast::Expr, name: &str) -> bool {
     use ast::{BinaryOperator as B, Expr as E, UnaryOperator as U};
     let c = |e: &E| carriable(e, name);
     match e {
         E::CompoundIdentifier(p) => p.len() == 2 && crate::text::ident(&p[0]) == name,
         E::Value(v) => !matches!(v.value, ast::Value::Placeholder(_)),
-        E::Nested(e) | E::UnaryOp { op: U::Not | U::Minus | U::Plus, expr: e } | E::IsNull(e) | E::IsNotNull(e) => c(e),
+        E::Nested(e) | E::UnaryOp { op: U::Not, expr: e } | E::IsNull(e) | E::IsNotNull(e) => c(e),
         E::IsTrue(e) | E::IsFalse(e) | E::IsNotTrue(e) | E::IsNotFalse(e) => c(e),
-        E::Cast { expr, .. } => matches!(**expr, E::Value(_)) && c(expr),
-        E::BinaryOp { left, op: B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Plus | B::Minus | B::Multiply | B::And | B::Or, right } => c(left) && c(right),
+        E::UnaryOp { op: U::Minus | U::Plus, expr: e } | E::Cast { expr: e, .. } => matches!(**e, E::Value(_)) && c(e),
+        E::BinaryOp { left, op: B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::And | B::Or, right } => c(left) && c(right),
         E::InList { expr, list, .. } => c(expr) && list.iter().all(c),
         E::Between { expr, low, high, .. } => c(expr) && c(low) && c(high),
         E::Like { expr, pattern, escape_char: None, .. } | E::ILike { expr, pattern, escape_char: None, .. } => c(expr) && c(pattern),
