@@ -432,15 +432,9 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
     let here: Vec<String> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).flat_map(names).collect();
     let inner = |o: &ast::JoinOperator| matches!(o, ast::JoinOperator::Join(_) | ast::JoinOperator::Inner(_) | ast::JoinOperator::CrossJoin(_));
     // (every two-part column the select reads, by its qualifier: what an item over that qualifier carries)
-    let mut read: Vec<(ast::Ident, ast::Ident)> = vec![];
-    let _ = crate::walk::visit_expressions(&*s, |e| {
-        if let Some((q, c)) = qualified(e) {
-            if !read.iter().any(|(rq, rc)| crate::text::ident(rq) == crate::text::ident(q) && crate::text::ident(rc) == crate::text::ident(c)) {
-                read.push((q.clone(), c.clone()));
-            }
-        }
-        ControlFlow::<()>::Continue(())
-    });
+    let mut own = Own { nested: 0, read: vec![], carry: &[] };
+    let _ = crate::walk::visit(&*s, &mut own);
+    let read = own.read;
     // (each item's rows, made before any is put in, then the select's reads of what they carry, then the items)
     let (mut made, mut on, mut carry): (Vec<(usize, Option<usize>, ast::TableFactor)>, Vec<ast::Expr>, Vec<(String, ast::Ident, Vec<(String, String)>)>) = (vec![], vec![], vec![]);
     for (i, t) in s.from.iter().enumerate() {
@@ -457,21 +451,7 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
         }
     }
     let Some(on) = on.into_iter().reduce(|a, b| ast::Expr::BinaryOp { left: Box::new(a), op: ast::BinaryOperator::And, right: Box::new(b) }) else { return Ok(false) };
-    let _ = crate::walk::visit_expressions_mut(&mut *s, |e| {
-        let to = qualified(e).and_then(|(q, c)| {
-            let (_, k, cols) = carry.iter().find(|(qn, _, _)| *qn == crate::text::ident(q))?;
-            cols.iter().find(|(cn, _)| *cn == crate::text::ident(c)).map(|(_, h)| (k.clone(), ast::Ident::new(h.clone())))
-        });
-        match (e, to) {
-            (ast::Expr::CompoundIdentifier(p), Some((k, h))) => *p = vec![k, h],
-            (ast::Expr::CompoundFieldAccess { root, access_chain }, Some((k, h))) => {
-                **root = ast::Expr::Identifier(k);
-                access_chain[0] = ast::AccessExpr::Dot(ast::Expr::Identifier(h));
-            }
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    });
+    let _ = crate::walk::visit_mut(&mut *s, &mut Own { nested: 0, read: vec![], carry: &carry });
     for (i, j, rows) in made {
         match j {
             None => s.from[i].relation = rows,
@@ -483,6 +463,62 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
         None => on,
     });
     Ok(true)
+}
+
+/// The two-part columns a select reads in its own expressions (`read`), and their reads put where an item carries them
+/// (`carry`: a qualifier, the item's alias, each column by its hidden name): never in a query nested in them, which may name
+/// a table of its own as the outer one is named (`(SELECT max(t.id) FROM t AS t)`, L3's review of #1842).
+struct Own<'a> {
+    nested: usize,
+    read: Vec<(ast::Ident, ast::Ident)>,
+    carry: &'a [(String, ast::Ident, Vec<(String, String)>)],
+}
+
+impl Visitor for Own<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.nested += 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        self.nested -= 1;
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_expr(&mut self, e: &ast::Expr) -> ControlFlow<()> {
+        if let Some((q, c)) = qualified(e).filter(|_| self.nested == 0) {
+            if !self.read.iter().any(|(rq, rc)| crate::text::ident(rq) == crate::text::ident(q) && crate::text::ident(rc) == crate::text::ident(c)) {
+                self.read.push((q.clone(), c.clone()));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl VisitorMut for Own<'_> {
+    type Break = ();
+    fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.nested += 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.nested -= 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        let to = qualified(e).filter(|_| self.nested == 0).and_then(|(q, c)| {
+            let (_, k, cols) = self.carry.iter().find(|(qn, _, _)| *qn == crate::text::ident(q))?;
+            cols.iter().find(|(cn, _)| *cn == crate::text::ident(c)).map(|(_, h)| (k.clone(), ast::Ident::new(h.clone())))
+        });
+        match (e, to) {
+            (ast::Expr::CompoundIdentifier(p), Some((k, h))) => *p = vec![k, h],
+            (ast::Expr::CompoundFieldAccess { root, access_chain }, Some((k, h))) => {
+                **root = ast::Expr::Identifier(k);
+                access_chain[0] = ast::AccessExpr::Dot(ast::Expr::Identifier(h));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// The qualifier and column a two-part name reads: alone (`t.xs`), or with steps after it (`t.xs[k]`, which the parser
@@ -1036,6 +1072,8 @@ mod tests {
             ("SELECT t.id, (SELECT max(t.id * 10 + k) FROM generate_series(1, t.n) AS k) FROM t", &["1,12", "2,21", "3,33"]),
             ("SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS k WHERE t.xs IS NULL OR k > 1) FROM t", &["1,1", "2,1", "3,2"]),
             ("SELECT t.id, (SELECT string_agg(CAST(t.xs[k] AS VARCHAR), ',' ORDER BY k) FROM generate_series(1, t.n) AS k) FROM t", &["1,1,2", "2,", "3,"]),
+            // (a query nested in it that names a table of its own as the outer one is named reads its own: Postgres's 4, 3, 5)
+            ("SELECT t.id, (SELECT max(k) + (SELECT max(t.id) FROM t AS t WHERE t.id < 3) FROM generate_series(1, t.n) AS k) FROM t", &["1,4", "2,3", "3,5"]),
         ] {
             assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
         }
