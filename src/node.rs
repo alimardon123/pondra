@@ -7961,7 +7961,18 @@ mod tests {
                     ctx.sql("SELECT * FROM kept WHERE fact IS NOT NULL").await.unwrap().count().await.unwrap()
                 }
             };
-            let sweep = || (crate::monitors::KIND.run)(app.clone());
+            // (a count owes the pacer a rest when the node's foreground ran meanwhile, and the rest of the facts then wait for the
+            // next sweep, `monitors::count_keys`: so a sweep here runs until none is left, the pacer let go before each run.
+            // A run with nothing to count writes nothing, so the counts below are a whole sweep's)
+            let sweep = || {
+                let app = app.clone();
+                async move {
+                    for _ in 0..4 {
+                        app.lake.node.pacer.hold(std::time::Duration::ZERO);
+                        (crate::monitors::KIND.run)(app.clone()).await.unwrap();
+                    }
+                }
+            };
             crate::format::alone(&lake).await.unwrap(); // (format 17: every entry stamped from here)
             for sql in ["CREATE TABLE p (id BIGINT PRIMARY KEY)", "INSERT INTO p VALUES (1)",
                 "CREATE TABLE c (id BIGINT, code BIGINT, CONSTRAINT one_code UNIQUE (code) NOT ENFORCED)", "INSERT INTO c VALUES (1, 5), (2, 5), (3, NULL), (4, 6)",
@@ -7972,7 +7983,7 @@ mod tests {
             app.tier_all(0).await.unwrap(); // (each table's first version)
             let before = ask("SELECT name, rows, ok, detail FROM pondra.health WHERE fact = 'key' AND table_name = 'c'".into()).await;
             assert_eq!(before, j!([{"name": "one_code", "detail": "UNIQUE (code) NOT ENFORCED: not counted yet (the monitors count it within the hour)"}]));
-            sweep().await.unwrap();
+            sweep().await;
             assert_eq!(ask(keys.clone()).await, j!([
                 {"table_name": "c", "name": "one_code", "rows": 1, "ok": false},
                 {"table_name": "v", "name": "v_p", "rows": 1, "ok": false},
@@ -7984,15 +7995,15 @@ mod tests {
             assert_eq!(ask(shown(ask(next("c", "one_code")).await)).await, j!([{"code": 5, "n": 2}]));
             assert_eq!(ask(shown(ask(next("v", "v_p")).await)).await, j!([{"id": 3, "customer": 9}]));
             assert_eq!(counts().await, 3);
-            sweep().await.unwrap();
+            sweep().await;
             assert_eq!(counts().await, 3, "nothing moved: nothing counted again");
             Box::pin(in_session(&app, "s", "INSERT INTO o VALUES (3, 1)")).await.unwrap();
             app.tier_all(0).await.unwrap(); // (a new version of o: its rows in a file, as the next tier round writes them)
-            sweep().await.unwrap();
+            sweep().await;
             assert_eq!(counts().await, 5, "v's table moved: its two facts counted again, c's not");
             assert_eq!(ask(keys.clone()).await[2], j!({"table_name": "v", "name": "v_pk", "rows": 1, "ok": false}));
             crate::monitors::forget(&lake);
-            sweep().await.unwrap();
+            sweep().await;
             assert_eq!(counts().await, 5, "a node that starts to lead reads what was counted from the rows");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
