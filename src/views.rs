@@ -2695,7 +2695,30 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             made.entry(crate::sys::deleted(&target)).or_default().push((was, String::new()));
             continue;
         }
-        if !meta.merge.is_empty() && (!joined.is_empty() || (!old.is_empty() && !subtracts(&meta))) {
+        // An append to one table the view inner-joins (or the kept side of an outer join) adds its rows' partial rows, as its
+        // source's appends do, and no group is worked out again (rules_of_change::appends_alone). Rows of it that match
+        // nothing yet give no part; the source's appends wait while it is packed and sequenced (`views::holding`), as for
+        // M18b, and a flush whose view rows read the source as it was goes back to be packed again (catalog log.rs
+        // `reworks && since(source)`).
+        let alone: Option<String> = match joined.as_slice() {
+            [(t, back, _)] if !meta.merge.is_empty() && !by_source(&v, &meta) && v.once.is_none() && back.is_empty()
+                && rows.iter().flatten().all(|(b, _)| b.num_rows() == 0) && old.is_empty() => {
+                let plain = lake.cat.get::<TableMeta>(&table_key(t)).await?.is_some_and(|m| m.key.is_empty() && m.merge.is_empty());
+                let (_, node) = own_work(lake);
+                let shaped = match crate::rerun::shape(lake, &crate::sys::planned(&v.sql)?, &v.source, None, &node).await? {
+                    Some(p) => crate::rules_of_change::appends_alone(&p, t),
+                    None => false,
+                };
+                (plain && shaped).then(|| t.clone())
+            }
+            _ => None,
+        };
+        // (the plain loop below runs over the joined table's rows, with their runs, as the view's own rows then)
+        let rows = match &alone {
+            Some(t) => vec![fed(t).unwrap_or_default().into_iter().filter(|(b, _)| b.num_rows() > 0).collect()],
+            None => rows,
+        };
+        if alone.is_none() && !meta.merge.is_empty() && (!joined.is_empty() || (!old.is_empty() && !subtracts(&meta))) {
             // A change it can't take from its rows, or a write to a table it joins: the groups it touches worked out again
             // (M18a, M18b). The views that follow it take those groups' rows as they were and as they are now: a change of its rows.
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
@@ -2714,7 +2737,11 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
         let mut parts = vec![];
         for rows in rows {
             for (run, rows) in by_run(rows, keeps) {
-                let (kept, also, rejected) = expected(&target, &v, view_rows(lake, &v, &meta, &rows, false).await?, false, &run)?;
+                let rows_now = match &alone {
+                    Some(t) => crate::query::cast_as(&over(lake, t, rows.clone(), &v.sql).await?, &meta.schema()?)?,
+                    None => view_rows(lake, &v, &meta, &rows, false).await?,
+                };
+                let (kept, also, rejected) = expected(&target, &v, rows_now, false, &run)?;
                 parts.push((target.clone(), kept, run.clone()));
                 parts.extend(also.into_iter().map(|(t, b)| (t, b, String::new())));
                 if let (Some(r), Some(with_id)) = (rejected, takes) {
@@ -2746,6 +2773,11 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
     Ok(out)
 }
 
+/// The views a write worked out again (`rework`), by lake: `rules_of_change::appends_alone` holds for the append that took the
+/// rows as partial rows instead (tests say which views must be reworked, and which never).
+#[cfg(test)]
+pub(crate) static REWORKED: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// A change a GROUP BY view can't take from its rows alone (`subtracts`), worked out again in the change's commit (M18a):
 /// the groups its source's old and new rows touch, from the source as of now without the old rows and with the new
 /// (`rerun::after_change`). A view of the tables it joins (`View::looks_up`, M18b) takes the writes to them (`joined`:
@@ -2757,6 +2789,8 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
 async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], joined: Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)>, followed: bool) -> Result<(RecordBatch, RecordBatch, Option<RecordBatch>)> {
     use datafusion::arrow::array::{new_null_array, Int64Array};
     use datafusion::arrow::compute::{concat_batches, filter_record_batch, not};
+    #[cfg(test)]
+    REWORKED.lock().unwrap().insert(format!("{}/{target}", lake.url));
     ensure!(meta.resets, "{target} doesn't take markers yet (`views::can_follow` marks it before the change)");
     let (at, node) = own_work(lake);
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;

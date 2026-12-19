@@ -34259,6 +34259,12 @@ def lateral():
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pgo:
         via_port = norm([tuple(r) for r in pgo.execute(outer_text).fetchall()])
     checks["a set function over an outer query's column answers the same rows over the port"] = key(via_port) == key(got["outer"])
+    # The subquery reads other columns of its outer row too, plain and at a position (as BI tools' catalog queries read
+    # an index's columns): each answers as Postgres 16 does.
+    for name, text in [("its outer row's other column", "SELECT t.id, (SELECT max(t.id + k) FROM generate_series(1, t.n) AS k) FROM t"),
+                       ("its outer row's list at each position", "SELECT t.id, (SELECT string_agg(CAST(t.xs[k] AS VARCHAR), ',' ORDER BY k) FROM generate_series(1, t.n) AS k) FROM t")]:
+        rows = rows_of_pondra(text)
+        checks[f"a subquery over a set function reads {name}: == Postgres 16's answer ({len(rows)} rows)"] = pg16.same(text, rows, False)
     # A plain correlated subquery (no set function over the outer column) is DataFusion's, and answers as Postgres 16 does.
     plain_text = "SELECT t.id, (SELECT max(v) FROM (SELECT 1 AS v) w WHERE w.v = t.n) AS m FROM t WHERE t.id <= 3"
     checks["a plain correlated subquery answers as Postgres 16 does (1 NULL, 2 1, 3 NULL), over HTTP"] = key(rows_of_pondra(plain_text)) == key(rows_of_pg(plain_text)) == key([("1", ""), ("2", "1"), ("3", "")])

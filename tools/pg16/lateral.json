@@ -165,6 +165,11 @@
   "ordered": "96694b0cdd0ac9f3b317de4a3b41b7a2722ef2947d7764b0c2f64336f455ea8e",
   "sorted": "fec9540f4c4fa3b249ae3a5bacdaebc7263a8134c84438a56c0e0a51a758c010"
  },
+ "SELECT t.id, (SELECT max(t.id + k) FROM generate_series(1, t.n) AS k) FROM t": {
+  "count": 20003,
+  "ordered": "8bc8d70400fb99958aee8254502795a24176fb83bc230baaf81ed82fe5d97067",
+  "sorted": "5a808572a84d5ee118a31e22a7093e24fbb92df4cb415073846a70c3db3420a1"
+ },
  "SELECT t.id, (SELECT max(v) FROM (SELECT 1 AS v) w WHERE w.v = t.n) AS m FROM t WHERE t.id <= 3": {
   "rows": [
    [
@@ -180,6 +185,11 @@
     ""
    ]
   ]
+ },
+ "SELECT t.id, (SELECT string_agg(CAST(t.xs[k] AS VARCHAR), ',' ORDER BY k) FROM generate_series(1, t.n) AS k) FROM t": {
+  "count": 20003,
+  "ordered": "87ca4fa88e37147cc6bb2218bc1477ad647728b46839b1b17da0c3ebac1ed00c",
+  "sorted": "ee7c8f819aa1aee90b7d2e6319febfc5b3cf6229b3bbb1abcabc11d90e48829e"
  },
  "SELECT t.id, g FROM t, generate_series(1, t.n) AS g": {
   "count": 60006,
