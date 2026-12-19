@@ -340,8 +340,9 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
         failed: Option<anyhow::Error>,
         /// The FROM items' names of the selects this one is inside, outermost first.
         enclosing: Vec<Vec<String>>,
-        /// Their plain tables, by the names they give their columns (`plain_tables`), outermost first.
-        outer: Vec<Vec<(String, ast::ObjectName)>>,
+        /// Their plain tables, by the names they give their columns, with the WHERE terms each carries (`plain_tables`),
+        /// outermost first.
+        outer: Vec<Vec<(String, ast::ObjectName, Vec<ast::Expr>)>>,
         /// The correlated set functions written so far (`correlated`), so each one's hidden names are its own.
         hidden: usize,
         /// For each query this one is inside, whether it is a FROM's derived table (`correlated` writes only an
@@ -363,7 +364,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
                     return ControlFlow::Break(());
                 }
             }
-            self.enclosing.push(s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).flat_map(names).collect());
+            self.enclosing.push(from_names(s));
             self.outer.push(plain_tables(s));
             ControlFlow::Continue(())
         }
@@ -421,31 +422,36 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
 /// select reads (`string_agg(c.relname || k)`, `i.indoption[k - 1]`) is carried beside them too, and read there in its
 /// place: DataFusion plans no other outer reference in such a subquery. One is matched by its text, NULL as its own
 /// (`carried`), as a NULL there is a value the outer row has. Only where a WHERE keeps the item's rows as its own place
-/// would (the FROM item, or one of an inner or cross join), the columns are one plain table's, and the select shows no
-/// `*` (which would show the hidden columns). Equal values are one distinct value, as `=` finds them: floats' -0 and 0,
-/// which DISTINCT may keep apart, are where the two could differ. Whether any was.
-fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(String, ast::ObjectName)>], hidden: &mut usize) -> anyhow::Result<bool> {
+/// would (the FROM item, or one of an inner or cross join, with only inner, cross or left joins after it), the columns
+/// are one plain table's, and the select shows no `*` (which would show the hidden columns). Equal values are one
+/// distinct value, as `=` finds them: floats' -0 and 0, which DISTINCT may keep apart, are where the two could differ.
+/// Whether any was.
+///
+/// The derived table carries the outer select's own WHERE terms over its table (`over_outer`), so its distinct values
+/// are those of the rows the outer query keeps, and a term that fails on a row the outer query drops (`6 / (t.n - 1)`
+/// over `t.n = 1`) is never evaluated there. Why that is the same set of values: a row the outer select keeps passes its
+/// WHERE, so its table's columns pass each such term; with only inner and cross joins in that select, no ON reads the
+/// subquery for a row the WHERE drops. An item is rewritten only where every join after it keeps the item's rows with
+/// their NULLs (inner, cross or left): a RIGHT or FULL join keeps rows the item's `=` would drop, and then the item is
+/// left as written, which DataFusion refuses.
+fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(String, ast::ObjectName, Vec<ast::Expr>)>], hidden: &mut usize) -> anyhow::Result<bool> {
     let star = |i: &ast::SelectItem| matches!(i, ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..));
     if enclosing.is_empty() || s.projection.iter().any(star) {
         return Ok(false);
     }
-    let here: Vec<String> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).flat_map(names).collect();
-    let inner = |o: &ast::JoinOperator| matches!(o, ast::JoinOperator::Join(_) | ast::JoinOperator::Inner(_) | ast::JoinOperator::CrossJoin(_));
+    let here = from_names(s);
     // (every two-part column the select reads, by its qualifier: what an item over that qualifier carries)
-    let mut read: Vec<(ast::Ident, ast::Ident)> = vec![];
-    let _ = crate::walk::visit_expressions(&*s, |e| {
-        if let Some((q, c)) = qualified(e) {
-            if !read.iter().any(|(rq, rc)| crate::text::ident(rq) == crate::text::ident(q) && crate::text::ident(rc) == crate::text::ident(c)) {
-                read.push((q.clone(), c.clone()));
-            }
-        }
-        ControlFlow::<()>::Continue(())
-    });
+    let mut own = Own { names: vec![], read: vec![], carry: &[] };
+    let _ = crate::walk::visit(&*s, &mut own);
+    let read = own.read;
     // (each item's rows, made before any is put in, then the select's reads of what they carry, then the items)
     let (mut made, mut on, mut carry): (Vec<(usize, Option<usize>, ast::TableFactor)>, Vec<ast::Expr>, Vec<(String, ast::Ident, Vec<(String, String)>)>) = (vec![], vec![], vec![]);
     for (i, t) in s.from.iter().enumerate() {
-        let items = std::iter::once((None, &t.relation)).chain(t.joins.iter().enumerate().filter(|(_, j)| inner(&j.join_operator)).map(|(j, x)| (Some(j), &x.relation)));
-        for (j, f) in items {
+        let items = std::iter::once((None, &t.relation, &t.joins[..])).chain(t.joins.iter().enumerate().filter(|(_, j)| inner(&j.join_operator)).map(|(j, x)| (Some(j), &x.relation, &t.joins[j + 1..])));
+        for (j, f, after) in items {
+            if !kept_after(after) {
+                continue;
+            }
             let first = |qn: &str| !carry.iter().any(|(q, _, _)| q == qn);
             if let Some(o) = over_outer(f, &here, enclosing, outer, hidden, &read, &first)? {
                 made.push((i, j, o.rows));
@@ -457,21 +463,7 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
         }
     }
     let Some(on) = on.into_iter().reduce(|a, b| ast::Expr::BinaryOp { left: Box::new(a), op: ast::BinaryOperator::And, right: Box::new(b) }) else { return Ok(false) };
-    let _ = crate::walk::visit_expressions_mut(&mut *s, |e| {
-        let to = qualified(e).and_then(|(q, c)| {
-            let (_, k, cols) = carry.iter().find(|(qn, _, _)| *qn == crate::text::ident(q))?;
-            cols.iter().find(|(cn, _)| *cn == crate::text::ident(c)).map(|(_, h)| (k.clone(), ast::Ident::new(h.clone())))
-        });
-        match (e, to) {
-            (ast::Expr::CompoundIdentifier(p), Some((k, h))) => *p = vec![k, h],
-            (ast::Expr::CompoundFieldAccess { root, access_chain }, Some((k, h))) => {
-                **root = ast::Expr::Identifier(k);
-                access_chain[0] = ast::AccessExpr::Dot(ast::Expr::Identifier(h));
-            }
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    });
+    let _ = crate::walk::visit_mut(&mut *s, &mut Own { names: vec![], read: vec![], carry: &carry });
     for (i, j, rows) in made {
         match j {
             None => s.from[i].relation = rows,
@@ -483,6 +475,71 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
         None => on,
     });
     Ok(true)
+}
+
+/// The two-part columns a select reads in its own expressions (`read`), and their reads put where an item carries them
+/// (`carry`: a qualifier, the item's alias, each column by its hidden name). A read is the outer table's unless a select
+/// between it and the walk's root names that qualifier in its own FROM: `(SELECT max(t.id) FROM t AS t)` reads its own
+/// `t` (L3's review of #1842), while `EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id)` reads the outer `t` (L3's review
+/// of #1850). `names` holds the FROM names of each select the walk is inside.
+struct Own<'a> {
+    names: Vec<Vec<String>>,
+    read: Vec<(ast::Ident, ast::Ident)>,
+    carry: &'a [(String, ast::Ident, Vec<(String, String)>)],
+}
+
+/// Whether a select between the walk and a read names the read's qualifier in its own FROM.
+fn shadowed(names: &[Vec<String>], q: &ast::Ident) -> bool {
+    let qn = crate::text::ident(q);
+    names.iter().flatten().any(|n| *n == qn)
+}
+
+impl Visitor for Own<'_> {
+    type Break = ();
+    fn pre_visit_select(&mut self, s: &ast::Select) -> ControlFlow<()> {
+        self.names.push(from_names(s));
+        ControlFlow::Continue(())
+    }
+    fn post_visit_select(&mut self, _: &ast::Select) -> ControlFlow<()> {
+        self.names.pop();
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_expr(&mut self, e: &ast::Expr) -> ControlFlow<()> {
+        if let Some((q, c)) = qualified(e).filter(|(q, _)| !shadowed(&self.names, q)) {
+            if !self.read.iter().any(|(rq, rc)| crate::text::ident(rq) == crate::text::ident(q) && crate::text::ident(rc) == crate::text::ident(c)) {
+                self.read.push((q.clone(), c.clone()));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl VisitorMut for Own<'_> {
+    type Break = ();
+    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
+        self.names.push(from_names(s));
+        ControlFlow::Continue(())
+    }
+    fn post_visit_select(&mut self, _: &mut ast::Select) -> ControlFlow<()> {
+        self.names.pop();
+        ControlFlow::Continue(())
+    }
+    fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        let stack = &self.names;
+        let to = qualified(e).filter(|(q, _)| !shadowed(stack, q)).and_then(|(q, c)| {
+            let (_, k, cols) = self.carry.iter().find(|(qn, _, _)| *qn == crate::text::ident(q))?;
+            cols.iter().find(|(cn, _)| *cn == crate::text::ident(c)).map(|(_, h)| (k.clone(), ast::Ident::new(h.clone())))
+        });
+        match (e, to) {
+            (ast::Expr::CompoundIdentifier(p), Some((k, h))) => *p = vec![k, h],
+            (ast::Expr::CompoundFieldAccess { root, access_chain }, Some((k, h))) => {
+                **root = ast::Expr::Identifier(k);
+                access_chain[0] = ast::AccessExpr::Dot(ast::Expr::Identifier(h));
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// The qualifier and column a two-part name reads: alone (`t.xs`), or with steps after it (`t.xs[k]`, which the parser
@@ -510,7 +567,7 @@ struct Over {
 /// One FROM item of `correlated`'s: the derived table of its rows over the distinct values of the outer columns it reads
 /// (with the others of their table that the select reads, `read`, where `first` says it is the first item over it), with
 /// those values beside them, and the `=` of each to its outer column. None where it isn't one.
-fn over_outer(f: &ast::TableFactor, here: &[String], enclosing: &[Vec<String>], outer: &[Vec<(String, ast::ObjectName)>], hidden: &mut usize, read: &[(ast::Ident, ast::Ident)], first: &dyn Fn(&str) -> bool) -> anyhow::Result<Option<Over>> {
+fn over_outer(f: &ast::TableFactor, here: &[String], enclosing: &[Vec<String>], outer: &[Vec<(String, ast::ObjectName, Vec<ast::Expr>)>], hidden: &mut usize, read: &[(ast::Ident, ast::Ident)], first: &dyn Fn(&str) -> bool) -> anyhow::Result<Option<Over>> {
     let Some(call) = call_of(f) else { return Ok(None) };
     let mut cols: Vec<(ast::Ident, ast::Ident)> = vec![];
     if !SET_FUNCTIONS.contains(&call.name.value.to_lowercase().as_str()) || !call.args.iter().all(|a| strict(a, &mut cols)) {
@@ -524,7 +581,11 @@ fn over_outer(f: &ast::TableFactor, here: &[String], enclosing: &[Vec<String>], 
     // (the nearest enclosing select that names it, as SQL reads a qualifier, and its table there: only the select just
     // outside, as DataFusion plans a correlated subquery one select deep)
     let Some(at) = enclosing.iter().rposition(|names| names.contains(&qn)).filter(|at| at + 1 == enclosing.len()) else { return Ok(None) };
-    let Some((_, table)) = outer[at].iter().find(|(n, _)| *n == qn) else { return Ok(None) };
+    let Some((_, table, terms)) = outer[at].iter().find(|(n, _, _)| *n == qn) else { return Ok(None) };
+    let filter = match terms.is_empty() {
+        true => String::new(),
+        false => format!(" WHERE {}", terms.iter().map(|t| format!("({})", crate::text::print(t))).collect::<Vec<_>>().join(" AND ")),
+    };
     let mut seen = vec![];
     cols.retain(|(_, c)| {
         let c = crate::text::ident(c);
@@ -565,7 +626,7 @@ fn over_outer(f: &ast::TableFactor, here: &[String], enclosing: &[Vec<String>], 
         beside.push(format!("{d}.{}, {d}.{}", hid(j), key(j)));
         matched.push(format!("{k}.{} = {}", key(j), text(&format!("{q}.{c}"))));
     }
-    let body = format!("SELECT {k}.*, {} FROM (SELECT DISTINCT {} FROM {table} AS {q}) AS {d}, {rows}", beside.join(", "), values.join(", "));
+    let body = format!("SELECT {k}.*, {} FROM (SELECT DISTINCT {} FROM {table} AS {q}{filter}) AS {d}, {rows}", beside.join(", "), values.join(", "));
     let Some(Statement::Query(subquery)) = Parser::parse_sql(&GenericDialect {}, &body)?.pop() else { return Ok(None) };
     let matched = matched.iter().map(|m| Parser::new(&GenericDialect {}).try_with_sql(m)?.parse_expr()).collect::<Result<Vec<_>, _>>()?;
     let carried = first(&qn).then(|| {
@@ -593,13 +654,64 @@ fn strict(e: &ast::Expr, cols: &mut Vec<(ast::Ident, ast::Ident)>) -> bool {
     }
 }
 
-/// The plain tables of a select's FROM, by the names they give their columns (`names`): where `correlated` reads an
-/// outer column's values again.
-fn plain_tables(s: &ast::Select) -> Vec<(String, ast::ObjectName)> {
+/// Whether a join keeps every row of the item before it as the item's own rows would: `JOIN`, `INNER` and `CROSS JOIN`.
+fn inner(o: &ast::JoinOperator) -> bool {
+    matches!(o, ast::JoinOperator::Join(_) | ast::JoinOperator::Inner(_) | ast::JoinOperator::CrossJoin(_))
+}
+
+/// Whether every join after an item keeps the item's rows, NULLs and all, as `correlated` needs: an inner or cross join,
+/// or a LEFT one, which keeps the item's side whole (a RIGHT or FULL join keeps rows the item's `=` would drop).
+fn kept_after(joins: &[ast::Join]) -> bool {
+    joins.iter().all(|j| inner(&j.join_operator) || matches!(j.join_operator, ast::JoinOperator::Left(_) | ast::JoinOperator::LeftOuter(_)))
+}
+
+/// The names a select's FROM gives its items, the joins' too: the qualifiers its columns may be read by.
+fn from_names(s: &ast::Select) -> Vec<String> {
+    s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).flat_map(names).collect()
+}
+
+/// The plain tables of a select's FROM, by the names they give their columns (`names`), with the terms of its WHERE each
+/// carries (`carriable`): where `correlated` reads an outer column's values again. No terms at all when a join isn't
+/// inner: an outer join's ON may hold the subquery, and what the WHERE drops then decides what is padded and kept.
+fn plain_tables(s: &ast::Select) -> Vec<(String, ast::ObjectName, Vec<ast::Expr>)> {
+    let mut terms = vec![];
+    if s.from.iter().all(|t| t.joins.iter().all(|j| inner(&j.join_operator))) {
+        if let Some(w) = &s.selection {
+            crate::lateral_join::conjuncts(w, &mut terms);
+        }
+    }
     s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(|f| match f {
-        ast::TableFactor::Table { name, alias, args: None, version: None, .. } => Some((names(f).pop()?, name.clone())).filter(|_| alias.as_ref().is_none_or(|a| a.columns.is_empty())),
+        ast::TableFactor::Table { name, alias, args: None, version: None, .. } => {
+            let n = names(f).pop()?;
+            let carried = terms.iter().filter(|t| carriable(t, &n)).cloned().collect();
+            Some((n, name.clone(), carried)).filter(|_| alias.as_ref().is_none_or(|a| a.columns.is_empty()))
+        }
         _ => None,
     }).collect()
+}
+
+/// Whether a WHERE term reads only `name`'s columns and can't fail on a row, so the derived table may carry it, and reads
+/// the same value there as in the outer WHERE. Its columns are two-part ones of `name` (an unqualified one may be another
+/// select's, and a function may be volatile, so neither is carried), its values any but a placeholder (`$1` is the
+/// bind's, not the query's), and its operators ones that can't raise on a row: comparisons, AND, OR and NOT, the tests of
+/// NULL, TRUE and FALSE, IN, BETWEEN and LIKE with no escape, a sign or a cast only of a value. No arithmetic: `/` and `%`
+/// by a zero, `+`, `-` and `*` past the type's end raise, and a row the outer query drops by a term not carried could
+/// raise here where Postgres never evaluates it (the bug this carries away). Nor a subquery or a function.
+fn carriable(e: &ast::Expr, name: &str) -> bool {
+    use ast::{BinaryOperator as B, Expr as E, UnaryOperator as U};
+    let c = |e: &E| carriable(e, name);
+    match e {
+        E::CompoundIdentifier(p) => p.len() == 2 && crate::text::ident(&p[0]) == name,
+        E::Value(v) => !matches!(v.value, ast::Value::Placeholder(_)),
+        E::Nested(e) | E::UnaryOp { op: U::Not, expr: e } | E::IsNull(e) | E::IsNotNull(e) => c(e),
+        E::IsTrue(e) | E::IsFalse(e) | E::IsNotTrue(e) | E::IsNotFalse(e) => c(e),
+        E::UnaryOp { op: U::Minus | U::Plus, expr: e } | E::Cast { expr: e, .. } => matches!(**e, E::Value(_)) && c(e),
+        E::BinaryOp { left, op: B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::And | B::Or, right } => c(left) && c(right),
+        E::InList { expr, list, .. } => c(expr) && list.iter().all(c),
+        E::Between { expr, low, high, .. } => c(expr) && c(low) && c(high),
+        E::Like { expr, pattern, escape_char: None, .. } | E::ILike { expr, pattern, escape_char: None, .. } => c(expr) && c(pattern),
+        _ => false,
+    }
 }
 
 /// The front's look for DuckDB's implicit LATERAL: a subquery in a FROM after another item, `, (SELECT` or `JOIN (SELECT`.
@@ -1036,8 +1148,33 @@ mod tests {
             ("SELECT t.id, (SELECT max(t.id * 10 + k) FROM generate_series(1, t.n) AS k) FROM t", &["1,12", "2,21", "3,33"]),
             ("SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS k WHERE t.xs IS NULL OR k > 1) FROM t", &["1,1", "2,1", "3,2"]),
             ("SELECT t.id, (SELECT string_agg(CAST(t.xs[k] AS VARCHAR), ',' ORDER BY k) FROM generate_series(1, t.n) AS k) FROM t", &["1,1,2", "2,", "3,"]),
+            // (a query nested in it that names a table of its own as the outer one is named reads its own: Postgres's 4, 3, 5)
+            ("SELECT t.id, (SELECT max(k) + (SELECT max(t.id) FROM t AS t WHERE t.id < 3) FROM generate_series(1, t.n) AS k) FROM t", &["1,4", "2,3", "3,5"]),
+            // (a query nested in it that names the outer table under another name reads the outer table's columns: its `t.id`
+            // is the outer row's, carried beside the rows, so the EXISTS plans as Postgres answers)
+            ("SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS k WHERE EXISTS (SELECT 1 FROM t AS u WHERE u.id = t.id + k)) FROM t", &["1,2", "2,1", "3,0"]),
+            // (a LEFT join after the function keeps its rows with NULLs, so the rewrite is right; the outer WHERE's own terms are carried,
+            // so the division runs over the rows the WHERE keeps only, as Postgres evaluates it)
+            ("SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS g(v) LEFT JOIN t AS u ON u.id = g.v + 1) FROM t", &["1,2", "2,1", "3,3"]),
+            ("SELECT t.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t WHERE t.n <> 1", &["1,6", "3,3"]),
+            ("SELECT t.id, (SELECT max(t.id * 10 + k) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t WHERE t.id IN (1, 3) AND NOT t.n = 1", &["1,16", "3,33"]),
         ] {
             assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
+        }
+    }
+
+    /// A RIGHT or FULL join after a function over an outer column keeps rows with NULLs on the function's side, which the
+    /// rewrite's `=` would drop, so the item is left as written: DataFusion refuses it, or it answers as Postgres does.
+    #[tokio::test]
+    async fn a_right_or_full_join_after_the_function_is_refused_not_miscounted() {
+        let ctx = session().await.expect("a session");
+        for sql in [
+            "SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS g(v) RIGHT JOIN t AS u ON u.id = g.v) FROM t",
+            "SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS g(v) FULL JOIN t AS u ON u.id = g.v) FROM t",
+        ] {
+            if let Ok(got) = run(&ctx, sql).await {
+                assert_eq!(got, rows(&["1,3", "2,3", "3,3"]), "{sql}");
+            }
         }
     }
 
