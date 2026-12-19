@@ -546,6 +546,8 @@ fn rewritten(f: &ast::TableFactor) -> Option<ast::TableFactor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionConfig;
 
     async fn one(sql: &str) -> String {
         let ctx = SessionContext::new();
@@ -641,5 +643,39 @@ mod tests {
         assert!(pairs.contains("| 2 |"), "{pairs}");
         let null = one("SELECT pondra_options(CAST(NULL AS TEXT[]), 'name') AS n").await;
         assert!(null.contains("|   |"), "{null}");
+    }
+
+    #[tokio::test]
+    async fn the_options_lateral_form_answers_through_the_lateral_rule() {
+        // (the client's form: a set function of a column, LEFT JOINed LATERAL; if DataFusion or `lateral::functions` refuses
+        // it, that refusal is the answer to report, not a case to work around here)
+        let state = SessionStateBuilder::new()
+            .with_config(crate::optimize::config(SessionConfig::new()))
+            .with_default_features()
+            .with_analyzer_rules(crate::optimize::analyzer_rules())
+            .with_optimizer_rules(crate::optimize::rules())
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        register(&ctx);
+        let ft = ctx.sql("SELECT * FROM (VALUES (CAST(1 AS INT), make_array('fillfactor=70', 'noeq')), (CAST(2 AS INT), CAST(NULL AS TEXT[]))) AS ft(id, opts)").await.unwrap();
+        ctx.register_table("ft", ft.into_view()).unwrap();
+        let sql = "SELECT ft.id, o.option_name, o.option_value FROM ft LEFT JOIN LATERAL pg_catalog.pg_options_to_table(ft.opts) AS o ON true ORDER BY ft.id, o.option_name";
+        let mut st = crate::parsed::read(sql).unwrap().remove(0);
+        from_calls(&mut st).unwrap();
+        crate::lateral::functions(&mut st).unwrap();
+        let text = st.to_string();
+        let batches = ctx.sql(&text).await.unwrap().collect().await.unwrap();
+        let mut rows = vec![];
+        for b in &batches {
+            for r in 0..b.num_rows() {
+                let cells: Vec<String> = b
+                    .columns()
+                    .iter()
+                    .map(|c| if c.is_null(r) { "NULL".to_string() } else { datafusion::arrow::util::display::array_value_to_string(c, r).unwrap_or_default() })
+                    .collect();
+                rows.push(cells.join(","));
+            }
+        }
+        assert_eq!(rows, vec!["1,fillfactor,70", "1,noeq,NULL", "2,NULL,NULL"], "{text}");
     }
 }
