@@ -42,14 +42,10 @@ use tonic::{Request, Response, Status, Streaming};
 
 type Out<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-/// (`bound`: the socket the host bound for it, served again by the next start. Its accept loop ends when the node's door
-/// closes: tonic keeps the connections' stream open past that, so the loop can't wait for the stream to end.)
-pub async fn serve(app: App, addr: String, bound: Option<tokio::net::TcpListener>) -> anyhow::Result<()> {
+/// Answer Flight clients on `listener`. Its accept loop ends when the node's door closes: the socket may be its host's
+/// (`node::Ports`), and tonic keeps the connections' stream open past the close, so the loop can't wait for that to end.
+pub async fn serve(app: App, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
     let until = app.lake.node.drain.closing(); // (the accept loop's stop; taken before `door(app)` moves `app`)
-    let listener = match bound {
-        Some(l) => l,
-        None => tokio::net::TcpListener::bind(&addr).await.map_err(|e| anyhow::anyhow!("listening on {addr}: {e}"))?,
-    };
     let doors = crate::tls::Doors::serve(listener, crate::tls::Door::Flight, &app.lake.node.tasks, crate::auth::Door, until).await?; // (TLS too: `tls.rs`)
     // (it closes with the HTTP door, gracefully: the answers being written go out whole, and the node's stop waits for its
     // connections to close, `Drain::serving`, as an answer's last messages may still be in one when its stream has ended)
@@ -901,7 +897,9 @@ async fn log_stream(w: Worded, app: App, table: String, after: Option<u64>, colu
         let _ = ended.send(());
     };
     let told = futures::stream::once(why).filter_map(|r| async move { r.ok().map(|()| Err(refused("28000", REVOKED))) }); // (the stream done first: nothing)
-    Ok(Box::pin(first.chain(chunks.flatten()).take_until(revoked).chain(told)))
+    // (the node's door closing ends it too, as `/watch`: a node restarted in place serves no more commits, and its client
+    // resumes on the next one, as when a node goes: `Drain::endless`)
+    Ok(Box::pin(first.chain(app.lake.node.drain.endless(chunks.flatten())).take_until(revoked).chain(told)))
 }
 
 const REVOKED: &str = "this stream's sign-in no longer holds, or may no longer read the table's rows (a grant taken back, its user dropped, its session expired): sign in again";

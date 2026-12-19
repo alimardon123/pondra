@@ -80,6 +80,8 @@ async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, t
 async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Slot, told: super::Told, first: std::sync::mpsc::Sender<Result<(), String>>) -> Ended {
     let super::Told { mut events, mut moves } = told; // (its nodes': their failures, restarts and the close; their lakes' moves)
     let program = options.host.as_ref().filter(|h| h.ends()).cloned(); // (the program's host: a failure ends the program)
+    // (a final stop lets its host's ports go first, `options.ports = None`, before its slow steps: a connection is then refused,
+    // not left in the backlog of a node that won't start again; a restart and a move keep them for the next start)
     let quiet = program.as_ref().map_or(Duration::ZERO, Host::idle_exit); // (`--idle-exit`: zero for never)
     // (its doors are there exactly while the node runs: a request at any other time is told why)
     let set = |s: State| {
@@ -115,7 +117,6 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             set(State::Restarting(format!("moving the lake to {}", m.to)));
                             node.stop().await;
                             if close_queued(&mut events) {
-                                options.ports = None;
                                 set(State::Closed);
                                 return Ended::Closed;
                             }
@@ -135,7 +136,6 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                         served = node.serving() => match served {
                             Err(e) => Some(Event::Failed(format!("{e:#}"))),
                             Ok(()) => {
-                                options.ports = None;
                                 set(State::Closed);
                                 return Ended::Closed;
                             }
@@ -152,13 +152,13 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             why
                         }
                         Some(Event::Failed(why)) => {
-                            options.ports = None; // (a failed node's ports close with it: `Ports`)
+                            options.ports = None;
                             set(State::Failed(why.clone())); // (said at once: the stop may wait on the bucket)
                             failed_stop(&held, node.stop()).await;
                             return failed_until_closed(&set, why, &mut events, first.take(), program.is_some()).await;
                         }
                         Some(Event::Close) | None => {
-                            options.ports = None; // (a closed node's ports close with it: `Ports`)
+                            options.ports = None;
                             let t0 = crate::clock::Instant::now();
                             {
                                 // (a second close while the requests drain hurries it: the door and the rest stop at once)
@@ -186,7 +186,6 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                 }
                 Ok(Err(e)) if program.is_some() && first.is_some() => {
                     // (the program's first start failed: said at once, with no retry, so `pondra serve` with its port taken fails with the error)
-                    options.ports = None;
                     return failed_until_closed(&set, format!("{e:#}"), &mut events, first.take(), true).await;
                 }
                 Ok(Err(e)) if e.downcast_ref::<crate::format::Newer>().is_some() || crate::memory_lake::torn(&e) => {
@@ -224,7 +223,6 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
             },
         };
         if close_queued(&mut events) {
-            options.ports = None;
             set(State::Closed);
             return Ended::Closed;
         }
@@ -244,7 +242,6 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs_f64(pause)) => {}
             e = events.recv() => if matches!(e, Some(Event::Close) | None) {
-                options.ports = None;
                 set(State::Closed);
                 return Ended::Closed;
             },

@@ -22,6 +22,11 @@ plus the new process's start, so every write waited. On Google Cloud (3 nodes, T
    with its reason, exit 1. Exec stays for two cases: a guest (`pondra sql`'s node), and a program whose executable file
    changed since it started (an upgrade put another binary there: `Exe::changed`, its length, time and inode), whose
    restart must run the new one.
+   The doors' ports are the host's, bound once (`node::Ports`: `pondra serve` and a library bind them before the node
+   joins its cluster, a port given as 0 made the real one): each start serves a clone of each socket and its accept loop
+   ends as its node's door closes, so a connection that comes between two starts waits in the backlog and the next start
+   answers it, never refused. A final stop lets them go first. A stream that never ends by itself (`/watch`, Flight's log
+   stream, `/live`) ends as its node's door closes, and its client resumes on the next start, as when a node goes.
 2. **A claimer leads beside its follower node** (part 2). Every leader-only piece is decided once, at a node's start
    (the catalog's writer, the sequencer, the replica recovery, the leader's loops), so the running node never changes
    role: the claimer's supervisor starts a second node in the process that leads the claimed term through the one start

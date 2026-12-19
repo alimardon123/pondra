@@ -17801,9 +17801,11 @@ def served():
     F = Node(f"pondra://127.0.0.1:{pfx}", pf, admin_token=T, env={"PONDRA_CACHE_DIR": mk()})
     box_f = start_later(F)
     went = until(lambda: away["on"], True, 60)
-    time.sleep(4)
+    # (its store's retries, then its restart in place, then its start's wait: said within 15 s, ADR-077)
+    waits = until(lambda: f"waiting for pondra://127.0.0.1:{pfx} to answer" in open(F.log).read(), True, 15)
+    time.sleep(1)  # (and still waiting a moment later: it doesn't start on its own)
     checks["a follower whose holder goes away as it opens the lake waits for it (alive, saying so), and doesn't start on its own"] = \
-        went is True and F.p is not None and F.alive() and f"waiting for pondra://127.0.0.1:{pfx} to answer" in open(F.log).read() and not box_f
+        went is True and waits is True and F.p is not None and F.alive() and not box_f
     away["back"] = True
     checks["...and opens the lake once its holder answers again, and reads every row (2,001)"] = \
         until(lambda: bool(box_f), True, 60) and isinstance(box_f[0], Node) and until(lambda: count(pf), 2001, 30) == 2001
