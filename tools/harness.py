@@ -40964,7 +40964,7 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
         "compacting": 34, "behind": 31, "copies": 31, "finals": 31, "users": 29, "pace": 26, "found": 24, "writes": 24,
         "begin": 22, "flows": 21, "tails": 21, "fence": 20, "load": 20, "objects": 20, "history": 18, "live": 17,
         "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 12,
-        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "publishing": 12, "columns": 11, "followers": 11,
+        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 14, "publishing": 12, "columns": 11, "followers": 11,
         "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 9, "outside": 9,
         "temps": 9, "bykey": 8, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 7, "sequences": 7,
         "sso_flow": 7, "sso_pg": 7, "windows": 7, "dialects": 6, "find": 6, "recursive": 6, "unique_doors": 6,
