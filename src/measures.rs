@@ -653,7 +653,7 @@ impl<'a> Uses<'a> {
         let name = text::object(&f.name);
         if let (Some(_), Some(m)) = (&f.filter, lone_arg(f).and_then(|a| self.measure_ref(a))) {
             if measure_call(f, self.routine) || listed_in(PLAIN_USES, &name) {
-                return Err(crate::codes::coded("0A000", format!("{name}({m}) FILTER (WHERE …) isn't taken: a measure is read over its group's context, so write MEASURE({m}) AT (SET d = v) for one value of a dimension (the rest of the context kept), or make the condition a boolean dimension of {} (… AS d) and write MEASURE({m}) AT (SET d = true)", self.alias)));
+                return Err(crate::codes::coded("0A000", format!("{name}({m}) FILTER (WHERE …) isn't taken: a measure is read over its group's context, so write MEASURE({m}) AT (SET d = v) for one value of a dimension the query doesn't group by (the rest of the context kept), or make the condition a boolean dimension of {} (… AS d) and write MEASURE({m}) AT (SET d = true)", self.alias)));
             }
         }
         let arg = single_arg(f);
