@@ -17008,9 +17008,20 @@ def safety():
             stopped = None
         except psycopg.Error as e:
             stopped = (e.sqlstate, str(e).strip(), round(time.time() - t0, 2))
+        t0 = time.time()  # (pg_sleep, as tools and health checks call it: stopped at the limit too)
+        try:
+            pg.execute("SELECT pg_sleep(30)").fetchall()
+            slept = None
+        except psycopg.Error as e:
+            slept = (e.sqlstate, round(time.time() - t0, 2))
         pg.execute("SET statement_timeout = 0")
         lifted = pg.execute("SELECT 1 AS x").fetchall()
+        t0 = time.time()
+        waited = (pg.execute("SELECT pg_sleep(0.3)").fetchall(), round(time.time() - t0, 2))
     info["statement_timeout"] = stopped
+    info["pg_sleep"] = {"stopped": slept, "waited": waited}
+    checks["pg_sleep waits as Postgres's does (its empty answer after its seconds), and a statement_timeout stops it (57014)"] = \
+        slept is not None and slept[0] == "57014" and slept[1] <= 4 and waited[0] == [("",)] and 0.3 <= waited[1] < 3
     checks["SET statement_timeout stops a statement at the session's limit (57014, Postgres's words), over Postgres; 0 lifts it"] = \
         stopped is not None and stopped[0] == "57014" and "canceling statement due to statement timeout" in stopped[1] and stopped[2] <= 4 and lifted == [(1,)]
     checks["a user's quota: one statement at a time (the next waits its turn), each stopped after its STATEMENT_TIMEOUT; pondra.users says so; 0 lifts it"] = \
