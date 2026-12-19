@@ -167,7 +167,7 @@ jobs:
           # run: their own check, `agents`, with no build, and nothing else for them, though src/AGENTS.md sits under src/)
           guides='(^|/)(AGENTS|CLAUDE)\.md$|^docs/agents/'
           agents=false
-          if [ "$files" = ALL ] || grep -qE "$guides|^tools/docs_check\.py$" <<< "$files"; then agents=true; fi
+          if [ "$files" = ALL ] || grep -qE "$guides|^tools/docs_check\.py$|^\.github/workflows/build\.yml$" <<< "$files"; then agents=true; fi
           if [ "$files" != ALL ]; then files=$(grep -vE "$guides" <<< "$files" || true); fi
           has() { [ "$files" = ALL ] || grep -qE "$1" <<< "$files"; }
           bin='^(src/|base/|platform/|catalog/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
@@ -329,6 +329,7 @@ jobs:
 
   # The agents' guides (AGENTS.md and CLAUDE.md in any folder, docs/agents/): every path they name is there, each within
   # its lines, each AGENTS.md with its CLAUDE.md, each invariant's number once (tools/docs_check.py --agents). No build.
+  # (on a guide's change, docs_check.py's, this file's, and on everything)
   agents:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.agents == 'true' }}
