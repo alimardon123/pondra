@@ -30975,6 +30975,53 @@ def rollups():
             and "by_day" not in info["temp"]["explain table"] + info["temp"]["explain view"]
         tmp.close()
         tv.close()
+        # rows a request sends with it are bound by name: they shadow the lake's t, so by_day must not answer for them (H3)
+        import pyarrow as pa, io as _io
+        sent_t = pa.table({"region": ["sent", "sent"], "qty": pa.array([5, 7], pa.int64())})
+        buf = _io.BytesIO()
+        with pa.ipc.new_stream(buf, sent_t.schema) as w:
+            w.write_table(sent_t)
+        sent_sql = "SELECT region, count(*) AS n, sum(qty) AS q FROM t GROUP BY region ORDER BY region"
+        head = json.dumps({"sql": sent_sql, "tables": ["t"]}).encode()
+        body = len(head).to_bytes(4, "little") + head + len(buf.getvalue()).to_bytes(8, "little") + buf.getvalue()
+        try:
+            sent_got = call(A.port, "POST", "/sql", body, headers={"content-type": "application/vnd.pondra.request"})
+        except Exception as e:
+            sent_got = f"{type(e).__name__}: {e}"[:300]
+        info["sent"] = {"answer": sent_got, "explain": explained(on, sent_sql)[:300]}
+        checks["rows sent with a request (a table t of two rows) answer their own GROUP BY, never by_day"] = \
+            sent_got == [{"region": "sent", "n": 2, "q": 12}] and "by_day" in info["sent"]["explain"]
+        # a REPEATABLE READ transaction reads as of its snapshot: the view's newer rows raise no false 40001 (M1)
+        rr = connect(False)
+        rr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        before = answer(rr, QUERIES["by region"])
+        on.execute(f"INSERT INTO t VALUES {values(rows(3000, 30, 8))}")
+        until(lambda: "by_day" in explained(on, QUERIES["by region"]), True, 60)
+        after = answer(rr, QUERIES["by region"])
+        plan_in = explained(rr, QUERIES["by region"])
+        rr.execute("COMMIT")
+        rr.close()
+        info["repeatable"] = {"before": before, "after": after, "explain in the transaction": plan_in[:300]}
+        checks["in REPEATABLE READ, a query after an INSERT answers as of its snapshot: no error, the same rows, no by_day"] = \
+            after == before and before[0] != "error" and "by_day" not in plan_in
+        checks["after that INSERT (repeatable read), every query answers alike"] = alike("repeatable read")
+        # stored SQL: a view over a GROUP BY reads its table in its own expansion, so AT (VERSION) is not refused (M2)
+        on.execute("CREATE VIEW pv AS SELECT region, count(*) AS n, sum(qty) AS q FROM t GROUP BY region")
+        v = answer(off, "SELECT max(_version) FROM t")[1][0][0]
+        on.execute(f"INSERT INTO t VALUES {values(rows(3100, 20, 8))}")
+        s = f"SELECT * FROM pv AT (VERSION => {v}) ORDER BY region"
+        info["stored"] = {"on": answer(on, s), "off": answer(off, s), "explain": explained(on, s)[:300]}
+        checks["a stored view's query over a GROUP BY reads its table: AT (VERSION) answers as with rollups off, never by_day"] = \
+            info["stored"]["on"] == info["stored"]["off"] and info["stored"]["on"][0] != "error" and "by_day" not in info["stored"]["explain"]
+        checks["after that INSERT (stored SQL), every query answers alike"] = alike("stored")
+        on.execute("DROP VIEW pv")
+        # another dialect plans the rewritten text again, where "region" is a string: no rewrite in it (M3)
+        my = connect(False)
+        my.execute("SET datafusion.sql_parser.dialect = 'mysql'")
+        info["dialect"] = {name: {"on": answer(my, qq), "off": answer(off, qq), "explain": explained(my, qq)[:300]} for name, qq in QUERIES.items()}
+        checks["in a session that parses MySQL, every query answers as with rollups off, never by_day"] = all(
+            d["on"] == d["off"] and d["on"][0] != "error" and "by_day" not in d["explain"] for d in info["dialect"].values())
+        my.close()
         changes = [
             ("an INSERT", [f"INSERT INTO t VALUES {values(rows(600, 40, 3))}"]),
             ("an UPDATE of qty, and one that moves rows to another group", ["UPDATE t SET qty = qty + 5 WHERE id % 9 = 0",
@@ -31130,7 +31177,7 @@ def rollups():
         info["exceptions"].append(f"{type(e).__name__}: {e}"[:500])
     finally:
         node.stop()
-    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 33
+    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 39
     print(json.dumps({"rollups": checks, "ok": ok, "info": info}, indent=1, default=str))
     return ok
 
@@ -41275,7 +41322,7 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
         "compacting": 34, "behind": 31, "copies": 31, "finals": 31, "users": 29, "pace": 26, "found": 24, "writes": 24,
         "begin": 22, "flows": 21, "tails": 21, "fence": 20, "load": 20, "objects": 20, "history": 18, "live": 17,
         "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 12,
-        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 24, "publishing": 12, "columns": 11, "followers": 11,
+        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 30, "publishing": 12, "columns": 11, "followers": 11,
         "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 9, "outside": 9,
         "temps": 9, "bykey": 8, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 7, "sequences": 7,
         "sso_flow": 7, "sso_pg": 7, "windows": 7, "dialects": 6, "find": 6, "recursive": 6, "unique_doors": 6,
