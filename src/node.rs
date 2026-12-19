@@ -14479,6 +14479,37 @@ mod tests {
         .await
     }
 
+    /// A session answering its client (`txn::talking`) isn't idle in its transaction, however long it answers: the idle time
+    /// starts when its last message ends, and a session that waits for its client ends as it did (25P03).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_answering_its_client_is_not_idle_in_its_transaction() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let limit = std::time::Duration::from_millis(400);
+            in_session(&app, "a", "BEGIN").await.unwrap();
+            in_session(&app, "a", "INSERT INTO t VALUES (1)").await.unwrap();
+            in_session(&app, "a", "SET idle_in_transaction_session_timeout = '400ms'").await.unwrap();
+            let talking = crate::txn::talking(crate::temp::named(&app.lake, Some("a".into())));
+            tokio::time::sleep(limit * 3).await; // (three limits: many upkeep ticks while it answers)
+            drop(talking);
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await; // (under the limit: a drop that didn't restart it would show)
+            in_session(&app, "a", "COMMIT").await.unwrap();
+            assert_eq!(in_session_rows(&app, "a", "SELECT count(*) AS n FROM t").await.unwrap(), "1");
+            in_session(&app, "b", "SET idle_in_transaction_session_timeout = '400ms'").await.unwrap();
+            in_session(&app, "b", "BEGIN").await.unwrap();
+            in_session(&app, "b", "INSERT INTO t VALUES (2)").await.unwrap();
+            drop(crate::txn::talking(crate::temp::named(&app.lake, Some("b".into()))));
+            tokio::time::sleep(limit * 3).await;
+            let e = in_session(&app, "b", "COMMIT").await.expect_err("idle since its mark ended");
+            assert_eq!(crate::codes::of(&e), "25P03", "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// I9c: a default_table_format of iceberg makes a plain CREATE TABLE an own table, but no temporary table or view; a table
     /// that is there keeps its own format, and a database's default is stored (the lake raised first, `ddl::own_default`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

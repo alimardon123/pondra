@@ -572,6 +572,9 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
     let lake = app.lake.clone(); // (the node's: whether the session holds anything here, `held_session`)
+    // (the session answers its client until its reply's last byte is written, an answer in pieces read slowly included: its
+    // transaction isn't idle meanwhile, `txn::Talking`)
+    let talking = crate::statement::talking(&lake, &headers, &who.0.name);
     let said = crate::statement::sql(app, p, role.0, who.0, headers, body).await;
     let held = said.held(&lake); // (asked before its reply is taken apart below)
     let mut r = match said.reply {
@@ -586,7 +589,23 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
     if let Some(n) = crate::answer::cut_heard(&said.heard) {
         r.headers_mut().insert("x-pondra-cut", n.into()); // (`MAX_ROWS`: the rows the answer was cut at)
     }
-    r
+    r.map(|body| Body::new(Holding { body, _held: talking }))
+}
+
+/// A body that holds `_held` until it is written to its end, or dropped with its client (a session's `txn::Talking` mark).
+struct Holding<T> {
+    body: Body,
+    _held: T,
+}
+
+impl<T: Unpin + Send + 'static> http_body::Body for Holding<T> {
+    type Data = Bytes;
+    type Error = axum::Error;
+    fn poll_frame(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        http_body::Body::poll_frame(std::pin::Pin::new(&mut self.get_mut().body), cx)
+    }
+    fn is_end_stream(&self) -> bool { http_body::Body::is_end_stream(&self.body) }
+    fn size_hint(&self) -> http_body::SizeHint { http_body::Body::size_hint(&self.body) } // (a whole body keeps its Content-Length)
 }
 
 /// The header that keeps a client to this node while its session holds temporary tables (`statement::Said::held`).
