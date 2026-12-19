@@ -328,6 +328,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::monitors::Kept>();
             states.add::<crate::history::Writers>();
             states.add::<crate::query::FactsKept>();
+            states.add::<crate::query::StoredViews>();
             states.add::<crate::views::Kept>();
             states.add::<crate::jobs::Runner>();
             states.add::<crate::rerun::Kept>();

@@ -356,11 +356,11 @@ pub async fn session_view(lake: &Lake, name: &str) -> bool {
 /// `reads_current`, with its errors: the stored views `sql` names, and the views those name, read as
 /// they were made (not expanded). Each view is looked at once.
 async fn stored_current(lake: &Lake, sql: &str) -> Result<bool> {
-    let stored = lake.cat.scan_raw("q/", "q0").await?; // (as `query::stored_views` reads them)
+    let stored = crate::query::stored(lake).await?; // (as `query::stored_views` reads them)
     let (mut text, mut seen) = (sql.to_string(), HashSet::<String>::new());
     loop {
         let mut found = false;
-        for (k, raw) in &stored {
+        for (k, raw) in stored.iter() {
             let name = &k[2..];
             if seen.contains(name) || !crate::text::mentions(&text, name) {
                 continue;

@@ -2690,7 +2690,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                     names.push(key[2..].to_string());
                 }
             }
-            names.extend(of.cat.scan_raw("q/", "q0").await?.into_iter().map(|(k, _)| k[2..].to_string()).filter(|n| named(n)));
+            names.extend(stored(&of).await?.keys().map(|k| k[2..].to_string()).filter(|n| named(n)));
             let catalog = Arc::new(MemoryCatalogProvider::new());
             for s in crate::ddl::schemas(&of).await? {
                 catalog.register_schema(&s, Arc::new(MemorySchemaProvider::new()))?;
@@ -3077,6 +3077,21 @@ async fn view_at(lake: &Lake, ctx: &SessionContext, v: &crate::past::ViewAt, upt
     Ok(Arc::new(datafusion::catalog::view::ViewTable::new(df.into_unoptimized_plan(), Some(crate::ext_names::readable(&v.sql)))))
 }
 
+/// The stored views' records as the catalog last read them, with its version (`stored`): one lake, one entry.
+pub(crate) struct StoredViews(crate::lake_state::ByVersion<Arc<std::collections::BTreeMap<String, bytes::Bytes>>>);
+
+impl crate::lake_state::LakeState for StoredViews {
+    const NAME: &'static str = "stored_views_read";
+    const ABOUT: &'static str = "the stored views' records, as the catalog last read them";
+    fn make() -> Self { StoredViews(Default::default()) }
+}
+
+/// The stored views' records (`q/`) of `lake`, read again only after a commit: every statement asks, and most name no view.
+pub(crate) async fn stored(lake: &Lake) -> Result<Arc<std::collections::BTreeMap<String, bytes::Bytes>>> {
+    let kept = lake.state::<StoredViews>()?;
+    kept.0.get(lake.cat.version(), || async { Ok(Arc::new(lake.cat.scan_raw("q/", "q0").await?)) }).await
+}
+
 /// The stored views (`CREATE VIEW`) `sql` names, and the ones they name; every one for a listing.
 /// (Boxed where it is made, step 16: one copy of its body in the program, not one in each codegen unit that awaits it.)
 pub fn stored_views<'a>(lake: &'a Lake, sql: &'a str, listing: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Vec<(String, String)>>> {
@@ -3086,7 +3101,7 @@ pub fn stored_views<'a>(lake: &'a Lake, sql: &'a str, listing: bool, scope: &'a 
 /// `stored_views`' body, as its box polls it.
 async fn stored_views_body(lake: &Lake, sql: &str, listing: bool, scope: &crate::rights::Scope) -> Result<Vec<(String, String)>> {
     let (mut text, mut views) = (sql.to_string(), vec![]);
-    let stored = lake.cat.scan_raw("q/", "q0").await?; // (decoded and expanded only when named: every query paid for every view)
+    let stored = stored(lake).await?; // (decoded and expanded only when named: every query paid for every view)
     loop {
         let more: Vec<(&String, &bytes::Bytes)> = stored.iter()
             .filter(|(k, _)| !views.iter().any(|(m, _): &(String, String)| m == &k[2..]) && (listing || crate::text::mentions(&text, &k[2..]))).collect();
@@ -3109,7 +3124,7 @@ async fn stored_views_body(lake: &Lake, sql: &str, listing: bool, scope: &crate:
 async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Sync), listing: bool, scope: &crate::rights::Scope, mut told: Option<&mut Vec<String>>) -> Result<Vec<(String, String)>> {
     let host = crate::host::Asking::of(other, scope);
     let mut out = vec![];
-    for (key, raw) in other.cat.scan_raw("q/", "q0").await? {
+    for (key, raw) in stored(other).await?.iter() {
         let name = &key[2..];
         if !(listing || named(name)) {
             continue;
