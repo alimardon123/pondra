@@ -158,8 +158,9 @@ Useful `serve` flags (give every node the same ones: any of them may lead):
   columns kept decoded in memory (`PONDRA_HOT_GB`, half of the machine's memory by default) are let go
   before any query is stopped, and a query's grow takes them back before it spills.
   `PONDRA_HOT_GB=0` turns them off.
-- `PONDRA_CODEC=lz4|zstd|snappy|none`: how Parquet files are compressed. LZ4 by default — it
-  decodes fastest, so scans are CPU-cheap; `zstd` where storage or bandwidth costs more than CPU.
+- `PONDRA_CODEC=zstd|lz4|snappy|none`: how Parquet files are compressed. ZSTD (level 1) by
+  default: every engine that reads the tables reads it, and files are about a quarter smaller than
+  LZ4's; `lz4` decodes cheapest where CPU costs more than storage (Trino and Athena don't read it).
 - `--read-token`, `--write-token`, `--admin-token`: access control (none set = open). Over
   Postgres the user name picks the role (`reader`, `writer`, `admin`) and the password is its
   token. Whatever the token, SQL sent to a node never touches the node's own disk (no `COPY …

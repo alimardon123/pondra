@@ -1,5 +1,5 @@
 //! A `CREATE TABLE … AS FROM 'f.parquet'` on a page keeps the file's row groups (`keep_load`): the table's files are the file's
-//! own pages, recompressed in our LZ4, with no Arrow schema, the source's row groups and the rows' system columns, and its
+//! own pages, recompressed in our ZSTD, with no Arrow schema, the source's row groups and the rows' system columns, and its
 //! answers are a written table's. A
 //! `WHERE` makes the same copy as a written table (never kept), and DELETE works on a kept table as on a written one.
 //! `cargo test --test page_keep`.
@@ -101,7 +101,7 @@ async fn steps() {
         assert_eq!(k.lines().skip(1).collect::<Vec<_>>(), w.lines().skip(1).collect::<Vec<_>>(), "step 2: {q}");
     }
 
-    // 3. The kept files are the file's own pages, recompressed from Snappy in our LZ4: the source's three row groups, no Arrow
+    // 3. The kept files are the file's own pages, recompressed from Snappy in our ZSTD: the source's three row groups, no Arrow
     // schema, ids 1..4 by place and the system columns' after them, as a written file's.
     let kept = files_of(&store, "data/k").await;
     let written = files_of(&store, "data/w").await;
@@ -117,7 +117,7 @@ async fn steps() {
         assert_eq!(ids, [1, 2, 3, 4, 1_000_001, 1_000_002, 1_000_003, 1_000_004], "step 3: our field ids by place, then the system columns'");
         for rg in md.row_groups() {
             for c in rg.columns() {
-                assert_eq!(c.compression(), datafusion::parquet::basic::Compression::LZ4_RAW, "step 3: every page in our codec");
+                assert!(matches!(c.compression(), datafusion::parquet::basic::Compression::ZSTD(_)), "step 3: every page in our codec, not {:?}", c.compression());
             }
         }
     }
@@ -127,7 +127,7 @@ async fn steps() {
     for bytes in &written {
         let md = datafusion::parquet::file::reader::SerializedFileReader::new(bytes.clone()).expect("step 3: a written file reads");
         for c in md.metadata().row_groups().iter().flat_map(|rg| rg.columns()) {
-            assert_eq!(c.compression(), datafusion::parquet::basic::Compression::LZ4_RAW, "step 3: a written file keeps its own codec");
+            assert!(matches!(c.compression(), datafusion::parquet::basic::Compression::ZSTD(_)), "step 3: a written file in our codec, not {:?}", c.compression());
         }
     }
 

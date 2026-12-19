@@ -455,15 +455,19 @@ pub fn plain(props: WriterProperties) -> datafusion::parquet::arrow::arrow_write
     datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions::new().with_properties(props).with_skip_arrow_metadata(true)
 }
 
-/// The codec data files are written with (`PONDRA_CODEC`). LZ4 by default: it decodes fastest,
-/// so scans are CPU-cheap (TPC-H runs 13-20% faster than on ZSTD, with files a third bigger).
-/// `zstd` where storage or bandwidth costs more than CPU; `snappy` or `none` also work.
+/// The codec data files are written with (`PONDRA_CODEC`). ZSTD at level 1 by default: every engine
+/// that reads our tables reads it (Trino and Athena don't read LZ4_RAW), its files are about a quarter
+/// smaller than LZ4's or Snappy's (TPC-H SF1: 247 MB against 337), and a read from a bucket, which
+/// waits on bytes, came out 9% faster than LZ4's. Decoding costs more CPU: from local files with the
+/// hot tier off, TPC-H ran 16% slower, and the hot tier keeps decoded columns, which no codec slows.
+/// `lz4` (LZ4_RAW) where CPU costs more than storage and other engines needn't read the files;
+/// `snappy` or `none` also work.
 pub fn codec() -> Compression {
     match crate::env::get("PONDRA_CODEC").unwrap_or_default().to_lowercase().as_str() {
-        "zstd" => Compression::ZSTD(ZstdLevel::try_new(1).expect("a valid level")),
+        "lz4" => Compression::LZ4_RAW,
         "snappy" => Compression::SNAPPY,
         "none" => Compression::UNCOMPRESSED,
-        _ => Compression::LZ4_RAW,
+        _ => Compression::ZSTD(ZstdLevel::try_new(1).expect("a valid level")),
     }
 }
 
