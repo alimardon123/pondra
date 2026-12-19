@@ -27,8 +27,8 @@ const USAGE: &str = "run('etl/orders.sql', day => DATE '2026-09-29'): the file, 
 pub async fn arguments(app: &App, args: &[FunctionArg], scope: &crate::rights::Scope) -> Result<(String, RecordBatch)> {
     let a = crate::text::args("run", args)?;
     let [file] = &a.given[..] else { bail!(USAGE) };
-    let mut select = vec![format!("CAST(({file}) AS VARCHAR) AS \"file to run\"")];
-    select.extend(a.named.iter().map(|(n, e)| format!("({e}) AS \"{}\"", n.replace('"', "\"\""))));
+    let mut select = vec![format!("CAST(({}) AS VARCHAR) AS \"file to run\"", crate::text::print(*file))];
+    select.extend(a.named.iter().map(|(n, e)| format!("({}) AS \"{}\"", crate::text::print(*e), n.replace('"', "\"\""))));
     let rows = app.query(&format!("SELECT {}", select.join(", ")), Some("0"), scope).await.context("run's arguments")?;
     let row = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
     let path = datafusion::arrow::compute::cast(row.column(0), &datafusion::arrow::datatypes::DataType::Utf8)?; // (VARCHAR is Utf8View)

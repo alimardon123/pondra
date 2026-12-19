@@ -176,7 +176,7 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     (fs.projection, fs.selection, fs.qualify, fs.named_window) = (out, having, qualify, s.named_window.clone());
     (finish.order_by, finish.limit_clause, finish.fetch) = (order_by, q.limit_clause.clone(), q.fetch.clone());
     let ordered = q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some();
-    let columns = parts.columns.iter().map(|(call, n, kind)| (call.to_string(), n.clone(), *kind)).collect();
+    let columns = parts.columns.iter().map(|(call, n, kind)| (crate::text::print(call), n.clone(), *kind)).collect();
     let parts = parts.columns.iter().any(|(_, _, kind)| [crate::fvar::MEAN_PARTS, crate::fvar::VAR_PARTS].contains(kind));
     Ok(Some(Split { partial: crate::text::print(&partial), ordered, parts, columns, finish }))
 }
@@ -248,8 +248,8 @@ struct Parts {
 impl Parts {
     /// The column for an aggregate call (one per distinct call), named by its kind.
     fn column(&mut self, call: ast::Expr, kind: &'static str) -> String {
-        let text = call.to_string();
-        if let Some((_, n, _)) = self.columns.iter().find(|(c, _, _)| c.to_string() == text) {
+        let text = crate::text::print(&call);
+        if let Some((_, n, _)) = self.columns.iter().find(|(c, _, _)| *c == call) { // (as written: two calls never one by their print)
             return n.clone();
         }
         let rows = text.eq_ignore_ascii_case("count(*)");

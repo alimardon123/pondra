@@ -358,7 +358,7 @@ fn window(s: &ast::Select, src: &TableMeta) -> Result<(String, String, String)> 
         }
         ControlFlow::<()>::Continue(())
     });
-    Ok((column, time, e.to_string()))
+    Ok((column, time, crate::text::print(&e)))
 }
 
 /// A view's bucket, planned once over its time column (per lake and expression).
@@ -559,7 +559,7 @@ pub fn written(v: &View) -> Option<(String, Vec<String>)> {
     let ast::GroupByExpr::Expressions(by, _) = &mut sel.group_by else { return None };
     let session = format!("SESSION({}, INTERVAL '{}')", crate::objects::ident(&s.time), time(s.gap_secs));
     by.push(Parser::new(&GenericDialect {}).try_with_sql(&session).ok()?.parse_expr().ok()?);
-    Some((format!("{}\nEMIT FINAL", stmts[0]), with_clauses(s.lateness_secs, s.idle_secs)))
+    Some((format!("{}\nEMIT FINAL", crate::text::sql(&stmts[0])), with_clauses(s.lateness_secs, s.idle_secs)))
 }
 
 /// The `WITH` clauses of an EMIT FINAL view's lateness and idle time, as SQL writes them (none when both are off).

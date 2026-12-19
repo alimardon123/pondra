@@ -1548,7 +1548,8 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             }
             _ => format!("{} AS {}", crate::text::print(&call), v.lateral_col_alias[0]),
         };
-        let mut inner = *Parser::new(&Spark).try_with_sql(&format!("SELECT {alias}.*, {made} FROM t"))?.parse_query()?;
+        // (read as `print` writes, a quote doubled and a backslash itself: Spark's own reading would take `\'` as a quote)
+        let mut inner = *Parser::new(&GenericDialect {}).try_with_sql(&format!("SELECT {alias}.*, {made} FROM t"))?.parse_query()?;
         if let SetExpr::Select(sel) = inner.body.as_mut() {
             sel.from[0].relation = rel.clone();
         }

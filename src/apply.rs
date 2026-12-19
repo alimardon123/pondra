@@ -1327,8 +1327,8 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
     if a.given.len() > 1 || a.named.iter().any(|(n, _)| !["env", "test", "prune", "commit"].contains(&n.as_str())) {
         bail!("{name}('files/sales', env => 'prod'{}): the project's folder in the workspace, then env (and test, prune) by name", if applying { ", test => true" } else { "" });
     }
-    let mut select = vec![format!("CAST(({}) AS VARCHAR) AS folder", a.given[0])];
-    select.extend(a.named.iter().map(|(n, e)| format!("({e}) AS {n}")));
+    let mut select = vec![format!("CAST(({}) AS VARCHAR) AS folder", crate::text::print(a.given[0]))];
+    select.extend(a.named.iter().map(|(n, e)| format!("({}) AS {n}", crate::text::print(*e))));
     let rows = app.query(&format!("SELECT {}", select.join(", ")), None, &who.scope).await?;
     let v = rows_json(&rows, 1)?.into_iter().next().unwrap_or_default();
     let folder = crate::lake_files::under_files(v["folder"].as_str().unwrap_or_default())?;

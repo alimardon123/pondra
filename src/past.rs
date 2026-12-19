@@ -437,7 +437,7 @@ fn read_at<'a>(lake: &'a Lake, shown: &'a str, sql: String, (at, expr, within): 
             }
         }
         inside.extend(crate::past_names::at_moment(&mut q, at, expr, within, &found)?);
-        Ok((q.to_string(), inside))
+        Ok((crate::text::print(&q), inside))
     })
 }
 

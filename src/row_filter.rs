@@ -40,10 +40,10 @@ pub fn check(ctx: &SessionContext, table: &str, schema: &Schema, text: &str) -> 
     }
     // (its type, planned over the table's columns as no one's reading: a condition, or NULL)
     let df = DFSchema::try_from(schema.clone())?;
-    let planned = ctx.parse_sql_expr(&filled_expr(e.clone(), None).to_string(), &df)?;
+    let planned = ctx.parse_sql_expr(&crate::text::print(&filled_expr(e.clone(), None)), &df)?;
     let t = planned.get_type(&df)?;
     ensure!(matches!(t, DataType::Boolean | DataType::Null), coded("42804", format!("a filter on rows is a condition: {text} is a {t}")));
-    Ok(e.to_string())
+    Ok(crate::text::print(&e))
 }
 
 /// Who reads, as a filter names them (`filled`): its name (`current_user`), and its roles, direct and inherited, sorted
@@ -59,7 +59,7 @@ pub struct Reader<'a> {
 pub fn filled(text: &str, reader: Option<&Reader>) -> String {
     match parsed(text) {
         Ok(e) if unknowable(&e, reader.is_some()) => "FALSE".into(),
-        Ok(e) => filled_expr(e, reader).to_string(),
+        Ok(e) => crate::text::print(&filled_expr(e, reader)),
         Err(_) => "FALSE".into(),
     }
 }
@@ -139,7 +139,7 @@ pub(crate) fn filters_ctx(ctx: &SessionContext) -> SessionContext {
 
 /// The filter `text` as a grant keeps it (`check` gives the same): its parse printed, so spacing, keyword case and the
 /// case of names unquoted never make two filters differ (`REVOKE … WHERE c` takes the grant whose filter is `c`'s).
-pub fn kept(text: &str) -> Result<String> { Ok(parsed(text)?.to_string()) }
+pub fn kept(text: &str) -> Result<String> { Ok(crate::text::print(&parsed(text)?)) }
 
 /// One condition, and nothing after it: names unquoted in lower case (as SQL reads them), and a minus before a minus
 /// printed as one (`parsed::signed`: `- -1`'s print, `--1`, reads back as a comment).

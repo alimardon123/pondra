@@ -145,10 +145,10 @@ fn create(c: ast::CreateIndex) -> Result<Change> {
         using,
         include: c.include.iter().map(crate::text::ident).collect(),
         predicate: c.predicate.as_ref().map(|p| match p {
-            ast::Expr::Nested(p) => p.to_string(), // (`WHERE (a IS NOT NULL)` as SHOW CREATE writes it)
-            p => p.to_string(),
+            ast::Expr::Nested(p) => crate::text::print(&**p), // (`WHERE (a IS NOT NULL)` as SHOW CREATE writes it)
+            p => crate::text::print(p),
         }),
-        with: c.with.iter().map(|w| w.to_string()).collect(),
+        with: c.with.iter().map(crate::text::print).collect(),
         if_not_exists: c.if_not_exists,
     })
 }
@@ -324,7 +324,7 @@ fn rewrite(text: &str, quoted: bool, to: &dyn Fn(&str) -> Result<String>) -> Res
     });
     match failed {
         Some(e) => Err(e),
-        None => Ok(e.to_string()),
+        None => Ok(crate::text::print(&e)),
     }
 }
 

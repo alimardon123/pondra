@@ -5,6 +5,7 @@
 use anyhow::{bail, Result};
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement};
 use std::ops::ControlFlow;
+use crate::text::print;
 
 /// The rules: a call's name, and its SQL for each number of arguments it takes, `$_1`, `$_2`, … standing for them
 /// (`expander::filled`). An OVER, a FILTER, an ORDER BY or IGNORE NULLS on the call goes on the SQL's own call.
@@ -314,7 +315,7 @@ fn aggregated(shown: &str, given: &[Expr]) -> Result<Expr> {
     anyhow::ensure!(given.len() == 3 || given.len() == 4, "{shown} takes an array, a start value, a merge ((acc, x) -> …) and a finish (acc -> …) if any");
     let (merge, body) = lambda_of(shown, &given[2])?;
     anyhow::ensure!(merge.len() == 2, "{shown}: its merge takes an accumulator and an element ((acc, x) -> …), not {} parameters", merge.len());
-    let fold = crate::expander::parse_expr(&format!("spark_fold({}, ({}, {}) -> ({body}), {})", given[0], merge[0], merge[1], given[1]))?;
+    let fold = crate::expander::parse_expr(&format!("spark_fold({}, ({}, {}) -> ({}), {})", print(&given[0]), merge[0], merge[1], print(&body), print(&given[1])))?;
     let answer = match given.get(3) {
         None => fold,
         Some(finish) => {
@@ -323,7 +324,7 @@ fn aggregated(shown: &str, given: &[Expr]) -> Result<Expr> {
             bound(&body, &[(params[0].clone(), fold)])
         }
     };
-    crate::expander::parse_expr(&format!("CASE WHEN {} IS NULL THEN NULL ELSE ({answer}) END", given[0]))
+    crate::expander::parse_expr(&format!("CASE WHEN {} IS NULL THEN NULL ELSE ({}) END", print(&given[0]), print(&answer)))
 }
 
 /// Spark's `array_sort(array, (left, right) -> …)`, as `spark_sort_by` (`sort_by.rs`): a stable merge sort of the array by the
@@ -332,7 +333,7 @@ fn aggregated(shown: &str, given: &[Expr]) -> Result<Expr> {
 fn sorted_by(shown: &str, given: &[Expr]) -> Result<Expr> {
     let (params, body) = lambda_of(shown, &given[1])?;
     anyhow::ensure!(params.len() == 2, "{shown}: its comparator takes two elements ((left, right) -> …), not {} parameters", params.len());
-    crate::expander::parse_expr(&format!("spark_sort_by({}, ({}, {}) -> ({body}))", given[0], params[0], params[1]))
+    crate::expander::parse_expr(&format!("spark_sort_by({}, ({}, {}) -> ({}))", print(&given[0]), params[0], params[1], print(&body)))
 }
 
 /// Spark's `percentile(col, array(p, …))`: one exact percentile of the column per p written in the array, as an array of them
@@ -353,7 +354,7 @@ fn percentiles(shown: &str, given: &[Expr]) -> Result<Option<Expr>> {
         })
         .collect::<Result<Vec<_>>>()?;
     anyhow::ensure!(!ps.is_empty(), "{shown}: its array of percentiles has none");
-    let each = ps.iter().map(|p| -> Result<String> { Ok(crate::expander::filled("spark_percentile_cont($_2) WITHIN GROUP (ORDER BY $_1)", &[given[0].clone(), p.clone()], crate::expander::grouped)?.to_string()) }).collect::<Result<Vec<_>>>()?;
+    let each = ps.iter().map(|p| -> Result<String> { Ok(print(&crate::expander::filled("spark_percentile_cont($_2) WITHIN GROUP (ORDER BY $_1)", &[given[0].clone(), p.clone()], crate::expander::grouped)?)) }).collect::<Result<Vec<_>>>()?;
     crate::expander::parse_expr(&format!("make_array({})", each.join(", "))).map(Some)
 }
 

@@ -92,7 +92,7 @@ Pages marked *(planned)* aren't written yet.
 
 | Page | Owns | Sources |
 |---|---|---|
-| `how-it-works.mdx` | the binary, the lake, nodes and the leader, the log, tiering, the catalog in the bucket, SPMD queries | AGENTS.md "The model in one page" |
+| `how-it-works.mdx` | the binary, the lake, nodes and the leader, the log, tiering, the catalog in the bucket, SPMD queries | `docs/agents/model.md` |
 | `lake-format.mdx` | what's in the folder, and who can read it | `docs/lake-format.md` |
 | `keyed-tables.mdx` | why and how keyed tables work: upserts, files as versions, compaction, merge tables, TTL | ADR-006, ADR-021 |
 | `freshness-and-guarantees.mdx` | exactly-once, acks (durable, replicated), what each reader sees when | ADR-009 |

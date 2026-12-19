@@ -9,7 +9,7 @@
 
   --form    server: one `pondra serve` over HTTP and the Kafka door; inprocess: a program's `pondra.connect(<folder>)`;
             memory: a program's `pondra.connect()`, a lake in memory; cluster: three `pondra serve` nodes on one lake,
-            each query spread over them; page: web/pkg's module (a page) in Node behind a port, its lake in memory
+            reads on followers; page: web/pkg's module (a page) in Node behind a port, its lake in memory
   --wheel   install into a fresh venv (python -m venv, then pip install the wheel); the step is timed
   --bin     (server, cluster) a binary already built: no install (the install step reports ms null)
   --lib     (inprocess, memory) the library (libpondra.so) already built: no install; the program runs with this
@@ -591,7 +591,7 @@ def caught_up(ask, rows, port):
 
 
 def cluster(a):
-    """The cluster form: three `pondra serve` nodes on one lake folder, each query spread over them. The leader is
+    """The cluster form: three `pondra serve` nodes on one lake folder, reads on followers. The leader is
     found first; writes go to the leader (a follower passes its own on), reads go to followers. Returns the steps and
     the headline, as the server's does."""
     import confluent_kafka as ck
@@ -659,7 +659,7 @@ def cluster(a):
             s.note = f"{groups} groups on {f2}; counts sum to {total}; sums equal the script's to the cent"
 
         with Step("a live view", a, steps) as s:
-            lag = check_live_view(on_f1, on_f2, a.rows)
+            lag = check_live_view(lambda text: sql(f1, text), on_f2, a.rows)  # (writes once: a retried INSERT could land twice)
             s.note = f"view and INSERT sent to {f1} (passed to {leader}); its row read on {f2} {lag} ms after the INSERT's answer"
 
         with Step("a dashboard", a, steps) as s:
@@ -903,7 +903,7 @@ def python_form(a):
     with open(errf, "w") as err:
         child = subprocess.Popen([python, os.path.abspath(__file__), "--child", a.form, "--t0", repr(a.t0),
                                   "--work", a.work, "--rows", str(a.rows)],
-                                 stdout=subprocess.PIPE, stderr=err, text=True, env=env)
+                                 stdout=subprocess.PIPE, stderr=err, text=True, env=env, cwd=a.work)
         result = None
         try:
             for line in child.stdout:  # (its step lines as they come; its RESULT line read, not printed)

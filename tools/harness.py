@@ -7890,6 +7890,41 @@ def procedures():
     # (typed only where the query runs here anyway: `spread=0`, or a lake of one node; spread, they are bound into its text)
     checks["$name and $1 bound typed (spread=0) and into the text (spread): the answer of their values written in"] = \
         q(bound_typed, path="/sql?spread=0", headers={"content-type": "application/json"}) == q(bound_typed, headers={"content-type": "application/json"}) == written
+    # A value with `''` or `\'` in it, bound or written, comes out as it went in through each statement written again as text
+    # (an upsert, UPDATE … FROM and DELETE … USING as a MERGE, sent on from a follower; a DECLARE PARAMETER given it; EXECUTE;
+    # a procedure's argument; RETURNING; COPY INTO … FROM (query) in ext.rs's unit test): sqlparser's own print kept those as they are, and the parse
+    # read another value, or the string's end and more SQL (12-18 audit H1-H4, M2).
+    odd = ["a''b", "x\\' OR true --"]
+    lit = lambda v: "'" + v.replace("'", "''") + "'"
+    bound = lambda text, port=A.port, **params: q(json.dumps({"sql": text, "params": params}), port=port, headers={"content-type": "application/json"})
+    q("CREATE TABLE qk (id BIGINT PRIMARY KEY, s VARCHAR)")
+    q("CREATE TABLE qs (id BIGINT, tag VARCHAR)")
+    q(f"INSERT INTO qs VALUES (1, {lit(odd[1])})")
+    for i, v in enumerate(odd):
+        bound("INSERT INTO qk (id, s) VALUES ($i, 'first') ON CONFLICT (id) DO UPDATE SET s = excluded.s", port=A.port + 2, i=i + 1)
+        bound("INSERT INTO qk (id, s) VALUES ($i, $s) ON CONFLICT (id) DO UPDATE SET s = excluded.s", port=A.port + 2, i=i + 1, s=v)
+    got = {"upsert": q("SELECT id, s FROM qk ORDER BY id")}
+    bound("UPDATE qk SET s = $s FROM qs WHERE qk.id = qs.id AND qs.tag = $t", port=A.port + 2, s="u" + odd[0], t=odd[1])
+    got["update from"] = q("SELECT id, s FROM qk ORDER BY id")
+    bound("DELETE FROM qk USING qs WHERE qk.id = qs.id AND qs.tag = $t", t=odd[1])
+    got["delete using"] = q("SELECT id, s FROM qk ORDER BY id")
+    got["parameter"] = [bound("BEGIN DECLARE PARAMETER $p VARCHAR; SELECT $p AS p; END", p=v) for v in odd]
+    session = {"x-pondra-session": "harness-quotes"}
+    q("PREPARE qp (VARCHAR) AS SELECT $1 AS p", headers=session)
+    got["execute"] = [q(f"EXECUTE qp({lit(v)})", headers=session) for v in odd]
+    q("CREATE PROCEDURE qput(n BIGINT, v VARCHAR) AS $$ INSERT INTO qk VALUES ($n, $v) $$")
+    q(f"CALL qput(10, {lit(odd[0])})")
+    q(f"CALL qput(11, {lit(odd[1])})")
+    got["called"] = q("SELECT id, s FROM qk WHERE id >= 10 ORDER BY id")  # (COPY INTO … FROM (query) reads files: ext.rs's unit test)
+    got["returning"] = q(f"INSERT INTO qk VALUES (13, 'r') RETURNING id, {lit(odd[0])} AS a, {lit(odd[1])} AS b")
+    kept = "a value with '' or \\' in it comes out as it went in: upsert, UPDATE … FROM, DELETE … USING (from a follower), DECLARE PARAMETER, EXECUTE, a procedure's argument, RETURNING"
+    checks[kept] = \
+        got["upsert"] == [{"id": 1, "s": odd[0]}, {"id": 2, "s": odd[1]}] and got["update from"] == [{"id": 1, "s": "u" + odd[0]}, {"id": 2, "s": odd[1]}] \
+        and got["delete using"] == [{"id": 2, "s": odd[1]}] and got["parameter"] == [[{"p": v}] for v in odd] and got["execute"] == [[{"p": v}] for v in odd] \
+        and got["called"] == [{"id": 10, "s": odd[0]}, {"id": 11, "s": odd[1]}] \
+        and got["returning"] == [{"id": 13, "a": odd[0], "b": odd[1]}]
+    if not checks[kept]:
+        print(json.dumps(got), file=sys.stderr)
     # Python procedures
     q("""CREATE PROCEDURE py_top(k BIGINT DEFAULT 3) LANGUAGE python AS $$
 print("running on", con.url)
@@ -20225,7 +20260,9 @@ def begin():
     second is refused with 40001; transfers between accounts from 8 clients at once (READ COMMITTED,
     the default: they wait for each other's rows), retried on 40001 or 40P01, keep the total; a view
     follows every commit; constraints and errors with their SQLSTATE on every door. `waits` checks the
-    locks themselves."""
+    locks themselves. On the Postgres wire, by hand: "a big answer read slowly is not idle", "a portal's later Execute read slowly is not
+    idle", "a suspended portal
+    left past the timeout ends the connection" and "idle past the timeout ends the connection with FATAL 25P03"."""
     import psycopg
     lake = new_lake()
     pga, pgb = A.port + 100, A.port + 101  # (the Postgres ports: inside the 9500–9699 range the shared machine allows)
@@ -21665,6 +21702,131 @@ def begin():
             unset[case] = (code, other.execute(f"SELECT count(*) FROM {t} WHERE c IS NULL").fetchone()[0])
     checks["a transaction's NULL refused at COMMIT (23502) once another session set NOT NULL since it wrote: an INSERT's, an append table's UPDATE, a keyed one's; nothing lands"] = \
         unset == {"insert": ("23502", 0), "update": ("23502", 0), "keyed": ("23502", 0)}
+    # The idle timeout counts only the time a session waits for its client (ADR-067 §10), on the wire as Postgres 16 has it
+    # (`/tmp/claude-0/wf/probe/idle_wire.py`): a big answer read slowly is not idle; a suspended portal left past the limit
+    # ends the connection; an idle session's next statement gets FATAL 25P03, then the socket closes.
+    import socket, struct
+    def fields(body):
+        """An ErrorResponse's fields: {code letter: text}."""
+        return {p[:1].decode(): p[1:].decode() for p in body.split(b"\0") if p}
+    class Wire:
+        """Postgres's wire by hand: the startup, then a message at a time, each read as the test wants it."""
+        def __init__(self, port, rcvbuf=None):
+            self.s = socket.socket()
+            if rcvbuf:
+                self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            self.s.settimeout(30)
+            self.s.connect(("127.0.0.1", port))
+            self.buf = b""
+            params = b"user\0u\0database\0lake\0\0"
+            self.s.sendall(struct.pack("!II", len(params) + 8, 196608) + params)
+            while True:
+                t, body = self.recv()
+                if t == "R" and struct.unpack("!I", body[:4])[0] == 3:
+                    self.send("p", b"\0")
+                if t == "E":
+                    raise RuntimeError(f"startup refused: {fields(body)}")
+                if t == "Z":
+                    break
+        def take(self, n, slow=False):
+            while len(self.buf) < n:
+                if slow:
+                    time.sleep(0.002)
+                d = self.s.recv(4096 if slow else 65536)
+                if not d:
+                    raise EOFError
+                self.buf += d
+            out, self.buf = self.buf[:n], self.buf[n:]
+            return out
+        def recv(self, slow=False):
+            head = self.take(5, slow)
+            return head[:1].decode(), self.take(struct.unpack("!I", head[1:5])[0] - 4, slow)
+        def send(self, t, body=b""):
+            self.s.sendall(t.encode() + struct.pack("!I", len(body) + 4) + body)
+        def until_z(self, slow_until=0.0):
+            """What the server sent up to its ReadyForQuery: the DataRow count, the last tag, the error's fields, whether a
+            portal was suspended, and whether the socket closed before a ReadyForQuery came."""
+            out = {"rows": 0, "tag": None, "err": None, "suspended": False, "closed": False}
+            try:
+                while True:
+                    t, body = self.recv(slow=time.time() < slow_until)
+                    if t == "D":
+                        out["rows"] += 1
+                    elif t == "C":
+                        out["tag"] = body.rstrip(b"\0").decode()
+                    elif t == "E":
+                        out["err"] = fields(body)
+                    elif t == "s":
+                        out["suspended"] = True
+                    elif t == "Z":
+                        return out
+            except (EOFError, OSError):
+                out["closed"] = True
+                return out
+        def query(self, sql, slow_until=0.0):
+            self.send("Q", sql.encode() + b"\0")
+            return self.until_z(slow_until)
+        def closed_after(self):
+            """Whether the socket closes once the server has said what it had to (a ReadyForQuery may come first)."""
+            try:
+                while True:
+                    t, _ = self.recv()
+                    if t != "Z":
+                        return False
+            except (EOFError, OSError):
+                return True
+    limit = "SET idle_in_transaction_session_timeout = '500ms'"
+    big = Wire(pga, rcvbuf=4096)
+    big.query(limit)
+    big.query("BEGIN")
+    big.send("Q", b"SELECT value AS g, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' AS pad FROM range(1, 400001)\0")
+    answer = big.until_z(slow_until=time.time() + 1.5)  # (read in 4 KB pieces for 1.5 s, the server blocked writing; then at once)
+    commit_big = big.query("COMMIT")
+    big.s.close()
+    rest = Wire(pga, rcvbuf=4096)  # (a portal read in parts, as a JDBC fetch size or a psycopg named cursor reads one)
+    rest.query(limit)
+    rest.query("BEGIN")
+    rest.send("P", b"\0SELECT value AS g, '" + b"x" * 55 + b"' AS pad FROM range(1, 400001)\0" + struct.pack("!H", 0))
+    rest.send("B", b"pr\0\0" + struct.pack("!HHH", 0, 0, 0))
+    rest.send("E", b"pr\0" + struct.pack("!I", 100))
+    rest.send("S")
+    rest_first = rest.until_z()
+    rest.send("E", b"pr\0" + struct.pack("!I", 0))  # (the rest: its rows come from the portal, no statement runs)
+    rest.send("S")
+    rest_rest = rest.until_z(slow_until=time.time() + 2)
+    commit_rest = rest.query("COMMIT")
+    rest.s.close()
+    portal = Wire(pga)
+    portal.query(limit)
+    portal.query("BEGIN")
+    portal.send("P", b"\0SELECT value AS g FROM range(1, 11)\0" + struct.pack("!H", 0))  # (the unnamed statement)
+    portal.send("B", b"p1\0\0" + struct.pack("!HHH", 0, 0, 0))  # (a named portal: pgwire's Sync drops the unnamed one)
+    portal.send("E", b"p1\0" + struct.pack("!I", 2))
+    portal.send("S")
+    first = portal.until_z()
+    time.sleep(1.5)
+    portal.send("E", b"p1\0" + struct.pack("!I", 2))
+    portal.send("S")
+    second = portal.until_z()
+    closed_portal = second["closed"] or portal.closed_after()
+    portal.s.close()
+    idle = Wire(pga)
+    idle.query(limit)
+    idle.query("BEGIN")
+    time.sleep(1.5)
+    reply = idle.query("SELECT 1")
+    closed_idle = reply["closed"] or idle.closed_after()
+    idle.s.close()
+    checks["a big answer read slowly is not idle: 400,000 rows read in 4 KB pieces for 1.5 s, then COMMIT answers C COMMIT (500 ms idle limit)"] = \
+        answer["rows"] == 400000 and answer["err"] is None and commit_big["tag"] == "COMMIT" and commit_big["err"] is None
+    checks["a portal's later Execute read slowly is not idle: 100 rows and PortalSuspended, then the other 399,900 read in 4 KB pieces for 2 s, then COMMIT answers C COMMIT (500 ms idle limit)"] = \
+        rest_first["rows"] == 100 and rest_first["suspended"] and rest_rest["rows"] == 399900 and rest_rest["err"] is None \
+        and commit_rest["tag"] == "COMMIT" and commit_rest["err"] is None
+    checks["a suspended portal left past the timeout ends the connection: two rows and PortalSuspended, then its next Execute gets FATAL 25P03 and no row, and the socket closes"] = \
+        first["rows"] == 2 and first["suspended"] and first["err"] is None and second["rows"] == 0 \
+        and (second["err"] or {}).get("S") == "FATAL" and (second["err"] or {}).get("C") == "25P03" and closed_portal
+    checks["idle past the timeout ends the connection with FATAL 25P03: the next statement gets ErrorResponse S = FATAL, C = 25P03 and no row, then the socket closes"] = \
+        reply["rows"] == 0 and (reply["err"] or {}).get("S") == "FATAL" and (reply["err"] or {}).get("C") == "25P03" and closed_idle
     a.kill(); b.kill()
     ok = all(checks.values())
     print(json.dumps({"begin": checks, "ok": ok, "info": {"transfers": done[0], "retried": retried[0], "errors": errors[:3], "codes": codes, "status": status, "refused": refused, "errs": errs, "many": many, "keyed": keyed, "unset": unset, "t10": info.get("t10"), "t11": info.get("t11")}}, indent=1, default=str))
@@ -22011,7 +22173,8 @@ def waits():
     READ's changed row, refused shapes, an ORM's read-then-write); a comment before a transaction word,
     over psql and HTTP; leases of 2 s with a session idle 5 s on a follower; the idle end at 2 s (a second
     writer gets the row at once over HTTP and the Postgres port, the idle session's next statements are
-    refused 25P03 until ROLLBACK, and its UPDATE never lands)."""
+    refused 25P03 until ROLLBACK, and its UPDATE never lands; on the Postgres port the 25P03 is FATAL and the connection
+    closes, as Postgres closes it, so there its next statement is the last one)."""
     import psycopg
     lake = new_lake()
     pga, pgb = A.port + 100, A.port + 101  # (the Postgres ports: inside the 9500–9699 range the shared machine allows)
@@ -22042,6 +22205,15 @@ def waits():
         th = threading.Thread(target=go)
         th.start()
         return th, out
+
+    def gone(c):
+        """Whether the server closed `c` (a FATAL error ends the connection): its next statement finds it lost. libpq
+        learns of it only then, as the server may send ReadyForQuery before it closes."""
+        try:
+            c.execute("SELECT 1")
+        except psycopg.OperationalError:
+            pass
+        return c.broken
 
     def failure(c, stmt):
         """The statement's SQLSTATE and its message, or ("ok", "") when it ran."""
@@ -22510,23 +22682,23 @@ def waits():
     waited_p = th_p.is_alive()
     th_p.join(30)
     waiter_p.execute("COMMIT")  # (its +1 commits: its transaction isn't idle)
-    refused_p = code(hold_p, "UPDATE held_k SET v = v + 100 WHERE id = 2")
-    hold_p.execute("ROLLBACK")
-    usable_p = hold_p.execute("SELECT v FROM held_k WHERE id = 2").fetchone()[0]
+    refused_p = code(hold_p, "UPDATE held_k SET v = v + 100 WHERE id = 2")  # (FATAL 25P03: the connection closes with it)
+    closed_p = gone(hold_p)
     v2 = sql(A.port + 4, "SELECT v FROM held_k WHERE id = 2")[0]["v"]
     info["idle_end"] = {"http_waiter": {"secs": got_h.get("secs"), "status": got_h.get("r", (None,))[0]},
                         "http_refused": refused_h[1], "http_refused_read": refused_read_h[1], "http_rollback": rolled_h[0],
                         "http_row": v1, "pg_waiter": {"secs": got_p.get("secs"), "code": got_p.get("r")},
-                        "pg_refused": refused_p, "pg_row": v2}
+                        "pg_refused": refused_p, "pg_closed": closed_p, "pg_row": v2}
     checks["an idle transaction (PONDRA_TXN_IDLE_SECS=2) over HTTP, holder on a follower: a second writer on the leader waits, then gets the row within 10 s, not at lock_timeout (20 s)"] = \
         http_hold[0] == 200 and waited_h and got_h.get("r", (None,))[0] == 200 and got_h.get("secs", 99) < 10
     checks["…and the holder's next statements are refused 25P03 until ROLLBACK, and its UPDATE never landed: the row has the second writer's +1 only"] = \
         refused_h[1] == "25P03" and refused_read_h[1] == "25P03" and rolled_h[0] == 200 and after_h[0] == 200 and v1 == 101
-    checks["…over the Postgres port, holder on the leader, waiter on the follower: the waiter gets the row within 10 s; the holder's next statement is refused 25P03; after ROLLBACK the connection is usable, and the row has the waiter's +1 only"] = \
-        p_hold == "ok" and waited_p and got_p.get("r") == "ok" and got_p.get("secs", 99) < 10 and refused_p == "25P03" and usable_p == 101 and v2 == 101
+    checks["…over the Postgres port, holder on the leader, waiter on the follower: the waiter gets the row within 10 s; the holder's next statement is refused 25P03 with FATAL, and the connection is closed (as Postgres closes it); the row has the waiter's +1 only"] = \
+        p_hold == "ok" and waited_p and got_p.get("r") == "ok" and got_p.get("secs", 99) < 10 and refused_p == "25P03" and closed_p and v2 == 101
     # A COMMIT after the idle end is refused, never a success (ADR-067 §10): the writes were dropped when the
     # transaction went idle, so "COMMIT" would tell the client they landed. Over HTTP (the holder on the follower)
-    # and the Postgres port (on the leader); a ROLLBACK after it still answers ROLLBACK, and the rows keep theirs.
+    # and the Postgres port (on the leader): over HTTP a ROLLBACK after it still answers ROLLBACK; on the port the
+    # COMMIT is FATAL 25P03 and the connection closes, so there is no ROLLBACK there. The rows keep theirs.
     rows34 = lambda: q("SELECT id, v FROM held_k WHERE id IN (3, 4) ORDER BY id", A.port + 4)
     before34 = rows34()
     commit_h = "idle-committer"
@@ -22539,14 +22711,14 @@ def waits():
     refused_commit_h = http(A.port + 5, "COMMIT", commit_h)
     rolled_commit_h = http(A.port + 5, "ROLLBACK", commit_h)
     refused_commit_p = failure(commit_p, "COMMIT")
-    rolled_commit_p = code(commit_p, "ROLLBACK")
+    closed_commit_p = gone(commit_p)
     info["idle_commit"] = {"http_commit": refused_commit_h[:2], "http_message": refused_commit_h[2], "http_rollback": rolled_commit_h[0],
-                           "pg_commit": refused_commit_p[0], "pg_message": refused_commit_p[1], "pg_rollback": rolled_commit_p}
-    checks["a COMMIT after the idle end is refused 25P03 and says nothing was committed, over HTTP and the Postgres port, never a success; ROLLBACK after it answers ROLLBACK; no row changed"] = \
+                           "pg_commit": refused_commit_p[0], "pg_message": refused_commit_p[1], "pg_closed": closed_commit_p}
+    checks["a COMMIT after the idle end is refused 25P03 and says nothing was committed, over HTTP and the Postgres port, never a success; over HTTP a ROLLBACK after it answers ROLLBACK; on the port the connection is closed; no row changed"] = \
         upd_h[0] == 200 and upd_p == "ok" and refused_commit_h[:2] == (400, "25P03") \
         and "ended after 2 s idle (PONDRA_TXN_IDLE_SECS) and rolled back: nothing was committed" in str(refused_commit_h[2]) \
         and refused_commit_p[0] == "25P03" and "nothing was committed" in refused_commit_p[1] \
-        and rolled_commit_h[0] == 200 and rolled_commit_p == "ok" and rows34() == before34
+        and rolled_commit_h[0] == 200 and closed_commit_p and rows34() == before34
     commit_p.close()
     hold_p.close(); waiter_p.close()
     ix.kill(); iy.kill()
