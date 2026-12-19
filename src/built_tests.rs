@@ -2252,4 +2252,21 @@ mod entries {
             assert!(first.starts_with("//!") && first.contains("register line"), "{name}: its first doc line says where its register line goes: {first}");
         }
     }
+
+    /// Every setting of this build but a test's says what it is, in `pondra.settings`: its topic, and an about of one line
+    /// (no newline, at most 300 chars). A set by Pondra is a starter's, or one `serve`, `sql` or `connect` sets.
+    #[test]
+    fn every_setting_says_what_it_is() {
+        let rows = list_rows(&registry(), "settings");
+        assert!(rows.len() > 150, "the build's settings are listed: {}", rows.len());
+        for row in rows.iter().filter(|x| x["who"] != "test") {
+            let name = row["name"].as_str().unwrap_or_default();
+            let about = row["about"].as_str().unwrap_or_default();
+            assert!(row["topic"].is_string(), "{name} has no topic");
+            assert!(!about.is_empty() && !about.contains('\n') && about.chars().count() <= 300, "{name} says {about:?}");
+            if row["topic"] == "set_by_pondra" {
+                assert!(row["who"] == "starter" || matches!(row["variable"].as_str(), Some("PONDRA_ACK" | "PONDRA_REPLICAS" | "PONDRA_LAUNCHER" | "PONDRA_TRIES")), "{name} is told as set by Pondra");
+            }
+        }
+    }
 }

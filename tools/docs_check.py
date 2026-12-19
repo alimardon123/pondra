@@ -5,6 +5,7 @@ against a fresh node, so the docs can't fall behind the code.
   python3 tools/docs_check.py                      # every page under site/src/content/docs
   python3 tools/docs_check.py site/src/content/docs/guides/views.mdx
   python3 tools/docs_check.py --links              # every link between pages lands on a page and a heading
+  python3 tools/docs_check.py --agents             # the agents' files: the paths they name, their line budgets, the CLAUDE.md beside each AGENTS.md, invariant numbers once
   python3 tools/docs_check.py --write-glossary     # docs/glossary.md and the site's glossary, written from GET /kinds
   python3 tools/docs_check.py --write-tables       # the tables written from the lists: statements.mdx's refusals, observability.mdx's metrics, the agent guide's (and its llms.txt, SKILL.md)
 
@@ -38,6 +39,8 @@ RUN = {"sql", "python", "py", "js", "javascript", "bash", "sh", "shell"}
 BLOCK_SECS = 300  # (the longest a Python block may run)
 FETCH_REFUSES = {1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080}  # (ports Node's fetch won't call)
 FENCE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([\w+-]*)\s*(.*)$")
+ROOT_AGENTS_LINES = 150  # (the root AGENTS.md's line budget: what every agent reads first)
+AREA_AGENTS_LINES = 250  # (each other AGENTS.md's line budget)
 
 # One Python per page: blocks come in on stdin as JSON lines, answers go out the same way.
 PY_RUNNER = r"""
@@ -402,6 +405,20 @@ GENERATED |= {
         lambda r: (r["source"], ", ".join(code_span(n) for n in r["names"].split("; "))),
     ),
 }
+# The reference page's settings tables, written from `pondra.settings` by each setting's topic (base/src/settings.rs's `Topic`),
+# by name; each section's prose stays hand-written.
+ENV_PAGE = os.path.join(DOCS, "reference", "environment.mdx")
+
+
+def settings_table(word, head=("Variable", "Default", "Meaning")):
+    """A settings table: the variables of topic `word`, with what each shows as its default and what it is."""
+    cells = (lambda r: (code_span(r["variable"]), default_cell(r["shown_default"]), prose(r["about"]))) if len(head) == 3 \
+        else (lambda r: (code_span(r["variable"]), prose(r["about"])))
+    return (ENV_PAGE, f"SELECT variable, shown_default, about FROM pondra.settings WHERE topic = '{word}' AND variable IS NOT NULL ORDER BY variable", head, cells)
+
+
+GENERATED |= {f"settings:{w}": settings_table(w) for w in ["access", "projects", "finding", "memory", "spread", "stopping", "housekeeping", "python", "ai", "sharing", "debugging"]}
+GENERATED["settings:set_by_pondra"] = settings_table("set_by_pondra", ("Variable", "Meaning"))
 SITE = "https://alimardon123.github.io"
 SKILL_HEAD = """---
 name: pondra
@@ -464,8 +481,19 @@ def code_span(text):
 
 
 def prose(text):
-    """`text` as plain words in a table's cell: what MDX or a table would read as its own (`|`, `{`, `<`) escaped."""
-    return text.replace("|", "\\|").replace("{", "\\{").replace("<", "&lt;")
+    """`text` as plain words in a table's cell: what MDX or a table would read as its own (`|`, `{`, `<`) escaped; a code
+    span's text (in backticks) is code, so only its `|` is escaped."""
+    return "".join(p.replace("|", "\\|") if p.startswith("`") else p.replace("|", "\\|").replace("{", "\\{").replace("<", "&lt;")
+                   for p in re.split(r"(`[^`]*`)", text))
+
+
+def default_cell(value):
+    """A setting's default in its table: none, a value as a code span, or a sentence (a space in it) as prose."""
+    if value == "none":
+        return "none"
+    if re.fullmatch(r"`[^`]*`", value):
+        value = value[1:-1]
+    return prose(value) if " " in value else code_span(value)
 
 
 def generated_table(rows, head, cells):
@@ -761,6 +789,87 @@ def links():
     return out
 
 
+AGENTS_SKIP = {".git", "target", "node_modules"}  # (folders the agents' files are never looked for in)
+AGENTS_SKIP_PATHS = {"site/node_modules"}
+AGENTS_POINTER = "@AGENTS.md\n"  # (a CLAUDE.md's whole content, beside an AGENTS.md)
+AGENT_PATH = re.compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+/?$")
+
+
+def agent_paths(text, top):
+    """The repo paths a file names: its backticked spans and the whitespace-separated words of its fenced
+    blocks, each cut of a trailing line number (`:N`, `:N-M`) and punctuation, that look like a path and
+    start at a top-level entry of the repo. Spans with `*`, `{`, `<`, `$` or `…` are not paths."""
+    def clean(w):
+        w = w.rstrip(",.;:)")
+        w = re.sub(r":\d+(-\d+)?$", "", w)
+        return w.rstrip(",.;:)")
+    found, fenced = {}, False
+    for line in text.split("\n"):
+        if FENCE.match(line):
+            fenced = not fenced
+            continue
+        words = line.split() if fenced else re.findall(r"`([^`\n]+)`", line)
+        for w in words:
+            if not fenced and any(c in w for c in "*{<$…"):
+                continue
+            w = clean(w)
+            if AGENT_PATH.match(w) and w.split("/")[0] in top:
+                found[w] = True
+    return list(found)
+
+
+def agents():
+    """Each agents' file as a report: ok when it names only repo paths that exist, fits its line budget
+    (the root AGENTS.md 150 lines, any other 250), has its CLAUDE.md beside it (`@AGENTS.md`), and has
+    each invariant number once. The files: every AGENTS.md and CLAUDE.md, and every .md under docs/agents/."""
+    tracked = subprocess.run(["git", "-C", ROOT, "ls-files"], capture_output=True, text=True, check=True).stdout
+    top = {p.split("/")[0] for p in tracked.split("\n") if p}
+    files = []
+    for d, dirs, fs in os.walk(ROOT):
+        dirs[:] = [x for x in dirs if x not in AGENTS_SKIP and os.path.relpath(os.path.join(d, x), ROOT) not in AGENTS_SKIP_PATHS]
+        files += [os.path.join(d, f) for f in fs if f in ("AGENTS.md", "CLAUDE.md")]
+    for d, _, fs in os.walk(os.path.join(ROOT, "docs", "agents")):
+        files += [os.path.join(d, f) for f in fs if f.endswith(".md")]
+    files = sorted(set(files))
+    inv_dir = os.path.join(ROOT, "docs", "agents", "invariants") + os.sep
+    errors = {f: [] for f in files}
+    seen = {}  # invariant number -> (file, line) of its first line
+    for f in files:
+        d, name = os.path.split(f)
+        text = open(f, encoding="utf-8").read()
+        errs = errors[f]
+        if name == "AGENTS.md":
+            side = os.path.join(d, "CLAUDE.md")
+            if not os.path.isfile(side):
+                errs.append("no CLAUDE.md beside it")
+            elif open(side, encoding="utf-8").read() != AGENTS_POINTER:
+                errs.append("the CLAUDE.md beside it isn't just `@AGENTS.md`")
+            budget = ROOT_AGENTS_LINES if d == ROOT else AREA_AGENTS_LINES
+            n = len(text.splitlines())
+            if n > budget:
+                errs.append(f"{n} lines, over its budget of {budget}")
+        elif name == "CLAUDE.md" and not os.path.isfile(os.path.join(d, "AGENTS.md")):
+            errs.append("no AGENTS.md beside it")
+        for p in agent_paths(text, top):
+            if not os.path.exists(os.path.join(ROOT, p)):
+                errs.append(f"names {p}, which isn't there")
+        if f.startswith(inv_dir) and name.endswith(".md"):
+            for i, line in enumerate(text.split("\n"), 1):
+                m = re.match(r"^(\d+)\. ", line)
+                if not m:
+                    continue
+                num = int(m.group(1))
+                if num in seen:
+                    other, k = seen[num]
+                    if other == f:
+                        errs.append(f"invariant {num} is also on line {k}")
+                    else:
+                        errs.append(f"invariant {num} is also in {os.path.relpath(other, ROOT)}")
+                else:
+                    seen[num] = (f, i)
+    return [{"page": f, "ran": 0, "ok": not errors[f], **({"error": "\n".join(errors[f])} if errors[f] else {})} for f in files]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("paths", nargs="*", help="pages or folders to check (default: every page of the site, and the glossary)")
@@ -770,6 +879,7 @@ def main():
     ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (statements.mdx's refusals, observability.mdx's metrics, the agent guide's, with its llms.txt and SKILL.md), and stop")
     ap.add_argument("--coverage", action="store_true", help="only check that the references name everything (also run with every page)")
     ap.add_argument("--links", action="store_true", help="only check that every link between pages lands on a page and a heading (also run with every page)")
+    ap.add_argument("--agents", action="store_true", help="only check the agents' files: the paths they name, their line budgets, the CLAUDE.md beside each AGENTS.md, invariant numbers once (also run with every page)")
     a = ap.parse_args()
     for name in PORTS:
         PORTS[name] = DOC_PORTS[name] + a.offset
@@ -789,7 +899,7 @@ def main():
             if path == AGENT_PAGE:
                 write_agent_files(text)
         sys.exit(0)
-    everything = not a.paths and not a.coverage and not a.links
+    everything = not a.paths and not a.coverage and not a.links and not a.agents
     if everything:
         a.paths = [os.path.join(ROOT, "site", "src", "content", "docs")]
     pages = []
@@ -836,6 +946,11 @@ def main():
             results.append(r)
             if not r["ok"]:
                 print(f"FAIL {os.path.relpath(r['page'], ROOT)} (links)\n     {r['error']}\n", flush=True)
+    if everything or a.agents:
+        for r in agents():
+            results.append(r)
+            if not r["ok"]:
+                print(f"FAIL {os.path.relpath(r['page'], ROOT)} (agents)\n     {r['error']}\n", flush=True)
     bad = [r for r in results if not r["ok"]]
     print(json.dumps({"pages": len(results), "examples": sum(r.get("ran", 0) for r in results), "failed": [os.path.relpath(r["page"], ROOT) for r in bad], "ok": not bad}))
     sys.exit(1 if bad else 0)

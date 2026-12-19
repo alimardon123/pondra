@@ -21,7 +21,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, ExactNumberInfo, Expr, UnaryOperator, Value};
 use futures::{stream, Sink, SinkExt};
 use pgwire::api::auth::{DefaultServerParameterProvider, StartupHandler};
-use pgwire::api::portal::{Format, Portal};
+use pgwire::api::portal::{Format, Portal, PortalExecutionState};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::copy::CopyHandler;
 use pgwire::api::results::{CopyCsvOptions, CopyEncoder, CopyResponse, CopyTextOptions, DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
@@ -525,10 +525,12 @@ fn said(e: &PgWireError) -> String {
 }
 
 /// An error as a client reads it: the SQLSTATE and words every door gives, a routine's code quoted in them only for a
-/// caller who may see code (`shows_code`: the connection's sign-in's, `Backend::err`).
+/// caller who may see code (`shows_code`: the connection's sign-in's, `Backend::err`). A transaction the idle timeout ended
+/// (25P03) is FATAL, so the connection closes with it, as Postgres closes one (pgwire closes after a FATAL error).
 fn worded(e: anyhow::Error, shows_code: bool) -> PgWireError {
     let (_, code, words) = crate::codes::answer(&e, shows_code);
-    PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), code.into(), words)))
+    let severity = if code == "25P03" { "FATAL" } else { "ERROR" };
+    PgWireError::UserError(Box::new(ErrorInfo::new(severity.into(), code.into(), words)))
 }
 
 /// A COPY's error, with the rows it wrote before it as its detail: each 32 MB of its data is committed as it comes (`load`), so
@@ -1020,7 +1022,7 @@ impl Backend {
         let (copy, n, kept) = begun.inspect_err(|e| held.end(Some(said(e))))?;
         let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `on_query`, `on_execute`)
         let left = held.left();
-        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, kept, kept_bytes: 0 });
+        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, _talking: crate::txn::talking(self.named()), kept, kept_bytes: 0 });
         if let Some(left) = left {
             self.app.lake.node.tasks.spawn_as(crate::auth::Door, stop_copy_at(self.me.clone(), left)); // (its timeout, while its client is quiet)
         }
@@ -1840,7 +1842,8 @@ struct Pending {
     ended: bool,
     held: crate::audit::Held,       // (the statement, written as it ends: when it is dropped, with the connection too)
     _busy: crate::node_state::Busy, // (the drain waits for it)
-    kept: Option<String>,           // (the open transaction that keeps its rows: `txn::copy_kept`)
+    _talking: crate::txn::Talking,  // (a COPY in progress is no idle transaction)
+    kept: Option<String>,          // (the open transaction that keeps its rows: `txn::copy_kept`)
     kept_bytes: usize,              // (… and how much of them it keeps: `txn::copied`)
 }
 
@@ -2235,6 +2238,7 @@ impl SimpleQueryHandler for Backend {
     {
         // (pgwire writes the answer's rows inside this call, so the drain counts the call until they are written)
         let _busy = self.app.lake.node.drain.busy();
+        let _talking = crate::txn::talking(self.named()); // (nor is the session idle in its transaction while this message is answered: rows a slow client takes slowly included)
         self.in_turn.lock().unwrap().clear(); // (a query that failed before it set its own: none of its tags)
         let out = self._on_query(&mut Corked::writing(client).retag(&self.in_turn), query).await;
         self.forgotten(client.portal_store());
@@ -2375,6 +2379,18 @@ impl ExtendedQueryHandler for Backend {
     {
         // (pgwire writes the rows this Execute sends inside this call, so the drain counts the call until they are written)
         let _busy = self.app.lake.node.drain.busy();
+        let _talking = crate::txn::talking(self.named()); // (nor is the session idle in its transaction while this message is answered: rows a slow client takes slowly included)
+        // (a suspended portal's next Execute never reaches a statement, so its transaction's idle end is asked here: the portal
+        // goes on only as Postgres has it, and a fresh one (`Initial`) keeps the statement path's words)
+        let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+        if let Some(portal) = client.portal_store().get_portal(name).and_then(|e| e.value().cloned()) {
+            let state = portal.state();
+            if !matches!(*state.lock().await, PortalExecutionState::Initial) {
+                if let Some(e) = crate::txn::ended_while_idle(&self.named()) {
+                    return Err(self.err()(e));
+                }
+            }
+        }
         let out = self._on_execute(&mut Corked::new(client), message).await;
         // (what a statement said after its rows, once a portal read a few at a time has sent its last, `do_query`; one whose
         // portal went before its end, its rows' stream with it, is let go)
