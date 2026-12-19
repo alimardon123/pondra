@@ -1,6 +1,6 @@
 //! The hashes that are the same on every build and machine, which kept data (sketches) depends on: `bytes_hash` over bytes
-//! (up to 16 of them by the wyhash-style `words` step, longer ones by `xxh64`), `mix` over one word, and every Arrow
-//! value's hash (`value_hashes`), one rule per type. A sketch written to disk is
+//! (up to 12 of them in Arrow's view form by `view_form`, longer ones by `xxh64`), `int_hash` over integers (two folded
+//! multiplies), `mix` over one word, and every Arrow value's hash (`value_hashes`), one rule per type. A sketch written to disk is
 //! merged by a later build, so a rule here is never changed for a type already taken: a change needs a new sketch
 //! format byte, not an edit. `text::fnv` stays in text.rs (names and fingerprints, one byte at a time, used across
 //! crates); this module is for values.
@@ -41,8 +41,8 @@ const K0: u64 = 0xa076_1d64_78bd_642f;
 const K1: u64 = 0xe703_7ed1_a0b4_28db;
 const K2: u64 = 0x8ebc_6af0_9c88_c6e3;
 
-/// Up to 16 bytes, as two little-endian words zero-padded, and a third word (the length, or a tag): wyhash's
-/// short-input step (one wide multiply kept with its inputs, so no word is lost to a zero product; then one fold).
+/// A decimal's mantissa (two little-endian words, zero-padded) and its scale's tag: wyhash's short-input step (one wide
+/// multiply kept with its inputs, so no word is lost to a zero product; then one fold).
 #[inline]
 fn words(w0: u64, w1: u64, n: u64) -> u64 {
     let (a, b) = (w0 ^ K1, w1 ^ K2);
@@ -50,22 +50,32 @@ fn words(w0: u64, w1: u64, n: u64) -> u64 {
     fold(a ^ (p as u64) ^ K0 ^ n, b ^ ((p >> 64) as u64) ^ K1)
 }
 
-/// Bytes' hash: up to 16 of them by `words` (zero-padded words and the length), longer ones by `xxh64`.
+/// Up to 12 bytes in Arrow's view form: the length (u32, little-endian), then the bytes, zero-padded to 16, read as
+/// two little-endian words. An inline Utf8View/BinaryView value already is this form, so it hashes from its view as
+/// it is. One wide multiply, each word folded back in (so a zero product loses neither), then one fold.
+#[inline]
+fn view_form(lo: u64, hi: u64) -> u64 {
+    let p = u128::from(lo ^ K0) * u128::from(hi ^ K1);
+    fold((p as u64) ^ hi, ((p >> 64) as u64) ^ lo ^ K2)
+}
+
+/// Bytes' hash: up to 12 of them in their view form (`view_form`), longer ones by `xxh64`.
 #[inline]
 pub fn bytes_hash(b: &[u8]) -> u64 {
-    if b.len() <= 16 {
+    if b.len() <= 12 {
         let mut buf = [0u8; 16];
-        buf[..b.len()].copy_from_slice(b);
-        words(u64::from_le_bytes(buf[..8].try_into().expect("8 bytes")), u64::from_le_bytes(buf[8..].try_into().expect("8 bytes")), b.len() as u64)
+        buf[..4].copy_from_slice(&(b.len() as u32).to_le_bytes());
+        buf[4..4 + b.len()].copy_from_slice(b);
+        view_form(u64::from_le_bytes(buf[..8].try_into().expect("8 bytes")), u64::from_le_bytes(buf[8..].try_into().expect("8 bytes")))
     } else {
         xxh64(b)
     }
 }
 
-/// An integer's hash, at every width: its value as 64 bits.
+/// An integer's hash, at every width: its value as 64 bits, by two folded multiplies.
 #[inline]
 pub fn int_hash(v: i64) -> u64 {
-    mix(v as u64)
+    fold(fold(v as u64 ^ K0, K1), K2)
 }
 
 /// A boolean's hash.
@@ -353,13 +363,13 @@ fn view_hashes<T: ByteViewType>(a: &GenericByteViewArray<T>, out: &mut Vec<u64>)
     for (i, &view) in a.views().iter().enumerate() {
         let len = view as u32; // the low 32 bits of a view are its length
         out.push(if len <= 12 {
-            // inline: the bytes follow the length in the view (masked: the padding is not trusted)
-            let data = (view >> 32) & ((1u128 << (len * 8)) - 1);
-            words(data as u64, (data >> 64) as u64, u64::from(len))
+            // inline: the view's two words as they are. arrow-rs refuses a view whose inline padding is not zero
+            // (arrow-data 59.3 byte_view.rs), so there is no padding to mask.
+            view_form(view as u64, (view >> 64) as u64)
         } else if a.is_null(i) {
             NULL_HASH // a null's view may point nowhere
         } else {
-            bytes_hash(a.value(i).as_ref()) // 13..=16 bytes also go through `words`, the same answer
+            bytes_hash(a.value(i).as_ref()) // 13 bytes and up: xxh64
         });
     }
 }
@@ -603,14 +613,14 @@ mod tests {
     #[test]
     fn hashes_never_change() {
         let cases: Vec<(&str, ArrayRef, u64)> = vec![
-            ("bigint 1", Arc::new(Int64Array::from(vec![1])), 0x910A_2DEC_8902_5CC1),
+            ("bigint 1", Arc::new(Int64Array::from(vec![1])), 0xD153_941F_83D0_CC19),
             ("double 1.5", Arc::new(Float64Array::from(vec![1.5])), 0xD6DA_B18E_1392_608A),
             ("nan", Arc::new(Float64Array::from(vec![f64::NAN])), 0xC729_71D8_2E15_BB46),
-            ("utf8 abc", Arc::new(StringArray::from(vec!["abc"])), 0x09E3_44EB_83D5_77D6),
-            ("utf8 empty", Arc::new(StringArray::from(vec![""])), 0xF6F2_6AD4_286A_BA95),
-            ("utf8 12 bytes", Arc::new(StringArray::from(vec!["abcdefghijkl"])), 0x1304_13DA_300C_5C58),
-            ("utf8 13 bytes", Arc::new(StringArray::from(vec!["abcdefghijklm"])), 0x1B14_AE0D_BBE6_000A),
-            ("utf8 16 bytes", Arc::new(StringArray::from(vec!["abcdefghijklmnop"])), 0xB849_B3BB_E849_2C1C),
+            ("utf8 abc", Arc::new(StringArray::from(vec!["abc"])), 0x08B9_9C97_346B_18BA),
+            ("utf8 empty", Arc::new(StringArray::from(vec![""])), 0xB828_CF1B_C14A_03FA),
+            ("utf8 12 bytes", Arc::new(StringArray::from(vec!["abcdefghijkl"])), 0xB344_D470_05F6_7CC9),
+            ("utf8 13 bytes", Arc::new(StringArray::from(vec!["abcdefghijklm"])), 0x934A_DBC0_EBC5_1325),
+            ("utf8 16 bytes", Arc::new(StringArray::from(vec!["abcdefghijklmnop"])), 0x71CE_8137_CA2D_D53D),
             ("utf8 17 bytes", Arc::new(StringArray::from(vec!["abcdefghijklmnopq"])), 0x8FEF_F49D_8F62_F402),
             ("timestamp us", Arc::new(TimestampMicrosecondArray::from(vec![1_700_000_000_123_456i64])), 0x6750_1BDB_17A3_23BD),
             ("date32", Arc::new(Date32Array::from(vec![19_675])), 0x2366_A339_33A8_00EB),
@@ -621,15 +631,15 @@ mod tests {
             ("struct {1, NULL}", Arc::new(StructArray::from(vec![
                 (field("a", DataType::Int32), Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef),
                 (field("b", DataType::Int32), Arc::new(Int32Array::from(vec![None::<i32>])) as ArrayRef),
-            ])), 0x282B_7BFC_4FA9_6E95),
-            ("list [1, NULL]", Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), None])])), 0xE3FA_5EE5_794B_4172),
-            ("dictionary a,b", Arc::new(DictionaryArray::<Int32Type>::from_iter(vec!["a", "b"])), 0x4166_2DAB_1B8F_B323),
+            ])), 0x5068_0C91_6B6B_E198),
+            ("list [1, NULL]", Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1), None])])), 0x881C_6EDB_DA7E_E87A),
+            ("dictionary a,b", Arc::new(DictionaryArray::<Int32Type>::from_iter(vec!["a", "b"])), 0x7664_D339_EB18_8C6D),
             ("union", Arc::new(UnionArray::try_new(
                 UnionFields::try_new(vec![0i8], vec![Field::new("i", DataType::Int32, true)]).expect("fields"),
                 vec![0i8].into(),
                 None,
                 vec![Arc::new(Int32Array::from(vec![7])) as ArrayRef],
-            ).expect("union")), 0x5085_8203_873E_D679),
+            ).expect("union")), 0x9CD2_1FB9_4722_0BD4),
         ];
         let bad: Vec<String> = cases
             .iter()

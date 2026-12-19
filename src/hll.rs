@@ -72,7 +72,7 @@ struct Small {
 
 /// The index of `h`'s slot, and whether it holds `h`; else the empty slot `h` goes to. `slots` is never empty, has a
 /// power-of-two length, and is never full.
-#[inline]
+#[inline(always)]
 fn find(slots: &[u64], h: u64) -> (usize, bool) {
     let n = slots.len();
     let mut i = (h >> (64 - n.trailing_zeros())) as usize;
@@ -125,7 +125,7 @@ impl Default for GroupHll {
 
 impl GroupHll {
     /// Adds one hash; returns the change in heap bytes (for `Hlls`'s accounting).
-    #[inline]
+    #[inline(always)]
     fn add_hash(&mut self, hash: u64) -> isize {
         match self {
             GroupHll::Dense(regs) => {
@@ -418,22 +418,23 @@ fn valid_at(valid: &Option<NullBuffer>, row: usize) -> bool {
     valid.as_ref().is_none_or(|n| n.is_valid(row))
 }
 
-/// Calls `f` for each counted row: every row of `len`, or only the valid ones when there are nulls to skip.
-#[inline]
-fn each_counted(len: usize, valid: Option<&NullBuffer>, mut f: impl FnMut(usize) -> Result<()>) -> Result<()> {
-    match valid {
-        None => {
-            for row in 0..len {
-                f(row)?;
-            }
+/// Runs `$body` for each counted row: every row below `$len`, or only the valid ones when `$valid` (an
+/// `Option<&NullBuffer>`) has nulls. A macro, not a closure: a closure called per row was not inlined in the
+/// release build, so each row paid a call.
+macro_rules! for_counted {
+    ($len:expr, $valid:expr, $row:ident => $body:block) => {
+        match $valid {
+            None => for $row in 0..$len $body,
+            Some(n) => for $row in n.valid_indices() $body,
         }
-        Some(n) => {
-            for row in n.valid_indices() {
-                f(row)?;
-            }
-        }
-    }
-    Ok(())
+    };
+}
+
+/// Where a batch's rows go: all to group 0 (an accumulator), or each to its group.
+#[derive(Clone, Copy)]
+enum To<'a> {
+    One,
+    Groups(&'a [usize]),
 }
 
 /// A state column, whichever of the three BINARY types it is (DataFusion reads Parquet BINARY as BinaryView).
@@ -491,8 +492,8 @@ impl Hlls {
         self.allocated = (self.allocated as isize).saturating_add(delta).max(0) as usize;
     }
 
-    /// Adds the counted rows of `values[0]`, each into the group `group_of` gives its row.
-    fn update(&mut self, values: &[ArrayRef], group_of: impl Fn(usize) -> usize, filter: Option<&BooleanArray>, total: usize) -> Result<()> {
+    /// Adds the counted rows of `values[0]`, each into the group `to` gives its row.
+    fn update(&mut self, values: &[ArrayRef], to: To, filter: Option<&BooleanArray>, total: usize) -> Result<()> {
         self.ensure(total);
         let array = values[0].as_ref();
         let filter_nulls = filter.map(filter_to_nulls);
@@ -502,21 +503,37 @@ impl Hlls {
         match self.adds {
             Adds::Values => {
                 value_hashes(array, &mut self.hashes)?;
-                let (groups, hashes) = (&mut self.groups, &self.hashes);
-                each_counted(array.len(), valid.as_ref(), |row| {
-                    delta += groups[group_of(row)].add_hash(hashes[row]);
-                    Ok(())
-                })?;
+                let hashes = &self.hashes;
+                match to {
+                    To::One => {
+                        let g = &mut self.groups[0];
+                        for_counted!(array.len(), valid.as_ref(), row => {
+                            match g {
+                                GroupHll::Dense(regs) => add_hashed(regs, hashes[row]),
+                                _ => delta += g.add_hash(hashes[row]),
+                            }
+                        });
+                    }
+                    To::Groups(gi) => {
+                        let groups = &mut self.groups;
+                        for_counted!(array.len(), valid.as_ref(), row => {
+                            delta += groups[gi[row]].add_hash(hashes[row]);
+                        });
+                    }
+                }
             }
             Adds::States => {
                 let states = Bytes::of(array)?;
                 let groups = &mut self.groups;
-                each_counted(array.len(), valid.as_ref(), |row| {
+                for_counted!(array.len(), valid.as_ref(), row => {
                     if let Some(state) = states.get(row) {
-                        delta += groups[group_of(row)].merge_state(state)?;
+                        let g = match to {
+                            To::One => 0,
+                            To::Groups(gi) => gi[row],
+                        };
+                        delta += groups[g].merge_state(state)?;
                     }
-                    Ok(())
-                })?;
+                });
             }
         }
         self.apply(delta);
@@ -581,7 +598,7 @@ impl One {
         let values = a.as_primitive::<T>().values();
         let nulls = a.logical_nulls();
         let mut delta = 0;
-        each_counted(a.len(), nulls.as_ref(), |row| {
+        for_counted!(a.len(), nulls.as_ref(), row => {
             let w: i64 = values[row].into();
             let idx = w as u16 as usize; // injective over each of these four types
             let bit = 1u64 << (idx % 64);
@@ -589,8 +606,7 @@ impl One {
                 seen[idx / 64] |= bit;
                 delta += hlls.groups[0].add_hash(int_hash(w));
             }
-            Ok(())
-        })?;
+        });
         hlls.apply(delta);
         Ok(())
     }
@@ -626,7 +642,7 @@ impl Accumulator for One {
                 _ => {}
             }
         }
-        self.hlls.update(values, |_| 0, None, 1)
+        self.hlls.update(values, To::One, None, 1)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -660,7 +676,7 @@ fn encoded(g: &GroupHll) -> Vec<u8> {
 
 impl GroupsAccumulator for Hlls {
     fn update_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], opt_filter: Option<&BooleanArray>, total_num_groups: usize) -> Result<()> {
-        self.update(values, |r| group_indices[r], opt_filter, total_num_groups)
+        self.update(values, To::Groups(group_indices), opt_filter, total_num_groups)
     }
 
     fn merge_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], total_num_groups: usize) -> Result<()> {
@@ -1159,10 +1175,10 @@ mod tests {
     async fn pinned_sketch_bytes() {
         let ctx = ctx();
         let small = bytes(&ctx, "SELECT hll_accumulate(v) FROM (SELECT unnest(generate_series(1, 3)) AS v)").await;
-        assert_eq!(xxh64(&small), 0x6956_0655_3e32_a758);
+        assert_eq!(xxh64(&small), 0x1B6C_37CA_27B4_BCC4);
         let big = bytes(&ctx, "SELECT hll_accumulate(v) FROM (SELECT unnest(generate_series(1, 300)) AS v)").await;
         assert_eq!(big.len(), 1 + NUM_REGISTERS);
-        assert_eq!(xxh64(&big), 0xbc10_18df_5a03_7250);
+        assert_eq!(xxh64(&big), 0xFA31_B2A9_DCFF_4447);
     }
 
     /// `hll_estimate(hll_combine(s))` has approx_distinct's field: not nullable.
