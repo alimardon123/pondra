@@ -634,11 +634,11 @@ pub fn positions(list: &str) -> String { numbered(&format!("cardinality({list})"
 /// The positions 1 to `len` (an expression of a count), one a row, zipped beside the lists' own unnests.
 fn numbered(len: &str) -> String { format!("unnest(generate_series(1, CAST({len} AS BIGINT)))") }
 
-/// The derived table a FROM item becomes, when it's one of the set functions: a LATERAL one when it reads a column, one of
-/// its own under `WITH ORDINALITY` (which numbers each row's position in the call's list), and one of its own for
-/// `unnest` of several lists (`unnest(a, b) AS u(x, y)`), which Postgres zips: a row for each position of the longest list,
-/// a shorter one's NULL past its end. A call this doesn't take is refused by name under `WITH ORDINALITY` (DataFusion
-/// would drop the flag); otherwise `None`, DataFusion's.
+/// The derived table a FROM item becomes, when it's one of the set functions: a LATERAL one when it reads a column, and
+/// one of its own under `WITH ORDINALITY` (which numbers each row's position in the call's list), `unnest` of several lists
+/// too (`unnest(a, b) WITH ORDINALITY AS u(x, y, n)`), zipped as Postgres zips them: a row for each position of the
+/// longest list, a shorter one's NULL past its end. A call this doesn't take is refused by name under `WITH ORDINALITY`
+/// (DataFusion would drop the flag); otherwise `None`, DataFusion's.
 fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     let Some(call) = call_of(f) else { return Ok(None) };
     let lower = call.name.value.to_lowercase();
@@ -649,7 +649,8 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
         _ => vec![],
     };
     let reads = call.args.iter().any(reads_column);
-    if lists.is_empty() || !(call.ordinality || reads || lists.len() > 1) {
+    // (unnest of several lists, without WITH ORDINALITY, is DataFusion's own UNNEST: it zips them, a column's too)
+    if lists.is_empty() || !(call.ordinality || (reads && lists.len() == 1)) {
         if call.ordinality {
             return Err(crate::codes::coded("0A000", format!("WITH ORDINALITY over {}(…) is not supported yet: write the function's rows in a subquery, and number them with ROW_NUMBER() OVER ()", call.name)));
         }
@@ -954,16 +955,15 @@ mod tests {
         }
     }
 
-    /// `unnest` of several lists zips them, as Postgres does: a row for each position of the longest, a shorter one's
-    /// NULL past its end, numbered under `WITH ORDINALITY`, over a column too; with no alias's columns, named apart.
+    /// `unnest` of several lists `WITH ORDINALITY` zips them, as Postgres does: a row for each position of the longest, a
+    /// shorter one's NULL past its end, each numbered, over a column too; with no alias's columns, named apart.
     #[tokio::test]
-    async fn unnest_of_several_lists_zips_them() {
+    async fn unnest_of_several_lists_with_ordinality_zips_them() {
         let ctx = session().await.expect("a session");
         for (sql, want) in [
             ("SELECT u.x, u.y, u.o FROM unnest(make_array(1, 2, 3), make_array('a', 'b')) WITH ORDINALITY AS u(x, y, o)", &["1,a,1", "2,b,2", "3,,3"][..]),
-            ("SELECT x, y FROM unnest(make_array(1, 2), make_array('a', 'b')) AS u(x, y)", &["1,a", "2,b"]),
             ("SELECT t.id, u.x, u.y, u.o FROM t, unnest(t.xs, make_array(t.n)) WITH ORDINALITY AS u(x, y, o)", &["1,1,2,1", "1,2,,2", "1,3,,3", "2,,1,1", "3,,3,1"]),
-            ("SELECT u.unnest, u.unnest_2 FROM unnest(make_array(7), make_array(8, 9)) AS u", &[",9", "7,8"]),
+            ("SELECT u.unnest, u.unnest_2, u.ordinality FROM unnest(make_array(7), make_array(8, 9)) WITH ORDINALITY AS u", &[",9,2", "7,8,1"]),
         ] {
             assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
         }
