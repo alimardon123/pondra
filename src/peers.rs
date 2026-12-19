@@ -272,12 +272,20 @@ struct FilterParams {
 
 /// A share of the leader's data work: a tiering job's (tiering, merging, compaction) files written, or a view's run
 /// (`views::taken`) and what it appended.
-async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(job): Json<crate::tier::Job>) -> Result<Json<crate::tier::Done>, E> {
+/// A view's run is answered framed when its caller takes it (`tier::hand`, `tier::framed`), else in JSON.
+async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, Json(job): Json<crate::tier::Job>) -> Result<Response, E> {
     let who = signed_of(who);
-    Ok(Json(match job.into_view() {
-        Ok(run) => crate::tier::Done::Ran(crate::views::taken(&app, run).await?), // (a view's run the leader hands here)
-        Err(job) => crate::tier::Done::Files(crate::tier::run_job(&app.lake, job, &who.scope).await?),
-    }))
+    Ok(match job.into_view() {
+        Ok(run) => {
+            let ran = crate::views::taken(&app, run).await?; // (a view's run the leader hands here)
+            let framed = crate::request_body::CONTENT_TYPE;
+            match headers.get(axum::http::header::ACCEPT).is_some_and(|a| a.as_bytes() == framed.as_bytes()) {
+                true => ([(axum::http::header::CONTENT_TYPE, framed)], crate::tier::framed(ran)?).into_response(),
+                false => Json(crate::tier::Done::Ran(ran)).into_response(),
+            }
+        }
+        Err(job) => Json(crate::tier::Done::Files(crate::tier::run_job(&app.lake, job, &who.scope).await?)).into_response(),
+    })
 }
 
 /// The commit stream (see `Frame`): who leads, then the recent frames, then every new one. A follower's are the leader's

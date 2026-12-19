@@ -15249,6 +15249,10 @@ def measure_checks():
         checks["a read of orders_old is told it is tagged deprecated, each time it is asked"] = all(o[0] == [{"n": 0}] and says(o[2], OLD_SAID) for o in old)
         plain = told(ann, "SELECT count(*) AS n FROM orders")
         checks["a read of orders is told nothing"] = plain[0] == [{"n": 2}] and plain[2] == []
+        view = told(ann, "SELECT region FROM sales ORDER BY region")
+        info["view"] = view
+        checks["a read of sales itself (its own query is revenue's hand form, its author's text) is told nothing"] = \
+            view[0] == [{"region": "east"}, {"region": "west"}] and view[2] == []
 
         # bot's role WRITES TO BRANCH and says nothing of MEASURE_CHECKS: ERROR, 42000 with the warning's words
         refused = told(bot, FAN)
@@ -15256,6 +15260,9 @@ def measure_checks():
         checks["as bot (an agent's role), the fan-out query is refused, 42000, in the warning's words"] = refused[1] == "42000" and FAN_SAID in str(refused[0])
         checks["...and so is a read of orders_old"] = (r := told(bot, "SELECT count(*) AS n FROM orders_old"))[1] == "42000" and OLD_SAID in str(r[0])
         checks["...while a sum over the many side answers"] = told(bot, "SELECT sum(l.qty) AS s FROM orders o JOIN lines l ON l.order_id = o.id")[0] == [{"s": 8}]
+        checks["...and a read of sales answers, and pondra.find finds its measure revenue (both were refused, 12-18)"] = \
+            told(bot, "SELECT region FROM sales ORDER BY region")[0] == [{"region": "east"}, {"region": "west"}] \
+            and isinstance(f := told(bot, "SELECT name, kind FROM pondra.find('revenue')")[0], list) and {"name": "revenue", "kind": "measure"} in f
 
         # Postgres: a WARNING notice (01000) for ann; a session's SET tightens, never loosens
         out, notes = pg("ann", FAN)

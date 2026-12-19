@@ -636,14 +636,20 @@ fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
     live_frame(meta, kept)
 }
 
-/// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition).
+/// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition), read in a filter's dialect: a
+/// frame's state is its caller's session's, which may read SQL in another (`row_filter::in_filters_dialect`; MySQL's reads
+/// `"_deleted"` as a string), as a kept filter never is (12-18 audit M1).
 fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
     let w = live(meta);
     match w.strip_prefix(" WHERE ") {
         None => Ok(df),
         Some(cond) => {
-            let e = df.parse_sql_expr(cond)?;
-            Ok(df.filter(e)?)
+            let (state, plan) = df.into_parts();
+            let e = match crate::row_filter::in_filters_dialect(&state) {
+                Some(own) => own.create_logical_expr(cond, plan.schema())?,
+                None => state.create_logical_expr(cond, plan.schema())?,
+            };
+            Ok(DataFrame::new(state, plan).filter(e)?)
         }
     }
 }
@@ -3561,6 +3567,34 @@ mod tests {
         let lines: Vec<&str> = logical.lines().collect();
         let filtered = lines.windows(2).filter(|w| w[0].contains("Filter:") && w[0].contains("Int64(3)") && w[1].contains("TableScan:")).count();
         assert_eq!(filtered, 7, "the key filter right above all 7 scans (4 parts' rows, 3 newer parts' keys):\n{shown}");
+        Ok(())
+    }
+
+    /// A session that reads SQL in another dialect reads a table's live rows as Pondra's own does: `live`'s filter is read
+    /// in a filter's dialect, never the session's, where MySQL's reads `"_deleted"` as a string and the filter as always
+    /// true (12-18 audit M1).
+    #[tokio::test]
+    async fn live_rows_are_the_same_in_a_session_of_another_dialect() -> anyhow::Result<()> {
+        use super::*;
+        use crate::store::TableMeta;
+        use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray};
+        let mut meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Utf8".into()), ("_deleted".into(), "Boolean".into())]);
+        meta.key = vec!["id".into()];
+        let config = datafusion::prelude::SessionConfig::new().set_str("datafusion.sql_parser.dialect", "MySQL");
+        let ctx = crate::engine::session(config, Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let rows = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+            ("v", Arc::new(StringArray::from(vec!["kept", "gone"])) as ArrayRef),
+            ("_deleted", Arc::new(BooleanArray::from(vec![false, true])) as ArrayRef),
+        ])?;
+        ctx.register_batch("p0", rows)?;
+        // (the premise: this session's own reading of the filter names no column)
+        let df = ctx.table("p0").await?;
+        let theirs = ctx.state().create_logical_expr(live(&meta).trim_start_matches(" WHERE "), df.schema())?;
+        assert!(theirs.column_refs().is_empty(), "MySQL's reading of {theirs}");
+        let read = live_frame(&meta, df)?.collect().await?;
+        let ids: Vec<i64> = read.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().expect("ids").values().to_vec()).collect();
+        assert_eq!(ids, [1], "the deleted row left out");
         Ok(())
     }
 
