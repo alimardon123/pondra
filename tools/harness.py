@@ -26795,10 +26795,11 @@ def uuids():
         apart += [r["name"] for r in call(port, "POST", "/sql", sent_apart("SELECT name FROM u WHERE id = $1", {"1": "{" + u0.upper() + "}"}).encode(), timeout=60, headers=JSON)]
         # ('nope' sent so finds no row, as 'nope' written there does: a value is read where the same string written there is)
         apart_bad = [call(port, "POST", "/sql", sent_apart("SELECT name FROM u WHERE ref = $1", {"1": "nope"}).encode(), timeout=60, headers=JSON),
-                     q("SELECT name FROM u WHERE ref = 'nope'")]
+                     q("SELECT name FROM u WHERE ref = 'nope'"),
+                     call(port, "POST", "/sql", sent_apart("SELECT name FROM u WHERE ref = $1 OR id = $2", {"1": "nope", "2": u0.upper()}).encode(), timeout=60, headers=JSON)]
         info["other spellings: sent (door: ok), read back, found by an upper-case literal (HTTP, Postgres), a text column; "
-             "found by those sent as params over HTTP; rows of 'nope' as one and written in"] = [sent, back, sorted(found), pg_found, text, sorted(apart), apart_bad]
-        return all(sent.values()) and back == want and sorted(found) == ["sp-0", "sp-4"] and sorted(apart) == ["sp-0", "sp-0", "sp-4"] and pg_found == [("sp-0",)] and text == [u0.upper()] and apart_bad == [[], []]
+             "found by those sent as params over HTTP; rows of 'nope' as one and written in, and beside an upper-case uuid"] = [sent, back, sorted(found), pg_found, text, sorted(apart), apart_bad]
+        return all(sent.values()) and back == want and sorted(found) == ["sp-0", "sp-4"] and sorted(apart) == ["sp-0", "sp-0", "sp-4"] and pg_found == [("sp-0",)] and text == [u0.upper()] and apart_bad == [[], [], [{"name": "sp-0"}]]
 
     def accepted_everywhere():
         sent = {}

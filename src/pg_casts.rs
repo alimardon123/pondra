@@ -326,21 +326,50 @@ fn cast_each(a: &[datafusion::arrow::array::ArrayRef], of: fn(&str) -> datafusio
 /// and a string that isn't JSON (`x`, `alice`) is not read at all.
 fn read_as_jsonb(v: &str) -> bool { v.trim_start().starts_with(['{', '[']) || crate::pg_json_make::jsonb_text_if(v).is_some_and(|text| text != v) }
 
-tokio::task_local! {
-    /// Whether a value sent apart from the statement whose front runs here would be read were it written in its place
-    /// (`reads_value`): only then is a placeholder compared with a column read as one (`placed`, `pg_trace::rewrite`),
-    /// as such a string written there is. `statement::one_statement` says it of a request's values.
-    pub(crate) static PLACED_READ: bool;
+/// Would a uuid column read `v`, a string sent apart from its statement, otherwise than as it is written, were it written
+/// there (`own_value_reads`)? A uuid spelled otherwise than uuids are written (`A0EE…`, `{a0ee…}`). Not a string that is
+/// not one: one written there isn't read either, so `'nope'` compared with a uuid finds no row both ways.
+fn uuid_reads(v: &str) -> bool { uuid_spelled(v).is_some_and(|u| u != v) }
+
+/// The values sent apart from the statement whose front runs here that a uuid or a jsonb column would read otherwise than as
+/// written (`uuid_reads`, `read_as_jsonb`), by the placeholder's name without its `$` ("1", "doc").
+#[derive(Clone, Default)]
+pub(crate) struct Read { pub uuid: Vec<String>, pub jsonb: Vec<String> }
+
+impl Read {
+    /// The values of `params` that read: each string lands in the list of each column it reads as (a braced uuid in both).
+    pub(crate) fn of(params: &crate::engine::Params) -> Read {
+        use datafusion::scalar::ScalarValue as S;
+        let mut read = Read::default();
+        for (name, v) in params {
+            if let S::Utf8(Some(t)) | S::LargeUtf8(Some(t)) | S::Utf8View(Some(t)) = v {
+                if uuid_reads(t) { read.uuid.push(name.clone()); }
+                if read_as_jsonb(t) { read.jsonb.push(name.clone()); }
+            }
+        }
+        read
+    }
+
+    /// Does any value of the statement read, as a uuid or as jsonb?
+    fn any(&self) -> bool { !self.uuid.is_empty() || !self.jsonb.is_empty() }
+
+    /// Is the value of placeholder `name` one that a uuid column (`uuid`) or a jsonb one reads?
+    fn reads(&self, name: &str, uuid: bool) -> bool { (if uuid { &self.uuid } else { &self.jsonb }).iter().any(|n| n == name) }
 }
 
-/// `PLACED_READ` where the running front's statement says it, else false.
-pub(crate) fn placed_read() -> bool { PLACED_READ.try_with(|r| *r).unwrap_or(false) }
+tokio::task_local! {
+    /// Which values sent apart from the statement whose front runs here would be read were they written in their place
+    /// (`Read`): only then is a placeholder compared with a column read as one (`placed`, `pg_trace::rewrite`), as such a
+    /// string written there is. `statement::one_statement` builds it from a request's values.
+    pub(crate) static PLACED_READ: Read;
+}
 
-/// Would a uuid or a jsonb column read `v`, a string sent apart from its statement, otherwise than as it is written, were it
-/// written there (`placed_read`)? A uuid spelled otherwise than uuids are written (`A0EE…`, `{a0ee…}`), or JSON as a jsonb
-/// column reads a string (`read_as_jsonb`). Not a string that is neither: one written there isn't read either, so `'nope'`
-/// compared with a uuid finds no row both ways.
-pub(crate) fn reads_value(v: &str) -> bool { uuid_spelled(v).is_some_and(|u| u != v) || read_as_jsonb(v) }
+/// Whether any value of the running front's statement reads (`Read::any`), else false outside one.
+pub(crate) fn placed_read() -> bool { PLACED_READ.try_with(|r| r.any()).unwrap_or(false) }
+
+/// Does the value sent as placeholder `name` read, as a uuid column (`uuid`) or a jsonb one reads it? False outside a front's
+/// statement. A placeholder is read by its own value, not by the others sent beside it.
+pub(crate) fn own_value_reads(name: &str, uuid: bool) -> bool { PLACED_READ.try_with(|r| r.reads(name, uuid)).unwrap_or(false) }
 
 /// The front's pass for `names_a_type` (`passes.rs`): triggered by an array type's `[]`, a set function, a JSON maker, `||`,
 /// a string, `::`, a cast, and the enum functions.
@@ -627,7 +656,7 @@ mod tests {
     /// or with values read as written, is not.
     #[test]
     fn a_placeholder_is_parsed_for_only_where_it_is_compared() {
-        let read = |sql: &str| PLACED_READ.sync_scope(true, || placed(sql));
+        let read = |sql: &str| PLACED_READ.sync_scope(Read { uuid: vec!["1".into()], ..Default::default() }, || placed(sql));
         for sql in ["SELECT * FROM t WHERE id = $1", "SELECT * FROM t WHERE $1<>doc", "SELECT * FROM t WHERE id >= $2", "SELECT * FROM t WHERE doc IN ('x', $1)",
             "SELECT CASE id WHEN $u THEN 1 END FROM t", "SELECT * FROM t WHERE id IS DISTINCT FROM $1", "SELECT * FROM t WHERE $1 != id"] {
             assert!(read(sql), "{sql}");
@@ -637,12 +666,25 @@ mod tests {
             assert!(!read(sql), "{sql}");
         }
         // (a value is read where the same string written there would be: a uuid spelled otherwise, JSON jsonb writes otherwise)
+        use datafusion::scalar::ScalarValue as S;
         for v in ["A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", r#"{ "b" : 1, "a" : 2 }"#, "[1,2]", "1e2", " 100 ", "{nope"] {
-            assert!(reads_value(v), "{v}");
+            assert!(Read::of(&[("1".into(), S::Utf8(Some(v.into())))]).any(), "{v}");
         }
         for v in ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "nope", "alice", "100", r#""x""#, "true", ""] {
-            assert!(!reads_value(v), "{v}");
+            assert!(!Read::of(&[("1".into(), S::Utf8(Some(v.into())))]).any(), "{v}");
         }
+    }
+
+    /// `Read::of` names the placeholders whose values read, by the column each reads them as: an upper-case uuid as a uuid,
+    /// a document as jsonb, a braced uuid as both, and a number or a plain string as neither.
+    #[test]
+    fn read_names_the_values_that_read_by_their_placeholder() {
+        use datafusion::scalar::ScalarValue as S;
+        let read = Read::of(&[("1".into(), S::Utf8(Some("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11".into()))), ("2".into(), S::Utf8(Some("nope".into()))),
+            ("3".into(), S::Utf8(Some(r#"{ "a" : 1 }"#.into()))), ("4".into(), S::Int64(Some(5)))]);
+        assert_eq!((read.uuid, read.jsonb), (vec!["1".to_string()], vec!["3".to_string()]));
+        let both = Read::of(&[("u".into(), S::LargeUtf8(Some("{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}".into())))]);
+        assert_eq!((both.uuid, both.jsonb), (vec!["u".to_string()], vec!["u".to_string()]));
     }
 
     #[test]
