@@ -30903,8 +30903,8 @@ def rollups():
     def values(rs):
         return ", ".join(f"({i}, '{r}', DATE '{d}', {q}, {p}, {b})" for i, r, d, q, p, b in rs)
 
-    def connect(off):
-        c = psycopg.connect(host="127.0.0.1", port=pg_port, user="pondra", dbname="pondra", connect_timeout=10, autocommit=True)
+    def connect(off, user="pondra", password=None):
+        c = psycopg.connect(host="127.0.0.1", port=pg_port, user=user, password=password, dbname="pondra", connect_timeout=10, autocommit=True)
         if off:
             c.execute("SET rollups = off")
         return c
@@ -31106,6 +31106,10 @@ def rollups():
             all(view not in explained(txc, q) for view, q in JOINED.values())
         txc.execute("ROLLBACK")
         txc.close()
+        on.execute("CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER")  # (then everyone signs in)
+        on.close()
+        off.close()
+        on, off = connect(False, "boss", "boss-password-1"), connect(True, "boss", "boss-password-1")
         on.execute("CREATE USER ann PASSWORD 'ann-password-1'")
         for s in ["GRANT SELECT ON orders TO ann", "GRANT SELECT ON customers TO ann WHERE tier = 'gold'", "GRANT SELECT ON by_region TO ann",
                   "GRANT SELECT ON gold_by_day TO ann"]:
@@ -31119,7 +31123,7 @@ def rollups():
             all(view not in explained(ann, q) for view, q in JOINED.values()) and answer(ann, JOINED["left by region"][1])[0] != "error"
         if ann is not None:
             ann.close()
-        checks["...and the same query from the owner answers alike: rows, names and types"] = joined_alike("after the asker", rolled=None)
+        checks["...and the same queries from a signed-in superuser read their views and answer alike: rows, names and types"] = joined_alike("after the asker")
         on.close()
         off.close()
     except Exception as e:
