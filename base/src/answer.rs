@@ -471,7 +471,9 @@ impl Remembered {
 
     /// Its rows, read from its Arrow the first time they're asked for.
     fn rows(&self) -> Result<Vec<RecordBatch>> {
-        if let Some(rows) = self.rows.get() { return Ok(rows.clone()); }
+        if let Some(rows) = self.rows.get() {
+            return Ok(rows.clone());
+        }
         let rows = read_ipc(&self.body)?;
         let _ = self.rows.set(rows.clone()); // (two asking at once both read it: one keeps its rows)
         Ok(rows)

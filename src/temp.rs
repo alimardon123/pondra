@@ -345,7 +345,9 @@ pub fn routine_names() -> Vec<String> {
 pub fn called(sql: &str) -> Option<String> {
     let s = current()?;
     peek(&s, |x| {
-        if x.routines.is_empty() { return None; } // (nearly every session has none: its text is lower-cased only for one that has)
+        if x.routines.is_empty() {
+            return None; // (nearly every session has none: its text is lower-cased only for one that has)
+        }
         let text = sql.to_lowercase();
         x.routines.keys().find(|f| calls(&text, &f.to_lowercase())).cloned()
     })
