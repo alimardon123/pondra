@@ -272,3 +272,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    The memo keeps 256 versions and 64 MB of manifests (`query::facts_bytes`: each manifest's path and statistics), the
    least recently used going first; a version past the budget is planned without it (`cache_bytes{cache="facts"}`).
    `cargo test --release --lib query::`, harness `scale`.
+496. **A cache keyed by a schema compares its fields, never their print**: a field's metadata is a map, and each copy
+   prints its entries in an order of its own, so a printed `{:?}` of fields told one schema (a JSON column's, two
+   entries) as two, and a keyed table's upserts rebuilt its whole log tail every other statement (12-19). The log
+   tail's forms (`query::Form`) and the flush plans' keys (`fresh::Key`) hold the `Fields` themselves.
+   `cargo test --lib query::tests::a_json_columns_tail_is_one_form_however_its_metadata_prints`.

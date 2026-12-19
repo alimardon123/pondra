@@ -4,7 +4,7 @@
 //! rows keeps its physical plan, and each flush puts its rows in it (invariant 200).
 use crate::store::Lake;
 use anyhow::Result;
-use datafusion::arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use datafusion::arrow::{datatypes::{Fields, SchemaRef}, record_batch::RecordBatch};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::{MemTable, TableType};
@@ -19,9 +19,13 @@ use std::sync::{Arc, Mutex};
 type Plan = (Arc<dyn ExecutionPlan>, Arc<TaskContext>, usize); // (and about the memory it holds: `bytes_of`)
 
 /// What a lake keeps for its flushes (invariant 301): each query's plans over a flush's new rows, kept to run again
-/// (`keep`), by `{kind}\0{sql}\0{columns}\0{parts}\0{functions}`. A cache on the lake's line (`cache`): at most 512 keys
+/// (`keep`), by `Key`. A cache on the lake's line (`cache`): at most 512 keys
 /// and `MOST` bytes, the least recently used going first, and the memory watch takes it back as it takes the others.
-pub struct Plans(Mutex<ByteLru<String, Vec<Plan>>>);
+pub struct Plans(Mutex<ByteLru<Key, Vec<Plan>>>);
+
+/// A kept plan's key: its kind, query, partitions and the functions' fingerprint, and its rows' fields, compared field by
+/// field (`query::Form`: a printed field's metadata comes in an order of its own each time).
+type Key = (String, Fields);
 
 /// The most the kept plans hold, a lake's: some 1,000 plans (`SELECT sum(x)`'s is charged 34 KB, most of it its task's table
 /// of functions).
@@ -51,7 +55,7 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
     let rows = rows.iter().map(|b| crate::query::conform(b, &s)).collect::<Result<Vec<_>>>()?;
     let parts = if rows.iter().map(|b| b.num_rows()).sum::<usize>() < 1 << 17 { 1 } else { lake.partitions() }; // (a flush's rows: one; a view's filling: every core)
     let functions = lake.cat.scan_raw("f/", "f0").await?; // (a function replaced is planned again)
-    let (plans, key) = (lake.state::<Plans>()?, format!("{kind}\0{sql}\0{:?}\0{parts}\0{:x}", s.fields(), fingerprint(&functions)));
+    let (plans, key) = (lake.state::<Plans>()?, (format!("{kind}\0{sql}\0{parts}\0{:x}", fingerprint(&functions)), s.fields().clone()));
     // (a kept plan is taken out while it runs, so two runs at once never share its operators' state, a window's held
     // rows among it: a run that finds none plans afresh. Taken out here, not cloned: the lock is not held while it runs)
     let taken = plans.0.lock().unwrap().get_mut(&key).and_then(Vec::pop);
@@ -92,14 +96,14 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
 /// Keeps a plan for the next run of its key, at most 8 a key (writes packed side by side each find one, and plan
 /// nothing), charged what its plans hold. (A plan taken out to run leaves its key's charge as it was until it is kept
 /// again: a moment's count too high, never too low.)
-fn keep(plans: &Plans, key: String, kept: Plan) {
+fn keep(plans: &Plans, key: Key, kept: Plan) {
     let gone = {
         let mut plans = plans.0.lock().unwrap();
         let mut of_key = plans.pop(&key).unwrap_or_default();
         if of_key.len() < 8 {
             of_key.push(kept);
         }
-        let bytes = key.len() + of_key.iter().map(|(_, _, b)| b).sum::<usize>();
+        let bytes = key.0.len() + of_key.iter().map(|(_, _, b)| b).sum::<usize>();
         plans.put(key, of_key, bytes)
     };
     drop(gone); // (the plans that left, let go of after the lock is)
