@@ -11,7 +11,7 @@ The 22 queries, each run `--runs` times (the best time counts), over two copies 
 - `files`: Parquet files outside the lake, as stored views (`CREATE VIEW lineitem AS SELECT * FROM
   '<folder>/*.parquet'`), listed again by every query (a file may change under its name).
 
-Which files: `pondra` (the default) writes each table out with `COPY … TO` as LZ4 Parquet, as the
+Which files: `pondra` (the default) writes each table out with `COPY … TO` as ZSTD(1) Parquet, as the
 lake keeps its own, so the two differ in how they are read, not in their bytes' encoding; `given`
 reads `--data`'s files as they are (tpchgen's Snappy, 122,880-row row groups), which says what
 the encoding costs as well.
@@ -119,7 +119,7 @@ def main():
         for t in TABLES:
             os.makedirs(f"{files}/{t}")
             shutil.copy(os.path.join(A.data, f"{t}.parquet"), f"{files}/{t}/")
-    write_out = lambda: [harness.call(A.port, "POST", "/sql", f"COPY {t} TO '{files}/{t}/' (FORMAT parquet, COMPRESSION lz4_raw)".encode(), timeout=3600,
+    write_out = lambda: [harness.call(A.port, "POST", "/sql", f"COPY {t} TO '{files}/{t}/' (FORMAT parquet, COMPRESSION 'zstd(1)')".encode(), timeout=3600,
                                       headers={"x-pondra-owner": owner}) for t in TABLES] if A.files == "pondra" else None
     lake = harness.new_lake()
     load(lake, {})
