@@ -108,10 +108,10 @@ every door (psql too).
   - `obj_description`, `col_description`;
   - `pg_table_is_visible`, `has_table_privilege` and `has_schema_privilege`;
   - `pg_get_userbyid`, `current_user` and `session_user`, `pg_encoding_to_char`,
-    `pg_backend_pid`, `statement_timestamp`;
+    `getdatabaseencoding`, `pg_backend_pid`, `statement_timestamp`;
   - in FROM: the set functions under `pg_catalog.` too (`pg_catalog.generate_series(…)`),
-    `pg_options_to_table` (each `name=value` split at its first `=`) and `pg_partition_tree`
-    (no rows: nothing here is partitioned).
+    `pg_options_to_table` (each `name=value` split at its first `=`; numbered under
+    `WITH ORDINALITY`) and `pg_partition_tree` (no rows: nothing here is partitioned).
 - **SQL that dbt emits:**
   - `ALTER TABLE | VIEW … RENAME TO`;
   - `TRUNCATE`;

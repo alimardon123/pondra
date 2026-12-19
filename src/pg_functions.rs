@@ -437,10 +437,11 @@ impl TableFunctionImpl for PartitionTree {
     }
 }
 
+/// The set functions of Postgres's that `from_calls` writes (JSON's are `pg_json_sets`'): the one list of them.
+pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "pg_options_to_table", "pg_partition_tree"];
+
 /// Whether a function of Postgres's set (a JSON set function, or one of the FROM calls `from_calls` writes) is named `n`.
-fn postgres_set(n: &str) -> bool {
-    crate::pg_json_sets::is_set_name(n) || ["generate_series", "unnest", "pg_options_to_table", "pg_partition_tree"].iter().any(|f| f.eq_ignore_ascii_case(n))
-}
+fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_CALLS.iter().any(|f| f.eq_ignore_ascii_case(n)) }
 
 /// Rewrites the calls in a statement's FROM that DataFusion would plan under other names, or refuse, into the forms it plans,
 /// in place (before the passes that read bare names and `UNNEST`). Four steps, each for a call of one of Postgres's set
@@ -450,10 +451,11 @@ fn postgres_set(n: &str) -> bool {
 ///    doesn't have, and `UNNEST` is planned as its own, LATERAL when it reads a column (`lateral::functions`).
 /// 3. `pg_partition_tree(x)` takes no argument: its answer is the same for every relation, so nothing reads `x`.
 /// 4. `pg_options_to_table(x)` is an `UNNEST` of `pondra_options(x, 'name')` and `pondra_options(x, 'value')`, its two
-///    columns side by side (named `option_name` and `option_value` unless the alias names its columns).
+///    columns side by side (named `option_name` and `option_value` unless the alias names its columns); `WITH ORDINALITY`
+///    numbers its rows as it numbers unnest's lists (`lateral::functions`), in a column named `ordinality`.
 ///
-/// Another argument count, or `WITH ORDINALITY` where it would be lost, stays as written. Whether anything changed.
-pub(crate) fn from_calls(s: &mut ast::Statement) -> anyhow::Result<bool> {
+/// Another argument count stays as written. Whether anything changed.
+pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
     struct FromCalls {
         changed: bool,
     }
@@ -470,7 +472,7 @@ pub(crate) fn from_calls(s: &mut ast::Statement) -> anyhow::Result<bool> {
     }
     let mut v = FromCalls { changed: false };
     let _ = crate::walk::visit_mut(s, &mut v);
-    Ok(v.changed)
+    v.changed
 }
 
 /// The FROM item `f` becomes under `from_calls`, when one of its steps applies.
@@ -514,7 +516,7 @@ fn rewritten(f: &ast::TableFactor) -> Option<ast::TableFactor> {
         changed = true;
     }
     // (4. the options as UNNEST of their two parts, side by side)
-    if called == "pg_options_to_table" && !with_ordinality {
+    if called == "pg_options_to_table" {
         if let Some([list]) = plain.as_deref() {
             let option = |part: &str| crate::text::function("pondra_options", vec![list.clone(), ast::Expr::value(ast::Value::SingleQuotedString(part.to_string()))]);
             let columns = vec![ast::TableAliasColumnDef::from_name("option_name"), ast::TableAliasColumnDef::from_name("option_value")];
@@ -523,7 +525,7 @@ fn rewritten(f: &ast::TableFactor) -> Option<ast::TableFactor> {
                 Some(a) => a,
                 None => ast::TableAlias { explicit: true, name: ast::Ident::new("pg_options_to_table"), columns, at: None },
             };
-            return Some(ast::TableFactor::UNNEST { alias: Some(alias), array_exprs: vec![option("name"), option("value")], with_offset: false, with_offset_alias: None, with_ordinality: false });
+            return Some(ast::TableFactor::UNNEST { alias: Some(alias), array_exprs: vec![option("name"), option("value")], with_offset: false, with_offset_alias: None, with_ordinality });
         }
     }
     if !changed {
@@ -605,7 +607,7 @@ mod tests {
     /// The statement after `from_calls`, as text, and whether it changed.
     fn from_sql(sql: &str) -> (String, bool) {
         let mut st = crate::parsed::read(sql).unwrap().remove(0);
-        let changed = from_calls(&mut st).unwrap();
+        let changed = from_calls(&mut st);
         (st.to_string(), changed)
     }
 
@@ -621,6 +623,8 @@ mod tests {
         assert_eq!(from_sql("SELECT * FROM pg_catalog.pg_partition_tree(c.oid) AS t"), ("SELECT * FROM pg_partition_tree() AS t".to_string(), true));
         let (s, changed) = from_sql("SELECT * FROM t LEFT JOIN LATERAL pg_catalog.pg_options_to_table(t.opts) AS o ON true");
         assert!(changed && s.contains("LEFT JOIN UNNEST(pondra_options(t.opts, 'name'), pondra_options(t.opts, 'value')) AS o (option_name, option_value) ON true"), "{s}");
+        let (s, changed) = from_sql("SELECT * FROM pg_options_to_table(ARRAY['a=1']) WITH ORDINALITY");
+        assert!(changed && s.contains("pondra_options(ARRAY['a=1'], 'value')) WITH ORDINALITY AS pg_options_to_table (option_name, option_value)"), "{s}");
     }
 
     #[tokio::test]
@@ -650,6 +654,25 @@ mod tests {
     async fn the_options_lateral_form_answers_through_the_lateral_rule() {
         // (the client's form: a set function of a column, LEFT JOINed LATERAL; if DataFusion or `lateral::functions` refuses
         // it, that refusal is the answer to report, not a case to work around here)
+        let sql = "SELECT ft.id, o.option_name, o.option_value FROM ft LEFT JOIN LATERAL pg_catalog.pg_options_to_table(ft.opts) AS o ON true ORDER BY ft.id, o.option_name";
+        let (_, rows) = options_rows(sql).await;
+        assert_eq!(rows, vec!["1,fillfactor,70", "1,noeq,NULL", "2,NULL,NULL"]);
+    }
+
+    /// `WITH ORDINALITY` numbers the options from 1, in a column named `ordinality` unless the alias names it, as Postgres 16
+    /// does: over a constant list, and over a column's (a NULL list has no rows).
+    #[tokio::test]
+    async fn the_options_with_ordinality_are_numbered_as_postgres_numbers_them() {
+        let (names, rows) = options_rows("SELECT * FROM pg_options_to_table(make_array('fillfactor=70', 'autovacuum_enabled=off')) WITH ORDINALITY ORDER BY ordinality").await;
+        assert_eq!(names, vec!["option_name", "option_value", "ordinality"]);
+        assert_eq!(rows, vec!["fillfactor,70,1", "autovacuum_enabled,off,2"]);
+        let (_, rows) = options_rows("SELECT ft.id, o.n, o.i FROM ft, pg_options_to_table(ft.opts) WITH ORDINALITY AS o(n, v, i) ORDER BY ft.id, o.i").await;
+        assert_eq!(rows, vec!["1,fillfactor,1", "1,noeq,2"]);
+    }
+
+    /// The columns' names and the rows (each a line of its values, NULL by name) of `sql` after `from_calls` and
+    /// `lateral::functions`, over `ft(id, opts)`: (1, ['fillfactor=70', 'noeq']) and (2, NULL).
+    async fn options_rows(sql: &str) -> (Vec<String>, Vec<String>) {
         let state = SessionStateBuilder::new()
             .with_config(crate::optimize::config(SessionConfig::new()))
             .with_default_features()
@@ -660,12 +683,13 @@ mod tests {
         register(&ctx);
         let ft = ctx.sql("SELECT * FROM (VALUES (CAST(1 AS INT), make_array('fillfactor=70', 'noeq')), (CAST(2 AS INT), CAST(NULL AS TEXT[]))) AS ft(id, opts)").await.unwrap();
         ctx.register_table("ft", ft.into_view()).unwrap();
-        let sql = "SELECT ft.id, o.option_name, o.option_value FROM ft LEFT JOIN LATERAL pg_catalog.pg_options_to_table(ft.opts) AS o ON true ORDER BY ft.id, o.option_name";
         let mut st = crate::parsed::read(sql).unwrap().remove(0);
-        from_calls(&mut st).unwrap();
+        from_calls(&mut st);
         crate::lateral::functions(&mut st).unwrap();
         let text = st.to_string();
-        let batches = ctx.sql(&text).await.unwrap().collect().await.unwrap();
+        let df = ctx.sql(&text).await.unwrap_or_else(|e| panic!("{text}: {e}"));
+        let names = df.schema().fields().iter().map(|f| f.name().clone()).collect();
+        let batches = df.collect().await.unwrap_or_else(|e| panic!("{text}: {e}"));
         let mut rows = vec![];
         for b in &batches {
             for r in 0..b.num_rows() {
@@ -677,6 +701,6 @@ mod tests {
                 rows.push(cells.join(","));
             }
         }
-        assert_eq!(rows, vec!["1,fillfactor,70", "1,noeq,NULL", "2,NULL,NULL"], "{text}");
+        (names, rows)
     }
 }
