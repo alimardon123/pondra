@@ -139,5 +139,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `'…'`; a quoted relation part keeps its quote. The print reads back in the generic dialect, which takes no backslash
    escapes: a session that parses in a dialect that does (MySQL, BigQuery) and plans the printed text again reads a
    value ending in `\` otherwise, at worst an error or another value, never a second statement (rollups print nothing
-   for such a session). Aliases are still printed by `Display`. `cargo test --lib text::`,
-   `change::tests::a_relation_key_reads_back_as_the_relation`
+   for such a session). Quoted names go the same way (`own_ident`): in expressions, select and table aliases, CTE
+   names, and a CTE or a name printed alone (`print_cte`, `print_name`); `print`'s doc lists the names it doesn't
+   reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`
