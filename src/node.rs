@@ -5724,6 +5724,8 @@ mod tests {
                 "INSERT INTO m VALUES (1, 3)",
                 r#"CREATE TABLE o (id BIGINT PRIMARY KEY, "b""c" BIGINT) WITH (order_by = 'b"c')"#,
                 "INSERT INTO o VALUES (1, 5)",
+                r#"CREATE TABLE l (id BIGINT PRIMARY KEY, "b""c" TIMESTAMP) WITH (ttl = 'b"c:3600')"#,
+                "INSERT INTO l VALUES (1, now()), (2, TIMESTAMP '2000-01-01 00:00:00')",
             ] {
                 run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
@@ -5733,6 +5735,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT * FROM k").await.unwrap(), "x 2", "a keyed table's update");
             assert_eq!(run_sql(&app, &node, "SELECT * FROM m").await.unwrap(), "1 5", "a merge table's sum");
             assert_eq!(run_sql(&app, &node, "SELECT * FROM o").await.unwrap(), "1 5", "an ordered table");
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM l").await.unwrap(), "1", "a TTL table keeps its live row only");
             marks.abort();
         })
         .await
