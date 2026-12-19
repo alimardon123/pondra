@@ -645,10 +645,7 @@ fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
         None => Ok(df),
         Some(cond) => {
             let (state, plan) = df.into_parts();
-            let e = match crate::row_filter::in_filters_dialect(&state) {
-                Some(own) => own.create_logical_expr(cond, plan.schema())?,
-                None => state.create_logical_expr(cond, plan.schema())?,
-            };
+            let e = crate::row_filter::printed_expr(&state, cond, plan.schema())?;
             Ok(DataFrame::new(state, plan).filter(e)?)
         }
     }

@@ -15288,6 +15288,13 @@ def measure_checks():
         info["view"] = view
         checks["a read of sales itself (its own query is revenue's hand form, its author's text) is told nothing"] = \
             view[0] == [{"region": "east"}, {"region": "west"}] and view[2] == []
+        # (a view's own query is told where it is written, at its author's level: CREATE VIEW plans it as its author's query)
+        made = told(boss, f"CREATE VIEW fanned AS {FAN}")
+        info["fanned"] = made
+        checks["CREATE VIEW of the fan-out query is made, and its author told why once"] = \
+            made[1] is None and sum(FAN_SAID in n for n in made[2]) == 1
+        out, _ = pg("boss", "SET measure_checks = 'error'", f"CREATE VIEW fanned2 AS {FAN}")
+        checks["...and under SET measure_checks = 'error' the fan-out view is refused, 42000"] = isinstance(out, tuple) and out[1] == "42000"
 
         # bot's role WRITES TO BRANCH and says nothing of MEASURE_CHECKS: ERROR, 42000 with the warning's words
         refused = told(bot, FAN)

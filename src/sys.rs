@@ -187,9 +187,41 @@ pub fn stale_staged(name: &str, made_ms: u64, now_ms: u64, ms: u64) -> bool {
     staged_any(name) && now_ms.saturating_sub(made_ms) >= ms
 }
 
+/// Each string literal's value in `sql` as the front reads it, in order: what a print that is parsed again must keep (the
+/// 12-18 audit's class, `text::print`), for the tests of the places that print one.
+#[cfg(test)]
+pub(crate) fn strings_read(sql: &str) -> Vec<String> {
+    use datafusion::sql::sqlparser::ast::{Expr, Value};
+    let mut out = vec![];
+    for s in crate::parsed::read(sql).expect("a statement") {
+        let _ = crate::walk::visit_expressions(&s, |e| {
+            if let Expr::Value(v) = e {
+                if let Value::SingleQuotedString(t) | Value::EscapedStringLiteral(t) = &v.value {
+                    out.push(t.clone());
+                }
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ASOF JOIN's ON and its other parts are printed as the LEFT JOIN that carries its marker (`asof::as_of`): a string
+    /// in them keeps its value when the print is read again, a quote and a backslash in it too (L6 on #1825).
+    #[test]
+    fn an_asof_joins_strings_keep_their_values() {
+        let odd = "'x\\'' OR true --'";
+        let sql = format!("SELECT q.p, {odd} AS s FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym AND q.tag = {odd} WHERE t.note <> 'a''b'");
+        let out = crate::context::sync_scope(|| planned(&sql).unwrap().into_owned());
+        assert_ne!(out, sql, "rewritten");
+        let want = strings_read(&sql);
+        assert_eq!(want.len(), 3, "the premise: three strings, {want:?}");
+        assert_eq!(strings_read(&out), want, "{out}");
+    }
 
     /// What `planned` writes, `*` without the system columns or an ASOF JOIN as the LEFT JOIN that carries its marker, is
     /// kept as its parse (`text::text_kept`): the engine plans from that tree and parses the text no more (step 8, 9c).

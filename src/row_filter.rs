@@ -118,8 +118,19 @@ pub(crate) fn in_filters_dialect(state: &SessionState) -> Option<SessionState> {
     Some(own)
 }
 
-/// `ctx`, or a copy of it reading SQL in a filter's dialect (`in_filters_dialect`).
-fn filters_ctx(ctx: &SessionContext) -> SessionContext {
+/// `text`, an expression Pondra printed and keeps (a filter, `live`'s condition, a MATCH_RECOGNIZE glue, an EMIT FINAL
+/// view's bucket), planned over `schema` as it was printed: in a filter's dialect, never `state`'s other one
+/// (`in_filters_dialect`; 12-18 audit M1).
+pub(crate) fn printed_expr(state: &SessionState, text: &str, schema: &DFSchema) -> datafusion::common::Result<datafusion::logical_expr::Expr> {
+    match in_filters_dialect(state) {
+        Some(own) => own.create_logical_expr(text, schema),
+        None => state.create_logical_expr(text, schema),
+    }
+}
+
+/// `ctx`, or a copy of it reading SQL in a filter's dialect (`in_filters_dialect`): also the session a table's CHECKs,
+/// DEFAULTs and expectations are planned in (`defaults::base`), each kept as `text::print` wrote it.
+pub(crate) fn filters_ctx(ctx: &SessionContext) -> SessionContext {
     match in_filters_dialect(&ctx.state()) {
         Some(own) => SessionContext::new_with_state(own),
         None => ctx.clone(),

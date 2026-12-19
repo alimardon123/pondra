@@ -341,10 +341,16 @@ class DuckDB:
             shutil.rmtree(os.path.dirname(self.file), ignore_errors=True)
 
 
+class Ended(RuntimeError):
+    """A node that ended before its Postgres door opened: how, with its stderr's last lines."""
+
+
 class Over:
     """An engine reached on a Postgres door (Postgres itself, or Pondra's)."""
 
-    def connect(self, **kw):
+    def connect(self, ended=None, **kw):
+        """Connects within 60 s. `ended`, for a node this process started: None while it runs, else how it ended, which
+        ends the wait at once (`Ended`)."""
         import psycopg
         self.kw = kw
         deadline = time.time() + 60
@@ -352,7 +358,10 @@ class Over:
             try:
                 self.con = psycopg.connect(host="127.0.0.1", autocommit=True, connect_timeout=5, **kw)
                 return
-            except psycopg.OperationalError:
+            except psycopg.OperationalError as e:
+                how = ended() if ended else None
+                if how:
+                    raise Ended(how) from e
                 if time.time() > deadline:
                     raise
                 time.sleep(0.2)
@@ -434,16 +443,52 @@ class Pondra(Over):
 
     def __init__(self, bin_path=None, port=None, lake=None):
         self.bin_path, self.proc, self.work, self.mcp, self.base = bin_path, None, None, None, None
-        if port is None:
-            self.work, port, http = tempfile.mkdtemp(prefix="agent-bench-lake-"), free_port(), free_port()
+        if port is not None:
+            self.connect(port=port, user="pondra", dbname="pondra")
+        else:
+            self.work = tempfile.mkdtemp(prefix="agent-bench-lake-")
             if lake:
                 shutil.copytree(lake, os.path.join(self.work, "lake"))
+            self.started()
+        self.lake = self.run("SELECT current_database()")[1][0][0]
+
+    def started(self, tries=3):
+        """A node of its own on this folder, its doors on free ports. A port `free_port` found may be taken before the node
+        binds it, and the node then ends: it is started again on fresh ports, up to `tries` times, each end said with its
+        stderr's last lines. A node that runs but opens no Postgres door in 60 s is an error, with them too."""
+        import psycopg
+        for n in range(1, tries + 1):
+            port, http = free_port(), free_port()
             self.log = open(os.path.join(self.work, "stderr"), "wb")
-            self.proc = subprocess.Popen([bin_path, "serve", "--dir", os.path.join(self.work, "lake"), "--addr", f"127.0.0.1:{http}", f"--pg=127.0.0.1:{port}"],
+            self.proc = subprocess.Popen([self.bin_path, "serve", "--dir", os.path.join(self.work, "lake"), "--addr", f"127.0.0.1:{http}", f"--pg=127.0.0.1:{port}"],
                                          stdout=subprocess.DEVNULL, stderr=self.log)
             self.mcp = f"http://127.0.0.1:{http}/mcp"
-        self.connect(port=port, user="pondra", dbname="pondra")
-        self.lake = self.run("SELECT current_database()")[1][0][0]
+            try:
+                self.connect(ended=self.ended, port=port, user="pondra", dbname="pondra")
+                return
+            except Ended as e:
+                self.log.close()
+                print(f"agent_bench: a node on ports {port} and {http} ended before its Postgres door opened (try {n} of {tries}): {e}", file=sys.stderr)
+                if n == tries:
+                    shutil.rmtree(self.work, ignore_errors=True)
+                    raise
+            except psycopg.OperationalError as e:
+                self.proc.kill()
+                self.proc.wait()
+                self.log.close()
+                why = f"a node opened no Postgres door on port {port} in 60 s: {self.tail()}"
+                shutil.rmtree(self.work, ignore_errors=True)
+                raise RuntimeError(why) from e
+
+    def ended(self):
+        """None while this node's process runs, else its exit code and its stderr's last lines."""
+        code = self.proc.poll()
+        return None if code is None else f"exit {code}: {self.tail()}"
+
+    def tail(self):
+        """The last lines of this node's stderr (the node writes it, this process never does)."""
+        with open(os.path.join(self.work, "stderr"), errors="replace") as f:
+            return f.read()[-800:].strip()
 
     def copy(self, name):
         """A database of its own for one try at a job: a node of its own (0.2 s to start), with its own Postgres and
