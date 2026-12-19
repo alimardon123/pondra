@@ -1730,6 +1730,8 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         }))))
     }));
     ctx.register_udf(udf("pg_encoding_to_char", to_text, |_, n| Ok(texts_out((0..n).map(|_| Some("UTF8".to_string()))))));
+    // (every database here is UTF8, as `pg_encoding_to_char` says of each: DBDelve reads it for a column's collation)
+    ctx.register_udf(udf("getdatabaseencoding", to_text, |_, n| Ok(texts_out((0..n.max(1)).map(|_| Some("UTF8".to_string()))))));
     ctx.register_udf(udf("pg_backend_pid", |_| DataType::Int32, |_, n| Ok(Arc::new(datafusion::arrow::array::Int32Array::from(vec![std::process::id() as i32; n.max(1)])))));
     // (a function runs wherever the query's stream is polled: each keeps the session the query was planned in)
     let here = crate::temp::here();
@@ -2886,6 +2888,15 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Every database's encoding is UTF8, as `pg_encoding_to_char` names each encoding: one answer a row, none over no rows.
+    #[tokio::test]
+    async fn the_databases_encoding_is_utf8() {
+        let ctx = catalog().await;
+        assert_eq!(column(&ctx, "SELECT getdatabaseencoding()").await, vec!["UTF8"]);
+        assert_eq!(column(&ctx, "SELECT getdatabaseencoding() FROM (VALUES (1), (2)) AS v(x)").await, vec!["UTF8", "UTF8"]);
+        assert!(column(&ctx, "SELECT getdatabaseencoding() FROM (VALUES (1)) AS v(x) WHERE x = 2").await.is_empty());
     }
 
     /// The catalog a session shows is its scope's (`Scope::of_session`): one made without a scope names no table, never every
