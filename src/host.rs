@@ -176,6 +176,17 @@ async fn rollups(lake: &Lake, scope: &Scope, sql: &str) -> Result<Arc<HashMap<St
                 views.push(r);
             }
         }
+        // (a view whose query names none of a column of the table the text names can't answer it, so the text isn't parsed
+        // for it: a statement no view answers pays no parse, C6. A word that is a column's name and isn't one leaves a view
+        // out, and the table is read as it would be)
+        if !views.is_empty() {
+            let said = crate::text::words_of(sql);
+            let named: Vec<String> = t.list().columns.iter().filter(|c| !c.dropped).map(|c| c.name.to_lowercase()).filter(|c| said.contains(c)).collect();
+            views.retain(|r| {
+                let kept = crate::text::words_of(&r.sql);
+                named.iter().all(|c| kept.contains(c))
+            });
+        }
         if !views.is_empty() {
             out.insert(table.clone(), crate::front::Rolled { rows: rows_of(&t), views });
         }

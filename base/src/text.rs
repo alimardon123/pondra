@@ -313,6 +313,11 @@ pub fn mentions(sql: &str, t: &str) -> bool {
     sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).any(|w| w == last)
 }
 
+/// The words of `sql`, lower-cased, as `mentions` reads them: for asking of many names at once.
+pub fn words_of(sql: &str) -> std::collections::HashSet<String> {
+    sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
 /// The statement's first word, lowercased (`create` for `CREATE TABLE …`, past comments): what a
 /// statement's own regexes are looked at for, so a query compiles none of them.
 pub fn head(sql: &str) -> String {
