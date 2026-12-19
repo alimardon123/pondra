@@ -1,0 +1,59 @@
+# Types and values
+
+The invariants to read before changing enum, VARCHAR(n), uuid and JSON columns, casts, a value its column can't take (`types.rs`, `casts.rs`, `pg_json*.rs`, `defaults.rs`).
+
+Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a new one is added: the root
+`AGENTS.md`, "Invariants".
+
+242. **An enum column holds text, and every door checks its labels** (`types.rs`): a table keeps its
+   enum columns' labels (`TableMeta::enums`, by stored name), so `defaults::check` (every door,
+   invariant 130) refuses a value they don't list without reading anything else (22P02, a
+   `Violation`, so a group's appends are checked one by one). `ALTER TYPE … ADD VALUE` adds the label
+   to every table using the type in the type's own commit; a label is never renamed or taken away,
+   since files are never rewritten. Casts to a type and `enum_range` become text where SQL comes in
+   (`types::rewrite`, after the macros). `harness.py enums`.
+293. **A cast to an integer rounds a fraction as Postgres and DuckDB do** (`casts.rs`): a decimal half
+   away from zero (`CAST(2.5 AS INT)` is 3, -2.5 is -3), a float half to even (`2.5::DOUBLE::INT`
+   is 2, 3.5 is 4); Arrow's cast drops it. `casts::Rounds`, an analyzer rule after type coercion,
+   puts `pondra_whole` in every `CAST`, `::`, `TRY_CAST` and `arrow_cast` of a decimal with places
+   or a float to an integer type, the casts coercion adds included, so every node, view and door
+   plans it alike; a value written into an integer column is rounded the same way (`casts::into`, through
+   `query::strict`: an UPDATE's and a MERGE's rows too, `change::part`, a folded constant and `setval`; JSON rows
+   at `/append` and from a topic, `json_rows`, exact past 2^53), so a key an `ON CONFLICT` or a MERGE checks is
+   the key written. Spark's and Polars' names cut it toward zero, as those tools do: a session in Spark's
+   dialect (`Rounds` puts `pondra_truncate` there instead), `spark_sql('…')`'s casts and `DIV` (`sparksql`),
+   and the frames' casts to an integer (`_cast_sql`, `castSql`: Python's and JavaScript's write the same
+   text). `harness.py found`: "a cast of a decimal to an integer rounds…"; `pkey`: "a MERGE that
+   compares a key in another type…" (a MERGE wrote 7002.5 as 7002, an INSERT as 7003); `sparksql`: the
+   casts that cut; `frames_check.py`: a frame's casts == Polars.
+298. **A VARCHAR(n) holds at most n characters, and every door checks it** (`types.rs`,
+   `TableMeta::sql_types`: `varchar(n)` by stored name, as a uuid is kept; ADD COLUMN and `LIKE`
+   keep it): `defaults::check` refuses a longer value with Postgres's 22001, but for trailing
+   spaces, cut to n as Postgres cuts them (`rules::typed::as_held`), so the Postgres port's typmod n + 4
+   holds for every value (`pg::typmod`; a named enum column goes as its type's oid). A length only grows (`ALTER
+   COLUMN … TYPE VARCHAR(m)`, m ≥ n, or to text, which drops it); a column holding text never takes
+   one (42804), since its rows were never checked, and `CREATE OR ALTER TABLE` refuses that before it
+   changes anything (`types::grows`). `CHAR(n)` is still plain text. `harness.py ddlgaps`:
+   "VARCHAR(n): a longer value refused (22001) by INSERT, Postgres, UPDATE, MERGE, COPY, an append and
+   an added column…".
+396. **A uuid column holds one spelling, and every door checks it** (`types.rs`,
+   `TableMeta::sql_types`): lower case with hyphens, so it compares, sorts and joins as text;
+   `defaults::check` refuses anything else (22P02). SQL reads the other spellings Postgres takes as it
+   does, found by their place in the statement, never by their text (`pg_types::rewrite`: a cast, a
+   string compared with a uuid or written into one), and so do key lookups (`serve::point`) and the
+   Postgres port's COPY (`types::spelled`). A column becomes a uuid only when made (42804 after): its
+   rows were never checked. The Postgres port sends a column it traces to a uuid as Postgres's `uuid`
+   (`pg_types::typed`, oid 2950), and Describe and the answer agree. `harness.py uuids`: "SQL reads
+   upper case, braces and no hyphens as Postgres does…" (a key lookup found nothing before
+   `serve::point` read its key so), "what isn't a uuid … is refused 22P02 by every write door…".
+402. **A JSON or JSONB column holds the text as written, and every write door checks it** (22P02). The
+   Postgres port types it 114 or 3802. Postgres's JSON operators and functions answer as Postgres 16 does,
+   refusals by SQLSTATE; they are planned ahead of datafusion-functions-json's, and only for text
+   (`pg_json.rs`, `pg_json_make.rs`, `pg_json_edit.rs`, `pg_json_sets.rs`). `harness.py jsons`,
+   `jsonedits`, `jsonfns`.
+433. **A value its column can't take is refused with Postgres's words and code, at every door** (`casts::into`,
+   `write::cast_given`): text that doesn't parse is 22P02 `invalid input syntax for type integer: "abc"`, text out of
+   range 22003 `value "…" is out of range for type integer`, a number out of range 22003 `integer out of range`
+   (`smallint`, `bigint`; `numeric field overflow` for a decimal); never a quiet NULL, never Arrow's words. INSERT, a
+   bulk INSERT, COPY INTO, the Postgres port's COPY, setval and a DEFAULT's check all cast through `casts::into`, and
+   a new write path does too. `cargo test --lib casts:: codes::`, harness `loads`, `found`.

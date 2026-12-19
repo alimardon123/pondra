@@ -1,0 +1,273 @@
+# The optimizer and SQL's answers
+
+The invariants to read before changing optimizer rules, joins, as-of joins, row patterns, numbers and their rounding, what runs learned (`optimize.rs`, `learned.rs`, `asof.rs`, `fsum.rs`, `literals.rs`, `matcher/`, `in_turn.rs`).
+
+Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a new one is added: the root
+`AGENTS.md`, "Invariants".
+
+43. **An as-of join is never run as a filter.** The marker errs if executed; a plan shape
+   `asof::Rule` doesn't know must fail loudly, not return every earlier row. And no WHERE may be
+   pushed into its looked-up side (`KeepOuter`; `asof_check.py`'s "filtered after the join"
+   differs from DuckDB without it).
+47. **Float sums keep their error term everywhere** (`fsum.rs`, `fvar.rs`). A sum of DOUBLEs is a pair (sum,
+   error) in every state: partial aggregates, what crosses the nodes, windows; so are a variance's and an average's
+   sums (`fvar::Moments`). An operator that added partial sums as plain doubles would bring back order-dependent answers
+   (TPC-H q15's `= max(...)`, TPC-DS q39's `stddev_samp / avg`: 11-08 audit H5); `harness.py sums` compares with
+   `math.fsum` on every node; `cargo test --lib fvar::`.
+63. **DataFusion settings that have their own switches are changed through `set`**
+   (`enable_dynamic_filter_pushdown`): assigning the umbrella field left the joins' own switch on,
+   and a changed table's anti-join, planned with its dynamic filter built, failed when the query
+   around it swapped its sides (`harness.py changes`' spread query fell back to one node).
+114. **An async function works wherever SQL's own do** (`optimize::AsyncBelow`): in a GROUP BY,
+   an ORDER BY, a window or a COUNT(DISTINCT), a projection below computes it. A spread plan
+   lets `AsyncFuncExec` (`async_func`) split, so each node runs its own rows. `harness.py
+   functions`: "a Python function anywhere a SQL one goes…" and "…each node runs its rows
+   through its own workers" fail without them.
+133. **A time without seconds is a timestamp** (`optimize::seconds`): the `Seconds` optimizer rule
+   gives a literal DataFusion would cast its `:00` before it is folded, and `query::strict` does
+   the same for rows being written. `harness.py found`.
+140. **`to_timestamp` answers a TIMESTAMP with no zone** (`optimize::register_zoned` re-makes
+   DataFusion's function with `naive()` config, and again in `with_updated_config`), whatever the
+   session's zone; text naming a zone is converted to UTC. `harness.py found`.
+190. **Spark's functions never change DataFusion's answers by default** (`store::spark`): only
+   names DataFusion doesn't have are registered. Spark's versions of shared names come only with
+   `datafusion.sql_parser.dialect = 'spark' | 'databricks'` (`settings::apply`), or under names of
+   their own (`spark_floor`, `sparksql::renamed`), which only `spark_sql('…')` writes for them.
+201. **An inner join runs before a LEFT JOIN only when it reads nothing of the LEFT JOIN's padded side**
+   (`optimize::OuterLast`): `(a LEFT JOIN b) JOIN c ON a.x = c.y` is `(a JOIN c) LEFT JOIN b`, never
+   when the inner join's keys or condition name a column of `b` (its NULL-padded rows would meet
+   it), and never past an as-of join (`asof::marked`: its plan has a shape of its own). The order
+   rule then sees the inner joins together; it counts an equality in a join's condition as a key
+   (`optimize::equalities`), since filters pushed into joins become keys only a pass later, when
+   projections already sit between them. `join_order.py`: "past an outer join, written badly, joins
+   the returns last" and "under an exists, written badly, starts from the nation" fail without
+   them; `tpcds_check.py`: 99 of 99 the same as DuckDB.
+204. **A global min/max skips only rows that can't change any of its answers**
+   (`optimize::MinMaxBounds`): DataFusion's filter for one (`a < least so far OR b > greatest so
+   far`), which the scans skip row groups and hot batches by, leaves out a min or max of anything
+   but a column, and one whose column has been NULL so far; nothing above the scan checks those
+   rows again, so `min(a), max(b + 1)` came back too low and `min(a), max(c)` NULL (0.30 and 0.31.0
+   too). Unless every bound fills at once (one aggregate; several of one column, or of columns never
+   NULL, and none with a FILTER), the aggregate keeps a filter of its own and the scans keep theirs,
+   which never moves from `true`. `harness.py minmax`: three of its seven checks fail without it.
+226. **What DataFusion answers wrong is mended where it goes wrong, and the query that showed it
+   stays a check** (`tools/random_sql.py`, D2): an IN list that isn't all values (a column, a NULL,
+   an expression) is ORs before DataFusion's simplifier sees it (`optimize::InListOfRows`, the
+   first logical rule: two lists of one column were intersected as sets of values, and `x NOT IN
+   (NULL)` was dropped); `ProjectionPushdown` leaves a projection on a filter that has one of its
+   own where it is (`optimize::GuardedPushdown`: DataFusion swapped them as if the filter's own
+   weren't there, and the columns pointed at others); a statement written back as text goes through
+   `text::sql` (sqlparser writes `- -3` as `--3`, a comment); DataFusion's aggregate schema
+   check is off (its two analyses of a CASE's nullability disagree; the rows are the same).
+   `harness.py friendly`'s last five checks fail without them.
+244. **What a run learned is a part of its history row, and only what it can vouch for**
+   (`learned.rs`, ADR-050): a query of `PONDRA_LEARN_MS` or more keeps each filter on a table 2× or
+   more off over 1,000 rows or more, named by its table and `learned::about` (the same text from the
+   logical plan and the running one). A filter that a join's dynamic filter, a top-N, a min/max or a
+   limit may have cut as it ran teaches nothing. `pondra.learned` reads the history the caller may
+   read and is never a remembered answer. `harness.py plans`.
+262. **The planner takes a measured share in place of its estimate only while a door's query is
+   planned, and a spread query's every node plans with its coordinator's facts alone** (`learned.rs`:
+   `planning`, `given`, `share`; `Slice::learned`; ADR-050 §3). A filter over a table that a run
+   measured counts as the share of the table's rows it kept (`optimize::size`; `learned::found` takes
+   shares of the whole table as the planner counts it, never of a scan its files' ranges pruned), and
+   a join order whose every input is so counted needs only 1.2× to be taken. Each node's copy is read
+   from the history's newer rows at most every 10 s, and only while queries are planned. Facts are held
+   to a bar measured on the same node, as warm (`learned::ran`): the run after a query's 1st, 2nd, 4th,
+   8th… with them is planned without them, and runs with them a tenth slower than the best of those,
+   twice in a row, have them set aside. A query is known by its words (`key`: comments and spacing
+   left out, so a benchmark's numbered comment doesn't make each run a stranger; `EXPLAIN` of it is
+   it and records nothing): a bar measured cold, or by text alone, never held a run to anything.
+   A node plans with its own facts only with `PONDRA_LEARN=on` (off by default since 0.34: on TPC-H and
+   TPC-DS they changed one plan and sped up none), and with a slice's always. A plan made anywhere
+   else (a view, a write's query) uses none. `harness.py learn`: the order starts from the filtered
+   customers once learned, on another node too (read from the history); same answer, no slower than an
+   equal node without; the bar run's plan among its runs; three nodes plan with the coordinator's
+   facts (a node without `PONDRA_LEARN=on` among them, fails without `Slice::learned`); read back after a
+   restart.
+292. **A join builds a table a thread only where that gives the same rows** (`optimize::SharedBuilds`): a
+   join whose side to build has a million rows or more, whose rows are then grouped by its keys
+   alone, or a semi or anti join checking only its keys of a table of 50,000 rows or more for a
+   million rows or more (TPC-H q4), hashes both sides by the keys instead of building one table
+   every thread probes; never a NOT IN's (null-aware: its one table must see every NULL of the
+   subquery, as DataFusion keeps it), a HAVING's few groups (`HavingBuilds`) or a spread query's
+   joins (its exchanges are the spread analysis's). `harness.py hot`: "NOT IN a subquery with a
+   NULL keeps no row…" fails with a NOT IN hashed (the threads that never met the NULL keep their
+   rows).
+295. **SQL answers with the optimizer off** (`optimize::Runnable`, the last analyzer rule): under
+   `datafusion.optimizer.max_passes = 0` every scalar function is replaced by what its simplifier
+   makes of it, as the optimizer would. `arrow_cast`, `coalesce` and `nvl2` run only as that CAST or
+   CASE, and Pondra writes `arrow_cast` (an INSERT's typed VALUES, a bound value) and `coalesce` (an
+   `UPDATE … FROM`) itself. `harness.py found`: "with datafusion.optimizer.max_passes = 0, an INSERT
+   into a DOUBLE column, UPDATE … FROM, arrow_cast and coalesce answer".
+296. **An avg over a DECIMAL is rounded at its last place, in a query and in a view alike** (`avg.rs`):
+   DataFusion's accumulators work it out one place further and `RoundedAvg` rounds that place away, half
+   away from zero, keeping DataFusion's type, decimal(p + 4, s + 4); a materialized view finishes its avg
+   from its kept sum and count with `pondra_avg_of`, the same arithmetic (`finish.rs`). Decimals over 24
+   digits keep DataFusion's answer, cut off, in both. TPC-H q1's `avg(l_quantity)` came back 25.522005 for
+   25.5220058…; `harness.py sums`: "avg(DECIMAL) rounded at its last place == Python's Decimal… and in a
+   materialized view" and "…ties away from zero"; `finishes`: "an avg of a DECIMAL is exact".
+297. **`x IN (subquery)` and `EXISTS` outside a WHERE are three-valued** (`optimize::SubqueriesMarked`):
+   in a projection or an aggregate each becomes a left mark join, as a WHERE's does; when either side can
+   be NULL, an uncorrelated IN asks one scalar subquery whether the values hold a NULL, and a correlated one
+   adds a mark join that also matches NULLs, so "no match" and "unknown" stay apart. Only plans DataFusion
+   couldn't run are rewritten. `harness.py friendly`: the eight IN and EXISTS forms == DuckDB's answers,
+   spread too.
+360. **A row pattern is matched in the standard's order of preference, and only a window function sees it**
+   (`pattern.rs`, `matcher.rs`, ADR-073): `MATCH_RECOGNIZE` is rewritten where SQL comes in into plain SQL
+   around `pondra_match` (or `pondra_matches` where a skip rule lets matches share rows), so the result cache,
+   a spread query and history see ordinary SQL. Its `PATTERN` is read by the matcher's own parser, since
+   sqlparser takes `a {- b -} c`'s `{` for a count. A lake table's ties on the `ORDER BY` go in `_row_id`
+   order, so every node and every run finds the same matches. A coded error raised inside the window function
+   keeps its SQLSTATE (`matcher::external`). `harness.py patterns`: 600 random patterns == a reference matcher
+   written from the standard; three nodes == one node.
+401. **An INSERT's literal rows are DataFusion's, without its planner** (`literals.rs`, from `write::rows_of`):
+   a `VALUES` of literals, casts of them and the statement's time functions is built as the planner would
+   build it (its own `sql_to_expr` and `simplify`, one start time a statement, the session's
+   `optimize::config`, `optimize::seconds`, `values_typed`'s casts, a cast to an integer rounded as
+   `casts::Rounds` rounds it), and anything else (another call, arithmetic, a placeholder, a cast that
+   fails, two types in a column, a session's own settings) is planned. Only how the batch is made changes,
+   never where it goes. `cargo test --lib literals` compares both paths value by value.
+403. **A lateral over a function's rows is one unnest pass** (`lateral.rs`): `FROM t, f(t.x)`, `CROSS JOIN
+   LATERAL`, `LEFT JOIN LATERAL … ON true` padded with NULL. Any other lateral stays DataFusion's. A
+   function's rows over an outer query's column are refused by name, never left to the physical planner.
+   `harness.py lateral`.
+415. **A number with an exponent is a whole decimal, and what a query is said to give is what it gives**
+   (`optimize::WholeLiterals`, `query::run_schema`). DataFusion types `1e15` as a decimal of negative scale:
+   Arrow's cast to a float divides by `10^scale` (`CAST(1e15 AS DOUBLE)` was `9.999999999999999e14`) and
+   Parquet has no negative scale (a table made from one couldn't be written). The first analyzer rule makes
+   it the same number at scale 0 (Decimal256 past 38 digits, a float past 76). Anything that defines columns
+   from a query (`CREATE TABLE … AS`, `POST /insert`, a view's or a task's table, `COPY … TO` Delta or
+   Iceberg) or describes them before it runs (Flight's info, a Postgres Describe, the Postgres catalog's
+   views, an empty answer) takes the analyzed schema through `run_schema`, never the planner's
+   `df.schema()`: the analyzer's rules change types the rows then have. `harness.py found`: "a number with
+   an exponent is a whole decimal…" and the bulk door, task, Delta and topic-view checks; `flight`: "the
+   FlightInfo schema of SELECT 1e15 AS x is decimal(16, 0)". An expression planned with no analyzer of its own goes
+   through the same helper (`optimize::whole_literals`: a DEFAULT, a CHECK, a Python table function's arguments, a
+   bucket's expression), and so do the paths that fold a literal without planning it (`literals::fold`, the fast
+   INSERT path; `vars::folded`, `DECLARE`, runs the analyzer); a VALUES list is typed again once its literals change
+   (`optimize::settled`). `harness.py found`: "INSERT … VALUES (1e15) and INSERT … SELECT 1e15 store the same…",
+   "DECLARE $x = 1e15…", "…a keyed table's DOUBLE to 1e15…", "a column DEFAULT 1e15…".
+437. **A join's keys cut the rows an aggregate on its probe side groups** (`keys_below.rs`). A hash join's dynamic
+   filter (its build side's key ranges and hash table) passes down through an aggregate on grouping columns, since it
+   only drops whole groups, but a scan of hot columns takes no row filter (`hot::HotSource`), so nothing below took it
+   and the join never built it: TPC-H q20 grouped 909,000 lineitems into 543,000 groups for a semi join that kept
+   5,830. `KeysBelow` puts a `KeysExec` under each grouping aggregate reached from a probe side through projections,
+   exchanges and filters, just before `FilterPushdown(Post)`; it takes the dynamic filters that come down to it and
+   that nothing below filters rows by, and they still go on down for a Parquet scan. `KeysUnused` takes away one no
+   filter came down to, so other plans stay as they were. Until the build is in the filter is `true` and rows pass.
+   Each filter, once it has checked 32,768 rows, stops if it kept more than half (a store key that every row has, a
+   semi join below that already cut the rows), and the others go on. In-process at SF1 against main, interleaved:
+   q20 71.0 -> 36.7 ms (CPU 231 -> 104 ms; DuckDB 2.0 31 ms), TPC-DS q59 127.6 -> 89.7 ms, TPC-H 0.97x and TPC-DS's
+   20 queries with one 0.99x in all, none slower past the A/A band; of TPC-H only q20's plan changes, and TPC-DS's 99
+   answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices as they are
+   planned; `KeysBelow::in_step` takes a shuffled query's step's own plan, whose exchanges are its leaves.
+   `cargo test --lib keys_below::`
+438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
+   q <= 20) OR (q >= 20 AND q <= 30)` is `q >= 1 AND q <= 30`, two comparisons a row instead of six and no ORs.
+   DataFusion derives such ORs for a scan from a query's ORed conditions (TPC-H q19, TPC-DS q13, q48, q85) and works
+   them out on every row. `RangesOnce` rewrites each filter's predicate just before `Turns` (480). A row's answer is the
+   same (a value is in the union exactly when it is in the one range; a NULL is NULL either way); only columns whose
+   values order as the kernels order them (not floats: -0 and NaN), bounds of the column's own type, parts that
+   overlap or touch at a value one has, and no part no value is in. In-process at SF1 against main, interleaved,
+   both orders: q19 106-110 -> 91-92 ms, TPC-DS q13 80-90 -> 75-80, q48 91-118 -> 90-99, q85 107-125 -> 103-109;
+   only those plans change, and the answers are the same (`logs/round36/or-ranges-2026-11-02.txt`).
+   `cargo test --lib or_ranges::`
+448. **A float IN list answers as its `=`s do: -0.0 is IN a list holding 0.0** (`zeros_in.rs`). DataFusion's comparisons
+   make the two zeros one, but the set an IN list of floats is checked against compares bits, so `-(c0 + c1) IN (2.0,
+   0.0)` kept no row where the sum was 0.0 (`random_sql.py --seed 20261102`, the nightly; Postgres and DuckDB keep
+   them), nor did `a = 0.0 OR a = 2.0`, which the simplifier makes an IN list. `ZerosIn`, after the simplifier, takes
+   the zero out as an `=`: `x IN (2.0) OR x = 0.0`, `x NOT IN (2.0) AND x <> 0.0` (an IN list is the OR of its `=`s,
+   NULLs alike). Lists with no zero, and lists over a volatile value, are left as they are; joins, IN of a subquery and
+   GROUP BY already took the zeros as one. A float's `CASE x WHEN a` is `CASE WHEN x = a` there too, and its NULLIF(x, y)
+   is `CASE WHEN x = y THEN NULL ELSE x END`: both compared bits (`CASE x WHEN 0.0` missed a -0.0, NULLIF(-0.0, 0) wasn't
+   NULL), and a value they give back keeps its sign. Not yet: a window's peers (rank() over -0.0 and 0.0).
+   `cargo test --lib zeros_in::`
+451. **A comparison written value first is the same comparison to the filter pushdown** (`optimize::ValuesRight`).
+   DataFusion's filter pushdown merges one column's comparisons (`simplify_predicates`) as if the column came first:
+   `s = 'b' AND 'b' = s` was FALSE, and `s <= 'b' AND 'b' > s` kept `s <= 'b'`, letting 'b' in (`random_sql.py --seed
+   20261102`). Its simplifier swaps a literal as written itself, but not one that is a cast until folded (a lake's text
+   is Utf8View, so `'b'` is) or a folded expression (`('ab' = 'b') > t`). `ValuesRight`, just before the pushdown,
+   writes each filter's `value op column` as `column op' value`, and each join's ON (a LEFT JOIN's comparisons of its right
+   side are moved into a filter there and merged in the same pass: 11-03 audit H6). `cargo test --lib optimize::tests::a_value_written_first`
+459. **A DECIMAL `x * 0` is the zero of the product's type, and `x % 1` is its fraction** (`optimize::DecimalIdentities`).
+   DataFusion's simplifier, for an `x` that can't be NULL, made `x * 0` the zero as written, of the zero's type (a CASE or
+   COALESCE around it was refused, its branches' types apart: `random_sql.py`'s `zero-times-decimal`), and `x % 1` zero,
+   though `3.50 % 1` is 0.50. `DecimalIdentities`, just before the simplifier, writes the first as the product's zero and
+   the second as `x % -1`, the same remainder, which DataFusion leaves; the zero or one is any constant that folds to one.
+   `cargo test --lib optimize::tests::a_decimal_times_zero`
+477. **A subplan that appears more than once alike runs once** (`reuse.rs`). A query that names a CTE more than once
+   is planned with a copy at each use, and each copy read and grouped its tables again. `Reuse` finds the subplans
+   whose text is the same at two uses or more, once the filters are pushed down (uses the filters reach differently
+   aren't alike), with what each scan reads where its text doesn't say (`source`: rows in memory, a transaction's
+   writes or a VALUES list, show only their batch counts, so two such tables are told apart by their arrays, and a
+   scan Pondra doesn't know is alike only to itself), and wraps each that groups, joins or windows and gives a small part of what it reads (an eighth at
+   most, or a grouping at its top) in a `ReuseExec`: the first use to run a partition runs the one copy and holds its
+   rows, counted in the query memory (each buffer once: an aggregate gives one batch's slices), and every use reads
+   them, until the plan goes (a read past the uses counted, a plan run again, gets the same rows); past the memory
+   they go to disk and every use reads them there. A partition being held is kept in its slot, not in the use running
+   it: a use dropped halfway (an anti join whose build side is empty drops its probe side) leaves it to the next use,
+   which goes on from there, and a run that fails tells every use why. No use runs its own copy beside the one that
+   ran (a scan's partitions share its files out as they run, so one partition of a second copy, run alone, reads them
+   all, and an exchange gives each partition out once). A plan reset to run again (`fresh`'s kept plans, a recursive
+   query's rounds) drops its `ReuseExec`s and runs each use's own copy. A held copy takes no dynamic filter from above, so a use on a hash join's probe side whose grouping the join's
+   keys would cut (`keys_below`) keeps its own copy, unless the build side is a whole table or holds another use of
+   the same copy (q23's `frequent_ss_items`, wanted for 4,200 items of 102,000). It runs just before `KeysBelow`, and
+   not on a spread query's slices. At SF10 in process against main (#642 and most memory): TPC-DS 68.6 -> 64.9 s
+   (q14 3.75 -> 2.01, q36 1.10 -> 0.34, q47 1.81 -> 0.67, q23 3.21 -> 2.17, q64 2.37 -> 1.95, q65 0.70 -> 0.37),
+   TPC-H q15 1.01 -> 0.55; the queries flagged slower hold no copy and are as fast run interleaved; the same answers.
+   `cargo test --lib reuse::`
+478. **A grouping by a dimension's text columns groups the big table by its keys first** (`eager.rs`, eager aggregation).
+   An aggregate over inner joins whose grouping names two text columns or more, or grouping sets, from whole tables
+   that give no aggregate an argument and join by equalities (the dimensions), is planned as a grouping of the rest by
+   the columns the dimensions join on and its own grouped columns (all of fixed width), the dimensions joined to those
+   groups, and the grouping done again: a sum of sums (never a float's: its one sum is rounded once, `fsum.rs`), a sum
+   of counts (0 for none), a least of least values, a greatest of greatest, an integer's average as its sum over its
+   count. A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
+   inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
+   leave the plan as it was. It looks through a projection of columns as they are (the join order puts one over the
+   joins it reorders) and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
+   q86 0.079 -> 0.070, q23 1.89 -> 1.80; every other TPC-H and TPC-DS plan as it was; the same answers.
+   `cargo test --lib eager::`
+480. **A filter works its conditions out in turn** (`in_turn.rs`): each on the rows the ones before it kept, and on only
+   the columns it reads, as DuckDB's selection vectors do. DataFusion works an AND out a level at a time and copies a
+   batch, all its columns, for the next level only where one condition alone keeps a fifth of the rows or fewer;
+   otherwise every condition runs on every row. `InTurn` runs the conditions on the whole batch while they keep more
+   than a fifth of its rows (a mask, ANDed), then on the rows left (their indices, each condition's own columns taken).
+   A row's answer is the same, no condition runs on a row it didn't before (no error the written order hid shows up),
+   and the conditions keep their written order. `Turns`, last of the physical rules, wraps each filter of two or more
+   conditions in an `InTurnExec`, which is that filter to everything that looks at a plan (its downcasts through
+   `downcast_delegate`, its name, its EXPLAIN text, its properties and estimates) and runs it with `InTurn` for its
+   predicate. It replaces `AndsOnce`'s right-deep ANDs. q6's five conditions: 14.2-17.8 ns a row as DataFusion plans
+   them, 8.5-10.0 right-deep, 4.9-5.6 in turn. In a node, hot, TPC-H SF10: q6 0.65x, q12 0.64x, q19 0.82x, the other
+   12 it touches level; TPC-DS SF1 0.98x in all (q28 0.53x); SF10 the same within the noise (the 34 that swung, cold:
+   0.97x, 0.87x to 1.03x each); every answer the same (`logs/round36/in-turn-2026-12-01.txt`).
+   `cargo test --lib in_turn::`
+481. **A partial aggregate finds few groups with a table of its own** (`few_groups.rs`). DataFusion finds the group of
+   a row of two or more keys a column at a time (a hash of each, a probe, each column compared in its own pass), and
+   of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took 14.6 ns a row at SF10, a
+   third of the query. `FewGroupsExec` reads each key as one 128-bit word (a fixed-width value's bits, a string of 12
+   bytes or fewer its view, which holds all of it; NULL a word no value has) and finds the group with one hash and one
+   probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
+   rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
+   their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a key string
+   longer than 12 bytes, or where the memory pool refuses the table's growth, the groups so far go up as they are and
+   the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
+   to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
+   physical rules, wraps a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
+   filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
+   them or one string (one fixed-width key DataFusion finds about as fast); the wrapper is that aggregate to
+   everything that looks at a plan, as `in_turn::InTurnExec` is its filter. TPC-H SF10 hot, both nodes up and
+   interleaved in both orders: q1 0.89-0.92x with the rule on against off in one program (0.93x against main); q4, q5
+   and q21 (which it takes or hands on) 0.98-1.01x; q3, q7, q9, q12, q16, q20 and q22 level within their A/A spread.
+   TPC-DS SF1 0.995x over the 99, the ten it flagged level when run 41 times in both orders, every answer the same;
+   SF10, one node at a time, 0.973x over the 99, q01 0.955x. Against main, q5 read 1.05x where the rule on and off in
+   one program read 0.99x: two programs differ by where their code lands, so a few percent is settled within one.
+   `cargo test --lib few_groups::`
+486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
+   or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
+   column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because
+   DataFusion drops a derived table's ORDER BY without a LIMIT. q keeps its own, so its LIMIT takes the same rows. Left as
+   it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
+   q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
+   alone), before `past_names`. `cargo test --lib wrap_order`

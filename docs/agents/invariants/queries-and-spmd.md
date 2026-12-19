@@ -1,0 +1,274 @@
+# Queries across the nodes
+
+The invariants to read before changing planning and running a query on every node, slices, shuffles and buckets, key ranges, hot columns, answers and the result cache (`spmd.rs`, `spmd/`, `query.rs`, `hot.rs`, `answer.rs`, `guard.rs`, `serve.rs`, `skew.rs`).
+
+Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a new one is added: the root
+`AGENTS.md`, "Invariants".
+
+14. **A cached result is valid while what it reads is as it was**: the versions of the tables it reads
+   (`Catalog::seen`, sqlp1205/R1), or else exactly one catalog version (`Catalog::version`), which only
+   exists where every read reflects exactly that version: the leader (last committed write) and
+   nodes with the in-memory catalog (last streamed commit). Identical queries in flight share one
+   computation that covers only requests which arrived before it started. `stale_ms` is the one,
+   opt-in, exception.
+27. **Every node plans a distributed query alike.** A slice is scanned through `ShareExec`, which
+   reports the whole table's size, and has 2+ partitions; a table read whole through `WholeExec`,
+   which reports its size from the catalog (not from what the node holds decoded or in its log);
+   every node plans with the coordinator's partition count (`Slice::partitions`). The coordinator
+   compares each node's plan shape at every step and falls back to one node on any difference.
+28. **A shuffle never carries a whole copy** (`spmd::spread`): a hash exchange over rows every
+   node has in full stays inside the node, and what reaches the coordinator is split. New
+   operators are refused until the analysis knows them.
+30. **A shuffle's scratch folder has the node's own id in it** (`spill::dir`). Two nodes in one
+   process share its spill folder and name their buckets the same way; without the id they write
+   over each other's rows and the answer is quietly wrong. This is what `tools/shuffle_spill.py`
+   caught when the id wasn't there.
+31. **A step's buckets are kept, not taken** (`spmd::fetch`, `bucket`): reading one clones it, so
+   a step that has to be run again reads the same rows. A step run again runs fresh operators
+   (`Shuffle::again`: `reset_plan_states` in `received`), under piece names of its own (`r`):
+   DataFusion's scans hand out their files from a queue their first run empties, so a second try on
+   the same plan read no rows and answered as if that node's share were empty (since before 0.34). A
+   bucket a node doesn't hold is an error (`kept`), never an empty one. Everything a job spilled
+   goes when the job ends (`Drop for Job`, `gc`, `?drop=true`), and a dead process's goes with its
+   spill folder (invariant 419). A gather's spill is freed by the guard its response stream holds
+   instead, since nothing retries it. `shuffle_spill.py`: "a step that fails once on a follower
+   answers on its second try with the same rows as one node" (a quarter of the keys missing
+   without it), and `PONDRA_DEBUG_FAIL_STEP` with `spread_tpch.py` (22 of 22).
+32. **Every node splits the same rows the same way.** `spmd::scatter` runs a stage's partitions at
+   once, each into buckets of its own, and joins them in partition order at the end; the hash is
+   DataFusion's `BatchPartitioner` over the exchange's own expressions. Anything that made the
+   split depend on arrival order would send a key to two nodes.
+33. **Every exchange adds up in the same order** (`spmd::scatter`, `spill::chain`, `Received`):
+   rows are hashed once into `nodes × partitions` buckets (bucket `i` → node `i / parts`,
+   partition `i % parts`, which is DataFusion's own `hash % parts`), and a partition reads every
+   node's bucket for it in node order; the coordinator reads the nodes' results the same way.
+   Reading them as they arrive made float sums differ run to run (TPC-H q15's `= max(...)`).
+34. **Tables not sliced are read at the coordinator's snapshot** (`Slice::whole`, `upto`,
+   `query::table_view(.., Some(upto))`): every node reads the very same rows of a small or keyed
+   table, waiting (10 s) for its log to reach `upto`. Reading each node's own catalog let two
+   nodes see a commit apart. Plan shapes don't count `CoalescePartitionsExec` (`shape`): whether a
+   table's partitions are gathered depends on what `hot.rs` holds decoded, not on the query; nor an
+   aggregate's `ordering_mode`, which follows from the orders a node's reading of a table gives it
+   (TPC-DS q66 and q75 fell back to one node).
+35. **A scalar subquery is answered before anything that uses it runs** (`spmd::hoist`): a shuffle
+   takes the `ScalarSubqueryExec`s out of the plan, and `step()` fills their shared answer slots
+   as soon as the exchanges they read are done — on every node, from the same all-gathered rows.
+   A shuffle's pieces are compacted (`answer::compact`, invariant 202) before they are counted or written: a
+   `Utf8View` slice otherwise carries every string of the batch it was cut from.
+36. **A key range holds its NULLs once.** The first range holds every NULL of the key: a piece
+   that may hold one (`DataFile::nulls` lists the column, or doesn't say) is read by the first
+   node too, and every node filters to its range (`ranges::overlaps`, `Range::expr`). A tiered
+   file holding NULL keys went only to the node owning its range, and the NULLs were lost.
+37. **`Ranged` means co-located by value, and only a column traced unchanged from its slice is a
+   range key** (`spmd::ranged`): through projections, filters, aggregations' groups and joins — but
+   never the side an outer join pads with NULLs, whose NULLs sit wherever the unmatched rows are
+   (`harness.py scale`'s "grouped by a padded key" returns a different answer without it).
+38. **A slice reports no orderings or constant columns** (`ShareExec::props`,
+   `maintains_input_order` false). A node whose files all held one value of a column planned the
+   query differently from the others.
+39. **A hot partition is shared out only where the join allows it** (`skew::joins`): an inner join
+   either side, a left/semi/anti join its left, a right join its right, never a full or NOT IN
+   one; and nothing above it in its step may need a key's rows on one node (an aggregation by
+   the key, another shuffled join). The split side stays where it was hashed; the other side goes
+   to every node, into the partition of the same number (a join only pairs equal keys).
+44. **An as-of join sees all of a key's rows on its looked-up side** (`spmd::asof`): that side
+   whole, both sides hashed by the key (a node's partition *i* holds the keys of a whole copy's
+   partition *i*: invariant 33), or all-gathered.
+51. **A node plans stored views after its shares are in place** (`spmd::plan`:
+   `query::register_views` again). A `ViewTable` keeps the table it was planned over; planned
+   over whole tables, a spread query over a view counted every row once per node
+   (`harness.py schemas`: "queries over views spread" fails without it).
+54. **A remembered answer is kept by every lake it reads** (`Lake::version_for`): this lake's
+   catalog version and those of the attached lakes the query, or a view it reads, names (where the
+   tables it reads aren't known: `KeptBy::At`; an attached lake's read is never known, so it is kept so). Keyed
+   by this lake's alone, a query over an attached lake kept its answer after a write there or a
+   `DETACH` (`harness.py schemas`' `ATTACH` check failed on one node without it).
+59. **A changed table's `{t}$deleted` is read as of the query's snapshot** (`Pruned::at`), also in
+   a slice of a spread query that reads none of the table's log (`upto` 0): its files hold rows
+   changed since. Read as of the slice's `upto`, a spread query counted deleted rows and both
+   versions of updated ones (`harness.py changes`: "spread over three nodes == one node"). Every
+   slice waits for its node to see the coordinator's snapshot first.
+60. **A query spreads only when it pays, unless asked to** (`guard.rs`). A node that knows nothing
+   about a query yet runs it itself, and learns from it. `harness.py guard`: "over a slow
+   network, queries that would shuffle stay on one node", "over a fast one, they spread", "?spread=1 spreads anyway".
+72. **A query that ran both ways goes the way that was faster** (`guard::ran_spread`), unless the
+   network is pretended (`PONDRA_LINK`: the model alone, as the tests need). One spread run slower
+   than here doesn't decide alone (`guard::spread_runs`: the other nodes saw the query cold), so
+   the model decides until a second agrees; one slow first run kept the cluster bench's q1 on one
+   node for good (`harness.py guard`: "one spread run slower than here doesn't decide alone").
+   Every run here is timed (`app::App::query_listed`), however quick: kept only past 20 ms, a query
+   learned spread was never known to be faster here, and the third node of `harness.py guard`
+   spread it now and then. Only the bytes it read, for this node's rate, wait for a run of 20 ms.
+79. **A keyed table with `order_by` is never read by shadowing** (`query::table_view`): a newer
+   generation may hold an older event. Reads, folds and compactions take each key's greatest
+   `order_by` then the last `_ord` (`latest_sql`); lookups and point queries go through SQL
+   (`harness.py dedup`).
+80. **A keyed table's `_deleted` is shown only to a query that names it, decided alike on every
+   node** (`query::names_deleted` over the query and the stored views it reads, in `session_for` and
+   `spmd::plan`): nodes that disagreed would plan the query differently.
+87. **Rows sent with a request are its own, on that node only** (`query::SENT`, a task-local: its
+   sessions register them; `App::query_as` never spreads a query that has them; no result cache).
+88. **An answer with no rows keeps its columns** (`App::query_as`: one empty batch with the
+   plan's schema): a frame learns its columns from `LIMIT 0` (`frames_check.py` fails without it).
+100. **A `COPY … TO` a folder spreads only when every row is written by one node from its own
+   share** (`spmd::copy`: the plan is `Split` with no exchange and no sort on top; the coordinator
+   writes its share and the log tail). A spread that fails takes away what it wrote, then one node
+   writes it all. `harness.py outside`: "…an aggregate or a LIMIT… from one node" and "…a lake
+   table's files and its log tail" fail without it.
+123. **A live query sends an answer only when one of its tables changed and the answer with it, and
+   nothing runs once its client goes** (`live.rs`: a print of its tables' definitions and the
+   commits touching them; a keep-alive line every 15 s notices a gone client). `harness.py live`:
+   "…none for other tables or the same answer" and "closed: nothing runs…" (`/stats`
+   `live_queries`). A page's live queries share one connection (`POST /live` with `queries`, each
+   line naming its own: `live.js`): a stream each, six Live cells held all six of a browser's
+   connections to the node, and every other request waited. `harness.py live`: "several on one
+   connection…"; `console_check.py` (`work`): seven live cells, then Python.
+135. **A `files()` listing is never a remembered answer** (`server::query`'s volatile words): files
+   change without a catalog commit. `harness.py found`.
+171. **A page of an answer is that answer's rows** (`pages.rs`, `server::page`): every answer the
+   console gets is kept whole, under a random id, and a page is a slice of it: the same rows in the
+   same order, never the query run again while it is kept; a download (`/sql/pages/{id}?format=`)
+   writes every row of it, and only once it is gone does the console run the statement again. Kept within
+   `PONDRA_PAGES_MB`, 20 minutes after it was last read; a page of one gone is `410`, never another
+   answer's rows. `harness.py found`, `console_check.py` (`grid`).
+187. **A key lookup isn't planned, on any door** (ADR-036 §6): `serve::point` recognises one (a
+   literal or a parameter); Postgres answers it before anything else in `pg::run`, its `Describe`
+   and parameter types from it too; in a transaction `statement::lookup` (phase 0, every door); a one-key UPDATE of a keyed
+   table is `txn::point_change`, in a transaction or not.
+199. **A query's session is a copy, and only its functions are shared** (`Lake::session_with`):
+   the functions, planners and rules every session has are made once a partition count and
+   copied; each copy gets catalogs of its own, so the tables, views and temporary tables a query
+   registers are its alone, and what a session changes (settings, its functions) changes its
+   copy. Nothing that holds the lake goes into what is kept (`files()`, `file_read`, `secrets()`
+   are registered on each copy), or the lake would never be dropped. With the catalogs shared,
+   `harness.py temps` fails at its first `CREATE TEMP TABLE … FROM orders` ("the table orders
+   already exists": the last query's tables were still registered).
+202. **An answer carries only its own rows' strings** (`answer::compact`): a string or binary view
+   points into a buffer it may share with every other row of the page or batch it came from, and
+   Arrow IPC sends every buffer a view points into. So an answer (`App::query_as`), every IPC stream
+   (`answer::ipc`, `log::encode_ipc`), Flight's streams and a shuffle's pieces copy out views whose
+   buffers are mostly other rows'. Without it a `LIMIT 5` of a 50,000-row table was 3.2 MB as
+   Arrow, a 10-row ClickBench answer 220 MB (and too big for the result cache).
+   `harness.py found`: "a few rows of a table's, sent as Arrow (HTTP, Flight), carry only their own
+   strings".
+203. **A hot batch is skipped only when its ranges rule it out, and its filters stay above**
+   (`hot::HotSource`, `Skip`): every hot column of an ordered type (integers, dates, times,
+   decimals; not floats or strings) keeps each 8,192-row batch's least and greatest value, NULLs
+   and rows, and a scan skips the batches its pushed filters can't match, as a Parquet scan skips
+   row groups (`PruningPredicate`), while saying `PushedDown::No`, so every row is still filtered
+   above. A fetch turns skipping off. A dynamic filter is looked at again as it moves, soon at
+   first and then ever later (a top-N moves its bound after every batch, and each look costs about
+   a batch). A top-N reads the batches in its first key's order (`TopFirst`, through filters,
+   projections and exchanges; DataFusion's own sort pushdown stops at a filter), never a scan with
+   a fetch, and its sort stays above: only the batches' order changes. The source never shows its
+   predicate (`apply_expressions`): a join builds its dynamic filter only for a plan that shows it, and
+   building them made TPC-H from memory a tenth slower. `harness.py hot`: a range of the time, a
+   top-N either way (through a filter too) and a key skip batches, and NULL-sensitive filters over
+   a batch of NULLs answer as the model does (fails on a build without it; the newest rows skip
+   nothing without `TopFirst`).
+211. **A key lookup reads `_deleted` only where it is valid** (`serve::lookup`): a NULL's value bit
+   means nothing. `upgrade_check.py`'s "a key looked up (GET /lookup, a point query) as SQL reads it".
+212. **A hot column's batches share one allocation per file column, and a buffer several batches
+   share stays shared** (`hot::whole`): each distinct buffer is copied into it once, and each
+   batch's buffers are pieces of it that say their own size. In the decoder's buffers the columns
+   kept its short-lived ones' pages from being given back (the process held twice what they
+   count); copying each batch's strings out made a join on a low-cardinality string column carry
+   and count a copy per batch (TPC-H q12's build 235 MB instead of 68, and slower); slices of one
+   array would count a whole file per batch. `harness.py hot`; TPC-H q12's `EXPLAIN ANALYZE` from
+   memory.
+213. **A lookup's index of the log tail holds for one `tiered` mark and the key's types, and the row
+   a hash names is checked** (`serve::Tail`): it is extended with only the segments after the last
+   it holds, in order, a later row winning; when the table's `tiered` moves it is made again (the
+   segments before it may be gone), and a row whose key isn't the one asked for (two keys of one
+   hash) sends the lookup back to scanning the tail. `harness.py upsert` (3,400 lookups against a
+   model through compactions and a restart), `begin`, `dedup`, `layouts`.
+228. **An `INSERT … SELECT` or `CREATE TABLE AS` is written by every node only when its rows split as
+   they are, under one reserved commit** (`spmd::insert`, `writers`, `/cluster/insert`): the query's
+   biggest append table sliced, the rest read whole, no exchange and no sort on top (a `GROUP BY`, a
+   join that shuffles, an `ORDER BY` or a `LIMIT` is written from one node), and this node writes its
+   share and the log tail. Every share stamps its rows under the one `Reserved` version with a block
+   of row ids of its own (`To::block`), or not at all when something follows the table (invariant
+   159); the shares' columns must agree, and the leader records every file in one commit with the
+   job's mark, so a retried job writes nothing. A share that fails leaves its files to the orphan
+   sweep, and this node writes it all. A spread query that names a system column gets them in its
+   tables, as `session_for` gives them (`spmd::shared`: it fell back to one node). A history view
+   (invariant 183) is never sliced (`spmd::sliceable`: a version's `__end_at` is the next version's,
+   in whichever file) and every node reads it through `views::history_view`: a spread read counted
+   its deleted versions (since round 33). `harness.py insert`: "every node writes its share" (the
+   followers' object writes), the rows, ids and one version, "a GROUP BY is written by one node", "a
+   history view spread == one node…", "nothing fell back… (a spread query naming _row_id too)".
+229. **A table's kept log tail holds for one `tiered` mark and one read schema, and a query reads only
+   the part its snapshot covers** (`query::Tail`, `tail_rows`): it grows only by the segments after
+   `through`, in order; a query as of an older commit (a transaction's snapshot, a spread query's
+   slice) takes the rows up to its segment (`ends`), never a later one's; a slice read at an older
+   mark never replaces the node's own; a node keeps 128 MB of tails at most. An append table that
+   never changed is planned straight from its tail and its files when the hot columns are on
+   (`plain_scan`: the rows `raw` reads), any other table as before. Conforming every segment again
+   for each query, a batch a segment, made dashboards three times as costly while rows streamed in.
+   `harness.py tails`: every read == a model while rows land, a transaction's snapshot held while
+   other reads move past it, rows from before an added column, through tiering. The decoded segments
+   under it (`store::Tail`, 256 MB at most) go up to a table's new mark as soon as the node sees the
+   commit that moved it (`Lake::arrived`), read or not: kept until a read, a table only written after
+   one read held them (`fluss_bench.py`: 267 MB of a node's 740 once idle). `harness.py tails`:
+   "decoded log rows go when their table is tiered, with no read since".
+288. **An answer is counted until it is sent, and a big one goes in pieces** (`query::collect`,
+   `server::answer`, `stream`). A query's answer counts in the node's memory for queries as its
+   batches come, each buffer once (`RecordBatchMemoryCounter`: a page's batches share their
+   strings' buffers), and one that would pass it is refused (53200) instead of growing the node
+   past it. Over HTTP the count is held (`query::HELD`) until the body's last byte is sent. An
+   answer bigger than the results cache keeps (1 MB of Arrow, or `PONDRA_STREAM_MB` when lower;
+   `statement::big`) goes as JSON, CSV, TSV, NDJSON or Arrow, at every door that takes a format, in
+   pieces of about 1 MB, written on the queries' runtime a piece or two ahead of the client, never
+   rendered whole. Only a whole body is remembered (`Results`) or handed to the requests that
+   waited for the same query; those a streamed run covered run on their own. The Postgres port,
+   Flight and MCP let the count go when the answer is made. `harness.py answers_big`: every
+   format's pieces == the whole answer; a text table bigger than a 0.25 GB node's memory refused
+   (53200), the node answering after; 3M rows' peak at least half their JSON under holding them
+   whole before the first piece (259 MB against 439 when written). A door's own query sends its answer from its plan
+   (invariant 421).
+289. **A node runs at most `PONDRA_QUERIES` queries at once** (`app::TURNS`: four a core, 16 at
+   least), the rest in the order they asked, and one that waits `PONDRA_QUEUE_SECS` (60) is
+   refused (53300: a client asks again, or another node). A query run inside one this task runs (a
+   procedure's, a script's, a probe of DuckDB's spellings) uses its caller's turn (`TURN`), never
+   waiting for one its caller holds; the cluster's own calls (a spread query's shares and stages)
+   take none, or a coordinator holding every turn would wait for shares waiting for one.
+   `pondra_queries_running` and `pondra_queries_waiting` count them. `harness.py answers_big`:
+   two turns and four slow queries, two at once and the rest refused (53300) or answered after;
+   one turn does for a PIVOT, which asks the data first.
+400. **Every door remembers an answer from one cache** (`App::remembers`, `App::remembered`,
+   `statement::query`): the Postgres port asks phase 5 with `Takes::KeptRows`, so its answer is kept as
+   HTTP's Arrow answer and either door's is the other's. The same statement as bound, at the same versions
+   of what it reads (`KeptBy`: its tables' (`Catalog::seen`), or else the catalog's), gets the same answer,
+   and identical statements asking at once share one run. Never inside a transaction, never for what may
+   answer otherwise (`remembers`' list), never under MAX_ROWS; a user granted some tables has its answers
+   kept under its grants' key (`Scope::key`). An answer over 1 MB is its caller's alone. `harness.py
+   remembered`: one run for five asks from two connections, one run for HTTP's Arrow and the port, a commit
+   to another table (no run), a transaction's own write, now() and temporary tables, a setting, parameters
+   in text and binary, a user's grants.
+418. **A table read cold tells the planner its columns' distinct values, as one read hot does** (`hot::told`): the
+   cold branch of `HotFiles::scan` gives its Parquet scan's statistics, and each file group's, the catalog's distinct
+   counts (`Known`, from the table's sketch and ranges), where the footers have none. DataFusion bounds a GROUP BY's
+   rows by its keys' distinct counts, so without them a GROUP BY of a 3-value column over a table past the hot
+   budget was sized at every row, and a join built the big side (SF10's `GROUP BY l_returnflag` at 60M rows, its join
+   refused for memory). Rows, bytes, ranges and null counts stay the footers'. `harness.py hot`: "a table read cold
+   sizes a GROUP BY by its column's distinct values (3 groups), and a join builds those".
+421. **A big answer goes from its plan as the plan makes it, and a cut one never looks whole** (`query::collect_or_send`,
+   `send_rest`, `PIECES`; `server::sql`, `pieces`). The query an HTTP request sends (`run_query`'s `top`: the one that
+   took the request's turn), in a format that streams and not `EXPLAIN`ed, is armed (`query::arm`); once its batches
+   pass `PONDRA_STREAM_MB` it writes the first piece, hands the body to the door, and pulls the rest of the plan into
+   it two pieces ahead of the client, each batch counted only while it is written. The handler then runs the rest of
+   the request on the queries' runtime with its principal and apply flag (`auth::carried`). A body ends only after its
+   last piece was written (`Handed::ended`): a plan that fails, or a client gone, cuts it, and the client sees an
+   error, never a short answer. An answer half sent is never run again (`frugally`, `App::query`'s retry), never
+   remembered, and the requests that waited for it run on their own. The turn and the quota are held while the client
+   reads, a client that takes no piece for a minute ends it (57014), and its time in `pondra.history` includes
+   the reading. `harness.py answers_big`: 12M rows as CSV past a 0.25 GB node's memory for queries at a peak of 171 MB
+   (the build before refused it, 53200), a cut answer fails its read, an identical query while another is half read
+   answers at once.
+431. **A table version's planning facts are worked out once** (`query::facts`): its read schema, manifest list, ranges,
+   statistics and `hot::known`, kept by the parsed entry's `Arc` (a hit only while its `Weak` upgrades to that same
+   `Arc`) and whether system columns are in. `table_view` takes the catalog's `Arc`; a meta of a caller's own goes
+   through `table_view_once`, which keeps nothing. No query copies a table's whole entry on the plain scan path.
+   The memo keeps 256 versions and 64 MB of manifests (`query::facts_bytes`: each manifest's path and statistics), the
+   least recently used going first; a version past the budget is planned without it (`cache_bytes{cache="facts"}`).
+   `cargo test --release --lib query::`, harness `scale`.
