@@ -45,12 +45,14 @@ static STORED: LazyLock<regex::Regex> =
 /// (semantic-layer-plan's `semantic`).
 pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "semantic",
-    requires: &["engine"],
+    requires: &["engine", "settings"],
     register: |r| {
         passes().into_iter().chain(crate::at::passes()).chain([asked_look(), crate::agent_checks::look()]).for_each(|p| r.section_mut::<crate::passes::Passes>().add(p));
         r.section_mut::<crate::front::Trees>().add(tree_pass());
         r.section_mut::<crate::front::Trees>().add(calls_pass());
         r.section_mut::<crate::front::Trees>().add(crate::agent_checks::tree_pass());
+        r.section_mut::<crate::front::Trees>().add(crate::rollups::tree_pass()); // (a query of a table reads a view kept in its commits: S2)
+        r.section_mut::<crate::settings::Settings>().add(crate::rollups::SETTINGS); // (`SET rollups = off`)
         r.section_mut::<crate::measure_views::Semantics>().set(&SEMANTIC_PART);
         #[cfg(feature = "lake")] // (a materialized view with measures keeps its grain's GROUP BY: M8)
         r.section_mut::<crate::views::Keeps>().0.push(kept);

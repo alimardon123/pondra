@@ -340,6 +340,7 @@ mcp extensions:mcp door
 measures extensions:semantic
 at extensions:semantic
 agent_checks extensions:semantic
+rollups extensions:semantic
 behind extensions:semantic
 across extensions:semantic
 publish extensions:semantic

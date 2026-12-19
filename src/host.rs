@@ -134,12 +134,94 @@ impl Host for Asking {
         }
     }
 
+    fn rollups(&self, sql: &str) -> impl Future<Output = Result<Arc<HashMap<String, crate::front::Rolled>>>> + Send { rollups(&self.lake, &self.scope, sql) }
+
     // (The one below wraps a free function for the same reason as `own`: its pass asks queries.)
     fn ask(&self, sql: &str) -> impl Future<Output = Result<datafusion::prelude::DataFrame>> + Send { ask_of(&self.lake, sql, &self.scope) }
 
     // (a node's watch is its own, `oom.rs`: the frame is collected as it is)
     async fn collect(&self, frame: datafusion::prelude::DataFrame) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> { Ok(frame.collect().await?) }
 }
+
+/// The words an aggregate a rollup answers is called by (`rollups.rs`): a statement with none of them is asked nothing more.
+const ROLLED_UP: [&str; 5] = ["sum", "count", "avg", "min", "max"];
+
+/// The rollups of the tables a statement names (`Host::rollups`, S2): of each table it may name that the asker reads whole,
+/// that no open transaction of the session wrote (its views take its rows only at COMMIT) and that only Pondra's own
+/// commits change, its inline views (`views::inline`, the commit hook's own list) plain enough that their rows, read by
+/// name, are the table's aggregated at the version a statement reads (L1's C2 for S2-1): one that follows the table alone,
+/// a GROUP BY kept by merging its rows, filled, with no EMIT, no MATCH_RECOGNIZE, no measures, no EXPECT that drops or
+/// fails rows, and no history, versions or time to live; one the asker reads whole too. A lake with no inline view, and a
+/// statement that calls no aggregate a rollup answers, pay one look.
+async fn rollups(lake: &Lake, scope: &Scope, sql: &str) -> Result<Arc<HashMap<String, crate::front::Rolled>>> {
+    let inline = crate::views::inline(lake).await?;
+    let off = || crate::set::shown("rollups").is_some_and(|v| crate::settings::on(&v) == Some(false));
+    if inline.by_source.is_empty() || !crate::text::has_word_ci(sql, &ROLLED_UP) || off() {
+        return Ok(Arc::default());
+    }
+    let mut out = HashMap::new();
+    let temporary = crate::temp::views(sql);
+    for (table, names) in &inline.by_source {
+        if !crate::text::mentions(sql, table) || crate::txn::touched(table) || !scope.reads_all(table) {
+            continue;
+        }
+        // (a session's temporary table or view of the name shadows the lake's, as `relation` reads it: the statement's
+        // name is that one, never the lake table its views follow)
+        if crate::temp::columns_of(table).is_some() || temporary.iter().any(|(n, _)| n == table) {
+            continue;
+        }
+        let Some(t) = lake.cat.meta(&crate::store::table_key(table)).await? else { continue };
+        // (a table another engine or a folder of files changes, outside the commits its views follow, has none; nor one whose
+        // rows leave it by their age, `ttl`, with no commit)
+        if t.registered || t.outside.is_some() || t.ext.is_some() || !t.publish.is_empty() || t.ttl.is_some() {
+            continue;
+        }
+        let mut views = Vec::new();
+        for name in names {
+            if let Some(r) = rollup(lake, scope, &inline, table, name).await? {
+                views.push(r);
+            }
+        }
+        // (a view whose query names none of a column of the table the text names can't answer it, so the text isn't parsed
+        // for it: a statement no view answers pays no parse, C6. A word that is a column's name and isn't one leaves a view
+        // out, and the table is read as it would be)
+        if !views.is_empty() {
+            let said = crate::text::words_of(sql);
+            let named: Vec<String> = t.list().columns.iter().filter(|c| !c.dropped).map(|c| c.name.to_lowercase()).filter(|c| said.contains(c)).collect();
+            views.retain(|r| {
+                let kept = crate::text::words_of(&r.sql);
+                named.iter().all(|c| kept.contains(c))
+            });
+        }
+        if !views.is_empty() {
+            let types = t.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), c.sql_type().to_string())).collect();
+            out.insert(table.clone(), crate::front::Rolled { rows: rows_of(&t), views, types });
+        }
+    }
+    Ok(Arc::new(out))
+}
+
+/// One inline view of `table` as a rollup (`rollups`), or None where it isn't one.
+async fn rollup(lake: &Lake, scope: &Scope, inline: &crate::views::Inline, table: &str, name: &str) -> Result<Option<crate::front::Rollup>> {
+    if !scope.reads_all(name) || inline.unbounded.iter().any(|(n, _)| n == name) {
+        return Ok(None);
+    }
+    let Some(v) = crate::views::VIEWS.get(&lake.cat, name).await? else { return Ok(None) };
+    let keeps = |e: &crate::views::Expect| matches!(e.on, crate::views::OnViolation::Keep);
+    let plain = v.inline() && v.source == table && v.looks_up.is_empty() && v.defined.is_none() && v.emit.is_none() && v.once.is_none() && v.expect.iter().all(keeps);
+    if !plain || crate::views::unfilled(lake, name, &v).await? {
+        return Ok(None);
+    }
+    let Some(m) = lake.cat.meta(&crate::store::table_key(name)).await? else { return Ok(None) };
+    if m.merge.is_empty() || m.key.is_empty() || m.history.is_some() || !m.versions.is_empty() || m.ttl.is_some() {
+        return Ok(None);
+    }
+    let columns = m.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), c.sql_type().to_string(), m.merge.get(c.stored_name()).cloned())).collect();
+    Ok(Some(crate::front::Rollup { view: name.to_string(), sql: v.written.clone().unwrap_or_else(|| v.sql.clone()), columns, rows: rows_of(&m) }))
+}
+
+/// A table's rows as its entry counts them: its recent files' and its sealed ones' (the log's newest rows aren't counted).
+fn rows_of(m: &TableMeta) -> u64 { m.files.iter().map(|f| f.rows).sum::<u64>() + m.sealed.as_ref().map_or(0, |s| s.rows) }
 
 /// What the front's passes ask, planned as the node plans a query: expanded, ASOF JOIN's marker, for the statement's asker.
 async fn ask_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<datafusion::prelude::DataFrame> {
@@ -334,6 +416,11 @@ async fn measure_views(lake: &Lake, sql: &str) -> Result<Arc<HashMap<String, Arc
 /// What `name` is to this node: a session's temporary table, a session's temporary view, or a table or stored view of
 /// this lake (or of the lake attached under its first part).
 async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
+    // (the catalog's own tables come first, as Postgres reads `pg_catalog` before the search path: a whole row of one, as
+    // `to_jsonb(a)` of `pg_attribute a`, is made of its columns)
+    if let Some(cols) = crate::pg_catalog::columns_of(name) {
+        return Some(Relation::Columns(cols.into_iter().map(|c| (c, None)).collect()));
+    }
     if let Some(cols) = crate::temp::columns_of(name) {
         // (a session's temporary table shadows a lake table of its name, so its own columns and types come first)
         return Some(Relation::Columns(cols.into_iter().map(|(c, t)| (c, t.as_deref().and_then(Ty::of))).collect()));

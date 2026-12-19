@@ -419,7 +419,8 @@ fn options(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 
 /// `pg_partition_tree(regclass)`: a relation's partition tree, as Postgres answers it, `(relid, parentrelid, isleaf, level)`.
 /// Nothing here is partitioned, so every relation's tree is empty, as Postgres's is for a table that is neither a partition
-/// nor partitioned.
+/// nor partitioned. Its argument is dropped (`from_calls`), so a relation that doesn't exist answers no rows too, where
+/// Postgres refuses it 42P01: what a client's catalog read needs, not a check that the name is there.
 #[derive(Debug)]
 struct PartitionTree;
 
