@@ -993,7 +993,24 @@ fn attached_key(n: &str) -> String { format!("o/{n}") }
 /// Other engines' catalogs in this one (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "o/", owner: "ext", holds: "a database attached from another engine's catalog (attached_key)" }];
 
+/// The attached lakes as the catalog last read them, with its version (`attached`): one lake, one entry.
+pub struct AttachedRead(crate::lake_state::ByVersion<Arc<Vec<(String, Attached)>>>);
+
+impl crate::lake_state::LakeState for AttachedRead {
+    const NAME: &'static str = "attached_read";
+    const ABOUT: &'static str = "the databases attached from other engines' catalogs, as the catalog last read them";
+    fn make() -> Self { AttachedRead(Default::default()) }
+}
+
+/// The attached databases with their records, as their names here: read again only after a commit (a connection is in the
+/// catalog too, so its change is one as well). Every statement asks.
 pub async fn attached(lake: &Lake) -> Result<Vec<(String, Attached)>> {
+    let kept = lake.state::<AttachedRead>()?;
+    Ok(kept.0.get(lake.cat.version(), || async { Ok(Arc::new(read_attached(lake).await?)) }).await?.to_vec())
+}
+
+/// `attached`'s read, as the catalog has it now: each attachment's, over a connection with the connection's url and options.
+async fn read_attached(lake: &Lake) -> Result<Vec<(String, Attached)>> {
     let mut all: Vec<(String, Attached)> = lake.cat.scan::<Attached>("o/", "o0").await?.into_iter().map(|(k, a)| (k[2..].to_string(), a)).collect();
     for (_, a) in all.iter_mut().filter(|(_, a)| a.connection.is_some()) {
         // (attached over a connection: its url and options as the connection has them now, ALTER CONNECTION's too)
