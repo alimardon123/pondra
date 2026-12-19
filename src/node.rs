@@ -5670,8 +5670,9 @@ mod tests {
 
     /// `/lookup`'s key (`statement::key_row`) is read as its columns' types, never written into SQL text: a merge table's date
     /// key finds its row (it was read as `d = 2026-12-19`, a sum, and found none), a text key with a quote is a value like any
-    /// other (it was refused), an ordered table's two-part key, a column's name with a quote, gives the key's row, and a key of the
-    /// wrong number of parts is refused (22023; it was read with the parts it had, every row of the rest).
+    /// other (it was refused), an ordered table's two-part key, a column's name with a quote, gives the key's row, a key of the
+    /// wrong number of parts is refused (22023; it was read with the parts it had, every row of the rest), and a value its type can't read is
+    /// the asker's mistake (22P02).
     #[cfg(feature = "doors")]
     #[tokio::test]
     async fn a_lookups_key_is_read_as_its_columns_types() {
@@ -5698,7 +5699,8 @@ mod tests {
             assert_eq!(row("oc", "1,x").await.unwrap(), "1 x 2", "an ordered table's two-part key: its row, not its neighbour's");
             let e = row("oc", "1").await.expect_err("a key of one part of two");
             assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
-            assert!(row("md", "not a date").await.is_err(), "a value its column's type can't read");
+            let e = row("md", "not a date").await.expect_err("a value its column's type can't read");
+            assert_eq!(crate::codes::of(&e), "22P02", "{e:#}");
             marks.abort();
         })
         .await

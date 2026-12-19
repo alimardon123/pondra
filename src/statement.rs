@@ -700,8 +700,9 @@ impl Lookup {
 }
 
 /// `name`'s current row of one key, for serving reads (HTTP's `GET /lookup/{table}/{key}`), as `SELECT … WHERE key = …`
-/// answers it for `scope`: `key` is the key's values, comma-separated, in its columns' order, each read as its column's type
-/// (`serve::typed`: a quote, a date or a decimal is a value like any other; one its type can't read is refused). The request
+/// answers it for `scope`: `key` is the key's values, comma-separated, in its columns' order (so a text value holding a comma
+/// can't be asked for), each read as its column's type (`serve::typed`: a quote, a date or a decimal is a value like any
+/// other; one its type can't read is refused, 22P02). The request
 /// being served needs SELECT on the whole row. An upsert table's row is read with no SQL (`serve::lookup`); any other
 /// table's rows of the key (a filter of typed values, never text) are combined as every read combines them, on one thread.
 /// Its columns as `SELECT *` shows them. No rows: no such key.

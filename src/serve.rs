@@ -87,10 +87,15 @@ pub async fn lookup(lake: &Lake, table: &str, meta: &TableMeta, parts: &[String]
     lookup_typed(lake, table, meta, &typed(meta, parts)?).await
 }
 
-/// Each part of a key (in key order, each as its value is written, a comma and all) as its column's type.
+/// Each part of a key (in key order, each as its value is written) as its column's type. A part its type can't read is
+/// the asker's mistake: 22P02 (invalid_text_representation, a 400), never a server's fault.
 pub(crate) fn typed<'a>(meta: &'a TableMeta, parts: &[String]) -> Result<Vec<(&'a str, ScalarValue)>> {
     let types: HashMap<&str, &str> = meta.columns().collect();
-    meta.key.iter().zip(parts).map(|(c, v)| Ok((c.as_str(), ScalarValue::try_from_string(v.clone(), &types[c.as_str()].parse()?)?))).collect()
+    meta.key.iter().zip(parts).map(|(c, v)| {
+        let t: datafusion::arrow::datatypes::DataType = types[c.as_str()].parse()?;
+        let value = ScalarValue::try_from_string(v.clone(), &t).map_err(|e| crate::codes::coded("22P02", format!("key column {c}: {v:?} isn't a {t}: {e}")))?;
+        Ok((c.as_str(), value))
+    }).collect()
 }
 
 /// `lookup` of a key already typed (`typed`).
