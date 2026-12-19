@@ -1,7 +1,8 @@
-//! Rollups (S2-1, the semantic plan's phase 2): a query that aggregates one table reads a view kept in each commit that
-//! writes the table instead, when the view holds every group and filter the query needs and fewer than half the table's
-//! rows. The host says which views are plain enough (`Host::rollups`: an inline GROUP BY view of the table alone, whose
-//! rows are the table's aggregated at the version a statement reads), and this pass reads the query's tree against each
+//! Rollups (S2-1, the semantic plan's phase 2): a query that aggregates one table, or one join of tables, reads a view kept
+//! in each commit that writes the table instead, when the view holds every group and filter the query needs and fewer than
+//! half the table's rows. The host says which views are plain enough (`Host::rollups`: an inline GROUP BY view of the table,
+//! alone or joined to tables it follows, whose rows are the table's aggregated at the version a statement reads), and this
+//! pass reads the query's tree against each
 //! one's query as written. The rewrite is a tree's: the query's own parts are moved, never printed and read again. Its
 //! answer is the query's: the same rows, column names (`DataFusion`'s, each unnamed aggregate given its own as an alias)
 //! and types (a decimal sum cast back to the view's sum's type, a count that is 0 over no rows). A sum or an average of

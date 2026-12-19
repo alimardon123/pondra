@@ -169,7 +169,7 @@ async fn rollups(lake: &Lake, scope: &Scope, sql: &str) -> Result<Arc<HashMap<St
         let Some(t) = look(lake, scope, &temporary, &mut seen, table).await? else { continue };
         let mut views = Vec::new();
         for name in names {
-            if let Some(r) = rollup(lake, scope, &inline, table, name, &temporary, &mut seen).await? {
+            if let Some(r) = rollup(lake, scope, &inline, table, name, sql, &temporary, &mut seen).await? {
                 views.push(r);
             }
         }
@@ -238,7 +238,7 @@ fn types_of(t: &TableMeta) -> HashMap<String, String> {
 
 /// One inline view of `table` as a rollup (`rollups`), or None where it isn't one. A view that joins tables is one only where
 /// each of them is followed too (`followed`).
-async fn rollup(lake: &Lake, scope: &Scope, inline: &crate::views::Inline, table: &str, name: &str, temporary: &[(String, String)], seen: &mut Followed) -> Result<Option<crate::front::Rollup>> {
+async fn rollup(lake: &Lake, scope: &Scope, inline: &crate::views::Inline, table: &str, name: &str, sql: &str, temporary: &[(String, String)], seen: &mut Followed) -> Result<Option<crate::front::Rollup>> {
     if !scope.reads_all(name) || inline.unbounded.iter().any(|(n, _)| n == name) {
         return Ok(None);
     }
@@ -246,6 +246,10 @@ async fn rollup(lake: &Lake, scope: &Scope, inline: &crate::views::Inline, table
     let keeps = |e: &crate::views::Expect| matches!(e.on, crate::views::OnViolation::Keep);
     let plain = v.inline() && v.source == table && v.defined.is_none() && v.emit.is_none() && v.once.is_none() && v.expect.iter().all(keeps);
     if !plain || crate::views::unfilled(lake, name, &v).await? {
+        return Ok(None);
+    }
+    // (a view over a join of a table the text never names can't answer the query, and each joined table costs a catalog read)
+    if v.looks_up.iter().any(|j| !crate::text::mentions(sql, j)) {
         return Ok(None);
     }
     let mut joins = v.looks_up.clone();

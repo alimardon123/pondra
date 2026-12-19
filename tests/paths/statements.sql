@@ -22,6 +22,7 @@ SELECT o_id, o_total FROM orders WHERE o_total > 7000 ORDER BY o_total DESC LIMI
 SELECT o_customer, sum(o_total) AS s FROM orders GROUP BY o_customer ORDER BY s DESC LIMIT 3
 SELECT o_day, count(*) FROM orders WHERE o_day < 3 GROUP BY o_day ORDER BY o_day
 SELECT c_region, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP BY c_region ORDER BY c_region
+SELECT c_name, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP BY c_name ORDER BY c_name
 SELECT count(*) FROM orders LEFT JOIN customers ON o_customer = c_id WHERE c_name IS NULL
 SELECT c_name FROM customers WHERE c_id IN (SELECT o_customer FROM orders WHERE o_total > 7450) ORDER BY c_name
 SELECT c_name, (SELECT count(*) FROM orders WHERE o_customer = c_id) AS n FROM customers WHERE c_id < 3 ORDER BY c_name

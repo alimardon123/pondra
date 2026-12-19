@@ -85,8 +85,8 @@ pub struct Rolled {
     pub types: HashMap<String, HashMap<String, String>>,
 }
 
-/// A view a query over its source may read instead (`rollups.rs`): a plain GROUP BY over the source alone, kept in each commit
-/// that writes it (`views::inline`).
+/// A view a query over its source may read instead (`rollups.rs`): a plain GROUP BY over the source, or over its join with
+/// tables it follows (`joins`), kept in each commit that writes it (`views::inline`).
 #[derive(Clone, Debug)]
 pub struct Rollup {
     /// Its name in the catalog (`local`).

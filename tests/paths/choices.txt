@@ -45,6 +45,16 @@ SELECT c_region, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP 
               scan hot (c_region, _reset), filtered
             scan hot (c_region, n, _reset), filtered
 
+SELECT c_name, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP BY c_name ORDER BY c_name
+  here
+  Lean
+    sort
+      group by, Linear
+        hash join Inner, CollectLeft, filters its probe side
+          scan hot (c_id, c_name, _deleted)
+          scan memory (o_customer)
+          scan hot (o_customer), with a dynamic filter
+
 SELECT count(*) FROM orders LEFT JOIN customers ON o_customer = c_id WHERE c_name IS NULL
   here
   aggregate
