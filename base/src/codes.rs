@@ -87,7 +87,7 @@ pub fn words(e: &anyhow::Error) -> String {
     for c in e.chain().map(|c| c.to_string()) {
         // Unwrap DataFusion's and Arrow's wrappers, repeatedly, so the inner message — the part a
         // user can act on — leads, not an engine-internal label.
-        let mut c = c;
+        let mut c = uncontexted(&c).to_string();
         while let Some(inner) = ["External error: ", "Error during planning: ", "Arrow error: ", "Execution error: "]
             .iter()
             .find_map(|p| c.strip_prefix(p))
@@ -103,6 +103,24 @@ pub fn words(e: &anyhow::Error) -> String {
     let out = SPILL_SAYS.iter().chain(POSTGRES_SAYS).fold(out, |out, (from, to)| out.replace(from, to));
     let out = dimensions(out);
     crate::ext_spec::readable(&out) // (DataFusion's words for spilling, in the setting Pondra asks for, and in Postgres's words; files as SQL named them)
+}
+
+/// An error's text without the labels DataFusion puts before its cause (a rule's name for an analyzer rule's error,
+/// `Optimizer rule '…' failed` for an optimizer rule's), each a line before "caused by": what Pondra's own rules refuse
+/// (`pondra_rules_before_coercion`, `pondra_lateral`) leads with its own words, not the rules' names.
+fn uncontexted(c: &str) -> &str {
+    let label = |l: &str| {
+        let named = !l.is_empty() && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        named || (l.starts_with("Optimizer rule '") && l.ends_with("' failed"))
+    };
+    let mut c = c;
+    while let Some((l, cause)) = c.split_once("\ncaused by\n") {
+        if !label(l) {
+            break;
+        }
+        c = cause;
+    }
+    c
 }
 
 /// The SQL parser's error, which DataFusion says twice (`SQL error: ParserError("…")`, then its source's `sql parser
@@ -768,6 +786,20 @@ mod tests {
         }
         let e = anyhow::Error::from(datafusion::error::DataFusionError::SQL(Box::new(Parser::parse_sql(&GenericDialect {}, "SELEC 1").unwrap_err()), None));
         assert!(!super::words(&e).contains("inside quotes"), "{}", super::words(&e));
+    }
+
+    /// A refusal from inside a rule leads with its own words: the analyzer's and optimizer's labels before it (the rules'
+    /// names) are left out, its code kept; a message of its own over several lines is kept whole.
+    #[test]
+    fn a_rules_refusal_is_said_without_the_rules_names() {
+        use datafusion::error::DataFusionError;
+        let refused = DataFusionError::External(Box::new(super::Coded("0A000", "a function's rows over a column of an outer query aren't taken yet".into())));
+        let e = anyhow::Error::from(refused.context("pondra_lateral").context("pondra_rules_before_coercion"));
+        assert_eq!((super::words(&e), super::of(&e)), ("a function's rows over a column of an outer query aren't taken yet".to_string(), "0A000"));
+        let e = anyhow::Error::from(DataFusionError::Plan("no field k.x".into()).context("Optimizer rule 'scalar_subquery_to_join' failed"));
+        assert_eq!(super::words(&e), "no field k.x");
+        let e = anyhow::anyhow!("a view's rows: checked\ncaused by\nthe file is gone");
+        assert_eq!(super::words(&e), "a view's rows: checked\ncaused by\nthe file is gone");
     }
 
     /// An error that says where it stood reads as it did, keeps its code, and is found under a context added after it.

@@ -2208,17 +2208,44 @@ fn regproc(e: &ast::Expr) -> bool {
     matches!(name.as_str(), "typinput" | "typoutput" | "typreceive" | "typsend" | "typmodin" | "typmodout" | "typanalyze" | "typsubscript" | "aggfnoid" | "oprcode")
 }
 
-fn boolean(e: &ast::Expr) -> bool {
-    static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
+/// The catalog's own tables' columns, by table, as `tables` (`pg_catalog`'s) and `information_schema` make them, and the
+/// names of `pg_catalog`'s boolean columns: built once, from no lake.
+#[allow(clippy::type_complexity)]
+fn shapes() -> &'static (HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>) {
+    static SHAPES: std::sync::LazyLock<(HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>)> = std::sync::LazyLock::new(|| {
         let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![], functions: Arc::default() };
-        tables(&empty, &|_| true).unwrap_or_default().iter().flat_map(|(_, t)| datafusion::datasource::TableProvider::schema(t.as_ref()).fields().iter().filter(|f| *f.data_type() == DataType::Boolean).map(|f| f.name().clone()).collect::<Vec<_>>()).collect()
+        let schemas = |made: Result<Vec<(&'static str, Arc<MemTable>)>>| made.unwrap_or_default().into_iter().map(|(n, t)| (n, datafusion::datasource::TableProvider::schema(t.as_ref()))).collect::<Vec<_>>();
+        let names = |s: &[(&'static str, datafusion::arrow::datatypes::SchemaRef)]| s.iter().map(|(n, t)| (*n, t.fields().iter().map(|f| f.name().clone()).collect())).collect();
+        let (pg, info) = (schemas(tables(&empty, &|_| true)), schemas(information_schema(&empty, &|_| true)));
+        let booleans = pg.iter().flat_map(|(_, t)| t.fields().iter().filter(|f| *f.data_type() == DataType::Boolean).map(|f| f.name().clone()).collect::<Vec<_>>()).collect();
+        (names(&pg), names(&info), booleans)
     });
+    &SHAPES
+}
+
+/// The columns of the catalog's table a statement names, in order: `pg_catalog.pg_attribute` or a bare `pg_attribute`
+/// (Postgres reads `pg_catalog` before the search path), `information_schema.columns`. What the front's traces read a
+/// catalog table's whole row by (`to_jsonb(a)` of `pg_attribute a`: `host::relation`). None for any other name.
+pub(crate) fn columns_of(name: &str) -> Option<Vec<String>> {
+    let lower = name.to_ascii_lowercase();
+    let (schema, table) = match lower.rsplit_once('.') {
+        Some((s, t)) => (Some(s), t),
+        None => (None, lower.as_str()),
+    };
+    match schema {
+        None | Some("pg_catalog") => shapes().0.get(table).cloned(),
+        Some(s) if s == "information_schema" || s == PG_INFO => shapes().1.get(table).cloned(),
+        Some(_) => None,
+    }
+}
+
+fn boolean(e: &ast::Expr) -> bool {
     let name = match e {
         ast::Expr::Identifier(i) => i.value.to_lowercase(),
         ast::Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.to_lowercase()).unwrap_or_default(),
         _ => return false,
     };
-    NAMES.contains(&name)
+    shapes().2.contains(&name)
 }
 
 /// A column that is an int2vector or oidvector in Postgres (its subscripts count from 0).

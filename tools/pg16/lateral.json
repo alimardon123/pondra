@@ -59,6 +59,11 @@
    ]
   ]
  },
+ "SELECT id, (SELECT count(*) FROM unnest(t.xs)) FROM t": {
+  "count": 20003,
+  "ordered": "891fe870ed195114c79eae95d65de73d0bd9b258c3122713ad67d8c1b98740df",
+  "sorted": "1321ee6551532b3068e021956f8d3be5019561dd9aec15e7e5ce7c338d692772"
+ },
  "SELECT r.id, g FROM r, generate_series(r.a, r.b, 2) AS g": {
   "rows": [
    [
@@ -492,6 +497,11 @@
   "count": 60003,
   "ordered": "324c361de0f356ae8ca5b21452b2b2fe3e78631356f038d0a53a496ef62c8a83",
   "sorted": "571068810ea0b70b5396a5f63de3cd8dd1cd83d0d7b6d42c92968fb82a6fc084"
+ },
+ "SELECT t.id, u.x, u.y, u.o FROM t, unnest(t.xs, t.xs) WITH ORDINALITY AS u(x, y, o)": {
+  "count": 60003,
+  "ordered": "4616a36a77e48ee1a4bac8c12d0bdca45bb738d7da15d113271e7fed8987cb3a",
+  "sorted": "89b2db0637ba9c78c001c1c9844092e8ca1336b8203759d68420014c8d6baaaa"
  },
  "SELECT t.id, u.x, v.y FROM t, LATERAL (SELECT unnest(t.xs) AS x) u CROSS JOIN LATERAL generate_series(1, u.x) AS v(y)": {
   "count": 80007,

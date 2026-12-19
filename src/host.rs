@@ -416,6 +416,11 @@ async fn measure_views(lake: &Lake, sql: &str) -> Result<Arc<HashMap<String, Arc
 /// What `name` is to this node: a session's temporary table, a session's temporary view, or a table or stored view of
 /// this lake (or of the lake attached under its first part).
 async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
+    // (the catalog's own tables come first, as Postgres reads `pg_catalog` before the search path: a whole row of one, as
+    // `to_jsonb(a)` of `pg_attribute a`, is made of its columns)
+    if let Some(cols) = crate::pg_catalog::columns_of(name) {
+        return Some(Relation::Columns(cols.into_iter().map(|c| (c, None)).collect()));
+    }
     if let Some(cols) = crate::temp::columns_of(name) {
         // (a session's temporary table shadows a lake table of its name, so its own columns and types come first)
         return Some(Relation::Columns(cols.into_iter().map(|(c, t)| (c, t.as_deref().and_then(Ty::of))).collect()));
