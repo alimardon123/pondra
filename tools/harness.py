@@ -31085,15 +31085,13 @@ def rollups():
         checks["after a TRUNCATE of customers: every joined query answers alike (the LEFT JOIN's groups have no region)"] = joined_alike("truncate")
         on.execute("INSERT INTO customers VALUES " + ", ".join(f"({i}, '{REGION_OF(i)}', 'gold', {i}.50)" for i in range(1, 26)))
         checks["...and after the customers are back: every joined query answers alike"] = joined_alike("customers back")
+        # (a table a view keeps rows of can't be swapped or dropped while the view reads it: 2BP01, L1 12-19)
         swap = info["joined swap"] = tried("ALTER TABLE customers SWAP WITH customers2")
-        checks["after ALTER TABLE customers SWAP WITH customers2 (refused while a view follows it, or done): every joined query answers alike"] = joined_alike("joined swap")
-        if swap is None:
-            checks["...and after swapping back"] = tried("ALTER TABLE customers SWAP WITH customers2") is None and joined_alike("joined swap back")
+        checks["ALTER TABLE customers SWAP WITH customers2 is refused while the views read customers (2BP01), and every joined query answers alike after"] = \
+            swap is not None and swap[0] == "2BP01" and joined_alike("joined swap")
         drop = info["joined drop"] = tried("DROP TABLE customers")
-        if drop is None:
-            info["joined undrop"] = tried("UNDROP TABLE customers")
-        checks["after DROP TABLE customers and its UNDROP (refused while a view follows it, or done): every joined query answers alike"] = \
-            joined_alike("joined drop", rolled=None) and (drop is None or info["joined undrop"] is None)
+        checks["DROP TABLE customers is refused while the views read it (2BP01), and every joined query answers alike after"] = \
+            drop is not None and drop[0] == "2BP01" and joined_alike("joined drop")
         # (not taken: a TEMP customers, customers written in a transaction still open, an asker with a row grant on customers)
         tmpc = connect(False)
         tmpc.execute("CREATE TEMP TABLE customers (id BIGINT, region VARCHAR, tier VARCHAR, credit DECIMAL(10, 2))")

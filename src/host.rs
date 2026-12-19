@@ -213,14 +213,15 @@ async fn look(lake: &Lake, scope: &Scope, temporary: &[(String, String)], seen: 
 }
 
 /// Whether a rollup may follow `table` (the source of a view, or a table one joins): the asker reads it whole, no open
-/// transaction of the session wrote it, no temporary table or view of its name shadows it (as `relation` reads it), it is
-/// no view, and only Pondra's own commits change it: its meta, unless another engine or a folder of files changes it
-/// (`registered`, `outside`, `ext`), it publishes it, or its rows leave it by their age (`ttl`, with no commit).
+/// transaction of the session wrote it, no temporary table or view of its name shadows it (as `relation` reads it), and
+/// only Pondra's own commits change it: its meta, unless another engine or a folder of files changes it (`registered`,
+/// `outside`, `ext`), it publishes it, or its rows leave it by their age (`ttl`, with no commit). (A joined table is never
+/// a view's: `views::followable_tables` keeps none in `looks_up`.)
 async fn followed(lake: &Lake, scope: &Scope, temporary: &[(String, String)], table: &str) -> Result<Option<Arc<TableMeta>>> {
     if crate::txn::touched(table) || !scope.reads_all(table) {
         return Ok(None);
     }
-    if crate::temp::columns_of(table).is_some() || temporary.iter().any(|(n, _)| n == table) || crate::views::VIEWS.get(&lake.cat, table).await?.is_some() {
+    if crate::temp::columns_of(table).is_some() || temporary.iter().any(|(n, _)| n == table) {
         return Ok(None);
     }
     let Some(t) = lake.cat.meta(&crate::store::table_key(table)).await? else { return Ok(None) };
@@ -249,8 +250,9 @@ async fn rollup(lake: &Lake, scope: &Scope, inline: &crate::views::Inline, table
     }
     let mut joins = v.looks_up.clone();
     for j in &v.looks_up {
-        // (L1 Q1: a write to a joined table J reworks the view in J's own commit, for INSERT, UPDATE, DELETE, MERGE, COPY and the
-        // Kafka door; TRUNCATE, SWAP and DROP + UNDROP of J are not known yet, so L6 checks them here once L1 answers)
+        // (each way J's rows change reaches the view in J's own commit, L1 12-19: INSERT, COPY, loaders and files committed
+        // into it as new rows or rework, UPDATE, DELETE, MERGE, TRUNCATE and a keyed upsert by rework, a door's rows on the
+        // leader's checked path; SWAP and DROP of J are refused while the view reads it. So `followed` is all J needs)
         if look(lake, scope, temporary, seen, j).await?.is_none() {
             return Ok(None);
         }
