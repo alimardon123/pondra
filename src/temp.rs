@@ -314,6 +314,15 @@ pub fn holds_secrets() -> bool {
     all.get(&n.name).is_some_and(|x| !x.secrets.is_empty())
 }
 
+/// Does the session hold temporary tables or views? A name in its statements, or in a stored view they read
+/// (`columns_of`), may then stand for one of its own, so what is traced of them is the session's alone
+/// (`pg_types::columns_kept`).
+pub fn holds_relations() -> bool {
+    let Some(n) = here() else { return false };
+    let all = n.at.all.lock().unwrap();
+    all.get(&n.name).is_some_and(|x| !x.tables.is_empty() || !x.views.is_empty())
+}
+
 /// `DISCARD TEMP`: the session's temporary tables, views, functions and secrets go, as Postgres's drops its temporary
 /// schema; its settings and the rest stay (`set::discard`).
 pub fn discard_temporary(session: &str) -> Result<()> {
