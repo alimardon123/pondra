@@ -435,11 +435,15 @@ pub(crate) fn definition(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// An option's value as text: a quoted string as it says (`'op = ''D'''` is `op = 'D'`), anything
+/// An option's value as text: a string however quoted (`'op = ''D'''` is `op = 'D'`, `E'a\\b'` is `a\b`), anything
 /// else as written.
 pub(crate) fn option_text(v: &ast::Expr) -> String {
     match v {
-        ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(s) | ast::Value::DoubleQuotedString(s), .. }) => s.clone(),
+        // (sqlparser's own reading of a string literal: E'…', U&'…', N'…', $$…$$ and the rest)
+        ast::Expr::Value(ast::ValueWithSpan { value, .. }) => match value.clone().into_string() {
+            Some(s) => s,
+            None => v.to_string().trim_matches('\'').to_string(),
+        },
         // (a list: `publish = (delta, iceberg)`, `cluster_by = (a, b)`, as a string's commas)
         ast::Expr::Tuple(t) => t.iter().map(option_text).collect::<Vec<_>>().join(", "),
         ast::Expr::Nested(e) => option_text(e),
@@ -673,7 +677,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         return Err(crate::codes::coded("22023", format!("CREATE TABLE … WITH ({k} = …): tables take {}", OPTIONS.join(", ")))); // (invalid_parameter_value, as Postgres refuses an option it doesn't know)
     }
     let mut d = Declared { key, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
-    d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.split_once(':')).map(|(c, f)| (c.into(), f.into())).collect();
+    d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.rsplit_once(':')).map(|(c, f)| (c.into(), f.into())).collect(); // (the last `:`: a column's name may hold one, a function's never)
     d.constraints = constraints_of(c, &table, &links).map_err(definition)?;
     Ok(d)
 }
