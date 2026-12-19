@@ -41,7 +41,7 @@ use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringA
 use datafusion::sql::sqlparser::{keywords::Keyword, parser::Parser, tokenizer::Token};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 pub const TABLE: &str = "pondra$runs";
@@ -305,7 +305,7 @@ type Sent = (Line, Option<tokio::sync::oneshot::Sender<()>>, Option<Did>);
 #[derive(Default)]
 pub struct Kept {
     writer: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Sent>>,
-    tasks: Mutex<Option<(u64, Arc<Vec<(String, Task)>>)>>,
+    tasks: crate::lake_state::ByVersion<Arc<Vec<(String, Task)>>>,
     ticking: crate::jobs::Turns<()>, // (by task, `task:{name}`: a tick running on this leader; a dropped task's goes at a look after its tick, `ticks`)
 }
 
@@ -1127,17 +1127,7 @@ pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool) -> Result<serde
 /// This lake's tasks, read again only after a commit.
 pub(crate) async fn tasks(lake: &Lake) -> Result<Arc<Vec<(String, Task)>>> {
     let kept = lake.state::<Kept>()?;
-    let version = lake.cat.version();
-    if let (Some(v), Some((at, all))) = (version, &*kept.tasks.lock().unwrap()) {
-        if *at == v {
-            return Ok(all.clone());
-        }
-    }
-    let all = Arc::new(TASKS.all(&lake.cat).await?);
-    if let Some(v) = version {
-        *kept.tasks.lock().unwrap() = Some((v, all.clone()));
-    }
-    Ok(all)
+    kept.tasks.get(lake.cat.version(), || async { Ok(Arc::new(TASKS.all(&lake.cat).await?)) }).await
 }
 
 /// The job kind of the tasks' ticks (`app::KINDS`): on the leader, one look runs each task's tick that is due and not
