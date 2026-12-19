@@ -106,7 +106,9 @@ that drops rows, no history, versions or time to live, which the asker may read 
 `count`, `sum`, `avg`, `min` and `max` of a column, with no `FILTER` or `DISTINCT` and no `GROUPING SETS`, `ROLLUP` or
 `CUBE`. A sum or an average of floating point numbers, or an average of decimals, always reads the table, since summed
 in another order its last digits could differ. `EXPLAIN` shows which it reads, and `SET rollups = off` makes a
-session's queries read their tables. A query reads its tables in a `REPEATABLE READ` transaction, in a session that parses in another dialect (`SET datafusion.sql_parser.dialect`), when its request sends rows of its own, and inside a stored view's query (so `SELECT * FROM v` over a GROUP BY view reads its table).
+session's queries read their tables. A query reads its tables in a `REPEATABLE READ` transaction, in a session that
+parses in another dialect (`SET datafusion.sql_parser.dialect`), when its request sends rows of its own, and inside a
+stored view's query (so `SELECT * FROM v` over a GROUP BY view reads its table).
 
 ### Medians and distinct counts: kept by key
 
