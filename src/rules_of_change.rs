@@ -679,6 +679,16 @@ fn nulls(j: &datafusion::logical_expr::Join, table: &str) -> bool {
     }
 }
 
+/// Does an append to `table` reach a view's query (`plan`, as `plain_joins` takes it) only as its own rows through the
+/// joins: a plain join (`plain_joins`), `table` read on one side of each join only (`both_sides`), and never on a side
+/// that comes out NULL (`nulls`)? Then the rows the query gains are its query over the appended rows alone, and it loses
+/// none: a GROUP BY view adds their partial rows, as it does its source's (`views::derive`).
+pub(crate) fn appends_alone(plan: &LogicalPlan, table: &str) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    let split = plan.exists(|n| Ok(matches!(n, LogicalPlan::Join(j) if both_sides(j, table) || nulls(j, table))));
+    plain_joins(plan, None) && matches!(split, Ok(false)) && scans(plan, table)
+}
+
 /// Column `i` of `p`, by its place: DataFusion names and qualifies a join's mark column as it likes.
 fn by_place(p: &LogicalPlan, i: usize) -> Expr {
     Expr::Column(Column::from(p.schema().qualified_field(i)))
@@ -962,6 +972,26 @@ mod tests {
         assert!(shape(&p, &of).contains(&s("union", Rule::OnChange, true)), "{:?}", shape(&p, &of));
         assert!(shape(&p, &of).contains(&s("scan", Rule::OnChange, false)), "m's scan reads not o");
         assert_eq!(across(rules(), &p, &of), None);
+        Ok(())
+    }
+
+    /// An append to a table a view's query only joins as its own rows (`appends_alone`): an inner join, a join with the
+    /// table on the kept side only, and never a self join, a FULL JOIN or a subquery read.
+    #[tokio::test]
+    async fn an_append_to_a_joined_table_reaches_the_view_as_its_own_rows() -> datafusion::common::Result<()> {
+        let sum = "SELECT o.c, count(*) AS n, sum(o.amount) AS s FROM o";
+        let p = planned(&format!("{sum} JOIN m ON o.g = m.g GROUP BY o.c")).await?;
+        assert!(appends_alone(&p, "m") && appends_alone(&p, "o"), "an inner join: either side");
+        let p = planned(&format!("{sum} LEFT JOIN m ON o.g = m.g GROUP BY o.c")).await?;
+        assert!(appends_alone(&p, "o") && !appends_alone(&p, "m"), "a LEFT JOIN: only the kept side");
+        let p = planned(&format!("{sum} RIGHT JOIN m ON o.g = m.g GROUP BY o.c")).await?;
+        assert!(appends_alone(&p, "m") && !appends_alone(&p, "o"), "a RIGHT JOIN: only the kept side");
+        let p = planned(&format!("{sum} FULL JOIN m ON o.g = m.g GROUP BY o.c")).await?;
+        assert!(!appends_alone(&p, "o") && !appends_alone(&p, "m"), "a FULL JOIN: neither");
+        let p = planned("SELECT o.c, count(*) AS n FROM o JOIN o AS p ON o.id = p.id GROUP BY o.c").await?;
+        assert!(!appends_alone(&p, "o"), "a self join: o on both sides");
+        let p = planned("SELECT o.c, count(*) AS n FROM o WHERE o.g IN (SELECT g FROM m) GROUP BY o.c").await?;
+        assert!(!appends_alone(&p, "m") && !appends_alone(&p, "o"), "m read in a subquery: not plain");
         Ok(())
     }
 
