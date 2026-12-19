@@ -2275,7 +2275,7 @@ mod tests {
     /// count from it. A sketch can't be taken back, so an UPDATE, DELETE or MERGE works the groups it touches out again. Sketches
     /// union exactly, in any order or split, so after each change and tiering round the view equals its query to the last
     /// digit, past the sparse form's 256 values too, and so do a view keeping hll_accumulate itself and a view of that one
-    /// combining its sketches by fewer keys.
+    /// combining its sketches by fewer keys (kept by key; an hll_accumulate of the sketches runs whole).
     #[tokio::test]
     async fn a_view_keeps_a_distinct_counts_sketch() {
         crate::auth::as_node(async {
@@ -2301,9 +2301,13 @@ mod tests {
             let counts = "SELECT k, g, approx_distinct(v) AS n, approx_distinct(v) FILTER (WHERE id > 2) AS f, count(*) AS c FROM d GROUP BY k, g";
             run(format!("CREATE MATERIALIZED VIEW dv AS {counts}")).await.unwrap();
             run("CREATE MATERIALIZED VIEW ds AS SELECT k, g, hll_accumulate(v) AS s FROM d GROUP BY k, g".into()).await.unwrap();
-            run("CREATE MATERIALIZED VIEW ds_k AS SELECT k, hll_combine(s) AS s FROM ds GROUP BY k".into()).await.unwrap();
-            let e = run("CREATE MATERIALIZED VIEW bad AS SELECT k, hll_accumulate(s) AS s FROM ds GROUP BY k".into()).await.unwrap_err().to_string();
-            assert!(e.contains("hll_combine() of its sketches"), "a sketch's state isn't a value to count: {e}");
+            // (a view of the sketches combines them by fewer keys as its rows come; an hll_accumulate of them would count the
+            // states as values, so that one isn't kept by key: its whole query runs again)
+            let kept = run("CREATE MATERIALIZED VIEW ds_k AS SELECT k, hll_combine(s) AS s FROM ds GROUP BY k".into()).await.unwrap().to_string();
+            assert!(!kept.contains("run whole"), "ds_k combines ds's sketches as they come: {kept}");
+            let whole = run("CREATE MATERIALIZED VIEW bad AS SELECT k, hll_accumulate(s) AS s FROM ds GROUP BY k".into()).await.unwrap().to_string();
+            assert!(whole.contains("run whole"), "a sketch's state isn't a value to count by key: {whole}");
+            run("DROP MATERIALIZED VIEW bad".into()).await.unwrap();
             let dv = lake.cat.meta(&crate::store::table_key("dv")).await.unwrap().unwrap();
             assert!(dv.merge.values().any(|m| m == "hll_combine") && !crate::views::subtracts(&dv), "{:?}", dv.merge);
             let by = |keys: &str| format!("SELECT {keys}, approx_distinct(v) AS n FROM d GROUP BY {keys} ORDER BY {keys}");
