@@ -790,7 +790,7 @@ fn renamed(body: &mut ast::SetExpr, names: &[ast::Ident]) -> bool {
 /// are the same partitions.
 pub fn partition_text(e: &ast::Expr) -> String {
     let column = |e: &ast::Expr| match e {
-        ast::Expr::Identifier(i) => ident(i),
+        ast::Expr::Identifier(i) => crate::objects::ident(&ident(i)), // (SQL's name, quoted where it needs: `partition::field` reads it back)
         e => crate::text::print(e),
     };
     let ast::Expr::Function(f) = e else { return column(e) };
@@ -803,6 +803,7 @@ pub fn partition_text(e: &ast::Expr) -> String {
     let (unit, col) = match (name.as_str(), &args[..]) {
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a @ ast::Expr::Value(_), b]) => (option_text(a), *b),
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a, b]) => (crate::text::print(*b), *a),
+        ("bucket" | "truncate", [n, c]) => return format!("{name}({}, {})", crate::text::print(*n), column(c)),
         (_, [a]) => (name.clone(), *a),
         _ => return crate::text::print(e),
     };

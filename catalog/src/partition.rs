@@ -90,8 +90,8 @@ impl Spec {
     }
 }
 
-/// `text` with its columns named by `name` (stored names to SQL's), as written: `day(ts), bucket(16, id)`. A text that
-/// doesn't parse comes back as it is.
+/// `text` with its columns named by `name` (stored names to SQL's, or SQL's quoted where SQL needs it, as SHOW CREATE
+/// writes them), as written: `day(ts), bucket(16, id)`. A text that doesn't parse comes back as it is.
 pub fn renamed(text: &str, name: impl Fn(&str) -> String) -> String {
     match Spec::parse(text) {
         Ok(s) => s.fields.into_iter().map(|f| text_of(&Field { column: name(&f.column), ..f })).collect::<Vec<_>>().join(", "),
@@ -100,7 +100,14 @@ pub fn renamed(text: &str, name: impl Fn(&str) -> String) -> String {
 }
 
 fn field(text: &str) -> Result<Field> {
-    let unquote = |c: &str| c.trim().trim_matches('"').to_string();
+    // (a double-quoted name reads as SQL reads it: `"a""b"` is `a"b`; a lone quote, `x"`, is as it is)
+    let unquote = |c: &str| {
+        let c = c.trim();
+        match c.len() >= 2 && c.starts_with('"') && c.ends_with('"') {
+            true => c[1..c.len() - 1].replace("\"\"", "\""),
+            false => c.to_string(),
+        }
+    };
     let Some((name, rest)) = text.split_once('(') else {
         ensure!(!text.is_empty(), "{WORDS}");
         return Ok(Field { transform: Transform::Identity, column: unquote(text) });
@@ -356,6 +363,17 @@ mod tests {
         let p = parts("bucket(4, id)").await;
         assert_eq!(p.iter().map(|(_, n)| n).sum::<usize>(), 4);
         assert!(p.iter().all(|(b, _)| b == "null" || b.parse::<i32>().is_ok_and(|b| (0..4).contains(&b))));
+    }
+
+    /// A spec renamed to SQL's names (quoted where SQL needs it) reads back as the same spec; a quoted name reads as SQL does.
+    #[test]
+    fn renamed_reads_back_and_quoted_names_read_as_sql() {
+        for raw in ["Region", "day(Ts)", "bucket(4, it's)", "truncate(3, a\"b)", "month(order)", "day(ts), id"] {
+            assert_eq!(Spec::parse(&renamed(raw, crate::kinds::ident)).unwrap(), Spec::parse(raw).unwrap(), "{raw}");
+        }
+        assert_eq!(renamed("bucket(4, it's)", crate::kinds::ident), r#"bucket(4, "it's")"#);
+        assert_eq!(Spec::parse(r#"bucket(4, "a""b")"#).unwrap().fields[0].column, r#"a"b"#);
+        assert_eq!(Spec::parse("x\"").unwrap().fields[0].column, "x\"");
     }
 
 }

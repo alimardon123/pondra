@@ -12641,6 +12641,29 @@ mod tests {
         .await
     }
 
+    /// A partitioned table's SHOW CREATE TABLE reads back as the same partition, and an option's E'…' string reads as its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partitioned_tables_create_reads_back_and_options_take_any_quoting() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let key = crate::store::table_key("p");
+            run_sql(&app, &node, r#"CREATE TABLE p ("Region" text, "it's" bigint, "a""b" timestamp, "order" date, id bigint) PARTITION BY ("Region", bucket(4, "it's"), day("a""b"), month("order"), bucket(2, ID))"#).await.unwrap();
+            let first = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap().sql_partition();
+            let shown = run_sql(&app, &node, "SHOW CREATE TABLE p").await.unwrap();
+            assert!(shown.lines().any(|l| l.strip_suffix(';').unwrap_or(l) == r#"PARTITION BY ("Region", bucket(4, "it's"), day("a""b"), month("order"), bucket(2, id))"#), "{shown}");
+            run_sql(&app, &node, "DROP TABLE p").await.unwrap();
+            run_sql(&app, &node, shown.trim_end().trim_end_matches(';')).await.unwrap_or_else(|e| panic!("{e:#}"));
+            let second = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap().sql_partition();
+            assert_eq!(second, first, "the shown SQL makes the same partition");
+            run_sql(&app, &node, r#"CREATE TABLE q ("a\b" text) WITH (cluster_by = E'a\\b')"#).await.unwrap();
+            let q = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("q")).await.unwrap().unwrap();
+            assert_eq!(q.cluster, vec!["a\\b".to_string()], "the E-string's text is the column's name");
+            marks.abort();
+        })
+        .await
+    }
+
     /// Step 9 T4-2a: a table's FOREIGN KEY said NOT ENFORCED is a link, read from its words: checked on each write (counted, or
     /// left out with ON VIOLATION DROP ROW), kept with an id that CREATE OR ALTER keeps and SHOW CREATE writes back, and
     /// refused by name where a temporary table takes it.
