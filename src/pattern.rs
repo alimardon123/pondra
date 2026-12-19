@@ -1804,7 +1804,7 @@ fn define_error(sym: &str, what: String) -> anyhow::Error {
 
 /// `x` as SQL, with each expression that `node` translates swapped for the translation, in parentheses (so the
 /// translation keeps its place among operators).
-fn written<T: VisitMut + Clone + Display>(mut x: T, cx: &mut Cx) -> Result<String> {
+fn written<T: Visit + VisitMut + Clone + Display>(mut x: T, cx: &mut Cx) -> Result<String> {
     let mut swap = Swap { cx, texts: vec![], err: None };
     let _ = crate::walk::visit_mut(&mut x, &mut swap);
     if let Some(e) = swap.err {
@@ -1818,7 +1818,7 @@ fn written<T: VisitMut + Clone + Display>(mut x: T, cx: &mut Cx) -> Result<Strin
 }
 
 /// `x` read inside an aggregate (see `Mode::Aggregate`).
-fn inside<T: VisitMut + Clone + Display>(x: T, cx: &mut Cx) -> Result<String> {
+fn inside<T: Visit + VisitMut + Clone + Display>(x: T, cx: &mut Cx) -> Result<String> {
     let saved = std::mem::replace(&mut cx.mode, Mode::Aggregate);
     let text = written(x, cx);
     cx.mode = saved;
