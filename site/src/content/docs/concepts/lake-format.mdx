@@ -73,7 +73,7 @@ lake/data/orders/metadata
 | `cluster/` | Which node leads, and that it is alive | Pondra | One new object per election. `alive` is rewritten every 10 seconds |
 | `inbox/` | Requests from writers that can't reach the leader, and the leader's answers | The leader | Each request is deleted once answered |
 | `log/` | Rows not yet in Parquet: Arrow IPC with ZSTD | Pondra | Never edited. Deleted once tiered, and older than `--retain-secs` (or `--changelog-secs`, if longer) |
-| `data/<table>/*.parquet` | The table's rows. LZ4-compressed by default (`PONDRA_CODEC=zstd` for smaller files) | Anyone | Never edited. Replaced files are deleted after `--retain-secs` |
+| `data/<table>/*.parquet` | The table's rows. ZSTD-compressed (level 1) by default, which every engine reads (`PONDRA_CODEC=lz4` decodes cheaper; Trino and Athena don't read it) | Anyone | Never edited. Replaced files are deleted after `--retain-secs` |
 | `data/<table>/data/` | The table's rows as another engine wrote them through the Iceberg catalog: its files are the table's where they are, their rows' ids and versions from the commit that recorded them | Anyone | As the table's own files |
 | `files/` | Whatever was put there | Anyone | Replaced only by a `PUT` that names the version it replaces (`If-Match`); nothing else is. Each save is also kept under `files/.versions/<path>/<ms>.<who>` |
 | `data/<table>/_manifests/` | The older files' list, with each file's column ranges | Pondra | Never edited |
@@ -244,8 +244,9 @@ shape: (2, 3)
 
 That needs `pip install deltalake polars pyiceberg pandas`. On a bucket, add the store's options: see
 [Other engines](/pondra/guides/other-engines/). Delta and Iceberg readers in DuckDB, Polars, delta-rs
-and PyIceberg were checked against Pondra's own answers, and so was Spark 4. Databricks, Trino and
-Athena read the same folders through their connectors, but were not tested here.
+and PyIceberg were checked against Pondra's own answers, and so were Spark 4 and Trino. Trino reads through a
+node's Iceberg REST catalog, since its Delta reader doesn't take the deletion vectors Pondra keeps inline.
+Databricks and Athena read the same folders through their connectors, but were not tested here.
 
 ```sql norun
 SELECT item, sum(amount) FROM delta_scan('s3://my-bucket/lake/data/orders') GROUP BY item;

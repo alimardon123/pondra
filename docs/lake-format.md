@@ -54,8 +54,8 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 └── data/<folder>/              one folder per table (views and task outputs are tables too): its
     │                           name when made, kept through a rename; a name used before gets
     │                           `<name>__N` (the table's entry records it as `folder`)
-    ├── <uuid>.parquet          the table's rows (Parquet, LZ4 by default — PONDRA_CODEC=zstd for
-    │                           smaller files; keyed tables sorted by key, with
+    ├── <uuid>.parquet          the table's rows (Parquet, ZSTD level 1 by default — PONDRA_CODEC=lz4
+    │                           decodes cheaper; keyed tables sorted by key, with
     │                           bloom filters on the key; `cluster_by` tables sorted by those columns;
     │                           `partition_by` tables: one partition value per file)
     ├── _manifests/             append tables past 128 files: the older files' list (zstd JSON)
@@ -81,7 +81,7 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 | `cluster/alive/` | empty; its timestamp is what counts | Pondra | rewritten every 10 s by the leader; a one-off writer deletes its own when done |
 | `inbox/` | JSON requests (a flush as its binary body), JSON answers | the leader | each request deleted once answered; answers deleted by the writer (unclaimed ones after an hour) |
 | `log/` | Arrow IPC stream + ZSTD, one per large flush (rows of any tables) | Pondra | immutable; deleted once tiered and older than `--retain-secs`, or `--changelog-secs` if longer (the change feed) |
-| `data/<table>/*.parquet` | Parquet, LZ4 (`PONDRA_CODEC=zstd\|snappy\|none`) | anyone | immutable; replaced files deleted after `--retain-secs` |
+| `data/<table>/*.parquet` | Parquet, ZSTD level 1 (`PONDRA_CODEC=lz4\|snappy\|none`) | anyone | immutable; replaced files deleted after `--retain-secs` |
 | `files/` | whatever was put there (notebooks, SQL and Python files, data files, images, PDFs, models) | anyone | the one part that changes in place: a file is replaced only by its version (`If-Match`), never blind, so it is never cached (ADR-034) |
 | `data/<table>/_manifests/` | zstd JSON: manifests (a list of `DataFile`s) and manifest lists (each manifest's path, files, rows, bytes, column ranges) | Pondra | immutable; a replaced list and merged manifests go to the table's garbage, deleted after `--retain-secs` |
 | `data/<table>/_delta_log/` | Delta Lake protocol 1/2: JSON commits, Parquet checkpoints; each commit's `commitInfo` carries `pondra`: the version of ours it published (`c`), the Delta table id, the table's `made`, its schema's hash, its protocol, whether it has deletion vectors (the next commit is worked out from it and the table's record) | Delta readers | append-only; `_last_checkpoint` rewritten; last 100 versions kept |
@@ -276,8 +276,10 @@ SELECT count(*) FROM iceberg_scan('s3://pondbucket/lake/data/events/metadata/v42
 ```
 
 Spark, Databricks, Trino and Athena read the same folders through their Delta or Iceberg
-connectors (register the table's location or metadata file). They weren't tested here: their
-connector jars can't be downloaded in this sandbox.
+connectors (register the table's location or metadata file). Spark 4 and Trino are tested
+(`tools/upgrade_check.py`); Trino reads through the node's Iceberg REST catalog, not the Delta
+folders, since its Delta reader doesn't take deletion vectors kept inline. Every engine named here
+reads ZSTD, the default codec; Trino and Athena don't read LZ4_RAW (`PONDRA_CODEC=lz4`).
 
 Rules for outside readers:
 

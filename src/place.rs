@@ -17,6 +17,7 @@ use datafusion::arrow::compute::take_record_batch;
 use datafusion::common::hash_utils::create_hashes;
 use datafusion::common::{exec_err, Result};
 use datafusion::physical_plan::repartition::REPARTITION_RANDOM_STATE;
+use crate::hashes::mix;
 
 /// The slots a job's keys are dealt in: enough that each member's share is within a few per cent of 1/n for the members
 /// a lake runs, few enough that dealing them (a score per slot and member) takes well under a millisecond.
@@ -137,14 +138,6 @@ pub fn hashes(keys: &[ArrayRef]) -> Result<Vec<u64>> {
     let mut hashes = vec![0; keys.first().map_or(0, |k| k.len())];
     create_hashes(keys, REPARTITION_RANDOM_STATE.random_state(), &mut hashes)?;
     Ok(hashes)
-}
-
-/// splitmix64's finish: every bit of `x` moves every bit of the answer.
-fn mix(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
 }
 
 #[cfg(test)]

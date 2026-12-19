@@ -305,7 +305,7 @@ impl Hot {
     #[allow(clippy::too_many_arguments)]
     fn load(self: &Arc<Self>, lake: Arc<Lake>, file: DataFile, fields: Vec<FieldRef>, deletes: bool, gate: LoadGate, cut: Option<Vec<(u64, u64)>>, room: usize) -> bool {
         let read = cut.as_ref().map_or(file.bytes, |c| c.iter().map(|(from, to)| to - from).sum());
-        let guess = (read as usize).max(1 << 20) * 3; // decoded LZ4 Parquet: roughly 3x (checked after)
+        let guess = (read as usize).max(1 << 20) * 4; // decoded ZSTD Parquet: roughly 4x, LZ4's 3x (checked after)
         let key = cut.as_deref().map_or_else(|| key(&file, deletes), |c| cut_key(&file, c));
         let memory = self.memory;
         let fields: Vec<FieldRef> = {
