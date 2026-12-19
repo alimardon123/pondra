@@ -434,9 +434,9 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
     // (every two-part column the select reads, by its qualifier: what an item over that qualifier carries)
     let mut read: Vec<(ast::Ident, ast::Ident)> = vec![];
     let _ = crate::walk::visit_expressions(&*s, |e| {
-        if let ast::Expr::CompoundIdentifier(p) = e {
-            if p.len() == 2 && !read.iter().any(|(q, c)| crate::text::ident(q) == crate::text::ident(&p[0]) && crate::text::ident(c) == crate::text::ident(&p[1])) {
-                read.push((p[0].clone(), p[1].clone()));
+        if let Some((q, c)) = qualified(e) {
+            if !read.iter().any(|(rq, rc)| crate::text::ident(rq) == crate::text::ident(q) && crate::text::ident(rc) == crate::text::ident(c)) {
+                read.push((q.clone(), c.clone()));
             }
         }
         ControlFlow::<()>::Continue(())
@@ -458,13 +458,17 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
     }
     let Some(on) = on.into_iter().reduce(|a, b| ast::Expr::BinaryOp { left: Box::new(a), op: ast::BinaryOperator::And, right: Box::new(b) }) else { return Ok(false) };
     let _ = crate::walk::visit_expressions_mut(&mut *s, |e| {
-        if let ast::Expr::CompoundIdentifier(p) = e {
-            let at = (p.len() == 2).then(|| carry.iter().find(|(q, _, _)| *q == crate::text::ident(&p[0]))).flatten();
-            if let Some((_, k, cols)) = at {
-                if let Some((_, h)) = cols.iter().find(|(c, _)| *c == crate::text::ident(&p[1])) {
-                    *p = vec![k.clone(), ast::Ident::new(h.clone())];
-                }
+        let to = qualified(e).and_then(|(q, c)| {
+            let (_, k, cols) = carry.iter().find(|(qn, _, _)| *qn == crate::text::ident(q))?;
+            cols.iter().find(|(cn, _)| *cn == crate::text::ident(c)).map(|(_, h)| (k.clone(), ast::Ident::new(h.clone())))
+        });
+        match (e, to) {
+            (ast::Expr::CompoundIdentifier(p), Some((k, h))) => *p = vec![k, h],
+            (ast::Expr::CompoundFieldAccess { root, access_chain }, Some((k, h))) => {
+                **root = ast::Expr::Identifier(k);
+                access_chain[0] = ast::AccessExpr::Dot(ast::Expr::Identifier(h));
             }
+            _ => {}
         }
         ControlFlow::<()>::Continue(())
     });
@@ -479,6 +483,19 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
         None => on,
     });
     Ok(true)
+}
+
+/// The qualifier and column a two-part name reads: alone (`t.xs`), or with steps after it (`t.xs[k]`, which the parser
+/// keeps as the qualifier with the column's step and the subscript's). A longer name (`s.t.xs[k]`) is none.
+fn qualified(e: &ast::Expr) -> Option<(&ast::Ident, &ast::Ident)> {
+    match e {
+        ast::Expr::CompoundIdentifier(p) if p.len() == 2 => Some((&p[0], &p[1])),
+        ast::Expr::CompoundFieldAccess { root, access_chain } => match (&**root, access_chain.first(), access_chain.get(1)) {
+            (ast::Expr::Identifier(q), Some(ast::AccessExpr::Dot(ast::Expr::Identifier(c))), next) if !matches!(next, Some(ast::AccessExpr::Dot(_))) => Some((q, c)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// What `over_outer` makes of a FROM item: the derived table of its rows, the `=`s that match it to the outer row, and,
