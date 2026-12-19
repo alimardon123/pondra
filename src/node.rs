@@ -5706,6 +5706,38 @@ mod tests {
         .await
     }
 
+    /// A column named with a double quote (`b"c`, written `"b""c"`) reads and writes in every kind of table: plain, keyed (an
+    /// UPDATE by it too), merge (two INSERTs of one key, their sum shown) and ordered (`order_by`). Each of the keyed, merge and
+    /// ordered ones was refused or read wrong, as its name went into SQL text in double quotes with its own unescaped.
+    #[tokio::test]
+    async fn a_quote_inside_a_column_name_reads_and_writes_in_every_kind_of_table() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                r#"CREATE TABLE a ("b""c" TEXT, v BIGINT)"#,
+                "INSERT INTO a VALUES ('x', 1)",
+                r#"CREATE TABLE k ("b""c" TEXT PRIMARY KEY, v BIGINT)"#,
+                "INSERT INTO k VALUES ('x', 1)",
+                r#"CREATE TABLE m (id BIGINT PRIMARY KEY, "b""c" BIGINT) WITH (merge = 'b"c:sum')"#,
+                "INSERT INTO m VALUES (1, 2)",
+                "INSERT INTO m VALUES (1, 3)",
+                r#"CREATE TABLE o (id BIGINT PRIMARY KEY, "b""c" BIGINT) WITH (order_by = 'b"c')"#,
+                "INSERT INTO o VALUES (1, 5)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM a").await.unwrap(), "x 1", "a plain table");
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM k").await.unwrap(), "x 1", "a keyed table");
+            run_sql(&app, &node, r#"UPDATE k SET v = 2 WHERE "b""c" = 'x'"#).await.unwrap_or_else(|e| panic!("UPDATE k: {e:#}"));
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM k").await.unwrap(), "x 2", "a keyed table's update");
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM m").await.unwrap(), "1 5", "a merge table's sum");
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM o").await.unwrap(), "1 5", "an ordered table");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A schema's and a database's default table and file format (I11): CREATE SCHEMA's WITH and ALTER's SET and RESET keep the
     /// two keys and their formats, refuse the rest and a schema's meaning in the same list, and public has none of its own;
     /// `set::table_format` and `file_format` resolve each to the nearest that is set: the schema's, the database's, else Pondra's.

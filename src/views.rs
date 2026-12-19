@@ -182,9 +182,9 @@ pub async fn history_view(ctx: &datafusion::prelude::SessionContext, base: std::
     let versions = format!("__versions_{}", uuid::Uuid::new_v4().simple());
     let aux = datafusion::prelude::SessionContext::new_with_state(ctx.state());
     aux.register_table(versions.as_str(), base.clone())?;
-    let keep: Vec<String> = base.schema().fields().iter().map(|f| f.name().clone()).filter(|n| n != DELETE && (sys || !crate::text::NAMES.contains(&n.as_str()))).map(|n| quoted(&n)).collect();
-    let key = h.key.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", ");
-    let seq = quoted(&h.sequence_by);
+    let keep: Vec<String> = base.schema().fields().iter().map(|f| f.name().clone()).filter(|n| n != DELETE && (sys || !crate::text::NAMES.contains(&n.as_str()))).map(|n| crate::text::quoted(&n)).collect();
+    let key = h.key.iter().map(|k| crate::text::quoted(k)).collect::<Vec<_>>().join(", ");
+    let seq = crate::text::quoted(&h.sequence_by);
     let shown = if h.deletes { format!("WHERE NOT coalesce(\"{DELETE}\", false)") } else { String::new() };
     let (start, end) = (crate::versions::START, crate::versions::END);
     let sql = format!("SELECT {}, \"{start}\", \"{end}\" FROM (SELECT *, {seq} AS \"{start}\", lead({seq}) OVER (PARTITION BY {key} ORDER BY {seq}) AS \"{end}\" FROM \"{versions}\") AS __h {shown}", keep.join(", "));
@@ -2339,16 +2339,14 @@ fn micros(b: &RecordBatch, column: &str) -> Result<datafusion::arrow::array::Tim
     Ok(cast(c, &DataType::Timestamp(TimeUnit::Microsecond, None))?.as_primitive::<TimestampMicrosecondType>().clone())
 }
 
-fn quoted(c: &str) -> String { format!("\"{}\"", c.replace('"', "\"\"")) }
-
 /// The windows of `view` that ended in (`done`, `upto`] (µs: `due`), appended to `{view}_final` with `upto` as the
 /// producer's seq (`prev`: `done`), so each window is emitted exactly once, whichever node runs it (`Away`). The rows
 /// appended.
 async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, job: &str, e: &Emit, upto: i64, done: u64) -> Result<usize> {
     let (producer, final_table) = (format!("emit:{job}"), format!("{view}_final"));
-    let w = quoted(&e.window);
+    let w = crate::text::quoted(&e.window);
     let sql = match e.slide_secs {
-        None => format!("SELECT * FROM {} WHERE {w} > to_timestamp_micros({done}) AND {w} <= to_timestamp_micros({upto}) ORDER BY {w}", quoted(view)),
+        None => format!("SELECT * FROM {} WHERE {w} > to_timestamp_micros({done}) AND {w} <= to_timestamp_micros({upto}) ORDER BY {w}", crate::text::quoted(view)),
         // Each window (starting on a pane) is the panes it covers: every pane, shifted back by
         // each offset a window can start before it, grouped by where that window starts.
         Some(slide) => {
@@ -2356,13 +2354,13 @@ async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, job: &str, e: &Emi
             let offsets = (0..e.size_secs / slide).map(|i| format!("(INTERVAL '{} seconds')", i * slide)).collect::<Vec<_>>().join(", ");
             let cols = meta.columns().filter(|(c, _)| *c != "_deleted").map(|(c, _)| match (c == e.window, meta.merge.get(c).map(String::as_str)) {
                 (true, _) => format!("{w} - __o AS {w}"),
-                (_, Some("count" | "sum")) => format!("sum({0}) AS {0}", quoted(c)),
-                (_, Some(f)) => format!("{f}({0}) AS {0}", quoted(c)),
-                (_, None) => quoted(c),
+                (_, Some("count" | "sum")) => format!("sum({0}) AS {0}", crate::text::quoted(c)),
+                (_, Some(f)) => format!("{f}({0}) AS {0}", crate::text::quoted(c)),
+                (_, None) => crate::text::quoted(c),
             });
-            let keys = meta.key.iter().map(|k| if k == &e.window { format!("{w} - __o") } else { quoted(k) }).collect::<Vec<_>>().join(", ");
+            let keys = meta.key.iter().map(|k| if k == &e.window { format!("{w} - __o") } else { crate::text::quoted(k) }).collect::<Vec<_>>().join(", ");
             format!("SELECT {} FROM {} CROSS JOIN (VALUES {offsets}) AS __offsets(__o) WHERE {w} - __o > to_timestamp_micros({done}) AND {w} - __o <= to_timestamp_micros({upto}) GROUP BY {keys} ORDER BY 1",
-                    cols.collect::<Vec<_>>().join(", "), quoted(view))
+                    cols.collect::<Vec<_>>().join(", "), crate::text::quoted(view))
         }
     };
     let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await?;
@@ -2390,8 +2388,8 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
     let job = job_id(view, v);
     let producer = format!("emit:{job}");
     let from: Option<i64> = lake.cat.get(&open_key(job)).await?;
-    let (t, by, at) = (quoted(&s.time), s.keys.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", "), |us: i64| format!("to_timestamp_micros({us})"));
-    let on = s.keys.iter().map(|k| format!("(e.{0} IS NOT DISTINCT FROM l.{0})", quoted(k))).collect::<Vec<_>>().join(" AND ");
+    let (t, by, at) = (crate::text::quoted(&s.time), s.keys.iter().map(|k| crate::text::quoted(k)).collect::<Vec<_>>().join(", "), |us: i64| format!("to_timestamp_micros({us})"));
+    let on = s.keys.iter().map(|k| format!("(e.{0} IS NOT DISTINCT FROM l.{0})", crate::text::quoted(k))).collect::<Vec<_>>().join(" AND ");
     let gap = format!("INTERVAL '{} seconds'", s.gap_secs);
     let (recent, since) = from.map_or_else(Default::default, |f| (format!(" WHERE session_end > {}", at(f)), format!(" AND e.{t} >= {}", at(f))));
     let sql = format!(
@@ -2400,7 +2398,7 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
          _gaps AS (SELECT *, CASE WHEN lag({t}) OVER (PARTITION BY {by} ORDER BY {t}) > {t} - {gap} THEN 0 ELSE 1 END AS _new FROM _rows), \
          _ids AS (SELECT *, sum(_new) OVER (PARTITION BY {by} ORDER BY {t} ROWS UNBOUNDED PRECEDING) AS _sid FROM _gaps) \
          SELECT * EXCLUDE (_new, _sid), min({t}) OVER (PARTITION BY {by}, _sid) AS session_start, max({t}) OVER (PARTITION BY {by}, _sid) + {gap} AS session_end FROM _ids",
-        view_ = quoted(view), source = quoted(&v.source), wm = at(wm),
+        view_ = crate::text::quoted(view), source = crate::text::quoted(&v.source), wm = at(wm),
     );
     let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await?;
     let (mut closed, mut open) = (vec![], wm);

@@ -1230,7 +1230,7 @@ async fn kept(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_delete
     anyhow::ensure!(meta.columns().any(|(c, _)| c == crate::text::UPDATED), "{table}: its versions need their system columns");
     let ctx = lake.session();
     ctx.register_table("__raw", raw(lake, &ctx, table, meta, Some(upto), scope).await?.into_view())?;
-    let q = |c: &str| format!("\"{c}\"");
+    let q = |c: &str| crate::text::quoted(c);
     let cols: Vec<&str> = meta.columns().map(|(c, _)| c).collect();
     let pick = |b: &RecordBatch, names: &[&str]| -> Result<RecordBatch> { Ok(b.project(&names.iter().map(|n| b.schema().index_of(n)).collect::<std::result::Result<Vec<_>, _>>()?)?) };
     // (the versions' sorted pass over `source`, split here: the newest of each key that is live stays, the rest go

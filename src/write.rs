@@ -706,8 +706,8 @@ impl Stmt {
         match self {
             // (a DEFAULT is written bare: `(DEFAULT)` would be read as a column, `rows_sql` takes the word)
             Stmt::Update(t, set, cond) => Some(format!("UPDATE {} SET {}{}", sql_name(t), set.iter().map(|(c, e)| match crate::rules::rows::is_word(e) {
-                true => format!("\"{c}\" = DEFAULT"),
-                false => format!("\"{c}\" = ({e})"),
+                true => format!("{} = DEFAULT", crate::text::quoted(c)),
+                false => format!("{} = ({e})", crate::text::quoted(c)),
             }).collect::<Vec<_>>().join(", "), w(cond))),
             Stmt::Delete(t, cond) => Some(format!("DELETE FROM {}{}", sql_name(t), w(cond))),
             Stmt::Merge(m) => Some(m.sql.clone()),
@@ -1871,7 +1871,7 @@ async fn holds_rows(lake: &Lake, name: &str) -> Result<bool> {
 /// to delete (marked `_deleted`). Their keys stay (an UPDATE that sets a key column is a node's `txn::autocommit`, or the
 /// leader's change: `prepare`); merge tables only take INSERTs.
 pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
-    let q = |c: &str| format!("\"{c}\"");
+    let q = |c: &str| crate::text::quoted(c);
     // (a changed row keeps its `_row_id` and `_created_at`: `sys.rs`)
     let select = |pick: &dyn Fn(&str) -> String, table: &str, cond: &Option<String>| {
         let cols = meta.columns().map(|(c, _)| format!("{} AS {}", pick(c), q(c))).collect::<Vec<_>>().join(", ");

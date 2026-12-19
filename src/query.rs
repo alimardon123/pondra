@@ -1347,7 +1347,8 @@ impl TableProvider for Pruned {
 /// when `_version <= n < _dead_in`: a marker, or a newest row let go, never is. `collapse`: rows from the log, so a commit may hold a key twice: its last row stands for it. (A
 /// file holds one row per key.) Delete markers and rows past their TTL are versions too.
 pub fn versions_sql(meta: &TableMeta, raw_table: &str, collapse: bool, stays: &str) -> String {
-    let q = |c: &str| format!("\"{c}\"");
+    let rt = crate::text::quoted(raw_table);
+    let q = |c: &str| crate::text::quoted(c);
     let key = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
     let source = match collapse {
         false => q(raw_table),
@@ -1356,7 +1357,7 @@ pub fn versions_sql(meta: &TableMeta, raw_table: &str, collapse: bool, stays: &s
                 true => q(c),
                 false => format!("first_value({} ORDER BY \"_ord\" DESC) AS {}", q(c), q(c)),
             });
-            format!("(SELECT {}, max(\"_ord\") AS \"_ord\" FROM \"{raw_table}\" GROUP BY {key}, \"_ord\" / {}) AS v", cols.collect::<Vec<_>>().join(", "), 1u64 << crate::log::ORD_BITS)
+            format!("(SELECT {}, max(\"_ord\") AS \"_ord\" FROM {rt} GROUP BY {key}, \"_ord\" / {}) AS v", cols.collect::<Vec<_>>().join(", "), 1u64 << crate::log::ORD_BITS)
         }
     };
     let (u, v) = (q(crate::text::UPDATED), q(crate::text::VERSION));
@@ -1371,7 +1372,8 @@ pub fn versions_sql(meta: &TableMeta, raw_table: &str, collapse: bool, stays: &s
 /// older files hold for that key; a full compaction drops them.
 pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted: bool) -> String {
     debug_assert!(!meta.key.is_empty(), "latest_sql needs a key: an append table has no versions");
-    let q = |c: &str| format!("\"{c}\"");
+    let rt = crate::text::quoted(raw_table);
+    let q = |c: &str| crate::text::quoted(c);
     let key = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
     let order = match (sorted, meta.cluster.len()) {
         (true, 0 | 1) => format!(" ORDER BY {}", meta.cluster.iter().chain(&meta.key).map(|k| q(k)).collect::<Vec<_>>().join(", ")),
@@ -1384,16 +1386,16 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
         });
         let live = if keep_deleted { String::new() } else { live(meta) }; // (windows past their TTL drop out; emptied groups too)
         if !meta.resets {
-            return format!("SELECT * FROM (SELECT {} FROM \"{raw_table}\" GROUP BY {key}){live}{order}", cols.collect::<Vec<_>>().join(", "));
+            return format!("SELECT * FROM (SELECT {} FROM {rt} GROUP BY {key}){live}{order}", cols.collect::<Vec<_>>().join(", "));
         }
         // Markers (`_reset`, `views::rework`): a key's newest leaves out its rows up to that commit, and itself; a fold or a
         // merge that keeps markers (`keep_deleted`) keeps it beside the row of what is past it, to leave out what older
         // files hold.
         // (each in brackets: the parser reads all that follows `IS NOT DISTINCT FROM` as its right side, ANDs too)
         let on = meta.key.iter().map(|k| format!("(r.{} IS NOT DISTINCT FROM z.{})", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
-        let newest = format!("SELECT {key}, max({r}) AS \"__reset\" FROM \"{raw_table}\" WHERE {r} IS NOT NULL GROUP BY {key}", r = q(RESET));
+        let newest = format!("SELECT {key}, max({r}) AS \"__reset\" FROM {rt} WHERE {r} IS NOT NULL GROUP BY {key}", r = q(RESET));
         let past = format!("r.{r} IS NULL AND (z.\"__reset\" IS NULL OR CAST(r.\"_ord\" / {} AS BIGINT) > z.\"__reset\")", 1u64 << crate::log::ORD_BITS, r = q(RESET));
-        let rows = format!("SELECT r.* FROM \"{raw_table}\" r LEFT JOIN ({newest}) z ON {on} WHERE {}", match keep_deleted {
+        let rows = format!("SELECT r.* FROM {rt} r LEFT JOIN ({newest}) z ON {on} WHERE {}", match keep_deleted {
             true => format!("({past}) OR r.{r} = z.\"__reset\"", r = q(RESET)),
             false => past,
         });
@@ -1410,15 +1412,15 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
         // on it — two hash aggregates and two hash joins (`(key, _ord)` is one row).
         let on = |a: &str, b: &str| meta.key.iter().map(|k| format!("{a}.{} = {b}.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
         let picked = meta.columns().map(|(c, _)| format!("c.{} AS {}", q(c), q(c))).collect::<Vec<_>>().join(", ");
-        return format!("WITH m AS (SELECT {key}, max({o}) AS __m FROM \"{raw_table}\" GROUP BY {key}), \
-            c AS (SELECT r.* FROM \"{raw_table}\" r JOIN m ON {} AND r.{o} IS NOT DISTINCT FROM m.__m), \
+        return format!("WITH m AS (SELECT {key}, max({o}) AS __m FROM {rt} GROUP BY {key}), \
+            c AS (SELECT r.* FROM {rt} r JOIN m ON {} AND r.{o} IS NOT DISTINCT FROM m.__m), \
             l AS (SELECT {key}, max(\"_ord\") AS __o FROM c GROUP BY {key}) \
             SELECT {out} FROM (SELECT {picked} FROM c JOIN l ON {} AND c.\"_ord\" = l.__o){deleted}{order}", on("r", "m"), on("c", "l"), o = q(o));
     }
     // Newest version per key as a grouped aggregate (a hash table), not a window (a sort).
     let newest = |c: &str| format!("first_value({} ORDER BY \"_ord\" DESC) AS {}", q(c), q(c));
     let cols = meta.columns().map(|(c, _)| if meta.key.iter().any(|k| k == c) { q(c) } else { newest(c) });
-    format!("SELECT {out} FROM (SELECT {} FROM \"{raw_table}\" GROUP BY {key}){deleted}{order}",
+    format!("SELECT {out} FROM (SELECT {} FROM {rt} GROUP BY {key}){deleted}{order}",
             cols.collect::<Vec<_>>().join(", "))
 }
 
@@ -1426,18 +1428,19 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
 /// per key — a single file, with nothing in the log after it — the "newest wins" window (or the
 /// merge GROUP BY) is skipped, so reads of a compacted table cost a plain scan.
 pub fn current_sql(meta: &TableMeta, raw_table: &str, logged: bool) -> String {
+    let rt = crate::text::quoted(raw_table);
     if meta.files.len() > 1 || logged || meta.resets {
         return latest_sql(meta, raw_table, false, false);
     }
-    let cols = meta.columns().map(|(c, _)| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
-    format!("SELECT {cols} FROM \"{raw_table}\"{}", live(meta))
+    let cols = meta.columns().map(|(c, _)| crate::text::quoted(c)).collect::<Vec<_>>().join(", ");
+    format!("SELECT {cols} FROM {rt}{}", live(meta))
 }
 
 /// ` WHERE …` keeping a keyed table's live rows: not deleted, not past their TTL ("" if nothing to drop).
 pub fn live(meta: &TableMeta) -> String {
     let deleted = meta.columns().any(|(c, _)| c == "_deleted").then(|| "\"_deleted\" IS NOT TRUE".to_string());
     // A view's group whose rows a change took back (its count added up to 0) is gone.
-    let emptied = meta.merge.iter().find(|(_, f)| *f == "count").map(|(c, _)| format!("\"{c}\" <> 0"));
+    let emptied = meta.merge.iter().find(|(_, f)| *f == "count").map(|(c, _)| format!("{} <> 0", crate::text::quoted(c)));
     let conds: Vec<String> = deleted.into_iter().chain(emptied).chain(Some(meta.ttl_sql()).filter(|t| !t.is_empty())).collect();
     if conds.is_empty() { String::new() } else { format!(" WHERE {}", conds.join(" AND ")) }
 }
@@ -2497,7 +2500,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         // (a staged table is read only where the SQL names it quoted: its constraint checks, `constraints::held` and `kept`)
         let staged = crate::sys::staged_any(name) && match &mentioned {
             Some(_) => quoted.contains(name),
-            None => text.contains(&format!("\"{name}\"")),
+            None => text.contains(&crate::text::quoted(name)),
         };
         let target = target.as_ref().filter(|(t, ..)| t == name);
         if name != except && (staged || target.is_some() || !crate::sys::hidden(name) && (listing || named_only || mentions(&text, name))) {
@@ -3517,7 +3520,7 @@ mod tests {
     /// The rule as SQL, kept as the frame's oracle: `newest_frame` must read as this does.
     fn newest_of_sql(meta: &crate::store::TableMeta, parts: &[String]) -> String {
         use super::*;
-        let q = |c: &str| format!("\"{c}\"");
+        let q = |c: &str| crate::text::quoted(c);
         let cols = |p: &str| meta.columns().map(|(c, _)| format!("{p}{}", q(c))).collect::<Vec<_>>().join(", ");
         let [only] = parts else {
             let keys = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");

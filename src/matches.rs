@@ -678,7 +678,7 @@ async fn read_state(lake: &Lake, name: &str, at: u64, keys: Option<&RecordBatch>
 
 /// The rows of `__state` (registered in `ctx`) whose key is one of `keys`'s rows: a NULL key finds its NULL rows.
 async fn of_keys(ctx: &SessionContext, keys: &RecordBatch) -> Result<Vec<RecordBatch>> {
-    let on: Vec<String> = keys.schema().fields().iter().map(|f| { let c = crate::ext_names::quoted(f.name()); format!("k.{c} IS NOT DISTINCT FROM s.{c}") }).collect();
+    let on: Vec<String> = keys.schema().fields().iter().map(|f| { let c = crate::text::quoted(f.name()); format!("k.{c} IS NOT DISTINCT FROM s.{c}") }).collect();
     ctx.register_table("__keys", Arc::new(MemTable::try_new(keys.schema(), vec![vec![keys.clone()]])?))?;
     let text = format!("SELECT s.* FROM __keys k RIGHT SEMI JOIN __state s ON {}", on.join(" AND "));
     Ok(crate::engine::sql(ctx, &text).await?.collect().await?)
