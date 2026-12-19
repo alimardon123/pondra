@@ -155,7 +155,7 @@ pub(crate) async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mu
     for s in stmts.iter_mut() {
         // (Postgres's FROM calls as DataFusion plans them: `pg_catalog.generate_series(…)`, `unnest`, `pg_options_to_table`,
         // `pg_partition_tree`; first, so the passes below see bare names and UNNEST)
-        read |= crate::pg_functions::from_calls(s)?;
+        read |= crate::pg_functions::from_calls(s);
         // (a bare name of a JSON call's rows is its value unless a relation has a column of that name: the catalog is asked
         // only for a statement with such a name)
         let columns = match crate::pg_json_sets::bare_aliases(s) {
@@ -374,15 +374,23 @@ pub(crate) fn placed_read() -> bool { PLACED_READ.try_with(|r| r.any()).unwrap_o
 /// statement. A placeholder is read by its own value, not by the others sent beside it.
 pub(crate) fn own_value_reads(name: &str, uuid: bool) -> bool { PLACED_READ.try_with(|r| r.reads(name, uuid)).unwrap_or(false) }
 
-/// The front's pass for `names_a_type` (`passes.rs`): triggered by an array type's `[]`, a set function (among them
-/// `pg_options_to_table` and `pg_partition_tree`), a JSON maker, `||`, a string, `::`, a cast, and the enum functions.
-pub(crate) fn types_pass() -> crate::passes::Pass {
-    let mut words = vec!["generate_series", "range", "unnest", "pg_options_to_table", "pg_partition_tree", "enum_range", "enum_first", "enum_last", "pg_typeof", "cast", "try_cast", "safe_cast"];
-    for j in ["json", "jsonb"] {
-        for f in ["array_elements", "array_elements_text", "each", "each_text", "object_keys", "to_record", "to_recordset"] {
-            words.push(Box::leak(format!("{j}_{f}").into_boxed_str()));
+/// Every set function a FROM call may be of, each once: those `lateral::functions` writes over a column, those `from_calls`
+/// writes, and JSON's (`pg_json_sets`). The pass's words and the text's look for a set function are both made of it.
+fn set_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = vec![];
+    for n in crate::lateral::SET_FUNCTIONS.iter().chain(crate::pg_functions::FROM_CALLS).copied().chain(crate::pg_json_sets::set_names()) {
+        if !names.contains(&n) {
+            names.push(n);
         }
     }
+    names
+}
+
+/// The front's pass for `names_a_type` (`passes.rs`): triggered by an array type's `[]`, a set function (`set_names`), a
+/// JSON maker, `||`, a string, `::`, a cast, and the enum functions.
+pub(crate) fn types_pass() -> crate::passes::Pass {
+    let mut words = set_names();
+    words.extend(["enum_range", "enum_first", "enum_last", "pg_typeof", "cast", "try_cast", "safe_cast"]);
     words.extend(JSON_MAKERS.iter().copied());
     crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"]], literals: true, run: crate::passes::Run::Wants(names_a_type) }
 }
@@ -423,11 +431,10 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     if code.contains("[]") || (code.contains('\'') && SIZED.is_match(code)) {
         return true;
     }
-    // (a set function: one in a FROM that reads a column is LATERAL's, `lateral::functions`; JSON's give a document's
-    // rows, `pg_json_sets::sets`; Postgres's `pg_options_to_table` and `pg_partition_tree` are the FROM calls `from_calls` writes)
-    static SET_FUNCTION: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:generate_series|range|unnest|pg_options_to_table|pg_partition_tree|jsonb?_(?:array_elements(?:_text)?|each(?:_text)?|object_keys|to_record(?:set)?))\s*\(").expect("a regex")
-    });
+    // (a set function, `set_names`: one in a FROM that reads a column is LATERAL's, `lateral::functions`; JSON's give a
+    // document's rows, `pg_json_sets::sets`; Postgres's `pg_options_to_table` and `pg_partition_tree` are the FROM calls
+    // `from_calls` writes)
+    static SET_FUNCTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", set_names().join("|"))).expect("a regex"));
     if SET_FUNCTION.is_match(code) || makes_json(code) {
         return true;
     }
