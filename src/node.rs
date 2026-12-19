@@ -15213,6 +15213,7 @@ mod tests {
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
             run_sql(&app, &node, "INSERT INTO ice VALUES (7)").await.unwrap();
             assert!(own_metadata(&app, "ice").await.0.starts_with("data/ice__2/metadata/"), "the expired drop still keeps ice's folder");
+            hint_settles(&app, "ice").await; // (the new table's hint is written in a task: the sibling is taken once it is there)
             let sibling = under(&app, "data/ice__2").await;
             crate::tier::expire(&app.lake, 0).await.unwrap();
             assert!(under(&app, &folder).await.is_empty(), "the folder goes whole: {:?}", under(&app, &folder).await);

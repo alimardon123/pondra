@@ -143,8 +143,11 @@ SELECT region, MEASURE(per_customer) FROM sales WHERE day >= DATE '2026-01-01' G
 - **Other doors:** MCP's agents find measures with `find(kind => 'measure')` and query them as SQL;
   frames get `pondra.measure("m")`; the Postgres port lists measures as columns.
 
-Phase 2 (rollups kept in the source's commit and read in place of the base) and phase 3 (rollups
-proposed from `pondra.history`) follow E13 after 1.0's freeze unless asked sooner.
+Phase 2's first part (S2-1, `rollups.rs`): a query that aggregates one table reads an inline GROUP BY view
+of it, kept in the table's commit, where the view answers it with the same rows, names and types (`SET rollups = off`
+to read the table; the views guide's "Queries read a view in place of its table"). Phase 2's rest (a rollup of a
+measure view, of a join) and phase 3 (rollups proposed from `pondra.history`) follow E13 after 1.0's freeze unless
+asked sooner.
 
 ### 4. The ontology's reads (L5-4, L5-5)
 
