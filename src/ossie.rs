@@ -572,7 +572,7 @@ fn model_metric(x: &str, datasets: &[Y]) -> std::result::Result<(String, String)
         }
         ControlFlow::<()>::Continue(())
     });
-    Ok((d.clone(), e.to_string()))
+    Ok((d.clone(), crate::text::print(&e)))
 }
 
 /// A dataset-scoped metric's SQL as a measure of the view the dataset becomes: each field it names written as the
@@ -603,7 +603,7 @@ fn measure_sql(x: &str, fields: &[(String, String)]) -> std::result::Result<Stri
     });
     match failed {
         Some(why) => Err(why),
-        None => Ok(e.to_string()),
+        None => Ok(crate::text::print(&e)),
     }
 }
 
@@ -628,7 +628,7 @@ fn from_source(source: &str) -> std::result::Result<String, String> {
     }
     match crate::walk::visit(q.as_ref(), &mut Writes) {
         ControlFlow::Break(()) => Err(no()),
-        ControlFlow::Continue(()) => Ok(format!("({q}) AS source")),
+        ControlFlow::Continue(()) => Ok(format!("({}) AS source", crate::text::print(q.as_ref()))),
     }
 }
 
@@ -706,10 +706,13 @@ fn dataset_rows(d: &Y, schema: &str, ours: bool, moved: &[(String, &Y, String)],
             later.push(row("field", &fitem, "dropped", "it has no expression", None));
             continue;
         };
-        if let Err(why) = parsed(&x) {
-            later.push(row("field", &fitem, "dropped", why, None));
-            continue;
-        }
+        let x = match parsed(&x) {
+            Ok(e) => crate::text::print(&e),
+            Err(why) => {
+                later.push(row("field", &fitem, "dropped", why, None));
+                continue;
+            }
+        };
         let named = crate::measure_query::ident(fname);
         select.push(if x.trim() == named { named } else { format!("{x} AS {named}") }); // (a column read as it is named: `id`, not `id AS id`)
         fields.push((fname.to_string(), x));
@@ -1010,6 +1013,24 @@ mod tests {
             let rows = read(&doc(source, "GRANT x"), None).unwrap();
             assert!(statements(&rows).iter().all(|s| !s.contains("customers") && !s.contains("CREATE VIEW")), "{source}: {rows:#?}");
             assert!(outcome(&rows, "dataset", "shop.orders").iter().any(|o| o.0 == "dropped" && o.1.starts_with("its source is neither")), "{source}: {rows:#?}");
+        }
+        // (a literal that holds a `;` is printed with its quotes doubled, so each statement it lands in is still one: audit 12-19 M7)
+        // (a field's expression is drafted as its parse prints it, so a line comment can't swallow the field after it: L1's review of #1854)
+        let doc_fields = |fields: &[(&str, &str)]| format!(
+            "version: \"0.1.1\"\nsemantic_model:\n  - name: shop\n    datasets:\n      - name: orders\n        source: t\n        fields:\n{}",
+            fields.iter().map(|(name, expression)| format!("          - {{name: {name}, expression: {}}}\n", serde_json::to_string(expression).unwrap())).collect::<String>());
+        for (what, text) in [
+            (r"SELECT 'x\'' ; DROP TABLE customers; --'", doc(r"SELECT 'x\'' ; DROP TABLE customers; --'", "GRANT x")),
+            (r"SELECT id FROM t WHERE name = 'a\'' ; DROP TABLE customers; --'", doc(r"SELECT id FROM t WHERE name = 'a\'' ; DROP TABLE customers; --'", "GRANT x")),
+            (r"field expression 'a\'' ; DROP TABLE customers; --'", doc_fields(&[("id", r"'a\'' ; DROP TABLE customers; --'")])),
+            ("a line comment in one field, a newline in a literal in the next", doc_fields(&[("a", "1 --"), ("b", "'x\n; DROP TABLE customers; --'")])),
+        ] {
+            let rows = read(&text, None).unwrap();
+            assert!(statements(&rows).iter().any(|s| s.starts_with("CREATE VIEW shop.orders")), "{what}: the dataset is kept, as its draft: {rows:#?}");
+            for s in statements(&rows) {
+                let n = Parser::parse_sql(&GenericDialect {}, &s).map_or(0, |v| v.len());
+                assert_eq!(n, 1, "{what}: a statement that isn't exactly one: {s}\n{rows:#?}");
+            }
         }
         let mut odd = shop();
         odd.schema = "shop\nversion: 9".into();
