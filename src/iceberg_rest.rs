@@ -149,10 +149,7 @@ fn props(comment: Option<String>) -> Value {
 
 /// `COMMENT ON SCHEMA s IS 'text'` (`None`: `IS NULL`, which takes the comment off), the names quoted and the text's quotes doubled.
 fn schema_comment(schema: &str, text: Option<&str>) -> String {
-    let is = match text {
-        Some(t) => format!("'{}'", t.replace('\'', "''")),
-        None => "NULL".into(),
-    };
+    let is = text.map_or("NULL".into(), crate::text::plain_lit);
     format!("COMMENT ON SCHEMA {} IS {is}", quoted(schema))
 }
 
@@ -365,7 +362,7 @@ async fn register(axum::extract::State(app): axum::extract::State<crate::stateme
         return Err(bad(format!("{table}: register with overwrite isn't taken: DROP TABLE it first, then register it")));
     }
     let name = crate::text::join(&schema, table);
-    let sql = format!("CREATE TABLE {} USING iceberg FROM '{}'", sql_name(&app, &parts, &lake, &schema, table), at.replace('\'', "''"));
+    let sql = format!("CREATE TABLE {} USING iceberg FROM {}", sql_name(&app, &parts, &lake, &schema, table), crate::text::plain_lit(at));
     as_caller(&app, &who, &sql, Doing::Other).await?;
     let mut v = loaded(&lake, &name).await.map_err(|e| refused(500, "ServiceUnavailableException", format!("{name} was registered, and isn't loaded: load it again ({})", crate::codes::said(&e))))?;
     signing(&mut v, &lake, &ns, table);
@@ -601,21 +598,20 @@ fn sql_type(t: &Value) -> Result<String> {
 fn create_sql(name: &str, asked: &Value) -> Result<String> {
     use anyhow::bail;
     let fields = asked["schema"]["fields"].as_array().context("a table without its schema's fields")?;
-    let q = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
     let by_id = |id: &Value| fields.iter().find(|f| f["id"] == *id).and_then(|f| f["name"].as_str()).with_context(|| format!("no field {id} in the schema"));
     let mut columns = vec![];
     for f in fields {
         let n = f["name"].as_str().context("a field without its name")?;
-        columns.push(format!("{} {}{}", q(n), sql_type(&f["type"])?, if f["required"].as_bool().unwrap_or(false) { " NOT NULL" } else { "" }));
+        columns.push(format!("{} {}{}", quoted(n), sql_type(&f["type"])?, if f["required"].as_bool().unwrap_or(false) { " NOT NULL" } else { "" }));
     }
-    let keys: Vec<String> = asked["schema"]["identifier-field-ids"].as_array().into_iter().flatten().map(|id| by_id(id).map(q)).collect::<Result<_>>()?;
+    let keys: Vec<String> = asked["schema"]["identifier-field-ids"].as_array().into_iter().flatten().map(|id| by_id(id).map(quoted)).collect::<Result<_>>()?;
     if !keys.is_empty() {
         columns.push(format!("PRIMARY KEY ({})", keys.join(", ")));
     }
     let mut options = vec![];
     let publish = asked["properties"]["publish"].as_str().unwrap_or("iceberg");
     anyhow::ensure!(publish.split(',').any(|f| f.trim() == "iceberg"), "publish = '{publish}': a table made through the Iceberg catalog publishes Iceberg");
-    options.push(format!("publish = '{}'", publish.replace('\'', "")));
+    options.push(format!("publish = {}", crate::text::plain_lit(publish)));
     let spec = asked["partition-spec"]["fields"].as_array().cloned().unwrap_or_default();
     match spec.as_slice() {
         [] => {}
@@ -626,7 +622,7 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
                 t @ ("year" | "month" | "day" | "hour") => format!("{t}({col})"),
                 t => bail!("a partition by {t}: Pondra's tables partition by a column, or the year, month, day or hour of one"),
             };
-            options.push(format!("partition_by = '{}'", by.replace('\'', "")));
+            options.push(format!("partition_by = {}", crate::text::plain_lit(&by)));
         }
         _ => bail!("a partition spec of {} fields: Pondra's tables partition by one", spec.len()),
     }
@@ -635,9 +631,9 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
         let mut cols = vec![];
         for f in &order {
             anyhow::ensure!(f["transform"].as_str().unwrap_or("identity") == "identity" && f["direction"].as_str().unwrap_or("asc") == "asc", "a write order by {} {}: Pondra's tables sort by columns, ascending (cluster_by)", f["transform"], f["direction"]);
-            cols.push(by_id(&f["source-id"])?.replace('\'', ""));
+            cols.push(by_id(&f["source-id"])?);
         }
-        options.push(format!("cluster_by = '{}'", cols.join(",")));
+        options.push(format!("cluster_by = {}", crate::text::plain_lit(&cols.join(","))));
     }
     // (Pondra's own format, published as Iceberg, whatever the schema's default: the engine asks the catalog for an Iceberg
     // table, which a Pondra table published so is, its key too; an own table takes neither key nor publish, audit 12-13 M3)
@@ -668,7 +664,7 @@ pub(crate) async fn create_as(app: &crate::statement::App, who: &crate::auth::Pr
 /// '' taking one out. The ones Pondra writes itself (its name mapping) are its own.
 fn properties_sql(name: &str, updates: &[Value]) -> Vec<String> {
     let own = |k: &str| crate::iceberg::pondras_property(k) || k == "schema.name-mapping.default"; // (its name mapping is Pondra's too here: it writes one)
-    let q = |v: &str| format!("'{}'", v.replace('\'', "''"));
+    let q = crate::text::plain_lit;
     let (mut set, mut out) = (vec![], vec![]);
     for u in updates {
         match u["action"].as_str().unwrap_or_default() {
@@ -721,9 +717,9 @@ fn order_sql(name: &str, meta: &Value, updates: &[Value]) -> Result<Option<Strin
     for f in order["fields"].as_array().into_iter().flatten() {
         anyhow::ensure!(f["transform"].as_str().unwrap_or("identity") == "identity" && f["direction"].as_str().unwrap_or("asc") == "asc", "a write order by {} {}: Pondra's tables sort by columns, ascending (cluster_by)", f["transform"], f["direction"]);
         let col = current["fields"].as_array().into_iter().flatten().find(|c| c["id"] == f["source-id"]).and_then(|c| c["name"].as_str()).with_context(|| format!("no field {} in the schema", f["source-id"]))?;
-        cols.push(col.replace('\'', ""));
+        cols.push(col);
     }
-    Ok(Some(format!("ALTER TABLE {name} SET (cluster_by = '{}')", cols.join(","))))
+    Ok(Some(format!("ALTER TABLE {name} SET (cluster_by = {})", crate::text::plain_lit(&cols.join(",")))))
 }
 
 /// A commit that changes the schema (`add-schema` and `set-current-schema`, no snapshot: PyIceberg's
@@ -756,7 +752,7 @@ fn schema_sql(name: &str, meta: &Value, asked: &Value) -> Result<Vec<String>> {
     let before: Vec<i64> = was.iter().map(|(i, _)| *i).filter(|i| kept.contains(i)).collect();
     let last_old = now.iter().rposition(|(i, _)| kept.contains(i)).map_or(0, |p| p + 1);
     ensure!(kept == before && now[last_old..].iter().all(|(i, _)| !kept.contains(i)), "columns reordered: a Pondra table's columns keep their order, and a new one goes last");
-    let q = |n: &Value| format!("\"{}\"", n.as_str().unwrap_or_default().replace('"', "\"\""));
+    let q = |n: &Value| quoted(n.as_str().unwrap_or_default());
     let mut out = vec![];
     for (i, f) in &was {
         if !now.iter().any(|(n, _)| n == i) {
@@ -804,7 +800,7 @@ async fn rename(axum::extract::State(app): axum::extract::State<crate::statement
         return Err(bad(format!("{name} to another namespace: a Pondra table is renamed within its schema")));
     }
     there(&lake, &crate::text::join(&schema, name), &format!("{}.{name}", parts.join("."))).await?;
-    let sql = format!("ALTER TABLE {} RENAME TO \"{}\"", sql_name(&app, &parts, &lake, &schema, name), new.replace('"', "\"\""));
+    let sql = format!("ALTER TABLE {} RENAME TO {}", sql_name(&app, &parts, &lake, &schema, name), quoted(new));
     as_caller(&app, &who, &sql, Doing::Other).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -1160,6 +1156,19 @@ mod tests {
         assert_eq!(order(vec![add(2, vec![field(1, "asc")])]).unwrap(), None, "none made default: no statement");
         assert!(order(vec![add(2, vec![field(1, "desc")]), set(-1)]).is_err(), "a descending order");
         assert!(order(vec![set(7)]).is_err(), "an order the table doesn't have");
+    }
+
+    /// A column's name is kept as it is in a table request's options (`cluster_by`, `partition_by`) and in a sort order made
+    /// default: each a plain literal with its `'` doubled, so `it's` is that column, not `its` (audit 12-19, the doors' quotes).
+    #[test]
+    fn a_columns_quote_is_kept_in_the_tables_options() {
+        let asked = serde_json::json!({"schema": {"fields": [{"id": 1, "name": "it's", "type": "date"}, {"id": 2, "name": "a\"b", "type": "long"}]},
+            "partition-spec": {"fields": [{"source-id": 1, "transform": "day"}]}, "write-order": {"fields": [{"source-id": 1}, {"source-id": 2}]}});
+        assert_eq!(super::create_sql("t", &asked).unwrap(), r#"CREATE TABLE t ("it's" DATE, "a""b" BIGINT) USING pondra WITH (publish = 'iceberg', partition_by = 'day(it''s)', cluster_by = 'it''s,a"b')"#);
+        let meta = serde_json::json!({"current-schema-id": 0, "schemas": [{"schema-id": 0, "fields": [{"id": 1, "name": "it's"}]}]});
+        let updates = [serde_json::json!({"action": "add-sort-order", "sort-order": {"order-id": 1, "fields": [{"transform": "identity", "source-id": 1, "direction": "asc"}]}}),
+            serde_json::json!({"action": "set-default-sort-order", "sort-order-id": -1})];
+        assert_eq!(super::order_sql("t", &meta, &updates).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = 'it''s')"));
     }
 
     /// `assert-default-sort-order-id` holds while the table's default order is the one the commit was written against.
