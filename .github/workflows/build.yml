@@ -963,14 +963,15 @@ jobs:
       - run: pip install confluent-kafka==2.15.1 # (what the server's and the cluster's Kafka door is sent with: tools/requirements.txt's)
       - name: Each form's first hour
         run: |
-          code=0
-          for f in server inprocess memory page${{ github.event_name != 'pull_request' && ' cluster' || '' }}; do
+          code=0; forms="server inprocess memory page${{ github.event_name != 'pull_request' && ' cluster' || '' }}"
+          for f in $forms; do
             if [ "$f" = page ]; then from="--pkg web/pkg"; else from="--wheel $(ls dist/*.whl)"; fi
             python3 tools/first_hour.py --form "$f" $from --json "first-hour-$f.json" || code=1
           done
           { echo "| form | first answer, s | first followed row, s | install, s | peak memory, MB | disk, MB |"; echo "|---|---|---|---|---|---|"
-            for j in first-hour-*.json; do
-              [ -e "$j" ] || continue
+            for f in $forms; do
+              j="first-hour-$f.json"
+              if [ ! -e "$j" ]; then echo "| $f | failed (its log above) | | | | |"; continue; fi # (a form that fails writes no JSON)
               jq -r 'def s: if . == null then "-" else . / 1000 end; "| \(.form) | \(.first_answer_ms | s) | \(.first_followed_row_ms | s) | \([.steps[] | select(.step == "install") | .ms][0] | s) | \(.peak_rss_mb) | \(.disk_mb) |"' "$j"
             done; } >> "$GITHUB_STEP_SUMMARY"
           exit $code
