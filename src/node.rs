@@ -5668,6 +5668,44 @@ mod tests {
         Ok(texts(crate::statement::whole(ran).await?.rows).join("\n"))
     }
 
+    /// `/lookup`'s key (`statement::key_row`) is read as its columns' types, never written into SQL text: a merge table's date
+    /// key finds its row (it was read as `d = 2026-12-19`, a sum, and found none), a text key with a quote is a value like any
+    /// other (it was refused), an ordered table's two-part key, a column's name with a quote, gives the key's row, a key of the
+    /// wrong number of parts is refused (22023; it was read with the parts it had, every row of the rest), and a value its type can't read is
+    /// the asker's mistake (22P02).
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_lookups_key_is_read_as_its_columns_types() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE md (d DATE PRIMARY KEY, v BIGINT) WITH (merge = 'v:sum')",
+                "INSERT INTO md VALUES (DATE '2026-12-19', 1)",
+                "INSERT INTO md VALUES (DATE '2026-12-19', 2)",
+                "CREATE TABLE ms (s TEXT PRIMARY KEY, v BIGINT) WITH (merge = 'v:sum')",
+                "INSERT INTO ms VALUES ('it''s', 1)",
+                r#"CREATE TABLE oc (a BIGINT, "it's" TEXT, ts BIGINT, PRIMARY KEY (a, "it's")) WITH (order_by = 'ts')"#,
+                "INSERT INTO oc VALUES (1, 'x', 2), (1, 'y', 3)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let row = |t: &'static str, k: &'static str| {
+                let (lake, scope) = (&app.lake, node.scope.clone());
+                async move { crate::statement::key_row(lake, t, k, &scope).await.map(|rows| texts(rows).join("\n")) }
+            };
+            assert_eq!(row("md", "2026-12-19").await.unwrap(), "2026-12-19 3", "a date key: its partial rows combined");
+            assert_eq!(row("ms", "it's").await.unwrap(), "it's 1", "a quote in a text key");
+            assert_eq!(row("oc", "1,x").await.unwrap(), "1 x 2", "an ordered table's two-part key: its row, not its neighbour's");
+            let e = row("oc", "1").await.expect_err("a key of one part of two");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            let e = row("md", "not a date").await.expect_err("a value its column's type can't read");
+            assert_eq!(crate::codes::of(&e), "22P02", "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A schema's and a database's default table and file format (I11): CREATE SCHEMA's WITH and ALTER's SET and RESET keep the
     /// two keys and their formats, refuse the rest and a schema's meaning in the same list, and public has none of its own;
     /// `set::table_format` and `file_format` resolve each to the nearest that is set: the schema's, the database's, else Pondra's.
