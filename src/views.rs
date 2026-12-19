@@ -1374,9 +1374,9 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         ensure!(meta.key.contains(&o.column), "EMIT FINAL: {} is the view's window, so it is one of its GROUP BY columns", o.column);
         if o.hop.is_some() {
             // (each window added up from its panes, `once::windows`)
-            let adds = |c: &str| meta.key.iter().any(|k| k == c) || matches!(meta.merge.get(c).map(String::as_str), Some("count" | "sum" | "min" | "max"));
+            let adds = |c: &str| meta.key.iter().any(|k| k == c) || matches!(meta.merge.get(c).map(String::as_str), Some("count" | "sum" | "min" | "max" | "hll_combine"));
             if !(finish.is_none() && meta.columns().all(|(c, _)| c == "_deleted" || adds(c))) {
-                return Err(coded("0A000", "HOP adds each window up from its panes: count, sum, min and max (an average: its sum and count, divided as you read it)"));
+                return Err(coded("0A000", "HOP adds each window up from its panes: count, sum, min, max and hll_accumulate (an average: its sum and count, divided as you read it; approx_distinct: hll_estimate of its hll_accumulate)"));
             }
         }
         let columns: Vec<(String, String)> = shown.iter().filter(|(c, _)| c != "_deleted").cloned().collect(); // (finished, if it is)
@@ -3568,7 +3568,7 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
     let (mut key, mut merge) = (vec![], BTreeMap::new());
     // (`up`: a GROUP BY view this one follows, whose partial rows only a rollup combines right)
     let rollup = |source: &str, m: &TableMeta| {
-        format!("{source} is a GROUP BY view: its table keeps partial rows, a few per key, combined as they are read. A view of it must combine them the same way: GROUP BY some of its keys ({}), a WHERE on those only, and sum() of its sums and counts, min() of its mins, max() of its maxes. Or read it as it is: CREATE VIEW … AS SELECT … FROM {source}", m.key.join(", "))
+        format!("{source} is a GROUP BY view: its table keeps partial rows, a few per key, combined as they are read. A view of it must combine them the same way: GROUP BY some of its keys ({}), a WHERE on those only, and sum() of its sums and counts, min() of its mins, max() of its maxes, hll_combine() of its sketches. Or read it as it is: CREATE VIEW … AS SELECT … FROM {source}", m.key.join(", "))
     };
     let Some(LogicalPlan::Aggregate(agg)) = top_aggregate(plan) else {
         if let Some((source, m)) = up {
@@ -3638,6 +3638,7 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
                 ("sum", Some("count")) => "count", // (counts added up are a count: a group they empty is gone)
                 ("min", Some("min")) => "min",
                 ("max", Some("max")) => "max",
+                ("hll_combine", Some("hll_combine")) if a.func.name() == "hll_combine" => "hll_combine", // (sketches union; hll_accumulate would hash the states)
                 _ => bail!(rollup(source, up)),
             };
         }

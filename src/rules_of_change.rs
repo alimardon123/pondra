@@ -72,12 +72,16 @@ pub enum Partial {
     Spread { pop: bool, root: bool },
     /// A state a split writes, merged as itself under its own name: no query names it.
     State,
+    /// A sketch: its column is the call renamed `partial` (same argument and FILTER), merged as `merge`, and its answer
+    /// `finish` of that column. It can't be taken back, so a change works the groups it touched out again
+    /// (`views::subtracts`), as for a min or a max.
+    Sketch { partial: &'static str, merge: &'static str, finish: &'static str },
 }
 
 impl Partial {
     /// Kept in counts, sums, mins and maxes only (`finish::split` with no parts): what a whole-table rule's running
     /// total keeps (`rules::whole`; a variance's moments aren't among them).
-    pub fn totals(self) -> bool { matches!(self, Partial::Merged(_) | Partial::As(_) | Partial::Average) }
+    pub fn totals(self) -> bool { matches!(self, Partial::Merged("count" | "sum" | "min" | "max") | Partial::As(_) | Partial::Average) }
 }
 
 /// The registry's section of change rules: each node kind's rule once, each aggregate that adds up once. An extension
@@ -200,6 +204,10 @@ static AGGREGATES: &[AggregateRule] = &[
     AggregateRule { names: &["var_pop", "var_population"], kept: Partial::Spread { pop: true, root: false }, extension: "engine" },
     AggregateRule { names: &["bool_and"], kept: Partial::As("min"), extension: "engine" },
     AggregateRule { names: &["bool_or"], kept: Partial::As("max"), extension: "engine" },
+    // (a distinct count's sketch, `hll.rs`: states union exactly, in any order or split)
+    AggregateRule { names: &["approx_distinct"], kept: Partial::Sketch { partial: "hll_accumulate", merge: "hll_combine", finish: "hll_estimate" }, extension: "engine" },
+    AggregateRule { names: &["hll_accumulate"], kept: Partial::Merged("hll_combine"), extension: "engine" },
+    AggregateRule { names: &["hll_combine"], kept: Partial::Merged("hll_combine"), extension: "engine" },
     AggregateRule { names: &[crate::finish::MOMENTS], kept: Partial::State, extension: "engine" },
     AggregateRule { names: &[crate::fvar::MEAN_PARTS], kept: Partial::State, extension: "engine" },
     AggregateRule { names: &[crate::fvar::VAR_PARTS], kept: Partial::State, extension: "engine" },
@@ -1009,7 +1017,7 @@ mod tests {
             }
         }
         let rules = ChangeRules::get();
-        assert_eq!(rules.kept(), "count, sum, avg, min, max, stddev, stddev_pop, variance, var_pop, bool_and and bool_or");
+        assert_eq!(rules.kept(), "count, sum, avg, min, max, stddev, stddev_pop, variance, var_pop, bool_and, bool_or, approx_distinct, hll_accumulate and hll_combine");
         assert_eq!(rules.totals(), "count, sum, avg, min, max, bool_and and bool_or");
         assert!(rules.aggregate("var_samp").is_some() && rules.aggregate("median").is_none());
     }

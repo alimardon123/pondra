@@ -310,6 +310,10 @@ impl Parts {
                 };
                 expr(&if root { format!("sqrt({var})") } else { var })?
             }
+            Partial::Sketch { partial, merge, finish } => {
+                let c = self.column(renamed(partial), merge);
+                expr(&format!("{finish}(\"{c}\")"))?
+            }
             Partial::State => return Err(needs()),
         })
     }
@@ -520,6 +524,19 @@ mod tests {
         let finish = s.finish(|_| false, &[]);
         let show = |q: String| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(&q).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
         assert_eq!(show(format!("{finish} ORDER BY k")).await, show(format!("{sql} ORDER BY k")).await, "{finish}");
+    }
+
+    #[test]
+    fn a_distinct_count_keeps_its_sketch() {
+        // (S2-3: approx_distinct's sketches union exactly, in any order, so a view keeps the sketch and reads its count from
+        // it; hll_accumulate is kept as itself, merged by hll_combine)
+        let aggregates: HashSet<String> = ["count", "approx_distinct", "hll_accumulate", "hll_combine"].map(String::from).into();
+        let names: Vec<String> = ["k", "d", "f"].map(String::from).into();
+        let s = split("SELECT k, approx_distinct(x) AS d, approx_distinct(x) FILTER (WHERE x > 0) AS f FROM t GROUP BY k", &names, &aggregates, true).unwrap().unwrap();
+        assert_eq!(s.partial, "SELECT k AS \"k\", hll_accumulate(x) AS \"__hll_combine_1\", hll_accumulate(x) FILTER (WHERE x > 0) AS \"__hll_combine_2\", count(*) AS \"__count\" FROM t GROUP BY 1");
+        assert_eq!(s.finish(|_| false, &[]), "SELECT \"k\" AS \"k\", hll_estimate(\"__hll_combine_1\") AS \"d\", hll_estimate(\"__hll_combine_2\") AS \"f\" FROM __partial");
+        assert_eq!(s.columns.iter().map(|(_, _, kind)| *kind).collect::<Vec<_>>(), ["hll_combine", "hll_combine", "count"]);
+        assert!(split("SELECT k, hll_accumulate(x) AS s, hll_combine(y) AS c FROM t GROUP BY k", &["k".into(), "s".into(), "c".into()], &aggregates, true).unwrap().is_none());
     }
 
     #[test]

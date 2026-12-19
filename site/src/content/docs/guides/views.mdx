@@ -74,9 +74,10 @@ changes is changed in the view, and a row that no longer matches leaves it (see
 [Change rows](/pondra/guides/change-rows/#views-follow)).
 
 A grouped view takes the aggregates you would write by hand: `count`, `sum`, `avg`, `min`, `max`,
-`stddev` and `variance` (and their `_samp` and `_pop` forms), `bool_and` and `bool_or`, any
-expression over them, `HAVING`, and `ORDER BY … LIMIT`. Its table keeps running totals as rows
-arrive (sums, counts, and for an average or a variance the same running state the query itself
+`stddev` and `variance` (and their `_samp` and `_pop` forms), `bool_and` and `bool_or`,
+`approx_distinct` (and its sketches, `hll_accumulate` and `hll_combine`), any expression over them,
+`HAVING`, and `ORDER BY … LIMIT`. Its table keeps running totals as rows arrive (sums, counts, a
+distinct count's sketch, and for an average or a variance the same running state the query itself
 keeps), and each read works the answers out from them, so they are as current as the rows and
 answer to the last digit as the query would:
 
