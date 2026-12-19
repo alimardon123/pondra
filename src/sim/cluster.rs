@@ -137,7 +137,10 @@ impl Cluster {
         *lock(&member.host) = Some(host);
         self.net.join(&member.name, member.running.clone(), member.faults.clone());
         let (first, started) = std::sync::mpsc::channel();
-        let supervised = crate::node::kept::supervise(options, member.state.clone(), member.running.clone(), told, first);
+        let (state, running) = (member.state.clone(), member.running.clone());
+        let supervised = async move {
+            let _ = crate::node::kept::supervise(options, state, running, told, first).await;
+        };
         *lock(&member.supervisor) = Some(crate::spawns::untracked(supervised));
         // (the supervisor says when the first start serves, or why it didn't: asked as the test's time passes)
         loop {

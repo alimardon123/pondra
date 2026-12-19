@@ -205,7 +205,10 @@ impl Server {
         let (state, running) = (Arc::new(std::sync::Mutex::new(crate::node::State::Starting)), crate::node::kept::Slot::default());
         let (first, started) = std::sync::mpsc::channel();
         // (its own task, not the server's: the server's end with its doors, before its databases are closed)
-        let kept = crate::spawns::untracked(crate::node::kept::supervise(options, state.clone(), running.clone(), told, first));
+        let (st, ru) = (state.clone(), running.clone());
+        let kept = crate::spawns::untracked(async move {
+            let _ = crate::node::kept::supervise(options, st, ru, told, first).await;
+        });
         let node = Node { state, running, host, kept, activity: Arc::new(Activity { busy: Default::default(), last: std::sync::Mutex::new(Instant::now()) }) };
         let first = tokio::task::spawn_blocking(move || started.recv_timeout(Duration::from_secs(120))).await?;
         if let Err(why) = first.map_err(|_| "it didn't start in two minutes".to_string()).and_then(|r| r) {

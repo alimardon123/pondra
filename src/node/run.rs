@@ -494,9 +494,12 @@ impl Node {
     }
 
     /// Lets the node's requests in flight answer before it is halted to start again in place (`drain::rejoin`; the task
-    /// that asked has unwound already), then says again in its claims that it is coming back (`node::coming_back`).
+    /// that asked has unwound already), closes its HTTP door (`drain::close_door`: a kept-alive connection to the halted
+    /// node is closed or answered by the next one, never 503 from this one), then says again in its claims that it is
+    /// coming back (`node::coming_back`).
     pub(crate) async fn rejoining(&self) {
         crate::drain::rejoin(self.here(), 0).await;
+        crate::drain::close_door(self.here()).await;
         super::coming_back(&self.here().claims);
     }
 

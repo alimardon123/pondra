@@ -388,16 +388,6 @@ pub(crate) async fn stopped(stdin: bool) {
     tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = closed => {} }
 }
 
-/// `pondra serve`'s node failed (`Lifecycle::stop`, which said why): it is stopped, `stop` (a leader's term given back, so
-/// the next node leads at once, invariant 210), within 30 s as a library's host bounds it, and the process ends with 1.
-async fn failed_stop(stop: impl std::future::Future<Output = ()>) -> ! {
-    if tokio::time::timeout(std::time::Duration::from_secs(30), stop).await.is_err() {
-        eprintln!("the node's stop took over 30 s: it ends now");
-    }
-    crate::memory::leave(); // (what this process made goes first: `process::exit` runs no destructor)
-    std::process::exit(1)
-}
-
 /// Does a node listen beyond this machine: `--addr`, or `--pg`, `--kafka` or `--flight` when given, on
 /// anything but 127.0.0.1, localhost or [::1]?
 fn on_network(addr: &str, others: [&Option<String>; 3]) -> bool {
@@ -595,64 +585,45 @@ async fn run() -> anyhow::Result<()> {
             // (a pinned future, not a task: `Node::stop` ends every task a node started, and a moved node
             // starts again, so the selects below poll this one alone)
             let mut stop = Box::pin(stopped(stop_with_stdin));
-            // (`--idle-exit`: once nobody has used the node for that long and it has nothing left to do, it stops as on
-            // SIGTERM: `idle.rs`)
-            let quiet = env::secs("PONDRA_IDLE_EXIT_SECS");
-            // (the host of every node this serve starts: a lake moving to another place, `memory::set_location`, and the
-            // node's own work failing, `Lifecycle::stop`: the node is stopped as on SIGTERM but with no drain, as a library's
-            // host stops it, so a leader gives up its term and the next node leads at once; then the process ends with 1)
-            let (host, node::Told { events: mut failures, mut moves }) = node::Host::new();
-            let mut options = node::Options { dir, listen: addr, advertise, start: node::Start { reader, flush_ms, tier_secs, task_ms, retain_secs, backlog, python, auth }, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: Some(host), given: Default::default() };
-            loop {
-                let held = Arc::new(node::Held::default()); // (what the start takes, given back by a stop: `node.rs`)
-                let mut node = tokio::select! {
-                    started = node::Node::start(options.clone(), held.clone()) => match started {
-                        Ok(node) => node,
-                        Err(e) => {
-                            held.stop().await; // (a start that fails gives back what it took too, as `Node::open` does: the next node leads at once)
-                            return Err(e);
+            // (the program's host (`Host::program`): the node it starts is supervised as a library's is (`kept.rs`): a lake
+            // moving to another place (`memory::set_location`), its own failures, and its restarts run in place. `--idle-exit`
+            // (PONDRA_IDLE_EXIT_SECS) stops it once nobody has used it for that long: `idle.rs`)
+            let (host, told) = node::Host::program(env::secs("PONDRA_IDLE_EXIT_SECS"));
+            let state = Arc::new(std::sync::Mutex::new(node::State::Starting));
+            let running = node::kept::Slot::default();
+            let (first, started) = std::sync::mpsc::channel();
+            let options = node::Options { dir, listen: addr, advertise, start: node::Start { reader, flush_ms, tier_secs, task_ms, retain_secs, backlog, python, auth }, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: Some(host.clone()), given: Default::default() };
+            // (a pinned future, not a task: `Node::stop` ends every task a node started, and a restarted node starts again, so
+            // the selects below poll this one alone)
+            let mut kept = Box::pin(node::kept::supervise(options, state, running, told, first));
+            let ended = tokio::select! {
+                e = &mut kept => e,
+                // (the first signal: the node is closed, drained first; a second one hurries the drain)
+                _ = &mut stop => {
+                    host.tell(node::Event::Close);
+                    tokio::select! {
+                        e = &mut kept => e,
+                        _ = stopped(false) => {
+                            host.tell(node::Event::Close); // (a second signal stops at once)
+                            kept.await
                         }
-                    },
-                    // (a node stopped while it starts gives back what it took so far, a leader its term, so
-                    // the next node leads at once; there is no drain here, since nothing serves yet)
-                    _ = &mut stop => {
-                        held.stop().await;
-                        crate::memory::leave();
-                        std::process::exit(0);
-                    }
-                    Some(node::Event::Failed(_)) = failures.recv() => {
-                        failed_stop(held.stop()).await;
-                    }
-                };
-                let mut idle = Box::pin(node.idle(quiet.as_secs_f64())); // (this node's uses, counted from its start)
-                tokio::select! {
-                    served = node.serving() => {
-                        served?;
-                        break;
-                    }
-                    _ = async { tokio::select! { _ = &mut stop => {}, _ = &mut idle => eprintln!("nobody has used this node for {quiet:?} and it has nothing left to do: it stops (--idle-exit)") } } => {
-                        tokio::select! { _ = node.drain() => {}, _ = stopped(false) => node.hurry() }
-                        node.stop().await;
-                        crate::memory::leave();
-                        std::process::exit(0);
-                    }
-                    // The lake moves: its requests answered and the node stopped, its objects settled on the
-                    // target, and the node started again there, on the same port. A move that fails leaves
-                    // the lake in memory: the node starts again on it, on the same port, and says why.
-                    Some(node::Event::Failed(_)) = failures.recv() => {
-                        failed_stop(node.stop()).await;
-                    }
-                    Some(m) = moves.recv() => {
-                        node.drain().await;
-                        node.stop().await;
-                        while failures.try_recv().is_ok() {} // (what the stopped node's work said is no failure of the next one's)
-                        if let Err(e) = crate::memory::settle(&m).await {
-                            options.move_failed = Some(crate::memory::move_failed(&m.to, &e));
-                            continue;
-                        }
-                        (options.dir, options.move_failed) = (m.to, None);
                     }
                 }
+            };
+            match ended {
+                node::kept::Ended::Closed => {
+                    crate::memory::leave();
+                    std::process::exit(0);
+                }
+                // (a first start's error is the command's error; a later failure was said where it happened)
+                node::kept::Ended::Failed(why) => match started.try_recv() {
+                    Ok(Err(why)) => return Err(anyhow::anyhow!(why)),
+                    _ => {
+                        eprintln!("Error: {why}");
+                        crate::memory::leave(); // (what this process made goes first: `process::exit` runs no destructor)
+                        std::process::exit(1);
+                    }
+                },
             }
         }
         Cmd::Run { file, url, token, help, rest } => {

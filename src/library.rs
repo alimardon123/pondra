@@ -126,7 +126,9 @@ impl Opened {
         let running: Slot = Arc::new(Mutex::new(None));
         let (first, started) = std::sync::mpsc::channel();
         let (st, ro) = (state.clone(), running.clone());
-        let thread = std::thread::Builder::new().name("pondra-supervisor".into()).stack_size(8 << 20).spawn(move || runtime().block_on(supervise(options, st, ro, told, first))); // (the node's start: its own work, `kept::supervise`)
+        let thread = std::thread::Builder::new().name("pondra-supervisor".into()).stack_size(8 << 20).spawn(move || {
+            runtime().block_on(supervise(options, st, ro, told, first)); // (the node's start: its own work, `kept::supervise`; a library's never ends failed)
+        });
         let thread = match thread {
             Ok(t) => t,
             Err(e) => {

@@ -15,6 +15,10 @@ c. "a door whose port is taken stops the start, and gives the term back": a node
    a port this script holds must exit non-zero, never print `serving`, and name `--pg` and the address
    in what it says (beside a Postgres on 5432, psql would otherwise talk to that one); the next node on
    the folder must be ready in under 5 s.
+d. "a takeover closes the halted node's door": a leader and a follower serve a lake; a connection kept
+   alive to the leader is opened; the leader is frozen, the follower takes the lake over, and the leader
+   wakes, is fenced and restarts in place. The kept connection is then closed by that restart, and never
+   answered 503 by the node it was halted from (`drain::close_door`).
 
 Each node has a temporary folder of its own (TMPDIR), as on a machine of its own. Sharing one, a
 term's lock file shows the next node that the stopped one is gone, and neither check could tell a
@@ -23,7 +27,7 @@ term given back from one kept.
 Only the standard library. Every node is this script's child: it is stopped by its standard input,
 and killed by its own pid if that doesn't end it. No other process is touched.
 """
-import argparse, itertools, os, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import argparse, http.client, itertools, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # (this machine's own node: never a proxy)
@@ -185,6 +189,64 @@ def check_c(bin_, ports):
     return True, f"exited {code} naming --pg {taken}; B ready in {secs:.1f} s"
 
 
+def role(port):
+    """The node's role as its /stats says it (`leader` or `follower`), or None while it doesn't answer."""
+    try:
+        with direct.open(f"http://127.0.0.1:{port}/stats", timeout=2) as r:
+            import json
+            return json.load(r).get("role")
+    except (OSError, ValueError):
+        return None
+
+
+def check_d(bin_, ports):
+    lake = fresh("d")
+    p1, p2 = next(ports), next(ports)
+    leader = launch(bin_, lake, p1)
+    if not ready(p1, 60):
+        return False, "the leader never answered /ready"
+    follower = launch(bin_, lake, p2)
+    if not ready(p2, 60):
+        return False, "the follower never answered /ready"
+    kept = http.client.HTTPConnection("127.0.0.1", p1, timeout=5)
+    kept.request("GET", "/ready")
+    first = kept.getresponse()
+    first.read()
+    if first.status != 200:
+        return False, f"the leader's kept connection answered {first.status} before the takeover"
+    os.kill(leader.pid, signal.SIGSTOP)  # (frozen, as by a partition: the follower takes the lake over)
+    try:
+        t0 = time.time()
+        while role(p2) != "leader" and time.time() - t0 < 60:
+            time.sleep(0.25)
+        took = role(p2) == "leader"
+    finally:
+        os.kill(leader.pid, signal.SIGCONT)  # (it wakes up believing it leads: fenced, it rejoins in place)
+    seen, t0 = [], time.time()
+    while took and time.time() - t0 < 60:
+        time.sleep(0.25)
+        try:
+            kept.request("GET", "/ready")
+            r = kept.getresponse()
+            r.read()
+        except (OSError, http.client.HTTPException) as e:
+            seen.append(type(e).__name__)  # (the halted node closed the connection: the client's next one is new)
+            break
+        seen.append(r.status)
+        if r.status == 503:
+            break
+    kept.close()
+    with open(os.path.join(os.path.dirname(lake), f"node-{p1}.log"), errors="replace") as log:
+        restarted = "restarting to rejoin the cluster" in log.read()
+    if not took:
+        return False, "the follower never took the lake over while the leader was frozen"
+    if 503 in seen:
+        return False, f"the kept connection was answered 503 by the node it was halted from (statuses {seen}, restarted in place: {restarted})"
+    if not restarted or not seen or seen[-1] == 200:
+        return False, f"the leader's restart in place wasn't seen closing the kept connection (statuses {seen}, restarted in place: {restarted})"
+    return True, f"the kept connection through the fenced leader's restart in place: {seen}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", default=os.environ.get("PONDRA_BIN") or os.path.join(HERE, "..", "target", "release", "pondra"))
@@ -197,7 +259,8 @@ def main():
     ports = itertools.count(A.port)
     labels = [("a", "a node stopped once it serves gives its term back: the next leads at once", check_a),
               ("b", "a node stopped while it starts gives its term back too", check_b),
-              ("c", "a door whose port is taken stops the start, and gives the term back", check_c)]
+              ("c", "a door whose port is taken stops the start, and gives the term back", check_c),
+              ("d", "a takeover closes the halted node's door: a kept connection is never answered 503", check_d)]
     failed = False
     try:
         for _, label, fn in labels:

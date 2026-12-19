@@ -21,6 +21,10 @@
 //!    commit feed, a watch, a live query) end there, their clients reconnecting to another node.
 //!    Last, a leader gives up its term, so the next leader takes over at once.
 //!
+//! A restart in place to rejoin the cluster (`Node::rejoining`) answers its requests in flight first (`rejoin`), then closes
+//! the HTTP door too (`close_door`, at most 1 s): the connections the node's halted tasks left open (a client's kept-alive
+//! one) are closed or answered by the node that starts again, never answered 503 by the halted one.
+//!
 //! A connection is served on a task of its own, which a node's stop doesn't end: in a process that
 //! goes on after the node stops (a library, a lake moved), one still writing past the bound stays up
 //! on the old router until its client goes; a program's exit ends it, as before.

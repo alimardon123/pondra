@@ -2,7 +2,7 @@
 //! (`library::Opened`), and each database of a folder of lakes (`dbserver.rs`), several in one process. The node never
 //! takes the process down: a restart halts it and starts it again in place, and a failure stops it and says why to every
 //! request after, until it is closed. Its host reaches it through its doors while it runs (`Running`).
-use super::{Event, Held, Node, Options, Restarting};
+use super::{Event, Held, Host, Node, Options, Restarting};
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -46,16 +46,41 @@ pub(crate) fn halt(held: &Held, node: Option<Node>) {
     drop(node);
 }
 
+/// How a supervisor ended: its node closed (or its host let go of it), or it failed for good with why, and the program
+/// ends with it (`pondra serve`, `cli.rs`). A library's supervisor never fails: its node stays failed until it is closed.
+pub(crate) enum Ended {
+    Closed,
+    Failed(String),
+}
+
 /// Keeps the node `options` start until it is closed (`Event::Close`, or its host let go of), saying what it does in
 /// `state` and holding its doors in `running` while it runs. The first start's outcome goes to `first`. A lake that moves
 /// (a library's, whose lake may be in memory) is settled at its new place and the node started there. The node's own work
-/// (`auth::as_node`), whichever host keeps it: a request is its caller's.
-pub(crate) async fn supervise(options: Options, state: Arc<Mutex<State>>, running: Slot, told: super::Told, first: std::sync::mpsc::Sender<Result<(), String>>) {
-    crate::auth::as_node(supervising(options, state, running, told, first)).await
+/// (`auth::as_node`), whichever host keeps it: a request is its caller's. The program's host (`Host::ends`) also stops its
+/// node when it is idle (`--idle-exit`), and a failure ends the program with why.
+pub(crate) async fn supervise(options: Options, state: Arc<Mutex<State>>, running: Slot, told: super::Told, first: std::sync::mpsc::Sender<Result<(), String>>) -> Ended {
+    crate::auth::as_node(supervised(options, state, running, told, first)).await
 }
 
-async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Slot, told: super::Told, first: std::sync::mpsc::Sender<Result<(), String>>) {
+/// `supervising`, with a panic that unwinds through it (a restart asked from inside a stop: `store::fatal`'s fenced
+/// checkpoint) said as a failure of the node, rather than taking its host down with it.
+async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, told: super::Told, first: std::sync::mpsc::Sender<Result<(), String>>) -> Ended {
+    let (state_again, running_again) = (state.clone(), running.clone());
+    match AssertUnwindSafe(supervising(options, state, running, told, first)).catch_unwind().await {
+        Ok(ended) => ended,
+        Err(p) => {
+            let why = crate::spawns::said(&*p);
+            running_again.lock().unwrap_or_else(PoisonError::into_inner).take(); // (no request reaches a node that stopped)
+            *state_again.lock().unwrap_or_else(PoisonError::into_inner) = State::Failed(why.clone());
+            Ended::Failed(why)
+        }
+    }
+}
+
+async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Slot, told: super::Told, first: std::sync::mpsc::Sender<Result<(), String>>) -> Ended {
     let super::Told { mut events, mut moves } = told; // (its nodes': their failures, restarts and the close; their lakes' moves)
+    let program = options.host.as_ref().filter(|h| h.ends()).cloned(); // (the program's host: a failure ends the program)
+    let quiet = program.as_ref().map_or(Duration::ZERO, Host::idle_exit); // (`--idle-exit`: zero for never)
     // (its doors are there exactly while the node runs: a request at any other time is told why)
     let set = |s: State| {
         let mut r = running.lock().unwrap_or_else(PoisonError::into_inner);
@@ -73,13 +98,14 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
         let start = AssertUnwindSafe(Node::open_in(options.clone(), held.clone())).catch_unwind();
         let why = tokio::select! {
             started = start => match started {
-                Ok(Ok(node)) => {
+                Ok(Ok(mut node)) => {
                     *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { router: node.router(), pg: node.pg(), kafka: node.kafka(), flight: node.flight() });
                     set(State::Running);
                     if let Some(f) = first.take() {
                         let _ = f.send(Ok(()));
                     }
                     let since = Instant::now();
+                    let mut idle = Box::pin(node.idle(quiet.as_secs_f64())); // (this node's uses, counted from its start)
                     let next = tokio::select! {
                         e = events.recv() => e,
                         Some(m) = moves.recv() => {
@@ -88,6 +114,10 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             node.drain().await;
                             set(State::Restarting(format!("moving the lake to {}", m.to)));
                             node.stop().await;
+                            if close_queued(&mut events) {
+                                set(State::Closed);
+                                return Ended::Closed;
+                            }
                             if let Err(e) = crate::memory::settle(&m).await {
                                 // (the lake stays in memory: the node starts again on it, and says why in `/stats`)
                                 options.move_failed = Some(crate::memory::move_failed(&m.to, &e));
@@ -96,6 +126,18 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             (options.dir, options.move_failed) = (m.to, None);
                             continue;
                         }
+                        _ = &mut idle => {
+                            eprintln!("nobody has used this node for {quiet:?} and it has nothing left to do: it stops (--idle-exit)");
+                            Some(Event::Close)
+                        }
+                        // (the node's HTTP door ended: an error ends it as a failure, a clean end as a close)
+                        served = node.serving() => match served {
+                            Err(e) => Some(Event::Failed(format!("{e:#}"))),
+                            Ok(()) => {
+                                set(State::Closed);
+                                return Ended::Closed;
+                            }
+                        },
                     };
                     match next {
                         Some(Event::Restart(why)) => {
@@ -109,33 +151,48 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                         }
                         Some(Event::Failed(why)) => {
                             set(State::Failed(why.clone())); // (said at once: the stop may wait on the bucket)
-                            if tokio::time::timeout(Duration::from_secs(30), node.stop()).await.is_err() {
-                                halt(&held, None);
-                            }
-                            return failed_until_closed(&set, why, &mut events, first.take()).await;
+                            failed_stop(&held, node.stop()).await;
+                            return failed_until_closed(&set, why, &mut events, first.take(), program.is_some()).await;
                         }
                         Some(Event::Close) | None => {
                             let t0 = crate::clock::Instant::now();
-                            node.drain().await; // (its requests in flight answered: the router stays till then)
+                            {
+                                // (a second close while the requests drain hurries it: the door and the rest stop at once)
+                                let drain = node.drain();
+                                tokio::pin!(drain);
+                                loop {
+                                    tokio::select! {
+                                        _ = &mut drain => break,
+                                        e = events.recv() => if matches!(e, Some(Event::Close) | None) {
+                                            node.hurry();
+                                            break
+                                        }
+                                    }
+                                }
+                            }
                             if crate::env::is_set("PONDRA_TRACE_START") {
                                 eprintln!("stop: drained {:.2} s", t0.elapsed().as_secs_f64());
                             }
                             running.lock().unwrap_or_else(PoisonError::into_inner).take();
                             node.stop().await;
                             set(State::Closed);
-                            return;
+                            return Ended::Closed;
                         }
                     }
                 }
+                Ok(Err(e)) if program.is_some() && first.is_some() => {
+                    // (the program's first start failed: said at once, with no retry, so `pondra serve` with its port taken fails with the error)
+                    return failed_until_closed(&set, format!("{e:#}"), &mut events, first.take(), true).await;
+                }
                 Ok(Err(e)) if e.downcast_ref::<crate::format::Newer>().is_some() || crate::memory_lake::torn(&e) => {
-                    return failed_until_closed(&set, format!("{e:#}"), &mut events, first.take()).await; // (no try will open it: nor a place a move didn't finish)
+                    return failed_until_closed(&set, format!("{e:#}"), &mut events, first.take(), program.is_some()).await; // (no try will open it: nor a place a move didn't finish)
                 }
                 Ok(Err(e)) => format!("{e:#}"), // (`Node::open` gave back what it took)
                 Err(p) => {
                     halt(&held, None);
                     match p.downcast::<Restarting>() {
                         Ok(r) => r.0,
-                        Err(p) => return failed_until_closed(&set, crate::spawns::said(&*p), &mut events, first.take()).await,
+                        Err(p) => return failed_until_closed(&set, crate::spawns::said(&*p), &mut events, first.take(), program.is_some()).await,
                     }
                 }
             },
@@ -145,45 +202,67 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                     why
                 }
                 Some(Event::Failed(why)) => {
-                    halt(&held, None);
-                    return failed_until_closed(&set, why, &mut events, first.take()).await;
+                    failed_stop(&held, held.stop()).await;
+                    return failed_until_closed(&set, why, &mut events, first.take(), program.is_some()).await;
                 }
                 Some(Event::Close) | None => {
-                    halt(&held, None);
+                    held.stop().await; // (a leader gives back its term, so the next node leads at once)
                     set(State::Closed);
-                    return;
+                    return Ended::Closed;
                 }
             },
         };
-        while let Ok(e) = events.try_recv() {
-            // (the same trouble said by several tasks at once: one restart; a close still closes)
-            if matches!(e, Event::Close) {
-                set(State::Closed);
-                return;
-            }
+        if close_queued(&mut events) {
+            set(State::Closed);
+            return Ended::Closed;
         }
         restarts.retain(|t| t.elapsed() < Duration::from_secs(60));
-        let Some(pause) = PAUSES.get(restarts.len()) else {
-            return failed_until_closed(&set, format!("restarted {} times within a minute; the last time: {why}", PAUSES.len()), &mut events, first.take()).await;
+        let pause = match PAUSES.get(restarts.len()) {
+            Some(pause) => *pause,
+            // (the program never gives up restarting, as exec didn't: it keeps the last pause)
+            None if program.is_some() => PAUSES[PAUSES.len() - 1],
+            None => return failed_until_closed(&set, format!("restarted {} times within a minute; the last time: {why}", PAUSES.len()), &mut events, first.take(), false).await,
         };
         restarts.push(Instant::now());
         eprintln!("restarting the node in place: {why}");
         set(State::Restarting(why));
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs_f64(*pause)) => {}
+            _ = tokio::time::sleep(Duration::from_secs_f64(pause)) => {}
             e = events.recv() => if matches!(e, Some(Event::Close) | None) {
                 set(State::Closed);
-                return;
+                return Ended::Closed;
             },
         }
     }
 }
 
-/// Failed: said to whoever opened it, then kept until it is closed.
-async fn failed_until_closed(set: &impl Fn(State), why: String, events: &mut mpsc::UnboundedReceiver<Event>, first: Option<std::sync::mpsc::Sender<Result<(), String>>>) {
+/// Whether a close is queued: the same trouble said by several tasks at once is one restart, but a close still closes
+/// (`supervising`). What else is queued is the stopped node's own, which the next one doesn't have.
+fn close_queued(events: &mut mpsc::UnboundedReceiver<Event>) -> bool {
+    let mut closed = false;
+    while let Ok(e) = events.try_recv() {
+        closed |= matches!(e, Event::Close);
+    }
+    closed
+}
+
+/// A failed node is stopped as it is said to be (`stop`: a leader gives back its term, so the next node leads at once), for
+/// 30 s at most: a stop that takes longer is cut (`halt`), and the program ends with it.
+async fn failed_stop(held: &Held, stop: impl std::future::Future<Output = ()>) {
+    if tokio::time::timeout(Duration::from_secs(30), stop).await.is_err() {
+        eprintln!("the node's stop took over 30 s: it ends now");
+        halt(held, None);
+    }
+}
+
+/// Failed: said to whoever opened it, then kept until it is closed. The program's failure ends it at once (`ends`).
+async fn failed_until_closed(set: &impl Fn(State), why: String, events: &mut mpsc::UnboundedReceiver<Event>, first: Option<std::sync::mpsc::Sender<Result<(), String>>>, ends: bool) -> Ended {
     set(State::Failed(why.clone()));
     if let Some(f) = first {
-        let _ = f.send(Err(why));
+        let _ = f.send(Err(why.clone()));
+    }
+    if ends {
+        return Ended::Failed(why);
     }
     while let Some(e) = events.recv().await {
         if matches!(e, Event::Close) {
@@ -191,4 +270,5 @@ async fn failed_until_closed(set: &impl Fn(State), why: String, events: &mut mps
         }
     }
     set(State::Closed);
+    Ended::Closed
 }
