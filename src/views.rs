@@ -2701,7 +2701,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
         // M18b, and a flush whose view rows read the source as it was goes back to be packed again (catalog log.rs
         // `reworks && since(source)`).
         let alone: Option<String> = match joined.as_slice() {
-            [(t, back, _)] if !meta.merge.is_empty() && !by_source(&v, &meta) && v.once.is_none() && back.is_empty()
+            [(t, back, _)] if !meta.merge.is_empty() && !by_source(&v, &meta) && v.once.is_none() && back.iter().all(|b| b.num_rows() == 0)
                 && rows.iter().flatten().all(|(b, _)| b.num_rows() == 0) && old.is_empty() => {
                 let plain = lake.cat.get::<TableMeta>(&table_key(t)).await?.is_some_and(|m| m.key.is_empty() && m.merge.is_empty());
                 let (_, node) = own_work(lake);
