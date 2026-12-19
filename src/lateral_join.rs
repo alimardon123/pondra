@@ -346,7 +346,7 @@ fn factor_names(f: &TableFactor, out: &mut Vec<String>) -> Option<()> {
 }
 
 /// `e` split at its top-level ANDs (parentheses taken off, as they don't change what is ANDed).
-fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
+pub(crate) fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
     match e {
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
             conjuncts(left, out);
