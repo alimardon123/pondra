@@ -15,7 +15,7 @@
       table's last versions by id (Delta versions, Iceberg snapshot ids) before the upgrade and after
       it: the same rows, and new versions continue the ids. They are delta-rs, PyIceberg and DuckDB, and
       Spark 4 with --spark PYTHON and Trino with --trino IMAGE (step 14's gate; Trino reads Iceberg
-      through the REST door, in Docker, and only a lake whose files it can open: PONDRA_CODEC=zstd).
+      through the REST door, in Docker, and only a lake whose files it can open: ZSTD, the default, not lz4).
 
   upgrade_check.py drain [--s3]
       A node told to stop drains (`drain.rs`); a leader stopped under load hands over sooner than

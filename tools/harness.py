@@ -1877,11 +1877,12 @@ def tiering():
     # a scan holds a row group's columns while it decodes them, and a million rows of 105 columns
     # held a node's memory 1.9 GB deep for a top-10 of them.
     import pyarrow.parquet as pq
-    sql(A.port, "CREATE TABLE broad AS SELECT value AS i, " + ", ".join(f"md5(CAST(value * {c} AS VARCHAR)) AS c{c}" for c in range(1, 49)) + " FROM generate_series(1, 60000)")
+    # (120k rows of 48 hex digests: about 100 MB in ZSTD, which squeezes hex to half, so more than one group)
+    sql(A.port, "CREATE TABLE broad AS SELECT value AS i, " + ", ".join(f"md5(CAST(value * {c} AS VARCHAR)) AS c{c}" for c in range(1, 49)) + " FROM generate_series(1, 120000)")
     broad = [pq.ParquetFile(os.path.join(lake, f["path"])).metadata for f in json.loads(subprocess.run(
         [BIN, "catalog", "--dir", lake, "t/broad"], capture_output=True, text=True).stdout.split(" ", 1)[1])["files"]]
     sizes = [sum(m.row_group(g).column(c).total_compressed_size for c in range(m.num_columns)) for m in broad for g in range(m.num_row_groups)]
-    groups = sum(m.num_rows for m in broad) == 60000 and len(sizes) > len(broad) and max(sizes) <= 64 << 20
+    groups = sum(m.num_rows for m in broad) == 120000 and len(sizes) > len(broad) and max(sizes) <= 64 << 20
     node.kill()
     classes = len(first) == 1 and first[0] in wide and len(wide) == 2
     ok = (got["events"] == rounds * per and got["totals"] == rounds * per
@@ -41380,7 +41381,7 @@ def all_tests():
 
 def kept():
     """CREATE TABLE … AS FROM 'f.parquet' keeps the file's row groups (keep_load, K2), on two nodes of a folder lake, the CTAS
-    through the follower (`/cluster/files`). Kept: the table's files are the file's own pages, recompressed from Snappy in our LZ4
+    through the follower (`/cluster/files`). Kept: the table's files are the file's own pages, recompressed from Snappy in our ZSTD
     (no ARROW:schema, field ids 1..n by place and the system columns', the source's three row groups), a glob of three files is three kept files, and its answers are a
     written table's (`w`, a WHERE, is written as today): every row, counts, sums, one version and distinct row ids; then DELETE,
     UPDATE and MERGE (an upsert and a delete) on each; a compaction of nine small kept files keeps their row ids; RENAMEs read by
@@ -41411,7 +41412,7 @@ def kept():
         time.sleep(0.25)
     summary = "SELECT count(*) AS n, count(DISTINCT _row_id) AS ids, count(DISTINCT _version) AS versions, sum(amount) AS total FROM {}"
     data = lambda root, t: sorted(glob_.glob(os.path.join(root, "data", t, "*.parquet")))
-    OURS = {"LZ4", "LZ4_RAW"}  # (our writer's LZ4_RAW, which pyarrow names LZ4)
+    OURS = {"ZSTD"}  # (our writer's codec: `file_formats::parquet::codec`)
     SYS = {"_row_id", "_version", "_created_at", "_updated_at"}
     WITH_SYS = [1, 2, 3, 1_000_001, 1_000_002, 1_000_003, 1_000_004]  # (a written file's ids: `tier::field_ids`)
     def props(p):
@@ -41435,11 +41436,11 @@ def kept():
     q(f"CREATE TABLE k AS FROM '{f}'", B)  # (through the follower)
     q(f"CREATE TABLE w AS SELECT * FROM '{f}' WHERE true", B)  # (a WHERE: written as today)
     kept_files = data(lake, "k")
-    checks["k's files are the file's own pages recompressed in our LZ4, the system columns as ours, no Arrow schema, a written file's field ids, the source's three row groups"] = bool(kept_files) \
+    checks["k's files are the file's own pages recompressed in our ZSTD, the system columns as ours, no Arrow schema, a written file's field ids, the source's three row groups"] = bool(kept_files) \
         and all(props(p)["codecs"] <= OURS and props(p)["sys_codecs"] <= OURS and not props(p)["arrow"] and props(p)["ids"] == WITH_SYS for p in kept_files) \
         and all(props(p)["ids"] == WITH_SYS for p in data(lake, "w")) \
         and sum(props(p)["groups"] for p in kept_files) == 3 and sum(props(p)["rows"] for p in kept_files) == 3000
-    checks["w's files are written as always (LZ4_RAW)"] = bool(data(lake, "w")) and all(props(p)["codecs"] <= OURS for p in data(lake, "w"))
+    checks["w's files are written as always (ZSTD)"] = bool(data(lake, "w")) and all(props(p)["codecs"] <= OURS for p in data(lake, "w"))
     checks["the answers: every row, from either node, as w's"] = len(rows("k")) == 3000 and rows("k") == rows("w") and rows("k", B) == rows("w")
     checks["counts, distinct row ids, one version, sums: as w's"] = q(summary.format("k")) == q(summary.format("w")) and q(summary.format("k"))[0]["ids"] == 3000
 
@@ -41448,7 +41449,7 @@ def kept():
         and q(summary.format("g")) == q(summary.format("w"))
 
     q(f"CREATE TABLE k_off AS FROM '{f}'", OFF)  # (a node that keeps nothing: the same table, written as before)
-    checks["PONDRA_KEEP_PARQUET=0 writes the same table as before: LZ4_RAW, its own row groups, the same answers"] = bool(data(lake_off, "k_off")) \
+    checks["PONDRA_KEEP_PARQUET=0 writes the same table as before: ZSTD, its own row groups, the same answers"] = bool(data(lake_off, "k_off")) \
         and all(props(p)["codecs"] <= OURS for p in data(lake_off, "k_off")) and all(props(p)["groups"] == 1 for p in data(lake_off, "k_off")) and q(summary.format("k_off"), OFF) == q(summary.format("k"))
 
     for t in ("k", "w"):
@@ -41517,7 +41518,7 @@ def kept():
     for name, (stmts, select) in cases.items():
         checks[f"not kept, and the answer is the answer PONDRA_KEEP_PARQUET=0 gives: {name}"] = outcome(B, stmts, select) == outcome(OFF, stmts, select)
     kept_by_file = [props(p)["codecs"] for p in data(lake, "t96")]
-    checks["a file the copy doesn't take is written (LZ4_RAW): INT96"] = bool(kept_by_file) and all(c <= OURS for c in kept_by_file)
+    checks["a file the copy doesn't take is written (ZSTD): INT96"] = bool(kept_by_file) and all(c <= OURS for c in kept_by_file)
 
     # A REQUIRED source (tpchgen's columns are): its kept files stay REQUIRED; a written INSERT into them is OPTIONAL, and
     # the compaction, DELETE, UPDATE and MERGE over both kinds must answer as the written table's (no schema error).
