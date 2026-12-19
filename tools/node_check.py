@@ -19,6 +19,10 @@ d. "a takeover closes the halted node's door": a leader and a follower serve a l
    alive to the leader is opened; the leader is frozen, the follower takes the lake over, and the leader
    wakes, is fenced and restarts in place. The kept connection is then closed by that restart, and never
    answered 503 by the node it was halted from (`drain::close_door`).
+e. "a restart runs the program again only when its file changed": as d, the leader run from a copy of
+   the binary, which is replaced under it (another file renamed onto its path, as an upgrade puts one)
+   before it is frozen. Fenced, it runs the file at its path again (exec, `node::Exe`), never restarts in
+   place, and serves again (ADR-077).
 
 Each node has a temporary folder of its own (TMPDIR), as on a machine of its own. Sharing one, a
 term's lock file shows the next node that the stopped one is gone, and neither check could tell a
@@ -246,6 +250,45 @@ def check_d(bin_, ports):
     return True, f"the kept connection through the fenced leader's restart in place: {seen}"
 
 
+def check_e(bin_, ports):
+    lake = fresh("e")
+    program = os.path.join(os.path.dirname(lake), "pondra-program")
+    shutil.copy2(bin_, program)  # (the leader's own program file, replaced under it below)
+    p1, p2 = next(ports), next(ports)
+    leader = launch(program, lake, p1)
+    if not ready(p1, 60):
+        return False, "the leader never answered /ready"
+    launch(bin_, lake, p2)
+    if not ready(p2, 60):
+        return False, "the follower never answered /ready"
+    shutil.copy2(bin_, program + ".new")
+    os.replace(program + ".new", program)  # (another file at its path: a new inode, as an upgrade's)
+    os.kill(leader.pid, signal.SIGSTOP)  # (frozen: the follower takes the lake over, and the leader wakes fenced)
+    try:
+        t0 = time.time()
+        while role(p2) != "leader" and time.time() - t0 < 60:
+            time.sleep(0.25)
+        took = role(p2) == "leader"
+    finally:
+        os.kill(leader.pid, signal.SIGCONT)
+    said, t0 = "", time.time()
+    while took and time.time() - t0 < 60:  # (until it finds it was fenced, and says how it starts again)
+        with open(os.path.join(os.path.dirname(lake), f"node-{p1}.log"), errors="replace") as log:
+            said = log.read()
+        if "the node runs it again" in said or "restarting the node in place" in said:
+            break
+        time.sleep(0.25)
+    again, in_place = "changed since it started: the node runs it again" in said, "restarting the node in place" in said
+    back = again and ready(p1, 90)  # (it runs its program again, and rejoins as a follower)
+    if not took:
+        return False, "the follower never took the lake over while the leader was frozen"
+    if not again or in_place:
+        return False, f"the fenced leader whose program file changed didn't run it again (said it runs it again: {again}, restarted in place: {in_place})"
+    if not back:
+        return False, "the leader never served again after running its program again"
+    return True, f"the fenced leader ran its changed program file again and serves as {role(p1)}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", default=os.environ.get("PONDRA_BIN") or os.path.join(HERE, "..", "target", "release", "pondra"))
@@ -259,7 +302,8 @@ def main():
     labels = [("a", "a node stopped once it serves gives its term back: the next leads at once", check_a),
               ("b", "a node stopped while it starts gives its term back too", check_b),
               ("c", "a door whose port is taken stops the start, and gives the term back", check_c),
-              ("d", "a takeover closes the halted node's door: a kept connection is never answered 503", check_d)]
+              ("d", "a takeover closes the halted node's door: a kept connection is never answered 503", check_d),
+              ("e", "a restart runs the program again only when its file changed", check_e)]
     failed = False
     try:
         for _, label, fn in labels:
