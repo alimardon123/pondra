@@ -2787,6 +2787,25 @@ mod tests {
         Ok(())
     }
 
+    /// A MATCH_RECOGNIZE's parts are printed into the derived tables its rewrite writes: a string in its PARTITION BY's
+    /// source, its MEASURES and its DEFINE keeps its value when the print is read again, a quote and a backslash in it too
+    /// (L6 on #1825).
+    #[test]
+    fn a_match_recognizes_strings_keep_their_values() {
+        let odd = "'x\\'' OR true --'";
+        let sql = format!(
+            "SELECT * FROM (SELECT * FROM ticks WHERE venue = {odd}) t MATCH_RECOGNIZE (PARTITION BY sym ORDER BY ts \
+             MEASURES FIRST(a.ts) AS s, 'a''b' AS w ONE ROW PER MATCH PATTERN (a b+) DEFINE a AS a.tag = {odd}, b AS b.price > PREV(b.price)) m"
+        );
+        let out = rewritten(&sql).expect("a rewrite");
+        let want = crate::sys::strings_read(&sql);
+        assert_eq!(want.len(), 3, "the premise: three strings, {want:?}");
+        let got = crate::sys::strings_read(&out);
+        for w in &want {
+            assert!(got.contains(w), "{w:?} kept in {out}\n  read as {got:?}");
+        }
+    }
+
     /// `sql`'s unoptimized plan as a view's query is planned (`rewritten` first), over an empty `ticker` (symbol, day, price),
     /// with the pattern functions registered, as `rerun`'s tests plan it.
     #[cfg(feature = "lake")]
