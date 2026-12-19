@@ -477,6 +477,9 @@ where
     F: std::future::Future<Output = anyhow::Result<crate::answer::Answer>> + Send + 'static,
 {
     let held = lake.node.clone(); // (the body's count, and the rest of the statement's, are this node's)
+    // (the session answers its client from here until its stream ends, an answer read slowly included: its transaction isn't
+    // idle meanwhile, as an HTTP reply's isn't: `txn::Talking`, 12-19 audit M6)
+    let talking = session.as_ref().map(Session::talking);
     let (sent, said) = worked(w, lake, session, Box::pin(async move {
         // (`worked` gives this future its transaction's session and who asked, once for the statement. When its answer is handed
         // over, the rest runs aside: then those two go on it, as an HTTP request's do: its session here, who asked by `told`)
@@ -490,7 +493,7 @@ where
     }))
     .await?;
     let (answer, busy) = sent;
-    let mut out = Response::new(flown(w, answer, busy));
+    let mut out = Response::new(flown(w, answer, (busy, talking)));
     if let Some(n) = crate::statement::notices(&said).and_then(|t| t.parse().ok()) {
         out.metadata_mut().insert("x-pondra-notices", n); // (later ones go to the run log of the procedure that said them)
     }
@@ -500,14 +503,15 @@ where
 /// A statement's answer as Flight data, the one way Flight sends every answer: each part's messages as the client takes
 /// them. A part already written in Arrow (a piece its plan made, a kept answer's bytes) is sent as its messages are
 /// (`messages`); rows go through one Arrow encoder on the answer's schema (`answer::Encoding::with_schema`), and its end
-/// (the schema too, when there were no rows) once the `End` comes. `busy` is held until the stream ends or is dropped. A
-/// part that fails, or an answer that stops before its `End`, ends the stream with its status: a cut answer is never taken
-/// for a whole one. A client that goes mid-answer drops it, which stops the plan's search still running.
-fn flown(w: Worded, answer: crate::answer::Answer, busy: crate::node_state::Busy) -> Out<FlightData> {
+/// (the schema too, when there were no rows) once the `End` comes. `held` (the drain's `Busy`, and the session's
+/// `txn::Talking` mark: `answered`) is held until the stream ends or is dropped. A part that fails, or an answer that stops
+/// before its `End`, ends the stream with its status: a cut answer is never taken for a whole one. A client that goes
+/// mid-answer drops it, which stops the plan's search still running.
+fn flown(w: Worded, answer: crate::answer::Answer, held: impl Send + 'static) -> Out<FlightData> {
     use crate::answer::Part;
     let schema = answer.schema;
     // (`sent`: some part was sent already, so the end of the stream is its writer's, or in the bytes it sent)
-    let steps = futures::stream::try_unfold((Some((answer.parts, None::<crate::answer::Encoding>, false)), busy), move |(state, busy)| {
+    let steps = futures::stream::try_unfold((Some((answer.parts, None::<crate::answer::Encoding>, false)), held), move |(state, held)| {
         let schema = schema.clone();
         async move {
             let Some((mut parts, mut enc, sent)) = state else { return Ok::<_, Status>(None) };
@@ -529,7 +533,7 @@ fn flown(w: Worded, answer: crate::answer::Answer, busy: crate::node_state::Busy
                 Some(Err(e)) => return Err(w.status(e)),
                 None => return Err(w.status(anyhow::anyhow!("the answer stopped before its end"))),
             };
-            Ok(Some((messages(bytes).map_err(w.err())?, (next, busy))))
+            Ok(Some((messages(bytes).map_err(w.err())?, (next, held))))
         }
     });
     Box::pin(steps.map_ok(|data| futures::stream::iter(data.into_iter().map(Ok))).try_flatten())
@@ -1483,6 +1487,28 @@ mod tests {
         let empty: Vec<FlightData> = flown(PLAIN, rows_answer(schema.clone(), vec![]), crate::node_state::NodeState::unhosted().drain.busy()).try_collect().await?;
         assert_eq!(empty.len(), 1, "the schema alone");
         assert_eq!(names_and_types(&Schema::try_from(&empty[0])?), names_and_types(&schema));
+        Ok(())
+    }
+
+    /// What `flown` is given to hold (the drain's `Busy`, a session's `txn::Talking`) is held while its stream is read, however
+    /// slowly, and let go once it ends or is dropped mid-answer: a Flight transaction whose answer is read slowly isn't idle
+    /// meanwhile, as an HTTP reply's isn't (12-19 audit M6).
+    #[tokio::test]
+    async fn an_answers_stream_holds_what_it_is_given_until_it_ends() -> anyhow::Result<()> {
+        use datafusion::arrow::array::Int64Array;
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)])), vec![Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef])?;
+        let schema = Arc::new(first_announced(&[batch.clone()]));
+        let held = Arc::new(());
+        let mut stream = flown(PLAIN, rows_answer(schema.clone(), vec![batch.clone()]), held.clone());
+        assert_eq!(Arc::strong_count(&held), 2, "held before its first message");
+        futures::StreamExt::next(&mut stream).await.expect("a message")?;
+        assert_eq!(Arc::strong_count(&held), 2, "held while the stream is read");
+        while futures::StreamExt::next(&mut stream).await.transpose()?.is_some() {}
+        assert_eq!(Arc::strong_count(&held), 1, "let go at its end");
+        let stream = flown(PLAIN, rows_answer(schema, vec![batch]), held.clone());
+        assert_eq!(Arc::strong_count(&held), 2);
+        drop(stream);
+        assert_eq!(Arc::strong_count(&held), 1, "let go when dropped mid-answer");
         Ok(())
     }
 

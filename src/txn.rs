@@ -1986,11 +1986,11 @@ impl Drop for Busy {
 
 /// A session answering its client (`talking`): a door's message in progress, its answer's rows being written included
 /// (the Postgres door's `on_query`, `on_execute`, a COPY FROM STDIN until it ends; an HTTP reply until its last byte is
-/// written, `server::sql`). Its transaction isn't idle while one
+/// written, `server::sql`; a Flight answer until its stream ends, `flight::answered`). Its transaction isn't idle while one
 /// lasts, as Postgres counts only the time a session waits for its client; when the last one ends, the idle time starts
 /// again (a portal suspended between Executes is idle, as Postgres has it). Parse, Bind, Describe and Sync take no mark:
 /// they answer at once.
-#[cfg(feature = "doors")] // (the doors mark their sessions: pg.rs, server.rs)
+#[cfg(feature = "doors")] // (the doors mark their sessions: pg.rs, server.rs, flight.rs)
 pub struct Talking(Option<crate::temp::Named>);
 
 /// A `Talking` mark on session `named` (None: no session, no mark).
