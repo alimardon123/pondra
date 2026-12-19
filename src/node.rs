@@ -2314,7 +2314,7 @@ mod tests {
                 "UPDATE d SET k = 'c' WHERE k = 'b'", "UPDATE d SET v = NULL WHERE k IS NULL", "tier", "DELETE FROM d WHERE k = 'c'", "tier"] {
                 match sql {
                     "tier" => _ = app.tier_all(0).await.unwrap(),
-                    _ => run(sql.into()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")),
+                    _ => _ = run(sql.into()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")),
                 }
                 assert_eq!(rows("SELECT k, g, n, f, c FROM dv ORDER BY k, g".into()).await, rows(format!("{counts} ORDER BY k, g")).await, "after {sql}");
                 assert_eq!(rows("SELECT k, g, hll_estimate(s) AS n FROM ds ORDER BY k, g".into()).await, rows(by("k, g")).await, "the kept sketch, after {sql}");

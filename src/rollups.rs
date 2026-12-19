@@ -7,7 +7,10 @@
 //! and types (a decimal sum cast back to the view's sum's type, a count that is 0 over no rows). A sum or an average of
 //! floating point numbers is never rolled up: added in another order, its last bits could differ. An average of integers
 //! is the view's exact sum over its count, where DataFusion's own sums in floats: the two agree while a sum stays under
-//! 2^53. `SET rollups = off` turns it off for a session; EXPLAIN shows the view's scan.
+//! 2^53. A distinct count (`approx_distinct`) is the view's sketches of its column unioned (`hll_combine`): exactly the
+//! table's own. A view that finishes its answers as it reads them (an average, a distinct count) is read by the partial
+//! query its table keeps, from its parts (`Rollup::parts`). `SET rollups = off` turns it off for a session; EXPLAIN shows the
+//! view's scan.
 
 use crate::front::{Facts, Front, Rolled, Rollup, TreePass};
 use crate::settings::{session, Kind, Setting, Topic, Unset};
@@ -59,6 +62,10 @@ enum Agg {
     Avg,
     Min,
     Max,
+    /// A distinct count, `approx_distinct(x)`: from a view's sketches of the column (`Sketch`), unioned.
+    ApproxDistinct,
+    /// A distinct count's sketch, `hll_accumulate(x)`: what a view keeps for one, merged by `hll_combine`.
+    Sketch,
 }
 
 impl Agg {
@@ -70,6 +77,8 @@ impl Agg {
             "avg" => Agg::Avg,
             "min" => Agg::Min,
             "max" => Agg::Max,
+            "approx_distinct" => Agg::ApproxDistinct,
+            "hll_accumulate" => Agg::Sketch,
             _ => return None,
         })
     }
@@ -81,19 +90,22 @@ impl Agg {
             Agg::Avg => "avg",
             Agg::Min => "min",
             Agg::Max => "max",
+            Agg::ApproxDistinct => "approx_distinct",
+            Agg::Sketch => "hll_accumulate",
         }
     }
 
     /// Whether a view's column combined as `merge` (`TableMeta::merge`) keeps this aggregate: a sum or a count by a sum
     /// (`count(x)` is kept so), a count also by a count (`count(*)`, kept so to tell a group its rows emptied), a min by
-    /// a min, a max by a max.
+    /// a min, a max by a max, a sketch by hll_combine (an average and a distinct count are read from those).
     fn kept_by(self, merge: &str) -> bool {
         match self {
             Agg::Sum => merge == "sum",
             Agg::Count => merge == "sum" || merge == "count",
-            Agg::Avg => false,
+            Agg::Avg | Agg::ApproxDistinct => false,
             Agg::Min => merge == "min",
             Agg::Max => merge == "max",
+            Agg::Sketch => merge == "hll_combine",
         }
     }
 }
@@ -310,7 +322,16 @@ fn kept<'r>(r: &'r Rollup, table: &str, lake: &str, types: &HashMap<String, Hash
     let last = rels.0.len() - 1;
     let col = |e: &Expr| rels.column(e, last);
     let now = |c: &(usize, String)| types.get(&rels.0[c.0].table)?.get(&c.1).map(String::as_str);
-    let by = grouped(&s.group_by, col)?;
+    // (a split view's partial query groups by position, `GROUP BY 1, 2`: each its SELECT item's expression)
+    let item = |e: &Expr| -> Option<Expr> {
+        let Expr::Value(v) = e else { return Some(e.clone()) };
+        let Value::Number(n, _) = &v.value else { return None };
+        match s.projection.get(n.parse::<usize>().ok()?.checked_sub(1)?)? {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
+            _ => None,
+        }
+    };
+    let by = grouped(&s.group_by, |e| col(&item(e)?))?;
     let shown: HashMap<&str, (&str, Option<&str>)> = r.columns.iter().map(|(c, t, m)| (c.as_str(), (t.as_str(), m.as_deref()))).collect();
     let (mut groups, mut aggs) = (HashMap::new(), HashMap::new());
     for item in &s.projection {
@@ -606,7 +627,10 @@ fn rewritten(q: &Query, s: &ast::Select, k: &Kept, rels: &Relations, by: &[(usiz
         }
     }
     select.selection = where_terms.into_iter().reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) });
-    let view = ObjectName::from(k.rollup.view.split('.').map(|p| Ident::with_quote('"', p)).collect::<Vec<_>>());
+    let view = match k.rollup.parts {
+        true => ObjectName::from(vec![Ident::with_quote('"', format!("{}{}", crate::finish::PARTS, k.rollup.view))]), // (its rows as its table keeps them)
+        false => ObjectName::from(k.rollup.view.split('.').map(|p| Ident::with_quote('"', p)).collect::<Vec<_>>()),
+    };
     let TableFactor::Table { name: n, alias: a, .. } = &mut select.from[0].relation else { return None };
     *n = view;
     *a = Some(ast::TableAlias { explicit: true, name: qualifier, columns: vec![], at: None });
@@ -659,6 +683,15 @@ fn rolled_up(f: &Function, agg: Agg, of: Option<(usize, String)>, k: &Kept, at: 
             let (c, _) = kept(agg)?;
             called(agg.word(), vec![at(c)])
         }
+        // (sketches union exactly, in any order: the table's own count and sketch, the empty sketch's 0 over no rows)
+        Agg::ApproxDistinct => {
+            let (c, _) = kept(Agg::Sketch)?;
+            called("hll_estimate", vec![called("hll_combine", vec![at(c)])])
+        }
+        Agg::Sketch => {
+            let (c, _) = kept(Agg::Sketch)?;
+            called("hll_combine", vec![at(c)])
+        }
     })
 }
 
@@ -676,6 +709,7 @@ fn alike(agg: Agg, t: &str, now: Option<&str>) -> bool {
             decimal(t) == Some(((p + 10).min(most), s))
         }
         Agg::Sum | Agg::Count | Agg::Avg => true,
+        Agg::ApproxDistinct | Agg::Sketch => true, // (a widened column's values hash as they did: `hashes::value_hashes`)
     }
 }
 
@@ -693,7 +727,7 @@ mod tests {
     use std::sync::Arc;
 
     fn rollup(view: &str, sql: &str, columns: &[(&str, &str, Option<&str>)], rows: u64) -> Rollup {
-        Rollup { view: view.into(), sql: sql.into(), columns: columns.iter().map(|(c, t, m)| (c.to_string(), t.to_string(), m.map(str::to_string))).collect(), rows, joins: vec![] }
+        Rollup { view: view.into(), sql: sql.into(), columns: columns.iter().map(|(c, t, m)| (c.to_string(), t.to_string(), m.map(str::to_string))).collect(), rows, joins: vec![], parts: false }
     }
 
     /// `orders`'s columns and their types.
@@ -764,6 +798,35 @@ mod tests {
                  WHERE orders.\"day\" >= DATE '2026-12-01' GROUP BY orders.\"region\" ORDER BY CAST(sum(orders.\"amount\") AS DECIMAL(22,2)) DESC"
             )
         );
+    }
+
+    /// S2-3: a view that finishes its answers as it reads them is read by the partial query its table keeps (grouped by
+    /// position), from its parts: a distinct count is its sketches unioned, a sketch asked for its sketches combined, an
+    /// average its kept sum over its count.
+    #[test]
+    fn a_split_views_parts_answer_distinct_counts_and_averages() {
+        let rolled = || {
+            let r = Rollup {
+                parts: true,
+                ..rollup(
+                    "seen",
+                    "SELECT region AS \"region\", hll_accumulate(customer) AS \"__hll_combine_1\", sum(qty) AS \"__sum_2\", count(qty) AS \"__count_3\", count(*) AS \"__count\" FROM orders GROUP BY 1",
+                    &[("region", "Utf8", None), ("__hll_combine_1", "Binary", Some("hll_combine")), ("__sum_2", "Int64", Some("sum")), ("__count_3", "Int64", Some("sum")), ("__count", "Int64", Some("count"))],
+                    10,
+                )
+            };
+            HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r], types: HashMap::from([("orders".to_string(), types())]) })])
+        };
+        let got = read("SELECT approx_distinct(customer) AS n, hll_accumulate(customer), avg(qty), count(*) FROM orders", rolled());
+        assert_eq!(
+            got.as_deref(),
+            Some(
+                "SELECT hll_estimate(hll_combine(orders.\"__hll_combine_1\")) AS n, hll_combine(orders.\"__hll_combine_1\") AS \"hll_accumulate(orders.customer)\", \
+                 CAST(sum(orders.\"__sum_2\") AS DOUBLE) / sum(orders.\"__count_3\") AS \"avg(orders.qty)\", coalesce(sum(orders.\"__count\"), 0) AS \"count(*)\" FROM \"parts:seen\" AS orders"
+            )
+        );
+        assert!(read("SELECT region, approx_distinct(qty) FROM orders GROUP BY region", rolled()).is_none(), "no sketch of qty");
+        assert!(read("SELECT region, approx_distinct(customer) FILTER (WHERE qty > 1) FROM orders GROUP BY region", rolled()).is_none(), "a FILTER the view doesn't keep");
     }
 
     #[test]

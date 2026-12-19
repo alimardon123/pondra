@@ -144,7 +144,7 @@ impl Host for Asking {
 }
 
 /// The words an aggregate a rollup answers is called by (`rollups.rs`): a statement with none of them is asked nothing more.
-const ROLLED_UP: [&str; 5] = ["sum", "count", "avg", "min", "max"];
+const ROLLED_UP: [&str; 7] = ["sum", "count", "avg", "min", "max", "approx_distinct", "hll_accumulate"];
 
 /// Whether a statement may read rollups at all: not with `SET rollups = off`; not stored SQL (a stored view's query: its
 /// expansion must read the same for every reader, and rollups depend on the reader's scope and session); not a statement
@@ -281,8 +281,15 @@ async fn rollup(lake: &Lake, scope: &Scope, inline: &crate::views::Inline, table
     if m.merge.is_empty() || m.key.is_empty() || m.history.is_some() || !m.versions.is_empty() || m.ttl.is_some() {
         return Ok(None);
     }
+    // (a view that finishes its answers as it reads them (avg, approx_distinct, …): its partial query, the one its table keeps,
+    // read from its parts, which a transaction or a grant with row rules doesn't read: the table answers those, as before)
+    let parts = m.finish.is_some();
+    if parts && (crate::txn::open() || !scope.whole()) {
+        return Ok(None);
+    }
+    let sql = if parts { v.sql.clone() } else { v.written.clone().unwrap_or_else(|| v.sql.clone()) };
     let columns = m.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), c.sql_type().to_string(), m.merge.get(c.stored_name()).cloned())).collect();
-    Ok(Some(crate::front::Rollup { view: name.to_string(), sql: v.written.clone().unwrap_or_else(|| v.sql.clone()), columns, rows: rows_of(&m), joins }))
+    Ok(Some(crate::front::Rollup { view: name.to_string(), sql, columns, rows: rows_of(&m), joins, parts }))
 }
 
 /// A table's rows as its entry counts them: its recent files' and its sealed ones' (the log's newest rows aren't counted).

@@ -82,7 +82,7 @@ function scripts(t) {
     list.push(['UPDATE', `UPDATE ${t.q}\nSET ${rest.slice(0, 2).map(c => `${ident(c.n)} = ${sample(c.d)}`).join(', ') || `${names[0]} = ${names[0]}`}\nWHERE ${where};`],
       ['DELETE', `DELETE FROM ${t.q}\nWHERE ${where};`],
       ['MERGE', `MERGE INTO ${t.q} AS t\nUSING (SELECT ${cs.map(c => `${sample(c.d)} AS ${ident(c.n)}`).join(', ')}) AS s\nON ${key.map(k => `t.${ident(k)} = s.${ident(k)}`).join(' AND ')}\nWHEN MATCHED THEN UPDATE SET ${rest.map(c => `${ident(c.n)} = s.${ident(c.n)}`).join(', ') || `${names[0]} = s.${names[0]}`}\nWHEN NOT MATCHED THEN INSERT (${names.join(', ')}) VALUES (${names.map(n => 's.' + n).join(', ')});`],
-      ['Load a file', `INSERT INTO ${t.q}\nSELECT * FROM read_csv('${S.filesAt || 'files/'}data/new.csv');`],
+      ['Load a file', `INSERT INTO ${t.q}\nSELECT * FROM read_csv(${quote(`${S.filesAt || 'files/'}data/new.csv`)});`],
       ['Export', `COPY ${t.q} TO 's3://bucket/folder/' (FORMAT parquet);`]);
   }
   list.push(['CREATE', ddl(t), t.o.kind === 'view' ? `db.view(${pys(t.q)}, ${py(t.o.sql || 'SELECT …')})` : t.o.kind === 'materialized view' ? `db.view(${pys(t.q)}, ${py(t.o.sql || 'SELECT …')}, materialized=True)` : null],
