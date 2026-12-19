@@ -5767,6 +5767,79 @@ mod tests {
         Ok(texts(crate::statement::whole(ran).await?.rows).join("\n"))
     }
 
+    /// `/lookup`'s key (`statement::key_row`) is read as its columns' types, never written into SQL text: a merge table's date
+    /// key finds its row (it was read as `d = 2026-12-19`, a sum, and found none), a text key with a quote is a value like any
+    /// other (it was refused), an ordered table's two-part key, a column's name with a quote, gives the key's row, a key of the
+    /// wrong number of parts is refused (22023; it was read with the parts it had, every row of the rest), and a value its type can't read is
+    /// the asker's mistake (22P02).
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_lookups_key_is_read_as_its_columns_types() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE md (d DATE PRIMARY KEY, v BIGINT) WITH (merge = 'v:sum')",
+                "INSERT INTO md VALUES (DATE '2026-12-19', 1)",
+                "INSERT INTO md VALUES (DATE '2026-12-19', 2)",
+                "CREATE TABLE ms (s TEXT PRIMARY KEY, v BIGINT) WITH (merge = 'v:sum')",
+                "INSERT INTO ms VALUES ('it''s', 1)",
+                r#"CREATE TABLE oc (a BIGINT, "it's" TEXT, ts BIGINT, PRIMARY KEY (a, "it's")) WITH (order_by = 'ts')"#,
+                "INSERT INTO oc VALUES (1, 'x', 2), (1, 'y', 3)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let row = |t: &'static str, k: &'static str| {
+                let (lake, scope) = (&app.lake, node.scope.clone());
+                async move { crate::statement::key_row(lake, t, k, &scope).await.map(|rows| texts(rows).join("\n")) }
+            };
+            assert_eq!(row("md", "2026-12-19").await.unwrap(), "2026-12-19 3", "a date key: its partial rows combined");
+            assert_eq!(row("ms", "it's").await.unwrap(), "it's 1", "a quote in a text key");
+            assert_eq!(row("oc", "1,x").await.unwrap(), "1 x 2", "an ordered table's two-part key: its row, not its neighbour's");
+            let e = row("oc", "1").await.expect_err("a key of one part of two");
+            assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
+            let e = row("md", "not a date").await.expect_err("a value its column's type can't read");
+            assert_eq!(crate::codes::of(&e), "22P02", "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A column named with a double quote (`b"c`, written `"b""c"`) reads and writes in every kind of table: plain, keyed (an
+    /// UPDATE by it too), merge (two INSERTs of one key, their sum shown) and ordered (`order_by`). Each of the keyed, merge and
+    /// ordered ones was refused or read wrong, as its name went into SQL text in double quotes with its own unescaped.
+    #[tokio::test]
+    async fn a_quote_inside_a_column_name_reads_and_writes_in_every_kind_of_table() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                r#"CREATE TABLE a ("b""c" TEXT, v BIGINT)"#,
+                "INSERT INTO a VALUES ('x', 1)",
+                r#"CREATE TABLE k ("b""c" TEXT PRIMARY KEY, v BIGINT)"#,
+                "INSERT INTO k VALUES ('x', 1)",
+                r#"CREATE TABLE m (id BIGINT PRIMARY KEY, "b""c" BIGINT) WITH (merge = 'b"c:sum')"#,
+                "INSERT INTO m VALUES (1, 2)",
+                "INSERT INTO m VALUES (1, 3)",
+                r#"CREATE TABLE o (id BIGINT PRIMARY KEY, "b""c" BIGINT) WITH (order_by = 'b"c')"#,
+                "INSERT INTO o VALUES (1, 5)",
+                r#"CREATE TABLE l (id BIGINT PRIMARY KEY, "b""c" TIMESTAMP) WITH (ttl = 'b"c:3600')"#,
+                "INSERT INTO l VALUES (1, now()), (2, TIMESTAMP '2000-01-01 00:00:00')",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM a").await.unwrap(), "x 1", "a plain table");
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM k").await.unwrap(), "x 1", "a keyed table");
+            run_sql(&app, &node, r#"UPDATE k SET v = 2 WHERE "b""c" = 'x'"#).await.unwrap_or_else(|e| panic!("UPDATE k: {e:#}"));
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM k").await.unwrap(), "x 2", "a keyed table's update");
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM m").await.unwrap(), "1 5", "a merge table's sum");
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM o").await.unwrap(), "1 5", "an ordered table");
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM l").await.unwrap(), "1", "a TTL table keeps its live row only");
+            marks.abort();
+        })
+        .await
+    }
+
     /// A schema's and a database's default table and file format (I11): CREATE SCHEMA's WITH and ALTER's SET and RESET keep the
     /// two keys and their formats, refuse the rest and a schema's meaning in the same list, and public has none of its own;
     /// `set::table_format` and `file_format` resolve each to the nearest that is set: the schema's, the database's, else Pondra's.
@@ -12755,6 +12828,34 @@ mod tests {
         .await
     }
 
+    /// A partitioned table's SHOW CREATE TABLE reads back as the same partition, and an option's E'…' string reads as its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_partitioned_tables_create_reads_back_and_options_take_any_quoting() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let key = crate::store::table_key("p");
+            run_sql(&app, &node, r#"CREATE TABLE p ("Region" text, "it's" bigint, "a""b" timestamp, "order" date, id bigint) PARTITION BY ("Region", bucket(4, "it's"), day("a""b"), month("order"), bucket(2, ID))"#).await.unwrap();
+            let first = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap().sql_partition();
+            let shown = run_sql(&app, &node, "SHOW CREATE TABLE p").await.unwrap();
+            assert!(shown.lines().any(|l| l.strip_suffix(';').unwrap_or(l) == r#"PARTITION BY ("Region", bucket(4, "it's"), day("a""b"), month("order"), bucket(2, id))"#), "{shown}");
+            run_sql(&app, &node, "DROP TABLE p").await.unwrap();
+            run_sql(&app, &node, shown.trim_end().trim_end_matches(';')).await.unwrap_or_else(|e| panic!("{e:#}"));
+            let second = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap().sql_partition();
+            assert_eq!(second, first, "the shown SQL makes the same partition");
+            run_sql(&app, &node, r#"CREATE TABLE q ("a\b" text) WITH (cluster_by = E'a\\b')"#).await.unwrap();
+            let q = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("q")).await.unwrap().unwrap();
+            assert_eq!(q.cluster, vec!["a\\b".to_string()], "the E-string's text is the column's name");
+            // (a WITH string's `column:…` splits at its last `:`, so a name may hold one)
+            run_sql(&app, &node, r#"CREATE TABLE r (id bigint PRIMARY KEY, "at:utc" timestamp) WITH (ttl = 'at:utc:3600')"#).await.unwrap_or_else(|e| panic!("{e:#}"));
+            run_sql(&app, &node, r#"CREATE TABLE m (id bigint PRIMARY KEY, "n:x" bigint) WITH (merge = 'n:x:sum')"#).await.unwrap_or_else(|e| panic!("{e:#}"));
+            let meta = |t: &str| { let app = &app; let t = t.to_string(); async move { app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(&t)).await.unwrap().unwrap() } };
+            assert_eq!((meta("r").await.ttl, meta("m").await.merge.get("n:x").cloned()), (Some(("at:utc".to_string(), 3600)), Some("sum".to_string())));
+            marks.abort();
+        })
+        .await
+    }
+
     /// Step 9 T4-2a: a table's FOREIGN KEY said NOT ENFORCED is a link, read from its words: checked on each write (counted, or
     /// left out with ON VIOLATION DROP ROW), kept with an id that CREATE OR ALTER keeps and SHOW CREATE writes back, and
     /// refused by name where a temporary table takes it.
@@ -14572,6 +14673,30 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT v FROM s.k").await.unwrap(), "a");
             run_sql(&app, &node, "CREATE TABLE s.t (a INT)").await.unwrap();
             assert_eq!(kept_as(&app, "s.t").await.as_deref(), Some("iceberg"));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
+    /// A table made through the Iceberg catalog with a column named `it's`, partitioned by its day and sorted by it, is
+    /// partitioned and clustered by that column (audit 12-19, the doors' quotes: the door wrote `its`, another column or none).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_column_with_a_quote_in_its_name_partitions_and_sorts_a_table_made_through_the_iceberg_catalog() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
+            let asked = serde_json::json!({"name": "t", "schema": {"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "it's", "type": "date", "required": false}, {"id": 2, "name": "its", "type": "date", "required": false}]},
+                "partition-spec": {"spec-id": 0, "fields": [{"source-id": 1, "field-id": 1000, "name": "d", "transform": "day"}]},
+                "write-order": {"order-id": 1, "fields": [{"transform": "identity", "source-id": 1, "direction": "asc", "null-order": "nulls-first"}]}});
+            let made = crate::iceberg_rest::create_as(&app, &node, "s", &asked).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+            let m = &made.0["metadata"]; // (what an engine reads: the default spec and order on field 1, `it's`, not 2)
+            let default = |list: &str, id: &str, key: &str| m[list].as_array().into_iter().flatten().find(|x| x[key] == m[id]).map(|x| x["fields"][0]["source-id"].clone());
+            assert_eq!((default("partition-specs", "default-spec-id", "spec-id"), default("sort-orders", "default-sort-order-id", "order-id")), (Some(serde_json::json!(1)), Some(serde_json::json!(1))), "{}", made.0);
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("s.t")).await.unwrap().expect("its entry");
+            assert_eq!((meta.partition.as_deref(), meta.cluster.as_slice()), (Some("day(it's)"), ["it's".to_string()].as_slice()));
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

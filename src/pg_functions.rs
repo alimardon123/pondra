@@ -16,7 +16,7 @@ use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::MemTable;
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;
@@ -157,6 +157,7 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(function("pondra_options", pure(2), |_| DataType::new_list(DataType::Utf8, true), options));
     ctx.register_udtf("pg_partition_tree", Arc::new(PartitionTree)); // (nothing here is partitioned: see `PartitionTree`)
     ctx.register_udf(crate::similar_to::udf().as_ref().clone()); // (Postgres's own name for it: `similar_to` rewrites SIMILAR TO with it)
+    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Sleep(Signature::any(1, Volatility::Volatile)))).into_scalar_udf());
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
             ctx.register_udf(ScalarUDF::new_from_impl(Templated { inner, kind }));
@@ -268,6 +269,37 @@ fn parse_ident(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         _ => ScalarValue::try_from(&list),
     });
     ScalarValue::iter_to_array(rows.collect::<Result<Vec<_>>>()?)
+}
+
+/// `pg_sleep(seconds)`, which tools, tests and health checks call: waits each row's seconds in turn, as Postgres does
+/// (`pg_sleep(x) FROM t` waits their sum; a NULL, a negative or a NaN waits nothing), and answers Postgres's `void` as the
+/// empty text it sends (NULL for NULL). Asynchronous, so a wait holds no thread; a statement stopped while it waits (its
+/// statement_timeout, a cancel, its client gone) drops the wait with its plan. A page waits on the page's timer.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Sleep(Signature);
+
+impl ScalarUDFImpl for Sleep {
+    fn name(&self) -> &str { "pg_sleep" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> { exec_err!("pg_sleep is asynchronous") }
+}
+
+#[async_trait::async_trait]
+impl AsyncScalarUDFImpl for Sleep {
+    async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let seconds = args.args[0].to_array(args.number_rows)?;
+        let strict = datafusion::arrow::compute::CastOptions { safe: false, ..Default::default() }; // ('soon' is refused, not NULL)
+        let seconds = datafusion::arrow::compute::cast_with_options(&seconds, &DataType::Float64, &strict)?;
+        let seconds = seconds.as_primitive::<datafusion::arrow::datatypes::Float64Type>();
+        let wait: f64 = seconds.iter().flatten().filter(|s| *s > 0.0).sum();
+        let answer = texts_out(seconds.iter().map(|s| s.map(|_| String::new())));
+        if wait > 0.0 {
+            // (past what a Duration holds, or infinite: until the statement is stopped, as Postgres waits)
+            tokio::time::sleep(std::time::Duration::try_from_secs_f64(wait).unwrap_or(std::time::Duration::MAX)).await;
+        }
+        Ok(ColumnarValue::Array(answer))
+    }
 }
 
 /// A text function of one argument, NULL where it is.
@@ -571,6 +603,32 @@ mod tests {
         assert!(f.contains(r#"| crm."Sales" | "Sales" | NULL | 'it''s' |"#), "{f}");
         let c = one("SELECT to_char(TIMESTAMP '2024-03-05 14:07:09', 'YYYY-MM-DD HH24:MI:SS') AS a, to_char(TIMESTAMP '2024-03-05 14:07:09', '%Y') AS b, to_date('05 Mar 2024', 'DD Mon YYYY') AS d").await;
         assert!(c.contains("| 2024-03-05 14:07:09 | 2024 | 2024-03-05 |"), "{c}");
+    }
+
+    /// `pg_sleep` waits each row's seconds (their sum) and answers Postgres's empty `void`; NULL waits nothing and answers
+    /// NULL, a negative or NaN waits nothing; text that isn't a number is refused; a stopped statement stops its wait. On
+    /// paused time, so the waits are counted, not taken.
+    #[tokio::test(start_paused = true)]
+    async fn pg_sleep_waits_each_rows_seconds_as_postgres_does() {
+        let waited = |sql: &'static str| async move {
+            let at = tokio::time::Instant::now();
+            let answer = one(sql).await;
+            (answer, at.elapsed().as_millis())
+        };
+        let near = |ms: u128, want: u128| (want..want + 10).contains(&ms); // (a paused clock's timers land on whole milliseconds)
+        let (a, ms) = waited("SELECT length(pg_sleep(1.5)) AS s, 1 AS x").await;
+        assert!(a.contains("| 0 | 1 |") && near(ms, 1500), "{a} {ms}"); // (an empty text, not NULL)
+        let (a, ms) = waited("SELECT length(pg_sleep(x)) AS s FROM (VALUES (0.25), (CAST(NULL AS DOUBLE)), (-3), (CAST('NaN' AS DOUBLE)), (1)) AS v(x)").await;
+        assert!(near(ms, 1250) && a.matches("| 0 |").count() == 4 && a.matches("|   |").count() == 1, "{a} {ms}");
+        let (a, ms) = waited("SELECT pg_sleep('0.5') AS t, pg_sleep(1) IS NULL AS n").await;
+        assert!(a.contains("| false |") && near(ms, 1500), "{a} {ms}");
+        let ctx = SessionContext::new();
+        register(&ctx);
+        let refused = ctx.sql("SELECT pg_sleep('soon')").await.unwrap().collect().await.unwrap_err().to_string();
+        assert!(refused.contains("soon"), "{refused}");
+        // (a statement stopped mid-wait, here by a timeout as statement_timeout stops one, ends its wait with it)
+        let long = ctx.sql("SELECT pg_sleep(1e300)").await.unwrap().collect(); // (past what a Duration holds)
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(3600), long).await.is_err());
     }
 
     #[tokio::test]

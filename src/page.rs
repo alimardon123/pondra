@@ -38,7 +38,7 @@ const DEFAULT_KEY: &str = "pondra.default";
 const CREATE_KEY: &str = "pondra.create";
 const COUNTERS_KEY: &str = "pondra.counters";
 /// The name a fill's node rows have while the fill is planned (`over_rows`): a table of the statement's own, which only
-/// the statement sees. SQL writes it quoted (`ext_names::quoted`), and a fill may not make a table of this name.
+/// the statement sees. SQL writes it quoted (`text::quoted`), and a fill may not make a table of this name.
 const NODE_ROWS: &str = "the node's rows";
 /// The 0A000 words of the refusals a page makes of a statement a node may not answer (`part_of`): a write into a node's table
 /// that isn't a query (`writing`), and a file named beside a node's table (`page_names`). A fill may not name its target `NODE_ROWS`
@@ -602,7 +602,7 @@ impl Page {
     async fn lake_request(&self, sql: &str, names: &BTreeSet<String>, query: &str, session: &[(String, String)]) -> anyhow::Result<Sent> {
         let mut streams = vec![];
         for name in names {
-            let read = format!("SELECT * FROM {}", crate::ext_names::quoted(name));
+            let read = format!("SELECT * FROM {}", crate::text::quoted(name));
             let answer = self.lake_said("format=arrow", session, bytes::Bytes::from(read)).await;
             if answer.status != 200 {
                 return Err(anyhow::anyhow!(String::from_utf8_lossy(&answer.body).into_owned()));
@@ -745,14 +745,14 @@ impl Page {
         let kept: serde_json::Value = serde_json::from_slice(&kept_bytes(store, at).await?).context("it is not a kept type")?;
         let (Some(name), Some(labels)) = (kept["name"].as_str(), kept["labels"].as_array()) else { anyhow::bail!("it has no name and labels, so it is not a kept type") };
         let labels = labels.iter().map(|l| l.as_str().map(crate::pg_text::quote_literal)).collect::<Option<Vec<String>>>().context("its labels are not text")?;
-        self.make_kept(&format!("CREATE TYPE {} AS ENUM ({})", crate::ext_names::quoted(name), labels.join(", ")), store, at).await
+        self.make_kept(&format!("CREATE TYPE {} AS ENUM ({})", crate::text::quoted(name), labels.join(", ")), store, at).await
     }
 
     /// A kept view, made again as `CREATE VIEW` with its query (`make_kept`).
     async fn import_view(&self, store: &crate::store::Store, at: &object_store::path::Path) -> anyhow::Result<()> {
         let kept: serde_json::Value = serde_json::from_slice(&kept_bytes(store, at).await?).context("it is not a kept view")?;
         let (Some(name), Some(query)) = (kept["name"].as_str(), kept["query"].as_str()) else { anyhow::bail!("it has no name and query, so it is not a kept view") };
-        self.make_kept(&format!("CREATE VIEW {} AS {query}", crate::ext_names::quoted(name)), store, at).await
+        self.make_kept(&format!("CREATE VIEW {} AS {query}", crate::text::quoted(name)), store, at).await
     }
 
     /// A kept type or view, made by its statement, and then its file goes. A statement that finds the name there (42P07) was
@@ -797,7 +797,7 @@ impl Page {
     /// them already: its counters and defaults are set again, and the file goes. A table of any other count is someone else's, and is
     /// listed with the words of why.
     async fn table_there(&mut self, store: &crate::store::Store, at: &object_store::path::Path, name: &str, kept: &Schema, counted: usize, rows: &[u8]) -> anyhow::Result<()> {
-        let answer = self.lake_said("format=csv", &[], bytes::Bytes::from(format!("SELECT count(*) FROM {}", crate::ext_names::quoted(name)))).await;
+        let answer = self.lake_said("format=csv", &[], bytes::Bytes::from(format!("SELECT count(*) FROM {}", crate::text::quoted(name)))).await;
         if answer.status != 200 {
             return Err(answered_words(&answer));
         }
@@ -818,9 +818,9 @@ impl Page {
     /// An INSERT a constraint refuses is `imported_without_rules`'s; any other failure drops the table for good (PURGE: the file is
     /// still the table, so nothing is kept to UNDROP), and the file stays for the next open.
     async fn filled(&mut self, store: &crate::store::Store, at: &object_store::path::Path, name: &str, kept: &Schema, rows: &[u8], insert: bool) -> anyhow::Result<()> {
-        let table = crate::ext_names::quoted(name);
+        let table = crate::text::quoted(name);
         if insert {
-            match self.imported_said(&format!("INSERT INTO {table} SELECT * FROM {}", crate::ext_names::quoted(KEPT_ROWS)), Some(rows)).await {
+            match self.imported_said(&format!("INSERT INTO {table} SELECT * FROM {}", crate::text::quoted(KEPT_ROWS)), Some(rows)).await {
                 Ok(()) => {}
                 Err(refusal) if refused_by_constraint(&refusal) => return self.imported_without_rules(store, at, name, kept, rows, &refusal).await,
                 Err(answer) => {
@@ -840,7 +840,7 @@ impl Page {
     /// CREATE made is dropped for good (PURGE, which keeps nothing to UNDROP), and made again without its rules (`made_plain`), with its
     /// other defaults (`restored`). It is listed by `unread` with the refusal's words, and its file goes, so it imports once.
     async fn imported_without_rules(&mut self, store: &crate::store::Store, at: &object_store::path::Path, name: &str, kept: &Schema, rows: &[u8], refusal: &Answer) -> anyhow::Result<()> {
-        self.imported_said(&format!("DROP TABLE {} PURGE", crate::ext_names::quoted(name)), None).await.map_err(|answer| answered_words(&answer))?;
+        self.imported_said(&format!("DROP TABLE {} PURGE", crate::text::quoted(name)), None).await.map_err(|answer| answered_words(&answer))?;
         self.made_plain(name, rows).await.map_err(|answer| answered_words(&answer))?;
         self.restored(at, name, kept, true).await?;
         self.unread.push((at.to_string(), format!("imported without its rules: {}", String::from_utf8_lossy(&refusal.body))));
@@ -849,7 +849,7 @@ impl Page {
 
     /// A kept table's rows as a table with no rules: a `CREATE TABLE … AS` of them, as an import with no CREATE text makes it.
     async fn made_plain(&self, name: &str, rows: &[u8]) -> Result<(), Answer> {
-        self.imported_said(&format!("CREATE TABLE {} AS SELECT * FROM {}", crate::ext_names::quoted(name), crate::ext_names::quoted(KEPT_ROWS)), Some(rows)).await
+        self.imported_said(&format!("CREATE TABLE {} AS SELECT * FROM {}", crate::text::quoted(name), crate::text::quoted(KEPT_ROWS)), Some(rows)).await
     }
 
     /// A kept table's counters and defaults, set once its rows are in. A column whose DEFAULT is `nextval('s')` counts in `s`, the
@@ -872,9 +872,9 @@ impl Page {
                 let lake = &self.member.get().context("the page's member on the core's lake is not open")?.app.lake;
                 let lake_sequence = lake.table_meta_if(name).await?.and_then(|m| m.col(field.name())?.identity.as_ref().map(|i| i.sequence.clone()));
                 let lake_sequence = lake_sequence.with_context(|| format!("{name}: its column {} is no identity column", field.name()))?;
-                self.imported_said(&format!("ALTER SEQUENCE {} RESTART WITH {next}", crate::ext_names::quoted(&lake_sequence)), None).await.map_err(|answer| answered_words(&answer))?;
+                self.imported_said(&format!("ALTER SEQUENCE {} RESTART WITH {next}", crate::text::quoted(&lake_sequence)), None).await.map_err(|answer| answered_words(&answer))?;
             } else if plain {
-                let set = format!("ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {default}", crate::ext_names::quoted(name), crate::ext_names::quoted(field.name()));
+                let set = format!("ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {default}", crate::text::quoted(name), crate::text::quoted(field.name()));
                 if let Err(answer) = self.imported_said(&set, None).await {
                     self.unread.push((at.to_string(), format!("its column defaults were not kept (DEFAULT of {}: {})", field.name(), String::from_utf8_lossy(&answer.body))));
                 }
@@ -915,7 +915,7 @@ impl Page {
     async fn imported_said(&self, sql: &str, rows: Option<&[u8]>) -> Result<(), Answer> {
         let answer = match rows {
             Some(rows) => {
-                let head = json!({"sql": sql, "tables": [crate::ext_names::quoted(KEPT_ROWS)]}).to_string();
+                let head = json!({"sql": sql, "tables": [crate::text::quoted(KEPT_ROWS)]}).to_string();
                 let body = request_body::write(head.as_bytes(), &[rows]);
                 self.lake_said("", &[("content-type".to_string(), request_body::CONTENT_TYPE.to_string())], body).await
             }
@@ -1268,7 +1268,7 @@ fn over_rows(state: &SessionState, statement: &DfStatement) -> anyhow::Result<St
 
 /// `SELECT * FROM` the node's rows, parsed as the session parses SQL: the query a fill's write puts in place of its own.
 fn rows_query(state: &SessionState) -> anyhow::Result<Box<Query>> {
-    query_of_text(state, &format!("SELECT * FROM {}", crate::ext_names::quoted(NODE_ROWS)))
+    query_of_text(state, &format!("SELECT * FROM {}", crate::text::quoted(NODE_ROWS)))
 }
 
 /// `sql` parsed as a query, as the session parses SQL (`parsed`).
@@ -1281,14 +1281,14 @@ fn query_of_text(state: &SessionState, sql: &str) -> anyhow::Result<Box<Query>> 
 /// The request a page sends its node (`request_body`): the JSON head with `sql` and the names `names` quoted as its tables, then
 /// one stream per name, in the names' order.
 fn request_of(sql: &str, names: &BTreeSet<String>, streams: &[impl AsRef<[u8]>]) -> anyhow::Result<bytes::Bytes> {
-    let quoted: Vec<String> = names.iter().map(|name| crate::ext_names::quoted(name)).collect();
+    let quoted: Vec<String> = names.iter().map(|name| crate::text::quoted(name)).collect();
     let head = serde_json::to_vec(&json!({"sql": sql, "tables": quoted}))?;
     Ok(request_body::write(&head, streams))
 }
 
 /// The refusal of a fill that names its target `NODE_ROWS`: the name the rows have while the fill is planned is the page's.
 fn node_rows_taken() -> anyhow::Error {
-    crate::codes::coded("0A000", format!("{}: a page gives its node's rows this name while it fills a table, so no table it makes may have it", crate::ext_names::quoted(NODE_ROWS)))
+    crate::codes::coded("0A000", format!("{}: a page gives its node's rows this name while it fills a table, so no table it makes may have it", crate::text::quoted(NODE_ROWS)))
 }
 
 /// The query a statement is, for a page to send its node: a `SELECT`, `WITH`, `VALUES` or `EXPLAIN` of one. A write is

@@ -30,9 +30,12 @@ pub fn object(n: &ast::ObjectName) -> String {
 /// A name as SQL resolves it (`S` is `s`, `"S"` is `S`), as `nextval('…')`, `ALTER` and `DROP TYPE` give it.
 pub fn object_of(name: &str) -> String { parts(name).join(".") }
 
+/// One name part as SQL: in double quotes, its own double quotes doubled (`b"c` is `"b""c"`).
+pub fn quoted(part: &str) -> String { format!("\"{}\"", dq(part, '"')) }
+
 /// A name in SQL, each part quoted as it is: `"t"`, `"schema"."t"`, `"lake"."schema"."t"`.
 pub fn sql_name(name: &str) -> String {
-    name.split('.').map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(".")
+    name.split('.').map(quoted).collect::<Vec<_>>().join(".")
 }
 
 /// The table a staged name (`sys::staged`: a replace's `t$new-…`, a transaction's CREATE TABLE … AS) is for, if the name is one.
@@ -263,8 +266,9 @@ fn held_quote(text: &str) -> bool {
 /// Whether `v` holds its closing text `close`, or ends with a part of it (`$$a$$$`): a reader would close the literal early.
 fn ends_early(v: &str, close: &str) -> bool { format!("{v}{close}").find(close) != Some(v.len()) }
 
-/// A string as a plain SQL literal: every reader reads it as a string, whatever its quotes.
-fn plain_lit(s: &str) -> String { format!("'{}'", dq(s, '\'')) }
+/// A string as a plain SQL literal: every reader reads it as a string, whatever its quotes. Pondra's reader keeps a backslash
+/// in it as it is, so this is the form for a text read back as written, a table option's value too (`literal` writes E'…').
+pub fn plain_lit(s: &str) -> String { format!("'{}'", dq(s, '\'')) }
 
 /// The text a value is written as in place of sqlparser's print (`print`), and whether its kind changed: the kind kept when
 /// the reader reads that kind, another kind (changed) where it doesn't. None: sqlparser's print is right.

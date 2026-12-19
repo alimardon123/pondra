@@ -17,7 +17,7 @@
 //! one new key at once wait for each other and the second is refused. A change keeps the keys it
 //! replaces or deletes, so an UPDATE or an upsert of a key still replaces its row, and the loading
 //! doors keep doing so, which is what a keyed stream is.
-use crate::ext_names::quoted;
+use crate::text::quoted;
 use crate::log::{Ack, Append, Outcome, Sequencer, Src, To};
 use crate::rules::keys::{once, pkey, shown, twice, violated};
 use crate::store::{Lake, TableMeta};
