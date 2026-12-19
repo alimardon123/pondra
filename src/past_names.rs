@@ -286,7 +286,7 @@ pub(crate) fn ctes<N: ast::VisitMut>(s: &mut N) -> Result<()> {
             for (k, j) in needed {
                 let c = &self.levels[*k].ctes[*j];
                 ensure!(names.insert(crate::text::ident(&c.alias.name)), "{shown} AT (…): it reads two CTEs named {}; name them apart", c.alias.name);
-                ctes.push(crate::text::print(c));
+                ctes.push(crate::text::print_cte(c));
             }
             let recursive = if needed.iter().any(|(k, _)| self.levels[*k].recursive) { "RECURSIVE " } else { "" };
             crate::expander::parse_query(&format!("WITH {recursive}{} {body}", ctes.join(", ")))

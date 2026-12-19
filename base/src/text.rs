@@ -206,9 +206,23 @@ pub fn sql(s: &Statement) -> String { printed(s).0 }
 /// A node as SQL text, the way the front reads it back: sqlparser's print, except where sqlparser would write a string
 /// literal or a quoted name so that it reads back as another value (each written as `own` or `own_ident` says; a node
 /// with none prints as its `to_string()`). Covered: names in expressions, select and table aliases, CTE names and their
-/// columns, relation parts. Not covered: a CTE printed alone, RETURNING aliases, USING columns, a statement's own column
+/// columns, relation parts (a CTE or a name alone: `print_cte`, `print_name`). Not covered: RETURNING aliases, USING columns, a statement's own column
 /// lists, function names, other table factors' aliases, and a reader with backslash escapes in a plain string.
 pub fn print<N: ast::Visit + ast::VisitMut + Clone + Display>(node: &N) -> String { print_own(node).0 }
+
+/// A CTE as SQL text by itself (a `WITH {cte} …` built as text): `print`, with its own name and columns written as a whole
+/// query's are (`print` of a CTE alone reaches only its query).
+pub fn print_cte(c: &ast::Cte) -> String {
+    if !alias_names(&c.alias).any(ident_wrong) {
+        return print(c);
+    }
+    let mut c = c.clone();
+    alias_names_mut(&mut c.alias).for_each(fix_ident);
+    print(&c)
+}
+
+/// A name as SQL text by itself (`SELECT * FROM {name}` built as text): written as `print` writes it inside a tree.
+pub fn print_name(i: &ast::Ident) -> String { own_ident(i).unwrap_or_else(|| i.to_string()) }
 
 /// `print`, and whether a literal was written as another kind of literal (see `own`): then the text parses back to
 /// another tree, though to the same values.
@@ -1779,6 +1793,20 @@ mod tests {
         s.projection[0] = SelectItem::ExprWithAlias { expr, alias: ast::Ident::with_quote('"', r#"'a\" FROM t; DROP TABLE u; --'"#) };
         assert!(printed(&stmt).1);
         assert_reads_back(stmt);
+    }
+
+    #[test]
+    fn a_cte_and_its_name_printed_alone_read_back() {
+        // (`WITH {cte} SELECT * FROM {name}` built as text, as with_writes.rs and past_names.rs do)
+        let Statement::Query(q) = one(r#"WITH "w\""v" ("c\""d") AS (SELECT 1) SELECT 2"#).unwrap() else { panic!("a query") };
+        let c = &q.with.as_ref().unwrap().cte_tables[0];
+        let text = format!("WITH {} SELECT * FROM {}", print_cte(c), print_name(&c.alias.name));
+        let back = Parser::parse_sql(&GenericDialect {}, &text).unwrap();
+        let [Statement::Query(b)] = &back[..] else { panic!("one query: {text}") };
+        assert_eq!(b.with.as_ref().unwrap().cte_tables[0].alias, c.alias, "{text}");
+        let SetExpr::Select(s) = &*b.body else { panic!("a select: {text}") };
+        let ast::TableFactor::Table { name, .. } = &s.from[0].relation else { panic!("a table: {text}") };
+        assert_eq!(name.0[0].as_ident().map(|i| i.value.as_str()), Some(c.alias.name.value.as_str()), "{text}");
     }
 
     #[test]
