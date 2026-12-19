@@ -545,9 +545,6 @@ impl State {
 /// cache letting go of them frees nothing then.
 fn held_elsewhere(arrays: &Arc<Vec<ArrayRef>>) -> bool { Arc::strong_count(arrays) > 1 || arrays.iter().any(|a| Arc::strong_count(a) > 1) }
 
-/// Memory held by a column's arrays: each buffer once (string views of one page share its buffer).
-fn size(arrays: &[ArrayRef]) -> usize { Sizes::of(arrays).total() }
-
 /// A file's name here: its path, and for a file read without its deleted rows, which deletes it
 /// has (more rows deleted since: another entry, decoded again).
 fn key(f: &DataFile, deletes: bool) -> String {
@@ -1502,6 +1499,9 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{AsArray, StringViewArray};
     use datafusion::arrow::datatypes::Int64Type;
+
+    /// Memory held by a column's arrays: each buffer once (string views of one page share its buffer).
+    fn size(arrays: &[ArrayRef]) -> usize { Sizes::of(arrays).total() }
 
     /// A file a scan read once is loaded the next time it is read; past `NEED` files read once since, it is forgotten (read
     /// once again). Each look is one lookup: a plan of 100,000 cold files took 14 s when each scanned the list.
