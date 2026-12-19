@@ -263,8 +263,9 @@ fn held_quote(text: &str) -> bool {
 /// Whether `v` holds its closing text `close`, or ends with a part of it (`$$a$$$`): a reader would close the literal early.
 fn ends_early(v: &str, close: &str) -> bool { format!("{v}{close}").find(close) != Some(v.len()) }
 
-/// A string as a plain SQL literal: every reader reads it as a string, whatever its quotes.
-fn plain_lit(s: &str) -> String { format!("'{}'", dq(s, '\'')) }
+/// A string as a plain SQL literal: every reader reads it as a string, whatever its quotes. Pondra's reader keeps a backslash
+/// in it as it is, so this is the form for a text read back as written, a table option's value too (`literal` writes E'…').
+pub fn plain_lit(s: &str) -> String { format!("'{}'", dq(s, '\'')) }
 
 /// The text a value is written as in place of sqlparser's print (`print`), and whether its kind changed: the kind kept when
 /// the reader reads that kind, another kind (changed) where it doesn't. None: sqlparser's print is right.

@@ -14464,6 +14464,30 @@ mod tests {
         .await
     }
 
+    /// A table made through the Iceberg catalog with a column named `it's`, partitioned by its day and sorted by it, is
+    /// partitioned and clustered by that column (audit 12-19, the doors' quotes: the door wrote `its`, another column or none).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_column_with_a_quote_in_its_name_partitions_and_sorts_a_table_made_through_the_iceberg_catalog() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
+            let asked = serde_json::json!({"name": "t", "schema": {"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "it's", "type": "date", "required": false}, {"id": 2, "name": "its", "type": "date", "required": false}]},
+                "partition-spec": {"spec-id": 0, "fields": [{"source-id": 1, "field-id": 1000, "name": "d", "transform": "day"}]},
+                "write-order": {"order-id": 1, "fields": [{"transform": "identity", "source-id": 1, "direction": "asc", "null-order": "nulls-first"}]}});
+            let made = crate::iceberg_rest::create_as(&app, &node, "s", &asked).await.unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+            let m = &made.0["metadata"]; // (what an engine reads: the default spec and order on field 1, `it's`, not 2)
+            let default = |list: &str, id: &str, key: &str| m[list].as_array().into_iter().flatten().find(|x| x[key] == m[id]).map(|x| x["fields"][0]["source-id"].clone());
+            assert_eq!((default("partition-specs", "default-spec-id", "spec-id"), default("sort-orders", "default-sort-order-id", "order-id")), (Some(serde_json::json!(1)), Some(serde_json::json!(1))), "{}", made.0);
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("s.t")).await.unwrap().expect("its entry");
+            assert_eq!((meta.partition.as_deref(), meta.cluster.as_slice()), (Some("day(it's)"), ["it's".to_string()].as_slice()));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// Two engines' changes of one table's sort order made from the same version (audit 12-13 L8): each asserts the default
     /// order it read and makes another the default, at once. The door takes one; the other's requirement, checked against
     /// the table once the first is in, is a 409 the engine sends again, and the table's cluster_by is the one taken.
