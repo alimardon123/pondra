@@ -9707,13 +9707,17 @@ mod tests {
             let held = || kept().is_some_and(|rows| rows.iter().map(|b| b.num_rows()).sum::<usize>() >= 1);
             // (read through again while it isn't kept: this process's other tests' lakes can make its caches give memory back,
             // `ledger::Charged`, and a weighing without it spans the same, as `unkept` below checks)
-            for _ in 0..5 {
+            // (each try that finds none says what was kept, so a failure shows why: 12-19 it failed once in CI, after its five)
+            let mut tries = vec![];
+            for i in 0..10 {
                 run("SELECT * FROM o".into()).await;
                 if held() {
                     break;
                 }
+                tries.push((lake.visible(), crate::query::kept_forms(&lake, "o")));
+                tokio::time::sleep(std::time::Duration::from_millis(10 * i)).await;
             }
-            assert!(held(), "o's tail kept through its INSERT");
+            assert!(held(), "o's tail kept through its INSERT: its mark {}; each try's (visible, kept forms (mark, through, rows)) {tries:?}", o.tiered);
             let w = weighed_bound(&lake, "jb", "an order in the log").await;
             assert_eq!((c_id(&w, "o", 0), c_id(&w, "o", 1), c_id(&w, "o", 2), w.logged), (None, long(8, 8), long(8, 8), 1));
             assert_eq!((w.reads[1], &w.spans[1]), (w.reads[2], &w.spans[2]), "stage 2: tight");
