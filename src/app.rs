@@ -54,7 +54,7 @@ type Flight = (std::sync::atomic::AtomicU64, Mutex<(u64, Option<bytes::Bytes>)>)
 struct Cached {
     kept: crate::store::KeptBy, // what it was made from (`Catalog::seen`, or the catalog's version)
     at: crate::clock::Instant,
-    body: bytes::Bytes,
+    body: crate::answer::Remembered,
     refreshing: Option<crate::clock::Instant>, // a request is computing a newer one (stale mode)
 }
 
@@ -76,7 +76,7 @@ impl Results {
     }
 
     /// The answer under `key`, if it still holds with the catalog at version `now` (`KeptBy::holds`).
-    fn get(&self, key: &str, now: u64, stale: Option<Duration>, cat: &crate::store::Catalog) -> Option<bytes::Bytes> {
+    fn get(&self, key: &str, now: u64, stale: Option<Duration>, cat: &crate::store::Catalog) -> Option<crate::answer::Remembered> {
         let mut c = self.0.lock().unwrap();
         let e = c.get_mut(key)?;
         let fresh_enough = stale.is_some_and(|s| e.at.elapsed() <= s);
@@ -94,8 +94,10 @@ impl Results {
         if body.len() > Self::BIGGEST {
             return; // (the body as kept, its JSON or CSV too: what the cache holds. Whether an answer may be kept is `query::answer_bytes`)
         }
-        let bytes = key.len() + body.len(); // (its key is held too: a statement's text, and the values it was bound with)
-        let left = self.0.lock().unwrap().put(key, Cached { kept, at: crate::clock::Instant::now(), body, refreshing: None }, bytes);
+        // (an answer kept as Arrow may have its rows read once, held beside its bytes: charged for both. The key starts with
+        // `takes.kept_as()`, which is `arrow` for `KeptRows`: statement.rs's key format)
+        let bytes = key.len() + body.len() * if key.starts_with("arrow|") { 2 } else { 1 }; // (its key is held too: a statement's text, and the values it was bound with)
+        let left = self.0.lock().unwrap().put(key, Cached { kept, at: crate::clock::Instant::now(), body: crate::answer::Remembered::new(body), refreshing: None }, bytes);
         drop(left); // (let go of outside the lock)
     }
 }
@@ -972,7 +974,7 @@ pub(crate) static KINDS: &[crate::jobs::Kind] = &[
 /// An answer `App::remembered` gives: the bytes another run kept (remembered, or shared by the
 /// identical queries asking at the same moment), or the answer this caller's own run made.
 pub(crate) enum Kept<T> {
-    Bytes(bytes::Bytes),
+    Bytes(crate::answer::Remembered),
     Own(T),
 }
 
@@ -1044,7 +1046,9 @@ impl App {
                 return Ok(Kept::Own(run().await?.1));
             };
             crate::chosen::note(|| "remembered, from the run beside it".into());
-            return Ok(Kept::Bytes(body.clone()));
+            // (the flight's slot keeps bytes, not rows: its map holds up to 10,000 slots the ledger doesn't charge, so each waiter
+            // of a crowd reads the Arrow itself, as it did before)
+            return Ok(Kept::Bytes(crate::answer::Remembered::new(body.clone())));
         }
         // (a run that ended while this one waited for it may have kept an answer that holds at the version this one came
         // at: as good as one kept before it came, so a crowd that arrives during a run, a commit's live screens, is answered

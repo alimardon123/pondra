@@ -461,6 +461,23 @@ impl Answer {
     }
 }
 
+/// A remembered answer as the results cache keeps it (`app::Results`): its bytes, and its rows once a door that takes rows
+/// read them back (`Takes::KeptRows`), so an answer asked again is read from its Arrow once, not at each ask.
+#[derive(Clone, Debug)]
+pub struct Remembered { pub body: bytes::Bytes, rows: Arc<std::sync::OnceLock<Vec<RecordBatch>>> }
+
+impl Remembered {
+    pub fn new(body: bytes::Bytes) -> Self { Remembered { body, rows: Default::default() } }
+
+    /// Its rows, read from its Arrow the first time they're asked for.
+    fn rows(&self) -> Result<Vec<RecordBatch>> {
+        if let Some(rows) = self.rows.get() { return Ok(rows.clone()); }
+        let rows = read_ipc(&self.body)?;
+        let _ = self.rows.set(rows.clone()); // (two asking at once both read it: one keeps its rows)
+        Ok(rows)
+    }
+}
+
 /// What a door takes of a statement's answer (`statement::run`): written in a format, by one rule for every door that
 /// asks for one (HTTP's `?format=`, the console's typed first page of `rows` rows, Flight's Arrow); or the rows, which
 /// its caller takes whole or writes itself (a runner inside the node, MCP's tools, Flight's writes and kept answers).
@@ -504,12 +521,12 @@ impl Takes<'_> {
         })
     }
 
-    /// An answer the results cache kept for it (`kept_as`'s bytes), as it takes one: for `KeptRows` its rows, read back from
-    /// their Arrow; else the bytes as they were written.
-    pub fn kept(&self, body: bytes::Bytes) -> Result<Answer> {
+    /// An answer the results cache kept for it (`kept_as`'s bytes, `Remembered`), as it takes one: for `KeptRows` its rows, read
+    /// back from their Arrow once and shared by each ask (`Remembered::rows`); else the bytes as they were written.
+    pub fn kept(&self, kept: Remembered) -> Result<Answer> {
         Ok(match self {
-            Takes::KeptRows => Answer::rows(read_ipc(&body)?),
-            _ => Answer::written(self.format(), Arc::new(Schema::empty()), body),
+            Takes::KeptRows => Answer::rows(kept.rows()?),
+            _ => Answer::written(self.format(), Arc::new(Schema::empty()), kept.body),
         })
     }
 
@@ -1539,9 +1556,13 @@ mod tests {
         let schema = Schema::new(vec![Field::new("n", DataType::Int64, true), Field::new("s", DataType::Utf8View, true)]);
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef, Arc::new(StringViewArray::from(vec!["a", "bc"])) as ArrayRef])?;
         let body = render(&[batch.clone()], Some("arrow"), &|_| None)?;
-        let rows = Takes::KeptRows.kept(body.clone())?.whole().await?.rows;
+        let kept = Remembered::new(body);
+        let rows = Takes::KeptRows.kept(kept.clone())?.whole().await?.rows;
         assert_eq!(pretty_format_batches(&rows)?.to_string(), pretty_format_batches(&[batch])?.to_string());
-        assert!(Takes::Format { format: Some("arrow"), rows: None }.kept(body)?.whole().await.is_err());
+        assert!(Takes::Format { format: Some("arrow"), rows: None }.kept(kept.clone())?.whole().await.is_err());
+        // (the same remembered answer, taken again: its Arrow was read once, so both asks share its arrays)
+        let again = Takes::KeptRows.kept(kept)?.whole().await?.rows;
+        assert!(Arc::ptr_eq(rows[0].column(0), again[0].column(0)), "read once");
         Ok(())
     }
 
