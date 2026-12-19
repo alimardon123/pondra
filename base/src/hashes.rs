@@ -246,18 +246,9 @@ fn fill(a: &dyn Array, out: &mut Vec<u64>) -> Result<()> {
         DataType::Interval(IntervalUnit::MonthDayNano) => out.extend(
             a.as_primitive::<IntervalMonthDayNanoType>().values().iter().map(|&v| interval(v.months, v.days, v.nanoseconds)),
         ),
-        DataType::Decimal32(_, s) => {
-            let s = i32::from(*s);
-            out.extend(a.as_primitive::<Decimal32Type>().values().iter().map(|&m| decimal(i128::from(m), s)));
-        }
-        DataType::Decimal64(_, s) => {
-            let s = i32::from(*s);
-            out.extend(a.as_primitive::<Decimal64Type>().values().iter().map(|&m| decimal(i128::from(m), s)));
-        }
-        DataType::Decimal128(_, s) => {
-            let s = i32::from(*s);
-            out.extend(a.as_primitive::<Decimal128Type>().values().iter().map(|&m| decimal(m, s)));
-        }
+        DataType::Decimal32(_, s) => decimals(out, a.as_primitive::<Decimal32Type>().values(), i32::from(*s)),
+        DataType::Decimal64(_, s) => decimals(out, a.as_primitive::<Decimal64Type>().values(), i32::from(*s)),
+        DataType::Decimal128(_, s) => decimals(out, a.as_primitive::<Decimal128Type>().values(), i32::from(*s)),
         DataType::Decimal256(_, s) => {
             let s = i32::from(*s);
             out.extend(a.as_primitive::<Decimal256Type>().values().iter().map(|&m| decimal256(m, s)));
@@ -323,8 +314,9 @@ fn fill(a: &dyn Array, out: &mut Vec<u64>) -> Result<()> {
         },
         t => return not_impl_err!("no stable hash for {t}"),
     }
-    // A null row is NULL_HASH whatever its values hashed to.
-    if let Some(nulls) = a.logical_nulls() {
+    // A null row is NULL_HASH whatever its values hashed to. (A null buffer with no nulls, as a nullable column's batches
+    // often carry, needs no pass.)
+    if let Some(nulls) = a.logical_nulls().filter(|n| n.null_count() > 0) {
         for (i, h) in out[start..].iter_mut().enumerate() {
             if nulls.is_null(i) {
                 *h = NULL_HASH;
@@ -360,9 +352,9 @@ fn run_hashes<R: RunEndIndexType>(r: &RunArray<R>, out: &mut Vec<u64>) -> Result
 /// A byte-view array's hashes, read from the views: an inline value (12 bytes or fewer) is hashed from the view's own
 /// bytes, so no buffer is touched; a longer one from its buffer. The same answer as `bytes_hash` of the same bytes.
 fn view_hashes<T: ByteViewType>(a: &GenericByteViewArray<T>, out: &mut Vec<u64>) {
-    for (i, &view) in a.views().iter().enumerate() {
+    out.extend(a.views().iter().enumerate().map(|(i, &view)| {
         let len = view as u32; // the low 32 bits of a view are its length
-        out.push(if len <= 12 {
+        if len <= 12 {
             // inline: the view's two words as they are. arrow-rs refuses a view whose inline padding is not zero
             // (arrow-data 59.3 byte_view.rs), so there is no padding to mask.
             view_form(view as u64, (view >> 64) as u64)
@@ -370,8 +362,8 @@ fn view_hashes<T: ByteViewType>(a: &GenericByteViewArray<T>, out: &mut Vec<u64>)
             NULL_HASH // a null's view may point nowhere
         } else {
             bytes_hash(a.value(i).as_ref()) // 13 bytes and up: xxh64
-        });
-    }
+        }
+    }));
 }
 
 /// Integers hash as their 64 bits: an `i64` (or a `u64`) as its bits, so widths agree.
@@ -428,10 +420,78 @@ fn interval(months: i32, days: i32, nanos: i64) -> u64 {
 /// A decimal's tag word, so a decimal's hash never equals a bytes hash of the same mantissa.
 const DECIMAL_TAG: u64 = 0x6465_6369_6d61_6c00;
 
-/// A decimal's hash: its mantissa with trailing zeros taken off and its scale, so 1.0 and 1.00 hash alike.
+/// The scale a decimal is hashed at when its value there is a whole i128: 1.5, 1.50 and 1.500 are all 15 * 10^17.
+const DECIMAL_SCALE: i32 = 18;
+
+/// 10^0 to 10^18.
+const POW10: [i64; 19] = {
+    let mut p = [1i64; 19];
+    let mut i = 1;
+    while i < 19 {
+        p[i] = p[i - 1] * 10;
+        i += 1;
+    }
+    p
+};
+
+/// A decimal's hash: its value at scale 18 (`DECIMAL_SCALE`) when that is a whole i128, which is one multiply for a
+/// mantissa that fits an i64 at a scale of 0 to 18 (the common case, no loop); else its mantissa with trailing zeros
+/// taken off and that scale. Which of the two a value takes depends on the value alone, so a value hashes alike at
+/// every scale and width (1.5 = 1.50 = 1.500, as DECIMAL(10,1) or DECIMAL(38,3) or a Decimal256).
+#[inline]
 fn decimal(m: i128, scale: i32) -> u64 {
-    let (m, s) = strip_zeros(m, scale);
-    words(m as u64, (m >> 64) as u64, DECIMAL_TAG ^ u64::from(s as u32))
+    match at_scale(m, scale) {
+        Some(c) => whole(c),
+        None => {
+            let (m, s) = strip_zeros(m, scale);
+            words(m as u64, (m >> 64) as u64, DECIMAL_TAG ^ u64::from(s as u32))
+        }
+    }
+}
+
+/// A decimal's value at scale 18 (`at_scale`), hashed.
+#[inline(always)]
+fn whole(c: i128) -> u64 {
+    view_form(c as u64, ((c >> 64) as u64) ^ DECIMAL_TAG)
+}
+
+/// One column's decimals at one scale, as `decimal` hashes them: at a scale of 0 to 18 the factor to scale 18 is found
+/// once, so a mantissa that fits an i64 costs one multiply (no branch on the scale per row).
+fn decimals<T: Copy + Into<i128>>(out: &mut Vec<u64>, ms: &[T], scale: i32) {
+    if !(0..=DECIMAL_SCALE).contains(&scale) {
+        return out.extend(ms.iter().map(|&m| decimal(m.into(), scale)));
+    }
+    let f = i128::from(POW10[(DECIMAL_SCALE - scale) as usize]);
+    out.extend(ms.iter().map(|&m| {
+        let m: i128 = m.into();
+        match i64::try_from(m) {
+            Ok(m) => whole(i128::from(m) * f), // as `at_scale`: |m| < 2^63, f <= 10^18 < 2^60, no overflow
+            Err(_) => decimal(m, scale),
+        }
+    }));
+}
+
+/// `m * 10^-scale` at scale 18, if that is a whole number that fits an i128.
+#[inline]
+fn at_scale(m: i128, scale: i32) -> Option<i128> {
+    if (0..=DECIMAL_SCALE).contains(&scale) {
+        let f = POW10[(DECIMAL_SCALE - scale) as usize];
+        return match i64::try_from(m) {
+            Ok(m) => Some(i128::from(m) * i128::from(f)), // |m| < 2^63 and f <= 10^18 < 2^60: no overflow
+            Err(_) => m.checked_mul(i128::from(f)),
+        };
+    }
+    if m == 0 {
+        return Some(0);
+    }
+    if scale < 0 {
+        // (overflows whenever 10^e itself does not fit: |m| >= 1 then makes the value too big too)
+        let e = u32::try_from(i64::from(DECIMAL_SCALE) - i64::from(scale)).ok()?;
+        return 10i128.checked_pow(e).and_then(|p| m.checked_mul(p));
+    }
+    // scale > 18: whole only when m ends in scale - 18 zeros; past 10^38, no i128 but 0 does
+    let d = 10i128.checked_pow((scale - DECIMAL_SCALE) as u32)?;
+    (m % d == 0).then(|| m / d)
 }
 
 fn strip_zeros(mut m: i128, mut s: i32) -> (i128, i32) {
@@ -452,10 +512,11 @@ fn strip_zeros(mut m: i128, mut s: i32) -> (i128, i32) {
     (m, s)
 }
 
-/// A Decimal256 as `decimal` when its mantissa fits an i128, else its 32 little-endian bytes and the scale.
+/// A Decimal256 as `decimal` (by value) when its mantissa, as it is or with its trailing zeros taken off, fits an i128;
+/// else its stripped 32 little-endian bytes and that scale.
 fn decimal256(m: i256, scale: i32) -> u64 {
-    if m == i256::from_i128(0) {
-        return decimal(0, 0);
+    if let Some(m) = m.to_i128() {
+        return decimal(m, scale);
     }
     let ten = i256::from_i128(10);
     let (mut m, mut s) = (m, scale);
@@ -476,7 +537,7 @@ fn decimal256(m: i256, scale: i32) -> u64 {
 mod tests {
     use super::*;
     use datafusion::arrow::array::{
-        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Float16Array,
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array, DictionaryArray, Float16Array,
         Float32Array, Float64Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, IntervalYearMonthArray,
         ListArray, NullArray, StringArray, StringViewArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
         TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UnionArray,
@@ -543,6 +604,25 @@ mod tests {
         let a = hashes_of(&one(10, 10, 1));
         assert_eq!(a, hashes_of(&one(100, 10, 2)));
         assert_eq!(a, hashes_of(&one(1, 10, 0)));
+        // every path of `at_scale` and the stripped one: past scale 18, a negative scale, a mantissa past an i64, a
+        // value with no whole form at scale 18, and Decimal256 (fits an i128, and only once stripped)
+        let wide = |v: i256, p: u8, s: i8| Decimal256Array::from(vec![v]).with_precision_and_scale(p, s).expect("valid");
+        let ten = |e: u32| 10i128.pow(e);
+        assert_eq!(a, hashes_of(&one(ten(20), 38, 20)));
+        assert_eq!(a, hashes_of(&one(ten(30), 38, 30)));
+        assert_eq!(a, hashes_of(&wide(i256::from_i128(ten(37)), 76, 37)));
+        assert_eq!(a, hashes_of(&wide(i256::from_i128(ten(37)).wrapping_mul(i256::from_i128(ten(20))), 76, 57)));
+        let fifteen_hundred = hashes_of(&one(1500, 10, 0));
+        assert_eq!(fifteen_hundred, hashes_of(&one(15, 10, -2)));
+        assert_eq!(fifteen_hundred, hashes_of(&one(150_000 * ten(18), 38, 20)));
+        let tiny = hashes_of(&one(15, 38, 30)); // 1.5e-29: no whole form at scale 18, so the stripped one
+        assert_eq!(tiny, hashes_of(&one(1500, 38, 32)));
+        assert_eq!(tiny, hashes_of(&wide(i256::from_i128(15), 76, 30)));
+        let big = hashes_of(&one(i128::MAX / 10 * 10, 38, 0)); // too big at scale 18: the stripped form
+        assert_eq!(big, hashes_of(&wide(i256::from_i128(i128::MAX / 10 * 10).wrapping_mul(i256::from_i128(10)), 76, 1)));
+        assert_ne!(a, fifteen_hundred);
+        assert_ne!(a, tiny);
+        assert_ne!(hashes_of(&one(-10, 10, 1)), a);
     }
 
     #[test]
@@ -625,8 +705,8 @@ mod tests {
             ("timestamp us", Arc::new(TimestampMicrosecondArray::from(vec![1_700_000_000_123_456i64])), 0x6750_1BDB_17A3_23BD),
             ("date32", Arc::new(Date32Array::from(vec![19_675])), 0x2366_A339_33A8_00EB),
             ("time64 us", Arc::new(Time64MicrosecondArray::from(vec![45_240_000_000i64])), 0x6E76_2C0F_A9B6_E975),
-            ("decimal(10,2) 1.50", Arc::new(Decimal128Array::from(vec![150i128]).with_precision_and_scale(10, 2).expect("valid")), 0x7B0D_245F_63D4_0177),
-            ("decimal(15,2) 123.40", Arc::new(Decimal128Array::from(vec![12_340i128]).with_precision_and_scale(15, 2).expect("valid")), 0x3AE9_B8BB_AAC9_B054),
+            ("decimal(10,2) 1.50", Arc::new(Decimal128Array::from(vec![150i128]).with_precision_and_scale(10, 2).expect("valid")), 0x4759_1D03_0EF2_0E02),
+            ("decimal(15,2) 123.40", Arc::new(Decimal128Array::from(vec![12_340i128]).with_precision_and_scale(15, 2).expect("valid")), 0x9FEF_234E_2EF2_6E99),
             ("interval mdn", Arc::new(IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(14, 3, 4_000)])), 0xB016_4E92_93B2_64E9),
             ("struct {1, NULL}", Arc::new(StructArray::from(vec![
                 (field("a", DataType::Int32), Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef),

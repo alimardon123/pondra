@@ -423,11 +423,42 @@ fn valid_at(valid: &Option<NullBuffer>, row: usize) -> bool {
 /// release build, so each row paid a call.
 macro_rules! for_counted {
     ($len:expr, $valid:expr, $row:ident => $body:block) => {
-        match $valid {
+        // (a null buffer with no nulls, as a nullable column's batches often carry, takes the plain loop)
+        match $valid.filter(|n: &&NullBuffer| n.null_count() > 0) {
             None => for $row in 0..$len $body,
             Some(n) => for $row in n.valid_indices() $body,
         }
     };
+}
+
+/// Every counted row's hash into one dense group's registers. Its own function, so the registers and the hashes are
+/// known apart (no reload per row): the loop is DataFusion's own.
+#[inline(never)]
+fn add_dense(regs: &mut Registers, hashes: &[u64], valid: Option<&NullBuffer>) {
+    for_counted!(hashes.len(), valid, row => {
+        add_hashed(regs, hashes[row]);
+    });
+}
+
+/// Every counted row's hash into one group that is sparse when the batch starts (it may turn dense on the way).
+/// Returns the change in heap bytes.
+#[inline(never)]
+fn add_one(g: &mut GroupHll, hashes: &[u64], valid: Option<&NullBuffer>) -> isize {
+    let mut delta = 0;
+    for_counted!(hashes.len(), valid, row => {
+        delta += g.add_hash(hashes[row]);
+    });
+    delta
+}
+
+/// Every counted row's hash into its own group. Returns the change in heap bytes.
+#[inline(never)]
+fn add_grouped(groups: &mut [GroupHll], group_indices: &[usize], hashes: &[u64], valid: Option<&NullBuffer>) -> isize {
+    let mut delta = 0;
+    for_counted!(hashes.len(), valid, row => {
+        delta += groups[group_indices[row]].add_hash(hashes[row]);
+    });
+    delta
 }
 
 /// Where a batch's rows go: all to group 0 (an accumulator), or each to its group.
@@ -504,23 +535,15 @@ impl Hlls {
             Adds::Values => {
                 value_hashes(array, &mut self.hashes)?;
                 let hashes = &self.hashes;
-                match to {
-                    To::One => {
-                        let g = &mut self.groups[0];
-                        for_counted!(array.len(), valid.as_ref(), row => {
-                            match g {
-                                GroupHll::Dense(regs) => add_hashed(regs, hashes[row]),
-                                _ => delta += g.add_hash(hashes[row]),
-                            }
-                        });
+                delta = match (to, &mut self.groups[..]) {
+                    (To::One, [GroupHll::Dense(regs), ..]) => {
+                        add_dense(regs, hashes, valid.as_ref());
+                        0
                     }
-                    To::Groups(gi) => {
-                        let groups = &mut self.groups;
-                        for_counted!(array.len(), valid.as_ref(), row => {
-                            delta += groups[gi[row]].add_hash(hashes[row]);
-                        });
-                    }
-                }
+                    (To::One, [g, ..]) => add_one(g, hashes, valid.as_ref()),
+                    (To::One, []) => 0, // (`ensure(1)` made the group)
+                    (To::Groups(gi), groups) => add_grouped(groups, gi, hashes, valid.as_ref()),
+                };
             }
             Adds::States => {
                 let states = Bytes::of(array)?;
