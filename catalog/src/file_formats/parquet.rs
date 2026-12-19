@@ -461,7 +461,7 @@ pub fn plain(props: WriterProperties) -> datafusion::parquet::arrow::arrow_write
 /// waits on bytes, came out 9% faster than LZ4's. Decoding costs more CPU: from local files with the
 /// hot tier off, TPC-H ran 16% slower, and the hot tier keeps decoded columns, which no codec slows.
 /// `lz4` (LZ4_RAW) where CPU costs more than storage and other engines needn't read the files;
-/// `snappy` or `none` also work.
+/// `snappy` or `none` also work (ADR-078).
 pub fn codec() -> Compression {
     match crate::env::get("PONDRA_CODEC").unwrap_or_default().to_lowercase().as_str() {
         "lz4" => Compression::LZ4_RAW,

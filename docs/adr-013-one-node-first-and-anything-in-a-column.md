@@ -33,10 +33,7 @@ in TPC-H.
   writes, Delta/Iceberg schemas) stay `Utf8`, so nothing outside the read path changes.
 - **LZ4 is the default Parquet codec** (`PONDRA_CODEC`, `file_formats::parquet::codec`). ZSTD(1) files are a
   third smaller but decode much more slowly: TPC-H runs 13-20% faster on LZ4. `PONDRA_CODEC=zstd`
-  where storage or bandwidth costs more than CPU; `snappy` and `none` are there too. (Since
-  2026-12-19: ZSTD(1) is the default again, `PONDRA_CODEC=lz4` the flag. Trino and Athena don't read
-  LZ4_RAW, every engine reads ZSTD; on TPC-H SF1 its files are 27% smaller, a read from a bucket ran
-  9% faster, and from local files with the hot tier off 16% slower, which the hot tier hides.)
+  where storage or bandwidth costs more than CPU; `snappy` and `none` are there too.
 - **Engine settings Pondra starts from** (`optimize::config`): `0.06 + 0.01` is the exact decimal
   0.07 as the SQL standard (and DuckDB, and Postgres) has it, not a float a hair below — TPC-H q6
   gave the wrong answer before; and a join whose smaller side is under 32 MB builds one shared
@@ -191,8 +188,7 @@ functions.
   rather than seven tenths, or 320 MB under a small line. Inside a third of RAM, ClickBench's 10 M rows, 7.3 GB decoded, didn't
   fit on a 15 GB machine, and DuckDB held them in 7.9 GB. Where no memory watch runs, `pondra sql`
   and a page, the columns stay inside the query budget.)
-- LZ4 files are about a third bigger than ZSTD(1) ones. `PONDRA_CODEC=zstd` is one flag away. (ZSTD(1)
-  has been the default since 2026-12-19.)
+- LZ4 files are about a third bigger than ZSTD(1) ones. `PONDRA_CODEC=zstd` is one flag away.
 - `VARIANT` is JSON text, not a shredded variant: `json_get` parses at read time. A shredded
   variant needs Arrow to have the type.
 - The three planning rules are heuristics. Each fires only on a shape where the alternative is

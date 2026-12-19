@@ -141,8 +141,9 @@ fn in_codec(c: &ColumnChunkMetaData, to: Compression) -> bool { std::mem::discri
 fn squeezes(to: Compression) -> bool { matches!(to, Compression::ZSTD(_) | Compression::LZ4_RAW | Compression::UNCOMPRESSED) }
 
 /// About the bytes a chunk takes in a kept file: its own, or once recompressed in `to`, at most its uncompressed bytes
-/// (ZSTD at level 1 squeezes more than Snappy or LZ4 and a little less than GZIP or Brotli; LZ4 a little less than
-/// Snappy, and much less than ZSTD, GZIP or Brotli).
+/// (ZSTD at level 1 squeezes more than Snappy or LZ4, and less than GZIP or Brotli: up to a third less than a high level
+/// of Brotli, so those are taken at twice their bytes; LZ4 a little less than Snappy, and much less than ZSTD, GZIP or
+/// Brotli).
 fn kept_size(c: &ColumnChunkMetaData, to: Compression) -> u64 {
     let (packed, whole) = (c.compressed_size().max(0) as u64, c.uncompressed_size().max(0) as u64);
     if in_codec(c, to) {
@@ -150,7 +151,6 @@ fn kept_size(c: &ColumnChunkMetaData, to: Compression) -> u64 {
     }
     let grown = match (c.compression(), to) {
         (Compression::UNCOMPRESSED, _) | (Compression::SNAPPY | Compression::LZ4_RAW, Compression::ZSTD(_)) => packed,
-        (_, Compression::ZSTD(_)) => packed + packed / 4,
         (Compression::SNAPPY | Compression::LZ4_RAW, _) => packed + packed / 8,
         _ => packed * 2,
     };
