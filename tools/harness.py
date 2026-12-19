@@ -33920,6 +33920,7 @@ def lateral():
         ("WITH ORDINALITY of a constant unnest", "SELECT t.id, u.x, u.o FROM t, unnest([5, 6]) WITH ORDINALITY AS u(x, o) WHERE t.id <= 2",
          "SELECT t.id, u.x, u.o FROM t, unnest(ARRAY[5, 6]) WITH ORDINALITY AS u(x, o) WHERE t.id <= 2", False),
         ("LEFT JOIN LATERAL … WITH ORDINALITY ON true: a NULL or empty list padded with NULL", "SELECT t.id, g.v, g.o FROM t LEFT JOIN LATERAL generate_series(1, t.n) WITH ORDINALITY AS g(v, o) ON true", None, False),
+        ("WITH ORDINALITY over a two-argument unnest: the lists side by side, the shorter padded", "SELECT t.id, u.x, u.y, u.o FROM t, unnest(t.xs, t.xs) WITH ORDINALITY AS u(x, y, o)", None, False),
     ]
     # (DuckDB returns a set function's alias as a struct column: its values are the column named after the function)
     duck_text = {
@@ -33930,7 +33931,6 @@ def lateral():
     refused = {  # (Pondra's text, SQLSTATE, words the error must have)
         "LEFT JOIN LATERAL with a condition": ("SELECT t.id, u.x FROM t LEFT JOIN LATERAL unnest(t.xs) AS u(x) ON u.x > 1", "0A000", ["LEFT JOIN LATERAL", "not supported"]),
         "RIGHT JOIN LATERAL": ("SELECT t.id, u.x FROM t RIGHT JOIN LATERAL unnest(t.xs) AS u(x) ON true", "0A000", ["not supported"]),
-        "WITH ORDINALITY over a two-argument unnest": ("SELECT t.id, u.x FROM t, unnest(t.xs, t.xs) WITH ORDINALITY AS u(x, y, o)", "0A000", ["WITH ORDINALITY over unnest("]),
     }
     random_text = "SELECT count(DISTINCT s.r) AS d, count(*) AS n FROM (SELECT random() AS r, [1, 2, 3] AS xs) s, unnest(s.xs) AS u(x)"
     random_pg = "SELECT count(DISTINCT s.r) AS d, count(*) AS n FROM (SELECT random() AS r, ARRAY[1, 2, 3] AS xs) s, unnest(s.xs) AS u(x)"
@@ -33985,18 +33985,13 @@ def lateral():
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pgp:
         via_port = norm([tuple(r) for r in pgp.execute(cases[4][1]).fetchall()])
     checks["the Postgres port answers the same rows as HTTP ('two laterals chained')"] = key(via_port) == key(got["two laterals chained"])
-    # A set function over an outer query's column, in a subquery: Postgres answers it (3, 0, 0, 1), Pondra refuses it by name.
+    # A set function over an outer query's column, in a subquery: answered for each outer row, as Postgres 16 answers it, over HTTP and the port.
     outer_text = "SELECT id, (SELECT count(*) FROM unnest(t.xs)) FROM t"
-    status, state, body = _sqlstate_of(A.port, outer_text)
-    info["refused: unnest over an outer column (HTTP)"] = [status, state, body[:300]]
-    checks["a set function over an outer query's column is refused by name over HTTP: 0A000, naming t.xs"] = status >= 400 and state == "0A000" and "t.xs" in body and "aren't taken yet" in body
+    got["outer"] = rows_of_pondra(outer_text)
+    checks[f"a set function over an outer query's column answers as Postgres 16 does, over HTTP ({len(got['outer'])} rows)"] = pg16.same(outer_text, got["outer"], False)
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pgo:
-        try:
-            pgo.execute(outer_text)
-            port_refused = False
-        except psycopg.Error as e:
-            port_refused = e.sqlstate == "0A000" and "t.xs" in str(e) and "aren't taken yet" in str(e)
-    checks["a set function over an outer query's column is refused by name over the port: 0A000, naming t.xs"] = port_refused
+        via_port = norm([tuple(r) for r in pgo.execute(outer_text).fetchall()])
+    checks["a set function over an outer query's column answers the same rows over the port"] = key(via_port) == key(got["outer"])
     # A plain correlated subquery (no set function over the outer column) is DataFusion's, and answers as Postgres 16 does.
     plain_text = "SELECT t.id, (SELECT max(v) FROM (SELECT 1 AS v) w WHERE w.v = t.n) AS m FROM t WHERE t.id <= 3"
     checks["a plain correlated subquery answers as Postgres 16 does (1 NULL, 2 1, 3 NULL), over HTTP"] = key(rows_of_pondra(plain_text)) == key(rows_of_pg(plain_text)) == key([("1", ""), ("2", "1"), ("3", "")])
