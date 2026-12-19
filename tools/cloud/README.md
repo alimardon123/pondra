@@ -189,7 +189,8 @@ spans), makes a view kept by key over it (`count(DISTINCT …)`, a daily SCHEDUL
 `--touched` sellers a bid each, and times the REFRESH that works them out again: one JSON line
 with its wall time, its run's, its `why` (a split one names its parts), whether the view equals
 its query, and each node's counters that moved. The arms are the nodes' setting: start every
-node with `PONDRA_SPLIT_KEYS=1` (split) or without it (whole on the member that takes the run),
+node with `PONDRA_SPLIT_KEYS=1` (split) or without it (whole on the member that takes the run; nodes sharing one machine
+split only with `PONDRA_SPLIT_ON_ONE_MACHINE=1` too, `rerun::one_a_machine`),
 fresh nodes and lake per round, ABBA; `PONDRA_TRACE_RERUN=1` puts each phase's time in their logs.
 
 ## On a Google Cloud free trial, from a Claude session

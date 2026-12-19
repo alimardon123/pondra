@@ -11,7 +11,8 @@ the lake is settled, and REFRESH MATERIALIZED VIEW makes the one run that works 
 a daily SCHEDULE, so no tick runs meanwhile.
 
 Whether the run splits is the nodes' own setting, read from their environment: PONDRA_SPLIT_KEYS=1 on every node splits
-any by-key run over the members that work runs (`rerun::split`); unset, it is worked out whole on the member that took it.
+any by-key run over the members that work runs, one a machine (`rerun::split`; nodes sharing a machine split only with
+PONDRA_SPLIT_ON_ONE_MACHINE=1 too); unset, it is worked out whole on the member that took it.
 The A/B (nodes restarted with and without it, ABBA) is the caller's. Each node's PONDRA_TRACE_RERUN lines (its stderr) say
 where the time went: the touched keys, then their rows worked out.
 

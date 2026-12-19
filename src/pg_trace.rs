@@ -138,8 +138,8 @@ pub(crate) type Known = HashMap<String, Option<Cols>>;
 /// uuid (`id = 'A0EE…'` finds `a0ee…`, as the column holds it, and `SET id = 'A0EE…'` writes it so), and
 /// `pg_typeof(x)` of one is 'uuid' (the planner sees text). A string compared with a jsonb column is read as
 /// jsonb's text (`doc = '{ "b" : 1, "a" : 2 }'` finds `{"a": 2, "b": 1}`, and `doc = '1e2'` finds 100), and one that
-/// isn't JSON is refused 22P02. A placeholder compared so is read the same way while a value sent with the statement
-/// would be read were it written there (`pg_casts::placed_read`): it is wrapped where it stands, `id =
+/// isn't JSON is refused 22P02. A placeholder compared so is read the same way while its own value
+/// would be read were it written there (`pg_casts::own_value_reads`): it is wrapped where it stands, `id =
 /// pondra_uuid(CAST($1 AS TEXT))`, `doc = pondra_jsonb(CAST($1 AS TEXT))`, so a value a request sends typed
 /// (`engine::bound`) is read as the same string written in its place would be. Only for a statement with such a string or
 /// placeholder, a `pg_typeof`, a JSON maker or a `||`: a string compared by equality (`=`, `<>`, `IS [NOT] DISTINCT FROM`,
@@ -831,14 +831,14 @@ impl<'a> Trace<'a> {
     }
 
     /// `e`, compared with a column of type `ty`, a uuid or a jsonb: read as that column reads it, a string by place
-    /// (`uuid`, `jsonb_string`), and a placeholder wrapped where it stands (`placeholders`) while a value sent with the
-    /// statement would be read were it written there (`pg_casts::placed_read`).
+    /// (`uuid`, `jsonb_string`), and a placeholder wrapped where it stands (`placeholders`) while its own value would be read
+    /// were it written there (`pg_casts::own_value_reads`).
     fn compared(&self, e: &Expr, ty: Ty) {
         match ty {
             Ty::Uuid => self.uuid(e),
             _ => self.jsonb_string(e),
         }
-        if placeholder(e) && crate::pg_casts::placed_read() {
+        if placeholder_name(e).is_some_and(|n| crate::pg_casts::own_value_reads(n, ty == Ty::Uuid)) {
             self.placeholders.borrow_mut().push((at(e), ty));
         }
     }
@@ -1187,34 +1187,32 @@ fn same(types: impl Iterator<Item = Option<Ty>>) -> Option<Ty> {
 
 /// `$n`'s number less one.
 pub(crate) fn param(e: &Expr) -> Option<usize> {
+    placeholder_name(e)?.parse::<usize>().ok()?.checked_sub(1)
+}
+
+/// The name of `e`, a placeholder (`$1`, `$name`), without its `$`, in parentheses or not.
+fn placeholder_name(e: &Expr) -> Option<&str> {
     match e {
         Expr::Value(v) => match &v.value {
-            Value::Placeholder(p) => p.strip_prefix('$')?.parse::<usize>().ok()?.checked_sub(1),
+            Value::Placeholder(p) => Some(p.strip_prefix('$').unwrap_or(p)),
             _ => None,
         },
-        Expr::Nested(e) => param(e),
+        Expr::Nested(e) => placeholder_name(e),
         _ => None,
     }
 }
 
 /// Is `e` a placeholder (`$1`, `$name`), in parentheses or not?
-pub(crate) fn placeholder(e: &Expr) -> bool {
-    match e {
-        Expr::Value(v) => matches!(v.value, Value::Placeholder(_)),
-        Expr::Nested(e) => placeholder(e),
-        _ => false,
-    }
-}
+pub(crate) fn placeholder(e: &Expr) -> bool { placeholder_name(e).is_some() }
 
 /// What a placeholder compared with a uuid, or a jsonb, is wrapped in (`read_as`): each reads the value bound to it as that
 /// column reads a string.
 const READS: [&str; 2] = ["pondra_uuid", "pondra_jsonb"];
 
 /// `e`, a placeholder compared with a column of type `ty` (a uuid or a jsonb), read as that column reads a string:
-/// `pondra_uuid(CAST($1 AS TEXT))`, `pondra_jsonb(CAST($1 AS TEXT))`. The value bound to it is text first, so where a
-/// statement's values open the wrap (`pg_casts::placed_read`: one of them a string read so), a number or a boolean sent
-/// beside it for a jsonb reads as its JSON (`doc = $2` with 5 finds `5`); a statement whose values are all numbers is left
-/// as it was, as main's is.
+/// `pondra_uuid(CAST($1 AS TEXT))`, `pondra_jsonb(CAST($1 AS TEXT))`. The value bound to it is text first, so a placeholder is
+/// wrapped only when its own value reads (`pg_casts::own_value_reads`); a number or a boolean sent beside it, whatever the
+/// other values are, is left as written.
 fn read_as(e: Expr, ty: &Ty) -> Expr {
     let text = Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(e), data_type: ast::DataType::Text, array: false, format: None };
     call(READS[if *ty == Ty::Uuid { 0 } else { 1 }], vec![text])
@@ -1607,8 +1605,10 @@ mod tests {
     fn a_placeholder_compared_with_a_uuid_or_a_jsonb_is_read_as_a_string_there_is() {
         let read = |p: &str, f: &str| format!("{f}(CAST({p} AS TEXT))");
         let (u, j) = (|p: &str| read(p, "pondra_uuid"), |p: &str| read(p, "pondra_jsonb"));
-        // (while a value sent with it would be read were it written there: `pg_casts::placed_read`)
-        let rewrite_text = |sql: &str| crate::pg_casts::PLACED_READ.sync_scope(true, || rewrite_text(sql));
+        // (while its own value would be read were it written there: `pg_casts::own_value_reads`; every name the cases use is read in both)
+        let all = || vec!["1".to_string(), "2".into(), "u".into(), "doc".into()];
+        let with = |r: crate::pg_casts::Read, sql: &str| crate::pg_casts::PLACED_READ.sync_scope(r, || self::rewrite_text(sql));
+        let rewrite_text = |sql: &str| with(crate::pg_casts::Read { uuid: all(), jsonb: all() }, sql);
         assert_eq!(self::rewrite_text("SELECT name FROM t WHERE id = $1"), "SELECT name FROM t WHERE id = $1", "no value read there: as it was");
         for (sql, want) in [
             ("SELECT name FROM t WHERE id = $1".to_string(), format!("SELECT name FROM t WHERE id = {}", u("$1"))),
@@ -1623,6 +1623,12 @@ mod tests {
         for sql in ["SELECT id FROM t WHERE name = $1 AND doc = $2", "SELECT id FROM s.o WHERE b < $1", "UPDATE t SET parent = $1 WHERE name = $2", "INSERT INTO t (id) VALUES ($1)", "SELECT id FROM t WHERE id = upper($1)"] {
             assert_eq!(rewrite_text(sql), sql);
         }
+        // (each placeholder by its own value: a uuid-read `$2` alone, a jsonb-read `$1` alone; a uuid-read value met by a jsonb column stays as written)
+        let only = |uuid: &[&str], jsonb: &[&str]| crate::pg_casts::Read { uuid: uuid.iter().map(|n| n.to_string()).collect(), jsonb: jsonb.iter().map(|n| n.to_string()).collect() };
+        assert_eq!(with(only(&["2"], &[]), "SELECT name FROM t WHERE parent = $1 OR id = $2"), format!("SELECT name FROM t WHERE parent = $1 OR id = {}", u("$2")));
+        assert_eq!(with(only(&[], &["1"]), "SELECT id FROM s.o WHERE b = $1 OR b = $2"), format!("SELECT id FROM s.o WHERE b = {} OR b = $2", j("$1")));
+        assert_eq!(with(only(&["1"], &[]), "SELECT id FROM s.o WHERE b = $1"), "SELECT id FROM s.o WHERE b = $1");
+        assert_eq!(with(only(&[], &["1"]), "SELECT name FROM t WHERE id = $1"), "SELECT name FROM t WHERE id = $1");
         let reads = |sql: &str| crate::walk::visit_expressions(&one(sql).unwrap(), |e| if read_placeholder(e) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
         assert!(reads(&format!("SELECT 1 FROM t WHERE id = {}", u("$1"))) && reads(&format!("SELECT 1 FROM t WHERE b = {}", j("($a)"))));
         for not in ["pondra_uuid($1)", "pondra_uuid(CAST($1 AS TEXT), true)", "pondra_json(CAST($1 AS TEXT))", "pondra_uuid(CAST('x' AS TEXT))", "pondra_uuid(TRY_CAST($1 AS TEXT))", "pondra_uuid(CAST($1 AS INT))"] {

@@ -98,6 +98,8 @@ jobs:
       forms: ${{ steps.plan.outputs.forms }}
       dbt: ${{ steps.plan.outputs.dbt }}
       lean: ${{ steps.plan.outputs.lean }}
+      agents: ${{ steps.plan.outputs.agents }}
+      first_hour: ${{ steps.plan.outputs.first_hour }}
       part: ${{ steps.plan.outputs.part }}
       upgrade_legs: ${{ steps.plan.outputs.upgrade_legs }}
       upgrade_units: ${{ steps.plan.outputs.upgrade_units }}
@@ -161,6 +163,12 @@ jobs:
           else
             files=ALL
           fi
+          # (the agents' guides, AGENTS.md and CLAUDE.md in any folder and docs/agents/, are read by agents, never built or
+          # run: their own check, `agents`, with no build, and nothing else for them, though src/AGENTS.md sits under src/)
+          guides='(^|/)(AGENTS|CLAUDE)\.md$|^docs/agents/'
+          agents=false
+          if [ "$files" = ALL ] || grep -qE "$guides|^tools/docs_check\.py$|^\.github/workflows/build\.yml$" <<< "$files"; then agents=true; fi
+          if [ "$files" != ALL ]; then files=$(grep -vE "$guides" <<< "$files" || true); fi
           has() { [ "$files" = ALL ] || grep -qE "$1" <<< "$files"; }
           bin='^(src/|base/|platform/|catalog/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
           pkg='^(python/|js/|install\.(sh|ps1)$|tools/(package|smoke|package_check)\.py$|tools/(package_check\.mjs|try_packages\.sh|npm_publish\.sh|try_install\.ps1)$)' # (the packages, and what tries them)
@@ -251,6 +259,8 @@ jobs:
           # module is built for it too, beside linux-x64's build)
           forms=false
           if has "$bin|$pkg|^web/|^tests/forms/|^docs/forms\.json\$|^tools/(forms_check\.py|page_serve\.mjs|slt_check\.py|harness\.py)\$|$self"; then forms=true; web=true; fi
+          first_hour=$forms # (a new user's first hour on each form, timed, tools/first_hour.py: with the forms' check, or the script's change)
+          if has '^tools/first_hour\.py$'; then first_hour=true; web=true; fi
           dbt=false # (dbt's adapter suite on the dbt adapter, python/dbt-pondra: whenever the program or the adapter changes)
           if has "$bin|^python/dbt-pondra/|$self"; then dbt=true; fi
           if [ "$FULL" = true ] && has '^(deploy/|install\.(sh|ps1)$|src/service\.rs$|tools/(image|deploy_check|distribute|sign|package)\.py$|tools/ci_(artifact|build)\.sh$|\.github/workflows/(deploy|deploy-check|build)\.yml$)'; then deploy=true; fi
@@ -270,7 +280,7 @@ jobs:
             if has '^(src/(sso|sso_flow|signin|users|auth|pg|flight|kafka|server|dbserver|project)\.rs$|platform/src/tls\.rs$|src/console/(core|settings|sso)\.js$|python/pondra/client\.py$|js/index\.js$|tools/fake_idp\.py$|tools/ci_artifact\.sh$|\.github/workflows/(sso|build)\.yml$)'; then sso=true; fi
           fi
           binary=false
-          if [ "$event" != pull_request ] || [ "$docs" = true ] || [ "$deploy" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ] || [ "$sharing" = true ] || [ "$sso" = true ] || [ "$forms" = true ] || [ "$dbt" = true ]; then binary=true; fi
+          if [ "$event" != pull_request ] || [ "$docs" = true ] || [ "$deploy" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ] || [ "$sharing" = true ] || [ "$sso" = true ] || [ "$forms" = true ] || [ "$first_hour" = true ] || [ "$dbt" = true ]; then binary=true; fi
           shards='[]'; if [ "$harness" = true ]; then shards=$(python3 tools/impact.py parts); fi # (how many: impact.py PARTS)
           # A pull request's own run (not the train's, not main's, not one with `full-ci`) runs only the checks its changes
           # can reach: tools/impact.py, by main's coverage map (impact.yml, nightly): the harness's sections, the suite's
@@ -296,8 +306,9 @@ jobs:
           if [ "$suite" = '{"include":[]}' ]; then docs=false; fi # (the suite's job runs on `docs`: with no part, none)
           printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndbt=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nsharing=%s\nsso=%s\nlean=%s\npart=%s\nupgrade_legs=%s\nupgrade_units=%s\nresilience_legs=%s\n' \
             "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$dbt" "$deploy" "$full" "$upgrade" "$resilience" "$sharing" "$sso" "$lean" "$part" "$upgrade_legs" "$upgrade_units" "$resilience_legs" >> "$GITHUB_OUTPUT"
+          printf 'agents=%s\nfirst_hour=%s\n' "$agents" "$first_hour" >> "$GITHUB_OUTPUT"
           runs=
-          for k in binary full unit harness docs site web forms dbt upgrade resilience sharing sso deploy lean; do
+          for k in binary full unit harness docs site web forms first_hour dbt upgrade resilience sharing sso deploy lean agents; do
             if [ "${!k}" = true ]; then runs="$runs $k"; fi
           done
           echo "Runs:${runs:- nothing (no check reads what this changes)}$([ "$files" != ALL ] || echo ' (everything: started by hand, or no passed run of main found)')." >> "$GITHUB_STEP_SUMMARY"
@@ -315,6 +326,18 @@ jobs:
               echo "Waiting for a CI slot: $going other pull requests' runs are going ($SLOTS at a time). ci-slots.yml starts this run again when one ends." >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+
+  # The agents' guides (AGENTS.md and CLAUDE.md in any folder, docs/agents/): every path they name is there, each within
+  # its lines, each AGENTS.md with its CLAUDE.md, each invariant's number once (tools/docs_check.py --agents). No build.
+  # (on a guide's change, docs_check.py's, this file's, and on everything)
+  agents:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.agents == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 tools/docs_check.py --agents
 
   # A pull request over the slots: red until it runs, so nobody takes it for passed.
   slot:
@@ -914,6 +937,52 @@ jobs:
           path: forms.json
           if-no-files-found: ignore
 
+  # A new user's first hour, scripted and timed (tools/first_hour.py, redesign step 12): each form from what linux-x64 and
+  # web built, the wheel installed as a user installs it, the cluster on the train's and main's runs (as `forms`). A step
+  # that fails fails the job; each form's times go to the summary and the artifact `first-hour`.
+  first-hour:
+    needs: [plan, linux, web]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.web.result == 'success' && needs.plan.outputs.first_hour == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.plan.outputs.packages }}-linux-x64
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: web-pkg
+          path: web/pkg
+      - run: pip install confluent-kafka==2.15.1 # (what the server's and the cluster's Kafka door is sent with: tools/requirements.txt's)
+      - name: Each form's first hour
+        run: |
+          code=0; forms="server inprocess memory page${{ github.event_name != 'pull_request' && ' cluster' || '' }}"
+          for f in $forms; do
+            if [ "$f" = page ]; then from="--pkg web/pkg"; else from="--wheel $(ls dist/*.whl)"; fi
+            python3 tools/first_hour.py --form "$f" $from --json "first-hour-$f.json" || code=1
+          done
+          { echo "| form | first answer, s | first followed row, s | install, s | peak memory, MB | disk, MB |"; echo "|---|---|---|---|---|---|"
+            for f in $forms; do
+              j="first-hour-$f.json"
+              if [ ! -e "$j" ]; then echo "| $f | failed (its log above) | | | | |"; continue; fi # (a form that fails writes no JSON)
+              jq -r 'def s: if . == null then "-" else . / 1000 end; "| \(.form) | \(.first_answer_ms | s) | \(.first_followed_row_ms | s) | \([.steps[] | select(.step == "install") | .ms][0] | s) | \(.peak_rss_mb) | \(.disk_mb) |"' "$j"
+            done; } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: first-hour # (not pondra-…: release.yml takes every pondra-* artifact)
+          path: first-hour-*.json
+          if-no-files-found: ignore
+
   # The dbt adapter (python/dbt-pondra) under dbt's own adapter suite, on Python 3.10, the oldest its pyproject.toml
   # claims, against linux-x64's binary: the claim tried, not assumed (about two minutes).
   dbt:
@@ -997,7 +1066,7 @@ jobs:
   # its lane looks, so a platform that only main builds (the pull request merged on Linux alone) is
   # fixed at once, by whoever merged it. Also in the run's summary, and as an error.
   red:
-    needs: [plan, site, web, forms, dbt, linux, release-size, build, unit, page-core, host, lean, suite, resilience, upgrade, sharing, sso, deploy]
+    needs: [plan, agents, site, web, forms, first-hour, dbt, linux, release-size, build, unit, page-core, host, lean, suite, resilience, upgrade, sharing, sso, deploy]
     if: ${{ always() && needs.plan.outputs.event == 'push' && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-24.04
     permissions:
