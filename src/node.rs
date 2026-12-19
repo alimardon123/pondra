@@ -2271,6 +2271,61 @@ mod tests {
         .await
     }
 
+    /// S2-3: a GROUP BY view keeps approx_distinct as its sketch (hll_accumulate's state, merged by hll_combine) and reads the
+    /// count from it. A sketch can't be taken back, so an UPDATE, DELETE or MERGE works the groups it touches out again. Sketches
+    /// union exactly, in any order or split, so after each change and tiering round the view equals its query to the last
+    /// digit, past the sparse form's 256 values too, and so do a view keeping hll_accumulate itself and a view of that one
+    /// combining its sketches by fewer keys.
+    #[tokio::test]
+    async fn a_view_keeps_a_distinct_counts_sketch() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE d (id BIGINT, k VARCHAR, g BIGINT, v VARCHAR)".into()).await.unwrap();
+            let counts = "SELECT k, g, approx_distinct(v) AS n, approx_distinct(v) FILTER (WHERE id > 2) AS f, count(*) AS c FROM d GROUP BY k, g";
+            run(format!("CREATE MATERIALIZED VIEW dv AS {counts}")).await.unwrap();
+            run("CREATE MATERIALIZED VIEW ds AS SELECT k, g, hll_accumulate(v) AS s FROM d GROUP BY k, g".into()).await.unwrap();
+            run("CREATE MATERIALIZED VIEW ds_k AS SELECT k, hll_combine(s) AS s FROM ds GROUP BY k".into()).await.unwrap();
+            let e = run("CREATE MATERIALIZED VIEW bad AS SELECT k, hll_accumulate(s) AS s FROM ds GROUP BY k".into()).await.unwrap_err().to_string();
+            assert!(e.contains("hll_combine() of its sketches"), "a sketch's state isn't a value to count: {e}");
+            let dv = lake.cat.meta(&crate::store::table_key("dv")).await.unwrap().unwrap();
+            assert!(dv.merge.values().any(|m| m == "hll_combine") && !crate::views::subtracts(&dv), "{:?}", dv.merge);
+            let by = |keys: &str| format!("SELECT {keys}, approx_distinct(v) AS n FROM d GROUP BY {keys} ORDER BY {keys}");
+            for sql in ["INSERT INTO d VALUES (1, 'a', 1, 'x'), (2, 'a', 2, 'y'), (3, 'b', 1, 'x'), (4, 'a', 1, 'z'), (5, NULL, 1, 'w')",
+                "INSERT INTO d SELECT 100 + i, 'a', 1, CAST(i % 700 AS VARCHAR) FROM generate_series(1, 1000) AS s(i)", "tier",
+                "UPDATE d SET v = 'q' WHERE id = 1", "DELETE FROM d WHERE id BETWEEN 300 AND 900", "tier",
+                "MERGE INTO d t USING (VALUES (3, 'b', 1, 'm'), (6, 'c', 2, 'n')) AS s(id, k, g, v) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.k, s.g, s.v)",
+                "UPDATE d SET k = 'c' WHERE k = 'b'", "UPDATE d SET v = NULL WHERE k IS NULL", "tier", "DELETE FROM d WHERE k = 'c'", "tier"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => run(sql.into()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")),
+                }
+                assert_eq!(rows("SELECT k, g, n, f, c FROM dv ORDER BY k, g".into()).await, rows(format!("{counts} ORDER BY k, g")).await, "after {sql}");
+                assert_eq!(rows("SELECT k, g, hll_estimate(s) AS n FROM ds ORDER BY k, g".into()).await, rows(by("k, g")).await, "the kept sketch, after {sql}");
+                assert_eq!(rows("SELECT k, hll_estimate(s) AS n FROM ds_k ORDER BY k".into()).await, rows(by("k")).await, "the view of it, after {sql}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// M18a: a change under a GROUP BY view that can't subtract (a max, a min, a sum with no count) goes through, and works
     /// the groups it touches out again in its own commit, behind markers in the view's table. After each INSERT, UPDATE,
     /// DELETE, MERGE and tiering round (which folds the view's table, keeping its newest markers, or compacts it), the view
