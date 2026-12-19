@@ -1,4 +1,4 @@
-//! A node opened in this process (ADR-061, `library.rs`), in four checks run in order in one test: a
+//! A node opened in this process (ADR-061, `library.rs`), in six checks run in order in one test: a
 //! process opens one node at a time. `cargo test --release --test node_library`.
 //! 1. A follower in this process takes over in place when its leader, another process, is killed: the
 //!    node restarts itself, the write lands once, and the node leads afterwards.
@@ -9,6 +9,8 @@
 //! 4. A second node can't open while one is open: refused by name, and the first keeps running.
 //! 5. A query that grows the host's process past its memory line (`PONDRA_MEMORY_MAX_GB`) is stopped with 53200, not
 //!    the host (11-08 audit H3), and the node answers after.
+//! 6. A host with an executor of its own, not tokio, asks from a plain thread, reads an answer's head and two of its
+//!    pieces, and lets it go: the work stops (its memory comes back, the process goes quiet).
 #![cfg(feature = "server")]
 #![recursion_limit = "256"] // (as the program's: a node's futures are deep)
 use pondra::library::{Opened, State};
@@ -176,6 +178,7 @@ fn run() {
     stops_on_a_panic(&at, &dir);
     let open = attach_needs_the_program(&at, &dir);
     one_at_a_time(open, &dir);
+    asked_from_any_executor(&dir);
     stops_a_query_not_the_host(&at, &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -310,6 +313,78 @@ fn one_at_a_time(open: Opened, dir: &Path) {
     assert!(text.contains("close it first"), "the refusal says to close the open node first: {text}");
     assert_eq!(open.state(), State::Running, "the first node is still running after the refusal");
     open.close();
+}
+
+/// 6. A host that runs its work on an executor of its own, not tokio (a desktop shell's background executor; review
+/// zed-gpui-delta-2026-12-18, H1), asks from a plain thread with `futures`' executor: an answer's head, then two of its
+/// pieces (about 1 MB each, written a piece or two ahead), and lets the rest go by dropping it, as such a host cancels.
+/// The work that wrote it stops (`library::Body`, `library::answer`): a sort's memory comes back, and an answer that
+/// would run for hours leaves the process quiet.
+fn asked_from_any_executor(dir: &Path) {
+    const MB: f64 = (1 << 20) as f64;
+    let lake = dir.join("six").display().to_string();
+    let node = Opened::open(Options::local(&lake, &free_addr())).expect("a node opens on a new lake");
+    std::thread::scope(|s| {
+        let host = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(s, || {
+            assert!(tokio::runtime::Handle::try_current().is_err(), "the host's thread has no tokio runtime");
+            let reserved = || {
+                let (status, body) = futures::executor::block_on(whole(&node, "SELECT value FROM pondra.metrics WHERE name = 'memory_reserved_bytes'"));
+                let rows: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                assert_eq!(status, 200, "pondra.metrics answers: {rows}");
+                rows[0]["value"].as_f64().unwrap_or_default()
+            };
+            let before = reserved();
+            // (a sort holds its rows till they are written: 5 M of them, about 40 MB)
+            let sorted = two_pieces(&node, "SELECT value FROM generate_series(1, 5000000) ORDER BY value DESC");
+            let held = reserved();
+            assert!(held > before + 10.0 * MB, "the sort holds its rows while its answer is read: {:.1} MB, {:.1} before", held / MB, before / MB);
+            drop(sorted);
+            let back = poll(10, || Some(reserved()).filter(|r| *r < before + MB));
+            assert!(back.is_some(), "the sort's memory comes back within 10 s of its answer let go: {:.1} MB, {:.1} before", reserved() / MB, before / MB);
+
+            // (10^10 rows: hours of work, were it to go on once let go, or to write its answer ahead of its reader)
+            drop(two_pieces(&node, "SELECT value FROM generate_series(1, 10000000000)"));
+            std::thread::sleep(Duration::from_millis(500));
+            if let Some(from) = cpu_seconds() {
+                std::thread::sleep(Duration::from_secs(2));
+                let used = cpu_seconds().unwrap_or(from) - from;
+                assert!(used < 1.0, "the process is quiet once the long answer is let go: {used:.2} s of CPU in 2 s");
+            }
+        });
+        host.expect("a host thread starts").join().expect("the host's checks pass");
+    });
+    node.close();
+}
+
+/// `sql` asked of `node`, its head and two pieces read by `futures`' executor on this thread: the answer, the rest to come.
+fn two_pieces(node: &Opened, sql: &str) -> pondra::library::Answer {
+    use futures::executor::block_on;
+    let mut answer = block_on(node.ask("POST", "/sql", &[], sql.into()).expect("asked")).expect("the answer's head comes");
+    assert_eq!(answer.status, 200, "{sql} answers 200");
+    for n in 1..=2 {
+        let piece = block_on(answer.body.recv()).unwrap_or_else(|| panic!("piece {n} of {sql} comes")).expect("a piece, not an error");
+        assert!(!piece.is_empty(), "piece {n} of {sql} has bytes");
+    }
+    answer
+}
+
+/// `sql`'s whole answer from `node`: its status and body, on whatever executor polls it.
+async fn whole(node: &Opened, sql: &str) -> (u16, Vec<u8>) {
+    let mut answer = node.ask("POST", "/sql", &[], sql.into()).expect("asked").await.expect("the answer's head comes");
+    let mut body = Vec::new();
+    while let Some(piece) = answer.body.recv().await {
+        body.extend_from_slice(&piece.expect("a piece, not an error"));
+    }
+    (answer.status, body)
+}
+
+/// The CPU time this process has used, every thread's (Linux: `/proc/self/stat`'s utime and stime, in ticks of 10 ms);
+/// `None` where there is no such file.
+fn cpu_seconds() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11); // (after the name: the state, field 3, then on to 14)
+    let (user, system): (u64, u64) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+    Some((user + system) as f64 / 100.0)
 }
 
 /// 5. A query the pool can't see grow (`array_agg` over 60M values in three groups holds them outside the query memory)

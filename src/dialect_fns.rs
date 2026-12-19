@@ -120,8 +120,8 @@ pub const NAMES: &[&str] = &[
     "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname",
     "n_unique", "weighted_avg", "wavg", "xor", "zeroifnull", "dayofweek", "weekday", "array_intersect", "dayofyear",
     "days_in_month", "make_timestamptz", "current_localtime", "get_current_time", "current_localtimestamp",
-    "get_current_timestamp", "transaction_timestamp", "ago", "add", "subtract", "multiply", "fdiv", "fmod",
-    "hive_partition_component", "from_hex", "bin", "encode", "decode", "generate_subscripts",
+    "get_current_timestamp", "transaction_timestamp", "statement_timestamp", "ago", "add", "subtract", "multiply", "fdiv",
+    "fmod", "hive_partition_component", "from_hex", "bin", "encode", "decode", "generate_subscripts",
     "regexp_split_to_table", "map_contains_value", "map_contains_entry", "array_construct", "array_size",
     "object_construct", "isnull", "charindex", "try_convert", "getdate", "sysdatetime", "eomonth", "date_part",
     "datepart", "date_trunc", "datetrunc", "date_diff", "datediff", "date_sub", "datesub", "curdate",
@@ -213,7 +213,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("timezone", 2) => format!("pondra_at_time_zone({}, {})", t[1], t[0]),
         ("current_localtime" | "get_current_time", 0) => "current_time()".into(),
         ("current_localtimestamp", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
-        ("get_current_timestamp" | "transaction_timestamp", 0) => "now()".into(),
+        // (`now()` is the statement's start here, so it is Postgres's statement_timestamp() exactly)
+        ("get_current_timestamp" | "transaction_timestamp" | "statement_timestamp", 0) => "now()".into(),
         ("ago", 1) => format!("(now() - CAST({} AS INTERVAL))", t[0]),
         ("add", 2) => format!("({} + {})", t[0], t[1]),
         ("add", 1) => format!("({})", t[0]),
@@ -1898,6 +1899,7 @@ mod tests {
         // (the moments are microseconds, TIMESTAMP(6), as DuckDB's; a literal NULL part is a NULL of the type DuckDB gives it)
         assert_eq!(said("current_localtimestamp()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
         assert_eq!(said("getdate()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
+        assert_eq!(said("statement_timestamp()").unwrap(), "now()");
         assert_eq!(said("age(d)").unwrap(), "age(CAST(current_date AS TIMESTAMP(6)), d)");
         assert_eq!(said("make_timestamptz(n)").unwrap(), "CAST(to_timestamp_micros(n) AS TIMESTAMP(6) WITH TIME ZONE)");
         assert_eq!(said("aggregate(l, 0, (acc, x) -> acc + x)"), None); // (Spark's: left as written)
