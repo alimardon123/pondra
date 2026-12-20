@@ -712,7 +712,7 @@ impl Backend {
             crate::dialect_stmts::hint_refused(sql).map_err(self.err())?; // (a byte search first, S4)
         }
         // (MySQL's `/*! … */`: the rewrite prints the text back without it, and the front would never see it: 11-07 audit M2)
-        let path = crate::path::current(&self.app.lake); // (once: `point_first` and the catalog's schema ask no more, S2)
+        let path = crate::path::current(&self.app.lake, &self.who().scope); // (once: `point_first` and the catalog's schema ask no more, S2)
         let place = path.is_some() && (looks_up(sql) || crate::pg_catalog::wanted(sql));
         let placed = match place {
             true => std::borrow::Cow::Owned(self.placed(sql.to_string()).await?),
@@ -760,8 +760,9 @@ impl Backend {
     async fn shape_of(&self, sql: &str) -> Arc<crate::pg_types::Shape> {
         let executed = crate::set::executed(sql);
         let Ok(bound) = crate::vars::bound(executed.as_deref().unwrap_or(sql)) else { return Default::default() };
-        let written = match crate::path::current(&self.app.lake) {
-            Some(_) => match crate::path::door(&self.app.lake, &bound, &Default::default()).await {
+        let scope = self.who().scope;
+        let written = match crate::path::current(&self.app.lake, &scope) {
+            Some(_) => match crate::path::door(&self.app.lake, &bound, &Default::default(), &scope).await {
                 Ok(placed) => std::borrow::Cow::Owned(placed),
                 Err(_) => return Default::default(),
             },
@@ -1079,7 +1080,7 @@ impl Backend {
             return refuse("COPY FROM STDIN takes a table, in text or CSV");
         }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
-        let placed = crate::path::table(&self.app.lake, &c.table).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
+        let placed = crate::path::table(&self.app.lake, &c.table, &self.who().scope).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
         crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
         // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
         // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
@@ -1249,7 +1250,7 @@ async fn planned_schema(ctx: &datafusion::prelude::SessionContext, sql: &str) ->
 }
 
 /// psql, JDBC and SQLAlchemy ask for a few Postgres-only things on connect (`pg_said`), as Describe reads them.
-fn pg_dialect(lake: &crate::store::Lake, sql: &str, user: &str) -> String { pg_said(sql, user, || crate::pg_catalog::schema_of(crate::path::current(lake).as_ref())).0.into_owned() }
+fn pg_dialect(lake: &crate::store::Lake, sql: &str, user: &str, scope: &crate::rights::Scope) -> String { pg_said(sql, user, || crate::pg_catalog::schema_of(crate::path::current(lake, scope).as_ref())).0.into_owned() }
 
 /// `sql` as Pondra reads what only Postgres says (what psql, JDBC and SQLAlchemy ask on connect, a driver's catalog query,
 /// a write's `current_user` or `'s'::regclass`: H1): trimmed, Postgres's catalog rewritten where it is read
@@ -2593,7 +2594,7 @@ impl ExtendedQueryHandler for Backend {
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     {
-        let sql = pg_dialect(&self.app.lake, &stmt.statement.sql, "");
+        let sql = pg_dialect(&self.app.lake, &stmt.statement.sql, "", &self.who().scope);
         // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
         let who = match self.signed().await {
             Ok(who) => who,
@@ -2634,7 +2635,7 @@ impl ExtendedQueryHandler for Backend {
             };
             // (a plan's error says where it stood in its Parse's text, the client's, unless another language's read made that
             // text or its values were written into it, as its Execute's does: E1)
-            let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, ""), &sent, &values, &portal.result_column_format, !statement.translated && !written).await?;
+            let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, "", &self.who().scope), &sent, &values, &portal.result_column_format, !statement.translated && !written).await?;
             statement.keep(columns);
             Ok(DescribePortalResponse::new(fields))
         });
@@ -2661,7 +2662,7 @@ impl Backend {
     /// A statement's `param_types`, worked out once (`Prepared`). `described`: for a Describe of the statement, whose answer
     /// the client sends its values by (asyncpg's every statement), and the Binds after it read them so.
     async fn types<'a>(&self, statement: &'a Prepared, described: bool) -> &'a [Type] {
-        statement.found.types.get_or_init(|| async { self.param_types(&pg_dialect(&self.app.lake, &statement.sql, ""), described).await }).await
+        statement.found.types.get_or_init(|| async { self.param_types(&pg_dialect(&self.app.lake, &statement.sql, "", &self.who().scope), described).await }).await
     }
 
     /// The types of `$1`, `$2`… as the query implies them (`WHERE id = $1`: id's type); text when
@@ -2725,8 +2726,9 @@ impl Backend {
     /// without, `routines::expand` still answers `current_schema()` (as `door` does for every door),
     /// and drivers' catalog queries go on as sent.
     async fn placed(&self, sql: String) -> PgWireResult<String> {
-        match crate::path::current(&self.app.lake) {
-            Some(_) => crate::path::door(&self.app.lake, &sql, &Default::default()).await.map_err(self.err()),
+        let scope = self.who().scope;
+        match crate::path::current(&self.app.lake, &scope) {
+            Some(_) => crate::path::door(&self.app.lake, &sql, &Default::default(), &scope).await.map_err(self.err()),
             None => Ok(sql),
         }
     }

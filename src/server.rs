@@ -491,7 +491,7 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
     if !p.producer.is_empty() && p.seq == 0 {
         return Err(E(anyhow::anyhow!(crate::writer::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
     }
-    let name = &crate::writer::place(&app.lake, name).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
+    let name = &crate::writer::place(&app.lake, name, &who.scope).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
     let writer = crate::writer::Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
     let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
     let (batch, left_out) = writer.read_sent(&body, arrow)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
@@ -513,7 +513,7 @@ struct InsertParams {
 async fn insert(State(app): State<App>, Path(name): Path<String>, Query(p): Query<InsertParams>, who: Option<axum::Extension<crate::auth::Principal>>, body: String) -> Result<Json<Value>, E> {
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
     let rows = async {
-        let placed = &crate::writer::place(&app.lake, &name).await?; // (as SQL and `/append` place it: an agent's `t` is its branch's, 12-06 audit L8)
+        let placed = &crate::writer::place(&app.lake, &name, &who.scope).await?; // (as SQL and `/append` place it: an agent's `t` is its branch's, 12-06 audit L8)
         match p.staged {
             Some(1) => crate::writer::insert_staged(&app, placed, &p.job, &body, &who).await.map(Json).map_err(E),
             _ => crate::writer::insert_rows(&app, placed, p.job, body, &who).await.map(Json).map_err(E),

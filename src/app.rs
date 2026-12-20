@@ -346,7 +346,7 @@ impl App {
         if !scope.whole() {
             return Some(Why::Grants);
         }
-        if crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await {
+        if crate::path::current(&self.lake, scope).is_some() && crate::path::reads_current(&self.lake, query).await {
             return Some(Why::CurrentPath);
         }
         None
@@ -997,7 +997,7 @@ impl App {
         // Here, not in `remembers` alone: `remembered` keeps an answer under this, and finds it again only under the same)
         // (None where it may not be kept at all: `pg_catalog::rememberable`)
         if catalog_reads(sql) != (false, false) {
-            crate::pg_catalog::kept_under(&self.lake, sql, &mut h).await?;
+            crate::pg_catalog::kept_under(&self.lake, sql, scope, &mut h).await?;
         }
         Some(h.finish())
     }
@@ -1013,7 +1013,7 @@ impl App {
             || crate::set::any() // (and its settings may change the answer)
             || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || catalog_reads(&t).1)) // (and so may a view it reads: `now()`, files, `pondra.parts`)
             || crate::routines::volatile(&self.lake, query, scope).await // (a Python function may answer differently each time)
-            || (crate::path::current(&self.lake).is_some() && crate::path::reads_current(&self.lake, query).await) // (a view's current_schema() is its reader's: not one answer for every session)
+            || (crate::path::current(&self.lake, scope).is_some() && crate::path::reads_current(&self.lake, query).await) // (a view's current_schema() is its reader's: not one answer for every session)
             || scope.limits().and_then(|l| l.measure_checks()) == Some(crate::users::Checks::Off); // (a role that says MEASURE_CHECKS OFF is told nothing: an answer made for it isn't one for a reader the checks tell, or refuse)
         match volatile {
             true => None,

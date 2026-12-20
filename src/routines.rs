@@ -508,10 +508,10 @@ pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, vi
 pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, Places)> {
     let sql = bind_given(input, params)?;
     let bound = Places::of(&sql, input);
-    let (sql, door) = crate::path::door_placed(lake, &sql, &views.keys().cloned().collect()).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
+    let (sql, door) = crate::path::door_placed(lake, &sql, &views.keys().cloned().collect(), scope).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, views).await?;
     // (a macro's body brings its `current_*` in as its caller's session has them: `door` kept them in its body)
-    let text = crate::path::currents(lake, &front.text);
+    let text = crate::path::currents(lake, &front.text, scope);
     let sent = bound.and(door).and(front.sent).and(Places::of(&text, &front.text));
     Ok((text, sent))
 }
@@ -1069,9 +1069,9 @@ pub(crate) fn expand_front<'a>(lake: &'a Lake, input: &'a str, scope: &'a Scope)
 
 /// `expand_front`'s body, as its box polls it.
 async fn expand_front_body(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
-    let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new()).await?;
+    let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new(), scope).await?;
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
-    let text = crate::path::currents(lake, &front.text); // (a macro's `current_*`: its caller's, as `prepare`)
+    let text = crate::path::currents(lake, &front.text, scope); // (a macro's `current_*`: its caller's, as `prepare`)
     let tree = front.tree.filter(|_| text == front.text);
     let sent = door.and(front.sent).and(Places::of(&text, &front.text)); // (the path's places, then the front's, and no `current_*` written in)
     Ok(crate::front::Expanded { text, tree, sent })
@@ -1089,7 +1089,7 @@ pub async fn expand_stored(lake: &Lake, sql: &str, scope: &Scope) -> Result<Stri
 pub async fn expand_temp_view(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { read_stored(lake, sql, scope).await }
 
 async fn read_stored(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
-    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::stored(lake, scope), &crate::path::currents(lake, sql), &HashMap::new()).await?))
+    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::stored(lake, scope), &crate::path::currents(lake, sql, scope), &HashMap::new()).await?, scope))
 }
 
 /// `SHOW <kind>s [LIKE 'pattern']` for a kind an extension adds (`objects::Kind::shown`: `SHOW CONNECTIONS`): its
@@ -2331,7 +2331,7 @@ mod tests {
                     ("SELECT 1 AS a", "SELECT 1 AS a", Places::Sent),
                 ] {
                     crate::context::scope(async {
-                        let (placed, said) = crate::path::door_placed(&lake, sql, &Default::default()).await?;
+                        let (placed, said) = crate::path::door_placed(&lake, sql, &Default::default(), &scope).await?;
                         assert_eq!((placed.as_str(), said), (want, places), "{sql}");
                         assert!(placed == sql || crate::context::already(&placed).is_some(), "the door's print is kept as its parse: {sql}");
                         Ok::<_, anyhow::Error>(())
@@ -2351,7 +2351,7 @@ mod tests {
                     assert!(spec.query.as_deref().is_some_and(|q| q.contains("SELECT 1 AS x")), "{sql}: {}", front.text);
                 }
                 crate::context::scope(async {
-                    let current = crate::path::currents(&lake, "SELECT current_schema() AS s");
+                    let current = crate::path::currents(&lake, "SELECT current_schema() AS s", &scope);
                     assert_eq!(current, "SELECT 'crm' AS s");
                     assert!(crate::context::already(&current).is_some(), "currents keeps its print's parse too");
                     Ok::<_, anyhow::Error>(())

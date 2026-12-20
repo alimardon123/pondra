@@ -164,7 +164,7 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     // (bound typed, a query runs here only, since the other members are sent its text: so only where it would run here
     // anyway, `spread` "0" or a lake of one node; and where `point_first` looked its key up already, its names placed by
     // the session's search path or no path to place them by)
-    let here = || (how.spread == Some("0") || app.members.nodes().len() < 2) && (how.placed || crate::path::current(&app.lake).is_none());
+    let here = || (how.spread == Some("0") || app.members.nodes().len() < 2) && (how.placed || crate::path::current(&app.lake, &who.scope).is_none());
     if let Some(params) = typed_params(&req, who.files).filter(|p| p.is_empty() || here()) {
         // (boxed: its 30 KB held inline was copied with every key lookup's future, which `point_first` answered)
         if let Some(ran) = Box::pin(one_statement(app, &req.sql, &params, &req.params, &how, &who, takes, as_sent)).await? {
@@ -285,7 +285,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         return Ok(Some(Ran::Script(answer.whole().await?)));
     }
     // (S1: a key lookup in a transaction, ahead of the front; its words tested first, so no other statement makes its future)
-    if may_point_in_txn(app, &sent, how, takes) {
+    if may_point_in_txn(app, &sent, how, takes, &who.scope) {
         if let Some(answer) = point_in_txn(app, &sent, how, who, takes).await? {
             return Ok(Some(Ran::Plain(answer)));
         }
@@ -603,7 +603,7 @@ pub(crate) fn reads_only(sql: &str) -> bool {
 /// its key as a parameter took the script's path (2.9 ms to 5.6 at p50, 16 while writes landed), one sent as a literal
 /// the front's (3.4 ms where `/lookup` took 2.9).
 async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>, placed: bool) -> Result<Option<crate::answer::Answer>> {
-    if !takes.takes_point() || !req.tables.is_empty() || !req.views.is_empty() || crate::txn::open() || (!placed && crate::path::current(&app.lake).is_some()) {
+    if !takes.takes_point() || !req.tables.is_empty() || !req.views.is_empty() || crate::txn::open() || (!placed && crate::path::current(&app.lake, &who.scope).is_some()) {
         return Ok(None);
     }
     let sent = req.sql.trim().trim_end_matches(';');
@@ -633,9 +633,9 @@ fn pointed(app: &App, takes: Takes<'_>, row: RecordBatch, why: &'static str) -> 
 /// Might `sent` be a key lookup in a transaction (`point_in_txn`)? Its words only, before any future is made: a SELECT
 /// (`serve::point` reads no other; `lookup` gates a transaction for any text), no `$name` (the front binds it), a door that
 /// takes a point, a transaction open, its names placed or no path to place them by.
-fn may_point_in_txn(app: &App, sent: &str, how: &How<'_>, takes: Takes<'_>) -> bool {
+fn may_point_in_txn(app: &App, sent: &str, how: &How<'_>, takes: Takes<'_>, scope: &crate::rights::Scope) -> bool {
     let text = sent.trim_start();
-    text.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) && !text.contains('$') && takes.takes_point() && crate::txn::open() && (how.placed || crate::path::current(&app.lake).is_none())
+    text.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) && !text.contains('$') && takes.takes_point() && crate::txn::open() && (how.placed || crate::path::current(&app.lake, scope).is_none())
 }
 
 /// A key lookup in a transaction (phase 0, ADR-036 §6), as `point_first` is one outside: ahead of the front, the classes
