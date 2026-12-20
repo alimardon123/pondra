@@ -3260,10 +3260,12 @@ fn joining<'a>(keys: &'a [(Expr, Expr)], sides: &[Option<(u64, u64)>], built: u6
 
 /// The order to join the inputs in, starting from `first`: each time the input that leaves the
 /// fewest rows. Inputs that share no key with what is built go last — a cross join the query
-/// already asked for, never one this makes up.
+/// already asked for, never one this makes up. Two that leave as many rows go in the order the
+/// query wrote them: the estimates can't tell them apart, so they don't overrule it. Taken the
+/// smaller first, TPC-DS q72 joined all its sales to the ship dates before its demographics cut
+/// them to a fifth (7% slower), once its keys' counts were exact and the two steps tied.
 fn cheapest(sizes: &[Size], keys: &[(Expr, Expr)], sides: &[Option<(u64, u64)>], first: usize) -> Vec<usize> {
     let mut todo: Vec<usize> = (0..sizes.len()).filter(|&i| i != first).collect();
-    todo.sort_by_key(|&i| (sizes[i].rows, i));
     let (mut order, mut built, mut mask) = (vec![first], sizes[first].clone(), 1u64 << first);
     while !todo.is_empty() {
         let mut best: Option<(u64, usize, usize)> = None; // (rows, whether it is joined at all, place in todo)
@@ -3271,7 +3273,7 @@ fn cheapest(sizes: &[Size], keys: &[(Expr, Expr)], sides: &[Option<(u64, u64)>],
             let on = joining(keys, sides, mask, i);
             let rank = (join_rows(&built, &sizes[i], &on), usize::from(on.is_empty()), at);
             if best.is_none_or(|b| (rank.1, rank.0) < (b.1, b.0)) {
-                best = Some(rank);
+                best = Some(rank); // (todo is in the written order: a tie keeps the one written first)
             }
         }
         let (rows, _, at) = best.expect("something is left to join");
