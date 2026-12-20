@@ -2604,3 +2604,164 @@ async fn a_stop_between_an_own_tables_metadata_and_its_pointer_leaves_the_old_sn
         assert_eq!(count(&c, 0, "ice").await, Some(2), "seed {seed}: the INSERT sent again landed once\n{}", c.met());
     }
 }
+
+/// A member that claims the next term leads it beside its old node, in place (ADR-077 part 2): its supervisor never goes
+/// through `Restarting`, a new node of it leads, its old node drains, and a write through the new leader commits.
+#[tokio::test(start_paused = true)]
+async fn a_claimer_leads_beside_its_old_node() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the row"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let before: Vec<std::sync::Arc<crate::node_state::NodeState>> = (1..3).map(|m| c.node(m).expect("member runs")).collect();
+        let old = |m: usize| before[m - 1].clone();
+        c.kill(0);
+        let killed = crate::clock::Instant::now();
+        let mut restarting = [false; 3]; // (per member: its supervisor was `Restarting` at some poll of the window)
+        let m = loop {
+            for m in 1..3 {
+                restarting[m] |= matches!(c.state(m), crate::node::State::Restarting(_));
+            }
+            if let Some(m) = leader_of(&c, 1..3).await {
+                break m;
+            }
+            assert!(killed.elapsed() < Duration::from_secs(60), "seed {seed}: no member led within 60 s of the kill\n{}", c.met());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let other = 3 - m;
+        assert!(!restarting[m], "seed {seed}: member {m}'s supervisor went through Restarting to lead\n{}", c.met());
+        let new = c.node(m).expect("the member that leads runs a node");
+        assert_ne!(new.id, old(m).id, "seed {seed}: member {m} leads on its old node\n{}", c.met());
+        let first = std::cell::Cell::new(None);
+        c.until("the new leader's write commits", Duration::from_secs(60), || async {
+            let ok = c.sql(other, "INSERT INTO t VALUES (2)").await.is_ok(); // (through the follower: it may answer 503 while it follows the new term)
+            if ok {
+                first.set(Some(killed.elapsed()));
+            }
+            ok
+        })
+        .await
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        println!("seed {seed}: the new leader's first commit {:.2} s after the kill", first.get().expect("set once committed").as_secs_f64());
+        for live in [m, other] {
+            c.until(&format!("member {live} counts 2 rows"), Duration::from_secs(30), || async { count(&c, live, "t").await == Some(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+        }
+        assert!(old(m).drain.draining(), "seed {seed}: member {m}'s old node isn't draining after its new node took over\n{}", c.met());
+        // (a node's tasks aren't counted anywhere the test can see, so its old node's end is not checked: the member keeps its new node for 10 s after)
+        for s in 0..10 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(c.node(m).is_some_and(|n| n.id == new.id), "seed {seed}: member {m}'s node changed {s} s after its new leader's first commit\n{}", c.met());
+        }
+    }
+}
+
+/// The first of `members` that says it leads (`role`), or None: what the polls of the handover tests ask each time.
+async fn leader_of(c: &Cluster, members: std::ops::Range<usize>) -> Option<usize> {
+    for m in members {
+        if c.role(m).await.as_deref() == Some("leader") {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// When a claim's start beside its old node fails (`PONDRA_TEST_FAIL_BESIDE`), the claimer restarts in place as a claim did
+/// before, takes its term back, and the cluster has one leader and every write lands once.
+#[tokio::test(start_paused = true)]
+async fn a_failed_lead_beside_falls_back_to_a_restart() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.set_setting("PONDRA_TEST_FAIL_BESIDE", "1");
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears all three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        for i in 0..10 {
+            insert_once(&c, seed, 1, i).await;
+        }
+        c.kill(0);
+        let killed = crate::clock::Instant::now();
+        let mut restarting = [false; 3]; // (per member: its supervisor was `Restarting` at some poll)
+        let m = loop {
+            for m in 1..3 {
+                restarting[m] |= matches!(c.state(m), crate::node::State::Restarting(_));
+            }
+            let mut leaders = Vec::new();
+            for m in 1..3 {
+                if c.role(m).await.as_deref() == Some("leader") {
+                    leaders.push(m);
+                }
+            }
+            if let [m] = leaders[..] {
+                break m;
+            }
+            assert!(killed.elapsed() < Duration::from_secs(60), "seed {seed}: not exactly one of members 1 and 2 led within 60 s of the kill (leaders: {leaders:?})\n{}", c.met());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(restarting[m], "seed {seed}: member {m} never restarted: the fallback didn't run\n{}", c.met());
+        let other = 3 - m;
+        for i in 10..20 {
+            insert_once(&c, seed, other, i).await;
+        }
+        for live in [m, other] {
+            c.until(&format!("member {live} counts 20 rows"), Duration::from_secs(30), || async { count(&c, live, "t").await == Some(20) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+        }
+        let term = c.stats(m).await.and_then(|s| s["term"].as_u64());
+        assert_eq!(term, Some(2), "seed {seed}: member {m} leads term {term:?}, not the term it claimed (2)\n{}", c.met());
+    }
+}
+
+/// One single-row INSERT of `i` through member `m`, sent again only when it answered nothing (`c.ask` errs): an answered
+/// statement is never sent twice, and an answer other than success fails the test.
+async fn insert_once(c: &Cluster, seed: u64, m: usize, i: i64) {
+    let stmt = format!("INSERT INTO t VALUES ({i})");
+    c.until(&format!("row {i} lands"), Duration::from_secs(60), || async {
+        match c.ask(m, "POST", "/sql", stmt.clone().into_bytes()).await {
+            Ok((status, body)) => {
+                assert!((200..300).contains(&status), "seed {seed}: row {i} answered {status}: {}\n{}", String::from_utf8_lossy(&body), c.met());
+                true
+            }
+            Err(_) => false,
+        }
+    })
+    .await
+    .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+}
+
+/// A statement reading on the claimer's old node counts under the new leader: the new lake adopted the old lake's
+/// `Readings`, so the new leader sees the old node's statement as its own, and it ends there as the old one's end.
+#[tokio::test(start_paused = true)]
+async fn a_claimers_old_reading_counts_under_its_new_leader() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        for m in 1..3 {
+            c.until(&format!("member {m} sees the row"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        let began = crate::log::now_ms(); // (the clock `Readings` starts its statements on)
+        let r1 = c.reading(1).unwrap_or_else(|| panic!("seed {seed}: member 1 serves"));
+        let r2 = c.reading(2).unwrap_or_else(|| panic!("seed {seed}: member 2 serves"));
+        c.kill(0);
+        let killed = crate::clock::Instant::now();
+        let m = loop {
+            if let Some(m) = leader_of(&c, 1..3).await {
+                break m;
+            }
+            assert!(killed.elapsed() < Duration::from_secs(90), "seed {seed}: no member led within 90 s of the kill\n{}", c.met());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let oldest = c.oldest_read(m);
+        assert!(oldest.is_some_and(|at| at <= began + 1000), "seed {seed}: member {m} leads and its oldest read is {oldest:?}, not the old node's statement from {began}\n{}", c.met());
+        if m == 1 {
+            drop(r1);
+        } else {
+            drop(r2);
+        }
+        c.until("the old node's statement ends for the new leader", Duration::from_secs(5), || async { c.oldest_read(m).is_none() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+    }
+}
