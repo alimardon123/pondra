@@ -36908,7 +36908,9 @@ def doors():
         c.request("PUT", f"/files/{path}", body.encode())
         assert c.getresponse().status == 200, path
     backups = tempfile.mkdtemp(prefix="pondra-doors-backups-")  # (a backup goes in a place of its own: ADR-070)
+    conns = tempfile.mkdtemp(prefix="pondra-doors-conns-")  # (each door's connection's folder: step 4's every-door line)
     atexit.register(shutil.rmtree, backups, True)
+    atexit.register(shutil.rmtree, conns, True)
     def backed(place):
         return any(f.endswith(".json.zst") for f in os.listdir(os.path.join(place, "_backups")))
     DOORS = ["http", "python", "postgres", "flight", "javascript", "mcp", "cli", "console"]
@@ -36923,6 +36925,7 @@ def doors():
 
     def features(i):
         k = 10 * i + 1  # (each door its own keys)
+        os.makedirs(os.path.join(conns, f"door{i}"), exist_ok=True)  # (its connection's folder: a folder connection reads one that is there)
         return {
             "query": ([f"SELECT count(*) AS n FROM d_items WHERE id <= 100"], lambda r: r[-1] == [[100]]),
             "insert": ([f"INSERT INTO d_log VALUES ('door{i}', {i})"], lambda r: q(f"SELECT n FROM d_log WHERE door = 'door{i}'") == [{"n": i}]),
@@ -36955,6 +36958,11 @@ def doors():
             "SET LOCATION of a lake on disk, 0A000": ([f"ALTER DATABASE \"{lake_db}\" SET LOCATION '{backups}/moved{i}'"], lambda r: r == "0A000"),
             "CREATE PIPELINE, refused by name, 0A000": (["CREATE PIPELINE d_pipe AS BEGIN STEP a AS SELECT 1; END"], lambda r: r == "0A000"),
             "SHOW PIPELINES, refused by name, 0A000": (["SHOW PIPELINES"], lambda r: r == "0A000"),
+            # (redesign step 4's gate: a connection made and used by its name, '@c/…', through every door, as
+            # tests/forms/connections.slt does on every form; each door its own folder)
+            "a connection's files, '@name/…'": ([f"CREATE CONNECTION d_cn{i} TYPE folder WITH (url = '{os.path.join(conns, f'door{i}')}')",
+                                                f"COPY (SELECT {i} AS n) TO '@d_cn{i}/f.parquet'", f"SELECT n FROM '@d_cn{i}/f.parquet'"],
+                                               lambda r: r[-1] == [[i]] and os.path.exists(os.path.join(conns, f"door{i}", "f.parquet"))),
         }
     def rows_of(x):
         return [list(r.values()) if isinstance(r, dict) else list(r) for r in x] if isinstance(x, list) else x
