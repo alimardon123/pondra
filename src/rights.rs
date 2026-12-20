@@ -482,7 +482,7 @@ impl Scope {
     pub fn granted(access: std::sync::Arc<crate::users::Access>) -> Scope { Scope { access: Some(access), asker: None, key: None, writing: None } }
 
     /// The scope a planning session was made for (`query::session_for`): the session carries it to everything planned in it
-    /// (a `SessionConfig` extension), so no planning reads the task's caller. A session made without one sees nothing: it
+    /// (its options' extension `pondra_asked`, `Asked`), so no planning reads the task's caller. A session made without one sees nothing: it
     /// never falls back to whole (M8 piece 3).
     pub fn of_session(config: &datafusion::prelude::SessionConfig) -> Scope { Scope::of_options(config.options()) }
 
