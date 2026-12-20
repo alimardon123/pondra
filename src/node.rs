@@ -1875,6 +1875,19 @@ mod tests {
             // (the Postgres door's own marks for the same text, `pg_types::columns`, name the same)
             let pg = crate::pg_types::typed(&plain[0].schema(), &crate::pg_types::columns(&app.lake, MARKED, scope).await);
             assert_eq!(pg.fields().iter().map(|f| crate::type_names::of_field(f)).collect::<Vec<_>>(), want, "as the Postgres door marks them");
+            // (the door's, kept by its text and asker while the catalog holds (`columns_kept`): traced once, and again once the
+            // catalog moves; in a session with a temporary table, whose names may stand for its own, traced each time)
+            let kept = crate::pg_types::columns_kept(&app.lake, MARKED, scope).await;
+            assert!(std::sync::Arc::ptr_eq(&kept, &crate::pg_types::columns_kept(&app.lake, MARKED, scope).await), "asked again: kept");
+            let named = |shape: &crate::pg_types::Shape| crate::pg_types::typed(&plain[0].schema(), shape).fields().iter().map(|f| crate::type_names::of_field(f)).collect::<Vec<_>>();
+            assert_eq!(named(&kept), want, "kept as traced");
+            in_session(&app, "s1", "CREATE TEMP TABLE tmp (a INT)").await.unwrap();
+            let in_s1 = || crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("s1".into())), crate::pg_types::columns_kept(&app.lake, MARKED, scope));
+            let (a, b) = (in_s1().await, in_s1().await);
+            assert!(!std::sync::Arc::ptr_eq(&a, &b) && !std::sync::Arc::ptr_eq(&a, &kept) && named(&a) == want, "a session with its own tables: traced each time");
+            run("ALTER TABLE held ADD COLUMN extra INT").await.unwrap();
+            let moved = crate::pg_types::columns_kept(&app.lake, MARKED, scope).await;
+            assert!(!std::sync::Arc::ptr_eq(&kept, &moved) && named(&moved) == want, "the catalog moved: traced again");
         })
         .await;
     }
