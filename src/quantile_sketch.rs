@@ -1860,7 +1860,8 @@ mod tests {
         }
     }
 
-    /// The bucket index is a function of the bits alone, and the midpoint is within 0.5% of any value in its bucket.
+    /// A BUCKETS state is read only with its min and max in its lowest and highest held groups, and two states merge
+    /// only when their totals fit in a u64.
     #[test]
     fn the_ends_must_be_in_the_groups_and_a_merge_must_fit() {
         // 1,025 values in 1.0's bucket (index 102,300): min and max 1.0 are read, anything outside that bucket refused
@@ -1911,6 +1912,7 @@ mod tests {
         assert_eq!(q.count(), half, "a refused merge leaves the sketch as it was");
     }
 
+    /// The bucket index is a function of the bits alone, and the midpoint is within 0.5% of any value in its bucket.
     #[test]
     fn the_index_is_bits_alone() {
         assert_eq!(index(1.0), 102_300);
