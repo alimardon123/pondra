@@ -499,7 +499,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
                 return Ok(Some(j!({what: name, "temporary": true, "exists": true}))); // (IF NOT EXISTS)
             }
             ensure!(*replace || !had, "temporary {what} {name} exists (CREATE OR REPLACE TEMP {} replaces it)", what.to_uppercase());
-            let r = crate::routines::temporary(&app.lake, name, (**r).clone()).await?;
+            let r = crate::routines::temporary(&app.lake, name, (**r).clone(), &by.scope).await?;
             with(&s, true, |x| Ok(x.routines.insert(name.clone(), r)))?;
             return Ok(Some(j!({what: name, "temporary": true})));
         }
