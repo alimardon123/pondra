@@ -720,9 +720,10 @@ fn keys_of(b: &RecordBatch, part: &[(String, DataType)]) -> Result<Vec<Key>> {
     (0..b.num_rows()).map(|i| key_at(&cols, i)).collect()
 }
 
-/// The PARTITION BY columns of `b`, cast to their types as keys compare them.
+/// The PARTITION BY columns of `b`, cast to their types as keys compare them, -0.0 as 0.0: one partition, as the query
+/// makes them (`zeros_in::zeroed`).
 fn part_cols(b: &RecordBatch, part: &[(String, DataType)]) -> Result<Vec<ArrayRef>> {
-    part.iter().map(|(c, t)| Ok(cast(b.column_by_name(c).with_context(|| format!("no column {c}"))?, t)?)).collect()
+    part.iter().map(|(c, t)| Ok(crate::zeros_in::zeroed(&cast(b.column_by_name(c).with_context(|| format!("no column {c}"))?, t)?))).collect()
 }
 
 fn key_at(cols: &[ArrayRef], row: usize) -> Result<Key> {
@@ -1145,6 +1146,18 @@ mod tests {
         let mut all = Keys::new(&[])?;
         assert_eq!(all.ids(&batch(vec![Some("x"), None])?)?, [0, 0]);
         assert_eq!(all.find(&vec![ScalarValue::Boolean(Some(true))]), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn the_two_zeros_are_one_partition() -> Result<()> {
+        // (as the query's MATCH_RECOGNIZE makes them, and `=`: a -0.0 row joins the 0.0 rows' partition, in a batch and across batches)
+        let part = vec![("g".to_string(), DataType::Float64)];
+        let batch = |g: Vec<f64>| -> Result<RecordBatch> { Ok(RecordBatch::try_from_iter(vec![("g", Arc::new(datafusion::arrow::array::Float64Array::from(g)) as ArrayRef)])?) };
+        let mut keys = Keys::new(&part)?;
+        assert_eq!(keys.ids(&batch(vec![0.0, -0.0, 5.0])?)?, [0, 0, 1]);
+        assert_eq!(keys.ids(&batch(vec![-0.0])?)?, [0]);
+        assert_eq!(keys_of(&batch(vec![-0.0])?, &part)?, [vec![ScalarValue::Float64(Some(0.0))]]);
         Ok(())
     }
 

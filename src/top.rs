@@ -112,7 +112,8 @@ impl Top {
             true => (None, added),
             false => {
                 let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
-                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(b.column(schema.index_of(c)?).clone())).collect::<Result<Vec<ArrayRef>>>()?)?) };
+                // (-0.0 as 0.0, the one key the view's query makes them: `zeros_in::zeroed`)
+                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(crate::zeros_in::zeroed(b.column(schema.index_of(c)?)))).collect::<Result<Vec<ArrayRef>>>()?)?) };
                 let (k, a) = (at(&kept)?, at(&added)?);
                 let held: HashSet<&[u8]> = (0..kept.num_rows()).map(|i| k.row(i).data()).collect();
                 let old: BooleanArray = (0..added.num_rows()).map(|i| Some(held.contains(a.row(i).data()))).collect();
@@ -130,7 +131,8 @@ impl Top {
     /// Each key's first n rows of `rows`, their rank column (if shown) counted again. Newest first by commit: each key's
     /// first row as `rows` has them (`rows` put them newest first).
     fn first(&self, schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
-        let col = |c: &str| -> Result<ArrayRef> { Ok(rows.column(schema.index_of(c)?).clone()) };
+        // (the key and order columns with -0.0 as 0.0, as the query sorts them (`pondra_zero_key`): the rows taken keep theirs)
+        let col = |c: &str| -> Result<ArrayRef> { Ok(crate::zeros_in::zeroed(rows.column(schema.index_of(c)?))) };
         if self.commit.is_some() {
             let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
             let k = keys.convert_columns(&self.by.iter().map(|c| col(c)).collect::<Result<Vec<_>>>()?)?;
