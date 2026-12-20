@@ -62,7 +62,8 @@ asked to fix before calling `EMIT FINAL` done.
   then on each write adds its partial rows in its own commit.
 - What still needs every row is refused, never recomputed in secret. The next step on the same
   shape is sketches, which add up as moments do: `approx_distinct` as a HyperLogLog
-  (`sketch.rs` has one), and `approx_percentile_cont` as a t-digest. Each is a kind of partial
+  (`sketch.rs` has one), and `approx_percentile_cont` as Pondra's percentile sketch
+  (`quantile_sketch.rs`: exact up to 1,024 values). Each is a kind of partial
   column plus a line in `Parts::of`.
 - Reads do a little more work: one projection, and a filter for `HAVING`, over rows already
   combined per group. A view without a finishing step reads exactly as before.

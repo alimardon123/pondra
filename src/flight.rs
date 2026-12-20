@@ -76,7 +76,8 @@ const UNSIGNED: [&str; 2] = ["/Handshake", "/ListActions"];
 /// A node that drains takes no new call (`drain.rs`), on a connection open before too: each is answered 57P01 (UNAVAILABLE),
 /// as a Postgres statement on an open connection is, so the client asks another node and never reads one whose catalog
 /// no longer moves (ADR-077 part 2: the old node beside a claimer). A call taken before goes on: a stream being read, a
-/// DoPut's rows still coming.
+/// DoPut's rows still coming. A Flight SQL transaction's calls are refused too (the transaction they name is in the body, read
+/// after this): a stop rolls it back within `txn::WORKING` of its last call's end (`txn::finishing`), ADR-079.
 #[derive(Clone)]
 pub(crate) struct Gate {
     app: App,

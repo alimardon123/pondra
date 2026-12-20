@@ -1107,6 +1107,30 @@ pub fn talking(home: &crate::store::Lake, headers: &http::HeaderMap, user: &str)
     crate::txn::talking(temp::named(home, temp::of(home, headers, user).ok().flatten()))
 }
 
+/// Whether a request that came while the node stops may be taken at all (ADR-079, piece B): a `/sql` one naming a session
+/// (`x-pondra-session`) while a transaction of the node's sessions is at work. `server.rs`'s `guard` asks it before the
+/// sign-in, and `stop_takes` after.
+#[cfg(feature = "doors")]
+pub fn stop_may_take(home: &crate::store::Lake, path: &str, headers: &http::HeaderMap) -> bool {
+    path == "/sql"
+        && home.node.drain.stopping()
+        && headers.contains_key("x-pondra-session")
+        && temp::sessions(home).is_some_and(|at| crate::txn::any_at_work(&at))
+}
+
+/// Takes a `/sql` request of a stopping node if its session's transaction is at work (`txn::taken_in_stop`), the session's
+/// talking mark taken first: `/sql` marks its session only inside the handler, after the body is read, and in that gap the
+/// sweep could roll the transaction back, so the statement would autocommit. Both are held until the answer is written
+/// (`server.rs`). None: refused, and the session's transaction is rolled back by `taken_in_stop` when it was not taken.
+#[cfg(feature = "doors")]
+pub fn stop_takes(home: &crate::store::Lake, headers: &http::HeaderMap, user: &str) -> Option<(crate::node_state::Busy, crate::txn::Talking)> {
+    let s = temp::of(home, headers, user).ok().flatten()?;
+    let talking = crate::txn::talking(temp::named(home, Some(s.clone())));
+    let at = temp::sessions(home)?;
+    let busy = crate::txn::taken_in_stop(&home.node.drain, &at, &s)?;
+    Some((busy, talking))
+}
+
 /// What a node says to every request but the cluster's own while it leads but can't reach the bucket
 /// (`members::CUT_OFF_SAYS`, 57P03): it can't commit, and another node leads in a moment. A door that turns requests away
 /// before they run says it (HTTP's `guard`).

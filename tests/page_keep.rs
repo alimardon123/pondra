@@ -1,7 +1,8 @@
 //! A `CREATE TABLE … AS FROM 'f.parquet'` on a page keeps the file's row groups (`keep_load`): the table's files are the file's
-//! own pages, recompressed in our ZSTD, with no Arrow schema, the source's row groups and the rows' system columns, and its
-//! answers are a written table's. A
-//! `WHERE` makes the same copy as a written table (never kept), and DELETE works on a kept table as on a written one.
+//! own pages, recompressed in our ZSTD (a page in wasm, on its one loop, keeps a Snappy page as it is:
+//! `keep_parquet::kept_as_is`), with no Arrow schema, the source's row groups and the rows' system columns, and its answers
+//! are a written table's. A `WHERE` makes the same copy as a written table (never kept), and DELETE works on a kept table as
+//! on a written one.
 //! `cargo test --test page_keep`.
 #![cfg(feature = "server")]
 #![recursion_limit = "256"] // (as the program's: a node's futures are deep)

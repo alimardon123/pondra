@@ -48,7 +48,7 @@ type Registers = [u8; NUM_REGISTERS];
 
 /// How a row feeds a sketch: its value's hash (`approx_distinct`, `hll_accumulate`), or a state merged (`hll_combine`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Adds {
+pub(crate) enum Adds {
     Values,
     States,
 }
@@ -333,14 +333,14 @@ fn add_hashed(regs: &mut Registers, hash: u64) {
 }
 
 /// A row's filter as a NullBuffer: rows the filter keeps (its value true, and not NULL).
-fn filter_to_nulls(f: &BooleanArray) -> NullBuffer {
+pub(crate) fn filter_to_nulls(f: &BooleanArray) -> NullBuffer {
     match f.nulls() {
         None => NullBuffer::new(f.values().clone()),
         Some(n) => NullBuffer::new(f.values() & n.inner()),
     }
 }
 
-fn valid_at(valid: &Option<NullBuffer>, row: usize) -> bool {
+pub(crate) fn valid_at(valid: &Option<NullBuffer>, row: usize) -> bool {
     valid.as_ref().is_none_or(|n| n.is_valid(row))
 }
 
@@ -356,6 +356,7 @@ macro_rules! for_counted {
         }
     };
 }
+pub(crate) use for_counted;
 
 /// Every counted row's hash into one dense group's registers. Its own function, so the registers and the hashes are
 /// known apart (no reload per row): the loop is DataFusion's own.
@@ -389,31 +390,31 @@ fn add_grouped(groups: &mut [GroupHll], group_indices: &[usize], hashes: &[u64],
 
 /// Where a batch's rows go: all to group 0 (an accumulator), or each to its group.
 #[derive(Clone, Copy)]
-enum To<'a> {
+pub(crate) enum To<'a> {
     One,
     Groups(&'a [usize]),
 }
 
 /// A state column, whichever of the three BINARY types it is (DataFusion reads Parquet BINARY as BinaryView).
 #[derive(Clone, Copy)]
-enum Bytes<'a> {
+pub(crate) enum Bytes<'a> {
     Bin(&'a BinaryArray),
     Large(&'a LargeBinaryArray),
     View(&'a BinaryViewArray),
 }
 
 impl<'a> Bytes<'a> {
-    fn of(a: &'a dyn Array) -> Result<Self> {
+    pub(crate) fn of(a: &'a dyn Array, what: &str) -> Result<Self> {
         Ok(match a.data_type() {
             DataType::Binary => Bytes::Bin(a.as_binary::<i32>()),
             DataType::LargeBinary => Bytes::Large(a.as_binary::<i64>()),
             DataType::BinaryView => Bytes::View(a.as_binary_view()),
-            t => return exec_err!("a Pondra distinct-count sketch is BINARY, not {t}"),
+            t => return exec_err!("a Pondra {what} sketch is BINARY, not {t}"),
         })
     }
 
     /// The row's bytes; None for a NULL.
-    fn get(&self, i: usize) -> Option<&'a [u8]> {
+    pub(crate) fn get(&self, i: usize) -> Option<&'a [u8]> {
         match *self {
             Bytes::Bin(a) => a.is_valid(i).then(|| a.value(i)),
             Bytes::Large(a) => a.is_valid(i).then(|| a.value(i)),
@@ -472,7 +473,7 @@ impl Hlls {
                 };
             }
             Adds::States => {
-                let states = Bytes::of(array)?;
+                let states = Bytes::of(array, "distinct-count")?;
                 let groups = &mut self.groups;
                 for_counted!(array.len(), valid.as_ref(), row => {
                     if let Some(state) = states.get(row) {
@@ -492,7 +493,7 @@ impl Hlls {
     /// The states of `values[0]` merged, each into its group; a NULL state is skipped.
     fn merge(&mut self, values: &[ArrayRef], group_indices: &[usize], total: usize) -> Result<()> {
         self.ensure(total);
-        let states = Bytes::of(values[0].as_ref())?;
+        let states = Bytes::of(values[0].as_ref(), "distinct-count")?;
         let mut delta = 0;
         for (row, &g) in group_indices.iter().enumerate() {
             if let Some(state) = states.get(row) {
@@ -682,7 +683,7 @@ impl GroupsAccumulator for Hlls {
                 }
             }
             Adds::States => {
-                let states = Bytes::of(array)?;
+                let states = Bytes::of(array, "distinct-count")?;
                 for row in 0..array.len() {
                     match (valid_at(&valid, row), states.get(row)) {
                         (true, Some(state)) => {
@@ -746,7 +747,7 @@ impl Distinct {
     }
 }
 
-fn doc(description: &'static str, syntax: &'static str) -> Documentation {
+pub(crate) fn doc(description: &'static str, syntax: &'static str) -> Documentation {
     Documentation::builder(
         datafusion::logical_expr::DocSection { include: true, label: "Approximate Functions", description: None },
         description,
@@ -848,7 +849,7 @@ impl ScalarUDFImpl for Estimate {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let arr = args.args[0].to_array(args.number_rows)?;
-        let states = Bytes::of(arr.as_ref())?;
+        let states = Bytes::of(arr.as_ref(), "distinct-count")?;
         let mut out: Vec<Option<u64>> = Vec::with_capacity(arr.len());
         for row in 0..arr.len() {
             out.push(match states.get(row) {
