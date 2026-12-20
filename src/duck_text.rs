@@ -32,7 +32,7 @@ fn bad(message: impl Into<String>) -> DataFusionError { for_datafusion(coded("22
 
 /// The arguments as arrays of the types given (one per argument, each `number_rows` long), and whether every argument was
 /// a Scalar, so that the answer is one row's.
-fn columns(args: &ScalarFunctionArgs, types: &[DataType]) -> Result<(Vec<ArrayRef>, bool)> {
+pub(crate) fn columns(args: &ScalarFunctionArgs, types: &[DataType]) -> Result<(Vec<ArrayRef>, bool)> {
     let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
     let cols = args.args.iter().zip(types).map(|(a, t)| a.cast_to(t, None)?.into_array(args.number_rows)).collect::<Result<Vec<_>>>()?;
     Ok((cols, one_row))
@@ -47,7 +47,7 @@ fn rows<T>(cols: &[ArrayRef], n: usize, mut value: impl FnMut(usize) -> Result<T
 }
 
 /// The column as it is, or one row's answer as a Scalar when every argument was a Scalar.
-fn answer(array: ArrayRef, one_row: bool) -> Result<ColumnarValue> {
+pub(crate) fn answer(array: ArrayRef, one_row: bool) -> Result<ColumnarValue> {
     Ok(match one_row {
         true => ColumnarValue::Scalar(ScalarValue::try_from_array(&array, 0)?),
         false => ColumnarValue::Array(array),

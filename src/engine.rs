@@ -462,6 +462,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::hll::register(&ctx); // approx_distinct, hll_accumulate, hll_combine, hll_estimate: Pondra's own, over the stable hash (before dialect_fns: duck_list_aggs copies the session's approx_distinct)
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
+    ctx.register_udf(crate::pg_regex::substring()); // pondra_substring(x, p): substring(x FROM p), planned in Substrings below
     crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
     crate::dialect_fns::register(&ctx); // safe_divide(a, b): BigQuery's, typed by its arguments
     crate::finish::register(&ctx); // pondra_moments(x): what a view kept for a variance (made before format 7)
@@ -572,8 +573,7 @@ impl ExprPlanner for Substrings {
                 if let Ok(n) = p.trim().parse::<i64>() {
                     return Ok(PlannerResult::Planned(substr().call(vec![x.clone(), lit(n)])));
                 }
-                let found = datafusion::functions::regex::regexp_match().call(vec![x.clone(), pattern.clone()]);
-                return Ok(PlannerResult::Planned(datafusion::functions_nested::extract::array_element_udf().call(vec![found, lit(1i64)])));
+                return Ok(PlannerResult::Planned(crate::pg_regex::substring().call(vec![x.clone(), pattern.clone()])));
             }
         }
         Ok(PlannerResult::Planned(substr().call(args)))

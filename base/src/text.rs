@@ -789,9 +789,6 @@ fn spelled_whole(hay: &str, words: &[&str], whole: impl Fn(usize, usize) -> bool
             true => std::borrow::Cow::Owned(w.to_ascii_lowercase()),
             false => std::borrow::Cow::Borrowed(w),
         };
-        if !lowered.contains(&*lw) {
-            return false;
-        }
         // (a miss steps past the word's first char, so `from` stays on a char boundary: a step of one byte would split `é`)
         let step = lw.chars().next().map_or(1, char::len_utf8);
         let mut from = 0;
