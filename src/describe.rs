@@ -305,7 +305,7 @@ fn rows_sql(rows: &[Row]) -> String {
         format!("({})", cells.join(", "))
     };
     let mut names: Vec<String> = ["\"is\"", "kind", "lake", "schema", "object", "name", "\"type\"", "comment", "definition"].map(String::from).to_vec();
-    names.extend(keys.iter().map(|k| format!("\"{k}\"")));
+    names.extend(keys.iter().map(|k| crate::text::quoted(k)));
     names.extend(["tags", "row_count", "min_value", "max_value", "distinct_count", "fresh"].map(String::from));
     format!("(SELECT * FROM (VALUES {}) AS describe({}))", rows.iter().map(row).collect::<Vec<_>>().join(", "), names.join(", "))
 }

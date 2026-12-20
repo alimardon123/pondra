@@ -136,7 +136,8 @@ pub struct Session {
 /// A node's sessions, a state of its home lake (they were the process's): each one's temporary tables, views and
 /// settings (`Session`), as `with` makes them, and a count of their changes (`changes`). `reap` ends the idle ones.
 pub struct Sessions {
-    all: Mutex<HashMap<String, Session>>,
+    /// (by a fast hash: a statement looks its session up some ten times)
+    all: Mutex<datafusion::common::HashMap<String, Session>>,
     changes: tokio::sync::watch::Sender<u64>,
     /// Its sessions' transactions (`txn::Book`).
     pub(crate) book: Mutex<crate::txn::Book>,
@@ -314,6 +315,15 @@ pub fn holds_secrets() -> bool {
     all.get(&n.name).is_some_and(|x| !x.secrets.is_empty())
 }
 
+/// Does the session hold temporary tables or views? A name in its statements, or in a stored view they read
+/// (`columns_of`), may then stand for one of its own, so what is traced of them is the session's alone
+/// (`pg_types::columns_kept`).
+pub fn holds_relations() -> bool {
+    let Some(n) = here() else { return false };
+    let all = n.at.all.lock().unwrap();
+    all.get(&n.name).is_some_and(|x| !x.tables.is_empty() || !x.views.is_empty())
+}
+
 /// `DISCARD TEMP`: the session's temporary tables, views, functions and secrets go, as Postgres's drops its temporary
 /// schema; its settings and the rest stay (`set::discard`).
 pub fn discard_temporary(session: &str) -> Result<()> {
@@ -344,8 +354,13 @@ pub fn routine_names() -> Vec<String> {
 /// One of the current session's temporary functions that `sql` calls (its name, unqualified, then `(`), if any.
 pub fn called(sql: &str) -> Option<String> {
     let s = current()?;
-    let text = sql.to_lowercase();
-    peek(&s, |x| x.routines.keys().find(|f| calls(&text, &f.to_lowercase())).cloned())
+    peek(&s, |x| {
+        if x.routines.is_empty() {
+            return None; // (nearly every session has none: its text is lower-cased only for one that has)
+        }
+        let text = sql.to_lowercase();
+        x.routines.keys().find(|f| calls(&text, &f.to_lowercase())).cloned()
+    })
 }
 
 /// Does `text` (lower case) call `f`: its name as a word not after a `.` (`s.f` is a schema's), then `(`?

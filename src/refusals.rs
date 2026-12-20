@@ -132,8 +132,9 @@ impl Refusals {
     /// tokenized only where an entry's first word starts it and its other words are in it (a byte scan), so a CREATE
     /// TABLE pays nothing.
     fn refusal(&self, sql: &str, taken: impl Fn(&str) -> usize) -> Option<(&'static Refused, String)> {
-        let first = crate::text::head(sql).to_ascii_uppercase();
-        let spelled = |r: &Refused| r.words[0] == first && r.words[1..].iter().all(|w| *w == "*" || crate::text::contains_ci(sql, w));
+        let head = crate::text::head(sql);
+        let first = head.as_str().as_bytes();
+        let spelled = |r: &Refused| r.words[0].as_bytes().eq_ignore_ascii_case(first) && r.words[1..].iter().all(|w| *w == "*" || crate::text::contains_ci(sql, w));
         let mut entries: Vec<&'static Refused> = self.all.iter().copied().filter(|r| spelled(r)).collect();
         if entries.is_empty() {
             return None;
@@ -251,6 +252,59 @@ mod tests {
             assert_eq!(crate::statements::taken_in(&r, "MAKE PLAN p"), 2);
             assert!(refusal_in(&r, "MAKE PLAN p").is_none(), "taken, registered first: {first}");
             assert!(refusal_in(&r, "SHOW PLANS").is_some(), "the extension's other refusals stay");
+        }
+    }
+
+    /// `Refusals::refusal` as it was before its statement's first word was read inline: the first word upper-cased into a String.
+    fn reference<'a>(s: &'a Refusals, sql: &str, taken: impl Fn(&str) -> usize) -> Option<(&'a Refused, String)> {
+        let first = crate::text::head(sql).to_ascii_uppercase();
+        let spelled = |r: &Refused| r.words[0] == first && r.words[1..].iter().all(|w| *w == "*" || crate::text::contains_ci(sql, w));
+        let mut entries: Vec<&'a Refused> = s.all.iter().copied().filter(|r| spelled(r)).collect();
+        if entries.is_empty() {
+            return None;
+        }
+        let words = Words::of(sql)?;
+        let longest_taken = taken(sql);
+        entries.retain(|r| r.words.len() > longest_taken && words.begins(r.words));
+        entries.sort_by_key(|r| std::cmp::Reverse(r.words.len()));
+        entries.into_iter().find_map(|r| {
+            let said = match r.says {
+                Says::Fixed(s) => Some(s.replace("{}", &r.words.join(" "))),
+                Says::Read(read, _) => read(sql),
+            };
+            said.map(|s| (r, s))
+        })
+    }
+
+    /// The statement's first word read inline answers as the upper-cased String did: each entry of the registry's section, and
+    /// the statements that are none's, in the forms a refusal's words come in (upper, lower and mixed case, past a comment).
+    #[test]
+    fn the_first_word_read_inline_answers_as_the_upper_cased_one_did() {
+        let r = crate::registry::get();
+        let s = r.find::<Refusals>().expect("the refusals section");
+        let taken = |sql: &str| taken_in(r, sql);
+        let long_word = "a".repeat(40);
+        let mut texts: Vec<String> = vec!["".to_string(), "1".to_string(), "_x".to_string(), long_word, "BEGIN".to_string(), "END".to_string()];
+        texts.extend(["UPDATE pgbench_accounts SET abalance = abalance + 5 WHERE aid = 7", "SELECT abalance FROM pgbench_accounts WHERE aid = 7", "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES (1, 1, 7, 5, CURRENT_TIMESTAMP)"].map(str::to_string));
+        for e in s.all() {
+            let base = e.words.iter().map(|w| if *w == "*" { "x" } else { *w }).collect::<Vec<_>>().join(" ");
+            let mixed: String = base.char_indices().map(|(i, c)| if i % 2 == 0 { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() }).collect();
+            for t in [base.clone(), base.to_lowercase(), mixed] {
+                texts.push(format!("/* c */ {t}"));
+                texts.push(t);
+            }
+        }
+        assert!(texts.len() > 20);
+        for sql in &texts {
+            let (new, old) = (s.refusal(sql, taken), reference(s, sql, taken));
+            match (new, old) {
+                (None, None) => {}
+                (Some((a, why)), Some((b, want))) => {
+                    assert!(std::ptr::eq(a, b), "{sql}");
+                    assert_eq!(why, want, "{sql}");
+                }
+                (new, old) => panic!("{sql}: {:?} against {:?}", new.map(|(e, w)| (e.words, w)), old.map(|(e, w)| (e.words, w))),
+            }
         }
     }
 

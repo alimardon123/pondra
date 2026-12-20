@@ -52,6 +52,49 @@ pub trait LakeState: Any + Send + Sync + Sized {
     }
 }
 
+/// What a lake state keeps of the catalog while the catalog's version holds (`Catalog::version`): read again only after a
+/// commit, as every statement asks (the installed extensions, the stored views, the attached lakes). Nothing is kept where
+/// the catalog has no version (a follower that doesn't mirror it): each ask reads.
+/// Only for records no quiet commit writes (`store::quiet`): never a table's entry (`t/`, `sq/`) or its rows.
+pub struct ByVersion<T>(Mutex<Option<(u64, T)>>);
+
+impl<T> Default for ByVersion<T> {
+    fn default() -> Self {
+        ByVersion(Mutex::new(None))
+    }
+}
+
+impl<T: Clone> ByVersion<T> {
+    /// The value kept at `version`, else `read`'s, kept at `version` unless a newer one is kept already.
+    pub async fn get<F: std::future::Future<Output = anyhow::Result<T>>>(&self, version: Option<u64>, read: impl FnOnce() -> F) -> anyhow::Result<T> {
+        let kept = {
+            let g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match (version, g.as_ref()) {
+                (Some(v), Some((at, all))) if *at == v => Some(all.clone()),
+                _ => None,
+            }
+        };
+        if let Some(all) = kept {
+            return Ok(all);
+        }
+        // (the version is read before `read` runs: a commit between the two leaves this one kept under the older version, and the next ask reads again)
+        let all = read().await?;
+        if let Some(v) = version {
+            let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if g.as_ref().is_none_or(|(at, _)| *at <= v) {
+                *g = Some((v, all.clone()));
+            }
+        }
+        Ok(all)
+    }
+
+    /// The value last kept, at whatever version (a clone taken under the lock).
+    pub fn last(&self) -> Option<T> {
+        let g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        g.as_ref().map(|(_, all)| all.clone())
+    }
+}
+
 /// A lake's state as the registry lists it.
 pub struct Entry {
     pub name: &'static str,
@@ -388,6 +431,33 @@ mod tests {
         assert_eq!(line.held(), 0, "not charged as it is made: the lake charges it");
         a.open(&r, &opening);
         assert!(Arc::ptr_eq(&opened, &a.get_in::<Opened>(&r, None).unwrap()) && a.caches().len() == 1, "made once");
+    }
+
+    /// A value is read once at a version and again at a newer one, every time without one, and an older version stored
+    /// after a newer one doesn't replace it.
+    #[test]
+    fn kept_by_version_reads_once_a_version_and_always_without_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let kept = ByVersion::<u64>::default();
+        let reads = AtomicUsize::new(0);
+        let read = |n: u64| {
+            let reads = &reads;
+            move || async move {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok::<u64, anyhow::Error>(n)
+            }
+        };
+        let get = |v: Option<u64>, n: u64| futures::executor::block_on(kept.get(v, read(n)));
+        assert_eq!(get(Some(1), 10).unwrap(), 10);
+        assert_eq!(get(Some(1), 11).unwrap(), 10, "kept at its version");
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "read once at a version");
+        assert_eq!(get(Some(2), 20).unwrap(), 20, "read again at a newer version");
+        assert_eq!(get(Some(1), 30).unwrap(), 30, "an older version is read, not kept over the newer");
+        assert_eq!(kept.last(), Some(20), "the newer value is kept still");
+        assert_eq!(get(None, 40).unwrap(), 40);
+        assert_eq!(get(None, 41).unwrap(), 41, "every time without a version");
+        assert_eq!(reads.load(Ordering::SeqCst), 5, "reads: 1, 2, the older one, and each ask without a version");
+        assert_eq!(kept.last(), Some(20), "without a version nothing is kept");
     }
 
     /// Two states of one type, or of one name, are refused as the registry is built.
