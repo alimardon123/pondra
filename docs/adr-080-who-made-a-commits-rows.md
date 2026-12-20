@@ -60,5 +60,7 @@ again, it takes the column.
 - Delta's commitInfo `userName` (L2).
 - Iceberg's snapshot summary, which waits for the freeze to end.
 - Undo by statement and by lineage, which read `By::statement` later.
-- The cost is to be measured in both orders by L1: pgbench `-N` CPU per transaction, catalog_scale's idle-leader reads and
-  writes, a segment's record bytes at 1k appends a second, and `SELECT count(*) FROM changes(t)` over 1M rows.
+- What a write pays was measured on 12-20: no cost per INSERT transaction that can be told from noise. Instructions per
+  pgbench `-N` transaction under valgrind, piece 2's program against piece 3's, both orders: 2.828 M against 2.816 M
+  (+0.4%), inside a run-to-run spread of 2.3% (`l3-wip/bench/step10/ir-w1-1220.txt`). A feed read's one more column,
+  and a segment's bytes at 1k appends a second, are still to be measured.
