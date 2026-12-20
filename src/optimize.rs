@@ -4208,13 +4208,13 @@ mod tests {
         // (four threads, each sort holding its 10 MB to merge: the pool fits the sort of 400,000 rows, not 200,000 heaps)
         let small = || datafusion::execution::runtime_env::RuntimeEnvBuilder::new().with_memory_limit(64 << 20, 1.0).build_arc().unwrap();
         let four = || SessionConfig::new().with_target_partitions(4);
-        let sql = "SELECT count(*) AS n, sum(v) AS s FROM (SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) AS rn \
+        // (the filter keeps every column of the window's step: one that dropped some would hold a projection the rule leaves alone)
+        let sql = "SELECT * FROM (SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) AS rn \
                    FROM (SELECT x % 200000 AS k, (x * 7) % 1000 AS v FROM generate_series(1, 400000) AS t(x))) WHERE rn <= 1";
         let ctx = crate::engine::session(four(), small());
         assert!(!plan_text(&ctx, sql).await.contains("PartitionedTopKExec"), "sorted by default");
         let rows = ctx.sql(sql).await.unwrap().collect().await.unwrap();
-        let n = rows[0].column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap().value(0);
-        assert_eq!(n, 200_000, "each partition's first row");
+        assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 200_000, "each partition's first row");
         let heaps = crate::engine::session(four(), small());
         heaps.sql("SET datafusion.optimizer.enable_window_topn = true").await.unwrap().collect().await.unwrap();
         assert!(plan_text(&heaps, sql).await.contains("PartitionedTopKExec"));
