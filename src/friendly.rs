@@ -335,12 +335,16 @@ fn wants_methods(sql: &str) -> bool {
     DOT_CALL.captures_iter(sql).any(|c| c.get(1).is_none_or(|w| !SCHEMAS.iter().any(|s| s.eq_ignore_ascii_case(w.as_str()))))
 }
 
-/// Whether `sql` may hold one of `regex_aliases`' aliases: a look before the four. A short text with no quoted name and
-/// no DELETE or UPDATE in front (the fourth look's) is asked `as_name_met_again` first; where that can't rule it out,
-/// the four run as they are.
+/// Whether `sql` may hold one of `regex_aliases`' aliases: a look before the four. A short text with no quoted name is asked
+/// `alias_after_table` first, where a DELETE's or UPDATE's table alias is read alone, and then `as_name_met_again`; where
+/// that can't rule the rest out, the four run as they are.
 fn wants_aliases(sql: &str) -> bool {
-    if sql.len() > SHORT_LOOK || sql.contains('"') || starts_delete_or_update(sql) {
+    if sql.len() > SHORT_LOOK || sql.contains('"') {
         return regex_aliases(sql);
+    }
+    // (a DELETE's or UPDATE's table alias is the one look `as_name_met_again` doesn't cover: read alone, first)
+    if starts_delete_or_update(sql) && alias_after_table(sql) {
+        return true;
     }
     as_name_met_again(sql) && regex_aliases(sql)
 }
@@ -354,9 +358,10 @@ fn regex_aliases(sql: &str) -> bool {
     alias_in_where(sql) || alias_after_table(sql) || alias_later_in_list(sql) || alias_twice(sql)
 }
 
-/// Whether a name given with AS is a word again in `sql`. True for every text `regex_aliases` says yes to, when the text
-/// has no quoted name: each of its looks reads the name after an AS and finds it as a word elsewhere. (Non-ASCII text is
-/// true too: `(?i)` folds `ſ` and the Kelvin sign onto `s` and `k`, so an AS of the regex may be a word of none here.)
+/// Whether a name given with AS is a word again in `sql`. True for every text that `alias_in_where`, `alias_later_in_list` or
+/// `alias_twice` says yes to, when the text has no quoted name: each of those looks reads the name after an AS and finds it
+/// as a word elsewhere. (Non-ASCII text is true too: `(?i)` folds `ſ` and the Kelvin sign onto `s` and `k`, so an AS of
+/// the regex may be a word of none here.)
 fn as_name_met_again(sql: &str) -> bool {
     if !sql.is_ascii() {
         return true;
@@ -5514,6 +5519,12 @@ mod tests {
             ("SELECT x, 1 AS x FROM t", true),
             ("SELECT id AS a FROM u ORDER BY a", false),
             ("UPDATE t AS u SET x = 1", true),
+            ("UPDATE t SET a = 1 WHERE b = 2", false),
+            ("UPDATE t u SET x = 1", true),
+            ("DELETE FROM t d WHERE d.x = 1", true),
+            ("DELETE FROM t WHERE x IN (SELECT y AS z FROM s WHERE z > 0)", false),
+            ("DELETE FROM t WHERE x IN (SELECT y AS z, z + 1 AS w FROM s)", true),
+            ("update pgbench_accounts set abalance = abalance + -5 where aid = 7", false),
             ("select count(*) as n from t where n > 1", true),
             ("SELECT 1 AS \"b c\", 2 AS \"b c\"", true),
         ] {
@@ -5532,7 +5543,7 @@ mod tests {
         for t in &corpus {
             assert!(!regex_aliases(t) || wants_aliases(t), "{t}");
             assert_eq!(wants_aliases(t), regex_aliases(t), "{t}");
-            if t.len() <= SHORT_LOOK && !t.contains('"') && !starts_delete_or_update(t) && !as_name_met_again(t) {
+            if t.len() <= SHORT_LOOK && !t.contains('"') && !alias_after_table(t) && !as_name_met_again(t) {
                 skipped += 1;
             }
         }
