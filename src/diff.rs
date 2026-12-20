@@ -368,7 +368,7 @@ async fn over<H: Host + ?Sized>(host: &H, side: &Side, relation: Option<Relation
 async fn declared<H: Host + ?Sized>(host: &H, side: &Side) -> Result<Option<(Vec<String>, bool)>> {
     let Side::Name(n) = side else { return Ok(None) };
     let Some(parts) = name_parts(n) else { return Ok(None) };
-    let text = |s: &String| Value::SingleQuotedString(s.clone()).to_string();
+    let text = |s: &String| crate::text::plain_lit(s);
     let (lake, schema, object) = match &parts[..] {
         [l, s, o] => (text(l), text(s), text(o)),
         [s, o] => ("current_database()".into(), text(s), text(o)),
@@ -391,14 +391,14 @@ fn name_parts(name: &str) -> Option<Vec<String>> { names(&name.replace('.', ",")
 /// one was meant), naming the first and the side as the call names it: a keyed match pairs one row of a side with one of
 /// the other.
 async fn once_each<H: Host + ?Sized>(host: &H, side: &Side, named: &Side, key: &[String]) -> Result<()> {
-    let k = key.iter().map(|c| ast::Ident::with_quote('"', c).to_string()).collect::<Vec<_>>().join(", ");
+    let k = key.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", ");
     let batches = host.collect(host.ask(&format!("SELECT {k} FROM {} x GROUP BY {k} HAVING count(*) > 1 LIMIT 1", side.from())).await?).await?;
     let Some(b) = batches.iter().find(|b| b.num_rows() > 0) else { return Ok(()) };
     let mut shown = vec![];
     for (i, c) in key.iter().enumerate() {
         let v = ScalarValue::try_from_array(b.column(i), 0)?;
         shown.push(match v.data_type() {
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View if !v.is_null() => format!("{c} = {}", Value::SingleQuotedString(v.to_string())),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View if !v.is_null() => format!("{c} = {}", crate::text::plain_lit(&v.to_string())),
             _ => format!("{c} = {v}"),
         });
     }
@@ -429,12 +429,12 @@ fn alike(a: &Side, of_a: &[(String, DataType)], b: &Side, of_b: &[(String, DataT
 
 /// The answer over `a` and `b` (what a FROM reads), of the columns `cols`, matched as `how` says.
 fn answer(a: &str, b: &str, cols: &[String], how: &Match) -> String {
-    let q = |c: &String| ast::Ident::with_quote('"', c).to_string();
+    let q = |c: &String| crate::text::quoted(c);
     let list = |t: &str| cols.iter().map(|c| format!("{t}{}", q(c))).collect::<Vec<_>>().join(", ");
     let none = "CAST(NULL AS VARCHAR[])";
     // (each named column's name in a one-name list when its two values differ, an empty one when not, all put together)
     let changed = |of: &[&String]| {
-        let each: Vec<String> = of.iter().map(|c| format!("CASE WHEN x.{0} IS DISTINCT FROM y.{0} THEN [{1}] ELSE CAST([] AS VARCHAR[]) END", q(c), Value::SingleQuotedString(c.to_string()))).collect();
+        let each: Vec<String> = of.iter().map(|c| format!("CASE WHEN x.{0} IS DISTINCT FROM y.{0} THEN [{1}] ELSE CAST([] AS VARCHAR[]) END", q(c), crate::text::plain_lit(c))).collect();
         match each.len() {
             1 => each[0].clone(),
             _ => format!("array_concat({})", each.join(", ")),
@@ -563,6 +563,21 @@ mod tests {
             ["delete 2 b 20 NULL", "delete 4 d 40 NULL", "insert 2 B 20 NULL", "insert 5 e 50 NULL", "update_postimage 3 c 31 [n]", "update_postimage NULL z 1 [n]", "update_preimage 3 c 30 [n]", "update_preimage NULL z 0 [n]"]
         );
         assert_eq!(rows(&ctx, &keyed(&["id", "name", "n"])).await.len(), 8);
+    }
+
+    /// Columns whose names hold quotes and backslashes are named and listed as they are (`text::quoted`, `text::plain_lit`).
+    #[tokio::test]
+    async fn names_holding_quotes_are_written_as_they_are() {
+        let ctx = ctx().await;
+        for sql in [
+            r#"CREATE TABLE qa AS SELECT * FROM (VALUES (1, 'x', 1)) AS v(id, "it\'s", "a\""b")"#,
+            r#"CREATE TABLE qb AS SELECT * FROM (VALUES (1, 'y', 2)) AS v(id, "it\'s", "a\""b")"#,
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let cols = ["id", r"it\'s", r#"a\"b"#].map(String::from).to_vec();
+        let sql = format!("SELECT _change_type, _changed FROM ({}) d", answer("qa", "qb", &cols, &Match::Key(vec!["id".into()])));
+        assert_eq!(rows(&ctx, &sql).await, [r#"update_postimage [it\'s, a\"b]"#, r#"update_preimage [it\'s, a\"b]"#]);
     }
 
     #[test]

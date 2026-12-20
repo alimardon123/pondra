@@ -1009,7 +1009,7 @@ impl VisitorMut for Expander<'_> {
             // (RETURNS TABLE: its columns, by place, as their types)
             Some(ret) => {
                 let cols = columns_of(ret)?;
-                let quoted = |c: &str| ast::Ident::with_quote('"', c).to_string();
+                let quoted = crate::text::quoted;
                 let select = cols.iter().map(|(c, t)| format!("CAST({} AS {t}) AS {}", quoted(c), quoted(c))).collect::<Vec<_>>().join(", ");
                 parse_query(&format!("SELECT {select} FROM ({}) AS \"_f\"({})", crate::text::print(&q), cols.iter().map(|(c, _)| quoted(c)).collect::<Vec<_>>().join(", ")))
             }
