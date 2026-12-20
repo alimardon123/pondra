@@ -314,7 +314,6 @@ pub fn may_via(who: &Principal, action: Action, object: Object, via: Via) -> any
 
 /// `may`, for the asker a scope is for (`Scope::asked_by`): what a planning session asks of its own rights, by the same rule
 /// (`may_in`), so a check made from a scope and one made from its principal can't differ. No asker: refused, as no one asks.
-#[allow(dead_code)] // (Piece B: `seq::may_move` asks a scope)
 pub fn may_scoped(scope: &Scope, action: Action, object: Object) -> Result<(), Refusal> {
     let Some(a) = scope.asker.as_deref() else { return Err(Refusal::new("permission denied: no one asks".into())) };
     may_in(&a.name, a.role, scope, action, object, Via::Door)

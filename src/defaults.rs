@@ -66,17 +66,26 @@ fn alone(expr: &str) -> Option<datafusion::logical_expr::Expr> {
 /// lake's own, where `nextval` is the lake's sequence.
 pub struct Node<'a> {
     lake: &'a crate::store::Lake,
+    scope: crate::rights::Scope, // (whom a DEFAULT's `nextval` moves a sequence for: the writer's, `seq::may_move`)
     at: Option<chrono::DateTime<chrono::Utc>>,
     spans: bool,
 }
 
+/// The node's own work's scope (`Principal::node`: whole, asked as an admin's). Kept here once, so `Node::of_node` and the
+/// probe of `count_nulls` make it the same way.
+fn node_scope() -> crate::rights::Scope { crate::auth::Principal::node().scope }
+
 impl<'a> Node<'a> {
-    /// The host of a write on `lake`: `now()` in a DEFAULT is the time its values are worked out.
-    pub fn new(lake: &'a crate::store::Lake) -> Self { Node { lake, at: None, spans: false } }
+    /// The host of a write on `lake` for whom `scope` is: `now()` in a DEFAULT is the time its values are worked out, and a
+    /// DEFAULT's `nextval` moves a sequence for `scope` (`Scope::onto`, `seq::may_move`).
+    pub fn new(lake: &'a crate::store::Lake, scope: &crate::rights::Scope) -> Self { Node { lake, scope: scope.clone(), at: None, spans: false } }
+
+    /// `new`, for the node's own work (what no request asked for): its DEFAULTs move sequences as the node.
+    pub fn of_node(lake: &'a crate::store::Lake) -> Self { Node { lake, scope: node_scope(), at: None, spans: false } }
 
     /// `new`, with `now()` in a DEFAULT `at` (when given): an INSERT … SELECT's query's start, so a left-out column's
     /// `DEFAULT now()` is the `now()` its SELECT gives, as in Postgres, where both are the statement's.
-    pub fn at(lake: &'a crate::store::Lake, at: Option<chrono::DateTime<chrono::Utc>>) -> Self { Node { lake, at, spans: false } }
+    pub fn at(lake: &'a crate::store::Lake, scope: &crate::rights::Scope, at: Option<chrono::DateTime<chrono::Utc>>) -> Self { Node { at, ..Node::new(lake, scope) } }
 
     /// `at`'s, for a bulk write's batches: `rules::Host::spans`.
     pub fn spanning(self) -> Self { Node { spans: true, ..self } }
@@ -97,6 +106,7 @@ impl crate::rules::Host for Node<'_> {
         }
         let ctx = copy();
         if calls {
+            self.scope.onto(&ctx); // (whom its `nextval` moves for: `seq::may_move` reads it from the session's options)
             crate::seq::register(&ctx, self.lake.arc()); // (an identity's `nextval('t_id_seq')`)
         }
         let batches = ctx.sql(&format!("SELECT {expr} AS v FROM range({n})")).await?.collect().await?;
@@ -216,7 +226,7 @@ async fn set_not_null(lake: &Lake, table: &str, column: &str, stored: &str, mut 
 /// NULL holds for the rows its asker may not read too, as a UNIQUE's check reads them: `constraints.rs`).
 async fn count_nulls(lake: &Lake, table: &str, column: &str) -> Result<i64> {
     let sql = format!("SELECT count(*) AS n FROM {} WHERE \"{}\" IS NULL", crate::write::sql_name(table), column.replace('"', "\"\""));
-    let ctx = crate::query::session_for(lake, &sql, "", Some(lake.visible()), &crate::auth::Principal::node().scope).await?;
+    let ctx = crate::query::session_for(lake, &sql, "", Some(lake.visible()), &node_scope()).await?;
     let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
     Ok(found.first().and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>()).map_or(0, |a| a.value(0)))
 }
@@ -245,10 +255,25 @@ mod tests {
         other.key = vec!["code".into()];
         lake.cat.commit(vec![(crate::store::table_key("other"), crate::store::json(&other))], &[]).await?;
         let values = RecordBatch::try_from_iter([("id", std::sync::Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef)])?;
-        let node = Node::new(&lake);
+        let node = Node::of_node(&lake);
         let all_false = |held: datafusion::arrow::array::BooleanArray| held.len() == 3 && (0..held.len()).all(|i| !held.value(i));
         assert!(all_false(node.held("gone", &["id".to_string()], values.clone()).await?), "a parent that isn't there");
         assert!(all_false(node.held("other", &["id".to_string()], values.clone()).await?), "a parent with no such column");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The node's own DEFAULTs move sequences as the node: a whole admin's scope, asked as one (`Node::of_node`), where a
+    /// writer's `Node::new` carries the writer's.
+    #[tokio::test]
+    async fn the_nodes_defaults_are_whole() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-node-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let node = Node::of_node(&lake);
+        assert!(node.scope.whole() && node.scope.writer() && node.scope.asker().is_some(), "the node's own: whole, and as a writer");
+        let read = Node::new(&lake, &crate::auth::Principal::token(crate::auth::Role::Read).scope);
+        assert!(!read.scope.writer(), "a writer's DEFAULT carries the writer's scope, not the node's");
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

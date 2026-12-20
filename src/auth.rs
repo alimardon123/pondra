@@ -1035,4 +1035,13 @@ mod tests {
         }
         assert!(!runs_as_code("/files/a/job.sql"));
     }
+
+    /// `reading` marks its caller (`Principal::reading`, which the scope learns too), and makes no caller of none: nothing a
+    /// door that reads only runs moves a sequence, for whoever asks there (11-09 audit H1).
+    #[tokio::test]
+    async fn reading_marks_its_caller() {
+        let admin = Principal::token(Role::Admin).at("test", None);
+        assert!(WHO.scope(admin.clone(), reading(async { current().is_some_and(|p| p.reads && p.scope.reads_only_door()) })).await, "reading marks its caller and its scope");
+        assert!(reading(async { current().is_none() }).await, "and makes no caller of none");
+    }
 }
