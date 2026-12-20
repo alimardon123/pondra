@@ -429,11 +429,11 @@ mod tests {
         let l = "(VALUES (CAST(0.0 AS DOUBLE)), (CAST(-0.5 AS DOUBLE) * 0.0), (CAST(2.0 AS DOUBLE))) AS l(a)";
         let r = "(VALUES (CAST(-0.5 AS DOUBLE) * 0.0), (CAST(-0.5 AS DOUBLE) * 0.0), (CAST(-0.5 AS DOUBLE) * 0.0)) AS r(a)";
         assert_eq!(rows(&format!("SELECT a FROM {l} INTERSECT ALL SELECT a FROM {r}")).await, ["-0.0", "0.0"]);
-        assert_eq!(rows(&format!("SELECT a FROM {l} EXCEPT ALL SELECT a FROM {r}")).await, ["2"]);
+        assert_eq!(rows(&format!("SELECT a FROM {l} EXCEPT ALL SELECT a FROM {r}")).await, ["2.0"]);
         assert_eq!(rows(&format!("SELECT count(*) FROM (SELECT a FROM {r} EXCEPT ALL SELECT a FROM {l})")).await, ["1"]);
         // (a REAL key too, and a zero in one of two columns)
-        let real = |side: &str| side.replace("DOUBLE", "REAL");
-        assert_eq!(rows(&format!("SELECT count(*) FROM (SELECT a FROM {} INTERSECT ALL SELECT a FROM {})", real(l), real(r))).await, ["2"]);
+        let (lr, rr) = ("(VALUES (CAST(0.0 AS REAL)), (CAST(CAST(-0.5 AS DOUBLE) * 0.0 AS REAL))) AS l(a)", "(VALUES (CAST(CAST(-0.5 AS DOUBLE) * 0.0 AS REAL)), (CAST(CAST(-0.5 AS DOUBLE) * 0.0 AS REAL))) AS r(a)");
+        assert_eq!(rows(&format!("SELECT count(*) FROM (SELECT a FROM {lr} INTERSECT ALL SELECT a FROM {rr})")).await, ["2"]);
         assert_eq!(rows(&format!("SELECT count(*) FROM (SELECT 1 AS k, a FROM {l} INTERSECT ALL SELECT 1, a FROM {r})")).await, ["2"]);
     }
 
