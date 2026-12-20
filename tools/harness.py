@@ -10981,12 +10981,15 @@ def history():
         checks["pondra.lineage: an INSERT … SELECT is an edge from what it read to what it wrote, by its user; a recursive query over it finds where a view's number comes from"] = \
             len(wrote) == 1 and [(r["source_kind"], r["target_kind"], r["how"], r["who"], r["statements"]) for r in got] == [("table", "table", "query", wrote[0]["user"], 1)] \
             and [r["name"] for r in up] == ["copy_t", "t", "top_k"]
-        # pondra.usage (step 12): copy_t written once, read never; top_k never used, a row of zeros
-        used = {r["name"]: r for r in q("SELECT name, kind, reads, readers, top_readers, writes FROM pondra.usage WHERE name IN ('copy_t', 'top_k')")}
-        seen["usage"] = used
-        checks["pondra.usage: a table's statements from the history, by its readers; a view nobody used is a row of zeros"] = \
+        # pondra.usage (step 12): copy_t written once, read never; top_k never used, a row of zeros; each row's `since` the
+        # history's first statement (this lake's first), so a 0 says since when
+        used = {r["name"]: r for r in q("SELECT name, kind, reads, readers, top_readers, writes, since FROM pondra.usage WHERE name IN ('copy_t', 'top_k')")}
+        first = q("SELECT min(at) AS at FROM pondra.history")[0]["at"]
+        seen["usage"] = dict(used=used, first=first)
+        checks["pondra.usage: a table's statements from the history, by its readers; a view nobody used is a row of zeros; since: the history's first statement"] = \
             (used.get("copy_t", {}).get("writes"), used.get("copy_t", {}).get("kind")) == (1, "table") \
-            and {k: used.get("top_k", {}).get(k) for k in ("kind", "reads", "readers", "top_readers", "writes")} == {"kind": "view", "reads": 0, "readers": 0, "top_readers": None, "writes": 0}
+            and {k: used.get("top_k", {}).get(k) for k in ("kind", "reads", "readers", "top_readers", "writes")} == {"kind": "view", "reads": 0, "readers": 0, "top_readers": None, "writes": 0} \
+            and first is not None and {r.get("since") for r in used.values()} == {first}
         # pondra.table_metrics (step 12, Q2): t's versions as its files tell them: six bulk INSERTs, each a file of its own,
         # its rows only rising (nothing deleted), and each column's range in the files then
         tm = q("SELECT version, change, rows, files FROM pondra.table_metrics WHERE table_name = 't' AND column_name IS NULL ORDER BY version")

@@ -2378,6 +2378,9 @@ pub(crate) async fn reading<T>(work: impl std::future::Future<Output = T>) -> (T
 /// `pg_sleep`), into the recorder of the run being made: its answer isn't kept (`App::remembered`).
 pub(crate) fn moving(names: std::collections::BTreeSet<String>) { noted(|r| r.moving.extend(names)) }
 
+/// Is a run's recorder listening (`reading`)? Only then is a plan's moving search worth its walk (`engine::planned_in`).
+pub(crate) fn recording() -> bool { READS.try_with(|_| ()).is_ok() }
+
 /// Notes into the recorder of the run being made (`reading`); nothing outside one.
 fn noted(f: impl FnOnce(&mut Reads)) { let _ = READS.try_with(|r| f(&mut r.lock().unwrap())); }
 
