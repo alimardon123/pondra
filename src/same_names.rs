@@ -1,9 +1,9 @@
 //! DataFusion moves a filter down a plan by each column's NAME: a filter on column `c` of a node is looked up as `c` in its
 //! child, and the first field of that name is the one it reads. A join of two tables that share a column name (`a.c`
 //! and `b.c`) has two `c`s, so a filter on the second went down as a filter on the first, and a query answered wrongly
-//! without a sign (`a_filter_on_the_second_of_two_columns_of_one_name_reads_it`). A semi join sends a filter on a key to
-//! its other side by name too, where the name can sit at a column that isn't the paired key
-//! (`a_semi_join_sends_a_key_filter_only_to_its_paired_key`).
+//! without a sign, or was refused. A semi join sends a filter on a key to its other side by name too, where the name can
+//! sit at a column that isn't the paired key (tests/forms/same_names.slt, on real tables in every form: DataFusion's
+//! in-memory tables plan these queries another way, and answer them right).
 //!
 //! `Unmixed` wraps DataFusion's `FilterPushdown` (either phase). Each node whose output has a column that a by-name
 //! match would find wrongly (`sound`) gets a `Guard` above it, for the pushdown only: a guard passes on just the sound
@@ -24,6 +24,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation};
 use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion::physical_plan::{ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, StatisticsArgs};
 use std::collections::HashSet;
@@ -83,9 +84,12 @@ fn count(s: &Schema, name: &str) -> usize {
 
 /// The indices of `p`'s output columns that every by-name match DataFusion makes for a filter on them finds as meant:
 /// 1. the output holds the name once, so the guard's own match is the identity;
-/// 2. each child holds it at most once, for a pass-through node (a union's children are named at its position: 3);
+/// 2. each child holds it at most once, for a pass-through node;
+/// 3. a union's every child holds it once, at the union's position;
 /// 4. a semi join's key goes to its other side too, where the name may sit only at the paired key (`semi_key`);
-/// 5. an aggregate's group column is the one its group expression names (or its input has no column of the name).
+/// 5. an aggregate's group column is the one its group expression names (or its input has no column of the name), and
+///    its results never move down;
+/// 6. a projection matches in its own output only (1), then puts its own expressions, which read their input by index.
 fn sound(p: &Arc<dyn ExecutionPlan>) -> HashSet<usize> {
     let schema = p.schema();
     let children: Vec<_> = p.children().into_iter().map(|c| c.schema()).collect();
@@ -96,13 +100,16 @@ fn sound(p: &Arc<dyn ExecutionPlan>) -> HashSet<usize> {
                 return false;
             }
             if p.is::<UnionExec>() || p.is::<InterleaveExec>() {
-                return children.iter().all(|c| c.fields().get(i).is_some_and(|f| f.name() == name));
+                return children.iter().all(|c| c.fields().get(i).is_some_and(|f| f.name() == name) && count(c, name) == 1);
             }
             if let Some(a) = p.downcast_ref::<AggregateExec>() {
-                let Some((expr, _)) = a.group_expr().expr().get(i) else { return false };
+                let Some((expr, _)) = a.group_expr().expr().get(i) else { return true }; // (a result: DataFusion's aggregate keeps a filter on it)
                 let input = a.input().schema();
                 let names_it = expr.downcast_ref::<Column>().is_some_and(|c| c.name() == name && input.index_of(name).ok() == Some(c.index()));
                 return names_it || count(&input, name) == 0;
+            }
+            if p.is::<ProjectionExec>() {
+                return true;
             }
             if let Some(j) = p.downcast_ref::<HashJoinExec>() {
                 if let Some((left, paired)) = semi_key(j, i) {
@@ -214,13 +221,15 @@ mod tests {
     use datafusion::physical_plan::joins::PartitionMode;
     use datafusion::physical_expr::expressions::{col, lit};
     use datafusion::common::NullEquality;
+    use datafusion::functions_aggregate::count::count_udaf;
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
     use datafusion::prelude::{SessionConfig, SessionContext};
 
     /// Pondra's rules, or with DataFusion's own `FilterPushdown` in their place (`plain`), as DataFusion has them: its
     /// rules are named as they are, so the two are told apart by the name alone.
-    fn session(plain: bool, dynamic: bool) -> SessionContext {
-        let mut config = crate::optimize::config(SessionConfig::new().with_target_partitions(4));
-        config.options_mut().optimizer.enable_dynamic_filter_pushdown = dynamic;
+    fn session(plain: bool) -> SessionContext {
+        let config = crate::optimize::config(SessionConfig::new().with_target_partitions(4));
         let rules = crate::optimize::physical_rules()
             .into_iter()
             .map(|r| match (plain, r.name().to_string().as_str()) {
@@ -239,14 +248,12 @@ mod tests {
         SessionContext::new_with_state(state)
     }
 
-    /// The first repro's `a` and `b` (a and b share `c`), and `s`, `p`, `q` of the second's.
+    /// same_names.slt's `a` and `b` (they share `c`), and its `s`.
     async fn tables(ctx: &SessionContext) {
         for sql in [
             "CREATE TABLE a AS SELECT i % 50 AS k, 5000 + i AS c, i AS v FROM generate_series(1, 2000) AS g(i)",
             "CREATE TABLE b AS SELECT i AS k, i * 10 AS c, i % 7 AS w FROM generate_series(1, 100) AS g(i)",
             "CREATE TABLE s AS SELECT i AS k FROM generate_series(1, 10) AS g(i)",
-            "CREATE TABLE p AS SELECT i AS k, i + 1000 AS v FROM generate_series(1, 2000) AS g(i)",
-            "CREATE TABLE q AS SELECT i + 1000 AS k, i AS v FROM generate_series(1, 2000) AS g(i)",
         ] {
             ctx.sql(sql).await.unwrap().collect().await.unwrap();
         }
@@ -264,39 +271,12 @@ mod tests {
         INTERSECT (SELECT a.v AS e, CASE WHEN b.c < 1000 THEN 1 ELSE 2 END AS f FROM a LEFT JOIN b ON a.k = b.k \
         WHERE a.c > 5001 OR b.w = 3 OR (a.v < 10 AND a.k > 3 AND b.w < 2 AND a.c < 5050))";
 
-    /// A join on a column of one name held twice (`a.c`, `b.c`): the filter on the second `c` reached the first, and the
-    /// answer was 0 (DuckDB's, and Pondra's with the dynamic filters off, 38). Pondra's rules answer 38. NOTE: DataFusion's
-    /// plain rules did NOT reproduce the wrong answer with these in-memory tables, so this test does not yet prove it
-    /// catches the bug; its plan-shape check was dropped for the same reason.
-    #[tokio::test]
-    async fn a_filter_on_the_second_of_two_columns_of_one_name_reads_it() {
-        let sql = format!("SELECT count(*) n FROM ({FIRST}) x");
-        let (pondra, off) = (session(false, true), session(false, false));
-        for ctx in [&pondra, &off] {
-            tables(ctx).await;
-        }
-        assert_eq!(run(&pondra, &sql).await.1, 38);
-        assert_eq!(run(&off, &sql).await.1, 38);
-    }
-
-    /// A semi join's key filter goes to the other side by name, which holds the name at a column that isn't the paired
-    /// key, so a join on that key lost every row. Pondra's rules answer 10. NOTE: DataFusion's plain rules did NOT
-    /// reproduce the wrong answer with these in-memory tables (no table size tried did), so this test does not yet
-    /// prove it catches the bug.
-    #[tokio::test]
-    async fn a_semi_join_sends_a_key_filter_only_to_its_paired_key() {
-        let sql = "SELECT count(*) n FROM s JOIN (SELECT k, v FROM p INTERSECT SELECT v, k FROM q) x ON s.k = x.k";
-        let pondra = session(false, true);
-        tables(&pondra).await;
-        assert_eq!(run(&pondra, sql).await.1, 10);
-    }
-
-    /// A misled plan whose join filter reads only sound columns: the first query joined on `e` (a name held once
-    /// everywhere), so the guards let the filter through, and the plan is the one DataFusion's rules make.
+    /// A misled plan whose join filter reads only sound columns: same_names.slt's first query joined on `e` (a name held
+    /// once everywhere), so the guards let the filter through, and the plan is the one DataFusion's rules make.
     #[tokio::test]
     async fn a_guard_lets_through_what_it_can_match() {
         let sql = format!("SELECT count(*) n FROM ({FIRST}) x JOIN s ON x.e = s.k");
-        let (plain, pondra) = (session(true, true), session(false, true));
+        let (plain, pondra) = (session(true), session(false));
         for ctx in [&plain, &pondra] {
             tables(ctx).await;
         }
@@ -307,16 +287,21 @@ mod tests {
         assert_eq!(n, plain_n);
     }
 
-    /// `sound` on small built plans: a projection's output keeps only the names its input holds once; a semi join's key
-    /// goes to the other side only where that side names it at the paired key; a plan that repeats no name is sound.
+    /// `sound` on small built plans: a filter's projected output keeps only the names its input holds once, and a
+    /// projection's keeps each name it holds once; a semi join's key goes to the other side only where that side names it
+    /// at the paired key; an aggregate's result is sound, and so is its group column that names its own; a union's column
+    /// only where every child holds the name once, there; a plan that repeats no name is sound.
     #[test]
     fn sound_leaves_out_what_a_name_would_mistake() -> Result<()> {
         let field = |n: &str| Field::new(n, DataType::Int64, true);
         let wide = Arc::new(Schema::new(vec![field("k"), field("c"), field("v"), field("c"), field("w")]));
-        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(wide));
-        let projected = FilterExecBuilder::new(lit(true), input).apply_projection(Some(vec![2, 3]))?.build()?;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(wide.clone()));
+        let projected = FilterExecBuilder::new(lit(true), input.clone()).apply_projection(Some(vec![2, 3]))?.build()?;
         let projected: Arc<dyn ExecutionPlan> = Arc::new(projected);
         assert_eq!(sound(&projected), HashSet::from([0]), "v is held once; c is held twice in the input");
+        let picked = ProjectionExec::try_new([(col("v", &wide)?, "v".to_string()), (Arc::new(Column::new("c", 3)) as Arc<dyn PhysicalExpr>, "c".to_string())], input.clone())?;
+        let picked: Arc<dyn ExecutionPlan> = Arc::new(picked);
+        assert_eq!(sound(&picked), HashSet::from([0, 1]), "a projection puts its own expressions, which read b's c by its index");
 
         let two = Arc::new(Schema::new(vec![field("k"), field("v")]));
         let (left, right): (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) = (Arc::new(EmptyExec::new(two.clone())), Arc::new(EmptyExec::new(two.clone())));
@@ -325,8 +310,18 @@ mod tests {
         let semi: Arc<dyn ExecutionPlan> = Arc::new(semi);
         assert_eq!(sound(&semi), HashSet::from([1]), "k is the key the right side names at 0, not at its paired 1");
 
-        let plain: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(two));
-        assert_eq!(sound(&plain), HashSet::from([0, 1]), "a plan that repeats no name");
+        let empty = |s: &Arc<Schema>| Arc::new(EmptyExec::new(s.clone())) as Arc<dyn ExecutionPlan>;
+        let count = AggregateExprBuilder::new(count_udaf(), vec![col("v", &two)?]).schema(two.clone()).alias("n").build()?;
+        let grouped = AggregateExec::try_new(AggregateMode::Single, PhysicalGroupBy::new_single(vec![(col("k", &two)?, "k".to_string())]), vec![Arc::new(count)], vec![None], empty(&two), two.clone())?;
+        let grouped: Arc<dyn ExecutionPlan> = Arc::new(grouped);
+        assert_eq!(sound(&grouped), HashSet::from([0, 1]), "k names its own input column; n is a result, kept above");
+        let swapped = Arc::new(Schema::new(vec![field("v"), field("k")]));
+        let union = UnionExec::try_new(vec![empty(&two), empty(&swapped)])?;
+        assert_eq!(sound(&union), HashSet::from([0, 1]), "a new union renames each child to its names (a projection, which reads by index)");
+        let kept = union.with_new_children_and_same_properties(vec![empty(&two), empty(&swapped)])?;
+        assert_eq!(sound(&kept), HashSet::new(), "a union given its children as they are: the second names k at 1");
+
+        assert_eq!(sound(&empty(&two)), HashSet::from([0, 1]), "a plan that repeats no name");
         Ok(())
     }
 
