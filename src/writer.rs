@@ -290,7 +290,10 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
         None => crate::write::write_files(&app.lake, &ctx, name, &query, &job, stamp).await?,
     };
     match files {
-        Some(f) => app.record_files(f).await,
+        Some(mut f) => {
+            f.by = Some(who.author()); // (the rows are the caller's: `Principal::author`, W1)
+            app.record_files(f).await
+        }
         None => Ok(serde_json::json!({"duplicate": true})),
     }
 }

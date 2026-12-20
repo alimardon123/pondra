@@ -1157,6 +1157,7 @@ impl Backend {
         // Each chunk is written by the caller as it is now: signed in again once who may do what changed (`signed`: one
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
+        let author = who.author(); // (who made these rows, for a transaction's COPY: `txn::copied`, W1)
         let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
         let rules = writer.rules().clone();
         let table = rules.schema.clone(); // (SQL's names: ADR-022)
@@ -1201,7 +1202,7 @@ impl Backend {
                 Some(id) => {
                     let shaped = writer.shape(crate::rules::Rows::Named(b, left_out)).await.map_err(|r| err(r.into()))?;
                     let rows = shaped.rows().num_rows() as u64;
-                    let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &p.copy.table, shaped, writer.rules(), id, &mut p.kept_bytes));
+                    let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &p.copy.table, shaped, writer.rules(), id, &mut p.kept_bytes, &author));
                     crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
                     rows
                 }

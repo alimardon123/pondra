@@ -765,7 +765,7 @@ mod format {
         assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
         alone(&new).await?;
         alone(&old).await?;
-        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (OBJECT_IDS, 5), "the lake made here moves on, the other stays");
+        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (AUTHORS, 5), "the lake made here moves on, the other stays");
         for (lake, d) in [(new, here), (old, before)] {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(d);

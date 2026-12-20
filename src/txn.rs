@@ -320,6 +320,7 @@ struct Txn {
     idle: Idle,             // how long it may sit idle, as its session had it when its last statement ended (`Idle`)
     busy: usize,            // statements in progress (`Busy`): a statement that waits for a lock keeps it alive
     next: i64,              // the next new row's temporary id (-1, -2, …)
+    by: Option<crate::log::By>, // who made its rows: its first write's that went through (`first_author`), sent with its COMMIT (`Commit::by`, W1)
 }
 
 /// A savepoint: the transaction's kept writes and reads as they were when it was taken. ROLLBACK TO puts them back; the
@@ -682,6 +683,9 @@ fn at<R>(s: &str, f: impl FnOnce(&mut Txn) -> R) -> Option<R> {
 /// `at` for the current session.
 fn with_txn<R>(f: impl FnOnce(&mut Txn) -> R) -> Option<R> { at(&crate::temp::current()?, f) }
 
+/// The open transaction's author, if it has none yet: its first write's that went through (W1), which its COMMIT names (`Commit::by`).
+fn first_author(by: impl FnOnce() -> crate::log::By) { with_txn(|t| { t.by.get_or_insert_with(by); }); }
+
 /// The idle limit that ended session `s`'s transaction, if the idle timeout ended it, with no transaction word since.
 fn ended(s: &str) -> Option<Idle> { crate::temp::here().and_then(|n| ended_in(&n.at, s)) }
 
@@ -809,7 +813,7 @@ fn copy_room(kept: usize) -> Result<()> {
 /// memory, so the COPY's (`kept`: its bytes so far) may hold a quarter of the node's memory for queries; past it the COPY is
 /// refused (53200), naming what streams instead. Into a keyed table (step 10, T7) each row replaces its key's, as the COPY
 /// outside a transaction writes it (`keep_load`), and a key the chunk gives twice keeps its last row.
-pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_for: &Arc<crate::rules::Table>, id: &str, kept: &mut usize) -> Result<()> {
+pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_for: &Arc<crate::rules::Table>, id: &str, kept: &mut usize, by: &crate::log::By) -> Result<()> {
     *kept += rows.rows().get_array_memory_size();
     copy_room(*kept)?;
     let key = stored_table(lake, table).await?.logical_ref().key.clone();
@@ -821,7 +825,9 @@ pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_f
         let (rows, texts) = last_of_each(&rows, key_texts(&rows, &key)?)?;
         keep_load(table, &key, rows, texts, made_for, id)?;
     }
-    kept_found(table, id, found) // (its checks' counts and rows left out, with its rows)
+    kept_found(table, id, found)?; // (its checks' counts and rows left out, with its rows)
+    first_author(|| by.clone());
+    Ok(())
 }
 
 /// A keyed COPY's chunk `rows` (each key once: `last_of_each`) kept in transaction `id` (`copied`). Nothing is read: each row
@@ -1880,7 +1886,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let txn = Txn {
         id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: false, leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), idle, busy: 0, next: -1,
+        used: Instant::now(), idle, busy: 0, next: -1, by: None,
     };
     book.txns.insert(s.to_string(), txn);
     if idle.after < idle_limit() {
@@ -2842,7 +2848,20 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
     Ok(j!({"rows": rows, "updated": 0, "deleted": 0, "inserted": rows})) // (`tally`'s shape)
 }
 
-pub async fn statement(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
+/// One statement in a transaction: `Some` when it ran there. Its first write that goes through names the transaction's author
+/// (`first_author`); a failed one names none.
+pub fn statement<'a>(app: &'a crate::app::App, stmt: &'a Stmt, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Option<Value>>> {
+    Box::pin(async move {
+        let out = statement_body(app, stmt, files, by).await?;
+        if out.is_some() {
+            first_author(|| by.author());
+        }
+        Ok(out)
+    })
+}
+
+/// `statement`'s body, as its box polls it.
+async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
     let scope = &by.scope;
     // (every write comes here, whatever its text: a comment or a `WITH` in front of it doesn't get it past READ ONLY)
     // (the snapshot and the id are read together: a statement that outlives its transaction is refused at `keep`, ADR-067 §1)
@@ -3545,14 +3564,19 @@ pub struct Commit {
     /// With `rows`: `loads` as they are.
     #[serde(skip)]
     pub load_rows: BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>,
+    /// Who made its rows (`Txn::by`, W1): put on each of its rows' parts (`write_changes_in`). Sent by a follower only once the
+    /// lake is at `format::AUTHORS` (`write::to_leader`): a leader from step 10 until then refuses a field it doesn't know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<crate::log::By>,
 }
 
 /// The fields of a `Commit` a leader before step 10 reads (`Commit::kept`).
 const READ_BEFORE: [&str; 6] = ["id", "job", "reads", "tables", "placed", "named"];
 
-/// The fields a leader from before them drops unread at no cost but a check it skips, as it did then (`met`): a commit
-/// carrying one still goes by the route such a leader takes (`Commit::kept`).
-const SKIPPED_BEFORE: [&str; 1] = ["met"];
+/// The fields a leader from before them drops unread at no cost but a check it skips, as it did then (`met`), or the author
+/// of its rows (`by`: a leader before step 10 names none, as every commit before W1): a commit carrying one still goes by the
+/// route such a leader takes (`Commit::kept`), so a commit whose only new field is `by` keeps the plain `/cluster/txn` route.
+const SKIPPED_BEFORE: [&str; 2] = ["met", "by"];
 
 impl Commit {
     /// It writes rows alone, no table's definition (none made, dropped, altered or renamed) and no own table's pointer (I9t: its
@@ -3612,6 +3636,7 @@ impl Commit {
             loads: BTreeMap::new(),
             load_rows: BTreeMap::new(),
             found: BTreeMap::new(),
+            by: self.by.clone(),
         };
         for i in (0..self.tables.len()).rev() {
             let Some(from) = hidden.get(&self.tables[i].0) else { continue };
@@ -3760,10 +3785,13 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     let found = t.tables.iter().filter(|(_, c)| !c.found.is_empty()).map(|(n, c)| (n.clone(), c.found.clone())).collect();
     let met = t.tables.iter().filter_map(|(n, c)| Some((n.clone(), c.made_for.met()?))).collect();
     let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found };
+    let mut c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone() };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
-        None => crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await,
+        None => {
+            c.by = crate::write::to_leader(&app.lake, c.by.take()).await; // (a leader from before AUTHORS refuses the author: none then)
+            crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await
+        }
     };
     if sent.is_err() {
         release_txn(&t);
@@ -4184,14 +4212,14 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             true => (false, new.into_iter().chain(free).collect()),
             false => (true, new),
         };
-        let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, false, made_for.as_ref())).await?;
+        let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, false, made_for.as_ref(), c.by.as_ref())).await?;
         // (its statements' checks' counts and rows left out, with its rows: on its own append, or on one of no rows that moves its
         // producer as its rows' would, when the checks left every row out)
         let mut also = vec![];
         for f in c.found.get(name).into_iter().flatten() {
             also.extend(crate::views::table_checked(&stored, name, &producer, &f.expected()?)?);
         }
-        crate::change::carry(&mut p, name, &stored, &producer, also)?;
+        crate::change::carry(&mut p, name, &stored, &producer, also, c.by.as_ref())?;
         pending.extend(p);
     }
     pending.extend(own_marks); // (the own tables' marks, I9t: above)
@@ -4597,6 +4625,22 @@ mod tests {
         Ok(())
     }
 
+    /// A commit whose only new field is who made its rows (W1) keeps the route a leader from before takes, and reads back with
+    /// its author: `by` is one of the fields `SKIPPED_BEFORE` lets such a leader drop unread.
+    #[test]
+    fn a_commit_naming_its_rows_author_keeps_the_plain_route() -> Result<()> {
+        let by: Commit = serde_json::from_str(r#"{"id": "a", "tables": [["t", "", ""]], "by": {"user": "ann", "door": "pg"}}"#)?;
+        assert!(!Commit::kept(&serde_json::to_value(&by)?), "its only new field is skipped by a leader before step 10");
+        let want = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };
+        let req = crate::write::Request::Txn(by);
+        assert_eq!((req.http()?.0, req.inbox()?.0), ("/cluster/txn".to_string(), "txn".to_string()));
+        let (kind, body) = req.inbox()?;
+        let crate::write::Request::Txn(back) = crate::write::Request::from_inbox(&kind, body.into())? else { panic!("a commit") };
+        assert_eq!(back.by, Some(want.clone()), "the inbox keeps it");
+        assert_eq!(Commit::sent(&serde_json::to_vec(&back)?)?.by, Some(want), "`Commit::sent` reads it back equal");
+        Ok(())
+    }
+
     /// A leader refuses a commit carrying a field it doesn't know, at its top or in a part, by either route, rather than drop the
     /// field unread and commit the rest (12-14 audit H1: an own table's `own`, dropped by a leader from before it).
     #[test]
@@ -4869,7 +4913,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None,
         };
         assert_eq!((any_at_work(&a), works(&a, "ann~t")), (false, false), "no transaction");
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
@@ -4894,7 +4938,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None,
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -4921,7 +4965,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None,
         };
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert!(held(&a, "ann~t") && !held(&b, "ann~t"), "in a's book alone");
@@ -4969,7 +5013,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });
