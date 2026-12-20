@@ -7994,6 +7994,7 @@ mod tests {
     /// `pondra.usage` (step 12) counts each table's and view's statements in the history: reads by how many users, the last,
     /// the top readers, writes and the last; one nobody used has a row of 0s. A failed statement counts for nothing. A user
     /// granted SELECT on `t` and `copy_t` sees those two, counted from her own statements, as `pondra.history` shows her.
+    /// `since` is the oldest statement the counts read (the history's first, to each asker hers), null with history off.
     #[tokio::test]
     async fn usage_counts_each_objects_statements_from_the_history() {
         use crate::users::{Access, Grant, On};
@@ -8035,31 +8036,41 @@ mod tests {
                 Arc::new(StringArray::from(vec!["write", "write", "write", "write", "write", "read", "ddl"])),
             ]).unwrap();
             let history: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![history]]).unwrap());
-            let ask = |scope: crate::rights::Scope| {
+            let ask_with = |scope: crate::rights::Scope, kept: bool| {
                 let (lake, history) = (lake.clone(), history.clone());
                 async move {
                     let ctx = datafusion::prelude::SessionContext::new();
-                    let seen = crate::history::visible(&ctx, history, &scope).ok();
+                    let seen = crate::history::visible(&ctx, history, &scope).ok().filter(|_| kept);
                     ctx.register_table("usage", Box::pin(crate::usage::table(&lake, &ctx, seen, &scope)).await.unwrap()).unwrap();
                     rows_of(&ctx.sql("SELECT * FROM usage ORDER BY name").await.unwrap().collect().await.unwrap())
                 }
             };
+            let ask = |scope: crate::rights::Scope| ask_with(scope, true);
             assert_eq!(ask(node.scope.clone()).await, [
-                "copy_t | table | 0 | 0 | - | - | 3 | 1970-01-01T00:00:03Z",
-                "t | table | 4 | 2 | 1970-01-01T00:00:06Z | ann (3), carl (1) | 1 | 1970-01-01T00:00:04Z",
-                "u | table | 0 | 0 | - | - | 0 | -",
-                "v | view | 1 | 1 | 1970-01-01T00:00:03Z | bob (1) | 0 | -",
-            ], "everything, to the node: u is unused");
+                "copy_t | table | 0 | 0 | - | - | 3 | 1970-01-01T00:00:03Z | 1970-01-01T00:00:01Z",
+                "t | table | 4 | 2 | 1970-01-01T00:00:06Z | ann (3), carl (1) | 1 | 1970-01-01T00:00:04Z | 1970-01-01T00:00:01Z",
+                "u | table | 0 | 0 | - | - | 0 | - | 1970-01-01T00:00:01Z",
+                "v | view | 1 | 1 | 1970-01-01T00:00:03Z | bob (1) | 0 | - | 1970-01-01T00:00:01Z",
+            ], "everything, to the node: u is unused since the history's first statement");
             let grants = Arc::new(Access::granted(vec![
                 Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None },
                 Grant { privilege: "select".into(), on: On::Table("copy_t".into()), columns: vec![], rows: None },
             ]));
             let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
             assert_eq!(ask(ann.scope).await, [
-                "copy_t | table | 0 | 0 | - | - | 2 | 1970-01-01T00:00:02Z",
-                "t | table | 3 | 1 | 1970-01-01T00:00:04Z | ann (3) | 1 | 1970-01-01T00:00:04Z",
+                "copy_t | table | 0 | 0 | - | - | 2 | 1970-01-01T00:00:02Z | 1970-01-01T00:00:01Z",
+                "t | table | 3 | 1 | 1970-01-01T00:00:04Z | ann (3) | 1 | 1970-01-01T00:00:04Z | 1970-01-01T00:00:01Z",
             ], "what she may read, from her own statements");
-            assert_eq!(ask(crate::rights::Scope::everything()).await.len(), 4, "a scope that names no one: every object, no statement");
+            let nobody = ask(crate::rights::Scope::everything()).await;
+            assert_eq!(nobody.len(), 4, "a scope that names no one: every object, no statement");
+            assert!(nobody.iter().all(|r| r.ends_with("| 0 | - | -")), "no statement of its own: no since: {nobody:?}");
+            // (history off: no counts, and no since, so nothing reads as never used)
+            assert_eq!(ask_with(node.scope.clone(), false).await, [
+                "copy_t | table | 0 | 0 | - | - | 0 | - | -",
+                "t | table | 0 | 0 | - | - | 0 | - | -",
+                "u | table | 0 | 0 | - | - | 0 | - | -",
+                "v | view | 0 | 0 | - | - | 0 | - | -",
+            ], "history off");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
