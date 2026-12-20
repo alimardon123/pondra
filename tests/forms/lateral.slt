@@ -72,3 +72,30 @@ SELECT lt.id, g.v, g.o FROM lt, generate_series(lt.n, lt.n + 1) WITH ORDINALITY 
 2 2 2
 3 3 1
 3 4 2
+
+# (a subquery over a set function of the outer row's column, beside an outer join: the outer WHERE's terms are carried,
+# so the division runs over the rows the WHERE keeps, as Postgres evaluates it, on the preserved side and the padded one)
+query II rowsort
+SELECT lt.id, (SELECT count(*) FROM generate_series(1, 6 / (lt.n - 1)) AS k) FROM lt LEFT JOIN lt AS u ON u.id = lt.id + 10 WHERE lt.n <> 1
+----
+1 6
+3 3
+
+query II rowsort
+SELECT u.id, (SELECT count(*) FROM generate_series(1, 6 / (lt.n - 1)) AS k) FROM lt AS u LEFT JOIN lt ON lt.id = u.id WHERE lt.n <> 1
+----
+1 6
+3 3
+
+# (a carried list is matched by its text, which tells a list of one string holding a comma from a list of two strings,
+# and a NULL element from the string 'NULL')
+statement ok
+CREATE TABLE ll AS SELECT * FROM (VALUES (1, 1, make_array('a, b')), (2, 1, make_array('a', 'b')), (3, 1, make_array(NULL, 'x')), (4, 1, make_array('NULL', 'x'))) AS v(id, n, xs)
+
+query IIT rowsort
+SELECT ll.id, (SELECT count(*) FROM generate_series(1, ll.n) AS k WHERE ll.xs IS NOT NULL), (SELECT string_agg(replace(coalesce(ll.xs[1], '-'), ' ', '_'), '|') FROM generate_series(1, ll.n) AS k) FROM ll
+----
+1 1 a,_b
+2 1 a
+3 1 -
+4 1 NULL
