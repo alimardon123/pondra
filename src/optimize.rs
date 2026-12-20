@@ -2465,13 +2465,14 @@ impl PhysicalOptimizerRule for HavingBuilds {
 }
 
 /// Does `p` give only the rows a HAVING's semi join let through (`having`), joined to no more than
-/// one row each (DataFusion's estimate of a join no bigger than that side's)?
+/// one row each (DataFusion's estimate of a join no bigger than that side's, as far as `over` lets
+/// an estimate be off)?
 fn few(p: &Arc<dyn ExecutionPlan>) -> bool {
     if let Some(j) = p.downcast_ref::<HashJoinExec>() {
         return match j.join_type() {
             JoinType::LeftSemi => having(j.right()) || few(j.left()),
             JoinType::RightSemi => having(j.left()) || few(j.right()),
-            JoinType::Inner => [j.left(), j.right()].into_iter().any(|side| few(side) && matches!((rows(p), rows(side)), (Some(out), Some(rows)) if out <= rows)),
+            JoinType::Inner => [j.left(), j.right()].into_iter().any(|side| few(side) && matches!((rows(p), rows(side)), (Some(out), Some(rows)) if out as f64 <= rows as f64 * over())),
             _ => false,
         };
     }
@@ -2480,6 +2481,14 @@ fn few(p: &Arc<dyn ExecutionPlan>) -> bool {
         [c] if passes => few(c),
         _ => false,
     }
+}
+
+/// How much bigger than a side DataFusion's estimate of a join may be and still say one row each: the estimate divides by
+/// a key's distinct count, and a column's sketch can count three standard errors under (`sketch::error`), a fifth, which
+/// lifts the estimate by a quarter. TPC-H q18's 150,000 customers counted 137,550: its orders' join looked 9% bigger than
+/// its orders, so its lineitem build was hashed apart rather than shared, 12-17% slower (#1900's sketch, 12-20).
+fn over() -> f64 {
+    1.0 / (1.0 - 3.0 * crate::sketch::error())
 }
 
 /// Does `p` hold a join (a cross product's too) or an unnest, whose rows its inputs' don't bound: its estimate may then be any
@@ -3625,6 +3634,15 @@ mod tests {
             assert_eq!(got.1.len(), 2_000, "{n} customers: each sale with its customer");
             assert_eq!(got, was, "{n} customers: the answer without the rule");
         }
+    }
+
+    /// A join's estimate within what a sketch's count can be off by is still one row each: q18's orders joined to its
+    /// customers, 1,635,733 rows of 1,500,000 when 150,000 keys counted 137,550; one that doubles a side is not.
+    #[test]
+    fn a_join_estimated_a_little_over_its_side_is_still_one_row_each() {
+        assert!((1.2..1.25).contains(&over()), "{}", over());
+        assert!(1_635_733.0 <= 1_500_000.0 * over());
+        assert!(3_000_000.0 > 1_500_000.0 * over());
     }
 
     /// A side with a join, a cross product or an unnest under it has no bound its inputs give (`unbounded`), so it never
