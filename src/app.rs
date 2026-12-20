@@ -225,7 +225,7 @@ fn catalog_reads(query: &str) -> (bool, bool) { crate::pg_catalog::reads(query) 
 
 /// The words that make an answer move, as `moves` finds them: the clock, random values, the session's user, sequences, the
 /// catalog's views that change without a commit. A word that is one of a longer name's end (`mynow()`) isn't one.
-const MOVING: &[&str] = &["now()", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
+const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transaction_timestamp(", "clock_timestamp(", "timeofday(", "get_current_timestamp(", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
 
 /// Does `text` name a word that makes its answer move (`MOVING`), an `AT (OFFSET => …)` (a moment that moves: n seconds before
 /// now) or a file's `ext:` name? A word counts only where a word starts (`pondra_uuid(x)` reads its argument, `uuid()` makes one),
@@ -1102,7 +1102,7 @@ mod tests {
     /// table's name, `uuid(` after a space but not in `pondra_uuid(`.
     #[test]
     fn moves_finds_each_word_where_a_word_starts() {
-        for sql in ["select now()", "SELECT NOW()", "select x from pondra.history", "select * from t at (offset => -5)", r#"select * from "ext:abc""#] {
+        for sql in ["select now()", "SELECT NOW()", "select pg_sleep(1)", "select statement_timestamp()", "select x from pondra.history", "select * from t at (offset => -5)", r#"select * from "ext:abc""#] {
             assert!(moves(sql), "{sql}");
         }
         for sql in ["select 1", "select mynow() from t", "select x_uuid(1)", "select pondra_uuid(x)"] {

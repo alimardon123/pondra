@@ -136,9 +136,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    prints it through `text::print`, never through sqlparser's `Display` alone, which writes a string's value as it holds
    it (`'O''Neil'` as `'O'Neil'`: 12-15, 12-18 and 12-19 audit Highs). One rule per string kind (`own`): a kind that
    sqlparser's generic dialect reads back as itself is kept, with its quotes doubled; any other is written as a plain
-   `'…'`; a quoted relation part keeps its quote. The print reads back in the generic dialect, which takes no backslash
-   escapes: a session that parses in a dialect that does (MySQL, BigQuery) and plans the printed text again reads a
-   value ending in `\` otherwise, at worst an error or another value, never a second statement (rollups print nothing
-   for such a session). Quoted names go the same way (`own_ident`): in expressions, select and table aliases, CTE
+   `'…'`; a quoted relation part keeps its quote. The print reads back in the generic dialect only. A session may plan in
+   another dialect, which can read a printed value otherwise and then read what follows it as SQL (12-20 audit H1): a
+   `\` where it reads backslash escapes (MySQL, BigQuery, Snowflake, ClickHouse, Redshift), a leading `'` where `'''`
+   opens a string (BigQuery). So such a value is refused (0A000) wherever a value is written into a text
+   (`routines::into_text`: `bind_as`, `written_in`; bound typed in the plan it is safe), and Pondra's own printed text is
+   planned in the generic dialect whatever the session's (a write's queries and an INSERT's rows: `query::for_printed`);
+   rollups print nothing for such a session, and `row_filter` and `once.rs` plan in their own dialect. Quoted names go the same way (`own_ident`): in expressions, select and table aliases, CTE
    names, and a CTE or a name printed alone (`print_cte`, `print_name`); `print`'s doc lists the names it doesn't
-   reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`
+   reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`

@@ -2968,7 +2968,7 @@ where
     if crate::cursors::columns(&crate::cursors::Cmd::Fetch { name: cursor.clone(), rows: None }).is_err() {
         return; // (a DECLARE that failed: no cursor of that name)
     }
-    let fetch = format!("FETCH ALL FROM \"{cursor}\"");
+    let fetch = format!("FETCH ALL FROM {}", crate::text::quoted(&cursor)); // (its name's quotes doubled, as `text::quoted` does)
     let statement = Arc::new(StoredStatement::new(cursor.clone(), Prepared::new(fetch), vec![])); // (pgwire's struct is non-exhaustive: its constructor)
     client.portal_store().put_portal(Arc::new(Portal::new_cursor(cursor, statement)));
 }

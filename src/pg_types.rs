@@ -137,6 +137,9 @@ pub async fn columns_kept(lake: &Lake, sql: &str, scope: &crate::rights::Scope) 
         }
     }
     let shape = Arc::new(columns(lake, sql, scope).await);
+    if shape.is_empty() {
+        return shape; // (no columns, a write's or a DDL's: nothing to keep, and each text would take a slot: 12-20 audit L10)
+    }
     let bytes = 64 + key.len() + shape.bytes();
     let left = shapes.0.lock().unwrap().put(key, (now, shape.clone()), bytes);
     drop(left); // (after the lock)
@@ -161,6 +164,9 @@ fn traced_at(lake: &Lake) -> Option<u64> {
 }
 
 impl Shape {
+    /// No column types and no names: a shape with nothing to keep.
+    fn is_empty(&self) -> bool { self.types.is_empty() && self.names.as_ref().is_none_or(|n| n.is_empty()) }
+
     /// About what it holds, as `Shapes` charges it.
     fn bytes(&self) -> usize {
         let named = |i: &pg_names::Item| 32 + match i { pg_names::Item::Named(n) => n.len(), pg_names::Item::Spread => 0 };
