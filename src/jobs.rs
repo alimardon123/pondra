@@ -318,7 +318,9 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                     if go {
                         (x.own.dirty, x.own.last, x.own.began, x.own.from) = (false, Some(now), Some(now), *app.lake.hwm.borrow());
                         if std::mem::replace(&mut x.own.bare, bare) && bare {
-                            x.failed.note(k.name, None); // (its last turn saw nothing either: one that found nothing, no run)
+                            // (its last turn saw nothing either, and passed: one that found nothing, no run; the times set
+                            // above are a look's, `last` putting the next look off by `quiet`)
+                            x.failed.note(k.name, None);
                             x.own.after = None;
                             return false;
                         }
@@ -347,6 +349,7 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                             x.own.left = a.lake.cat.version();
                             x.own.dirty |= failed || *a.lake.hwm.borrow() != x.own.from;
                         }
+                        x.own.bare &= !failed; // (a failed run saw something: the next bare turn runs it again, after its backoff)
                         x.failed.note(k.name, out.err().map(|e| format!("{e:#}")));
                         x.own.after = (x.failed.failures > 0).then(|| crate::clock::now() + x.failed.backoff());
                     });
