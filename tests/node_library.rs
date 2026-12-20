@@ -183,7 +183,8 @@ fn run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 1. A follower in this process takes over in place when its leader, another process, is killed.
+/// 1. A follower in this process takes over in place when its leader, another process, is killed: it leads beside
+/// its old node (ADR-077 part 2).
 fn takes_over(at: &At, dir: &Path) {
     let lake = dir.join("one").display().to_string();
     let (leader_addr, node_addr) = (free_addr(), free_addr());
@@ -198,33 +199,32 @@ fn takes_over(at: &At, dir: &Path) {
     assert_eq!(at.count_within(&node_url, "t", 30), Some(3), "the node in this process reads the leader's three rows");
 
     // The leader is killed without a word to the lake. The node sees its leader is gone (at once: the
-    // leader's process ended on this machine, invariant 370), claims the next term and restarts in
-    // place: its state says Restarting. Its port stays bound, so a read sent during the restart waits in the
-    // socket's backlog and is answered by the next start (ADR-077), or times out; the reads are short, so the
-    // state is still looked at through the restart. A read before the restart may still come from the node's own
-    // view of the lake, so reads are asked until one is answered after the restart.
+    // leader's process ended on this machine, invariant 370), claims the next term and leads it beside the node
+    // that claimed it (ADR-077 part 2): a new node starts on the same ports, and the old one answers what it runs,
+    // then halts. Its state never says Restarting. A read meanwhile is answered by one node or the other, or waits in
+    // the socket's backlog between them; reads are asked until one is answered after the node says it leads.
     leader.kill();
     let mut seen = BTreeSet::new(); // (the reads' answers)
     let mut states = BTreeSet::new(); // (the node's states, from the kill on)
-    let mut restarted = false;
+    let mut led = false;
     let mut read = None;
     let since = std::time::Instant::now();
     while read.is_none() && since.elapsed() < Duration::from_secs(60) {
-        let state = node.state();
-        restarted |= matches!(state, State::Restarting(_));
-        states.insert(state_name(&state));
+        states.insert(state_name(&node.state()));
         let r = at.send_within(&node_url, &count_sql("t"), Duration::from_millis(200));
         seen.insert(r.label());
-        if restarted {
+        if led {
             read = r.count();
         }
+        led |= at.stats(&node_url)["role"] == "leader";
         std::thread::sleep(Duration::from_millis(250));
     }
     eprintln!("reads from the kill on: {seen:?}; the node's states: {states:?}");
-    assert!(restarted, "the node restarted in place when its leader died: its state said Restarting");
+    assert!(led, "the node leads within 60 s of its leader's death (states {states:?}, reads {seen:?})");
+    assert!(states.iter().all(|s| ["Running", "Starting"].contains(s)), "the node took over beside its old node, never Restarting: {states:?}");
     assert!(
-        seen.iter().all(|s| ["200", "no connection", "no answer", "503 57P03"].contains(&s.as_str())),
-        "only what a node restarting in place answers: {seen:?}"
+        seen.iter().all(|s| ["200", "no connection", "no answer", "503 57P03", "503 57P01"].contains(&s.as_str())),
+        "only what a node taking over in place answers: {seen:?}"
     );
     assert_eq!(read.expect("reads answer again within 60 s of the leader's death"), 3, "a read after the takeover sees the three rows");
 
@@ -253,8 +253,8 @@ fn takes_over(at: &At, dir: &Path) {
     }
     assert_eq!(at.count_within(&node_url, "t", 10), Some(4), "the write landed once: four rows");
 
-    // The node was restarted in place by its supervisor, so it is Running again, and it leads: `/stats`
-    // says `role` (the `leader` address is left out for a signed-out caller).
+    // The node took over in place, so it is Running, and it leads: `/stats` says `role` (the `leader` address
+    // is left out for a signed-out caller).
     assert_eq!(state_within(&node, 10, |s| *s == State::Running), State::Running, "the node runs after taking over");
     let stats = at.stats(&node_url);
     assert_eq!(stats["role"], "leader", "the node leads after taking over: {stats}");

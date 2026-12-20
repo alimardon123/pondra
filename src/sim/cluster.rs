@@ -347,6 +347,18 @@ impl Cluster {
         let pg = lock(&self.members[m].running).as_ref()?.pg.clone()?;
         Some(pg.lake().state::<crate::readings::Readings>().ok()?.begin())
     }
+
+    /// Member `m`'s supervisor's state now: `Restarting` while it halts to start again, which a claim that leads beside its
+    /// old node never goes through (the test checks it at each poll of the window).
+    pub fn state(&self, m: usize) -> State { lock(&self.members[m].state).clone() }
+
+    /// The oldest start of a statement reading member `m`'s lake now, as the lake's `Readings` says it (the lake its doors
+    /// hold, as `reading` gets it). A node that took over a lake sees the statements its old node runs there as its own, so
+    /// this shows them across a handover. None while the member doesn't serve, or nothing reads.
+    pub fn oldest_read(&self, m: usize) -> Option<u64> {
+        let pg = lock(&self.members[m].running).as_ref()?.pg.clone()?;
+        pg.lake().state::<crate::readings::Readings>().ok()?.oldest()
+    }
 }
 
 impl Drop for Cluster {
