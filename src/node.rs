@@ -15936,6 +15936,111 @@ mod tests {
         .await
     }
 
+    /// A row of Iceberg's single-value JSON (an expected/scan.json row of the reference tables) or of an answer's JSON
+    /// (`arrow_json`, by column name), as one form to compare: by field id, a long and a time as text of their value (a
+    /// time as its instant's microseconds), a double as its value, a map as its pairs.
+    fn iceberg_value(v: &serde_json::Value, t: &serde_json::Value, ours: bool) -> serde_json::Value {
+        use serde_json::{json, Value};
+        if v.is_null() {
+            return Value::Null;
+        }
+        let micros = |s: &str, zoned: bool| {
+            let a = datafusion::arrow::array::StringArray::from(vec![s]);
+            let to = datafusion::arrow::datatypes::DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, zoned.then(|| "UTC".into()));
+            let c = datafusion::arrow::compute::cast(&a, &to).unwrap();
+            json!(datafusion::arrow::array::AsArray::as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>(&c).value(0).to_string())
+        };
+        match t {
+            Value::String(p) => match p.as_str() {
+                "long" | "int" => json!(v.as_i64().map_or_else(|| v.as_str().unwrap().to_string(), |n| n.to_string())),
+                "double" | "float" => json!(v.as_f64().unwrap()),
+                "timestamp" => micros(v.as_str().unwrap(), false),
+                "timestamptz" => micros(v.as_str().unwrap(), true),
+                _ => v.clone(),
+            },
+            Value::Object(o) => match o["type"].as_str().unwrap() {
+                "struct" => {
+                    let fields = o["fields"].as_array().unwrap();
+                    Value::Object(fields.iter().filter_map(|f| {
+                        let key = if ours { f["name"].as_str().unwrap().to_string() } else { f["id"].to_string() };
+                        Some((f["id"].to_string(), iceberg_value(v.get(&key)?, &f["type"], ours)))
+                    }).collect())
+                }
+                "list" => json!(v.as_array().unwrap().iter().map(|e| iceberg_value(e, &o["element"], ours)).collect::<Vec<_>>()),
+                "map" => {
+                    let pairs: Vec<(Value, Value)> = match ours {
+                        true => v.as_object().unwrap().iter().map(|(k, x)| (json!(k), x.clone())).collect(), // (`arrow_json`: a map as an object)
+                        false => v["keys"].as_array().unwrap().iter().cloned().zip(v["values"].as_array().unwrap().iter().cloned()).collect(),
+                    };
+                    let mut pairs: Vec<Value> = pairs.iter().map(|(k, x)| json!([iceberg_value(k, &o["key"], ours), iceberg_value(x, &o["value"], ours)])).collect();
+                    pairs.sort_by_key(|p| p.to_string());
+                    json!(pairs)
+                }
+                other => panic!("an Iceberg type {other}"),
+            },
+            _ => v.clone(),
+        }
+    }
+
+    /// apache/iceberg-verification's reference tables (`tests/fixtures/iceberg-verification/`, pinned at its commit
+    /// 1ef6b84; Iceberg Java wrote them under /tmp/iceberg-verification, its files named `file:/…`), read where they are now
+    /// (`allow_moved_paths`): each snapshot's rows, by field id, are its expected/scan.json's. A v3 table's default for older
+    /// rows is refused by name, its one snapshot; the row-lineage table's own columns are compared (its `_row_id` and
+    /// `_last_updated_sequence_number` aren't read yet).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_iceberg_reference_tables_read_as_their_expected_rows() {
+        use serde_json::Value;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/iceberg-verification/reference-tables");
+            let json = |p: String| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
+            let index = json(format!("{root}/index.json"));
+            let (mut read, mut refused) = (0, vec![]);
+            for t in index["tables"].as_array().unwrap() {
+                let name = t["name"].as_str().unwrap();
+                let meta = json(format!("{root}/{}", t["metadata"].as_str().unwrap()));
+                let schema = meta["schemas"].as_array().unwrap().iter().find(|s| s["schema-id"] == meta["current-schema-id"]).unwrap();
+                let fields = schema["fields"].as_array().unwrap();
+                for snap in json(format!("{root}/{name}/expected/scan.json"))["snapshots"].as_array().unwrap() {
+                    let id = &snap["snapshot-id"];
+                    let sql = format!("SELECT * FROM iceberg_scan('{root}/{name}', allow_moved_paths => true, snapshot_from_id => {id})");
+                    let req = crate::routines::Request { sql, ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let ran = crate::ext::scope(true, async { crate::statement::whole(crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await }).await;
+                    let batches = match ran {
+                        Err(e) if name == "v3/initial-default-parquet-data" => {
+                            assert!(crate::ext::said(&e).contains("has a default for older rows (a v3 feature not read yet)"), "{name}: {e:#}");
+                            refused.push(name);
+                            continue;
+                        }
+                        r => r.unwrap_or_else(|e| panic!("{name} @{id}: {e:#}")).rows,
+                    };
+                    let mut w = datafusion::arrow::json::WriterBuilder::new().with_explicit_nulls(true).build::<_, datafusion::arrow::json::writer::JsonArray>(vec![]);
+                    w.write_batches(&batches.iter().collect::<Vec<_>>()).unwrap();
+                    w.finish().unwrap();
+                    let ours: Vec<Value> = serde_json::from_slice(&w.into_inner()).unwrap_or_default();
+                    let row = |r: &Value, ours: bool| -> String {
+                        let by_id: serde_json::Map<String, Value> = fields.iter().map(|f| {
+                            let key = if ours { f["name"].as_str().unwrap().to_string() } else { f["id"].to_string() };
+                            (f["id"].to_string(), iceberg_value(r.get(&key).unwrap_or(&Value::Null), &f["type"], ours))
+                        }).collect();
+                        Value::Object(by_id).to_string()
+                    };
+                    let mut got: Vec<String> = ours.iter().map(|r| row(r, true)).collect();
+                    let mut want: Vec<String> = snap["rows"].as_array().unwrap().iter().map(|r| row(r, false)).collect();
+                    (got.sort(), want.sort());
+                    assert_eq!(got, want, "{name} @{id}");
+                    read += 1;
+                }
+            }
+            assert_eq!((read, refused), (13, vec!["v3/initial-default-parquet-data"]), "14 snapshots of 7 tables: 13 read, one refused by name");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A folder read of an own table answers its commits, not a metadata file a lost move left numbered above them: the hint names
     /// the current one, and `read_iceberg::metadata` reads the hint's file before it picks the highest-numbered one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
