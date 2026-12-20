@@ -27,7 +27,7 @@ use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::{InterleaveExec, UnionExec};
 use datafusion::physical_plan::{ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, StatisticsArgs};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// DataFusion's `FilterPushdown` (`Pre` or `Post`), with the nodes that a by-name match would mislead put under a
@@ -77,9 +77,18 @@ fn misled(p: &Arc<dyn ExecutionPlan>) -> bool {
     sound(p).len() < p.schema().fields().len()
 }
 
-/// The fields of `s` named `name`.
-fn count(s: &Schema, name: &str) -> usize {
-    s.fields().iter().filter(|f| f.name() == name).count()
+/// How many fields of `s` hold each name, so a plan's every column is judged in one pass over each schema.
+fn names(s: &Schema) -> HashMap<&str, usize> {
+    let mut held = HashMap::with_capacity(s.fields().len());
+    for f in s.fields() {
+        *held.entry(f.name().as_str()).or_default() += 1;
+    }
+    held
+}
+
+/// The fields of a schema (as `names` counts them) that hold `name`.
+fn count(held: &HashMap<&str, usize>, name: &str) -> usize {
+    held.get(name).copied().unwrap_or(0)
 }
 
 /// The indices of `p`'s output columns that every by-name match DataFusion makes for a filter on them finds as meant:
@@ -93,33 +102,33 @@ fn count(s: &Schema, name: &str) -> usize {
 fn sound(p: &Arc<dyn ExecutionPlan>) -> HashSet<usize> {
     let schema = p.schema();
     let children: Vec<_> = p.children().into_iter().map(|c| c.schema()).collect();
+    let (held, below) = (names(&schema), children.iter().map(|c| names(c)).collect::<Vec<_>>());
     (0..schema.fields().len())
         .filter(|&i| {
-            let name = schema.field(i).name();
-            if count(&schema, name) != 1 {
+            let name = schema.field(i).name().as_str();
+            if count(&held, name) != 1 {
                 return false;
             }
             if p.is::<UnionExec>() || p.is::<InterleaveExec>() {
-                return children.iter().all(|c| c.fields().get(i).is_some_and(|f| f.name() == name) && count(c, name) == 1);
+                return children.iter().zip(&below).all(|(c, b)| c.fields().get(i).is_some_and(|f| f.name() == name) && count(b, name) == 1);
             }
             if let Some(a) = p.downcast_ref::<AggregateExec>() {
                 let Some((expr, _)) = a.group_expr().expr().get(i) else { return true }; // (a result: DataFusion's aggregate keeps a filter on it)
-                let input = a.input().schema();
+                let input = &children[0];
                 let names_it = expr.downcast_ref::<Column>().is_some_and(|c| c.name() == name && input.index_of(name).ok() == Some(c.index()));
-                return names_it || count(&input, name) == 0;
+                return names_it || count(&below[0], name) == 0;
             }
             if p.is::<ProjectionExec>() {
                 return true;
             }
             if let Some(j) = p.downcast_ref::<HashJoinExec>() {
                 if let Some((left, paired)) = semi_key(j, i) {
-                    let (own, other) = if left { (j.left(), j.right()) } else { (j.right(), j.left()) };
-                    let other = other.schema();
-                    let only_paired = other.fields().iter().enumerate().all(|(k, f)| f.name() != name || paired.contains(&k));
-                    return count(&own.schema(), name) <= 1 && only_paired;
+                    let (own, other) = if left { (0, 1) } else { (1, 0) };
+                    let only_paired = children[other].fields().iter().enumerate().all(|(k, f)| f.name() != name || paired.contains(&k));
+                    return count(&below[own], name) <= 1 && only_paired;
                 }
             }
-            children.iter().all(|c| count(c, name) <= 1)
+            below.iter().all(|b| count(b, name) <= 1)
         })
         .collect()
 }
