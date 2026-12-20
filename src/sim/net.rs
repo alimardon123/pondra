@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// it is answering, which its kill ends.
 struct Door {
     running: crate::node::kept::Slot,
+    /// Its supervisor's state (`kept::supervise`): while it starts or restarts in place, its port is still its host's.
+    state: Arc<Mutex<crate::node::kept::State>>,
     faults: Arc<Faults>,
     answering: Mutex<Vec<tokio::task::AbortHandle>>,
     /// Up while it is on the network: `down` says it isn't, and the answers it was sending break off (`carried`).
@@ -26,6 +28,23 @@ struct Door {
 }
 
 impl Door {
+    /// Its router, once a node serves: a peer's call to a member starting a node, or restarting in place, waits in its port's
+    /// backlog for the node that serves next, as on a host that binds its ports once (`node::Ports`: ADR-077, "none is
+    /// refused"), within the call's own time. None once it is stopped, failed or down. (The test's own requests are told at
+    /// once instead, `Net::answer`, so its polls see the start.)
+    async fn serving(&self) -> Option<axum::Router> {
+        use crate::node::kept::State;
+        loop {
+            if let Some(r) = lock(&self.running).as_ref() {
+                return Some(r.router.clone());
+            }
+            if !*self.up.borrow() || !matches!(*lock(&self.state), State::Starting | State::Restarting(_) | State::Running) {
+                return None; // (`Running` without a router: its supervisor is between a node that stopped serving and the next)
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// `req` answered by `router` on a task this member's kill ends (`Net::down`).
     async fn answered(&self, router: axum::Router, req: http::Request<axum::body::Body>) -> Result<axum::response::Response, tokio::task::JoinError> {
         let answered = crate::spawns::untracked(async move {
@@ -53,11 +72,12 @@ impl Net {
     /// A network with no member on it.
     pub fn new() -> Arc<Net> { Arc::default() }
 
-    /// Member `name` is reached at its name from now on: by its router while `running` holds one, its calls meeting `faults`.
-    pub(crate) fn join(&self, name: &str, running: crate::node::kept::Slot, faults: Arc<Faults>) {
+    /// Member `name` is reached at its name from now on: by its router while `running` holds one, its calls meeting `faults`,
+    /// and its peers' calls waiting while its supervisor starts a node (`state`).
+    pub(crate) fn join(&self, name: &str, running: crate::node::kept::Slot, state: Arc<Mutex<crate::node::kept::State>>, faults: Arc<Faults>) {
         let mut doors = lock(&self.doors);
         let peer = std::net::SocketAddr::from(([127, 0, 0, doors.len() as u8 + 2], 7000));
-        doors.insert(name.to_string(), Arc::new(Door { running, faults, answering: Default::default(), up: tokio::sync::watch::Sender::new(true), peer }));
+        doors.insert(name.to_string(), Arc::new(Door { running, state, faults, answering: Default::default(), up: tokio::sync::watch::Sender::new(true), peer }));
     }
 
     /// Member `name` is down: the calls it is answering end, unanswered, and nothing reaches it until it joins again.
@@ -128,7 +148,7 @@ impl Net {
         if door.faults.meet(Op::Call, &shown).await == Verdict::Fail {
             return Err(none("its answer failed"));
         }
-        let Some(router) = lock(&door.running).clone().map(|r| r.router) else { return Err(none("it is starting, or stopped")) };
+        let Some(router) = door.serving().await else { return Err(none("it is stopped")) };
         let from = mine.map_or(std::net::SocketAddr::from(([127, 0, 0, 1], 7000)), |d| d.peer);
         let req = request(node, from, c.verb, &c.path, c.json, c.bearer, c.user, c.headers, c.body)?;
         let res = door.answered(router, req).await.map_err(|_| none("it went down while answering"))?;

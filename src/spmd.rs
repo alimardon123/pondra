@@ -3324,7 +3324,7 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
     for q in job.subqueries.iter().filter(|q| sh.step >= q.from) {
         q.answered.get_or_try_init(|| async {
             if q.results.get(q.index).is_none() {
-                let plan = received(job, sh, &q.plan).await?;
+                let plan = received(job, &lake.node, sh, &q.plan).await?;
                 q.results.set(q.index, scalar(plan, job.ctx.task_ctx()).await?)?;
             }
             anyhow::Ok(())
@@ -3338,7 +3338,7 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
             false => job.exchanges[sh.step].plan.children()[0].clone(),
         },
     };
-    let top = received(job, sh, &top).await?;
+    let top = received(job, &lake.node, sh, &top).await?;
     let top = filtered(job, sh, top)?;
     // A second try's pieces take names of their own: a first try still finishing on this node must not
     // write over them (the step's number with an `r` after it).
@@ -3448,8 +3448,9 @@ impl datafusion::physical_plan::streaming::PartitionStream for Made {
 
 /// `top` with the exchanges right below it replaced by what they bring this node: every node's
 /// buckets for it, each read a piece at a time as it comes in (they are on disk past 64 MB), so the
-/// operators above start on the first piece — an `own` exchange's are this node's alone.
-async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+/// operators above start on the first piece — an `own` exchange's are this node's alone. Read in on
+/// tasks of `here`, the node serving the step (`pieces::Pieces::take`).
+async fn received(job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let mut inputs = vec![];
     collect_inputs(top, &job.exchanges, &mut inputs);
     let (mut replaced, waits) = (vec![], crate::spill::Waits::new(&job.node.metrics));
@@ -3470,10 +3471,10 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
         let (from, kind): (Vec<(usize, Vec<Fill>)>, &'static str) = match sh.broadcasts.iter().find(|w| w.stays == k || w.goes == k) {
             Some(w) => {
                 let senders = if w.stays == k { sh.me..sh.me + 1 } else { 0..members };
-                let from = senders.flat_map(|i| (0..members).map(move |to| (i, to))).map(|(i, to)| Ok((i, job.pieces.take(job, sh, i, k, to, None, n)?))).collect::<Result<_>>()?;
+                let from = senders.flat_map(|i| (0..members).map(move |to| (i, to))).map(|(i, to)| Ok((i, job.pieces.take(job, here, sh, i, k, to, None, n)?))).collect::<Result<_>>()?;
                 (from, if w.stays == k { "broadcast after all, stays" } else { "broadcast after all, goes" })
             }
-            None => ((0..members).filter(|i| !own || *i == sh.me).map(|i| Ok((i, job.pieces.take(job, sh, i, k, sh.me, None, n)?))).collect::<Result<_>>()?, if own { "own" } else { "hash" }),
+            None => ((0..members).filter(|i| !own || *i == sh.me).map(|i| Ok((i, job.pieces.take(job, here, sh, i, k, sh.me, None, n)?))).collect::<Result<_>>()?, if own { "own" } else { "hash" }),
         };
         let mut parts: Vec<Vec<(usize, Fill)>> = (0..n).map(|q| from.iter().map(|(i, f)| (*i, f[q].clone())).collect()).collect();
         // A hot partition shared out (`skew.rs`): on its split side, each node keeps the share it
@@ -3486,9 +3487,9 @@ async fn received(job: &Arc<Job>, sh: &Shuffle, top: &Arc<dyn ExecutionPlan>) ->
                     parts[q] = from.iter().find(|(i, _)| *i == sh.me).and_then(|(i, f)| Some((*i, f.get(q)?.clone()))).into_iter().collect(); // (only my share)
                     continue;
                 }
-                (true, false) => job.pieces.take(job, sh, sh.me, k, sp.node, Some(q), n)?.into_iter().map(|f| (sh.me, f)).collect(),
+                (true, false) => job.pieces.take(job, here, sh, sh.me, k, sp.node, Some(q), n)?.into_iter().map(|f| (sh.me, f)).collect(),
                 (false, true) => continue,
-                (false, false) => (0..sh.nodes.len()).map(|i| Ok(job.pieces.take(job, sh, i, k, sp.node, Some(q), n)?.into_iter().map(move |f| (i, f)))).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect(),
+                (false, false) => (0..sh.nodes.len()).map(|i| Ok(job.pieces.take(job, here, sh, i, k, sp.node, Some(q), n)?.into_iter().map(move |f| (i, f)))).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect(),
             };
             parts[q].extend(more);
         }

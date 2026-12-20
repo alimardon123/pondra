@@ -135,7 +135,7 @@ impl Cluster {
         lock(&self.settings).iter().for_each(|(var, value)| options.settings.put(*var, value));
         options.host = Some(host.clone());
         *lock(&member.host) = Some(host);
-        self.net.join(&member.name, member.running.clone(), member.faults.clone());
+        self.net.join(&member.name, member.running.clone(), member.state.clone(), member.faults.clone());
         let (first, started) = std::sync::mpsc::channel();
         let (state, running) = (member.state.clone(), member.running.clone());
         let supervised = async move {

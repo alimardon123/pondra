@@ -9,8 +9,8 @@
 //! - A follower's: it says the oldest start of its own in its beat (`HEADER`), and the leader keeps it with the beat
 //!   (`heard`) for as long as the follower's beats come (`LEASE`). A follower's view, with the changes streamed over it,
 //!   can be a moment behind its leader's, and the two clocks can differ: its start counts `SLACK` earlier.
-//! - A node that follows a newer term restarts once its running statements answer, telling the new leader meanwhile what they
-//!   read (`cluster::Cluster::before_following`). A new leader may not have heard that word, nor its members' first beats,
+//! - A node that follows a newer term starts a node beside it, or restarts once its running statements answer, telling the new
+//!   leader meanwhile what they read (`cluster::Cluster::before_following`). A new leader may not have heard that word, nor its members' first beats,
 //!   in its first moments: a leader whose term came after one a node led (`cluster::Cluster::after_a_node`) keeps every
 //!   file let go of until `UNHEARD` has passed (`unheard`). Only deletes wait: the rest of its rounds run.
 //! - A statement past a day (`CAP`) holds no longer, so a session kept by mistake can't hold the lake's files for ever:
@@ -41,7 +41,7 @@ const LEASE: Duration = crate::terms::LEASE;
 /// last one's end, say what they read at their next beat or word to it (one a second, each answered within 2 s:
 /// `cluster::Cluster::follow`, `tell`), and their starts count `SLACK` earlier.
 #[cfg(feature = "doors")]
-const UNHEARD: Duration = Duration::from_secs(LEASE.as_secs() + 3 + SLACK.as_secs()); // (a lease, a round of reports, the slack)
+pub(crate) const UNHEARD: Duration = Duration::from_secs(LEASE.as_secs() + 3 + SLACK.as_secs()); // (a lease, a round of reports, the slack)
 
 /// A statement past this holds no longer (as a lock's `until` is capped: `store::UNTIL_CAP_MS`).
 pub const CAP: Duration = Duration::from_secs(24 * 3600);
