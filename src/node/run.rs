@@ -40,11 +40,12 @@ pub struct Options {
     pub(crate) handover: Option<Arc<Handover>>,
 }
 
-/// What a node that leads beside its old node is handed by it (ADR-077 part 2): the term's lock (`Claims::hand`), the
-/// replica log (one folder per lake and address, which two openers would each prune), and the old lake, whose
-/// request-scoped states it adopts (`Lake::adopt`).
+/// What a node started beside its old node is handed by it (ADR-077 part 2): what it starts (`beside`: a node that leads the
+/// claimed term, or one that follows the newest term, which hands no claim), the replica log (one folder per lake and
+/// address, which two openers would each prune), and the old lake, whose request-scoped states it adopts (`Lake::adopt`).
 pub(crate) struct Handover {
-    pub(crate) term: u64,
+    /// What is started: `Lead(term)` hands the old node's claim (`claims`); `Follow` hands no claim.
+    pub(crate) beside: crate::lifecycle::Beside,
     pub(crate) claims: Arc<crate::node_state::Claims>, // the old node's: its entry `term` is handed (`Claims::hand`)
     pub(crate) replica: Option<Arc<replica::ReplicaLog>>,
     pub(crate) from: std::sync::Weak<store::Lake>,
@@ -355,12 +356,21 @@ impl Node {
         let routed = host.as_ref().is_some_and(crate::node::Host::keeps_beside); // (its host reaches it in this process: no door of its own, `Options::database`)
         let here = crate::node::native_with(!lives, settings, host, &given);
         if let Some(h) = &handover {
-            // (the term's lock moves here, still held: the old node lets go of nothing)
-            if !h.claims.hand(h.term, &here.claims) {
-                eprintln!("term {}'s lock wasn't held by the node that claimed it: this node takes the term again as it joins", h.term);
+            if let crate::lifecycle::Beside::Lead(term) = h.beside {
+                // (the term's lock moves here, still held: the old node lets go of nothing)
+                if !h.claims.hand(term, &here.claims) {
+                    eprintln!("term {term}'s lock wasn't held by the node that claimed it: this node takes the term again as it joins");
+                }
             }
             if here.settings.is_set("PONDRA_TEST_FAIL_BESIDE") {
-                anyhow::bail!("leading term {} beside the node that claimed it: PONDRA_TEST_FAIL_BESIDE", h.term); // (a test's failed start beside)
+                match h.beside {
+                    crate::lifecycle::Beside::Lead(term) => anyhow::bail!("leading term {term} beside the node that claimed it: PONDRA_TEST_FAIL_BESIDE"), // (a test's failed start beside)
+                    crate::lifecycle::Beside::Follow => anyhow::bail!("following beside the node that found a newer term: PONDRA_TEST_FAIL_BESIDE"),
+                }
+            }
+            // (a test's slow start beside: `sim::tests::a_new_leader_deletes_no_file_a_followers_old_node_still_reads`)
+            if let Some(ms) = here.settings.parse::<u64>("PONDRA_TEST_BESIDE_PAUSE_MS") {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
             }
         }
         if let Some(started) = &given.started {
@@ -618,15 +628,18 @@ impl Node {
     /// The node's state (`node_state.rs`): its lifecycle, its drain and its uses.
     fn here(&self) -> &Arc<crate::node_state::NodeState> { self.held.node.get().expect("a started node's state") }
 
-    /// What the node that leads term `term` beside this one is handed (`Handover`, ADR-077 part 2). First this node stops
-    /// taking connections (`drain::shut_door`: they wait in the backlog for the new node, and its requests in flight answer),
-    /// and its claims say it is coming back (`node::coming_back`): a start beside that fails lets the term's lock go, and the
-    /// start in place after it takes the term back.
-    pub(crate) fn handing_over(&self, term: u64) -> Handover {
+    /// What the node started beside this one is handed (`Handover`, ADR-077 part 2). First this node stops taking connections
+    /// (`drain::shut_door`: they wait in the backlog for the new node, and its requests in flight answer). A node that leads
+    /// the claimed term also says in its claims that it is coming back (`node::coming_back`): a start beside that fails lets
+    /// the term's lock go, and the start in place after it takes the term back. A node that follows is handed the replica
+    /// log and the lake but no claim.
+    pub(crate) fn handing_over(&self, beside: crate::lifecycle::Beside) -> Handover {
         let here = self.here();
         crate::drain::shut_door(here);
-        super::coming_back(&here.claims);
-        Handover { term, claims: here.claims.clone(), replica: self.held.replica.get().cloned(), from: self.held.lake.get().map_or_else(std::sync::Weak::new, Arc::downgrade) }
+        if let crate::lifecycle::Beside::Lead(_) = beside {
+            super::coming_back(&here.claims);
+        }
+        Handover { beside, claims: here.claims.clone(), replica: self.held.replica.get().cloned(), from: self.held.lake.get().map_or_else(std::sync::Weak::new, Arc::downgrade) }
     }
 
     /// The node that claimed, once the node beside it leads (`kept::retire`): until its requests and spread parts answered
