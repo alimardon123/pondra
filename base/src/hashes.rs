@@ -5,10 +5,10 @@
 //! format byte, not an edit. `text::fnv` stays in text.rs (names and fingerprints, one byte at a time, used across
 //! crates); this module is for values.
 
-use datafusion::arrow::array::{Array, AsArray, GenericByteViewArray, ListLikeArray, RunArray};
+use datafusion::arrow::array::{Array, AsArray, GenericByteArray, GenericByteViewArray, ListLikeArray, RunArray};
 use datafusion::arrow::datatypes::{
-    i256, ByteViewType, DataType, Date32Type, Date64Type, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type,
-    DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type,
+    i256, ArrowNativeType, ByteArrayType, ByteViewType, DataType, Date32Type, Date64Type, Decimal128Type, Decimal256Type,
+    Decimal32Type, Decimal64Type, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type,
     Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, IntervalDayTimeType, IntervalMonthDayNanoType,
     IntervalUnit, IntervalYearMonthType, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
     Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
@@ -59,14 +59,30 @@ fn view_form(lo: u64, hi: u64) -> u64 {
     fold((p as u64) ^ hi, ((p >> 64) as u64) ^ lo ^ K2)
 }
 
+/// Up to 8 bytes as a little-endian u64, zero above them. Built from overlapping reads and single bytes, so the words of
+/// `bytes_hash`'s view form come out with no copy per row.
+#[inline(always)]
+fn le(b: &[u8]) -> u64 {
+    let k = b.len();
+    if k >= 4 {
+        // the two reads overlap on the bytes they share, so the OR is exact
+        read32(b) | (read32(&b[k - 4..]) << (8 * (k - 4)))
+    } else if k == 0 {
+        0
+    } else {
+        u64::from(b[0]) | (u64::from(b[k / 2]) << (8 * (k / 2))) | (u64::from(b[k - 1]) << (8 * (k - 1)))
+    }
+}
+
 /// Bytes' hash: up to 12 of them in their view form (`view_form`), longer ones by `xxh64`.
 #[inline]
 pub fn bytes_hash(b: &[u8]) -> u64 {
     if b.len() <= 12 {
-        let mut buf = [0u8; 16];
-        buf[..4].copy_from_slice(&(b.len() as u32).to_le_bytes());
-        buf[4..4 + b.len()].copy_from_slice(b);
-        view_form(u64::from_le_bytes(buf[..8].try_into().expect("8 bytes")), u64::from_le_bytes(buf[8..].try_into().expect("8 bytes")))
+        let len = b.len();
+        // the view form's two words: the length (u32) then the first 4 bytes, then bytes 4 to 11, zero-padded
+        let lo = (len as u64) | (le(&b[..len.min(4)]) << 32);
+        let hi = if len > 4 { le(&b[4..]) } else { 0 };
+        view_form(lo, hi)
     } else {
         xxh64(b)
     }
@@ -195,23 +211,11 @@ fn fill(a: &dyn Array, out: &mut Vec<u64>) -> Result<()> {
         DataType::Float16 => out.extend(a.as_primitive::<Float16Type>().values().iter().map(|&v| float_hash(v.to_f64()))),
         DataType::Float32 => out.extend(a.as_primitive::<Float32Type>().values().iter().map(|&v| float_hash(f64::from(v)))),
         DataType::Float64 => out.extend(a.as_primitive::<Float64Type>().values().iter().map(|&v| float_hash(v))),
-        DataType::Utf8 => {
-            let s = a.as_string::<i32>();
-            out.extend((0..s.len()).map(|i| bytes_hash(s.value(i).as_bytes())));
-        }
-        DataType::LargeUtf8 => {
-            let s = a.as_string::<i64>();
-            out.extend((0..s.len()).map(|i| bytes_hash(s.value(i).as_bytes())));
-        }
+        DataType::Utf8 => byte_hashes(a.as_string::<i32>(), out),
+        DataType::LargeUtf8 => byte_hashes(a.as_string::<i64>(), out),
         DataType::Utf8View => view_hashes(a.as_string_view(), out),
-        DataType::Binary => {
-            let b = a.as_binary::<i32>();
-            out.extend((0..b.len()).map(|i| bytes_hash(b.value(i))));
-        }
-        DataType::LargeBinary => {
-            let b = a.as_binary::<i64>();
-            out.extend((0..b.len()).map(|i| bytes_hash(b.value(i))));
-        }
+        DataType::Binary => byte_hashes(a.as_binary::<i32>(), out),
+        DataType::LargeBinary => byte_hashes(a.as_binary::<i64>(), out),
         DataType::BinaryView => view_hashes(a.as_binary_view(), out),
         DataType::FixedSizeBinary(_) => {
             let b = a.as_fixed_size_binary();
@@ -317,13 +321,20 @@ fn fill(a: &dyn Array, out: &mut Vec<u64>) -> Result<()> {
     // A null row is NULL_HASH whatever its values hashed to. (A null buffer with no nulls, as a nullable column's batches
     // often carry, needs no pass.)
     if let Some(nulls) = a.logical_nulls().filter(|n| n.null_count() > 0) {
-        for (i, h) in out[start..].iter_mut().enumerate() {
-            if nulls.is_null(i) {
+        for (h, valid) in out[start..].iter_mut().zip(nulls.iter()) {
+            if !valid {
                 *h = NULL_HASH;
             }
         }
     }
     Ok(())
+}
+
+/// A byte array's hashes, walked over its offsets: each row's slice of the values buffer. A null row's offsets are still
+/// valid, so its slice is hashed too and then replaced by the null pass in `fill`.
+fn byte_hashes<T: ByteArrayType>(a: &GenericByteArray<T>, out: &mut Vec<u64>) {
+    let values = a.values();
+    out.extend(a.value_offsets().windows(2).map(|w| bytes_hash(&values[w[0].as_usize()..w[1].as_usize()])));
 }
 
 /// A list row: its length, then each element's hash. The elements are hashed once, as one array.
@@ -539,8 +550,9 @@ mod tests {
     use datafusion::arrow::array::{
         ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array, DictionaryArray, Float16Array,
         Float32Array, Float64Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, IntervalYearMonthArray,
-        ListArray, NullArray, StringArray, StringViewArray, StructArray, Time64MicrosecondArray, TimestampMicrosecondArray,
-        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UnionArray,
+        LargeBinaryArray, LargeStringArray, ListArray, NullArray, StringArray, StringViewArray, StructArray,
+        Time64MicrosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt8Array, UnionArray,
     };
     use datafusion::arrow::datatypes::{ArrowPrimitiveType, Field, Float16Type, IntervalMonthDayNano, UnionFields};
     use std::sync::Arc;
@@ -670,6 +682,47 @@ mod tests {
         let nulled: StringViewArray = vec![Some("short"), None, Some("a string past twelve bytes")].into_iter().collect();
         assert_eq!(hashes_of(&nulled), vec![bytes_hash(b"short"), NULL_HASH, bytes_hash(b"a string past twelve bytes")]);
     }
+
+    /// The short path built the plain way, a zeroed 16-byte buffer with the length and the bytes copied in, as the reference
+    /// that `le` must match.
+    #[test]
+    fn bytes_hash_is_its_view_forms_at_every_length() {
+        fn reference(b: &[u8]) -> u64 {
+            let mut buf = [0u8; 16];
+            buf[..4].copy_from_slice(&(b.len() as u32).to_le_bytes());
+            buf[4..4 + b.len()].copy_from_slice(b);
+            view_form(u64::from_le_bytes(buf[..8].try_into().expect("8 bytes")), u64::from_le_bytes(buf[8..].try_into().expect("8 bytes")))
+        }
+        for n in 0..=64usize {
+            let fillings = [vec![0x00u8; n], vec![0xffu8; n], (0..n).map(|i| (i * 37 + 11) as u8).collect::<Vec<u8>>()];
+            for b in &fillings {
+                let want = if n <= 12 { reference(b) } else { xxh64(b) };
+                assert_eq!(bytes_hash(b), want, "length {n}");
+            }
+        }
+    }
+
+    /// Each byte array hashes its valid rows as their values, and its null rows as `NULL_HASH`, whole and sliced.
+    #[test]
+    fn byte_arrays_hash_as_their_values_with_nulls() {
+        // row i holds i bytes (0 to 40), and every 5th row is null
+        let rows: Vec<Option<Vec<u8>>> =
+            (0..41usize).map(|i| (i % 5 != 4).then(|| (0..i).map(|j| b'a' + ((j * 7 + i) % 26) as u8).collect())).collect();
+        let want: Vec<u64> = rows.iter().map(|r| r.as_ref().map_or(NULL_HASH, |v| bytes_hash(v))).collect();
+        let texts: Vec<Option<&str>> = rows.iter().map(|r| r.as_deref().map(|v| std::str::from_utf8(v).expect("ascii"))).collect();
+        let blobs: Vec<Option<&[u8]>> = rows.iter().map(|r| r.as_deref()).collect();
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(texts.clone())),
+            Arc::new(LargeStringArray::from(texts)),
+            Arc::new(BinaryArray::from(blobs.clone())),
+            Arc::new(LargeBinaryArray::from(blobs)),
+        ];
+        for a in &arrays {
+            assert_eq!(hashes_of(a.as_ref()), want);
+            assert_eq!(hashes_of(a.slice(3, 20).as_ref()), want[3..23].to_vec());
+        }
+    }
+
     #[test]
     fn a_dictionary_hashes_as_its_values() {
         let dict: DictionaryArray<Int32Type> = vec!["a", "b", "a"].into_iter().collect();
