@@ -340,9 +340,10 @@ impl Node {
         let routed = host.as_ref().is_some_and(crate::node::Host::keeps_beside); // (its host reaches it in this process: no door of its own, `Options::database`)
         let here = crate::node::native_with(!lives, settings, host, &given);
         if let Some(h) = &handover {
+            // (the term's lock moves here, still held: the old node lets go of nothing)
             if !h.claims.hand(h.term, &here.claims) {
                 eprintln!("term {}'s lock wasn't held by the node that claimed it: this node takes the term again as it joins", h.term);
-            } // (the term's lock moves here, still held: the old node lets go of nothing)
+            }
             if here.settings.is_set("PONDRA_TEST_FAIL_BESIDE") {
                 anyhow::bail!("leading term {} beside the node that claimed it: PONDRA_TEST_FAIL_BESIDE", h.term); // (a test's failed start beside)
             }
