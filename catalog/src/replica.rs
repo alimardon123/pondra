@@ -29,11 +29,13 @@ pub enum Ack {
 }
 
 impl Ack {
-    /// This node's, as it was given: `PONDRA_REPLICAS` 1 (or none) is durable whatever `PONDRA_ACK` says; more is
-    /// replicated, or auto when `PONDRA_ACK` says so.
-    pub fn given() -> Ack {
-        let copies = crate::env::value::<usize>("PONDRA_REPLICAS");
-        Ack::of(crate::env::get("PONDRA_ACK").as_deref(), copies)
+    /// `node`'s, as it was given: `PONDRA_REPLICAS` 1 (or none) is durable whatever `PONDRA_ACK` says; more is
+    /// replicated, or auto when `PONDRA_ACK` says so. Each is the node's own setting where it has one (a sim member's,
+    /// `Cluster::set_setting`: the members of one process may ack apart), else the process's.
+    pub fn given(node: &crate::node_state::NodeState) -> Ack {
+        let copies = node.settings.parse::<usize>("PONDRA_REPLICAS").unwrap_or_else(|| crate::env::value("PONDRA_REPLICAS"));
+        let ack = node.settings.get("PONDRA_ACK").map(str::to_string).or_else(|| crate::env::get("PONDRA_ACK"));
+        Ack::of(ack.as_deref(), copies)
     }
 
     fn of(ack: Option<&str>, copies: usize) -> Ack {
@@ -177,7 +179,10 @@ impl ReplicaLog {
         st.seen = st.seen.max(term);
         st.held.retain(|_, (t, _)| *t >= term);
         if st.open.as_ref().is_some_and(|o| o.2 < term) {
-            st.open = None;
+            // (deleted below with the rest of its term: a log handed to a node beside, ADR-077 part 2, meets a new
+            // term with its file open, and a file left here would be loaded again by the next `open`)
+            let (_, path, t, last, _) = st.open.take().expect("open");
+            st.files.push((path, t, last));
         }
         st.files.retain(|(path, t, _)| *t >= term || std::fs::remove_file(path).is_err());
     }
@@ -331,7 +336,26 @@ pub fn dir(lake_url: &str, addr: &str) -> std::io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ack};
+    use super::{Ack, ReplicaLog};
+    use crate::store::Delta;
+    use std::sync::Arc;
+
+    /// A new term forgets an older one's copies on disk too, the file still open among them: a log that lived through the
+    /// term change (handed to a node beside, ADR-077 part 2) loads none of them again.
+    #[test]
+    fn a_new_term_deletes_an_older_terms_open_file() {
+        let dir = std::env::temp_dir().join(format!("pondra-replica-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = ReplicaLog::open(dir.clone()).unwrap();
+        for id in [1, 2] {
+            assert!(log.hold(1, &Arc::new(Delta { id, puts: vec![], deletes: vec![] })).unwrap().is_some());
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "term 1's file is open");
+        log.start(2);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "term 2 deletes term 1's open file");
+        assert!(!ReplicaLog::open(dir.clone()).unwrap().holds(), "a reopen loads nothing of term 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn auto_acks_on_copies_from_three_nodes() {

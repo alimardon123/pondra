@@ -39,13 +39,29 @@ use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// Accept Postgres clients on `addr`, with the TLS its host hands it (`Door::new`).
-pub async fn serve(app: App, addr: String, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    let door = Door::new(app, tls, listening);
+/// The registry a door's connections are kept in, by the key a cancel request names (`Door::new`).
+pub(crate) type Cancels = Arc<ConnectionManager>;
+
+/// A new registry for a node's doors (`node::Ports`).
+pub(crate) fn cancels() -> Cancels { Arc::new(ConnectionManager::new()) }
+
+/// Accept Postgres clients on `listener`, with the TLS its host hands it (`Door::new`). The loop ends when the node's door
+/// closes: the socket may be its host's (`node::Ports`), and the next start's loop must be the only one taking from it.
+pub async fn serve(app: App, listener: tokio::net::TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> anyhow::Result<()> {
+    let mut closing = Box::pin(app.lake.node.drain.closing()); // (taken before `Door::new` moves `app`)
+    let door = Door::new(app, tls, listening, cancels);
     loop {
-        let (socket, _) = listener.accept().await?;
-        door.take(socket);
+        tokio::select! {
+            biased;
+            _ = &mut closing => return Ok(()),
+            r = listener.accept() => match r {
+                Ok((socket, _)) => door.take(socket),
+                // (a client gone before its accept: the next one. The socket outlives the node, so an error ends neither
+                // the door nor, with it, the node: out of file handles, a moment, as `tls::Doors::serve` waits)
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset) => {}
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            },
+        }
     }
 }
 
@@ -57,14 +73,14 @@ pub struct Door {
     tls: Option<tokio_rustls::TlsAcceptor>, // (sslmode=require: its host's TLS, `tls::pg`)
     listening: crate::net::Listening, // (what a plain connection may carry: `tls::listening`)
     parser: Arc<Parser>,
-    cancels: Arc<ConnectionManager>,
+    pub(crate) cancels: Cancels,
     cancel: Arc<DefaultCancelHandler>,
 }
 
 impl Door {
-    /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by.
-    pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> Door {
-        let cancels = Arc::new(ConnectionManager::new());
+    /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by. Its
+    /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`).
+    pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> Door {
         Door { app, tls, listening, parser: Arc::new(Parser), cancel: Arc::new(DefaultCancelHandler::new(cancels.clone())), cancels }
     }
 
@@ -207,7 +223,7 @@ struct Startup {
     scram: tokio::sync::Mutex<Option<(crate::users::Scram, String)>>, // (the exchange so far, and whose)
     plain: tokio::sync::Mutex<bool>, // (a token asked for as a plain password)
     oauth: tokio::sync::Mutex<Option<Bearer>>, // (a token asked for by OAUTHBEARER, psql 18's)
-    cancels: Arc<ConnectionManager>, // (the server's connections, by the key a cancel request names)
+    cancels: Cancels, // (the server's connections, by the key a cancel request names)
     peer: Option<Peer>, // (a client its host passed on: `peer`)
     listening: crate::net::Listening, // (its door's: `Door::new`)
 }
@@ -1798,7 +1814,7 @@ impl Copy {
         }
         let mut c = Copy { table: String::new(), columns: vec![], query: None, to, format: "text".into(), header: false, delimiter: None, null: None };
         match source {
-            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.into_iter().map(|i| i.value).collect()),
+            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.iter().map(crate::text::ident).collect()), // (`A` is a, `"A"` is A, as Postgres folds them)
             CopySource::Query(q) => c.query = Some(crate::text::print(&*q)), // (as written, its values' quotes too: `text::print`)
         }
         for o in options {
@@ -3034,6 +3050,13 @@ mod tests {
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER 1)"), Some(("t".into(), "csv".into(), true)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER off, FREEZE 0)"), Some(("t".into(), "csv".into(), false)));
         assert!(matches!(Copy::of("COPY t FROM STDIN WITH (FREEZE maybe)"), Some(Err(_))), "not a boolean: refused as before");
+    }
+
+    /// A COPY's column list folds an unquoted name to lower case and keeps a quoted one as written, as Postgres does.
+    #[test]
+    fn a_copys_columns_fold_as_postgres_names() {
+        let columns = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| c.columns);
+        assert_eq!(columns("COPY t (Id, NAME, \"Mixed\") FROM STDIN"), Some(vec!["id".into(), "name".into(), "Mixed".into()]));
     }
 
     /// A dictionary is typed as its values, as Arrow's answer sends it (`pg_type`): a Hive partition's column is TEXT, and a

@@ -100,7 +100,7 @@ fn vacuum(p: &mut Parser) -> Result<()> {
             Ok(())
         })?;
     }
-    p.consume_token(&Token::SemiColon);
+    let _ = p.consume_token(&Token::SemiColon);
     p.expect_token(&Token::EOF)?;
     Ok(())
 }
@@ -324,9 +324,10 @@ fn name(n: &str) -> String {
 }
 
 /// `name(n)` without a String made, for a name written as the code asks it (ASCII, lowercase): a session setting's
-/// names and the name it is kept by, found once from the registry. Any other name is `name`'s.
+/// names and the name it is kept by, found once from the registry. Any other name is `name`'s. (A fast hash: the names
+/// are the registry's, and a statement asks it some five times.)
 fn key(n: &str) -> std::borrow::Cow<'_, str> {
-    static KEPT: std::sync::LazyLock<std::collections::HashMap<String, String>> = std::sync::LazyLock::new(|| {
+    static KEPT: std::sync::LazyLock<datafusion::common::HashMap<String, String>> = std::sync::LazyLock::new(|| {
         crate::settings::all()
             .iter()
             .filter(|s| s.scope == Scope::Session && matches!(s.who, Who::Node | Who::Session))

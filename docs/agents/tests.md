@@ -22,7 +22,7 @@ python3 tools/node_check.py             # a node stopped once it serves, or whil
 python3 tools/per_node_check.py         # every static said to outlive a node; no task Node::stop can't end; settings only through env.rs; calls between members only through the node's dial
 python3 tools/size_check.py --bin <pondra> --platform linux-x64   # the shipped program within its budget (tools/size-budget.txt): its bytes and its gzip download; more raises the budget there, saying why
 cargo test --release --test node_twice  # two lakes in one process, one after the other: nothing of the first in the second
-cargo test --release --test node_library       # a node in process: restarts in place, a vital loop's panic answered as 57P03, opened again
+cargo test --release --test node_library       # a node in process: takes over in place, a vital loop's panic answered as 57P03, opened again
 python3 tools/inprocess_check.py --lib <pondra_lib> --bin <pondra> [--bench]   # pondra.open() in Python and open() in Node and Bun: every way in, 50 opens, a fork, a process gone without close; --bench: open, idle memory, 10 M rows into pandas against local() and DuckDB
 python3 tools/forms_check.py [--form page,memory] [--only keys] --bin <pondra> --lib <pondra_lib>   # tests/forms/*.slt on the server, three nodes, in process on a folder and in memory, and the page (web/pkg): the same answers, or a refusal docs/forms.json lists
 python3 tools/fuzz_doors.py --secs 60   # malformed input at HTTP, SQL, Postgres, Kafka and Flight: the node stays up

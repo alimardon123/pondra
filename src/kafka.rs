@@ -107,9 +107,11 @@ struct Broker {
     port: i32,
 }
 
-/// Answer Kafka clients on `addr`; tell them to come back to `advertise` (host:port).
-pub async fn serve(app: App, addr: String, advertise: String) -> Result<()> {
-    let mut doors = crate::tls::Doors::bind(&addr, crate::tls::Door::Kafka, &app.lake.node.tasks, crate::auth::Door).await?; // (TLS too: `tls.rs`)
+/// Answer Kafka clients on `listener`; tell them to come back to `advertise` (host:port). The accept loop ends when the
+/// node's door closes: the socket may be its host's (`node::Ports`), and the next start's loop must be the only one taking from it.
+pub async fn serve(app: App, listener: tokio::net::TcpListener, advertise: String) -> Result<()> {
+    let closing = app.lake.node.drain.closing(); // (taken before `Door::new` moves `app`)
+    let mut doors = crate::tls::Doors::serve(listener, crate::tls::Door::Kafka, &app.lake.node.tasks, crate::auth::Door, closing).await?; // (TLS too: `tls.rs`)
     let door = Door::new(app, &advertise)?;
     while let Some((socket, _)) = doors.next().await {
         door.take(socket, None); // (the handle is not waited on here: the connection ends on its own)

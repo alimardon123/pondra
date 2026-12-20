@@ -42,8 +42,11 @@ use tonic::{Request, Response, Status, Streaming};
 
 type Out<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-pub async fn serve(app: App, addr: String) -> anyhow::Result<()> {
-    let doors = crate::tls::Doors::bind(&addr, crate::tls::Door::Flight, &app.lake.node.tasks, crate::auth::Door).await?; // (TLS too: `tls.rs`)
+/// Answer Flight clients on `listener`. Its accept loop ends when the node's door closes: the socket may be its host's
+/// (`node::Ports`), and tonic keeps the connections' stream open past the close, so the loop can't wait for that to end.
+pub async fn serve(app: App, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    let until = app.lake.node.drain.closing(); // (the accept loop's stop; taken before `door(app)` moves `app`)
+    let doors = crate::tls::Doors::serve(listener, crate::tls::Door::Flight, &app.lake.node.tasks, crate::auth::Door, until).await?; // (TLS too: `tls.rs`)
     // (it closes with the HTTP door, gracefully: the answers being written go out whole, and the node's stop waits for its
     // connections to close, `Drain::serving`, as an answer's last messages may still be in one when its stream has ended)
     let (_serving, closing) = (app.lake.node.drain.serving(), app.lake.node.drain.closing());
@@ -69,6 +72,11 @@ const UNSIGNED: [&str; 2] = ["/Handshake", "/ListActions"];
 /// anyone who reached the port could make the node take in a message of 1 GiB before saying who they
 /// were. A caller not signed in is refused at once, but for `UNSIGNED`, whose body may be 64 KB at
 /// most (as HTTP's `/login`); the principal rides with the call to `caller`.
+///
+/// A node that drains takes no new call (`drain.rs`), on a connection open before too: each is answered 57P01 (UNAVAILABLE),
+/// as a Postgres statement on an open connection is, so the client asks another node and never reads one whose catalog
+/// no longer moves (ADR-077 part 2: the old node beside a claimer). A call taken before goes on: a stream being read, a
+/// DoPut's rows still coming.
 #[derive(Clone)]
 pub(crate) struct Gate {
     app: App,
@@ -89,6 +97,9 @@ impl tower::Service<http::Request<tonic::body::Body>> for Gate {
     fn call(&mut self, mut req: http::Request<tonic::body::Body>) -> Self::Future {
         let (app, mut inner, used) = (self.app.clone(), self.inner.clone(), self.app.lake.node.idle.begin()); // (a call is a use of the node until its answer is sent: `idle.rs`)
         Box::pin(async move {
+            if app.lake.node.drain.draining() {
+                return Ok(refused("57P01", STOPPING).into_http()); // (before the sign-in: a stopping node counts no attempt)
+            }
             // (a header that isn't text can't be read, and is refused as HTTP refuses it: not taken for no credential)
             let (credential, sent) = (crate::auth::Credential::of_headers(req.headers()), req.headers().contains_key("authorization"));
             let peer = req.extensions().get::<Peer>().copied();
@@ -112,6 +123,7 @@ impl tower::Service<http::Request<tonic::body::Body>> for Gate {
 }
 
 const SIGN_IN: &str = "sign in: a token, or a user's name and password (handshake)";
+const STOPPING: &str = "this node is stopping: connect to another node";
 
 /// What a call signed in with, so a stream that outlives a change of who may do what signs in again (`Principal::stale`:
 /// a REVOKE, a DROP USER, a token revoked, a sign-in that ended), as Postgres's connections and Kafka's do: a DoPut goes on
@@ -894,7 +906,9 @@ async fn log_stream(w: Worded, app: App, table: String, after: Option<u64>, colu
         let _ = ended.send(());
     };
     let told = futures::stream::once(why).filter_map(|r| async move { r.ok().map(|()| Err(refused("28000", REVOKED))) }); // (the stream done first: nothing)
-    Ok(Box::pin(first.chain(chunks.flatten()).take_until(revoked).chain(told)))
+    // (the node's door closing ends it too, as `/watch`: a node restarted in place serves no more commits, and its client
+    // resumes on the next one, as when a node goes: `Drain::endless`)
+    Ok(Box::pin(first.chain(app.lake.node.drain.endless(chunks.flatten())).take_until(revoked).chain(told)))
 }
 
 const REVOKED: &str = "this stream's sign-in no longer holds, or may no longer read the table's rows (a grant taken back, its user dropped, its session expired): sign in again";

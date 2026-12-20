@@ -19,7 +19,7 @@ use crate::members::Members;
 #[cfg(feature = "doors")] pub(crate) mod kept;
 #[cfg(feature = "doors")] pub use run::{Node, Options};
 #[cfg(feature = "doors")] pub use kept::State;
-#[cfg(feature = "doors")] pub(crate) use run::{request, Held};
+#[cfg(feature = "doors")] pub(crate) use run::{request, Held, Ports};
 
 pub use crate::lifecycle::{Guest, Restarting};
 
@@ -78,7 +78,51 @@ pub struct Host {
     /// <folder>`, `dbserver.rs`)? Then the node binds no port of its own (`Options::database`), a restart is in place, as a
     /// library's is, and the process isn't the node's: the host and its other nodes go on.
     beside: bool,
+    /// What the program's host adds (`Host::program`, `pondra serve <lake>`): its executable and `--idle-exit`. None for a
+    /// library, a database or a test's node.
+    program: Option<Program>,
 }
+
+/// What the program's host adds: the executable it was started from, as it was then, and `--idle-exit`.
+#[derive(Clone)]
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+struct Program {
+    exe: Option<Exe>,    // (None: unreadable at start; then a restart is in place, as a library's)
+    idle_exit: Duration, // (zero: never)
+}
+
+/// An executable file as it was when read: its path and what changes when another binary is put there (copied over it,
+/// or renamed onto its path).
+#[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+pub(crate) struct Exe {
+    path: PathBuf,
+    len: u64,
+    modified: Option<Duration>, // (the file's, since the epoch: compared, never read as now)
+    id: (u64, u64),
+}
+
+impl Exe {
+    /// The file at `path` now; None when it can't be read.
+    pub(crate) fn of(path: &std::path::Path) -> Option<Exe> {
+        let m = std::fs::metadata(path).ok()?;
+        let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        Some(Exe { path: path.to_path_buf(), len: m.len(), modified, id: file_id(&m) })
+    }
+
+    /// Is another file at its path now (or none)?
+    pub(crate) fn changed(&self) -> bool { Exe::of(&self.path).as_ref() != Some(self) }
+}
+
+/// The file's device and inode: a file renamed onto the path is another file, though it has the same length and time.
+#[cfg(unix)]
+fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &std::fs::Metadata) -> (u64, u64) { (0, 0) }
 
 #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (a library's and `pondra serve`'s, the doors half's)
 /// The host's ends of what its nodes tell it: their failures, restarts and the close (`events`), and their lakes'
@@ -93,7 +137,21 @@ impl Host {
     pub fn new() -> (Host, Told) {
         let (events, events_rx) = mpsc::unbounded_channel();
         let (moves, moves_rx) = mpsc::unbounded_channel();
-        (Host { events, moves, beside: false }, Told { events: events_rx, moves: moves_rx })
+        (Host { events, moves, beside: false, program: None }, Told { events: events_rx, moves: moves_rx })
+    }
+
+    /// The program's host (`pondra serve <lake>`): a host, with the executable the program runs as now and `idle_exit`.
+    /// Its node restarts in place as a library's does, unless the executable changed since (`changed_exe`), and a
+    /// failure ends the program (`ends`).
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+    pub fn program(idle_exit: Duration) -> (Host, Told) {
+        let (mut host, told) = Host::new();
+        let exe = std::env::current_exe().ok().and_then(|p| Exe::of(&p));
+        if exe.is_none() {
+            eprintln!("the program can't read its own file: its node restarts in place, so after an upgrade start it again");
+        }
+        host.program = Some(Program { exe, idle_exit });
+        (host, told)
     }
 
     /// A host that keeps its node in its process beside others (`beside`), and its end of what the node tells it. Its
@@ -103,11 +161,27 @@ impl Host {
         let (events, events_rx) = mpsc::unbounded_channel();
         let (moves, _) = mpsc::unbounded_channel();
         let (_, moves_rx) = mpsc::unbounded_channel();
-        (Host { events, moves, beside: true }, Told { events: events_rx, moves: moves_rx })
+        (Host { events, moves, beside: true, program: None }, Told { events: events_rx, moves: moves_rx })
     }
 
     /// Does it keep its node in its process beside others (`Host::beside`)?
     pub(crate) fn keeps_beside(&self) -> bool { self.beside }
+
+    /// Is this the program's host (`Host::program`)? Then a failure ends the program, and so its supervisor: a library's node
+    /// stays failed until it is closed.
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+    pub(crate) fn ends(&self) -> bool { self.program.is_some() }
+
+    /// How long the program's node may go unused before it stops (`--idle-exit`): zero for none, and for no program.
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+    pub(crate) fn idle_exit(&self) -> Duration { self.program.as_ref().map_or(Duration::ZERO, |p| p.idle_exit) }
+
+    /// Is the node restarted in place: a host's (`beside`), a library's, or the program's while its executable is the one it
+    /// started with. Else the program runs its new executable (`restart_with`).
+    fn in_place(&self) -> bool { self.beside || self.program.as_ref().is_some_and(|p| p.exe.as_ref().is_none_or(|e| !e.changed())) }
+
+    /// The program's executable, when another file is at its path now (an upgrade): the restart runs that one.
+    pub(crate) fn changed_exe(&self) -> Option<&std::path::Path> { self.program.as_ref()?.exe.as_ref().filter(|e| e.changed()).map(|e| e.path.as_path()) }
 
     /// Tells the host `e` (a library's close, which is the host's own).
     #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the library's close sends it)
@@ -130,6 +204,8 @@ pub(crate) enum Event {
     Failed(String),
     /// `Opened::close`.
     Close,
+    /// The node's member claimed term n: the host leads it beside the node (`Lifecycle::hand_over`).
+    Lead(u64),
 }
 
 /// The lifecycle of a node in this process (`lifecycle::Lifecycle`): the program's, a library's (`hosted`) or a page's.
@@ -140,6 +216,7 @@ pub struct Native {
     host: Option<Host>, // (who is told of its failures and restarts, and takes its lake's moves: `Options::host`)
     claims: Arc<crate::node_state::Claims>, // (the node's: its restart says in them that it is coming back, `restart_with`)
     node: std::sync::OnceLock<std::sync::Weak<crate::node_state::NodeState>>, // (the node it is the lifecycle of: its restart lets its requests answer first)
+    handed: AtomicBool, // (its term is led beside it now: its own trouble ends it alone, never the node its host runs now)
 }
 
 /// A node's state as the code below the hosts sees it, with this host's lifecycle: a guest's when `guest`.
@@ -149,17 +226,34 @@ pub fn native(guest: bool) -> Arc<crate::node_state::NodeState> { native_with(gu
 /// `native`, the node starting with `settings` (`Options::settings`) under `host` (`Options::host`).
 pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: Option<Host>, given: &crate::node_state::Given) -> Arc<crate::node_state::NodeState> {
     let claims = Arc::<crate::node_state::Claims>::default();
-    let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default() });
+    let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default(), handed: Default::default() });
     let node = crate::node_state::NodeState::claiming(native.clone(), settings, claims, given);
     let _ = native.node.set(Arc::downgrade(&node));
     node
 }
 
 impl crate::lifecycle::Lifecycle for Native {
-    fn stop(&self, why: String) { stop(why, self.host.as_ref()) }
+    fn stop(&self, why: String) {
+        if self.handed.load(SeqCst) {
+            eprintln!("the node that claimed, retiring beside the one that leads: {why}");
+            return;
+        }
+        stop(why, self.host.as_ref())
+    }
     fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! {
+        if self.handed.load(SeqCst) {
+            // (the task that asked ends; the host halts this node once it is idle, and nothing starts again here)
+            std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
+        }
         let node = self.node.get().and_then(std::sync::Weak::upgrade);
         restart_with(self.guest, &self.claims, why, carried, self.host.as_ref(), node.as_deref())
+    }
+    fn hand_over(&self, why: &str, term: u64) -> bool {
+        let Some(host) = self.host.as_ref().filter(|h| !self.guest && restarts_in_place(Some(h))) else { return false };
+        self.handed.store(true, SeqCst);
+        self.say(&format!("{why}: term {term} is led beside this node, in this process"));
+        host.tell(Event::Lead(term));
+        true
     }
     /// (a library's host and a `pondra sql` guest's shell show only trouble, so there it is not said)
     fn say(&self, line: &str) {
@@ -225,10 +319,11 @@ impl crate::lifecycle::Lifecycle for PageLife {
 
 /// The node starts again to rejoin its cluster (`Lifecycle::restart`), with settings of the command line's own for the
 /// next run (`pondra sql`'s job and its tries: `env.rs`), on top of what this process was given. A guest sent back five times gives up: its statement
-/// fails, saying why. In a library the node is halted and started again in place: the supervisor is told, and the
-/// task that asked unwinds, past the panic hook (a host's error reporting sees no panic for a takeover); the supervisor
-/// lets the node's requests answer before it halts it (`drain::rejoin`). In the program `node`'s requests answer first
-/// too, then the same binary runs again (`run::exec_again`). A guest's one statement is the one restarting: it waits for
+/// fails, saying why. In the program and a library the node is halted and started again in place: the supervisor is told,
+/// and the task that asked unwinds, past the panic hook (a host's error reporting sees no panic for a takeover); the
+/// supervisor lets the node's requests answer before it halts it (`drain::rejoin`). The program's one changes when its
+/// executable file changed since it started (an upgrade put another binary there): then the node's requests answer first
+/// too, and the binary runs again (`run::exec_again`). A guest's one statement is the one restarting: it waits for
 /// nothing. On a page there is no program to run again, so a restart is a stop until the page decides otherwise (L2's
 /// answer in the design).
 fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carried: &[(&str, String)], host: Option<&Host>, node: Option<&crate::node_state::NodeState>) -> ! {
@@ -243,11 +338,14 @@ fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carr
     if !guest {
         coming_back(claims);
     }
-    if hosted() || host.is_some_and(Host::keeps_beside) {
+    if restarts_in_place(host) {
         if let Some(h) = host {
             h.tell(Event::Restart(why.to_string())); // (in place: a library's host keeps its process, a lakes server its other databases)
         }
         std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
+    }
+    if let Some(path) = host.and_then(Host::changed_exe) {
+        eprintln!("the program at {} changed since it started: the node runs it again", path.display());
     }
     #[cfg(feature = "doors")]
     {
@@ -265,6 +363,10 @@ fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carr
         unreachable!("stop ends an unhosted process")
     }
 }
+
+/// Is the node restarted in place: this process is a library's (`hosted`), or its host keeps it so (`Host::in_place`). A
+/// library's host is `Host::new`, which is not in place itself: the process is hosted.
+fn restarts_in_place(host: Option<&Host>) -> bool { hosted() || host.is_some_and(Host::in_place) }
 
 /// Our claims' lock files say we're coming back: an exec, a new process on Windows, or a node halted in place lets go of
 /// them for a moment, and nobody here may take that for our end within 30 s of this (`terms::gone_here`).
@@ -868,6 +970,31 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// The program's executable is told apart from another file at its path: an appended byte, another file renamed onto
+    /// the path (the same length and time, so only its inode differs), and no file at all. Read again, it is not changed.
+    #[cfg(unix)]
+    #[test]
+    fn a_programs_file_changed_is_told_apart() {
+        use super::Exe;
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("pondra-exe-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&path, b"first binary").unwrap();
+        let exe = Exe::of(&path).unwrap();
+        assert!(!exe.changed(), "the file it was read from");
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"!").unwrap();
+        assert!(exe.changed(), "a byte appended");
+        let exe = Exe::of(&path).unwrap();
+        assert!(!exe.changed(), "the file as it is now");
+        let fresh = path.with_file_name(format!("{}-fresh", path.file_name().unwrap().to_string_lossy()));
+        std::fs::write(&fresh, b"second binar!").unwrap(); // (as long as `first binary!`, and as old)
+        std::fs::File::options().write(true).open(&fresh).unwrap().set_modified(std::time::UNIX_EPOCH + exe.modified.unwrap()).unwrap();
+        std::fs::rename(&fresh, &path).unwrap();
+        assert!(exe.changed(), "another file renamed onto its path");
+        std::fs::remove_file(&path).unwrap();
+        assert!(exe.changed(), "no file at its path");
+        assert!(Exe::of(&path).is_none());
+    }
+
     /// A node started again at its own address after it stepped down leads the next term, and reads two objects to decide
     /// it (the newest term's record and its alive mark, side by side): whether that term stepped down (`cluster/left`) is
     /// asked only by a node that may be coming back from its own restart (`cluster::coming_back`: its lock still held
@@ -898,7 +1025,7 @@ mod tests {
         use crate::lifecycle::{Lifecycle, Move, NO_MOVE};
         let to = |to: &str| Move { from: "memory://a".into(), to: to.into(), copied: Default::default() };
         let (host, mut told) = super::Host::new();
-        let node = super::Native { guest: false, settings: crate::settings::Values::now(), host: Some(host), claims: Default::default(), node: Default::default() };
+        let node = super::Native { guest: false, settings: crate::settings::Values::now(), host: Some(host), claims: Default::default(), node: Default::default(), handed: Default::default() };
         assert!(node.movable());
         node.move_lake(to("/tmp/b")).unwrap();
         assert_eq!(told.moves.try_recv().map(|m| m.to).ok().as_deref(), Some("/tmp/b"));
@@ -907,7 +1034,7 @@ mod tests {
         drop(told); // (the host is gone)
         assert!(!node.movable());
         assert_eq!(node.move_lake(to("/tmp/c")).unwrap_err().to_string(), NO_MOVE);
-        let alone = super::Native { guest: false, settings: crate::settings::Values::now(), host: None, claims: Default::default(), node: Default::default() };
+        let alone = super::Native { guest: false, settings: crate::settings::Values::now(), host: None, claims: Default::default(), node: Default::default(), handed: Default::default() };
         assert!(!alone.movable());
         assert_eq!(alone.move_lake(to("/tmp/d")).unwrap_err().to_string(), NO_MOVE);
     }
