@@ -111,6 +111,7 @@ row_scan engine
 authored engine
 avg engine
 hll engine
+quantile_sketch engine
 branch engine
 backup engine
 memory engine  # (a lake in memory moving out: ALTER DATABASE … SET LOCATION's copy and settle; the host only stops and starts the node)
