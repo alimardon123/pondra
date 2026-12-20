@@ -702,7 +702,9 @@ mod tests {
         let ctx = SessionContext::new();
         super::register(&ctx, lake.clone());
         Principal::token(Role::Write).scope.onto(&ctx);
-        ctx.sql("SELECT nextval('s')").await?.collect().await?; // (a writer's moves it, told after its functions were registered)
+        // (a writer's may move it, told after its functions were registered: refused only for want of a leader, which this lake hasn't)
+        let e = ctx.sql("SELECT nextval('s')").await?.collect().await.expect_err("no leader here");
+        assert!(format!("{e:#}").contains("lake's leader") && !format!("{e:#}").contains("permission denied"), "{e:#}");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
