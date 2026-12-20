@@ -1,7 +1,7 @@
 # ADR-080: Who made a commit's rows
 
-**Date:** 2026-12-20 · **Status:** accepted, built in W1 (pieces 1 to 4: the record, the leader's and the followers' naming,
-the change feed's `_changed_by`) · **Builds on:** ADR-005 (every node writes), ADR-028 (one vocabulary, open writes), ADR-029 (other engines' file commits)
+**Date:** 2026-12-20 · **Status:** accepted; W1's pieces 1, 3 and 4 are built (the record, the leader's and the followers'
+naming, the change feed's `_changed_by`), piece 2 (the doors' own writes) is L3's, next · **Builds on:** ADR-005 (every node writes), ADR-028 (one vocabulary, open writes), ADR-029 (other engines' file commits)
 
 ## Context
 
@@ -27,6 +27,8 @@ they were before.
 
 **Who.**
 - A transaction's author is its first write that went through (`Txn::by`). COPY FROM STDIN, in one, is named too.
+  A SET ROLE between its writes doesn't change it: the whole commit names its first write's role. Postgres keeps no
+  author per row, so this is a choice, not a lost answer.
 - A caller below admin at `/cluster/files` and `/cluster/commit` is its own author (`peers::writers_own`). It can't name another.
 - The node's own work is `pondra`.
 
@@ -47,7 +49,10 @@ again, it takes the column.
 
 ## Not yet
 
-- The NULL list above is P2's and L3's work: `Writer::queue` will fill `Src::by` for the writes that now name no one.
+- Writes outside a transaction that name no one yet, so read NULL: `INSERT … VALUES`, a keyed table's UPDATE, DELETE,
+  one-key MERGE and key-checked INSERT, COPY FROM STDIN, `/append`, Flight DoPut, Kafka, Iceberg REST commits and a
+  materialized view's own rows. W1 piece 2 (L3) names them: `Writer::queue` fills `Src::by` from its writer's principal.
+- Rows committed before format 34 read NULL for good: what was not recorded can't be learned later.
 - Delta's commitInfo `userName` (L2).
 - Iceberg's snapshot summary, which waits for the freeze to end.
 - Undo by statement and by lineage, which read `By::statement` later.

@@ -125,8 +125,11 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
     let mut out = vec![];
     for ((n, seg), rows) in segs.iter().zip(fetched) {
         let (n, mut pos, mut mine) = (*n, 0u64, vec![]);
-        // (a log batch lies inside one part: its author is the part's, found by where the part ends, its rows counted as they lie)
-        let ends: Vec<u64> = seg.parts.get(table).map_or(vec![], |p| p.iter().scan(0u64, |sum, x| { *sum += x.2; Some(*sum) }).collect());
+        // (where each of the table's parts ends, its rows counted as they lie: a log row's author is its part's, `_changed_by`)
+        let ends: Vec<u64> = match by {
+            true => seg.parts.get(table).map_or(vec![], |p| p.iter().scan(0u64, |sum, x| { *sum += x.2; Some(*sum) }).collect()),
+            false => vec![],
+        };
         for (b, logged) in rows.iter() {
             let mut b = match &target {
                 Some(s) if sys && *logged => conform(&crate::sys::derive(b, n, pos, seg.ts_ms)?, s)?,
@@ -140,11 +143,12 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
                 b = with_column(&b, Field::new("_ord", DataType::UInt64, false), ords)?;
             }
             if by {
-                let author = match *logged {
-                    true => seg.author(table, ends.partition_point(|&e| e <= at)),
-                    false => seg.filed_by(table),
+                // (row by row: a batch the tail cache holds may span parts, and so authors)
+                fn user(a: Option<&crate::log::By>) -> Option<&str> { a.map(|a| a.user.as_str()) }
+                b = match *logged {
+                    true => with_changed_by(&b, (at..pos).map(|p| user(seg.author(table, ends.partition_point(|&e| e <= p)))))?,
+                    false => with_changed_by(&b, std::iter::repeat(user(seg.filed_by(table))).take(b.num_rows()))?,
                 };
-                b = with_changed_by(&b, std::iter::repeat(author.map(|a| a.user.as_str())).take(b.num_rows()))?;
             }
             mine.push(b);
         }
