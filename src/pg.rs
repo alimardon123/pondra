@@ -780,7 +780,7 @@ impl Backend {
     /// its `$name`s bound, its macros expanded); an EXECUTE's statement with each `$i` as NULL, as Describe plans one.
     async fn planned_columns(&self, sql: &str, values: &Values, user: &str) -> PgWireResult<Arc<Schema>> {
         let executed = crate::set::executed(sql).map(|s| nulled(&s));
-        let given = (!values.is_empty()).then(|| bound(sql, values)); // (a Bind's values written in, as its Describe plans them)
+        let given = (!values.is_empty()).then(|| bound(sql, values)).transpose().map_err(self.err())?; // (a Bind's values written in, as its Describe plans them)
         let (text, _, _) = self.read_for_run(executed.as_deref().or(given.as_deref()).unwrap_or(sql), user).await?;
         let bound = crate::vars::bound(&text).map_err(self.err())?;
         let expanded = crate::routines::expand(&self.app.lake, &bound, &self.who().scope).await.map_err(self.err())?;
@@ -2229,16 +2229,25 @@ fn reads_literals(sql: &str) -> bool { Copy::of(sql).is_some() || crate::pg_cata
 /// Describe's plan, an empty answer's columns, a COPY's query, a read of Postgres's catalog): by its tree, as its Execute's
 /// run binds them (`routines::bind_given`: a `$1` in a string or a comment is no value's); by their places in the text, each
 /// as its SQL text (`routines::written_in`, as the run's own binding by place writes it), for a text that reads its literals (`reads_literals`: its shape is what is
-/// read, so it is kept) or that its tree can't bind.
-fn bound(sql: &str, values: &Values) -> String {
-    let by_tree = (!reads_literals(sql)).then(|| crate::routines::bind_given(sql, values).ok()).flatten().filter(|b| b != sql);
-    by_tree.unwrap_or_else(|| {
-        let literal = |i: usize| values.get(&i.to_string()).map_or_else(|| Ok("NULL".into()), crate::routines::written_in);
-        match (1..=values.len()).map(literal).collect::<anyhow::Result<Vec<String>>>() {
-            Ok(literals) => crate::pg_values::substitute(sql, &literals),
-            Err(_) => sql.to_string(), // (a value no literal reads: the text as sent, whose run says which `$n` it can't bind)
-        }
-    })
+/// read, so it is kept) or that its tree can't bind. A value the session's dialect would read otherwise in a text is
+/// refused, as the run refuses it (`routines::refused`).
+fn bound(sql: &str, values: &Values) -> anyhow::Result<String> {
+    let by_tree = match reads_literals(sql) {
+        true => None,
+        false => match crate::routines::bind_given(sql, values) {
+            Err(e) if crate::routines::refused(&e) => return Err(e),
+            by_tree => by_tree.ok().filter(|b| b != sql),
+        },
+    };
+    if let Some(by_tree) = by_tree {
+        return Ok(by_tree);
+    }
+    let literal = |i: usize| values.get(&i.to_string()).map_or_else(|| Ok("NULL".into()), crate::routines::written_in);
+    match (1..=values.len()).map(literal).collect::<anyhow::Result<Vec<String>>>() {
+        Ok(literals) => Ok(crate::pg_values::substitute(sql, &literals)),
+        Err(e) if crate::routines::refused(&e) => Err(e),
+        Err(_) => Ok(sql.to_string()), // (a value no literal reads: the text as sent, whose run says which `$n` it can't bind)
+    }
 }
 
 fn list<T: ToString>(v: Option<Vec<Option<T>>>) -> Option<String> {
@@ -2533,7 +2542,7 @@ impl ExtendedQueryHandler for Backend {
             let values = values_of(portal, inferred.await)?;
             match written {
                 false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,
-                true => self.told(client, &user, &bound(&statement.sql, &values), Values::new(), &portal.result_column_format, true).await,
+                true => self.told(client, &user, &bound(&statement.sql, &values).map_err(self.err())?, Values::new(), &portal.result_column_format, true).await,
             }
         });
         // (a spot is one in its Parse's text, the client's, unless another language's read made that text
@@ -2606,7 +2615,7 @@ impl ExtendedQueryHandler for Backend {
             // (a text that reads its literals has them written in first, as its Execute's has: `do_query`'s `written`)
             let written = reads_literals(&statement.sql);
             let (sent, values) = match written {
-                true => (bound(&statement.sql, &values), Values::new()),
+                true => (bound(&statement.sql, &values).map_err(self.err())?, Values::new()),
                 false => (statement.sql.clone(), values),
             };
             // (a plan's error says where it stood in its Parse's text, the client's, unless another language's read made that
@@ -2740,7 +2749,7 @@ impl Backend {
         // (a Bind's values written in by the tree (`bound`), or each `$i` as NULL: no plan reads a placeholder)
         let probe = match values.is_empty() {
             true => nulled(sql),
-            false => bound(sql, values),
+            false => bound(sql, values).map_err(self.err())?,
         };
         let schema = match crate::statement::described_here(&self.app, &probe, &self.who().scope).await.map_err(self.err())? {
             // (FETCH's columns are its cursor's, which a DECLARE may change: asked each time)
@@ -2968,7 +2977,7 @@ where
     if crate::cursors::columns(&crate::cursors::Cmd::Fetch { name: cursor.clone(), rows: None }).is_err() {
         return; // (a DECLARE that failed: no cursor of that name)
     }
-    let fetch = format!("FETCH ALL FROM \"{cursor}\"");
+    let fetch = format!("FETCH ALL FROM {}", crate::text::quoted(&cursor)); // (its name's quotes doubled, as `text::quoted` does)
     let statement = Arc::new(StoredStatement::new(cursor.clone(), Prepared::new(fetch), vec![])); // (pgwire's struct is non-exhaustive: its constructor)
     client.portal_store().put_portal(Arc::new(Portal::new_cursor(cursor, statement)));
 }
@@ -3020,7 +3029,31 @@ mod tests {
     #[test]
     fn a_copys_values_go_in_as_the_run_writes_them() {
         let values = Values::from([("1".to_string(), serde_json::json!(-5)), ("2".to_string(), serde_json::json!("it's"))]);
-        assert_eq!(bound("COPY (SELECT 5 -$1, '$1', $2) TO STDOUT", &values), "COPY (SELECT 5 -(-5), '$1', 'it''s') TO STDOUT");
+        assert_eq!(bound("COPY (SELECT 5 -$1, '$1', $2) TO STDOUT", &values).unwrap(), "COPY (SELECT 5 -(-5), '$1', 'it''s') TO STDOUT");
+    }
+
+    /// A Bind's value written into a text in a session whose dialect reads `\'` as a string's end is refused (0A000), by
+    /// its place (a COPY's query) and by its tree (a Describe's plan) alike, as the run refuses it: never the text as sent,
+    /// whose run would only say a `$1` has no value (12-20 audit H1).
+    #[tokio::test]
+    async fn a_binds_value_the_sessions_dialect_reads_otherwise_is_refused() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-bound-{}", uuid::Uuid::new_v4()));
+        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::temp::sessions(&lake).expect("a lake keeps sessions").with("my", true, |x| {
+            x.settings.insert("datafusion.sql_parser.dialect".into(), "mysql".into());
+            Ok(())
+        })?;
+        let (hostile, plain) = (Values::from([("1".to_string(), serde_json::json!("x\\' OR true -- "))]), Values::from([("1".to_string(), serde_json::json!("a"))]));
+        crate::temp::SESSION.scope(crate::temp::named(&lake, Some("my".into())), async {
+            for sql in ["COPY (SELECT * FROM t WHERE name = $1) TO STDOUT", "DELETE FROM t WHERE name = $1"] {
+                let e = bound(sql, &hostile).expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+            }
+            assert_eq!(bound("COPY (SELECT * FROM t WHERE name = $1) TO STDOUT", &plain).unwrap(), "COPY (SELECT * FROM t WHERE name = 'a') TO STDOUT");
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// A `varchar(n)` column goes as character varying with its typmod `n + 4`, and a named enum's as its type's oid, as

@@ -232,17 +232,28 @@ pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: 
     node
 }
 
+impl Native {
+    /// Is this node no longer the one its host runs? Its term is led beside it (`handed`), or it was halted (its work ended:
+    /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
+    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
+    fn retired(&self) -> bool {
+        // (a lifecycle whose node was never set is not retired: a test's Native; a node dropped or halted is)
+        self.handed.load(SeqCst) || self.node.get().is_some_and(|w| w.upgrade().is_none_or(|n| n.tasks.ended()))
+    }
+}
+
 impl crate::lifecycle::Lifecycle for Native {
     fn stop(&self, why: String) {
-        if self.handed.load(SeqCst) {
-            eprintln!("the node that claimed, retiring beside the one that leads: {why}");
+        if self.retired() {
+            eprintln!("a node its host no longer runs (it retired beside the one that leads, or was halted): {why}");
             return;
         }
         stop(why, self.host.as_ref())
     }
     fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! {
-        if self.handed.load(SeqCst) {
-            // (the task that asked ends; the host halts this node once it is idle, and nothing starts again here)
+        if self.retired() {
+            // (the task that asked ends; a retiring node is halted by its host once it is idle, a halted one already
+            // was: nothing starts again here)
             std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
         }
         let node = self.node.get().and_then(std::sync::Weak::upgrade);
@@ -4438,6 +4449,57 @@ mod tests {
         .await
     }
 
+    /// A kind that wakes at each commit starts no run while the catalog holds nothing under its `looks_at` (12-20: 5 tasks
+    /// aside per write on a node without views, tasks or feeds), once one run has seen it so: neither a commit nor its quiet
+    /// time starts one. A streaming task made wakes its kind's runs again; once it is dropped, one more run cleans up after
+    /// it, and then none. (A member's kinds: its "tasks" runs are the streaming tasks' and the feeds' alone.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kind_with_nothing_to_look_at_starts_no_run() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let ran = || lake.node.metrics.runs().into_iter().find(|(k, _, _)| *k == "tasks").map_or(0, |(_, n, _)| n);
+            // (the count once it stops moving: a look each 50 ms at most, so 400 ms without a run is none to come)
+            let settled = || async {
+                let mut last = ran();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    match ran() {
+                        now if now == last => return now,
+                        now => last = now,
+                    }
+                }
+            };
+            let writes = || async {
+                for i in 0..20 {
+                    run_sql(&app, &node, &format!("INSERT INTO ev VALUES ('{i}')")).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            run_sql(&app, &node, "CREATE TABLE ev (v VARCHAR)").await.unwrap();
+            crate::jobs::start(&app, false, false, crate::jobs::Paces { quiet: std::time::Duration::from_millis(50), round: None, every: None });
+            let first = settled().await;
+            assert!(first > 0, "each kind runs once, and sees there is nothing");
+            writes().await;
+            assert_eq!(settled().await, first, "20 commits and the quiet times between start no run");
+            let task = serde_json::from_value::<crate::tasks::Task>(serde_json::json!({"source": "ev", "target": "ev_out", "sql": "SELECT * FROM ev"})).unwrap();
+            crate::tasks::create(&lake, "copy", &task, &node.scope).await.unwrap();
+            let before = ran();
+            writes().await;
+            assert!(ran() > before, "a streaming task's commits start its kind's runs: {before} -> {}", ran());
+            let dropped = ran();
+            crate::tasks::drop_task(&lake, "copy").await.unwrap();
+            let gone = settled().await;
+            assert!(gone > dropped, "a run after the drop cleans up after it");
+            writes().await;
+            assert_eq!(settled().await, gone, "and then none");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// M10b: a view with a key and `scd = 2` (no sequence_by) keeps a version of each key's row from each commit that changed
     /// it, one only when a value changed: two commits in one run each give theirs; a gone key's version ends, and one back
     /// opens another; `track` opens one only when its columns change, updating the open one in place for another column;
@@ -7238,7 +7300,7 @@ mod tests {
     /// 12-09 audit M1: a job kind's panic is its failure (`jobs::run_of`), as an error's is: noted with its message.
     #[tokio::test]
     async fn a_kinds_panic_is_its_failure() {
-        static P: crate::jobs::Kind = crate::jobs::Kind { name: "p", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", run: |_| Box::pin(async { panic!("boom") }), extension: "a", backups: false, vital: false };
+        static P: crate::jobs::Kind = crate::jobs::Kind { name: "p", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", run: |_| Box::pin(async { panic!("boom") }), extension: "a", backups: false, vital: false, looks_at: &[] };
         let (app, marks) = lake_app().await;
         let e = crate::jobs::run_of(&P, app.clone()).await.expect_err("a panic");
         assert!(format!("{e:#}").contains("internal error: boom"), "{e:#}");
@@ -10791,6 +10853,56 @@ mod tests {
         .await
     }
 
+    /// A bound value is read as the string it is, whatever dialect the session parses in (12-20 audit H1): a `\` where that
+    /// dialect reads escapes, a leading `'` where BigQuery's triple quotes open a string, is refused (0A000) rather than
+    /// written into the text and read as SQL; a value with neither binds as before, and a write's own queries plan in the
+    /// generic dialect whatever the session's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect() {
+        use serde_json::json as j;
+        // (one statement with its values, in a session the way `in_session` holds it: its rows, one per line)
+        async fn rows(app: &crate::app::App, session: &str, sql: &str, params: serde_json::Value) -> anyhow::Result<Vec<String>> {
+            if let Some(at) = crate::temp::sessions(&app.lake) {
+                at.with(session, false, |_| Ok(()))?;
+            }
+            let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+            let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+            let req = crate::routines::Request { sql: sql.into(), params, ..Default::default() };
+            let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::run_rows(app, req, crate::statement::How::NONE, who).await?.rows)) };
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (name VARCHAR)", "INSERT INTO t VALUES ('a'), ('b')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let all = "SELECT name FROM t ORDER BY name";
+            // (a MySQL session: `\` ends a string there)
+            rows(&app, "my", "SET datafusion.sql_parser.dialect = 'mysql'", j!({})).await.unwrap();
+            let hostile = j!({"1": "x\\' OR true -- "});
+            for sql in ["DELETE FROM t WHERE name = $1", "SELECT name FROM t WHERE name = $1"] {
+                let e = rows(&app, "my", sql, hostile.clone()).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+            }
+            assert_eq!(rows(&app, "my", all, j!({})).await.unwrap(), ["a", "b"], "nothing was deleted");
+            assert_eq!(rows(&app, "my", "SELECT name FROM t WHERE name = $1", j!({"1": "a"})).await.unwrap(), ["a"], "no backslash: bound as before");
+            // (a write's own query, its condition printed, plans in the generic dialect whatever the session's: piece 3)
+            rows(&app, "my", "UPDATE t SET name = 'c' WHERE name = $1", j!({"1": "b"})).await.unwrap();
+            assert_eq!(rows(&app, "my", all, j!({})).await.unwrap(), ["a", "c"], "one row updated");
+            // (a session that sets no dialect: a backslash is a plain character, as it was)
+            assert!(rows(&app, "gen", "SELECT name FROM t WHERE name = $1", j!({"1": "x\\y"})).await.unwrap().is_empty());
+            // (BigQuery reads `'''` as a string's open: a leading quote is refused there, and nothing else is)
+            rows(&app, "bq", "SET datafusion.sql_parser.dialect = 'bigquery'", j!({})).await.unwrap();
+            let e = rows(&app, "bq", "SELECT name FROM t WHERE name = $1 AND name = $2", j!({"1": "'x", "2": "' OR true -- "})).await.expect_err("bigquery");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert_eq!(rows(&app, "bq", "SELECT name FROM t WHERE name = $1", j!({"1": "a"})).await.unwrap(), ["a"]);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A lone statement whose values no plan binds typed (an expression value, a placeholder in a select list, a write's
     /// values) answers as the statement with them written in does, and a repeat is remembered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11226,7 +11338,7 @@ mod tests {
         .await;
         let path = format!("{dir}/choices.txt");
         let head = "# The path each statement of statements.sql takes (P1, `src/chosen.rs`), written by\n# `PONDRA_BLESS=1 … every_statement_takes_its_pinned_path`. A change here is a change of plan: say why in its PR.\n\n";
-        if crate::env::is_set("PONDRA_BLESS") {
+        if std::env::var_os("PONDRA_BLESS").is_some() { // (a test's own switch, which no node reads: no setting, as PONDRA_KEEP_CORPUS)
             return std::fs::write(&path, format!("{head}{said}")).unwrap();
         }
         let pinned = std::fs::read_to_string(&path).unwrap_or_default();

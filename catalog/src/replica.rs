@@ -260,6 +260,9 @@ pub async fn recover(lake: &Lake, me: &str, term: u64, own: Option<&ReplicaLog>)
         done.await?;
     }
     lake.cat.wait_durable(lake.cat.committed()).await; // in the bucket before anything new
+    if let Some(own) = own {
+        own.start(term); // (its own copies from older terms are committed now or never were: on disk too, so `holds` says no)
+    }
     let n = next - in_bucket - 1;
     if n > 0 {
         // (the log segments they wrote are read from now on, as a follower's commit makes them read: the read mark was

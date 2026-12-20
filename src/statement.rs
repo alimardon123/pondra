@@ -181,7 +181,16 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     if !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
         // (a write's written in where each `$n` stands, with no parse or print, `routines::bind_numbered`; else by the tree)
         let by_place = || writes_rows(&req.sql).then(|| routines::bind_numbered(&req.sql, &req.params)).flatten();
-        if let Some(bound) = by_place().or_else(|| routines::bind_given(&req.sql, &req.params).ok()).filter(|b| *b != req.sql) {
+        // (a refusal, 0A000, is the caller's answer: not read as a bind that failed, which runs the text as sent: 12-20 audit H1)
+        let by_text = match by_place() {
+            Some(bound) => Some(bound),
+            None => match routines::bind_given(&req.sql, &req.params) {
+                Ok(bound) => Some(bound),
+                Err(e) if routines::refused(&e) => return Err(e),
+                Err(_) => None,
+            },
+        };
+        if let Some(bound) = by_text.filter(|b| *b != req.sql) {
             let none = HashMap::new();
             let run = one_statement(app, &bound, &[], &none, &how, &who, takes, false);
             if let Some(ran) = Box::pin(crate::vars::run(req.params.clone(), run)).await? {

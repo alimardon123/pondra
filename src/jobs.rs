@@ -88,12 +88,20 @@ impl<P> Turns<P> {
 }
 
 impl<P: Default> Turns<P> {
+    /// `job`'s runs in `jobs`, made if it has none: its name copied only then (the runner looks at each kind at every wake).
+    fn entry<'a>(jobs: &'a mut HashMap<String, Runs<P>>, job: &str) -> &'a mut Runs<P> {
+        if !jobs.contains_key(job) {
+            jobs.insert(job.to_string(), Runs::default());
+        }
+        jobs.get_mut(job).expect("made above")
+    }
+
     /// `job`'s turn to run for the job `of` (its identity), if no run of it is going here and `ready` (its caller's pace,
     /// asked only then; it may note the turn in the job's runs) says so. A job made again under its name (another `of`)
     /// waits for the old one's run to end, then starts afresh, keeping only what `carry` takes of the old one's own pace.
     pub(crate) fn take(&self, job: &str, of: &str, carry: impl FnOnce(&mut P) -> P, ready: impl FnOnce(&mut Runs<P>) -> bool) -> Option<Turn<P>> {
         let mut jobs = self.lock();
-        let runs = jobs.entry(job.to_string()).or_default();
+        let runs = Self::entry(&mut jobs, job);
         if runs.of != of {
             if runs.running {
                 return None; // (the old job's run is still going: the new one waits for it to end)
@@ -108,7 +116,7 @@ impl<P: Default> Turns<P> {
     }
 
     /// `f` on `job`'s runs, made if it has none (a job yet to take its first turn here: rerun's REFRESH asks).
-    pub(crate) fn with_new<R>(&self, job: &str, f: impl FnOnce(&mut Runs<P>) -> R) -> R { f(self.lock().entry(job.to_string()).or_default()) }
+    pub(crate) fn with_new<R>(&self, job: &str, f: impl FnOnce(&mut Runs<P>) -> R) -> R { f(Self::entry(&mut self.lock(), job)) }
 }
 
 /// A job's turn to run here, given back once (`end`) as its run ends, or as it is dropped unfinished (a panic, or its
@@ -205,6 +213,11 @@ pub(crate) struct Kind {
     /// A panic in its run stops the node, as a `Vital::Stop` loop's did (tiering's and compaction's crash points: tier.rs
     /// `maybe_crash`, which the sim's crash test relies on).
     pub(crate) vital: bool,
+    /// The catalog's prefixes its run starts from (the records of its views, tasks or feeds; empty: it always runs). With
+    /// none under them, its turn starts no run once a run has seen them so (the one after the last went, which cleans up
+    /// after it): every commit woke each such kind on a node without any, a task aside on the queries' runtime each, about
+    /// 0.1 ms of CPU per write (12-20, pgbench).
+    pub(crate) looks_at: &'static [&'static str],
 }
 
 /// The registry's section of job kinds: each once, by name (`start` runs them).
@@ -297,10 +310,20 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
             let following = app.lake.node.drain.following();
             for k in kinds.iter().copied().filter(|k| !following && (!held || k.backups)) {
                 // (its turn when it is due and its backoff is over; the start noted: no commit since, started now)
+                let due_now = |x: &Runs<Due>| due(k.wakes, &x.own, now, &paces) && x.own.after.is_none_or(|t| t <= now);
+                // (nothing under its `looks_at`, looked at only when its turn is free and due)
+                let bare = !k.looks_at.is_empty() && r.turns.with(k.name, |x| !x.running && due_now(x)).unwrap_or(true) && nothing_at(&app.lake, k.looks_at).await;
                 let ready = |x: &mut Runs<Due>| {
-                    let go = due(k.wakes, &x.own, now, &paces) && x.own.after.is_none_or(|t| t <= now);
+                    let go = due_now(x);
                     if go {
                         (x.own.dirty, x.own.last, x.own.began, x.own.from) = (false, Some(now), Some(now), *app.lake.hwm.borrow());
+                        if std::mem::replace(&mut x.own.bare, bare) && bare {
+                            // (its last turn saw nothing either, and passed: one that found nothing, no run; the times set
+                            // above are a look's, `last` putting the next look off by `quiet`)
+                            x.failed.note(k.name, None);
+                            x.own.after = None;
+                            return false;
+                        }
                     }
                     go
                 };
@@ -326,6 +349,7 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                             x.own.left = a.lake.cat.version();
                             x.own.dirty |= failed || *a.lake.hwm.borrow() != x.own.from;
                         }
+                        x.own.bare &= !failed; // (a failed run saw something: the next bare turn runs it again, after its backoff)
                         x.failed.note(k.name, out.err().map(|e| format!("{e:#}")));
                         x.own.after = (x.failed.failures > 0).then(|| crate::clock::now() + x.failed.backoff());
                     });
@@ -352,8 +376,9 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
 }
 
 /// A kind's pace in its runs (`Runs::own`): a commit since its last start (`dirty`), when its last run started (`began`,
-/// and `from`: the log's last committed segment then) and ended (`last`, `left`: the catalog's version then), and the
-/// backoff. Set to its start while it runs, so a run isn't started twice.
+/// and `from`: the log's last committed segment then) and ended (`last`, `left`: the catalog's version then), the
+/// backoff, and whether its last turn found nothing under its `looks_at` (`bare`). Set to its start while it runs, so a run
+/// isn't started twice.
 #[derive(Default)]
 pub(crate) struct Due {
     dirty: bool,
@@ -362,6 +387,20 @@ pub(crate) struct Due {
     began: Option<crate::clock::Instant>,
     from: u64,
     left: Option<u64>,
+    bare: bool,
+}
+
+/// Whether the catalog holds no record under any of `prefixes`: a bounded look (`Catalog::scan_first`, in memory on the
+/// leader), a slow or failed one counting as something there (the runner waits no longer for it, and the run says why).
+async fn nothing_at(lake: &crate::store::Lake, prefixes: &[&str]) -> bool {
+    for p in prefixes {
+        let end = crate::records::end(p);
+        match tokio::time::timeout(Duration::from_millis(100), lake.cat.scan_first(p, &end, 1)).await {
+            Ok(Ok(found)) if found.is_empty() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// How long after its last run a kind woken by `wakes` is due by time alone: `quiet` for a `Commits` kind, its own for an
@@ -787,7 +826,7 @@ mod tests {
     #[test]
     fn two_kinds_of_one_name_are_refused() {
         use crate::registry::Section;
-        static K: Kind = Kind { name: "k", wakes: Wakes::Commits, on: On::Writers, counted: "tasks", run: |_| Box::pin(async { Ok(()) }), extension: "a", backups: false, vital: false };
+        static K: Kind = Kind { name: "k", wakes: Wakes::Commits, on: On::Writers, counted: "tasks", run: |_| Box::pin(async { Ok(()) }), extension: "a", backups: false, vital: false, looks_at: &[] };
         let mut kinds = Kinds::default();
         kinds.add(&K);
         assert!(kinds.check(&crate::registry::Registry::default()).is_ok(), "one kind of its name");

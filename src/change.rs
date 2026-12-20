@@ -620,7 +620,7 @@ tokio::task_local! {
 /// A session for the change's queries, as of `upto`. Under a MERGE's clauses (`PROPOSED`), it holds the proposed rows as
 /// `__pondra_proposed`, registered as `query::SENT`'s tables are.
 async fn session(lake: &Lake, sql: &str, upto: u64, scope: &crate::rights::Scope) -> Result<datafusion::prelude::SessionContext> {
-    let ctx = crate::query::session_for(lake, sql, "", Some(upto), scope).await?;
+    let ctx = crate::query::for_printed(crate::query::session_for(lake, sql, "", Some(upto), scope).await?);
     let ctx = if FILES.try_with(|f| *f).unwrap_or(false) { crate::engine::with_files(ctx) } else { ctx };
     if let Ok(rows) = PROPOSED.try_with(|r| r.clone()) {
         ctx.deregister_table(PROPOSED_TABLE)?;

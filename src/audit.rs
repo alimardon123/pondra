@@ -223,8 +223,7 @@ tokio::task_local! {
 
 /// A client statement's reading (`readings::running`, 12-15 audit L8): held from its start until a statement of its own
 /// begins (a procedure's, a script's: `round`). From then each of those holds its own while it runs, so a call that runs
-/// for hours holds only the files let go of since its running statements began, not since it did, and its node is busy
-/// while one of them runs long (`cluster::Cluster::yields`), not for the call's whole life.
+/// for hours holds only the files let go of since its running statements began, not since it did.
 struct Call(std::sync::Mutex<Option<crate::readings::Reading>>);
 
 /// `f`, a client statement's run, holding `reading` until a statement of its own begins (`Call`).
@@ -405,7 +404,7 @@ pub struct Held {
     end: Option<Option<String>>,
     unseen: bool, // (told that a table it holds no privilege on isn't there: `rights::noting`)
     written: bool, // (its class is written: a COPY's in a protected database too, `writes`)
-    _reading: crate::readings::Reading, // (held while it is: a long COPY's node is busy as a statement's is, `cluster::Cluster::yields`)
+    _reading: crate::readings::Reading, // (held while it is: the files let go of meanwhile stay, as a statement's do, `readings::running`)
 }
 
 impl Held {

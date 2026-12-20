@@ -2318,6 +2318,13 @@ pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     session_reading(lake, sql, None, except, upto, held, false, scope).await
 }
 
+/// `ctx` for text Pondra printed itself (`text::print`), which reads back in the generic dialect only: planned so,
+/// whatever dialect the session set, where a value's `\'` would end its string or `"a"` be a string (12-20 audit H1).
+pub fn for_printed(ctx: SessionContext) -> SessionContext {
+    ctx.state_ref().write().config_mut().options_mut().sql_parser.dialect = datafusion::config::Dialect::Generic;
+    ctx
+}
+
 /// `session_for` as of commit `at`, exactly: each table as it was then. One whose files moved past `at` (a tier round, a
 /// purge, a file commit since) is read through its past (`past::in_snapshot`), as a REPEATABLE READ snapshot reads it,
 /// and one that can't be read so (made since, its past let go, keyed with none kept: `past::as_of`) refuses it (40001).

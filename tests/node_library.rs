@@ -283,6 +283,10 @@ fn stops_on_a_panic(at: &At, dir: &Path) {
         other => panic!("the node is Failed within 20 s of the panic, not {other:?}"),
     };
     assert!(why.contains("PONDRA_CRASH"), "the failure says the panic's words: {why}");
+    // Its ports went with the failure, for every holder (`Ports::let_go`, audit 12-20 L6): a client is refused once the
+    // node's stop ends, not left in the backlog of a node that won't start again.
+    let ask = || at.send_within(&url, "SELECT 1", Duration::from_secs(1));
+    assert!(poll(10, || (ask().status == 0).then_some(())).is_some(), "the failed node's port refuses a connection within 10 s: {}", ask().label());
     node.close();
 
     let again_addr = free_addr();
