@@ -100,7 +100,7 @@ fn vacuum(p: &mut Parser) -> Result<()> {
             Ok(())
         })?;
     }
-    p.consume_token(&Token::SemiColon);
+    let _ = p.consume_token(&Token::SemiColon);
     p.expect_token(&Token::EOF)?;
     Ok(())
 }

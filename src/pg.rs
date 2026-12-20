@@ -961,7 +961,7 @@ impl Backend {
         let sql = match &c.query {
             Some(q) => q.clone(),
             None if c.columns.is_empty() => format!("SELECT * FROM {}", c.table),
-            None => format!("SELECT {} FROM {}", c.columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "), c.table),
+            None => format!("SELECT {} FROM {}", c.columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", "), c.table),
         };
         let scope = self.who().scope;
         let (batches, ran) = self.copied(&sql, &scope).await.map_err(self.err())?; // (its rows are the answer)
@@ -1798,7 +1798,7 @@ impl Copy {
         }
         let mut c = Copy { table: String::new(), columns: vec![], query: None, to, format: "text".into(), header: false, delimiter: None, null: None };
         match source {
-            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.into_iter().map(|i| i.value).collect()),
+            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.iter().map(crate::text::ident).collect()), // (`A` is a, `"A"` is A, as Postgres folds them)
             CopySource::Query(q) => c.query = Some(crate::text::print(&*q)), // (as written, its values' quotes too: `text::print`)
         }
         for o in options {
@@ -3034,6 +3034,13 @@ mod tests {
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER 1)"), Some(("t".into(), "csv".into(), true)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER off, FREEZE 0)"), Some(("t".into(), "csv".into(), false)));
         assert!(matches!(Copy::of("COPY t FROM STDIN WITH (FREEZE maybe)"), Some(Err(_))), "not a boolean: refused as before");
+    }
+
+    /// A COPY's column list folds an unquoted name to lower case and keeps a quoted one as written, as Postgres does.
+    #[test]
+    fn a_copys_columns_fold_as_postgres_names() {
+        let columns = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| c.columns);
+        assert_eq!(columns("COPY t (Id, NAME, \"Mixed\") FROM STDIN"), Some(vec!["id".into(), "name".into(), "Mixed".into()]));
     }
 
     /// A dictionary is typed as its values, as Arrow's answer sends it (`pg_type`): a Hive partition's column is TEXT, and a
