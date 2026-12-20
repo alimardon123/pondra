@@ -961,7 +961,7 @@ impl Backend {
         let sql = match &c.query {
             Some(q) => q.clone(),
             None if c.columns.is_empty() => format!("SELECT * FROM {}", c.table),
-            None => format!("SELECT {} FROM {}", c.columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "), c.table),
+            None => format!("SELECT {} FROM {}", c.columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", "), c.table),
         };
         let scope = self.who().scope;
         let (batches, ran) = self.copied(&sql, &scope).await.map_err(self.err())?; // (its rows are the answer)

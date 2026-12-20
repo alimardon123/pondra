@@ -258,7 +258,7 @@ async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafu
     for (i, (columns, deletes)) in by_columns.into_iter().enumerate() {
         let mut gone: Option<datafusion::prelude::DataFrame> = None;
         for (path, seq) in deletes {
-            let rows = ctx.read_parquet(path, Default::default()).await?.select(columns.iter().map(|c| col(format!("\"{c}\""))).chain([lit(seq).alias("__pondra_dseq")]).collect::<Vec<_>>())?;
+            let rows = ctx.read_parquet(path, Default::default()).await?.select(columns.iter().map(|c| col(crate::text::quoted(c))).chain([lit(seq).alias("__pondra_dseq")]).collect::<Vec<_>>())?;
             gone = Some(match gone { Some(g) => g.union(rows)?, None => rows });
         }
         let (data, dels) = (format!("__pondra_d{i}"), format!("__pondra_e{i}"));

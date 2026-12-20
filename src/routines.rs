@@ -181,7 +181,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 (r.kind, r.returns) = (Kind::Table, Some(format!("TABLE ({})", cols.join(", "))));
             } else if p.parse_keyword(Keyword::SETOF) {
                 let t = p.parse_data_type()?;
-                (r.kind, r.returns) = (Kind::Table, Some(format!("TABLE (\"{}\" {t})", crate::text::split(&name).1)));
+                (r.kind, r.returns) = (Kind::Table, Some(format!("TABLE ({} {t})", crate::text::quoted(crate::text::split(&name).1))));
             } else {
                 r.returns = Some(p.parse_data_type()?.to_string());
             }
@@ -1790,8 +1790,8 @@ async fn prepared(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Resu
     let r = listed(&app.lake).await?.get(&local).filter(|r| r.kind == Kind::Procedure).cloned().ok_or_else(missing)?;
     let values = arguments(name, &r, args)?;
     let select = r.params.iter().map(|p| match &p.ty {
-        Some(t) if !crate::text::loose(Some(t)) => format!("CAST(({}) AS {t}) AS \"{}\"", crate::text::print(&values[&p.name]), p.name),
-        _ => format!("({}) AS \"{}\"", crate::text::print(&values[&p.name]), p.name), // (any value, as it is)
+        Some(t) if !crate::text::loose(Some(t)) => format!("CAST(({}) AS {t}) AS {}", crate::text::print(&values[&p.name]), crate::text::quoted(&p.name)),
+        _ => format!("({}) AS {}", crate::text::print(&values[&p.name]), crate::text::quoted(&p.name)), // (any value, as it is)
     });
     let row = match r.params.is_empty() {
         true => RecordBatch::new_empty(Arc::new(datafusion::arrow::datatypes::Schema::empty())),

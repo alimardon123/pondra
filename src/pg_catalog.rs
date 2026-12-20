@@ -617,8 +617,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
     // 1,000 tables' 45. One with a view that can't be read is refused whole: then every table's, each view on its own)
     let every = match columns && !views.is_empty() {
         true => {
-            let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
-            let named: Vec<String> = views.iter().map(|(k, _)| { let (schema, view) = crate::text::split(k); format!("{}.{}", quoted(schema), quoted(view)) }).collect();
+            let named: Vec<String> = views.iter().map(|(k, _)| { let (schema, view) = crate::text::split(k); format!("{}.{}", crate::text::quoted(schema), crate::text::quoted(view)) }).collect();
             let ctx = match crate::query::session_for(lake, &format!("SELECT * FROM {}", named.join(", ")), "", None, scope).await {
                 Ok(ctx) => ctx,
                 Err(_) => crate::query::session_for(lake, "information_schema", "", None, scope).await?,
@@ -631,7 +630,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
         let name = k.as_str();
         let (schema, view) = crate::text::split(name);
         let cols: Vec<(String, DataType, bool, Option<String>)> = match &every {
-            Some(state) => match state.create_logical_plan(&format!("SELECT * FROM \"{schema}\".\"{view}\" LIMIT 0")).await
+            Some(state) => match state.create_logical_plan(&format!("SELECT * FROM {}.{} LIMIT 0", crate::text::quoted(schema), crate::text::quoted(view))).await
                 .and_then(|plan| state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})) {
                 Ok(plan) => plan.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), false, None)).collect(),
                 Err(_) => vec![],
