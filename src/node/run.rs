@@ -634,10 +634,11 @@ impl Node {
     pub(crate) async fn retire(&self) { crate::cluster::retire(self.here()).await }
 
     /// Drains the node before its stop (`drain::drain`): it stops being ready, turns new requests away, and waits for the
-    /// ones in flight and the transactions at work (ADR-079).
+    /// ones in flight and the transactions at work, rolling back the others (ADR-079).
     pub(crate) async fn drain(&self) {
         let at = self.held.lake.get().and_then(|l| crate::temp::sessions(l));
-        crate::drain::drain(self.here(), || at.as_ref().map_or(0, |at| crate::txn::working(at))).await;
+        // (the transactions at work are waited for; the rest are rolled back now: `txn::finishing`)
+        crate::drain::drain(self.here(), || at.as_ref().map_or(0, |at| crate::txn::finishing(at))).await;
         // (the transactions' row locks go to their leaders now, as the drain ends: other waits end at once, not at the lease)
         if let Some(at) = &at {
             crate::locks::release_all(at);
