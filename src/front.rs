@@ -91,7 +91,8 @@ pub struct Rolled {
 pub struct Rollup {
     /// Its name in the catalog (`local`).
     pub view: String,
-    /// Its query as written.
+    /// Its query as written; for a view that finishes its answers as it reads them (`parts`), the partial query its table
+    /// keeps, each column by its own name (`finish::split`'s).
     pub sql: String,
     /// Its columns as a read gives them, each with its Arrow type as text (`Decimal128(20, 2)`) and how its rows combine
     /// (`sum`, `min`, `max`; None for a key column).
@@ -100,6 +101,9 @@ pub struct Rollup {
     pub rows: u64,
     /// The tables it joins besides its source, sorted (`looks_up`): a query reads it only over the same join.
     pub joins: Vec<String>,
+    /// Its rows are read as its table keeps them, `"parts:<view>"` (`finish::PARTS`): a view that finishes its answers as it
+    /// reads them (an average, a distinct count, …), whose own name reads them finished.
+    pub parts: bool,
 }
 
 /// What the host's own statements made of one: a query to run in its place, or the text to go on with.

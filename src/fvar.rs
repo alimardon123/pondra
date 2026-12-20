@@ -934,7 +934,7 @@ fn exact(sums: Vec<i128>) -> ArrayRef { Arc::new(Decimal128Array::from(sums).wit
 /// 'stddev_samp' | 'stddev_pop')` answers from them.
 pub const MEAN_PARTS: &str = "pondra_mean_parts";
 pub const VAR_PARTS: &str = "pondra_var_parts";
-const PARTS_ANSWER: &str = "pondra_parts_answer";
+pub const PARTS_ANSWER: &str = "pondra_parts_answer";
 
 /// The lake's format from which a view keeps its averages and variances so (`format.rs`): a node from before can't merge them.
 pub const PARTS_FORMAT: u32 = 7;
