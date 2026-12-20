@@ -5,7 +5,7 @@
 //! of each key (sum, min, max).
 use crate::store::*;
 use anyhow::{bail, Result};
-use datafusion::arrow::array::{ArrayRef, Int64Array, UInt64Array};
+use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray, UInt64Array};
 use datafusion::logical_expr::Expr;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -56,19 +56,45 @@ pub async fn tail(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: 
 /// `filed`: file commits' rows too (`Segment::files`), as the log's readers take them; queries
 /// and tiering don't (those files are the table's already).
 pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<Vec<RecordBatch>> {
-    Ok(tail_segments(lake, table, after, upto, ord, sys, filed).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
+    Ok(tail_segments(lake, table, after, upto, ord, sys, filed, false).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
+}
+
+/// `tail_of`, with who made each row (`_changed_by`, the change feed's): a log row's is its segment's author of its part,
+/// a file commit's row is its `Filed::by`; the system columns come with them, as the feed reads them.
+pub(crate) async fn tail_by(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: bool) -> Result<Vec<RecordBatch>> {
+    Ok(tail_segments(lake, table, after, upto, false, true, filed, true).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
+}
+
+/// `b` with one more column at its end: `c`, one value a row.
+fn with_column(b: &RecordBatch, f: Field, c: ArrayRef) -> Result<RecordBatch> {
+    let mut fields = b.schema().fields().to_vec();
+    fields.push(Arc::new(f));
+    let mut cols = b.columns().to_vec();
+    cols.push(c);
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
+}
+
+/// The change feed's `_changed_by`: a nullable string, the user whose statement made the row's change (NULL: none said).
+pub(crate) fn changed_by_field() -> Field { Field::new(crate::text::CHANGED_BY, DataType::Utf8, true) }
+
+/// `b` with `_changed_by` at its end: each row's user, `None` where none said.
+pub(crate) fn with_changed_by<'a>(b: &RecordBatch, users: impl IntoIterator<Item = Option<&'a str>>) -> Result<RecordBatch> {
+    let users: StringArray = users.into_iter().collect();
+    with_column(b, changed_by_field(), Arc::new(users))
 }
 
 /// `tail_of`'s rows a segment at a time, and the newest segment the scan saw, of any table: the
 /// view held every segment up to it (commits number them in order), and of those it skipped none
 /// names the table (`Catalog::segments_naming`).
 /// (Boxed where it is made, step 16: one copy of its body in the program, not one in each codegen unit that awaits it.)
-fn tail_segments<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> futures::future::BoxFuture<'a, Result<(Vec<(u64, Vec<RecordBatch>)>, u64)>> {
-    Box::pin(tail_segments_body(lake, table, after, upto, ord, sys, filed))
+#[allow(clippy::too_many_arguments)]
+fn tail_segments<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool, by: bool) -> futures::future::BoxFuture<'a, Result<(Vec<(u64, Vec<RecordBatch>)>, u64)>> {
+    Box::pin(tail_segments_body(lake, table, after, upto, ord, sys, filed, by))
 }
 
 /// `tail_segments`' body, as its box polls it.
-async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
+#[allow(clippy::too_many_arguments)]
+async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool, by: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
     let meta = lake.cat.meta(&table_key(table)).await?;
     let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
@@ -99,24 +125,28 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
     let mut out = vec![];
     for ((n, seg), rows) in segs.iter().zip(fetched) {
         let (n, mut pos, mut mine) = (*n, 0u64, vec![]);
+        // (a log batch lies inside one part: its author is the part's, found by where the part ends, its rows counted as they lie)
+        let ends: Vec<u64> = seg.parts.get(table).map_or(vec![], |p| p.iter().scan(0u64, |sum, x| { *sum += x.2; Some(*sum) }).collect());
         for (b, logged) in rows.iter() {
-            let b = &match &target {
+            let mut b = match &target {
                 Some(s) if sys && *logged => conform(&crate::sys::derive(b, n, pos, seg.ts_ms)?, s)?,
                 Some(s) => conform(b, s)?,
                 None => b.clone(),
             };
-            if !ord {
-                pos += b.num_rows() as u64;
-                mine.push(b.clone());
-                continue;
-            }
-            let ords: ArrayRef = Arc::new(UInt64Array::from_iter_values((pos..pos + b.num_rows() as u64).map(|p| crate::log::ord(n, p))));
+            let at = pos;
             pos += b.num_rows() as u64;
-            let mut fields = b.schema().fields().to_vec();
-            fields.push(Arc::new(Field::new("_ord", DataType::UInt64, false)));
-            let mut cols = b.columns().to_vec();
-            cols.push(ords);
-            mine.push(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?);
+            if ord {
+                let ords: ArrayRef = Arc::new(UInt64Array::from_iter_values((at..pos).map(|p| crate::log::ord(n, p))));
+                b = with_column(&b, Field::new("_ord", DataType::UInt64, false), ords)?;
+            }
+            if by {
+                let author = match *logged {
+                    true => seg.author(table, ends.partition_point(|&e| e <= at)),
+                    false => seg.filed_by(table),
+                };
+                b = with_changed_by(&b, std::iter::repeat(author.map(|a| a.user.as_str())).take(b.num_rows()))?;
+            }
+            mine.push(b);
         }
         out.push((n, mine));
     }
@@ -259,7 +289,7 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
         }
     }
     let mut t = kept.as_deref().cloned().unwrap_or(Tail { of, through: after, rows: vec![], bounds: vec![], ends: vec![], bytes: 0 });
-    let (segs, seen) = tail_segments(lake, table, t.through, upto, keyed, sys, false).await?;
+    let (segs, seen) = tail_segments(lake, table, t.through, upto, keyed, sys, false, false).await?;
     t.add(segs, s)?;
     t.through = t.through.max(seen);
     let rows = t.upto_bounded(upto.unwrap_or(u64::MAX));

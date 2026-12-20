@@ -32,7 +32,7 @@ statement answers over [HTTP](/pondra/reference/http/#run-sql): `{"rows": 1}` fo
 the table for a `CREATE`. A query's or a change feed's rows are in the same agent format as HTTP's `?format=agent`: the columns once, then each row as an array in their order.
 
 `changes` takes `after` as a position from an earlier call: `0` for as far back as the log is
-kept, and left out for from now. Each row carries `_change_type`, `_row_id` and `_version`: see
+kept, and left out for from now. Each row carries `_change_type`, `_changed_by` (who made the change: the user's name, or none), `_row_id` and `_version`: see
 [system columns](/pondra/sql/system-tables/). On a keyed table the change type is `upsert`.
 
 ### Procedures as tools

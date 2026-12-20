@@ -170,7 +170,7 @@ parameter types and the other parts of a tool are in the [reference](/pondra/ref
 ## Follow changes
 
 `changes` answers what was committed to a table after a position: every insert, update and delete, each row
-with its `_change_type`, `_row_id` and `_version`, and the `position` to ask from next. `after: 0` starts from
+with its `_change_type`, `_changed_by`, `_row_id` and `_version`, and the `position` to ask from next. `after: 0` starts from
 the oldest change the node still keeps; leave `after` out to start from now. An agent that watches a table
 keeps the last `position` and asks from there. On a keyed table the change type is `upsert`.
 

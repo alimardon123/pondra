@@ -337,7 +337,7 @@ console.log(await db.view("spend", "SELECT item, sum(amount) AS total FROM order
 
 | Method | Yields |
 |---|---|
-| `db.watch(table, { after, changes })` | an async generator of a table's new rows as they commit, one object each. For a keyed table, every upsert and delete. `after` replays from that position first. `changes: true` also yields UPDATE's and DELETE's rows, each with `_change_type`, `_row_id` and `_version` |
+| `db.watch(table, { after, changes })` | an async generator of a table's new rows as they commit, one object each. For a keyed table, every upsert and delete. `after` replays from that position first. `changes: true` also yields UPDATE's and DELETE's rows, each with `_change_type`, `_changed_by` (a row leaves the key out where none is said: `row._changed_by ?? null`), `_row_id` and `_version` |
 | `db.live(sql, { params, everyMs })` | an async generator of a query's answer now, and again each time a commit changes it: an array of rows each time. An answer that comes out the same isn't sent again. A busy table is queried at most every `everyMs` (default 100) |
 
 `db.position` is where the stream has got to: a `live` answer sets it, and so does each batch of

@@ -6654,6 +6654,9 @@ def changes():
     w.join(60)
     checks["/watch?changes=true: an UPDATE as its old and new versions"] = [r["_change_type"] for r in watched] == ["update_preimage", "update_postimage"] \
         and watched[0]["_row_id"] == watched[1]["_row_id"] and watched[1]["owner"] == "w"
+    # who made it (W1 P4): both rows name the statement's user; `/watch` leaves a NULL key out of its line, so read with `.get`
+    me = q("SELECT current_user AS u")[0]["u"]
+    checks["/watch?changes=true: both rows of the UPDATE name who made it (_changed_by)"] = [r.get("_changed_by") for r in watched] == [me, me]
     # Delta readers, once the change is tiered and purged
     opts = {} if not A.s3 else {"AWS_ENDPOINT_URL": os.environ["AWS_ENDPOINT"], "AWS_ACCESS_KEY_ID": os.environ["AWS_ACCESS_KEY_ID"], "AWS_SECRET_ACCESS_KEY": os.environ["AWS_SECRET_ACCESS_KEY"],
                                 "AWS_REGION": "auto", "AWS_ALLOW_HTTP": os.environ.get("AWS_ALLOW_HTTP", "false")}

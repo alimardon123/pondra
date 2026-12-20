@@ -3370,6 +3370,198 @@ mod tests {
         .await
     }
 
+    /// Runs `steps` on P3's 32 MiB thread: a debug build's write path needs more than the test thread's 8 MiB.
+    fn on_big_stack<F: std::future::Future<Output = ()> + 'static>(steps: fn() -> F) {
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(move || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// `changes(t)` by change type and who made it, as `run_sql` answers (a NULL author reads "-").
+    async fn feed_by(app: &crate::app::App, t: &str) -> String {
+        let node = crate::auth::Principal::node();
+        run_sql(app, &node, &format!("SELECT _change_type, coalesce(_changed_by, '-') AS by, count(*) AS n FROM changes({t}) GROUP BY 1, 2 ORDER BY 1, 2")).await.unwrap()
+    }
+
+    /// The change feed names who made each change (W1 P4, `_changed_by`): the user whose statement made it, and NULL where
+    /// its writer said none.
+    #[test]
+    fn the_change_feed_names_who_made_each_change() {
+        on_big_stack(exit_steps);
+    }
+
+    async fn exit_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let u = crate::auth::Principal { name: "u".into(), ..crate::auth::Principal::node() }.at("pg", None);
+            let u_by = crate::log::By { user: "u".into(), door: "pg".into(), statement: None };
+            Box::pin(in_session(&app, "s", "CREATE TABLE t (x BIGINT)")).await.unwrap();
+            Box::pin(in_session_as(&app, "s", &u, "INSERT INTO t SELECT CAST(1 AS BIGINT) AS x")).await.unwrap();
+            assert_eq!(newest_naming(&lake, "t").await.filed_by("t"), Some(&u_by), "a file write");
+            Box::pin(in_session_as(&app, "a", &u, "BEGIN")).await.unwrap();
+            Box::pin(in_session_as(&app, "a", &u, "INSERT INTO t VALUES (2)")).await.unwrap();
+            Box::pin(in_session_as(&app, "a", &u, "COMMIT")).await.unwrap();
+            Box::pin(in_session_as(&app, "s", &u, "UPDATE t SET x = x + 10")).await.unwrap();
+            Box::pin(in_session_as(&app, "s", &u, "DELETE FROM t WHERE x = 11")).await.unwrap();
+            Box::pin(in_session_as(&app, "s", &u, "MERGE INTO t USING (SELECT CAST(12 AS BIGINT) AS x) AS s ON t.x = s.x WHEN MATCHED THEN UPDATE SET x = 13")).await.unwrap();
+            let feed = feed_by(&app, "t").await;
+            assert!(!feed.is_empty() && feed.lines().all(|l| l.split(' ').nth(1) == Some("u")), "every row reads u:\n{feed}");
+            Box::pin(in_session_as(&app, "s", &u, "INSERT INTO t VALUES (7)")).await.unwrap();
+            // (W1 P2 names it: Writer::queue fills Src::by; this then reads 'u')
+            assert!(feed_by(&app, "t").await.lines().any(|l| l == "insert - 1"), "an autocommit INSERT says no one yet");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    #[test]
+    fn the_change_feed_names_the_node_for_its_own_work() {
+        on_big_stack(node_work_steps);
+    }
+
+    async fn node_work_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            Box::pin(in_session(&app, "s", "CREATE TABLE n (x BIGINT)")).await.unwrap();
+            Box::pin(in_session(&app, "s", "BEGIN")).await.unwrap();
+            Box::pin(in_session(&app, "s", "INSERT INTO n VALUES (1)")).await.unwrap();
+            Box::pin(in_session(&app, "s", "COMMIT")).await.unwrap();
+            assert_eq!(feed_by(&app, "n").await.trim(), "insert pondra 1", "the node's own work is pondra's");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    #[test]
+    fn a_create_table_as_names_its_author_in_the_feed() {
+        on_big_stack(create_as_steps);
+    }
+
+    async fn create_as_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let u = crate::auth::Principal { name: "u".into(), ..crate::auth::Principal::node() }.at("pg", None);
+            Box::pin(in_session_as(&app, "s", &u, "CREATE TABLE c AS SELECT CAST(5 AS BIGINT) AS x")).await.unwrap();
+            assert_eq!(feed_by(&app, "c").await.trim(), "insert u 1");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    #[test]
+    fn a_keyed_tables_changes_name_their_author() {
+        on_big_stack(keyed_steps);
+    }
+
+    async fn keyed_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let u = crate::auth::Principal { name: "u".into(), ..crate::auth::Principal::node() }.at("pg", None);
+            Box::pin(in_session(&app, "s", "CREATE TABLE k (id BIGINT PRIMARY KEY, v BIGINT)")).await.unwrap();
+            for sql in ["BEGIN", "INSERT INTO k VALUES (1, 10), (2, 20)", "UPDATE k SET v = 11 WHERE id = 1", "DELETE FROM k WHERE id = 2", "COMMIT"] {
+                Box::pin(in_session_as(&app, "a", &u, sql)).await.unwrap();
+            }
+            let feed = feed_by(&app, "k").await;
+            assert!(!feed.is_empty() && feed.lines().all(|l| l.split(' ').nth(1) == Some("u")), "upserts and deletes read u:\n{feed}");
+            Box::pin(in_session_as(&app, "s", &u, "UPDATE k SET v = 12 WHERE id = 1")).await.unwrap();
+            // (W1 P2 names it: Writer::queue fills Src::by; this then reads 'u')
+            assert!(feed_by(&app, "k").await.lines().any(|l| l.starts_with("upsert - ")), "an autocommit UPDATE says no one yet");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    #[test]
+    fn two_authors_in_one_segment_each_keep_their_own() {
+        on_big_stack(two_authors_steps);
+    }
+
+    async fn two_authors_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let (ann, bob) = (crate::log::By { user: "ann".into(), door: "pg".into(), statement: None }, crate::log::By { user: "bob".into(), door: "pg".into(), statement: None });
+            Box::pin(in_session(&app, "s", "CREATE TABLE t (x BIGINT)")).await.unwrap();
+            let one = |x: i64| datafusion::arrow::record_batch::RecordBatch::try_from_iter([("x", std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(vec![x])) as datafusion::arrow::array::ArrayRef)]).unwrap();
+            let append = |producer: &str, by: crate::log::By, x: i64| crate::log::Append { table: "t".into(), src: crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: Some(by) }, batch: one(x), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+            let f = crate::log::pack(&lake, &[append("a", ann, 21), append("b", bob, 22)]).await.unwrap();
+            app.seq.as_ref().unwrap().submit(f).await.unwrap();
+            assert_eq!(newest_naming(&lake, "t").await.parts["t"].len(), 2, "one segment, two parts");
+            let rows = run_sql(&app, &node, "SELECT x, coalesce(_changed_by, '-') AS by FROM changes(t) WHERE x > 20 ORDER BY x").await.unwrap();
+            assert_eq!(rows, "21 ann\n22 bob", "each row reads its own author");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    #[test]
+    fn a_log_append_with_no_author_reads_null() {
+        on_big_stack(no_author_steps);
+    }
+
+    async fn no_author_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            Box::pin(in_session(&app, "s", "CREATE TABLE t (x BIGINT)")).await.unwrap();
+            let batch = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("x", std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(vec![31])) as datafusion::arrow::array::ArrayRef)]).unwrap();
+            let src = crate::log::Src { producer: "nobody".into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+            app.log().unwrap().append("t".into(), src, batch).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT x, coalesce(_changed_by, '-') AS by FROM changes(t) WHERE x = 31").await.unwrap(), "31 -");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    #[test]
+    fn a_file_commits_rows_name_who_made_them() {
+        on_big_stack(file_commit_steps);
+    }
+
+    async fn file_commit_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let bob = crate::log::By { user: "bob".into(), door: "pg".into(), statement: None };
+            for sql in ["CREATE TABLE g (x BIGINT)", "CREATE TABLE h (x BIGINT)", "CREATE TABLE z (x BIGINT)", "INSERT INTO g VALUES (1)", "INSERT INTO z VALUES (2)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.tier_all(0).await.unwrap();
+            let file_of = |meta: crate::store::TableMeta| meta.files.first().expect("its rows in a file").clone();
+            let g_file = file_of(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("g")).await.unwrap().unwrap());
+            let z_file = file_of(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("z")).await.unwrap().unwrap());
+            // (a commit that takes g's file out: its rows come out as `delete`, read as bob's)
+            let took = crate::adopt::FileCommit { table: "g".into(), job: "bob-takes".into(), removed: vec![g_file.path.clone()], by: Some(bob.clone()), ..Default::default() };
+            // (a commit that adds z's file to h: its rows are `insert`, read as bob's)
+            let added = crate::adopt::FileCommit { table: "h".into(), job: "bob-adds".into(), added: vec![z_file], by: Some(bob), ..Default::default() };
+            {
+                let _held = app.lock.lock().await; // (a file commit is the leader's, under the lake's lock)
+                crate::adopt::file(&lake, app.seq.as_ref().expect("the leader's sequencer"), &[took, added]).await.unwrap();
+            }
+            assert!(feed_by(&app, "g").await.lines().any(|l| l == "delete bob 1"), "a file commit's removed rows read bob");
+            assert_eq!(feed_by(&app, "h").await.trim(), "insert bob 1", "a file commit's added rows read bob");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// A follower names its rows' author only once the lake is at `format::AUTHORS`, which every node's leader reads (W1):
     /// before, a leader from before refuses the request whole (`write::to_leader`).
     #[tokio::test]
