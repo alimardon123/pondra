@@ -53,3 +53,32 @@ DROP TABLE zk
 
 statement ok
 DROP TABLE zu
+
+# A view kept by change takes a key's first rows as its query does (`top`): one key for the two zeros, its rows ordered
+# with them tied (12-20: a refresh kept 0.0's row beside -0.0's, two keys where the query has one)
+statement ok
+CREATE TABLE zt (g DOUBLE, v INT)
+
+statement ok
+INSERT INTO zt VALUES (0.0, 5), (7.0, 9)
+
+statement ok
+CREATE MATERIALIZED VIEW ztn AS SELECT g, v FROM (SELECT g, v, row_number() OVER (PARTITION BY g ORDER BY v) AS r FROM zt) s WHERE r <= 1
+
+statement ok
+INSERT INTO zt VALUES (CAST(-0.5 AS DOUBLE) * 0.0, 3), (7.0, 1)
+
+statement ok
+REFRESH MATERIALIZED VIEW ztn
+
+query I
+SELECT v FROM ztn ORDER BY v
+----
+1
+3
+
+statement ok
+DROP MATERIALIZED VIEW ztn
+
+statement ok
+DROP TABLE zt
