@@ -2592,12 +2592,14 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     let (names, direct) = (crate::ext_names::names(&text), crate::ext_names::names(sql));
     let ext_read = !names.is_empty();
     let metas = futures::future::join_all(names.iter().map(|n| crate::ext::meta(lake, n, scope))).await; // (listed at once)
+    let lineage = ext_read && crate::mentioned::lineage(&text); // (Iceberg v3's row lineage named: a v3 table's columns for it)
     for (name, meta) in names.into_iter().zip(metas) {
         let meta = match meta {
             Ok(m) => Arc::new(m.expect("files")), // (files anywhere: `ext.rs`)
             Err(_) if listing && !direct.contains(&name) => continue, // (a view's files this caller can't read, or that are gone: a listing shows the rest)
             Err(e) => return Err(e),
         };
+        let meta = if lineage { crate::scan::with_lineage(meta) } else { meta };
         let view = table_view_once(lake, &ctx, &name, meta.clone(), upto, scope).await?;
         ctx.register_table(datafusion::common::TableReference::bare(name.clone()), named(&ctx, view, &meta, false)?)?; // (another engine's names for its columns)
     }

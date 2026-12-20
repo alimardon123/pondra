@@ -293,7 +293,8 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
         _ => p.to_string(),
     };
     let mut out = TableMeta::with_columns(columns.iter().map(|(n, _, t)| (n.clone(), crate::answer::type_name(t))).collect());
-    out.outside = Some(crate::scan::Table { field_ids: columns.iter().map(|(n, id, _)| (n.clone(), *id)).collect(), name_mapping: meta["properties"]["schema.name-mapping.default"].as_str().map(str::to_string) });
+    let lineage = format >= 3; // (its rows' `_row_id` and last update's sequence number, Iceberg v3's row lineage: `scan::with_lineage`)
+    out.outside = Some(crate::scan::Table { field_ids: columns.iter().map(|(n, id, _)| (n.clone(), *id)).collect(), name_mapping: meta["properties"]["schema.name-mapping.default"].as_str().map(str::to_string), lineage });
     let Some(snapshot) = snapshot(meta, options)? else { return Ok(out) }; // (no snapshot yet: no rows)
     // (the manifest list and the manifests are named by the table's metadata, wherever it likes: each is the caller's to
     // read, as the table's files are, before the node reads it with its own credentials)
@@ -311,24 +312,37 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
     let read: Vec<(&Value, Arc<Vec<Value>>)> = manifests.iter().zip(entries).collect();
     let (mut data, mut positions, mut equality) = (vec![], vec![], vec![]);
     for (m, entries) in &read {
-        for e in entries.iter().filter(|e| e["status"].as_i64() != Some(2)) {
+        // (v3: a data file without its own first row id has the manifest's, after the rows of the files before it without theirs)
+        let mut next = m["first_row_id"].as_i64();
+        for e in entries.iter() {
             let f = &e["data_file"];
+            let first = match f["first_row_id"].as_i64() {
+                None if f["content"].as_i64().unwrap_or(0) == 0 => {
+                    let inherited = next;
+                    next = next.map(|n| n + f["record_count"].as_i64().unwrap_or(0));
+                    inherited
+                }
+                id => id,
+            };
+            if e["status"].as_i64() == Some(2) {
+                continue; // (deleted)
+            }
             // Its data sequence number: its own, or (added in this manifest) the manifest's.
             let seq = e["sequence_number"].as_i64().or(m["sequence_number"].as_i64()).unwrap_or(0);
             match f["content"].as_i64().unwrap_or(0) {
-                0 => data.push((seq, f.clone())),
+                0 => data.push((seq, first, f.clone())),
                 1 => positions.push((seq, f.clone())),
                 2 => equality.push((seq, f.clone())),
                 c => bail!("{at}: manifest content {c}"),
             }
         }
     }
-    for (_, f) in &data {
+    for (_, _, f) in &data {
         let format = f["file_format"].as_str().unwrap_or("PARQUET");
         ensure!(format.eq_ignore_ascii_case("parquet"), "{at}: {} is {format} (Pondra reads Iceberg's Parquet files)", f["file_path"]);
     }
     let mut files = vec![];
-    for (seq, f) in &data {
+    for (seq, first, f) in &data {
         let written = f["file_path"].as_str().context("a data file without its path")?; // (as its deletes name it)
         let path = place(written);
         let mut d = DataFile { path: path.clone(), bytes: f["file_size_in_bytes"].as_u64().unwrap_or(0), rows: f["record_count"].as_u64().unwrap_or(0), ..Default::default() };
@@ -366,8 +380,9 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
             }
         }
         // Rows deleted by position: its count is no longer exact, just an upper bound.
-        // (with equality deletes about, every file's sequence number: a newer row isn't deleted)
-        d.outside = (!deletes.is_empty() || !equality.is_empty()).then(|| Box::new(Outside { values: vec![], deletes, rows: Some(d.rows), seq: Some(*seq), guessed: false }));
+        // (with equality deletes about, every file's sequence number: a newer row isn't deleted; a v3 table's, and its first
+        // row id, for its rows' lineage)
+        d.outside = (lineage || !deletes.is_empty() || !equality.is_empty()).then(|| Box::new(Outside { values: vec![], deletes, rows: Some(d.rows), seq: Some(*seq), first_row: *first, guessed: false }));
         files.push(d);
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));

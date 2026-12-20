@@ -681,7 +681,7 @@ fn file(root: &str, add: &Value, partitions: &[String], types: &HashMap<&str, Da
         }
     };
     if !values.is_empty() || !deletes.is_empty() || physical.is_none() {
-        f.outside = Some(Box::new(Outside { values, deletes, rows: physical, seq: None, guessed: physical.is_none() }));
+        f.outside = Some(Box::new(Outside { values, deletes, rows: physical, guessed: physical.is_none(), ..Default::default() }));
     }
     Ok(f)
 }
