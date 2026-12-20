@@ -445,7 +445,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     if let Some(h) = &o.hop {
         let rows = crate::engine::sql(&ctx, &windows(&meta, o, h, (done > 0).then_some(&lo), &hi)?).await?.collect().await?;
         let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
-        let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await?;
+        let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None, by: None }, rows).await?;
         return Ok(Did::of(&ack, n));
     }
     use datafusion::prelude::{ident, lit};
@@ -456,7 +456,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     }
     let rows = rows.sort(vec![g.sort(true, true)])?.collect().await?;
     let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
-    let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None }, rows).await?;
+    let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None, by: None }, rows).await?;
     Ok(Did::of(&ack, n))
 }
 
