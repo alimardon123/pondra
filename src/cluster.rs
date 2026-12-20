@@ -94,7 +94,6 @@ pub struct Cluster {
 
 impl Cluster {
     /// Keeps the mirror tasks `mirror` started, so `stop_mirror` can stop them.
-    #[cfg_attr(not(test), allow(dead_code))] // (P2b-2 calls it when a claim wins)
     pub fn mirroring(&self, handles: Vec<tokio::task::JoinHandle<()>>) { self.mirrored.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(handles) }
 
     /// Stops the mirror tasks and waits until they have ended: when it returns, nothing more goes into the replica log. Each
