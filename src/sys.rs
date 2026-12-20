@@ -95,8 +95,8 @@ struct Named {
 
 impl Named {
     fn of(sql: &str) -> Named {
-        let (system, deleted) = crate::mentioned::columns(sql);
-        Named { system, deleted, lineage: crate::mentioned::lineage(sql) }
+        let [system, deleted, lineage] = crate::mentioned::words(sql, [&NAMES[..], &["_deleted"], &crate::text::LINEAGE[..]]); // (one tokenize)
+        Named { system, deleted, lineage }
     }
 
     fn any(self) -> bool { self.system || self.deleted || self.lineage }
