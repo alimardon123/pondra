@@ -106,7 +106,7 @@ with its system columns and a `_change_type`:
 | `delete` | all tables | the row a `DELETE` removed. On a keyed table it is the marker, with `_deleted` true |
 | `upsert` | keyed tables | a new version of a key: an insert, or an update |
 
-`_changed_by` is NULL for a change whose writer names no user yet: outside a transaction, an `INSERT … VALUES`, a keyed table's UPDATE, DELETE, one-key MERGE and key-checked INSERT, and COPY FROM STDIN, `/append`, Flight DoPut, Kafka and Iceberg REST commits; a materialized view's own rows; and every row committed before format 34.
+`_changed_by` is NULL for a change whose writer names no user: an Iceberg REST commit, a materialized view's own rows, and every row committed before format 34.
 
 ```python
 import pondra

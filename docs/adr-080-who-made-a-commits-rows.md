@@ -1,7 +1,7 @@
 # ADR-080: Who made a commit's rows
 
-**Date:** 2026-12-20 · **Status:** accepted; W1's pieces 1, 3 and 4 are built (the record, the leader's and the followers'
-naming, the change feed's `_changed_by`), piece 2 (the doors' own writes) is L3's, next · **Builds on:** ADR-005 (every node writes), ADR-028 (one vocabulary, open writes), ADR-029 (other engines' file commits)
+**Date:** 2026-12-20 · **Status:** accepted, built in W1 (pieces 1 to 4: the record, the doors' writes, the leader's and the
+followers' naming, the change feed's `_changed_by`) · **Builds on:** ADR-005 (every node writes), ADR-028 (one vocabulary, open writes), ADR-029 (other engines' file commits)
 
 ## Context
 
@@ -30,6 +30,11 @@ they were before.
   A SET ROLE between its writes doesn't change it: the whole commit names its first write's role. Postgres keeps no
   author per row, so this is a choice, not a lost answer.
 - A caller below admin at `/cluster/files` and `/cluster/commit` is its own author (`peers::writers_own`). It can't name another.
+- A write outside a transaction names its caller through its door's writer (`Writer::queue`, when its `Src` names no
+  one): `INSERT … VALUES`, a keyed table's autocommits, COPY FROM STDIN, `/append`, Flight DoPut and Kafka.
+- A statement's rows carry its id (`By::statement`, `history::statement_id`), which is its row's in `pondra.history`. A
+  COPY FROM STDIN's is its `audit::Held`'s. In a transaction every row names the first write's statement. A row door's
+  write outside a statement (`/append`, DoPut, Kafka) has none.
 - The node's own work is `pondra`.
 
 **The read.** The change feed has one more column, `_changed_by`, after `_change_type`: the user of the statement that
@@ -49,9 +54,8 @@ again, it takes the column.
 
 ## Not yet
 
-- Writes outside a transaction that name no one yet, so read NULL: `INSERT … VALUES`, a keyed table's UPDATE, DELETE,
-  one-key MERGE and key-checked INSERT, COPY FROM STDIN, `/append`, Flight DoPut, Kafka, Iceberg REST commits and a
-  materialized view's own rows. W1 piece 2 (L3) names them: `Writer::queue` fills `Src::by` from its writer's principal.
+- What still reads NULL: an Iceberg REST commit (Iceberg is frozen), a materialized view's run's own rows, and the
+  node's internal tables that append to the log directly.
 - Rows committed before format 34 read NULL for good: what was not recorded can't be learned later.
 - Delta's commitInfo `userName` (L2).
 - Iceberg's snapshot summary, which waits for the freeze to end.

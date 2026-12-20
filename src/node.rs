@@ -3400,10 +3400,10 @@ mod tests {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let u = crate::auth::Principal { name: "u".into(), ..crate::auth::Principal::node() }.at("pg", None);
-            let u_by = crate::log::By { user: "u".into(), door: "pg".into(), statement: None };
             Box::pin(in_session(&app, "s", "CREATE TABLE t (x BIGINT)")).await.unwrap();
             Box::pin(in_session_as(&app, "s", &u, "INSERT INTO t SELECT CAST(1 AS BIGINT) AS x")).await.unwrap();
-            assert_eq!(newest_naming(&lake, "t").await.filed_by("t"), Some(&u_by), "a file write");
+            let filed = newest_naming(&lake, "t").await.filed_by("t").map(|b| (b.user.clone(), b.door.clone(), b.statement.is_some()));
+            assert_eq!(filed, Some(("u".to_string(), "pg".to_string(), true)), "a file write, under its statement's id");
             Box::pin(in_session_as(&app, "a", &u, "BEGIN")).await.unwrap();
             Box::pin(in_session_as(&app, "a", &u, "INSERT INTO t VALUES (2)")).await.unwrap();
             Box::pin(in_session_as(&app, "a", &u, "COMMIT")).await.unwrap();
@@ -3413,8 +3413,8 @@ mod tests {
             let feed = feed_by(&app, "t").await;
             assert!(!feed.is_empty() && feed.lines().all(|l| l.split(' ').nth(1) == Some("u")), "every row reads u:\n{feed}");
             Box::pin(in_session_as(&app, "s", &u, "INSERT INTO t VALUES (7)")).await.unwrap();
-            // (W1 P2 names it: Writer::queue fills Src::by; this then reads 'u')
-            assert!(feed_by(&app, "t").await.lines().any(|l| l == "insert - 1"), "an autocommit INSERT says no one yet");
+            let feed = feed_by(&app, "t").await;
+            assert!(feed.lines().all(|l| l.split(' ').nth(1) == Some("u")), "an autocommit INSERT names u too (piece 2, `Writer::queue`):\n{feed}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -3476,8 +3476,8 @@ mod tests {
             let feed = feed_by(&app, "k").await;
             assert!(!feed.is_empty() && feed.lines().all(|l| l.split(' ').nth(1) == Some("u")), "upserts and deletes read u:\n{feed}");
             Box::pin(in_session_as(&app, "s", &u, "UPDATE k SET v = 12 WHERE id = 1")).await.unwrap();
-            // (W1 P2 names it: Writer::queue fills Src::by; this then reads 'u')
-            assert!(feed_by(&app, "k").await.lines().any(|l| l.starts_with("upsert - ")), "an autocommit UPDATE says no one yet");
+            let feed = feed_by(&app, "k").await;
+            assert!(feed.lines().all(|l| l.split(' ').nth(1) == Some("u")), "an autocommit UPDATE names u too (piece 2, `Writer::queue`):\n{feed}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
