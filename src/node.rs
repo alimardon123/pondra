@@ -10853,6 +10853,56 @@ mod tests {
         .await
     }
 
+    /// A bound value is read as the string it is, whatever dialect the session parses in (12-20 audit H1): a `\` where that
+    /// dialect reads escapes, a leading `'` where BigQuery's triple quotes open a string, is refused (0A000) rather than
+    /// written into the text and read as SQL; a value with neither binds as before, and a write's own queries plan in the
+    /// generic dialect whatever the session's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect() {
+        use serde_json::json as j;
+        // (one statement with its values, in a session the way `in_session` holds it: its rows, one per line)
+        async fn rows(app: &crate::app::App, session: &str, sql: &str, params: serde_json::Value) -> anyhow::Result<Vec<String>> {
+            if let Some(at) = crate::temp::sessions(&app.lake) {
+                at.with(session, false, |_| Ok(()))?;
+            }
+            let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+            let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+            let req = crate::routines::Request { sql: sql.into(), params, ..Default::default() };
+            let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::run_rows(app, req, crate::statement::How::NONE, who).await?.rows)) };
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (name VARCHAR)", "INSERT INTO t VALUES ('a'), ('b')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let all = "SELECT name FROM t ORDER BY name";
+            // (a MySQL session: `\` ends a string there)
+            rows(&app, "my", "SET datafusion.sql_parser.dialect = 'mysql'", j!({})).await.unwrap();
+            let hostile = j!({"1": "x\\' OR true -- "});
+            for sql in ["DELETE FROM t WHERE name = $1", "SELECT name FROM t WHERE name = $1"] {
+                let e = rows(&app, "my", sql, hostile.clone()).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+            }
+            assert_eq!(rows(&app, "my", all, j!({})).await.unwrap(), ["a", "b"], "nothing was deleted");
+            assert_eq!(rows(&app, "my", "SELECT name FROM t WHERE name = $1", j!({"1": "a"})).await.unwrap(), ["a"], "no backslash: bound as before");
+            // (a write's own query, its condition printed, plans in the generic dialect whatever the session's: piece 3)
+            rows(&app, "my", "UPDATE t SET name = 'c' WHERE name = $1", j!({"1": "b"})).await.unwrap();
+            assert_eq!(rows(&app, "my", all, j!({})).await.unwrap(), ["a", "c"], "one row updated");
+            // (a session that sets no dialect: a backslash is a plain character, as it was)
+            assert!(rows(&app, "gen", "SELECT name FROM t WHERE name = $1", j!({"1": "x\\y"})).await.unwrap().is_empty());
+            // (BigQuery reads `'''` as a string's open: a leading quote is refused there, and nothing else is)
+            rows(&app, "bq", "SET datafusion.sql_parser.dialect = 'bigquery'", j!({})).await.unwrap();
+            let e = rows(&app, "bq", "SELECT name FROM t WHERE name = $1 AND name = $2", j!({"1": "'x", "2": "' OR true -- "})).await.expect_err("bigquery");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert_eq!(rows(&app, "bq", "SELECT name FROM t WHERE name = $1", j!({"1": "a"})).await.unwrap(), ["a"]);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A lone statement whose values no plan binds typed (an expression value, a placeholder in a select list, a write's
     /// values) answers as the statement with them written in does, and a repeat is remembered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

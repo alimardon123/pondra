@@ -698,6 +698,17 @@ pub fn dialect() -> Option<Box<dyn datafusion::sql::sqlparser::dialect::Dialect>
     datafusion::sql::sqlparser::dialect::dialect_from_str(d)
 }
 
+/// Whether the session's dialect (`dialect`) would read the string value `s`, written into a text as Pondra's own SQL
+/// writes it (`'…'`, its quotes doubled: the generic dialect's), as something else: a `\` where that dialect reads
+/// backslash escapes (MySQL, BigQuery, Snowflake, ClickHouse, Redshift), where `\'` ends the string; a leading `'` where
+/// `'''` opens a string (BigQuery's triple quotes), where `'''x` does. Read otherwise, what follows the value is read as
+/// SQL (12-20 audit H1).
+pub fn reads_otherwise(s: &str) -> bool {
+    // (the cheap tests on the value first: a value with neither never asks for the session)
+    let (backslash, quote) = (s.contains('\\'), s.starts_with('\''));
+    (backslash || quote) && dialect().is_some_and(|d| backslash && d.supports_string_literal_backslash_escape() || quote && d.supports_triple_quoted_string())
+}
+
 /// The language the session's statements are written in (`languages.rs`): its own `SET language` (or the dialect's
 /// setting that names one), else the node's (`PONDRA_LANGUAGE`, or `PONDRA_SQL_OPTIONS`'s dialect where that names one),
 /// else Pondra's SQL.
