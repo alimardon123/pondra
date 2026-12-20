@@ -27,7 +27,7 @@ pub mod fsum;
 pub mod fvar;
 pub mod avg;
 mod hll;
-#[allow(dead_code)] mod quantile_sketch;
+mod quantile_sketch;
 mod string_agg;
 pub mod casts;
 pub mod intervals;
