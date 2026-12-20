@@ -80,11 +80,13 @@ impl Principal {
     /// audit H1). With a token's and a superuser's sign-in, the only whole scope.
     pub fn node() -> Principal { Principal::of(Role::Admin) }
 
-    /// The one place a principal becomes a `By` (W1): its name and the door it came in by. The node's own work and the
-    /// program's (door "node") are "pondra", as `current_user` says it, so a task's rows don't read as a person named admin.
+    /// The one place a principal becomes a `By` (W1): its name, the door it came in by, and the statement running here
+    /// (`history::statement_id`: its row's id in `pondra.history`; none outside one, as a row door's rows). The node's own
+    /// work and the program's (door "node") are "pondra", as `current_user` says it, so a task's rows don't read as a person
+    /// named admin.
     pub fn author(&self) -> crate::log::By {
         let user = if self.door == "node" || self.name.is_empty() { "pondra".to_string() } else { self.name.clone() };
-        crate::log::By { user, door: self.door.to_string(), statement: None }
+        crate::log::By { user, door: self.door.to_string(), statement: crate::history::statement_id() }
     }
 
     /// An admin token's rights, or a superuser's: an admin whose scope is whole.

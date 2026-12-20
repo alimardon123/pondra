@@ -3538,7 +3538,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         return Box::pin(ddl_listed(app, ddls, &job, named, files, by)).await;
     }
     if inbox {
-        return Box::pin(by_inbox(app, stmt, &job, files, &by.scope)).await;
+        return Box::pin(by_inbox(app, stmt, &job, files, &by.scope, Some(by.author()))).await;
     }
     if let Stmt::CopyInto(table, from, options) = &stmt {
         return Box::pin(crate::copy::copy_into(app, table, from, options, by)).await; // (files into a table, each once a version)
@@ -3596,7 +3596,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             crate::users::node_key_in_hand(lake).await; // (the nodes' key, before a user's change goes to the leader)
             return post_as(&lake.node, &app.members.leader().addr, &Request::Change(sql, job, sent, to_leader(lake, Some(by.author())).await), crate::auth::as_user()).await;
         };
-        let out = deliver(&o.url, Some(Request::Change(sql, job.clone(), sent, None)), &job, false, &lake.node).await?;
+        let out = deliver(&o.url, Some(Request::Change(sql, job.clone(), sent, to_leader(&o, Some(by.author())).await)), &job, false, &lake.node).await?; // (named once that database is at AUTHORS)
         seen_there(&o, Some(producer_key(&format!("sql:{job}")))).await;
         return Ok(out);
     }
@@ -3604,7 +3604,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
         crate::users::across_write(&app.lake, &other, &attached_as(&stmt), &table, &stmt, &by.scope).await?; // (that lake's own sign-in)
-        let req = Box::pin(prepare(lake, &other, &table, Some(&crate::auth::catalog_name(&stmt.table())), &stmt, &job, files, &by.scope)).await?;
+        let req = Box::pin(prepare(lake, &other, &table, Some(&crate::auth::catalog_name(&stmt.table())), &stmt, &job, files, &by.scope, Some(&by.author()))).await?;
         let mark = req.as_ref().and_then(|r| request_mark(r, &job));
         let out = deliver(&other.url, req, &job, false, &lake.node).await;
         if out.is_ok() {
@@ -4142,7 +4142,8 @@ pub async fn lead_only(dir: &str, node: &Arc<NodeState>) -> Result<()> {
 /// (the door, the identity check, `not_by_inbox`'s refusals, a view of a folder's write, an INSERT's whole rows, and the
 /// DDL: `ddl_listed`). Each statement of a text has its own part of `job` (`script.rs`), so a run again with the same job
 /// records each one once.
-async fn by_inbox(app: &crate::app::App, stmt: Stmt, job: &str, files: bool, scope: &crate::rights::Scope) -> Result<Value> {
+/// `author`: who made the rows it writes (W1), which each request names (`prepare`).
+async fn by_inbox(app: &crate::app::App, stmt: Stmt, job: &str, files: bool, scope: &crate::rights::Scope, author: Option<crate::log::By>) -> Result<Value> {
     let lake = &app.lake;
     if let Stmt::Create(c) = &stmt {
         if matches!(there(lake, c).await?, Some(true)) {
@@ -4152,18 +4153,18 @@ async fn by_inbox(app: &crate::app::App, stmt: Stmt, job: &str, files: bool, sco
     match stmt {
         // CREATE TABLE … AS SELECT, and OR REPLACE: the steps `create_as` takes, each one sent through the bucket.
         Stmt::Create(c) if c.query.is_some() || c.or_replace => {
-            let (owned, job_run, scope_run) = (lake.clone(), job.to_string(), scope.clone());
+            let (owned, job_run, scope_run, author_run) = (lake.clone(), job.to_string(), scope.clone(), author.clone());
             let run = move |s: Stmt| -> futures::future::BoxFuture<'static, Result<Value>> {
-                let (owned, job, scope) = (owned.clone(), job_run.clone(), scope_run.clone());
-                Box::pin(async move { through_bucket_one(&owned, s, &job, files, &scope).await })
+                let (owned, job, scope, author) = (owned.clone(), job_run.clone(), scope_run.clone(), author_run.clone());
+                Box::pin(async move { through_bucket_one(&owned, s, &job, files, &scope, author.as_ref()).await })
             };
             create_as(run, lake, &c, job, files, &mut |_: &str| {}, scope, None).await
         }
         Stmt::Create(c) => {
             let (if_not_exists, name) = (c.if_not_exists, object(&c.name));
-            raced(if_not_exists, &name, through_bucket_one(lake, Stmt::Create(c), job, files, scope).await) // (a plain CREATE TABLE: its definition carries the job)
+            raced(if_not_exists, &name, through_bucket_one(lake, Stmt::Create(c), job, files, scope, None).await) // (a plain CREATE TABLE: its definition carries the job)
         }
-        stmt => through_bucket_one(lake, stmt, job, files, scope).await,
+        stmt => through_bucket_one(lake, stmt, job, files, scope, author.as_ref()).await,
     }
 }
 
@@ -4229,7 +4230,7 @@ pub(crate) async fn sent_one(app: &crate::app::App, d: crate::ddl::Ddl, job: &st
         // (a backup's and an extension's futures on the heap: 59 and 48 KB, which every DDL would hold)
         crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => Box::pin(crate::backup::statement(lake, lock, d.clone(), &by.scope)).await,
         crate::ddl::Ddl::FetchExtension { .. } => Box::pin(crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope)).await,
-        _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope).await,
+        _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope, None).await, // (a definition: no rows)
         _ => match &app.seq {
             Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by, named.then_some(job)).await,
             None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone(), Some(job.into()))).await,
@@ -4290,12 +4291,12 @@ pub(crate) fn already_breaking(constraint: &str, table: &str, n: u64) -> String 
 /// set is the target lake's (each lake has its own), before its leader is called (`users::node_key_in_hand`: a key set already is kept).
 /// Once the leader has answered, the statement after it reads what it wrote: this view waits for the request's mark, as
 /// `run_listed`'s attached-lake path does, since this guest has no view that follows the leader.
-async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, files: bool, scope: &crate::rights::Scope) -> Result<Value> {
+async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, files: bool, scope: &crate::rights::Scope, author: Option<&crate::log::By>) -> Result<Value> {
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     let named = other.is_some().then(|| crate::auth::catalog_name(&stmt.table())); // (another database's, as its grants here name it)
     let (stmt, target) = (stmt.on(table.clone()), other.unwrap_or_else(|| lake.clone())); // (a write to an attached lake goes to its leader)
     crate::users::node_key_in_hand(&target).await;
-    let Some(req) = prepare(lake, &target, &table, named.as_deref(), &stmt, statement_job, files, scope).await? else {
+    let Some(req) = prepare(lake, &target, &table, named.as_deref(), &stmt, statement_job, files, scope, author).await? else {
         return Ok(j!({"duplicate": true})); // (a retry: the write it asks is recorded already)
     };
     let mark = request_mark(&req, statement_job);
@@ -4430,7 +4431,9 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
 /// Do the work of a write here: the query runs over `query`'s tables (and attached lakes'), the
 /// result goes into `target`'s `table`. What its leader has to record (None: a retried job).
 /// `files`: the query may read local files (`FROM 'jan.parquet'`) — on the author's own machine.
-async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&str>, stmt: &Stmt, job: &str, files: bool, scope: &crate::rights::Scope) -> Result<Option<Request>> {
+/// `author`: who made its rows (W1), which its request names: a change's only once `target` is at `format::AUTHORS` (`to_leader`).
+#[allow(clippy::too_many_arguments)]
+async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&str>, stmt: &Stmt, job: &str, files: bool, scope: &crate::rights::Scope, author: Option<&crate::log::By>) -> Result<Option<Request>> {
     if crate::backup::frozen(target) && !crate::backup::reads_only(stmt) {
         return Err(crate::backup::refused(Some(&target.url))); // (before a file is written into it: ADR-070)
     }
@@ -4462,7 +4465,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
         let name = named.map_or_else(|| crate::auth::catalog_name(table), str::to_string);
         unfiltered_there(stmt, &name, named.is_some(), true, scope)?; // (its leader reads the rows it changes as the node does)
         let (sql, sent) = crate::change::for_leader(query, target, &stmt.table(), table, &sql, files, scope).await?; // (files here: this machine's)
-        return Ok(Some(Request::Change(sql, job.into(), sent, None)));
+        return Ok(Some(Request::Change(sql, job.into(), sent, to_leader(target, author.cloned()).await)));
     }
     let stored = target.cat.meta(&table_key(table)).await?; // (as parsed once a version: `rules` is the memo)
     let meta = stored.as_ref().map(|m| m.logical_ref());
@@ -4487,7 +4490,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 crate::constraints::key_check(target, table, s, None, rows.rows(), false).await?; // (the keys are new: checked here, where the rows are)
             }
             let (ack, _) = tokio::sync::oneshot::channel();
-            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None };
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: author.cloned() };
             let (batch, found) = rows.into_parts();
             let also = match (&stored, found.is_empty()) {
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
@@ -4500,10 +4503,10 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
         (_, Stmt::Insert(_, sql)) => {
             let stamped = stamp(target, table, None).await?;
             if let Some(f) = crate::keep_load::kept(&crate::ext::Asking { lake: query, scope }, target, table, sql, job, stored.as_ref(), stamped).await {
-                return Ok(Some(Request::Files(f))); // (a Parquet file's row groups kept: `keep_load`)
+                return Ok(Some(Request::Files(Files { by: author.cloned(), ..f }))); // (a Parquet file's row groups kept: `keep_load`)
             }
             let ctx = open(session_for(query, sql, "", None, scope).await?);
-            Ok(write_files(target, &ctx, table, sql, job, stamped).await?.map(Request::Files))
+            Ok(write_files(target, &ctx, table, sql, job, stamped).await?.map(|f| Request::Files(Files { by: author.cloned(), ..f })))
         }
         (None, _) => bail!("no table {table}"),
         _ => bail!("UPDATE and DELETE need a keyed table (append tables only take INSERTs)"),

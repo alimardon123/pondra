@@ -1157,7 +1157,7 @@ impl Backend {
         // Each chunk is written by the caller as it is now: signed in again once who may do what changed (`signed`: one
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
-        let author = who.author(); // (who made these rows, for a transaction's COPY: `txn::copied`, W1)
+        let author = p.held.author(&who); // (who made these rows, under the COPY's statement id, W1: `txn::copied`, and its Src)
         let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
         let rules = writer.rules().clone();
         let table = rules.schema.clone(); // (SQL's names: ADR-022)
@@ -1190,7 +1190,7 @@ impl Backend {
             let b = crate::pg_copy::typed(cols, &schema).map_err(&err)?;
             let b = crate::rules::typed::spelled(&rules, b, true).map_err(&err)?; // (`'A0EE…'` in a uuid column as Postgres reads it)
             let left_out = crate::rules::left_out(&rules, &given); // (the columns not given take their DEFAULT, or are null)
-            let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: None };
+            let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: Some(author.clone()) };
             // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's
             // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
             // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
