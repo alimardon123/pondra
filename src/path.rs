@@ -6,6 +6,7 @@
 //! `crm.t`, and one made without a path reads `t` as public, whoever reads it (`routines::expand_stored`).
 //! Names already full, and this lake's own `public`, come out as they went in.
 use crate::ddl::{self, lake_name};
+use crate::rights::Scope;
 use crate::text::{join, PUBLIC};
 use crate::codes::{coded, Places};
 use crate::store::{table_key, Lake};
@@ -80,41 +81,37 @@ pub fn parse(here: &str, text: &str) -> Path {
 
 /// The path the current session set, if it set one other than this lake's public (else None). A session that set none,
 /// of a principal under WRITES TO BRANCH, starts in its branch once it is attached here (`home`).
-pub fn current(lake: &Lake) -> Option<Path> {
+pub fn current(lake: &Lake, scope: &Scope) -> Option<Path> {
     // (the lake's name is worked out only where there is a path or a branch: a statement asks this about four times, and
     // most sessions have neither)
     let path = match crate::set::shown("search_path") {
         Some(text) => parse(&lake_name(lake), &text),
-        None => home(lake)?,
+        None => home(lake, scope)?,
     };
     (path != Path::plain(&path.here)).then_some(path)
 }
 
-/// The request being served's principal: this file's one read of the task's caller (`tools/scope_check.py`), for the
-/// branch its sessions start in (`home`) and the door it came by (`current_word`).
-fn asker() -> Option<crate::auth::Principal> { crate::auth::current() }
-
 /// Where a principal under WRITES TO BRANCH starts (step 6 piece 6d): its branch's public, as `USE DATABASE` puts a
 /// session there (`agent::ready` makes it as it signs in). Its branch, attached or not: one that isn't (it couldn't be
 /// made, or it expired unused) is refused by name (`world`), never read as this lake's (12-05 audit M2). None: this lake's.
-fn home(lake: &Lake) -> Option<Path> {
-    let branch = asker()?.scope.branch()?.to_string();
+fn home(lake: &Lake, scope: &Scope) -> Option<Path> {
+    let branch = scope.asker().and(scope.branch())?.to_string(); // (a scope with no asker has no home: as before, when no principal asked)
     Some(Path { here: lake_name(lake), entries: vec![(branch, PUBLIC.to_string())] })
 }
 
 /// The refusal of a path's database that isn't attached (detached or dropped since the path was set, or a WRITES TO
 /// BRANCH principal's branch that isn't here: `home`), 3D000.
-fn unattached(db: &str) -> anyhow::Error {
-    match asker().filter(|who| who.scope.branch() == Some(db)) {
-        Some(who) => coded("3D000", format!("{db}, {}'s branch (WRITES TO BRANCH), isn't attached here: it couldn't be made as it signed in, or it expired unused; sign in again to make a fresh one", who.name)),
+fn unattached(db: &str, scope: &Scope) -> anyhow::Error {
+    match scope.asker().filter(|_| scope.branch() == Some(db)) {
+        Some(name) => coded("3D000", format!("{db}, {name}'s branch (WRITES TO BRANCH), isn't attached here: it couldn't be made as it signed in, or it expired unused; sign in again to make a fresh one")),
         None => coded("3D000", format!("no database {db} (the session's path names it: USE another)")),
     }
 }
 
 /// This lake's schemas on the current session's path (`public` when none is set): what Postgres's
 /// catalog calls visible (`pg_catalog.rs`).
-pub fn schemas_here(lake: &Lake) -> Vec<String> {
-    match current(lake) {
+pub fn schemas_here(lake: &Lake, scope: &Scope) -> Vec<String> {
+    match current(lake, scope) {
         Some(p) => p.entries.iter().filter(|(d, _)| *d == p.here).map(|(_, s)| s.clone()).collect(),
         None => vec![PUBLIC.into()],
     }
@@ -129,7 +126,7 @@ pub fn is_use(sql: &str) -> bool {
 /// `USE crm`, `USE dev`, `USE dev.sales`, `USE DATABASE dev`, `USE CATALOG dev`, `USE SCHEMA sales`
 /// and `USE SCHEMA dev.sales`: the `search_path` text it sets. A name that is neither a database nor
 /// a schema here is refused by name, and so is one that is both.
-pub async fn use_of(lake: &Lake, sql: &str) -> Result<String> {
+pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
     static USE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?is)^\s*use\s+(?:(database|catalog|schema)\s+)?({NAME})(?:\s*\.\s*({NAME}))?\s*;?\s*$")).expect("a regex"));
     static WAREHOUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*use\s+warehouse\s+\S").expect("a regex"));
     if WAREHOUSE.is_match(sql) {
@@ -140,7 +137,7 @@ pub async fn use_of(lake: &Lake, sql: &str) -> Result<String> {
     let first = crate::text::parts(&m[2]).into_iter().next().unwrap_or_default();
     let second = m.get(3).map(|s| crate::text::parts(s.as_str()).into_iter().next().unwrap_or_default());
     let here = lake_name(lake);
-    let now = current(lake).unwrap_or_else(|| Path::plain(&here));
+    let now = current(lake, scope).unwrap_or_else(|| Path::plain(&here));
     let entry = match (kw.as_deref(), second) {
         (_, Some(schema)) => {
             schema_in(lake, &first, &schema).await?;
@@ -183,20 +180,20 @@ pub fn set_schema(sql: &str) -> Option<String> {
 /// database) written in full, and `current_database()`, `current_catalog()` and `current_schema()`
 /// as their values. `skip` names what is not a table (a client's frames). Text with nothing to
 /// change comes back as it came.
-pub async fn door(lake: &Lake, sql: &str, skip: &HashSet<String>) -> Result<String> {
-    Ok(door_placed(lake, sql, skip).await?.0)
+pub async fn door(lake: &Lake, sql: &str, skip: &HashSet<String>, scope: &Scope) -> Result<String> {
+    Ok(door_placed(lake, sql, skip, scope).await?.0)
 }
 
 /// A table's name as a row door is sent it (COPY FROM STDIN's, `/append`'s, a DoPut's, a topic's), placed by the session's
 /// path as SQL's names are (`door`): `t`, in an agent's session, is its branch's `bot_agent.public.t` (step 6 piece 6d-2).
 /// With no path, or a name in full, it comes back as it came.
-pub async fn table(lake: &Lake, name: &str) -> Result<String> {
-    let Some(path) = current(lake) else { return Ok(name.to_string()) };
+pub async fn table(lake: &Lake, name: &str, scope: &Scope) -> Result<String> {
+    let Some(path) = current(lake, scope) else { return Ok(name.to_string()) };
     let Some((mut stmts, _)) = parse_text(&format!("INSERT INTO {name} SELECT 1")) else { return Ok(name.to_string()) };
     let skip = HashSet::new();
-    let wanted = collect(&path, &skip, &mut stmts);
-    let w = world(lake, &path, &wanted).await?;
-    apply(&path, &skip, &w, &mut stmts);
+    let wanted = collect(&path, &skip, &mut stmts, scope);
+    let w = world(lake, &path, &wanted, scope).await?;
+    apply(&path, &skip, &w, &mut stmts, scope);
     Ok(match stmts.first() {
         Some(Statement::Insert(i)) => i.table.to_string(),
         _ => name.to_string(),
@@ -207,14 +204,14 @@ pub async fn table(lake: &Lake, name: &str) -> Result<String> {
 /// `Tree` where each change was made on the tree of `sql`'s own parse and the text printed is kept as that tree's
 /// (`text::text_kept`), so the front and the engine read the tree, with its places, not a parse of the print; `Lost`
 /// where a change was made to the text itself.
-pub async fn door_placed(lake: &Lake, input: &str, skip: &HashSet<String>) -> Result<(String, Places)> {
+pub async fn door_placed(lake: &Lake, input: &str, skip: &HashSet<String>, scope: &Scope) -> Result<(String, Places)> {
     crate::dialect_stmts::hint_refused(input)?; // (MySQL's `/*! … */`: the path prints the text back without it, 11-07 audit M2)
     let sql = &crate::grouping::text(input); // (`doc ->> 'a' = 'x'`, `doc ? 'a'`, `a IS DISTINCT FROM b OR c`: grouped and read as Postgres does)
     let places = printed(sql, input, Places::Sent);
     if crate::temp::current().is_none() && (is_use(sql) || set_schema(sql).is_some()) {
         return Err(coded("0A000", crate::set::NO_SESSION)); // (Flight SQL and MCP hold no session: refused by name, at once)
     }
-    let path = match current(lake) {
+    let path = match current(lake, scope) {
         Some(p) => p,
         None if !mentions_current(sql) => return Ok((sql.to_string(), places)),
         None => Path::plain(&lake_name(lake)),
@@ -227,27 +224,27 @@ pub async fn door_placed(lake: &Lake, input: &str, skip: &HashSet<String>) -> Re
     if let Some((grant, rows)) = crate::users::rows_of(sql) {
         // (`GRANT … WHERE condition`: the grant's names placed, its filter on rows kept as written, its `current_user`
         // whoever reads, not whoever grants)
-        return Ok((format!("{} WHERE {rows}", Box::pin(door(lake, grant, skip)).await?), Places::Lost));
+        return Ok((format!("{} WHERE {rows}", Box::pin(door(lake, grant, skip, scope)).await?), Places::Lost));
     }
     let inlined = crate::languages::inline(sql)?; // (`spark_sql('…')` first: its text is placed like any SQL's)
     let places = printed(&inlined, sql, places);
     let sql = inlined.as_str();
-    if let Some(out) = head(lake, &path, sql, &HEADS).await? {
+    if let Some(out) = head(lake, &path, sql, &HEADS, scope).await? {
         return Ok((out, Places::Lost));
     }
-    if let Some(out) = create_task(lake, &path, skip, sql).await? {
+    if let Some(out) = create_task(lake, &path, skip, sql, scope).await? {
         return Ok((out, Places::Lost));
     }
     let Some((mut stmts, read)) = parse_text(sql) else {
         // (text sqlparser can't read)
-        return Ok(match head(lake, &path, sql, &LATE).await? {
+        return Ok(match head(lake, &path, sql, &LATE, scope).await? {
             Some(out) => (out, Places::Lost),
             None => (sql.to_string(), places),
         });
     };
-    let wanted = collect(&path, skip, &mut stmts);
-    let w = world(lake, &path, &wanted).await?;
-    if !apply(&path, skip, &w, &mut stmts) {
+    let wanted = collect(&path, skip, &mut stmts, scope);
+    let w = world(lake, &path, &wanted, scope).await?;
+    if !apply(&path, skip, &w, &mut stmts, scope) {
         return Ok((sql.to_string(), places));
     }
     let text = crate::text::text_kept(stmts); // (kept as its print's parse: the front and the engine read this tree, not a second parse)
@@ -271,19 +268,19 @@ fn printed(text: &str, was: &str, places: Places) -> Places {
 /// Stored SQL (a view's query) with its `current_*` as the reader's session has them: its path, else
 /// this lake's public. Its names stay as they were made, so a view made under `USE crm` reads `crm.t`
 /// whoever reads it. Text with no `current_*` is returned at once, unparsed.
-pub fn currents(lake: &Lake, sql: &str) -> String {
+pub fn currents(lake: &Lake, sql: &str, scope: &Scope) -> String {
     if !mentions_current(sql) {
         return sql.to_string();
     }
-    let path = current(lake).unwrap_or_else(|| Path::plain(&lake_name(lake)));
-    currents_of(&path, sql)
+    let path = current(lake, scope).unwrap_or_else(|| Path::plain(&lake_name(lake)));
+    currents_of(&path, sql, scope)
 }
 
 /// `currents` for a path given: `current_*` written as `path`'s names. Text that doesn't parse, or
 /// has none, comes back as it came.
-fn currents_of(path: &Path, sql: &str) -> String {
+fn currents_of(path: &Path, sql: &str, scope: &Scope) -> String {
     let Some((mut stmts, _)) = parse_text(sql) else { return sql.to_string() };
-    let mut walk = Currents { path, changed: false, kept: false };
+    let mut walk = Currents { path, scope, changed: false, kept: false };
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
@@ -297,6 +294,7 @@ fn currents_of(path: &Path, sql: &str) -> String {
 /// stores a body for its readers or callers (a view, a function, a macro) keeps its own, as `door` keeps them.
 struct Currents<'a> {
     path: &'a Path,
+    scope: &'a Scope,
     changed: bool,
     kept: bool,
 }
@@ -323,7 +321,7 @@ impl VisitorMut for Currents<'_> {
 
     fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
         if !self.kept {
-            named_currents(s);
+            named_currents(s, self.scope);
         }
         ControlFlow::Continue(())
     }
@@ -332,7 +330,7 @@ impl VisitorMut for Currents<'_> {
         if self.kept {
             return ControlFlow::Continue(());
         }
-        if let Some(w) = current_word(e) {
+        if let Some(w) = current_word(e, self.scope) {
             *e = current_value(self.path, &w);
             self.changed = true;
         }
@@ -350,8 +348,8 @@ pub async fn reads_current(lake: &Lake, sql: &str) -> bool {
 /// Is `name` a stored view that reads `current_*` (or reads one that does), while this session's path isn't this lake's
 /// public? Its leader would read it as no session's, so a change sends its rows as this session reads them
 /// (`change::for_leader`). An error says no: the leader reads it then.
-pub async fn session_view(lake: &Lake, name: &str) -> bool {
-    current(lake).is_some() && stored_current(lake, name).await.unwrap_or(false)
+pub async fn session_view(lake: &Lake, name: &str, scope: &Scope) -> bool {
+    current(lake, scope).is_some() && stored_current(lake, name).await.unwrap_or(false)
 }
 
 /// `reads_current`, with its errors: the stored views `sql` names, and the views those name, read as
@@ -552,7 +550,7 @@ static LATE: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[
 ]));
 
 /// The name after a head, placed as the path says, and the text with only that name changed.
-async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head]) -> Result<Option<String>> {
+async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head], scope: &Scope) -> Result<Option<String>> {
     for (re, fam, creating) in heads {
         let Some(m) = re.captures(sql) else { continue };
         let g = m.get(1).context("a name after the statement's head")?;
@@ -560,7 +558,7 @@ async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head]) -> Result<Opt
         if matches!(parts.as_slice(), [v] if matches!(v.as_str(), "select" | "from" | "with")) {
             return Ok(Some(sql.to_string())); // (SUMMARIZE SELECT …: a query, not a name)
         }
-        let w = world(lake, path, &one_name(*fam, &parts)).await?;
+        let w = world(lake, path, &one_name(*fam, &parts), scope).await?;
         return Ok(Some(match resolve(path, &w, *fam, &parts, *creating).filter(|p| !p.is_empty()) {
             Some(prefix) => format!("{}{}.{}{}", &sql[..g.start()], qualified(&prefix), g.as_str(), &sql[g.end()..]),
             None => sql.to_string(),
@@ -572,7 +570,7 @@ async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head]) -> Result<Opt
 /// `CREATE [OR REPLACE] [IF NOT EXISTS] TASK`: its name, its AFTER and ON FAILURE names, its WHEN
 /// and its body placed as the path says (the body is kept and run later, with no session), and the
 /// statement printed again. None: not a task.
-async fn create_task(lake: &Lake, path: &Path, skip: &HashSet<String>, sql: &str) -> Result<Option<String>> {
+async fn create_task(lake: &Lake, path: &Path, skip: &HashSet<String>, sql: &str, scope: &Scope) -> Result<Option<String>> {
     static TASK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?task\b").expect("a regex"));
     if !TASK.is_match(sql) {
         return Ok(None);
@@ -594,15 +592,15 @@ async fn create_task(lake: &Lake, path: &Path, skip: &HashSet<String>, sql: &str
     if let Some(f) = &task.with.on_failure {
         wanted.extend(one_name(Fam::Routine, &name_parts_dotted(f)));
     }
-    let w = world(lake, path, &wanted).await?;
+    let w = world(lake, path, &wanted, scope).await?;
     let place = |fam, n: &str, creating| placed(path, &w, fam, n, creating).unwrap_or_else(|| n.to_string());
     let full = place(Fam::Task, &name, true);
     task.after = task.after.iter().map(|a| place(Fam::Task, a, false)).collect();
     task.with.on_failure = task.with.on_failure.as_deref().map(|f| place(Fam::Routine, f, false));
     if let Some(when) = task.when.take() {
-        task.when = Some(expr(lake, skip, &when).await?);
+        task.when = Some(expr(lake, skip, &when, scope).await?);
     }
-    task.sql = Box::pin(door(lake, &task.sql, skip)).await?;
+    task.sql = Box::pin(door(lake, &task.sql, skip, scope)).await?;
     let text = crate::objects::task_sql(&crate::objects::name_sql(&full), &task);
     let rest = text.strip_prefix("CREATE TASK ").context("a task's text")?;
     Ok(Some(format!("CREATE {}TASK {}{rest}", if replace { "OR REPLACE " } else { "" }, if quiet { "IF NOT EXISTS " } else { "" })))
@@ -611,14 +609,14 @@ async fn create_task(lake: &Lake, path: &Path, skip: &HashSet<String>, sql: &str
 fn name_parts_dotted(name: &str) -> Vec<String> { name.split('.').map(str::to_string).collect() }
 
 /// A WHEN condition, placed as a query's expression is (`SELECT <condition>` goes through `door`).
-async fn expr(lake: &Lake, skip: &HashSet<String>, e: &str) -> Result<String> {
-    let q = Box::pin(door(lake, &format!("SELECT {e}"), skip)).await?;
+async fn expr(lake: &Lake, skip: &HashSet<String>, e: &str, scope: &Scope) -> Result<String> {
+    let q = Box::pin(door(lake, &format!("SELECT {e}"), skip, scope)).await?;
     Ok(q.strip_prefix("SELECT ").map_or_else(|| e.to_string(), str::to_string))
 }
 
 /// The names a statement uses that the path may mean, each once: what `world` must look up.
-fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement]) -> Vec<(Fam, String)> {
-    let mut walk = Walk::new(path, skip, None);
+fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement], scope: &Scope) -> Vec<(Fam, String)> {
+    let mut walk = Walk::new(path, skip, None, scope);
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
@@ -629,8 +627,8 @@ fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement]) -> Vec<
 }
 
 /// Writes the path into `stmts`. Whether anything changed.
-fn apply(path: &Path, skip: &HashSet<String>, w: &World, stmts: &mut [Statement]) -> bool {
-    let mut walk = Walk::new(path, skip, Some(w));
+fn apply(path: &Path, skip: &HashSet<String>, w: &World, stmts: &mut [Statement], scope: &Scope) -> bool {
+    let mut walk = Walk::new(path, skip, Some(w), scope);
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
@@ -640,17 +638,17 @@ fn apply(path: &Path, skip: &HashSet<String>, w: &World, stmts: &mut [Statement]
 /// What exists of `wanted`, in each place the path has it. A name in one place is looked up only
 /// when there is more than one (a table is that place whether it exists or not).
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
-fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, String)]) -> futures::future::BoxFuture<'a, Result<World>> {
-    Box::pin(world_body(lake, path, wanted))
+fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, String)], scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<World>> {
+    Box::pin(world_body(lake, path, wanted, scope))
 }
 
 /// `world`'s body, as its box polls it.
-async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, String)]) -> Result<World> {
+async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, String)], scope: &Scope) -> Result<World> {
     let mut w = World::default();
     if path.database() != path.here {
         match ddl::database(lake, path.database()).await? {
             Some(db) => w.schemas = ddl::schemas(&db).await?.into_iter().map(|s| (path.database().to_string(), s)).collect(),
-            None if !wanted.is_empty() => return Err(unattached(path.database())), // (its names would be placed in a database that isn't here)
+            None if !wanted.is_empty() => return Err(unattached(path.database(), scope)), // (its names would be placed in a database that isn't here)
             None => {}
         }
     }
@@ -691,6 +689,7 @@ async fn exists(l: &Lake, fam: Fam, name: &str) -> Result<bool> {
 struct Walk<'a> {
     path: &'a Path,
     skip: &'a HashSet<String>,
+    scope: &'a Scope,
     world: Option<&'a World>, // (None: collecting)
     ctes: Vec<Vec<String>>,   // the CTE names of the queries around: `WITH t AS …` makes no table `t`
     temp: Vec<String>,        // the session's temporary tables and views, and the tables sent with the request
@@ -701,11 +700,11 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(path: &'a Path, skip: &'a HashSet<String>, world: Option<&'a World>) -> Walk<'a> {
+    fn new(path: &'a Path, skip: &'a HashSet<String>, world: Option<&'a World>, scope: &'a Scope) -> Walk<'a> {
         let (tables, views) = crate::temp::listed();
         let sent = crate::query::SENT.try_with(|t| t.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let temp = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).chain(sent).collect();
-        Walk { path, skip, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false }
+        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false }
     }
 
     /// Names a name the path never changes: a CTE, a temporary table, a table sent with the request
@@ -827,7 +826,7 @@ impl VisitorMut for Walk<'_> {
 
     fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
         if self.world.is_some() && !self.view {
-            named_currents(s);
+            named_currents(s, self.scope);
         }
         ControlFlow::Continue(())
     }
@@ -847,7 +846,7 @@ impl VisitorMut for Walk<'_> {
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if let Some(w) = current_word(e) {
+        if let Some(w) = current_word(e, self.scope) {
             self.current(e, &w);
             return ControlFlow::Continue(());
         }
@@ -1021,14 +1020,13 @@ fn one_part(name: &ObjectName) -> Option<String> {
 /// The `current_*` word an expression is (`CURRENT`), called with no arguments or written bare (unquoted). None for
 /// anything else, and for who is asking on the Postgres port, which says its sign-in's name there (`pg_catalog::rewrite`,
 /// as Postgres does, even on a node nobody signs in to).
-fn current_word(e: &Expr) -> Option<String> {
+fn current_word(e: &Expr, scope: &Scope) -> Option<String> {
     let word = match e {
         Expr::Function(f) => one_part(&f.name),
         Expr::Identifier(i) if i.quote_style.is_none() => Some(i.value.to_lowercase()),
         _ => None,
     }?;
-    let port = || asker().is_some_and(|p| p.door == "postgres");
-    (CURRENT[..3].contains(&word.as_str()) || CURRENT.contains(&word.as_str()) && !port()).then_some(word)
+    (CURRENT[..3].contains(&word.as_str()) || CURRENT.contains(&word.as_str()) && !scope.on_postgres()).then_some(word)
 }
 
 /// What a `current_*` word is in `path`: the schema for `current_schema`, who is asking for `current_user` and its
@@ -1044,10 +1042,10 @@ fn current_value(path: &Path, word: &str) -> Expr {
 
 /// A select's `current_*` written as a column on its own keeps its word as its name (`SELECT current_user` is a
 /// column `current_user`, as in Postgres), once it is a value.
-fn named_currents(s: &mut ast::Select) {
+fn named_currents(s: &mut ast::Select, scope: &Scope) {
     for item in s.projection.iter_mut() {
         if let ast::SelectItem::UnnamedExpr(e) = item {
-            if let Some(w) = current_word(e) {
+            if let Some(w) = current_word(e, scope) {
                 *item = ast::SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::new(w) };
             }
         }
@@ -1065,9 +1063,12 @@ mod tests {
         }
     }
 
-    fn rewrite(path: &Path, w: &World, sql: &str) -> String {
+    fn rewrite(path: &Path, w: &World, sql: &str) -> String { rewrite_as(path, w, sql, &Scope::nothing()) }
+
+    /// `rewrite`, as a session whose asker is `scope` (`current_word` asks it which door, `unattached` its branch).
+    fn rewrite_as(path: &Path, w: &World, sql: &str, scope: &Scope) -> String {
         let mut stmts = parse_text(sql).expect("the statement parses").0;
-        apply(path, &HashSet::new(), w, &mut stmts);
+        apply(path, &HashSet::new(), w, &mut stmts, scope);
         stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n")
     }
 
@@ -1213,11 +1214,11 @@ mod tests {
     #[test]
     fn reads_a_stored_views_current_names_as_its_reader() {
         let crm = parse("lake", "crm");
-        let kept = currents_of(&crm, "CREATE VIEW v AS SELECT current_schema() AS s; CREATE MACRO m() AS current_schema(); SELECT current_schema() AS s");
+        let kept = currents_of(&crm, "CREATE VIEW v AS SELECT current_schema() AS s; CREATE MACRO m() AS current_schema(); SELECT current_schema() AS s", &Scope::nothing());
         assert!(kept.matches("current_schema()").count() == 2 && kept.contains("SELECT 'crm' AS s"), "a view's and a macro's are their readers': {kept}");
-        let s = currents_of(&crm, "SELECT current_schema() AS s, current_database() AS d FROM crm.t");
+        let s = currents_of(&crm, "SELECT current_schema() AS s, current_database() AS d FROM crm.t", &Scope::nothing());
         assert!(s.contains("'crm'") && s.contains("'lake'") && s.contains("crm.t"), "{s}");
-        assert_eq!(currents_of(&crm, "SELECT 1 AS one"), "SELECT 1 AS one");
+        assert_eq!(currents_of(&crm, "SELECT 1 AS one", &Scope::nothing()), "SELECT 1 AS one");
     }
 
     #[test]
@@ -1233,12 +1234,25 @@ mod tests {
         // (a view's is its reader's, as its current_schema() is; a bare `user` is a column's name)
         let v = rewrite(&crm, &none, "CREATE VIEW mine AS SELECT a FROM t WHERE owner = current_user");
         assert!(v.contains("owner = current_user"), "{v}");
-        let read = crate::auth::WHO.sync_scope(ann, || currents_of(&crm, "SELECT a FROM t WHERE owner = current_user"));
+        let read = crate::auth::WHO.sync_scope(ann, || currents_of(&crm, "SELECT a FROM t WHERE owner = current_user", &Scope::nothing()));
         assert!(read.contains("owner = 'ann'"), "{read}");
         assert!(rewrite(&crm, &none, "SELECT user FROM t").contains("SELECT user FROM crm.t"));
-        let port = crate::auth::Principal::of(crate::auth::Role::Admin).at("postgres", None);
-        let kept = crate::auth::WHO.sync_scope(port, || rewrite(&crm, &none, "SELECT current_user, current_schema()"));
+        // (on the Postgres door `current_user` is left to Postgres's own, as its catalog says it: `current_word`)
+        let port = crate::auth::Principal { door: "postgres", ..crate::auth::Principal::of(crate::auth::Role::Admin) }.asking().scope;
+        let kept = rewrite_as(&crm, &none, "SELECT current_user, current_schema()", &port);
         assert_eq!(kept, "SELECT current_user, 'crm' AS current_schema", "the port says its sign-in's name (pg_catalog::rewrite)");
+    }
+
+    #[test]
+    fn current_word_depends_on_the_door_the_scope_came_by() {
+        let crm = parse("lake", "crm");
+        let none = world(&[], &[]);
+        let port = crate::auth::Principal { door: "postgres", ..crate::auth::Principal::of(crate::auth::Role::Admin) }.asking().scope;
+        let node = crate::auth::Principal::of(crate::auth::Role::Admin).asking().scope;
+        assert!(port.on_postgres() && !node.on_postgres());
+        assert_eq!(rewrite_as(&crm, &none, "SELECT current_user", &port), "SELECT current_user", "the port's own");
+        assert_eq!(rewrite_as(&crm, &none, "SELECT current_user", &node), format!("SELECT '{}' AS current_user", crate::auth::name()), "another door's");
+        assert_eq!(rewrite_as(&crm, &none, "SELECT current_schema()", &port), "SELECT 'crm' AS current_schema", "the schema is the path's on every door");
     }
 
     #[test]

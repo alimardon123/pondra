@@ -284,7 +284,7 @@ fn options(p: &mut Parser, o: &mut Options) -> Result<()> {
 }
 
 /// Leader: keep a function or procedure (`ddl::apply`).
-pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool) -> Result<Value> {
+pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool, scope: &Scope) -> Result<Value> {
     let r = spelled(r)?;
     let name = crate::ddl::new_name(lake, name).await?;
     let short = crate::text::split(&name).1;
@@ -300,7 +300,7 @@ pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool) -> Resul
         ensure!(replace, "{} {name} already exists (CREATE OR REPLACE {})", old.what(), r.what().to_uppercase());
         ensure!((old.kind == Kind::Procedure) == (r.kind == Kind::Procedure), "{name} is a {}", old.what());
     }
-    check(lake, &name, &r).await?;
+    check(lake, &name, &r, scope).await?;
     lake.cat.commit(vec![(key(&name), json(&r))], &[]).await?;
     Ok(j!({r.what(): name}))
 }
@@ -318,13 +318,13 @@ async fn clash(lake: &Lake, name: &str, r: &Routine) -> Result<()> {
 /// A session's function (`CREATE TEMP MACRO`, `CREATE TEMP FUNCTION`): checked as the lake's are, for the session to keep
 /// (`temp.rs`). It is SQL: its body is put in its calls' places, so nothing of it is anywhere but in the session. A Python
 /// function runs on the lake's workers, so it is the lake's.
-pub async fn temporary(lake: &Lake, name: &str, r: Routine) -> Result<Routine> {
+pub async fn temporary(lake: &Lake, name: &str, r: Routine, scope: &Scope) -> Result<Routine> {
     if r.python() {
         return Err(crate::codes::coded("0A000", format!("{name}: a temporary function is SQL (RETURN …, LANGUAGE sql, or a MACRO); a Python one is the lake's: CREATE FUNCTION {name} … LANGUAGE python")));
     }
     let r = spelled(r)?;
     clash(lake, name, &r).await?;
-    check(lake, name, &r).await?;
+    check(lake, name, &r, scope).await?;
     Ok(r)
 }
 
@@ -371,7 +371,7 @@ fn plain(t: &DataType) -> DataType {
 }
 
 /// A body that reads, parameters named once, and a function that hides none of SQL's own.
-async fn check(lake: &Lake, name: &str, r: &Routine) -> Result<()> {
+async fn check(lake: &Lake, name: &str, r: &Routine, scope: &Scope) -> Result<()> {
     for (i, p) in r.params.iter().enumerate() {
         ensure!(!r.params[..i].iter().any(|q| q.name == p.name), "{name}: two parameters called {}", p.name);
     }
@@ -430,7 +430,7 @@ async fn check(lake: &Lake, name: &str, r: &Routine) -> Result<()> {
         if (p.found)().await {
             // (compiled by a worker now, so a mistake is found when it's made, with its line; one
             // with packages when it is first used: they are installed then, not under the DDL lock)
-            (p.ask)(lake, &r.with.packages, true, j!({"op": "check", "name": name, "body": r.body, "entry": r.with.entry, "params": names(r)}), vec![], Some(std::time::Duration::from_secs(600)), &mut |_| {}).await.with_context(|| name.to_string())?;
+            (p.ask)(lake, &r.with.packages, true, scope.shows_code(), j!({"op": "check", "name": name, "body": r.body, "entry": r.with.entry, "params": names(r)}), vec![], Some(std::time::Duration::from_secs(600)), &mut |_| {}).await.with_context(|| name.to_string())?;
         }
     }
     Ok(())
@@ -508,10 +508,10 @@ pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, vi
 pub(crate) async fn prepare_sent(lake: &Lake, input: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, scope: &Scope) -> Result<(String, Places)> {
     let sql = bind_given(input, params)?;
     let bound = Places::of(&sql, input);
-    let (sql, door) = crate::path::door_placed(lake, &sql, &views.keys().cloned().collect()).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
+    let (sql, door) = crate::path::door_placed(lake, &sql, &views.keys().cloned().collect(), scope).await?; // (the session's search path: `path.rs`; a client's frames are views, not tables)
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, views).await?;
     // (a macro's body brings its `current_*` in as its caller's session has them: `door` kept them in its body)
-    let text = crate::path::currents(lake, &front.text);
+    let text = crate::path::currents(lake, &front.text, scope);
     let sent = bound.and(door).and(front.sent).and(Places::of(&text, &front.text));
     Ok((text, sent))
 }
@@ -1069,9 +1069,9 @@ pub(crate) fn expand_front<'a>(lake: &'a Lake, input: &'a str, scope: &'a Scope)
 
 /// `expand_front`'s body, as its box polls it.
 async fn expand_front_body(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
-    let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new()).await?;
+    let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new(), scope).await?;
     let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
-    let text = crate::path::currents(lake, &front.text); // (a macro's `current_*`: its caller's, as `prepare`)
+    let text = crate::path::currents(lake, &front.text, scope); // (a macro's `current_*`: its caller's, as `prepare`)
     let tree = front.tree.filter(|_| text == front.text);
     let sent = door.and(front.sent).and(Places::of(&text, &front.text)); // (the path's places, then the front's, and no `current_*` written in)
     Ok(crate::front::Expanded { text, tree, sent })
@@ -1089,7 +1089,7 @@ pub async fn expand_stored(lake: &Lake, sql: &str, scope: &Scope) -> Result<Stri
 pub async fn expand_temp_view(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { read_stored(lake, sql, scope).await }
 
 async fn read_stored(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
-    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::stored(lake, scope), &crate::path::currents(lake, sql), &HashMap::new()).await?))
+    Ok(crate::path::currents(lake, &crate::front::expand(&crate::host::Asking::stored(lake, scope), &crate::path::currents(lake, sql, scope), &HashMap::new()).await?, scope))
 }
 
 /// `SHOW <kind>s [LIKE 'pattern']` for a kind an extension adds (`objects::Kind::shown`: `SHOW CONNECTIONS`): its
@@ -1995,9 +1995,10 @@ pub struct Python {
     pub found: fn() -> futures::future::BoxFuture<'static, bool>,
     /// Ready to run `what`, or why not (`python::ready`: no `--python`).
     pub ready: fn(&str) -> Result<()>,
-    /// A procedure's request on a worker of its packages, `nested` when its caller holds a slot (`python::ask`).
+    /// A procedure's request on a worker of its packages, `nested` when its caller holds a slot, `shows` when it may see the
+    /// code (`python::ask`).
     #[allow(clippy::type_complexity)]
-    pub ask: for<'a> fn(&'a Lake, &'a str, bool, Value, Vec<Vec<u8>>, Option<std::time::Duration>, &'a mut (dyn FnMut(String) + Send + 'a)) -> futures::future::BoxFuture<'a, Result<(Value, Vec<Vec<u8>>)>>,
+    pub ask: for<'a> fn(&'a Lake, &'a str, bool, bool, Value, Vec<Vec<u8>>, Option<std::time::Duration>, &'a mut (dyn FnMut(String) + Send + 'a)) -> futures::future::BoxFuture<'a, Result<(Value, Vec<Vec<u8>>)>>,
     /// A request on a session's own worker (`python::ask_session`).
     #[allow(clippy::type_complexity)]
     pub ask_session: for<'a> fn(&'a Lake, &'a str, Value, Vec<Vec<u8>>, Option<std::time::Duration>, &'a mut (dyn FnMut(String) + Send + 'a)) -> futures::future::BoxFuture<'a, Result<(Value, Vec<Vec<u8>>)>>,
@@ -2115,7 +2116,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
             head["session"] = j!(session);
             (py.ask_session)(&app.lake, &session, head, parts, limit, &mut notice).await
         }
-        _ => (py.ask)(&app.lake, &r.with.packages, nested, head, parts, limit, &mut notice).await,
+        _ => (py.ask)(&app.lake, &r.with.packages, nested, who.scope.shows_code(), head, parts, limit, &mut notice).await,
     };
     let (answer, parts) = asked.map_err(|e| {
         let said = format!("{whose}{}", lease.redact(&format!("{e:#}")));
@@ -2330,7 +2331,7 @@ mod tests {
                     ("SELECT 1 AS a", "SELECT 1 AS a", Places::Sent),
                 ] {
                     crate::context::scope(async {
-                        let (placed, said) = crate::path::door_placed(&lake, sql, &Default::default()).await?;
+                        let (placed, said) = crate::path::door_placed(&lake, sql, &Default::default(), &scope).await?;
                         assert_eq!((placed.as_str(), said), (want, places), "{sql}");
                         assert!(placed == sql || crate::context::already(&placed).is_some(), "the door's print is kept as its parse: {sql}");
                         Ok::<_, anyhow::Error>(())
@@ -2350,7 +2351,7 @@ mod tests {
                     assert!(spec.query.as_deref().is_some_and(|q| q.contains("SELECT 1 AS x")), "{sql}: {}", front.text);
                 }
                 crate::context::scope(async {
-                    let current = crate::path::currents(&lake, "SELECT current_schema() AS s");
+                    let current = crate::path::currents(&lake, "SELECT current_schema() AS s", &scope);
                     assert_eq!(current, "SELECT 'crm' AS s");
                     assert!(crate::context::already(&current).is_some(), "currents keeps its print's parse too");
                     Ok::<_, anyhow::Error>(())

@@ -770,7 +770,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
             match rules.decides() {
                 false => (old, new, Expected::default(), None),
                 true => {
-                    let (old, new, found) = decide_change(lake, &table, &stored, &rules, old, new).await?;
+                    let (old, new, found) = decide_change(lake, &table, &stored, &rules, old, new, scope).await?;
                     (old, new, found, Some(&rules))
                 }
             }
@@ -826,7 +826,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
 /// what their checks that keep or leave out a row found, which commit with them (`commit`).
 async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, query: &str, upto: u64, scope: &crate::rights::Scope) -> Result<(RecordBatch, Expected)> {
     let rules = stored.rules()?;
-    let (rows, found) = crate::write::rows(lake, &session(lake, query, upto, scope).await?, &rules, table, query, crate::rules::How::Insert).await?.into_parts();
+    let (rows, found) = crate::write::rows(lake, &session(lake, query, upto, scope).await?, &rules, table, query, crate::rules::How::Insert, scope).await?.into_parts();
     crate::write::held(lake, table, &rows, scope).await?;
     Ok((rows, found))
 }
@@ -836,7 +836,7 @@ async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, 
 /// (`rules::decided`, which asks the lake for a FOREIGN KEY's parents); with the change's old rows less those whose change was left out (`kept_back`), and what the checks
 /// found. The leader's UPDATE and MERGE come here (their new versions are worked out from SQL, `rows_of`,
 /// `txn::point_change`, not shaped), when the table has such checks: their rows are then not checked again (`appends`' `made_for`).
-async fn decide_change(lake: &Lake, table: &str, meta: &TableMeta, rules: &crate::rules::Table, old: Vec<RecordBatch>, new: Vec<RecordBatch>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>, Expected)> {
+async fn decide_change(lake: &Lake, table: &str, meta: &TableMeta, rules: &crate::rules::Table, old: Vec<RecordBatch>, new: Vec<RecordBatch>, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>, Expected)> {
     let (mut kept, mut found) = (Vec::with_capacity(new.len()), Expected::default());
     // (a self-reference's parent may be in another batch of these rows: those are decided as one batch, after each is checked)
     let linked = rules.self_linked(table);
@@ -847,12 +847,12 @@ async fn decide_change(lake: &Lake, table: &str, meta: &TableMeta, rules: &crate
             checked.push(rows);
             continue;
         }
-        let (rows, f) = crate::rules::decided(rules, table, rows, &crate::defaults::Node::new(lake)).await?;
+        let (rows, f) = crate::rules::decided(rules, table, rows, &crate::defaults::Node::new(lake, scope)).await?;
         kept.push(rows);
         found.add(f)?;
     }
     if let Some(one) = crate::rules::concat_conformed(&checked)? {
-        let (rows, f) = crate::rules::decided(rules, table, one, &crate::defaults::Node::new(lake)).await?;
+        let (rows, f) = crate::rules::decided(rules, table, one, &crate::defaults::Node::new(lake, scope)).await?;
         kept.push(rows);
         found.add(f)?;
     }
@@ -1859,7 +1859,7 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
                 continue;
             }
             false if crate::temp::mentioned(&n) => true, // (the session's own)
-            false if crate::path::session_view(query, &n).await => true, // (a view whose current_schema() is this session's: its leader would read it as public's)
+            false if crate::path::session_view(query, &n, scope).await => true, // (a view whose current_schema() is this session's: its leader would read it as public's)
             false => match crate::ddl::resolve(query, &n).await {
                 Ok((Some(o), t)) if std::ptr::eq(&*o, target) => {
                     renamed.insert(k, t);
@@ -1999,7 +1999,7 @@ mod tests {
             let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![id])), Arc::new(Int64Array::from(vec![boss]))];
             datafusion::arrow::array::RecordBatch::try_from_iter(vec![("id", columns[0].clone()), ("boss", columns[1].clone())]).unwrap()
         };
-        let (_, kept, found) = decide_change(&lake, "s", &meta, &rules, vec![], vec![batch(2, Some(1)), batch(1, None)]).await.unwrap();
+        let (_, kept, found) = decide_change(&lake, "s", &meta, &rules, vec![], vec![batch(2, Some(1)), batch(1, None)], &crate::rights::Scope::everything()).await.unwrap();
         assert_eq!(kept.iter().map(|b| b.num_rows()).sum::<usize>(), 2, "both rows are kept");
         assert!(found.is_empty(), "nothing found");
     }
