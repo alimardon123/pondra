@@ -149,7 +149,7 @@ fn asked(method: &str, query: &[(String, String)], headers: &[(String, Vec<Strin
 /// A whole PUT and a multipart upload's end are signed with `If-None-Match: *` (S3 checks it on both: an INSERT never
 /// rewrites a committed file's rows), an upload's start and a whole PUT with the lake's encryption
 /// (`AWS_SSE_KMS_KEY_ID`) where it has one.
-pub async fn sign(lake: &Lake, table: &str, asked_for: &Value) -> Result<Value> {
+pub async fn sign(lake: &Lake, table: &str, asked_for: &Value, who: &crate::auth::Principal) -> Result<Value> {
     let (name, prefix) = on_s3(lake).ok_or_else(|| crate::codes::coded("0A000", format!("{} isn't in a bucket: an engine reads its files where they are (Iceberg signs S3's requests); give the lake an s3:// URL", lake.url)))?;
     let read_only = as_env(lake).ok_or_else(|| crate::codes::coded("0A000", format!("{} is reached with a secret's key: the catalog signs with the one the environment gives the node alone; leave the secret out, and let the environment's key sign", lake.url)))?;
     let b = bucket(name)?;
@@ -181,7 +181,7 @@ pub async fn sign(lake: &Lake, table: &str, asked_for: &Value) -> Result<Value> 
     };
     let inside = path.and_then(|p| p.strip_prefix("data/")).and_then(|p| p.strip_prefix(folder.as_str())).is_some_and(|p| p.starts_with('/') && (p.len() > 1 || what == Asked::Look));
     use crate::rights::{may_via, Action, Object, Via};
-    let may = |a: Action| may_via(None, a, Object::Table(table), Via::Door);
+    let may = |a: Action| may_via(who, a, Object::Table(table), Via::Door);
     let reads = may(Action::SelectAll);
     let writes = || may(Action::Insert).or_else(|_| may(Action::Update)).or_else(|_| may(Action::Delete));
     match what {

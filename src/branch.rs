@@ -540,7 +540,7 @@ async fn places(lake: &Lake, d: &Ddl, scope: &crate::rights::Scope) -> Result<()
     crate::ext::not_lent(lake, dir, covered).await
 }
 
-/// A user who isn't a superuser: its grants decide a branch or a drop (`rights::may_run` lets nothing
+/// A user who isn't a superuser: its grants decide a branch or a drop (`rights::may_write` lets nothing
 /// else of its through).
 async fn user_door(lake: &Lake, d: &mut Ddl, asker: &crate::auth::Principal) -> Result<()> {
     if let Ddl::CreateDatabase { clone: Some(of), dir, .. } = d {

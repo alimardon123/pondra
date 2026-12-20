@@ -233,7 +233,7 @@ fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
 async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &str, by: &crate::auth::Principal) -> Result<u64> {
     use futures::StreamExt;
     let lake = &app.lake;
-    let writer = crate::writer::Writer::open(app, Some(by.clone()), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?;
+    let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?;
     let given: Vec<String> = writer.rules().order.iter().filter(|c| *c != "_deleted").cloned().collect();
     let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));
     let sql = format!("SELECT {} FROM {}", given.iter().map(q).collect::<Vec<_>>().join(", "), crate::write::sql_name(from));
