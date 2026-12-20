@@ -1269,9 +1269,10 @@ impl Who {
 
     /// Who asks, as the write path takes it (`write::on_node_as`): its sign-in, with this call's role and scope (an
     /// apply's raised ones). The node's own work (no sign-in), which said so where it started (`runs.rs`), asks as a
-    /// token's principal, named "" as `name` says.
+    /// token's principal, named "pondra" as `auth::name` names an unnamed one (its refusals name whom they refuse, not ""),
+    /// while `name` stamps "".
     pub fn asker(&self) -> crate::auth::Principal {
-        let by = self.by.clone().unwrap_or_else(|| crate::auth::Principal { name: String::new(), ..crate::auth::Principal::token(self.role) });
+        let by = self.by.clone().unwrap_or_else(|| crate::auth::Principal { name: "pondra".into(), ..crate::auth::Principal::token(self.role) });
         crate::auth::Principal { role: self.role, scope: self.scope.clone(), ..by }
     }
 }

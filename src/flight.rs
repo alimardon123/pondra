@@ -991,7 +991,7 @@ impl FlightSqlService for Sql {
         let ((txn, sql), w) = (unhandle(&t.statement_handle), worded(&req));
         let sql = String::from_utf8(sql.to_vec()).map_err(w.err())?;
         let app = self.0.clone();
-        let who = crate::statement::Who::signed(caller(&req), role, false);
+        let who = crate::statement::Who::signed(caller(&req).reading(), role, false);
         let session = in_txn(&self.0, who.name(), txn)?;
         // (boxed: a statement's future is large, and each layer of `answered`'s and `worked`'s would copy it by value)
         let trace = trace_of(&req);
@@ -1001,7 +1001,7 @@ impl FlightSqlService for Sql {
     async fn do_get_prepared_statement(&self, q: CommandPreparedStatementQuery, req: Request<Ticket>) -> Result<Response<Out<FlightData>>, Status> {
         let role = allowed(&self.0, &req, Role::Read)?;
         let (prepared, w, trace) = (Prepared::query(&q.prepared_statement_handle)?, worded(&req), trace_of(&req));
-        let (app, who) = (self.0.clone(), crate::statement::Who::signed(caller(&req), role, false));
+        let (app, who) = (self.0.clone(), crate::statement::Who::signed(caller(&req).reading(), role, false));
         let session = prepared_in(&app, who.name(), prepared.txn())?;
         // (run as a statement's ticket is, its values given with it)
         answered(w, app.lake.clone(), session, Box::pin(async move { query(&app, &prepared.sql, prepared.params, who, trace).await })).await
@@ -1326,7 +1326,7 @@ impl FlightService for Door {
                             statement::Described::Rows(schema) => schema.as_ref().clone(),
                             // several statements, a SET, a SHOW: known only by running it, so run now, read only, as Flight
                             // SQL's info runs one (`kept`); its info's ticket reads back that answer, and the JSON ticket isn't run again
-                            _ => return Box::pin(crate::auth::reading(kept(app, sql, Given::new(), crate::statement::Who::signed(who, role, false), None, req.into_inner(), trace))).await,
+                            _ => return Box::pin(crate::auth::reading(kept(app, sql, Given::new(), crate::statement::Who::signed(who.reading(), role, false), None, req.into_inner(), trace))).await,
                         }
                     }
                 },
@@ -1365,7 +1365,7 @@ impl FlightService for Door {
             match (json.sql, json.table) {
                 (Some(sql), _) => {
                     let app = app.clone();
-                    let who = crate::statement::Who::signed(signed, role, false);
+                    let who = crate::statement::Who::signed(signed.reading(), role, false);
                     answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, Given::new(), who, trace).await })).await
                 }
                 (None, Some(table)) => {
