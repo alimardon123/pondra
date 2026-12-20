@@ -36,25 +36,11 @@ use std::time::Duration;
 const STARTUP: Duration = Duration::from_secs(30); // a new leader may need this long to open the catalog
 
 /// What a node says to its leader beside its release: the oldest start (ms, its clock) of its running statements and the
-/// header that says it (`readings.rs`, which its host knows and this module doesn't name), None while none runs. Its
-/// start says too whether the node is busy (`yields`).
+/// header that says it (`readings.rs`, which its host knows and this module doesn't name), None while none runs.
 pub type Said = Arc<dyn Fn() -> Option<(&'static str, u64)> + Send + Sync>;
 const CUT_OFF: Duration = Duration::from_secs(15); // a leader that hasn't reached the bucket this long steps aside
 const THERE: Duration = Duration::from_secs(60); // how long past its lease a leader followers can't reach but that is there keeps its term (`still_there`)
 pub const CUT_OFF_HEADER: &str = "x-pondra-cut-off"; // (a heartbeat's answer from a leader cut off)
-/// A statement that has run this long makes its node busy: about to claim the next term, it first waits `YIELD` for
-/// another member to claim it (`yields`). Every client's statement counts from its start, a write that reads no file too
-/// (`readings::running`, held by `audit::statement`; a procedure's or a script's statements each count from theirs,
-/// `audit::Call`), and every statement reading the lake (its reading, begun in
-/// `query::session_for`), a background job's too (a task's shard, a view's rerun): a failover can come `YIELD` later while
-/// every member runs one, which a job's rerun doesn't need, but one count keeps one rule.
-const BUSY: Duration = Duration::from_secs(1);
-/// How long a busy node waits for another member to claim the next term instead of it (`yields`).
-const YIELD: Duration = Duration::from_secs(3);
-/// How long a node running spread parts but no client's statement waits (`Drain::parts`, `yields`): less than `YIELD`, so
-/// where no member is idle, it claims and a node running a statement follows it (the statement's answer is kept; the parts'
-/// coordinators run them again).
-const PART_YIELD: Duration = Duration::from_secs(1);
 /// How long a follower's spread parts must have been quiet before it restarts to follow a newer leader (`before_following`).
 /// A spread's steps on one member can be this far apart (in production, the coordinator's /healthz probes of a member it has lost,
 /// up to 5 s, before its stand-in reruns). A follower with no part running restarts at once.
@@ -357,10 +343,6 @@ impl Cluster {
                             self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]);
                         }
                         Ok(_) if reached.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) => {
-                            if let Some(t) = self.yields(&store, &said).await {
-                                self.before_following(Some(&t), &said).await;
-                                self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]);
-                            }
                             if let Ok(ours) = self.claim_next(&store, &lake, &said).await {
                                 let why = "the leader can't reach the bucket: the next term was claimed";
                                 if ours {
@@ -398,16 +380,14 @@ impl Cluster {
                     }
                     // A leader that stepped down is gone for good: the next term at once.
                     Err(_) if self.may_lead && stepped_down(&store, self.leader.n).await => {
+                        let why = "the leader stepped down";
                         match latest(&store).await {
                             Ok(Some(t)) if t.n > self.leader.n => self.before_following(Some(&t), &said).await,
-                            _ => match self.yields(&store, &said).await {
-                                Some(t) => self.before_following(Some(&t), &said).await,
-                                None => if self.claim_next(&store, &lake, &said).await.unwrap_or(false) {
-                                    self.won("the leader stepped down").await
-                                },
+                            _ => if self.claim_next(&store, &lake, &said).await.unwrap_or(false) {
+                                self.won(why).await
                             },
                         }
-                        self.node.life.restart("the leader stepped down", &[]);
+                        self.node.life.restart(why, &[]);
                     }
                     // A member that lost the leader takes over after the lease (if no peer still
                     // hears it). One that never reached it — say, outside the cluster's network —
@@ -421,14 +401,9 @@ impl Cluster {
                         Ok(_) if slow && still_there(&store, &self.leader, &mut ear, &mut there_since).await => {} // a leader there, slow to reach
                         Ok(_) => {
                             let why = "the leader stopped answering (and no peer hears it): the next term was claimed";
-                            match self.yields(&store, &said).await {
-                                Some(t) => self.before_following(Some(&t), &said).await,
-                                None => {
-                                    // (we win the term, or someone else does)
-                                    if self.claim_next(&store, &lake, &said).await.unwrap_or(false) {
-                                        self.won(why).await;
-                                    }
-                                }
+                            // (we win the term, or someone else does)
+                            if self.claim_next(&store, &lake, &said).await.unwrap_or(false) {
+                                self.won(why).await;
                             }
                             self.node.life.restart(why, &[]);
                         }
@@ -568,24 +543,6 @@ impl Cluster {
         self.stop_mirror().await;
         if self.node.life.hand_over(why, self.leader.n + 1) {
             std::future::pending::<()>().await
-        }
-    }
-
-    /// About to claim the next term while one of this node's statements has run `BUSY` or more (the oldest start it says, `said`):
-    /// waits `YIELD` for another member to claim it instead, so this node follows it (`before_following`) and the statement isn't
-    /// cut by the claimer's restart; while only spread parts run here (`Drain::parts`), `PART_YIELD`. The term another member
-    /// claimed meanwhile, or None: claim. (Failover is `YIELD` later only when every member runs a statement.)
-    async fn yields(&self, store: &Store, said: &Said) -> Option<Term> {
-        let busy = said().is_some_and(|(_, at)| crate::clock::wall_ms().saturating_sub(at) >= BUSY.as_millis() as u64);
-        let wait = match (busy, self.node.drain.parts() > 0) {
-            (true, _) => YIELD,
-            (false, true) => PART_YIELD,
-            (false, false) => return None,
-        };
-        tokio::time::sleep(wait).await;
-        match latest(store).await {
-            Ok(Some(t)) if self.led_elsewhere(&t) => Some(t),
-            _ => None,
         }
     }
 
