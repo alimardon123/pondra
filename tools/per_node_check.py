@@ -202,6 +202,7 @@ PROCESS = {
     "tls.rs:LAKES_KEY": "the key of a folder of lakes' server for its headers (`tls::lakes_key`), one a process: its databases' nodes are in that process, and it never changes",
     "tls.rs:PROXIES": SETTING + " (PONDRA_TRUSTED_PROXIES)",
     "tls.rs:TLS": SETTING + " (PONDRA_TLS_*)",
+    "txn.rs:IDLE": SETTING + " (PONDRA_TXN_IDLE_SECS)",
     "write.rs:JOB": "`pondra sql`'s job: the process's, carried through its restarts (`Lifecycle::restart`)",
 }
 

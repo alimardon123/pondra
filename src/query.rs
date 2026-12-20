@@ -2342,12 +2342,21 @@ pub async fn session_parsed(lake: &Lake, sql: &str, parse: &std::sync::OnceLock<
 }
 
 /// The tables the statements planned in a remembered run read (`session_reading`), and whether one read anything those
-/// don't say: a listing, an unparsed text, a function that reads a lake, another lake, files… (sqlp1205/R1).
+/// don't say: a listing, an unparsed text, a function that reads a lake, another lake, files… (sqlp1205/R1); and the
+/// functions whose answers move that their plans call (`moving`).
 #[derive(Default)]
 pub(crate) struct Reads {
     planned: u32,
     tables: std::collections::BTreeSet<String>,
     other: bool,
+    moving: std::collections::BTreeSet<String>,
+}
+
+/// What a remembered run read (`reading`): the tables its statements read, where they say them all, and the functions
+/// whose answers move that their plans call (`moving`): its answer is then not kept (`App::remembered`).
+pub(crate) struct Read {
+    pub(crate) tables: Option<std::collections::BTreeSet<String>>,
+    pub(crate) moving: std::collections::BTreeSet<String>,
 }
 
 tokio::task_local! {
@@ -2355,15 +2364,19 @@ tokio::task_local! {
     pub(crate) static READS: Arc<std::sync::Mutex<Reads>>;
 }
 
-/// The tables `work`'s statements read, where they say them all. None also where nothing was planned in it or it read no
-/// table: a kept answer is then kept by the catalog's version (`KeptBy::At`).
-pub(crate) async fn reading<T>(work: impl std::future::Future<Output = T>) -> (T, Option<std::collections::BTreeSet<String>>) {
+/// What `work`'s statements read (`Read`): the tables, where they say them all (None also where nothing was planned in it
+/// or it read no table: a kept answer is then kept by the catalog's version, `KeptBy::At`), and what in it moves.
+pub(crate) async fn reading<T>(work: impl std::future::Future<Output = T>) -> (T, Read) {
     let reads = Arc::new(std::sync::Mutex::new(Reads::default()));
     let out = READS.scope(reads.clone(), work).await;
     let r = reads.lock().unwrap();
     let tables = (r.planned > 0 && !r.other && !r.tables.is_empty()).then(|| r.tables.clone());
-    (out, tables)
+    (out, Read { tables, moving: r.moving.clone() })
 }
+
+/// Notes the functions whose answers move that the statement being planned calls (`engine::moving_in`: `now()`, `random()`,
+/// `pg_sleep`), into the recorder of the run being made: its answer isn't kept (`App::remembered`).
+pub(crate) fn moving(names: std::collections::BTreeSet<String>) { noted(|r| r.moving.extend(names)) }
 
 /// Notes into the recorder of the run being made (`reading`); nothing outside one.
 fn noted(f: impl FnOnce(&mut Reads)) { let _ = READS.try_with(|r| f(&mut r.lock().unwrap())); }

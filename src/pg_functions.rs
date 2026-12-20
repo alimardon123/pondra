@@ -274,7 +274,9 @@ fn parse_ident(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 /// `pg_sleep(seconds)`, which tools, tests and health checks call: waits each row's seconds in turn, as Postgres does
 /// (`pg_sleep(x) FROM t` waits their sum; a NULL, a negative or a NaN waits nothing), and answers Postgres's `void` as the
 /// empty text it sends (NULL for NULL). Asynchronous, so a wait holds no thread; a statement stopped while it waits (its
-/// statement_timeout, a cancel, its client gone) drops the wait with its plan. A page waits on the page's timer.
+/// statement_timeout, a cancel) drops the wait with its plan. A client that goes doesn't stop it, as in Postgres, whose
+/// `client_connection_check_interval` is off by default: `pg_sleep('infinity')` from a client gone waits until its
+/// statement_timeout, if it has one (12-20 audit L7). A page waits on the page's timer.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Sleep(Signature);
 

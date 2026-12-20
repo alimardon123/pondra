@@ -1021,6 +1021,14 @@ impl App {
         }
     }
 
+    /// Does an answer whose plans call `moving` (`engine::moving_in`) answer otherwise next time? A user's Python function is
+    /// planned as Volatile whatever it says: its word is its routine's (IMMUTABLE or STABLE is kept), which `remembers` took
+    /// already (`routines::volatile`). Any other moves.
+    async fn moves(&self, moving: &std::collections::BTreeSet<String>) -> bool {
+        let Ok(all) = crate::routines::listed(&self.lake).await else { return true };
+        moving.iter().any(|f| all.get(f).is_none_or(|r| !r.python()))
+    }
+
     /// The answer under `key` at `version` (`remembers`): remembered, or made by `run`, once for
     /// everyone asking at the same moment. Each run covers everyone who arrived before it started, so
     /// no one gets an answer older than the lake they arrived at; one that arrived during a run is given
@@ -1075,12 +1083,14 @@ impl App {
             }
         };
         let (keep, own) = out?;
-        // (a run told something, a table tagged deprecated (`set::tell_checks`), is told it each time it is asked: its
-        // answer isn't kept, and those it covered run on their own)
-        if let Some(body) = keep.filter(|_| crate::routines::said() == said) {
+        // (a run told something, a table tagged deprecated (`set::tell_checks`), is told it each time it is asked, and one whose
+        // plan calls a function that moves (`now()`, `pg_sleep`: `engine::moving_in`) answers anew: its answer isn't kept, and
+        // those it covered run on their own)
+        let moved = !read.moving.is_empty() && self.moves(&read.moving).await;
+        if let Some(body) = keep.filter(|_| crate::routines::said() == said && !moved) {
             // (kept by the versions of the tables it read, where a whole scope's run named them all; else by the catalog's version)
             // (a catalog answer reads the catalog, which no table's version says: kept by `version_for`'s, which does)
-            let kept = match (scope.whole(), at, read) {
+            let kept = match (scope.whole(), at, read.tables) {
                 (true, Some(at), Some(t)) if catalog_reads(query) == (false, false) => self.lake.cat.seen(t, crate::store::Part::Rows, at).map(crate::store::KeptBy::Seen),
                 _ => None,
             }
