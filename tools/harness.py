@@ -2441,7 +2441,10 @@ def memory():
 def fence():
     """A second node on the same lake joins as a follower. Then the leader is frozen (SIGSTOP, like
     a network partition), the follower takes over, and the old leader wakes up still believing it
-    leads: its write must be rejected (fenced), and it must rejoin as a follower. Nothing lost."""
+    leads: its write must be rejected (fenced), and it must rejoin as a follower. Nothing lost.
+    Where it has rejoined as a follower before the write reaches it (a race; CI's runner won it on 12-20, after #1901),
+    the write is taken as a follower's and forwarded: then it must be on the new leader before any retry, so the old
+    term committed nothing of it."""
     lake = new_lake()
     a = Node(lake, A.port, flush_ms=50).start()
     events_table(A.port)
@@ -2468,6 +2471,10 @@ def fence():
         a_after = "accepted" if not ack.get("conflict") else "rejected"
     except Exception:
         a_after = "rejected"
+    if a_after == "accepted":  # (taken as a follower's and forwarded: the new leader has it, or the old term took it and it is lost)
+        on_leader = lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS c FROM events WHERE producer = 'a'")[0]["c"])
+        got = until(on_leader, 200, 10)
+        a_after = "forwarded to the new leader" if got == 200 else f"accepted, but the new leader counts {got} of producer a's rows, not 200"
     t = time.time()
     role = None
     while time.time() - t < 20 and role != "follower":
@@ -2478,12 +2485,12 @@ def fence():
     seg = call(A.port, "POST", "/append/events?producer=a&seq=2", rows("a", 2, 100))["seg"]  # the retry, via a
     n = call(A.port, "POST", f"/sql?after={seg}", b"SELECT producer, count(*) AS n FROM events GROUP BY producer ORDER BY producer")
     a.kill(); b.kill()
-    ok = joined and a_after == "rejected" and role == "follower" and n == [{"producer": "a", "n": 200}, {"producer": "b", "n": 200}]
+    ok = joined and a_after in ("rejected", "forwarded to the new leader") and role == "follower" and n == [{"producer": "a", "n": 200}, {"producer": "b", "n": 200}]
     print(f"fence: 2nd node joined as follower={joined}; takeover after {takeover:.1f}s; stale leader's write {a_after}; "
           f"it rejoined as {role}; rows={n} -> {'OK' if ok else 'FAIL'}")
     if not ok:
         sys.exit(1)
-    return "a frozen leader is replaced; when it wakes, its write is rejected (fenced) and it rejoins as a follower; nothing lost"
+    return "a frozen leader is replaced; when it wakes, its write is rejected (fenced) or, once it follows, forwarded to the new leader; it rejoins as a follower; nothing lost"
 
 
 def reader():
