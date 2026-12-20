@@ -70,17 +70,23 @@ impl Principal {
         self
     }
 
+    /// Asked at a door that reads only (`auth::reading`): marked `reads`, and its scope told so, since planning reads the scope
+    /// (`Scope::reads_only_door`), not the task's caller.
+    pub fn reading(self) -> Principal { Principal { reads: true, ..self }.asking() }
+
     /// The node's own work's (`as_node`: what no request asked for, a task's tick, a view's refresh, the history's
     /// writer): an admin's, over everything, but not whoever runs the nodes (`operator`). Whoever made the task or the
     /// view may be anyone, so another database that signs in on its own opens nothing to it (`users::across`; 11-10
     /// audit H1). With a token's and a superuser's sign-in, the only whole scope.
     pub fn node() -> Principal { Principal::of(Role::Admin) }
 
-    /// The one place a principal becomes a `By` (W1): its name and the door it came in by. The node's own work and the
-    /// program's (door "node") are "pondra", as `current_user` says it, so a task's rows don't read as a person named admin.
+    /// The one place a principal becomes a `By` (W1): its name, the door it came in by, and the statement running here
+    /// (`history::statement_id`: its row's id in `pondra.history`; none outside one, as a row door's rows). The node's own
+    /// work and the program's (door "node") are "pondra", as `current_user` says it, so a task's rows don't read as a person
+    /// named admin.
     pub fn author(&self) -> crate::log::By {
         let user = if self.door == "node" || self.name.is_empty() { "pondra".to_string() } else { self.name.clone() };
-        crate::log::By { user, door: self.door.to_string(), statement: None }
+        crate::log::By { user, door: self.door.to_string(), statement: crate::history::statement_id() }
     }
 
     /// An admin token's rights, or a superuser's: an admin whose scope is whole.
@@ -223,7 +229,7 @@ impl crate::spawns::Carry for Door {
 /// view's query or a macro holds). Work it hands on keeps the mark, as it keeps its caller (`carried`).
 pub async fn reading<F: std::future::Future>(f: F) -> F::Output {
     match current() {
-        Some(p) => WHO.scope(Principal { reads: true, ..p }, f).await,
+        Some(p) => WHO.scope(p.reading(), f).await,
         None => f.await, // (no caller: nothing moves a sequence anyway, `seq::may_move`, but the node's own work, which no door asks)
     }
 }
@@ -1037,5 +1043,14 @@ mod tests {
             assert!(runs_as_code(path), "{path}");
         }
         assert!(!runs_as_code("/files/a/job.sql"));
+    }
+
+    /// `reading` marks its caller (`Principal::reading`, which the scope learns too), and makes no caller of none: nothing a
+    /// door that reads only runs moves a sequence, for whoever asks there (11-09 audit H1).
+    #[tokio::test]
+    async fn reading_marks_its_caller() {
+        let admin = Principal::token(Role::Admin).at("test", None);
+        assert!(WHO.scope(admin.clone(), reading(async { current().is_some_and(|p| p.reads && p.scope.reads_only_door()) })).await, "reading marks its caller and its scope");
+        assert!(reading(async { current().is_none() }).await, "and makes no caller of none");
     }
 }

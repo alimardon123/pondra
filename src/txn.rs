@@ -2609,7 +2609,7 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
             // (`inserted` was shaped as a proposal: its checks that keep or leave out a row are decided on it as it goes in)
             let mut found = crate::rules::Expected::default();
             for b in new.iter_mut().filter(|b| b.num_rows() > 0) {
-                let (rows, f) = crate::rules::decided(writer.rules(), name, b.clone(), &crate::defaults::Node::new(&l.app.lake)).await?;
+                let (rows, f) = crate::rules::decided(writer.rules(), name, b.clone(), &crate::defaults::Node::new(&l.app.lake, l.scope)).await?;
                 found.add(f)?;
                 *b = rows;
             }

@@ -720,7 +720,7 @@ impl Backend {
             crate::dialect_stmts::hint_refused(sql).map_err(self.err())?; // (a byte search first, S4)
         }
         // (MySQL's `/*! … */`: the rewrite prints the text back without it, and the front would never see it: 11-07 audit M2)
-        let path = crate::path::current(&self.app.lake); // (once: `point_first` and the catalog's schema ask no more, S2)
+        let path = crate::path::current(&self.app.lake, &self.scope()); // (once: `point_first` and the catalog's schema ask no more, S2)
         let place = path.is_some() && (looks_up(sql) || crate::pg_catalog::wanted(sql));
         let placed = match place {
             true => std::borrow::Cow::Owned(self.placed(sql.to_string()).await?),
@@ -768,14 +768,15 @@ impl Backend {
     async fn shape_of(&self, sql: &str) -> Arc<crate::pg_types::Shape> {
         let executed = crate::set::executed(sql);
         let Ok(bound) = crate::vars::bound(executed.as_deref().unwrap_or(sql)) else { return Default::default() };
-        let written = match crate::path::current(&self.app.lake) {
-            Some(_) => match crate::path::door(&self.app.lake, &bound, &Default::default()).await {
+        let scope = self.scope();
+        let written = match crate::path::current(&self.app.lake, &scope) {
+            Some(_) => match crate::path::door(&self.app.lake, &bound, &Default::default(), &scope).await {
                 Ok(placed) => std::borrow::Cow::Owned(placed),
                 Err(_) => return Default::default(),
             },
             None => bound,
         };
-        let scope = self.who().scope;
+        let scope = self.scope();
         if !crate::temp::mentioned(&written) {
             if let Ok(Some(p)) = crate::serve::point(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
                 return Arc::new(p.types().into());
@@ -791,7 +792,7 @@ impl Backend {
         let given = (!values.is_empty()).then(|| bound(sql, values)).transpose().map_err(self.err())?; // (a Bind's values written in, as its Describe plans them)
         let (text, _, _) = self.read_for_run(executed.as_deref().or(given.as_deref()).unwrap_or(sql), user).await?;
         let bound = crate::vars::bound(&text).map_err(self.err())?;
-        let expanded = crate::routines::expand(&self.app.lake, &bound, &self.who().scope).await.map_err(self.err())?;
+        let expanded = crate::routines::expand(&self.app.lake, &bound, &self.scope()).await.map_err(self.err())?;
         self.schema(&expanded, user).await
     }
 
@@ -912,7 +913,7 @@ impl Backend {
     }
 
     fn err(&self) -> impl Fn(anyhow::Error) -> PgWireError + Send + Sync + 'static {
-        let shows = self.who().scope.shows_code();
+        let shows = self.scope().shows_code();
         move |e| worded(e, shows)
     }
 
@@ -924,6 +925,9 @@ impl Backend {
     }
 
     fn who(&self) -> crate::auth::Principal { self.who.lock().unwrap().clone().unwrap_or_else(|| crate::auth::Principal::of(crate::auth::Role::None)) }
+
+    /// `who`'s scope alone (what a path asks: its branch, its door), without copying the whole principal.
+    fn scope(&self) -> crate::rights::Scope { self.who.lock().unwrap().as_ref().map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None).scope, |p| p.scope.clone()) }
 
     /// Signed in as `who`, checked again as `again` says (the nodes' own and an open lake's anyone: never).
     fn signed_in(&self, who: crate::auth::Principal, again: Option<Again>) {
@@ -996,7 +1000,7 @@ impl Backend {
             None if c.columns.is_empty() => format!("SELECT * FROM {}", c.table),
             None => format!("SELECT {} FROM {}", c.columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", "), c.table),
         };
-        let scope = self.who().scope;
+        let scope = self.scope();
         let (batches, ran) = self.copied(&sql, &scope).await.map_err(self.err())?; // (its rows are the answer)
         let schema = match batches.first() {
             Some(b) => b.schema(),
@@ -1082,7 +1086,7 @@ impl Backend {
             return refuse("COPY FROM STDIN takes a table, in text or CSV");
         }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
-        let placed = crate::path::table(&self.app.lake, &c.table).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
+        let placed = crate::path::table(&self.app.lake, &c.table, &self.scope()).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
         crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
         // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
         // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
@@ -1095,7 +1099,7 @@ impl Backend {
             // doesn't keep them yet: into an agent's own branch it runs at once with a notice, `txn::on_branch`, step 6 piece
             // 6d-2 D; into any other database's, it is refused)
             if crate::txn::open() {
-                let Some(note) = crate::txn::on_branch("COPY", &placed, &self.who().scope).map_err(self.err())? else {
+                let Some(note) = crate::txn::on_branch("COPY", &placed, &self.scope()).map_err(self.err())? else {
                     return Err(self.err()(crate::codes::coded("0A000", format!("COPY into another database's table ({placed}) runs outside a transaction for now: run it with autocommit on"))));
                 };
                 let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
@@ -1153,7 +1157,7 @@ impl Backend {
         // Each chunk is written by the caller as it is now: signed in again once who may do what changed (`signed`: one
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
-        let author = who.author(); // (who made these rows, for a transaction's COPY: `txn::copied`, W1)
+        let author = p.held.author(&who); // (who made these rows, under the COPY's statement id, W1: `txn::copied`, and its Src)
         let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
         let rules = writer.rules().clone();
         let table = rules.schema.clone(); // (SQL's names: ADR-022)
@@ -1186,7 +1190,7 @@ impl Backend {
             let b = crate::pg_copy::typed(cols, &schema).map_err(&err)?;
             let b = crate::rules::typed::spelled(&rules, b, true).map_err(&err)?; // (`'A0EE…'` in a uuid column as Postgres reads it)
             let left_out = crate::rules::left_out(&rules, &given); // (the columns not given take their DEFAULT, or are null)
-            let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: None };
+            let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: Some(author.clone()) };
             // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's
             // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
             // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
@@ -1253,7 +1257,7 @@ async fn planned_schema(ctx: &datafusion::prelude::SessionContext, sql: &str) ->
 }
 
 /// psql, JDBC and SQLAlchemy ask for a few Postgres-only things on connect (`pg_said`), as Describe reads them.
-fn pg_dialect(lake: &crate::store::Lake, sql: &str, user: &str) -> String { pg_said(sql, user, || crate::pg_catalog::schema_of(crate::path::current(lake).as_ref())).0.into_owned() }
+fn pg_dialect(lake: &crate::store::Lake, sql: &str, user: &str, scope: &crate::rights::Scope) -> String { pg_said(sql, user, || crate::pg_catalog::schema_of(crate::path::current(lake, scope).as_ref())).0.into_owned() }
 
 /// `sql` as Pondra reads what only Postgres says (what psql, JDBC and SQLAlchemy ask on connect, a driver's catalog query,
 /// a write's `current_user` or `'s'::regclass`: H1): trimmed, Postgres's catalog rewritten where it is read
@@ -2614,7 +2618,7 @@ impl ExtendedQueryHandler for Backend {
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     {
-        let sql = pg_dialect(&self.app.lake, &stmt.statement.sql, "");
+        let sql = pg_dialect(&self.app.lake, &stmt.statement.sql, "", &self.scope());
         // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
         let who = match self.signed().await {
             Ok(who) => who,
@@ -2655,7 +2659,7 @@ impl ExtendedQueryHandler for Backend {
             };
             // (a plan's error says where it stood in its Parse's text, the client's, unless another language's read made that
             // text or its values were written into it, as its Execute's does: E1)
-            let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, ""), &sent, &values, &portal.result_column_format, !statement.translated && !written).await?;
+            let (fields, columns) = self.describe(&pg_dialect(&self.app.lake, &sent, "", &self.scope()), &sent, &values, &portal.result_column_format, !statement.translated && !written).await?;
             statement.keep(columns);
             Ok(DescribePortalResponse::new(fields))
         });
@@ -2667,7 +2671,7 @@ impl ExtendedQueryHandler for Backend {
 impl Backend {
     /// Is `sql` a key lookup this connection's user may read (`serve::point`)? Its plan is worked out once for its text,
     /// whatever values it is sent with, and its run reads no tree.
-    async fn pointed(&self, sql: &str) -> bool { matches!(crate::serve::point(&self.app.lake, sql, &self.who().scope).await, Ok(Some(_))) }
+    async fn pointed(&self, sql: &str) -> bool { matches!(crate::serve::point(&self.app.lake, sql, &self.scope()).await, Ok(Some(_))) }
 
     /// A Describe that failed: the client gives up on the statement at that error, so it never runs, and it
     /// is recorded here as failed, as `caught` records every statement that runs (`audit::statement`: the
@@ -2682,7 +2686,7 @@ impl Backend {
     /// A statement's `param_types`, worked out once (`Prepared`). `described`: for a Describe of the statement, whose answer
     /// the client sends its values by (asyncpg's every statement), and the Binds after it read them so.
     async fn types<'a>(&self, statement: &'a Prepared, described: bool) -> &'a [Type] {
-        statement.found.types.get_or_init(|| async { self.param_types(&pg_dialect(&self.app.lake, &statement.sql, ""), described).await }).await
+        statement.found.types.get_or_init(|| async { self.param_types(&pg_dialect(&self.app.lake, &statement.sql, "", &self.scope()), described).await }).await
     }
 
     /// The types of `$1`, `$2`… as the query implies them (`WHERE id = $1`: id's type); text when
@@ -2691,7 +2695,7 @@ impl Backend {
     /// columns, and pays for no plan.
     async fn param_types(&self, sql: &str, described: bool) -> Vec<Type> {
         let mut types = self.inferred(sql, described).await;
-        for (i, ty) in crate::pg_types::params(&self.app.lake, sql, &self.who().scope).await {
+        for (i, ty) in crate::pg_types::params(&self.app.lake, sql, &self.scope()).await {
             if let Some(t) = types.get_mut(i).filter(|t| **t == Type::TEXT) {
                 // (a uuid's: asyncpg sends it as one, and `pg_values` takes it as Postgres's text or binary; a jsonb's is
                 // read as jsonb's text there, as the string it is compared with would be)
@@ -2706,7 +2710,7 @@ impl Backend {
 
     /// `param_types`, but for uuids and jsonbs (`pg_types`), which are text to the planner.
     async fn inferred(&self, sql: &str, described: bool) -> Vec<Type> {
-        if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.who().scope).await {
+        if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.scope()).await {
             return p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect(); // (a key lookup's: its key's types, unplanned)
         }
         let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
@@ -2721,7 +2725,7 @@ impl Backend {
         let rows = write.as_ref().is_none_or(|w| described && matches!(w, Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..)));
         if n > 0 && rows && session_command(sql).is_none() && !crate::set::is(sql) && Copy::of(sql).is_none() && !crate::script::is(sql) {
             let fields = async {
-                let sql = crate::routines::expand(&self.app.lake, sql, &self.who().scope).await.ok()?;
+                let sql = crate::routines::expand(&self.app.lake, sql, &self.scope()).await.ok()?;
                 planned_parameters(&self.session(&sql, "").await.ok()?, &sql, write.is_some()).await
             }.await;
             // (by its field, so one compared with an INET is an inet, which asyncpg then sends as one)
@@ -2746,8 +2750,9 @@ impl Backend {
     /// without, `routines::expand` still answers `current_schema()` (as `door` does for every door),
     /// and drivers' catalog queries go on as sent.
     async fn placed(&self, sql: String) -> PgWireResult<String> {
-        match crate::path::current(&self.app.lake) {
-            Some(_) => crate::path::door(&self.app.lake, &sql, &Default::default()).await.map_err(self.err()),
+        let scope = self.scope();
+        match crate::path::current(&self.app.lake, &scope) {
+            Some(_) => crate::path::door(&self.app.lake, &sql, &Default::default(), &scope).await.map_err(self.err()),
             None => Ok(sql),
         }
     }
@@ -2776,7 +2781,7 @@ impl Backend {
         // (a key lookup's columns, unplanned, typed by its table: its plan is kept by its text, whatever values it is sent
         // with (`serve::point`); not where a temporary table may stand for the lake's, as its run asks)
         if !crate::temp::mentioned(sql) {
-            let point = crate::serve::point(&self.app.lake, sql, &self.who().scope).await.ok().flatten();
+            let point = crate::serve::point(&self.app.lake, sql, &self.scope()).await.ok().flatten();
             if let Some(schema) = point.and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))) {
                 return Ok((described(&schema, format), Columns::Kept { schema, given: false }));
             }
@@ -2786,7 +2791,7 @@ impl Backend {
             true => nulled(sql),
             false => bound(sql, values).map_err(self.err())?,
         };
-        let schema = match crate::statement::described_here(&self.app, &probe, &self.who().scope).await.map_err(self.err())? {
+        let schema = match crate::statement::described_here(&self.app, &probe, &self.scope()).await.map_err(self.err())? {
             // (FETCH's columns are its cursor's, which a DECLARE may change: asked each time)
             Described::Cursor(columns) => return Ok((columns.map_or(vec![], |s| described(&s, format)), Columns::Each)),
             Described::Count | Described::Nothing | Described::Runs => return Ok((vec![], Columns::None)), // (a transaction's word sends none)
@@ -2807,7 +2812,7 @@ impl Backend {
                 }
             }
         };
-        let marks = crate::pg_types::columns_kept(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written, as `run` has them)
+        let marks = crate::pg_types::columns_kept(&self.app.lake, &written, &self.scope()).await; // (its uuids, from the statement as written, as `run` has them)
         let schema = crate::pg_types::typed(&schema, &marks);
         Ok((described(&schema, format), Columns::Kept { schema, given: false }))
     }

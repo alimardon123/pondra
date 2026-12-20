@@ -14056,6 +14056,13 @@ def users():
                   consume("ann", "ann-password-1", "sales.orders"), produce("ann", "ann-password-1", "sales.refunds"), produce("ann", "ann-password-1", "sales.nope")]
     checks["Kafka: SASL/PLAIN as a user; producing needs INSERT; consuming a table needs SELECT on every column; a table it holds nothing on is a topic that isn't there"] = \
         kafka_said == ["ok", "refused", 2, "refused", "no such topic", "no such topic"]
+    # (step 7's cells: a client asking SCRAM is told what the door takes; a user's own token is PLAIN's password, as at
+    # every door: signin.rs takes every token form as a password)
+    scram = kafka_sign_in(A.port + 20, "ann", "ann-password-1", mechanism="SCRAM-SHA-256")
+    by_pt = [kafka_sign_in(A.port + 20, "svc", tok2)[0], kafka_sign_in(A.port + 20, "svc", tok2[:-4] + "AAAA")[0]]
+    kafka_said += [scram, by_pt]
+    checks["Kafka: a client asking SCRAM-SHA-256 is refused with 33, naming PLAIN and OAUTHBEARER; a user's pt_ token signs in as PLAIN's password, a tampered one is refused (58)"] = \
+        scram == (33, "PLAIN, OAUTHBEARER") and tok2.startswith("pt_") and by_pt == [0, 58]
     # Flight: the handshake turns a user's name and password into a session
     import pyarrow.flight as fl
     client = fl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}")
@@ -18149,7 +18156,8 @@ def kafka_sign_in(port, user, password, source=None, cafile=None, mechanism="PLA
     """(error code, message) of a SASL sign-in on a node's Kafka port, by hand: SaslHandshake v1, then
     SaslAuthenticate v1 (0: signed in; 58: refused, saying why). `source` is this machine's address to call
     from; `cafile` connects over TLS (SASL_SSL) with that authority. `mechanism` OAUTHBEARER sends `password` as
-    a bearer token (RFC 7628; `user` is then unused): how an identity provider's token goes (ADR-074)."""
+    a bearer token (RFC 7628; `user` is then unused): how an identity provider's token goes (ADR-074). A mechanism the
+    handshake refuses answers its error (33) and the mechanisms the node names, comma-separated, and goes no further."""
     import socket, ssl, struct
     def frame(key, corr, body):
         msg = struct.pack(">hhih", key, 1, corr, 7) + b"harness" + body
@@ -18170,7 +18178,15 @@ def kafka_sign_in(port, user, password, source=None, cafile=None, mechanism="PLA
     try:
         name = mechanism.encode()
         s.sendall(frame(17, 1, struct.pack(">h", len(name)) + name))
-        read(s)
+        hs = read(s)
+        err, count = struct.unpack(">hi", hs[4:10])
+        if err:  # (refused: the node names the mechanisms it takes)
+            names, at = [], 10
+            for _ in range(count):
+                (n,) = struct.unpack(">h", hs[at:at + 2])
+                names.append(hs[at + 2:at + 2 + n].decode())
+                at += 2 + n
+            return err, ", ".join(names)
         auth = b"n,,\x01auth=Bearer " + password.encode() + b"\x01\x01" if mechanism == "OAUTHBEARER" else b"\0" + user.encode() + b"\0" + password.encode()
         s.sendall(frame(36, 2, struct.pack(">i", len(auth)) + auth))
         r = read(s)
@@ -19051,6 +19067,21 @@ def sso_flow():
         checks["the whole flow for ana@acme.com (made here) ends at /#pondra_session=…: the session reads t over HTTP and /whoami names ana, and the cookie is cleared"] = (
             st_cb == 302 and where(h_cb).startswith("/#pondra_session=ps_") and frag.get("pondra_user") == ana
             and read_as(session) == (200, [{"x": 1}]) and who_as(session) == (200, ana) and "Max-Age=0" in (h_cb.get("Set-Cookie") or ""))
+        # (step 7's cells: the session the flow gave is a password at the other doors too: Postgres's, as libpq sends it,
+        # and Flight's handshake; a tampered one is refused at both)
+        import psycopg
+        def pg_as(user, password):
+            try:
+                with psycopg.connect(f"host=127.0.0.1 port={PG} user={user} password={password} dbname=lake", connect_timeout=10) as c:
+                    return c.execute("SELECT x FROM t").fetchall()
+            except Exception as e:
+                return str(e).strip()
+        bad = session[:-4] + "AAAA"
+        doors = {"postgres": pg_as(ana, session), "flight": flight_as(ana, session), "postgres tampered": pg_as(ana, bad), "flight tampered": flight_as(ana, bad)}
+        info["ana's session at Postgres and Flight"] = {k: v if isinstance(v, str) else [list(r) for r in v] for k, v in doors.items()}
+        checks["ana's session (ps_) is the password at Postgres and in Flight's handshake, and reads t; a tampered one is refused at both"] = (
+            doors["postgres"] == [(1,)] and doors["flight"] == [(1,)] and "authentication failed" in str(doors["postgres tampered"]).lower()
+            and "UNAUTHENTICATED" in str(doors["flight tampered"]))
 
         # 6. Refused at the callback, from the browser's side: no cookie, a tampered one, another flow's state.
         no_cookie = get(f"http://127.0.0.1:{P}/sso/callback?code=x&state=y")

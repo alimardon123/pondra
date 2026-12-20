@@ -555,13 +555,14 @@ async fn recv(w: &mut Worker) -> Result<(Value, Vec<Vec<u8>>)> {
 
 /// A request to a worker of `packages`' pool, and its answer. Notices it sends first (a
 /// procedure's prints) go to `notice`. Past `limit` (if any) the worker is stopped, as it is if it
-/// dies; the request then fails with the reason, and the next one gets a new worker.
-pub async fn ask(lake: &crate::store::Lake, packages: &str, kind: Use, head: Value, parts: Vec<Vec<u8>>, limit: Option<Duration>, notice: &mut (dyn FnMut(String) + Send)) -> Result<(Value, Vec<Vec<u8>>)> {
-    ask_on(&*at(lake)?, packages, kind, head, parts, limit, notice).await
+/// dies; the request then fails with the reason, and the next one gets a new worker. `shows`: the
+/// caller may see the routine's code (`Scope::shows_code`), so its error keeps its lines.
+pub async fn ask(lake: &crate::store::Lake, packages: &str, kind: Use, shows: bool, head: Value, parts: Vec<Vec<u8>>, limit: Option<Duration>, notice: &mut (dyn FnMut(String) + Send)) -> Result<(Value, Vec<Vec<u8>>)> {
+    ask_on(&*at(lake)?, packages, kind, shows, head, parts, limit, notice).await
 }
 
 /// `ask`, on these workers (a lake's Python function holds its lake's: `pyfn.rs`).
-pub(crate) async fn ask_on(w: &Workers, packages: &str, kind: Use, head: Value, parts: Vec<Vec<u8>>, limit: Option<Duration>, notice: &mut (dyn FnMut(String) + Send)) -> Result<(Value, Vec<Vec<u8>>)> {
+pub(crate) async fn ask_on(w: &Workers, packages: &str, kind: Use, shows: bool, head: Value, parts: Vec<Vec<u8>>, limit: Option<Duration>, notice: &mut (dyn FnMut(String) + Send)) -> Result<(Value, Vec<Vec<u8>>)> {
     let mut lent = pool(w, packages).await?.take(kind).await?;
     let w = lent.worker.as_mut().expect("a worker");
     let exchange = async {
@@ -585,8 +586,7 @@ pub(crate) async fn ask_on(w: &Workers, packages: &str, kind: Use, head: Value, 
         Ok(a) => {
             lent.give();
             match a.0.get("error").and_then(Value::as_str) {
-                Some(e) if crate::rights::scope().shows_code() => Err(raised(e.to_string())),
-                Some(e) => Err(raised(crate::codes::unquoted(e))), // (S27: a caller not shown the routine's code isn't shown its lines in an error)
+                Some(e) => Err(told(e, shows)),
                 None => Ok(a),
             }
         }
@@ -600,6 +600,15 @@ pub(crate) async fn ask_on(w: &Workers, packages: &str, kind: Use, head: Value, 
             })
         }
     }
+}
+
+/// A worker's error as its caller is told it: its lines (the routine's code) only for a caller who may see
+/// the code. A caller who may not gets them unquoted (S27).
+fn told(e: &str, shows: bool) -> anyhow::Error {
+    raised(match shows {
+        true => e.to_string(),
+        false => crate::codes::unquoted(e),
+    })
 }
 
 // ---------------------------------------------------------------- a session's own (ADR-032)
@@ -655,7 +664,7 @@ type Slot = Arc<tokio::sync::Mutex<Option<Kernel>>>;
 pub(crate) const HOOK: crate::routines::Python = crate::routines::Python {
     found: || Box::pin(found()),
     ready,
-    ask: |lake, packages, nested, head, parts, limit, notice| Box::pin(ask(lake, packages, Use::Procedure { nested }, head, parts, limit, notice)),
+    ask: |lake, packages, nested, shows, head, parts, limit, notice| Box::pin(ask(lake, packages, Use::Procedure { nested }, shows, head, parts, limit, notice)),
     ask_session: |lake, session, head, parts, limit, notice| Box::pin(ask_session(lake, session, head, parts, limit, notice)),
 };
 
@@ -791,6 +800,17 @@ async fn reap_kernels(w: std::sync::Weak<Workers>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A routine's error shows its lines (the code it quotes) to a caller who may see the code, and only their numbers to one
+    /// who may not (S27). No worker needed: `told` is what a worker's answer goes through.
+    #[test]
+    fn a_routines_error_shows_its_lines_only_to_a_caller_who_may_see_the_code() {
+        let said = "ZeroDivisionError: division by zero\n  line 2: return 1 / 0\n  line 5: print(x)";
+        let shown = format!("{:#}", told(said, true));
+        let hidden = format!("{:#}", told(said, false));
+        assert!(shown.contains("  line 2: return 1 / 0") && shown.contains("  line 5: print(x)"), "shown: {shown}");
+        assert!(hidden.contains("ZeroDivisionError: division by zero") && hidden.contains("  line 2\n") && !hidden.contains("return 1 / 0"), "hidden: {hidden}");
+    }
 
     /// Each lake keeps its own Python (`Workers`, its lake's state): a session's worker of one lake is none of another's,
     /// and a session's end stops its own lake's Python alone.
