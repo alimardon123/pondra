@@ -1,7 +1,8 @@
 //! `pondra.usage` (step 12, beside `pondra.lineage`): how much each table and view is used, from the history kept
 //! (`pondra.history`, `PONDRA_HISTORY_DAYS`): how many statements read it (queries and writes, not DDL) and wrote it (DML,
 //! and CREATE TABLE … AS), by how many users, when last, and who reads it most. Every table and view its asker may read has a row, one nobody used with 0, so an unused object shows.
-//! `since` is the oldest statement the counts read, so a 0 reads as "not since then", never as "never": history keeps a
+//! `since` is when the oldest statement the history keeps (to the asker) ran, failed ones included: the counts cover from
+//! then on, so a 0 reads as "not since then", never as "never": history keeps a
 //! week by default, and none with `PONDRA_HISTORY=off`, where `since` is null.
 //! The counts are of the statements `pondra.history` shows the asker: everyone's to a superuser, else the asker's own.
 use crate::rights::Scope;

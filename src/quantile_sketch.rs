@@ -314,6 +314,22 @@ fn index(x: f64) -> i32 {
     exp * 100 + ((mantissa * 100) >> 52) as i32
 }
 
+/// Where a non-NaN value falls, in value order: -inf (0), a negative bucket (1, minus its index), the zeros and
+/// subnormals (2), a positive bucket (3, its index), +inf (4). `Buckets::add` counts a value in its group.
+fn group(x: f64) -> (u8, i32) {
+    if x == f64::NEG_INFINITY {
+        (0, 0)
+    } else if x == f64::INFINITY {
+        (4, 0)
+    } else if (x.to_bits() >> 52) & 0x7FF == 0 {
+        (2, 0)
+    } else if x > 0.0 {
+        (3, index(x))
+    } else {
+        (1, -index(x))
+    }
+}
+
 /// The midpoint of bucket `i`, written so it cannot overflow: 2^(e-1023) times (201 + 2k) / 200, with e = i / 100 and
 /// k = i % 100. Pure and unclamped.
 fn mid(i: i32) -> f64 {
@@ -564,7 +580,27 @@ impl Buckets {
         if sum != Some(n) {
             return refuse(format!("the counts do not add up to {n}"));
         }
-        Ok(Buckets { n, min, max, zero, nan, pos_inf, neg_inf, pos, neg })
+        let b = Buckets { n, min, max, zero, nan, pos_inf, neg_inf, pos, neg };
+        if let Some((lowest, highest)) = b.ends() {
+            if group(min) != lowest || group(max) != highest {
+                return refuse("the minimum or maximum is not in the lowest or highest group that holds values");
+            }
+        }
+        Ok(b)
+    }
+
+    /// The lowest and highest groups (as `group` names them) that hold a value: None when every value is NaN.
+    fn ends(&self) -> Option<((u8, i32), (u8, i32))> {
+        let held = [
+            (self.neg_inf > 0).then_some((0, 0)),
+            self.neg.pairs().next_back().map(|(i, _)| (1, -i)),
+            self.neg.pairs().next().map(|(i, _)| (1, -i)),
+            (self.zero > 0).then_some((2, 0)),
+            self.pos.pairs().next().map(|(i, _)| (3, i)),
+            self.pos.pairs().next_back().map(|(i, _)| (3, i)),
+            (self.pos_inf > 0).then_some((4, 0)),
+        ];
+        Some((held.iter().flatten().min().copied()?, held.iter().flatten().max().copied()?))
     }
 
     /// The k-th smallest (0-based) and, when `next`, the (k+1)-th, of the sorted values (the NaNs last). Requires
@@ -755,6 +791,10 @@ fn read(bytes: &[u8]) -> DfResult<Quantiles> {
 /// Merges one state's bytes into `q`; returns the change in `q`'s heap bytes.
 fn merge_bytes(q: &mut Quantiles, bytes: &[u8]) -> DfResult<isize> {
     let other = read(bytes)?;
+    // every count in either sketch is at most its total, so a sum that fits keeps every count in range
+    if q.count().checked_add(other.count()).is_none() {
+        return exec_err!("two sketches hold {} and {} values: more than 2^64 together", q.count(), other.count());
+    }
     let before = q.size();
     q.merge(&other);
     Ok(q.size() as isize - before as isize)
@@ -1821,6 +1861,56 @@ mod tests {
     }
 
     /// The bucket index is a function of the bits alone, and the midpoint is within 0.5% of any value in its bucket.
+    #[test]
+    fn the_ends_must_be_in_the_groups_and_a_merge_must_fit() {
+        // 1,025 values in 1.0's bucket (index 102,300): min and max 1.0 are read, anything outside that bucket refused
+        let one_bucket = |min: f64, max: f64| {
+            let mut s = head(1025, min, max, 0, 0);
+            s.extend(u32_le(1));
+            s.extend(leb(102_300));
+            s.extend(leb(1025));
+            s.extend(u32_le(0));
+            s
+        };
+        assert!(Quantiles::decode(&one_bucket(1.0, 1.0)).is_ok());
+        assert!(Quantiles::decode(&one_bucket(1.001, 1.009)).is_ok());
+        for (min, max) in [(0.5, 1.0), (1.0, 2.0), (-1.0, 1.0), (0.0, 1.0), (1.0, f64::INFINITY)] {
+            refused(&one_bucket(min, max), "not in the lowest or highest group");
+        }
+
+        // a -inf counted, with a finite min; then min -inf, which fits
+        let with_neg_inf = |min: f64| {
+            let mut s = vec![BUCKETS];
+            for w in [1025, min.to_bits(), 1.0f64.to_bits(), 0, 0, 0, 1] {
+                s.extend_from_slice(&w.to_le_bytes());
+            }
+            s.extend(u32_le(1));
+            s.extend(leb(102_300));
+            s.extend(leb(1024));
+            s.extend(u32_le(0));
+            s
+        };
+        refused(&with_neg_inf(1.0), "not in the lowest or highest group");
+        assert!(Quantiles::decode(&with_neg_inf(f64::NEG_INFINITY)).is_ok());
+
+        // the zeros' group holds the subnormals too, of either sign
+        let mut zeros = head(1025, -f64::from_bits(1), f64::from_bits(1), 1025, 0);
+        zeros.extend([u32_le(0), u32_le(0)].concat());
+        assert!(Quantiles::decode(&zeros).is_ok());
+
+        // two states of 2^63 values each: the merge is refused, not wrapped
+        let half = 1u64 << 63;
+        let mut big = head(half, 1.0, 1.0, 0, 0);
+        big.extend(u32_le(1));
+        big.extend(leb(102_300));
+        big.extend(leb(half));
+        big.extend(u32_le(0));
+        let mut q = Quantiles::decode(&big).unwrap();
+        let e = merge_bytes(&mut q, &big).unwrap_err().to_string();
+        assert!(e.contains("more than 2^64 together"), "{e}");
+        assert_eq!(q.count(), half, "a refused merge leaves the sketch as it was");
+    }
+
     #[test]
     fn the_index_is_bits_alone() {
         assert_eq!(index(1.0), 102_300);
