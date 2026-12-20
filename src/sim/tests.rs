@@ -155,6 +155,10 @@ async fn committed_once_through_a_lead_beside(seed: u64, frozen: bool) {
     c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     let took = asked.elapsed();
     assert!(took < Duration::from_secs(5), "seed {seed}: the write was acknowledged {took:?} after it was sent: by the bucket, not member 1's copy");
+    // (member 1's replica folder holds the copy, in a file of term 1's: the folder the node beside it is handed)
+    let folder = crate::replica::dir(&c.dir(1), c.name(1)).expect("member 1's replica folder");
+    let term_1 = || std::fs::read_dir(&folder).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("0000000001-")).count()).unwrap_or(0);
+    assert!(term_1() > 0, "seed {seed}: member 1's copy is in a term 1 file in {}", folder.display());
     let before = c.node(1).expect("member 1 runs");
     let held = before.drain.busy(); // (a client's statement on member 1's old node: it retires beside the new one, its mirror ended)
     if frozen {
@@ -194,6 +198,9 @@ async fn committed_once_through_a_lead_beside(seed: u64, frozen: bool) {
     tokio::time::sleep(Duration::from_secs(10)).await;
     let got = counts().await.unwrap_or_default();
     assert!(fits(&got), "seed {seed} (frozen {frozen}): 10 s later, {got:?}");
+    // (once the new leader committed them, its own copies from term 1 are gone, on disk too: `replica::recover` starts its
+    // log at its term, so the next open loads none of them and the leader may idle)
+    assert_eq!(term_1(), 0, "seed {seed} (frozen {frozen}): member 1's replica folder still holds term 1's copies");
     println!("seed {seed} (frozen {frozen}): acknowledged in {took:?} before the bucket had it; once on the node beside member 1's, the late write acknowledged {late:?}");
 }
 
