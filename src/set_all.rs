@@ -295,8 +295,11 @@ struct Counts {
 }
 
 impl Counts {
+    /// The rows' keys as bytes, -0.0 as 0.0 (`zeros_in::zeroed`): `=` calls them one value, and the sides' hash
+    /// partitioning puts them in one partition, while their bytes differ (12-20 closing run, case 0). The rows kept are
+    /// the batch's own, each zero with its sign.
     fn encoded(&self, b: &RecordBatch, keys: &Exprs) -> Result<Rows> {
-        let columns = keys.iter().map(|k| k.evaluate(b)?.into_array(b.num_rows())).collect::<Result<Vec<_>>>()?;
+        let columns = keys.iter().map(|k| Ok(crate::zeros_in::zeroed(&k.evaluate(b)?.into_array(b.num_rows())?))).collect::<Result<Vec<_>>>()?;
         Ok(self.rows.convert_columns(&columns)?)
     }
 
@@ -418,6 +421,20 @@ mod tests {
         let plan = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
         let plan = datafusion::arrow::util::pretty::pretty_format_batches(&plan).unwrap().to_string();
         assert!(!plan.contains("CountsExec") && plan.contains("WindowAggExec"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn the_two_zeros_are_one_value() {
+        // (-0.0 = 0.0, as Postgres and DuckDB count them: each side's zero meets the other's, and a row kept keeps its sign)
+        let l = "(VALUES (CAST(0.0 AS DOUBLE)), (CAST(-0.5 AS DOUBLE) * 0.0), (CAST(2.0 AS DOUBLE))) AS l(a)";
+        let r = "(VALUES (CAST(-0.5 AS DOUBLE) * 0.0), (CAST(-0.5 AS DOUBLE) * 0.0), (CAST(-0.5 AS DOUBLE) * 0.0)) AS r(a)";
+        assert_eq!(rows(&format!("SELECT a FROM {l} INTERSECT ALL SELECT a FROM {r}")).await, ["-0.0", "0.0"]);
+        assert_eq!(rows(&format!("SELECT a FROM {l} EXCEPT ALL SELECT a FROM {r}")).await, ["2.0"]);
+        assert_eq!(rows(&format!("SELECT count(*) FROM (SELECT a FROM {r} EXCEPT ALL SELECT a FROM {l})")).await, ["1"]);
+        // (a REAL key too, and a zero in one of two columns)
+        let (lr, rr) = ("(VALUES (CAST(0.0 AS REAL)), (CAST(CAST(-0.5 AS DOUBLE) * 0.0 AS REAL))) AS l(a)", "(VALUES (CAST(CAST(-0.5 AS DOUBLE) * 0.0 AS REAL)), (CAST(CAST(-0.5 AS DOUBLE) * 0.0 AS REAL))) AS r(a)");
+        assert_eq!(rows(&format!("SELECT count(*) FROM (SELECT a FROM {lr} INTERSECT ALL SELECT a FROM {rr})")).await, ["2"]);
+        assert_eq!(rows(&format!("SELECT count(*) FROM (SELECT 1 AS k, a FROM {l} INTERSECT ALL SELECT 1, a FROM {r})")).await, ["2"]);
     }
 
     #[tokio::test]

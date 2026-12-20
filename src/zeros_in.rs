@@ -29,7 +29,7 @@
 //! function, so the simplifier doesn't fold it as it folds `x + 0.0`). The rows keep their values, and a window keeps its
 //! name.
 
-use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::datatypes::{DataType, Float32Type, Float64Type};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{exec_err, DFSchema, Result, ScalarValue};
@@ -235,12 +235,23 @@ impl ScalarUDFImpl for ZeroKey {
             ColumnarValue::Scalar(ScalarValue::Float64(v)) => ColumnarValue::Scalar(ScalarValue::Float64(v.map(|x| x + 0.0))),
             ColumnarValue::Scalar(ScalarValue::Float32(v)) => ColumnarValue::Scalar(ScalarValue::Float32(v.map(|x| x + 0.0))),
             ColumnarValue::Array(a) => match a.data_type() {
-                DataType::Float64 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float64Type>().unary::<_, Float64Type>(|x| x + 0.0))),
-                DataType::Float32 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float32Type>().unary::<_, Float32Type>(|x| x + 0.0))),
+                DataType::Float64 | DataType::Float32 => ColumnarValue::Array(zeroed(a)),
                 t => return exec_err!("pondra_zero_key of {t}"),
             },
             v => return exec_err!("pondra_zero_key of {}", v.data_type()),
         })
+    }
+}
+
+/// A REAL or DOUBLE column with -0.0 made 0.0 (`x + 0.0`), any other as it is: the two zeros `=` calls one value get one
+/// key wherever rows are keyed by their bytes or a float's total order. `ZeroKey`'s sorts and partitions use it, and so do
+/// the rows `set_all` counts, the duplicates a key or UNIQUE refuses (`constraints::twice`, `absent`) and the rows ON
+/// CONFLICT DO NOTHING keeps (`change::first_of_each`). A NaN keeps its bits, as DataFusion's hashes and groups keep them.
+pub(crate) fn zeroed(a: &ArrayRef) -> ArrayRef {
+    match a.data_type() {
+        DataType::Float64 => Arc::new(a.as_primitive::<Float64Type>().unary::<_, Float64Type>(|x| x + 0.0)),
+        DataType::Float32 => Arc::new(a.as_primitive::<Float32Type>().unary::<_, Float32Type>(|x| x + 0.0)),
+        _ => a.clone(),
     }
 }
 
