@@ -1794,9 +1794,12 @@ fn mark_of(t: &mut Txn, name: &str) -> Result<usize> {
     }
 }
 
-/// How long a transaction may sit idle before the idle timeout ends it (`PONDRA_TXN_IDLE_SECS`, 600).
+/// How long a transaction may sit idle before the idle timeout ends it (`PONDRA_TXN_IDLE_SECS`, 600). Read once: each
+/// statement's and each message's end in a transaction asks it (`Busy`, `Talking`), and a read of the environment there
+/// was most of their cost (pgbench -N, 12-20: 13 of 16 samples in 1,000 transactions).
 fn idle_limit() -> Duration {
-    crate::env::secs("PONDRA_TXN_IDLE_SECS")
+    static IDLE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| crate::env::secs("PONDRA_TXN_IDLE_SECS"))
 }
 
 /// The session's setting that bounds its idle transactions as Postgres's does (`set::SESSION`).
