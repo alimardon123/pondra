@@ -2425,19 +2425,19 @@ pub(crate) fn instead(table: &str, asked: &Value) -> Result<(), Refusal> {
 /// A table's commit as the node that takes it gets it ready for the leader: parsed (a schema change
 /// with it refused), checked against the table as published, its files' footers read (or its
 /// rows written as the table's own files) and the files its deletes name read. None: it is in
-/// already.
-pub(crate) async fn prepare(lake: &Lake, name: &str, current: &Value, asked: &Value) -> Result<Option<Commit>, Refusal> { prepare_as(lake, name, current, asked, true).await }
+/// already. `who` commits it: the rights its changes ask are its.
+pub(crate) async fn prepare(lake: &Lake, name: &str, current: &Value, asked: &Value, who: &crate::auth::Principal) -> Result<Option<Commit>, Refusal> { prepare_as(lake, name, current, asked, true, who).await }
 
 /// …`as_written`: false, the files' rows copied into the table's own files even where they could be its as written (a
 /// replace whose files' field ids aren't the new table's: the copy reads them by name).
-pub(crate) async fn prepare_as(lake: &Lake, name: &str, current: &Value, asked: &Value, as_written: bool) -> Result<Option<Commit>, Refusal> {
+pub(crate) async fn prepare_as(lake: &Lake, name: &str, current: &Value, asked: &Value, as_written: bool, who: &crate::auth::Principal) -> Result<Option<Commit>, Refusal> {
     let meta = lake.cat.get::<TableMeta>(&crate::store::table_key(name)).await.ok().flatten().ok_or_else(|| bad(format!("no table {name}")))?;
     let mut c = parse(lake, name, &current["metadata"], asked).await?;
     // (a user's: taking rows out asks DELETE, and a keyed table's rows replace their keys', UPDATE: S11. A replace's
     // staged table, which no user may write, is asked as the table it replaces: `iceberg_rest::replaced`)
     let (replaces, deletes) = (!meta.key.is_empty() && !c.incoming.is_empty(), !c.removed.is_empty() || !c.deletes.is_empty() || !c.equality.is_empty());
     let asked_of = crate::sys::staged_for(name).unwrap_or(name);
-    crate::writer::may_commit_changes(None, asked_of, crate::writer::Changes { replaces, deletes, defines: false }).map_err(|e| refused(403, "ForbiddenException", crate::ext::said(&e)))?;
+    crate::writer::may_commit_changes(who, asked_of, crate::writer::Changes { replaces, deletes, defines: false }).map_err(|e| refused(403, "ForbiddenException", crate::ext::said(&e)))?;
     if done(lake, &c.job()).await.map_err(|e| bad(crate::ext::said(&e)))? {
         return Ok(None);
     }

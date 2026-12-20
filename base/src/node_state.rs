@@ -362,7 +362,7 @@ impl Drain {
     }
 
     /// `settle`, also waiting while `also` gives more than 0: what else the stop waits for besides the requests in flight
-    /// (the transactions at work, `txn::working`: `drain::drain`).
+    /// (the transactions at work, `txn::finishing`: `drain::drain`).
     pub async fn settle_with(&self, own: usize, bound: std::time::Duration, quiet: std::time::Duration, also: impl Fn() -> usize, waiting: impl Fn(usize)) -> usize {
         let start = crate::clock::Instant::now();
         let mut said = false;

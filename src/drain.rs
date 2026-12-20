@@ -13,7 +13,7 @@
 //!    its stream is read, each Kafka produce and offset commit until its answer is written) finish, for up to `PONDRA_DRAIN_SECS` (30). Only those that came before the signal are waited for: a leader's
 //!    followers keep sending it flushes until it steps down, and on a bucket one is always in flight,
 //!    so waiting for none held a leader the whole 30 s (and a scheduler's kill came first). A transaction at work
-//!    when the signal came (`txn::working`) is waited for too, and its statements are taken until it ends; one left
+//!    when the signal came (`txn::finishing`) is waited for too, and its statements are taken until it ends; one left
 //!    idle is rolled back at the stop (ADR-079);
 //! 4. then the leader checkpoints its catalog. Everything acknowledged was durable already
 //!    (`--ack durable`) or is held by the followers (`--ack replicated`), so nothing waits on the
@@ -36,7 +36,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 /// Drain: stop being ready, wait out the grace, then for the requests in flight and the transactions at work (bounded).
-/// `also` counts the transactions at work (`txn::working`, ADR-079), read on each pass: the node's home lake's sessions,
+/// `also` counts the transactions at work (`txn::finishing`, ADR-079), read on each pass: the node's home lake's sessions,
 /// which `Node::drain` gives. The node's state says what is in flight (`node_state::Drain`): a door asks it, never this
 /// module. The row locks of its transactions are let go by the node after this (`Node::drain` in `node/run.rs`, which has
 /// its home lake), not here.

@@ -3,9 +3,9 @@
 //! recompressed in ours (`squeeze`): its values, levels, encodings and dictionary stay as the source wrote them, and the
 //! kept file is in the one codec the lake's files are: every engine reading the table reads it (Trino can't read an
 //! LZ4_RAW chunk), and it reads as a written file does (a Snappy chunk decoded slower than an LZ4 one: TPC-H from files ran
-//! 22% slower, when LZ4 was ours). `plan` cuts a file's row groups into kept files, or
-//! says why the file isn't kept (in words; the file is then written as today, and no error reaches the user). `copy`
-//! writes one cut as one file. `keep` does both for a whole file in memory, for the tests.
+//! 22% slower, when LZ4 was ours). On the page a Snappy chunk stays as it is (`kept_as_is`). `plan` cuts a file's row
+//! groups into kept files, or says why the file isn't kept (in words; the file is then written as today, and no error
+//! reaches the user). `copy` writes one cut as one file. `keep` does both for a whole file in memory, for the tests.
 
 use crate::adopt::same;
 use crate::text::{CREATED, NAMES, ROW_ID, UPDATED};
@@ -107,7 +107,7 @@ pub(crate) fn plan(md: &ParquetMetaData, table: &Schema, limits: &Limits) -> Res
             if !matches!(codec, Compression::UNCOMPRESSED | Compression::SNAPPY | Compression::GZIP(_) | Compression::BROTLI(_) | Compression::ZSTD(_) | Compression::LZ4_RAW) {
                 return Err(format!("column {name} in row group {g} is {codec:?}, a codec that isn't kept"));
             }
-            if !in_codec(chunk, to) && !squeezes(to) {
+            if !as_is(chunk, to) && !squeezes(to) {
                 return Err(format!("column {name} in row group {g} is {codec:?}, and kept files are {to:?}, which a page isn't recompressed into here"));
             }
             let (a, b) = chunk_bytes(chunk).map_err(|why| format!("column {name} in row group {g} {why}"))?;
@@ -133,8 +133,18 @@ pub(crate) fn plan(md: &ParquetMetaData, table: &Schema, limits: &Limits) -> Res
     Ok(cuts)
 }
 
-/// Whether a chunk is in codec `to` already: copied as it is.
-fn in_codec(c: &ColumnChunkMetaData, to: Compression) -> bool { std::mem::discriminant(&c.compression()) == std::mem::discriminant(&to) }
+/// Whether a chunk is copied as it is, not recompressed in `to` (`kept_as_is`): a page's machine runs on one loop.
+fn as_is(c: &ColumnChunkMetaData, to: Compression) -> bool { kept_as_is(c.compression(), to, crate::machine::process().one_loop()) }
+
+/// Whether a chunk in `codec` is copied as it is: it is in `to` already (ZSTD at any level), or, on a `page` (its one
+/// loop), it is Snappy, which every engine reads. There recompressing is most of a load, and it holds the page's only loop:
+/// TPC-H SF1's Snappy files loaded in 4.8-5.4 s kept as they are and 8.2-9.6 s recompressed in ZSTD, the queries the same
+/// either way, the page holding about 15% more memory after the load kept as they are (12-20, ADR-081). A node's compressor
+/// is cheap (its kept loads came out faster in ZSTD than in LZ4), and its files go to buckets, which read fewer bytes
+/// faster: it recompresses them.
+fn kept_as_is(codec: Compression, to: Compression, page: bool) -> bool {
+    std::mem::discriminant(&codec) == std::mem::discriminant(&to) || (page && codec == Compression::SNAPPY)
+}
 
 /// Whether a page is recompressed into `to` here (`squeeze`): ZSTD (ours by default), LZ4_RAW or none. A kept file in
 /// another codec (`PONDRA_CODEC=snappy`) takes only chunks already in it.
@@ -146,7 +156,7 @@ fn squeezes(to: Compression) -> bool { matches!(to, Compression::ZSTD(_) | Compr
 /// Brotli).
 fn kept_size(c: &ColumnChunkMetaData, to: Compression) -> u64 {
     let (packed, whole) = (c.compressed_size().max(0) as u64, c.uncompressed_size().max(0) as u64);
-    if in_codec(c, to) {
+    if as_is(c, to) {
         return packed;
     }
     let grown = match (c.compression(), to) {
@@ -247,7 +257,7 @@ pub(crate) fn copy(md: &ParquetMetaData, table: &Schema, cut: &Cut, piece: Bytes
         let rg = md.row_group(g);
         let mut out = w.next_row_group()?;
         for (i, chunk) in rg.columns().iter().enumerate() {
-            if in_codec(chunk, to) {
+            if as_is(chunk, to) {
                 if indexed {
                     as_indexed(md, g, i, chunk, reader.clone())?;
                 } else {
@@ -1104,5 +1114,21 @@ mod tests {
         let at = md.row_group(0).column(0).byte_range().0 as usize;
         bytes[at..at + 16].fill(0);
         assert!(keep(Bytes::from(bytes), &schema, &limits()).is_err());
+    }
+
+    /// A chunk already in our codec is copied as it is, ZSTD at any level; on the page a Snappy one is too, which a node
+    /// recompresses; and an LZ4_RAW or GZIP one is recompressed on the page as on a node (Trino doesn't read LZ4_RAW, and
+    /// GZIP decodes slowly).
+    #[test]
+    fn a_page_keeps_a_snappy_chunk_as_it_is_and_a_node_recompresses_it() {
+        use datafusion::parquet::basic::{GzipLevel, ZstdLevel};
+        let ours = Compression::ZSTD(ZstdLevel::try_new(1).unwrap());
+        for page in [false, true] {
+            assert!(kept_as_is(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()), ours, page));
+            assert_eq!(kept_as_is(Compression::SNAPPY, ours, page), page);
+            assert!(!kept_as_is(Compression::LZ4_RAW, ours, page));
+            assert!(!kept_as_is(Compression::GZIP(GzipLevel::default()), ours, page));
+            assert!(!kept_as_is(Compression::UNCOMPRESSED, ours, page));
+        }
     }
 }

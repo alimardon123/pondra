@@ -52,16 +52,16 @@ impl From<Refused> for anyhow::Error {
 /// (`rights::may`: a token that writes, or a user with the grant, and never a system table; under a filter on the rows it
 /// may insert, each batch's rows meet it, `Writer::shape`) and, with the table's entry, what its rows change
 /// (`rights::changing`): UPDATE for a keyed table (its rows replace their keys'), and DELETE when `deletes` (rows marked
-/// `_deleted`, or a COPY that names that column). `who` None is the request being served's.
-pub fn may(who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, deletes: bool) -> Result<()> {
+/// `_deleted`, or a COPY that names that column). `who` is given by its door, never read off the task.
+pub fn may(who: &Principal, table: &str, meta: Option<&TableMeta>, deletes: bool) -> Result<()> {
     load(meta, deletes).try_for_each(|action| crate::rights::may_via(who, action, crate::rights::Object::Table(table), crate::rights::Via::Writer))
 }
 
-/// May `who` (None: the request being served's) commit another engine's files to `table`: an Iceberg engine's commit
+/// May `who` commit another engine's files to `table`: an Iceberg engine's commit
 /// through the REST catalog (ADR-029), whose rows go in as the engine wrote them, unread. INSERT, as a door that hands over
 /// files asks it (`Ask::Files`, `Via::Door`), so a filter on the rows its caller may insert refuses it.
 #[cfg(feature = "doors")]
-pub fn may_commit(who: Option<&Principal>, table: &str) -> Result<()> { Ask::Files.asked(who, table, None, false) }
+pub fn may_commit(who: &Principal, table: &str) -> Result<()> { Ask::Files.asked(who, table, None, false) }
 
 /// What another engine's commit does to a table beyond the rows it adds, once it is read (`may_commit_changes`).
 #[derive(Clone, Copy, Default)]
@@ -74,11 +74,11 @@ pub struct Changes {
     pub defines: bool,
 }
 
-/// May `who` (None: the request being served's) commit what another engine's commit does to `table` (`changes`), as a door
+/// May `who` commit what another engine's commit does to `table` (`changes`), as a door
 /// asks it (`Via::Door`, which refuses DELETE under a row filter): a published table's (`iceberg::prepare_as`) and an own
 /// table's (`iceberg_own::prepare`) alike. The door asked INSERT first (`may_commit`), before it read the commit; SQL's
 /// ALTER TABLE … ADD COLUMN (`iceberg_own::add_columns`) asks DEFINE alone.
-pub fn may_commit_changes(who: Option<&Principal>, table: &str, changes: Changes) -> Result<()> {
+pub fn may_commit_changes(who: &Principal, table: &str, changes: Changes) -> Result<()> {
     use crate::rights::Action;
     for (asks, action) in [(changes.replaces, Action::Update), (changes.deletes, Action::Delete), (changes.defines, Action::Define)] {
         if asks {
@@ -264,16 +264,16 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
     // under a filter on the rows its caller may insert). One it makes: CREATE TABLE's and INSERT's, and no writer yet, since
     // it has no entry and so no rules.
     let writer = match app.lake.table_meta_if(name).await? {
-        Some(_) => Some(Writer::open_files(app, None, name).await?), // (the rights before the rules)
+        Some(_) => Some(Writer::open_files(app, who.clone(), name).await?), // (the rights before the rules)
         None => {
-            let define = crate::rights::may_here(crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
+            let define = crate::rights::may(who, crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
             if define.is_err() && !scope.whole() {
                 // (a user with grants who may not make it is told there is no such table, as of one it holds nothing on, so the
                 // code never tells a missing table from a hidden one: 11-08 audit M5)
                 return Err(crate::codes::coded("42P01", format!("no table {name}")));
             }
             define?;
-            crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
+            crate::rights::may(who, crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
             None
         }
     };
@@ -296,10 +296,10 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
 }
 
 /// An INSERT `/insert` runs as SQL's statement (a staged page's rows, another database's table): its role's right to run
-/// it asked first, as SQL's door asks it (`rights::may_run`), then written as SQL writes it, `job` once (`write::on_node_as`).
+/// it asked first, as SQL's door asks it (`rights::may_write`), then written as SQL writes it, `job` once (`write::on_node_as`).
 #[cfg(feature = "doors")]
 async fn insert_as(app: &App, stmt: crate::write::Stmt, job: String, files: bool, who: &Principal) -> Result<serde_json::Value> {
-    crate::rights::may_run(who.role, &stmt)?;
+    crate::rights::may_write(who, &stmt)?;
     crate::write::on_node_as(app, stmt, Some(job), files, who).await
 }
 
@@ -320,7 +320,7 @@ pub async fn insert_staged(app: &App, name: &str, job: &str, body: &str, who: &P
     if !crate::auth::staged_job(job) {
         return Err(crate::codes::coded("22023", "a staged INSERT's job is letters, digits and hyphens, 64 at most")); // (invalid_parameter_value)
     }
-    crate::rights::may_here(crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
+    crate::rights::may(who, crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
     let Staged { columns, files, placed } = serde_json::from_str(body)?;
     if files > crate::write::STAGED_FILES_MOST {
         return Err(crate::codes::coded("54000", format!("a staged INSERT takes {} files at most, and this one says {files}", crate::write::STAGED_FILES_MOST)));
@@ -451,7 +451,7 @@ pub enum Ask {
     /// again for each (so a grant taken back stops a load at its next batch), with `deletes` or a batch's rows marked
     /// `_deleted` asking DELETE.
     Load { deletes: bool },
-    /// SQL's own write: its statement's actions (`rights::asks`), as `rights::may_run` asks them: it reads the rows it
+    /// SQL's own write: its statement's actions (`rights::asks`), as `rights::may_write` asks them: it reads the rows it
     /// changes through its writer's filters on them (`change.rs`), so those filters don't refuse it.
     Sql(Vec<crate::rights::Action>),
     /// A door that hands over a query whose rows are written as files (`/insert`, `Writer::stage`): INSERT, as a door asks
@@ -460,9 +460,9 @@ pub enum Ask {
 }
 
 impl Ask {
-    /// Asked of `who` (None: the request being served's) for `table` (as the catalog names it), with its entry once read;
+    /// Asked of `who` for `table` (as the catalog names it), with its entry once read;
     /// `marked`: the batch marks a row `_deleted`.
-    fn asked(&self, who: Option<&Principal>, table: &str, meta: Option<&TableMeta>, marked: bool) -> Result<()> {
+    fn asked(&self, who: &Principal, table: &str, meta: Option<&TableMeta>, marked: bool) -> Result<()> {
         match self {
             Ask::Load { deletes } => may(who, table, meta, *deletes || marked),
             // (a replace's rows go into the table it stages, which no statement names (`sys::hidden`): its statement was asked
@@ -495,15 +495,10 @@ fn unfiltered_there(scope: &crate::rights::Scope, table: &str, actions: &[crate:
     }
 }
 
-/// A writer's caller: `who`, or the request being served's (this file's one read of it: `tools/scope_check.py`).
-fn caller(who: Option<&Principal>) -> Option<std::borrow::Cow<'_, Principal>> {
-    who.map(std::borrow::Cow::Borrowed).or_else(|| crate::auth::current().map(std::borrow::Cow::Owned))
-}
-
 /// A write into one table, opened by one caller.
 pub struct Writer {
     app: App,
-    who: Option<Principal>,
+    who: Principal, // (its door's caller, given: never read off the task)
     table: String,
     /// Another database's table (an agent's branch, step 6 piece 6d-2): that database, and the table's name there. None:
     /// this database's.
@@ -530,16 +525,16 @@ impl Writer {
     /// Another database's table, named in full (a door places its name by the session's path, `path::table`: an agent's
     /// `t` is its branch's), is written there, through its own leader (`queue`), when that database opens to the caller
     /// (`users::across`: its own branch to an agent) and no grant here filters the rows it asks for (`unfiltered_there`).
-    pub async fn open(app: &App, who: Option<Principal>, table: &str, how: How, ask: Ask) -> Result<Writer, Refused> {
+    pub async fn open(app: &App, who: Principal, table: &str, how: How, ask: Ask) -> Result<Writer, Refused> {
         let name = crate::auth::catalog_name(table);
-        ask.asked(who.as_ref(), &name, None, false).map_err(Refused::Rights)?;
+        ask.asked(&who, &name, None, false).map_err(Refused::Rights)?;
         let (other, local) = crate::ddl::resolve(&app.lake, table).await.map_err(Refused::Table)?;
         let Some(other) = other else {
             let meta = app.lake.table_meta(table).await.map_err(Refused::Table)?;
             let rules = door_rules(table, &meta).map_err(Refused::Table)?;
             return Self::with(app, who, table, meta, rules, how, ask);
         };
-        let scope = caller(who.as_ref()).map_or_else(crate::rights::Scope::nothing, |p| p.scope.clone());
+        let scope = who.scope.clone();
         let ns = table.split('.').next().unwrap_or_default();
         crate::users::across(&app.lake, &other, ns, &scope).await.map_err(Refused::Rights)?;
         let meta = other.table_meta(&local).await.map_err(Refused::Table)?;
@@ -553,8 +548,8 @@ impl Writer {
     }
 
     /// The same, for a caller that has read the table's entry itself (Kafka once for a topic's partitions, SQL's statement).
-    pub fn with(app: &App, who: Option<Principal>, table: &str, meta: Arc<TableMeta>, rules: Arc<crate::rules::Table>, how: How, ask: Ask) -> Result<Writer, Refused> {
-        ask.asked(who.as_ref(), &crate::auth::catalog_name(table), Some(&meta), false).map_err(Refused::Rights)?;
+    pub fn with(app: &App, who: Principal, table: &str, meta: Arc<TableMeta>, rules: Arc<crate::rules::Table>, how: How, ask: Ask) -> Result<Writer, Refused> {
+        ask.asked(&who, &crate::auth::catalog_name(table), Some(&meta), false).map_err(Refused::Rights)?;
         crate::history::resolved(table, &meta.object_id.0); // (the table it writes, as its statement's history keeps it: `write_ids`)
         Ok(Writer { app: app.clone(), who, table: table.to_string(), there: None, meta, rules, how, ask })
     }
@@ -562,12 +557,12 @@ impl Writer {
     /// `open`, for a row door's load (Flight's DoPut, `/append`): its rows by name (`How::Load`), and a load's rights
     /// (`Ask::Load`: DELETE asked of a batch that marks a row `_deleted`).
     #[cfg(feature = "doors")]
-    pub async fn open_load(app: &App, who: Option<Principal>, table: &str) -> Result<Writer, Refused> { Self::open(app, who, table, How::Load, Ask::Load { deletes: false }).await }
+    pub async fn open_load(app: &App, who: Principal, table: &str) -> Result<Writer, Refused> { Self::open(app, who, table, How::Load, Ask::Load { deletes: false }).await }
 
     /// `open`, for a door that hands over a query whose rows are written as files (`/insert`, `stage`): its rows by name
     /// (`How::Load`), and a door's INSERT (`Ask::Files`).
     #[cfg(feature = "doors")]
-    pub async fn open_files(app: &App, who: Option<Principal>, table: &str) -> Result<Writer, Refused> { Self::open(app, who, table, How::Load, Ask::Files).await }
+    pub async fn open_files(app: &App, who: Principal, table: &str) -> Result<Writer, Refused> { Self::open(app, who, table, How::Load, Ask::Files).await }
 
     /// The table's entry, for a door that reads its wire against it (Kafka's and JSON's rows without a key).
     pub fn meta(&self) -> &Arc<TableMeta> { &self.meta }
@@ -645,28 +640,23 @@ impl Writer {
         let (lake, table) = self.placed();
         let node = crate::defaults::Node::new(lake);
         let shape = crate::rules::shape(&self.rules, table, rows, self.how, &node);
-        let shaped = match &self.who {
-            Some(who) => crate::auth::WHO.scope(who.clone(), shape).await,
-            None => shape.await,
-        }
-        .map_err(Refused::Rows)?;
+        let shaped = crate::auth::WHO.scope(self.who.clone(), shape).await.map_err(Refused::Rows)?;
         let name = crate::auth::catalog_name(&self.table);
         if let Ask::Load { .. } = self.ask {
             let marked = shaped.rows().column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>()).is_some_and(|d| d.true_count() > 0);
-            self.ask.asked(self.who.as_ref(), &name, Some(&self.meta), marked).map_err(Refused::Rights)?;
+            self.ask.asked(&self.who, &name, Some(&self.meta), marked).map_err(Refused::Rights)?;
             if let (Some((_, local)), true) = (&self.there, marked) {
                 // (another database's table: DELETE named there too, as `open` asked the rest)
-                let (who, nothing) = (caller(self.who.as_ref()), crate::rights::Scope::nothing());
                 let ns = self.table.split('.').next().unwrap_or_default();
-                let (scope, actions) = (who.as_ref().map_or(&nothing, |p| &p.scope), self.ask.actions(&self.meta, true));
+                let (scope, actions) = (&self.who.scope, self.ask.actions(&self.meta, true));
                 crate::users::named_there(ns, local, &actions, scope).map_err(Refused::Rights)?;
                 unfiltered_there(scope, &self.table, &actions)?;
             }
         }
-        // (the caller's, or the request's being served: a door's COPY between its messages holds its caller in hand)
-        if let (Some(who), false) = (caller(self.who.as_ref()), matches!(self.how, How::Change)) {
-            let checked = who.scope.own(&name).unwrap_or(name); // (its branch's table: its grants here, `Scope::own`)
-            crate::write::held(&self.app.lake, &checked, shaped.rows(), &who.scope).await.map_err(Refused::Rights)?;
+        // (the caller's: a door's COPY between its messages holds its caller in hand)
+        if !matches!(self.how, How::Change) {
+            let checked = self.who.scope.own(&name).unwrap_or(name); // (its branch's table: its grants here, `Scope::own`)
+            crate::write::held(&self.app.lake, &checked, shaped.rows(), &self.who.scope).await.map_err(Refused::Rights)?;
         }
         Ok(shaped)
     }
@@ -705,10 +695,6 @@ impl Writer {
         }
         // (its DEFAULTs' `nextval` moves sequences as its caller, as `shape`'s do)
         let write = crate::write::write_files(&self.app.lake, ctx, &self.table, query, job, stamp);
-        match &self.who {
-            Some(who) => crate::auth::WHO.scope(who.clone(), write).await,
-            None => write.await,
-        }
-        .map_err(Refused::Rows)
+        crate::auth::WHO.scope(self.who.clone(), write).await.map_err(Refused::Rows)
     }
 }

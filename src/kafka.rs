@@ -606,7 +606,7 @@ async fn produce(app: &App, who: &crate::auth::Principal, ver: i16, r: &mut Rd) 
         let meta = app.lake.cat.meta(&table_key(&name)).await?; // (the stored entry: its JSON fields are SQL's names too, ADR-022)
         let rules = meta.as_ref().map(|m| crate::writer::door_rules(&name, m));
         let not_yours = format!("this {} may not write {name}", if who.scope.whole() { "token" } else { "user" });
-        let may = crate::writer::may(Some(who), &crate::auth::catalog_name(&name), None, false).map_err(|e| e.to_string()); // (the row doors' one check)
+        let may = crate::writer::may(who, &crate::auth::catalog_name(&name), None, false).map_err(|e| e.to_string()); // (the row doors' one check)
         let mut parts = vec![];
         for _ in 0..r.len()? {
             let (index, records) = (r.i32()?, r.nbytes()?.unwrap_or_default());
@@ -687,7 +687,7 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
     };
     // (a keyed topic's records replace their keys', a tombstone deletes: S11; asked again for each batch, `Writer::put`)
     let denied = |e: anyhow::Error| ready((TOPIC_AUTHORIZATION_FAILED, -1, Some(crate::ext::said(&e))));
-    let writer = match crate::writer::Writer::with(app, Some(who.clone()), table, meta.clone(), rules.clone(), crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }) {
+    let writer = match crate::writer::Writer::with(app, who.clone(), table, meta.clone(), rules.clone(), crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }) {
         Ok(w) => w,
         Err(crate::writer::Refused::Rights(e)) => return denied(e),
         Err(e) => return invalid(e.into()),

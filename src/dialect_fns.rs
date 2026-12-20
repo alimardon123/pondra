@@ -75,7 +75,7 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
     // them, `category` and not `s.category`, where no other has that name)
     if let DataFusionError::SchemaError(s, _) = e.find_root() {
         let SchemaError::FieldNotFound { field, valid_fields } = s.as_ref() else { return e };
-        // (a file's columns keep its name, which says what was read: `rights::said` writes it as SQL does)
+        // (a file's columns keep its name, which says what was read: `rights::said_to` writes it as SQL does)
         let file = |c: &Column| c.relation.as_ref().is_some_and(|r| r.table().starts_with("ext:") || r.table().contains(['/', '.']));
         let alone = |c: &Column| !file(c) && valid_fields.iter().filter(|o| o.name == c.name).count() == 1;
         if field.relation.is_some() || !valid_fields.iter().any(|c| c.relation.is_some() && alone(c)) {

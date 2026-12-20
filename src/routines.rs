@@ -1379,7 +1379,7 @@ pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, s
 
 /// One statement's outcome, a locking read in a transaction (`txn::locked_read`) first: its rows, locked.
 async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
-    match crate::txn::locked_read(app, sql, &who.scope).await? {
+    match crate::txn::locked_read(app, sql, &who).await? {
         Some(rows) => Ok(Answer::rows(crate::app::cut(rows, who.scope.max_rows())?.0)), // (SELECT … FOR UPDATE in a transaction: a door's answer, cut as a query's is)
         None => one_of(app, sql, who, job, true).await,
     }
@@ -1414,7 +1414,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         return Box::pin(crate::vars::apply(app, c, &who.scope)).await.map(|a| a.kinded(kind, None)); // (DECLARE $day …, $day = …: the scope's variable)
     }
     if crate::write::checkpoint(sql) {
-        crate::rights::may_as(who.role, crate::rights::Action::Write, crate::rights::Object::Lake)?;
+        crate::rights::may(&who.asker(), crate::rights::Action::Write, crate::rights::Object::Lake)?;
         return Ok(Answer::done(app.checkpoint().await?).kinded(crate::answer::Kind::new("CHECKPOINT"), None));
     }
     if let Some((name, args)) = call_of(sql) {
@@ -1431,7 +1431,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     }
     if let Some((language, body)) = do_of(sql) {
         // A procedure made, called once and forgotten, as its caller: an admin's, as making one is.
-        crate::rights::may_as(who.role, crate::rights::Action::RunCode, crate::rights::Object::Lake)?; // (as making a procedure is)
+        crate::rights::may(&who.asker(), crate::rights::Action::RunCode, crate::rights::Object::Lake)?; // (as making a procedure is)
         let r = match language.as_str() {
             "python" => Routine { object_id: Default::default(), kind: Kind::Procedure, params: vec![], language, body, returns: None, with: Options::default() },
             "sql" => Routine { object_id: Default::default(), kind: Kind::Procedure, params: vec![], language, body, returns: None, with: Options::default() },
@@ -1481,13 +1481,13 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     }
     if let Some(r) = crate::returning::of(sql) {
         let kind = r.kind();
-        let rows = Box::pin(crate::returning::run(app, &r, who.role, who.files, &who.asker(), job)).await?; // (INSERT … RETURNING: the rows it wrote)
+        let rows = Box::pin(crate::returning::run(app, &r, who.files, &who.asker(), job)).await?; // (INSERT … RETURNING: the rows it wrote)
         let wrote = rows.num_rows() as u64; // (its tag's count, whatever `MAX_ROWS` sends: `pg::counted`)
         let (rows, _) = crate::app::cut(vec![rows], who.scope.max_rows().filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
         return Ok(Answer::rows(rows).kinded(kind, Some(wrote)));
     }
     if let Some(stmt) = crate::write::parse(sql) {
-        crate::rights::may_run(who.role, &stmt)?;
+        crate::rights::may_write(&who.asker(), &stmt)?;
         crate::history::parsed(&stmt); // (the history writer then doesn't parse the text again: `history::touched`)
         let kind = stmt.kind(sql);
         return Ok(Answer::done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?).kinded(kind, None));
@@ -1525,7 +1525,7 @@ async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Opt
     let Some(parts) = parts else { return Ok(None) };
     for (part, _) in &parts {
         let stmt = one_part(part)?;
-        crate::rights::may_run(who.role, &stmt)?;
+        crate::rights::may_write(&who.asker(), &stmt)?;
         if let Stmt::Ddl(ds) = &stmt {
             for d in ds {
                 crate::protect::check_ddl(&app.lake, d).await?;
