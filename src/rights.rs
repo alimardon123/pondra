@@ -1218,7 +1218,7 @@ mod tests {
         options.extensions.insert(Asked(Principal::of(Role::Write).scope));
         let err = options.set("pondra_asked.x", "1").err().expect("SET refused");
         assert!(matches!(&err, datafusion::error::DataFusionError::External(x) if x.downcast_ref::<crate::codes::Coded>().is_some_and(|c| c.0 == "42501")), "{err}");
-        let ctx = datafusion::prelude::SessionContext::new();
+        let ctx = datafusion::prelude::SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_information_schema(true)); // (SHOW ALL reads information_schema)
         Principal::of(Role::Write).scope.onto(&ctx);
         assert!(Scope::of_session(ctx.state().config()).writer(), "the session carries the scope");
         let shown = ctx.sql("SHOW ALL").await?.collect().await?;
