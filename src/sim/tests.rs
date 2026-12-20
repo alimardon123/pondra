@@ -2682,16 +2682,14 @@ async fn a_halted_nodes_late_trouble_leaves_its_hosts_new_node_alone() {
         let c = three(seed).await;
         c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
         let old = c.node(1).expect("member 1 runs");
-        let o = old.clone();
-        drop(tokio::spawn(async move { o.life.restart("a test's restart in place", &[]) })); // (the task that asked unwinds)
+        asked_to_restart(&old, "a test's restart in place");
         c.until("member 1 restarted in place, and its old node halted", Duration::from_secs(60), || async {
             old.tasks.ended() && c.node(1).is_some_and(|n| n.id != old.id) && c.role(1).await.is_some()
         })
         .await
         .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let new = c.node(1).expect("member 1 runs again");
-        let o = old.clone();
-        drop(tokio::spawn(async move { o.life.restart("the halted node's late trouble", &[]) }));
+        asked_to_restart(&old, "the halted node's late trouble");
         old.life.stop("the halted node's late stop".into());
         for s in 0..100 {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2701,6 +2699,12 @@ async fn a_halted_nodes_late_trouble_leaves_its_hosts_new_node_alone() {
         }
         c.until("a write commits through member 1", Duration::from_secs(30), || async { c.sql(1, "INSERT INTO t VALUES (1)").await.is_ok() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
+}
+
+/// `node`'s restart asked from the test, as a task of its own asks it: the asker unwinds (`Restarting`), caught here.
+fn asked_to_restart(node: &crate::node_state::NodeState, why: &str) {
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> () { node.life.restart(why, &[]) }));
+    assert!(unwound.is_err(), "a restart unwinds the one that asked it");
 }
 
 /// The first of `members` that says it leads (`role`), or None: what the polls of the handover tests ask each time.
