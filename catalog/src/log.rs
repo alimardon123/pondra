@@ -124,6 +124,18 @@ fn checks<F>(which: fn(&Checks) -> Option<F>) -> Result<F> {
     crate::registry::get().find::<Checks>().and_then(which).context("this build has no engine to check a write's rows with")
 }
 
+/// Who made rows: the principal's name, the door it came in by ("pg", "http", "flight", "kafka", …; "task", "job" or
+/// "view" for the process's own work, whose `user` is "pondra"), and the id of the statement that wrote them
+/// (`pondra.history`'s), when there was one (redesign W1). Filled once, by whoever holds the principal; the leader only
+/// copies it into the segment.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct By {
+    pub user: String,
+    pub door: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<String>,
+}
+
 /// Who sent a batch: its producer and sequence number (and, optionally, the seq it expects to
 /// follow: a compare-and-swap that streaming tasks use).
 #[derive(Serialize, Deserialize, Clone)]
@@ -141,6 +153,10 @@ pub struct Src {
     /// door, a table made before 12-01).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_table: Option<String>,
+    /// Who made its rows (`By`). None: not said (a node from before, or a writer that doesn't say yet). An older leader
+    /// drops it unread: its rows then name no one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<By>,
 }
 
 /// The name a producer's mark is kept under (`p/{name}`), on the leader, with the table its batch goes to as the leader has
@@ -248,6 +264,7 @@ pub struct Filing {
     pub deleted: Vec<(DataFile, Vec<crate::scan::Delete>)>,
     pub also: Vec<(String, Vec<u8>)>, // catalog writes of the same commit beside the table's entry (a COPY INTO file's record)
     pub gone: Vec<String>,            // keys the same commit deletes (the job mark of a version the record replaces)
+    pub by: Option<By>,               // (who made its files: `Filed::by`)
 }
 
 fn is_zero(n: &u64) -> bool { *n == 0 }
@@ -1253,6 +1270,42 @@ struct Acked {
     barriers: Vec<(u64, oneshot::Sender<Outcome>)>,
 }
 
+/// A segment's authors as its parts are added (`Segment::authors`, `by`): each author once, in the order first named,
+/// and each part's place beside its table's parts.
+#[derive(Default)]
+struct Authors { places: HashMap<By, u32>, by: BTreeMap<String, Vec<Option<u32>>> }
+
+impl Authors {
+    /// Its place in the list, added if new; None for none, or past u32's places (then the part names no one).
+    fn place(&mut self, by: Option<&By>) -> Option<u32> {
+        let by = by?;
+        if let Some(at) = self.places.get(by) {
+            return Some(*at);
+        }
+        let at = u32::try_from(self.places.len()).ok()?;
+        self.places.insert(by.clone(), at);
+        Some(at)
+    }
+    /// One more part of `table`, beside the one just pushed onto the segment's `parts[table]`.
+    fn part(&mut self, table: &str, by: Option<&By>) {
+        let at = self.place(by);
+        match self.by.get_mut(table) {
+            Some(v) => v.push(at),
+            None => {
+                self.by.insert(table.to_string(), vec![at]);
+            }
+        }
+    }
+    /// The two fields: the authors in the order they were first named (parts, then files), and each table's places.
+    /// Both empty when no part or file said who made it (a table of only None is left out).
+    fn fields(mut self) -> (Vec<By>, BTreeMap<String, Vec<Option<u32>>>) {
+        self.by.retain(|_, v| v.iter().any(Option::is_some));
+        let mut list: Vec<(u32, By)> = self.places.into_iter().map(|(by, at)| (at, by)).collect();
+        list.sort_by_key(|x| x.0);
+        (list.into_iter().map(|x| x.1).collect(), self.by)
+    }
+}
+
 /// Sequence a batch of flushes and write them as one catalog commit. Without waiting for it to
 /// be committed, the next batch can follow; acks go out once this one is.
 #[allow(clippy::too_many_arguments)]
@@ -1283,6 +1336,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     let (mut puts, mut seqs, mut replies) = (vec![], HashMap::<String, u64>::new(), vec![]);
     let mut lost: Vec<String> = vec![]; // (keys the filings of this commit delete: `Filing::gone`)
     let (mut inline, mut inline_parts) = (vec![], BTreeMap::<String, Vec<(u64, u64, u64)>>::new()); // all inline flushes: one segment
+    let mut inline_authors = Authors::default(); // (the inline segment's `authors` and `by`, as its parts)
     for p in std::mem::take(&mut *lake.log.forgotten.lock().unwrap()) {
         producers.forget(&p);
     }
@@ -1451,11 +1505,14 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         let inlined = f.path.is_empty() && filings.is_empty();
         let base = if inlined { inline.len() as u64 } else { 0 };
         let mut parts: BTreeMap<String, Vec<(u64, u64, u64)>> = BTreeMap::new();
+        let mut own = Authors::default(); // (this flush's own segment's; an inlined flush's go into `inline_authors`)
+        let into = if inlined { &mut inline_authors } else { &mut own };
         let before = |t: &str| if inlined { inline_parts.get(t).map_or(0, |v| v.iter().map(|p| p.2).sum()) } else { 0 };
         for (i, p) in f.parts.iter().enumerate().filter(|(i, p)| p.rows > 0 && !bad.contains(i)) {
             let rows = parts.entry(p.table.clone()).or_default();
             acks[i].row = before(&p.table) + rows.iter().map(|p| p.2).sum::<u64>();
             rows.push((base + p.off, p.len, p.rows));
+            into.part(&p.table, p.src.as_ref().and_then(|s| s.by.as_ref()));
             lake.backlog.fetch_add(p.rows, Ordering::Relaxed);
         }
         let seg = match (parts.is_empty() && filings.is_empty(), inlined) {
@@ -1468,20 +1525,21 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             (false, false) => {
                 let (seg, ts) = (*next, now_ms());
                 let mut files = BTreeMap::new();
-                for Filing { table, mut meta, mut added, removed, deleted, also, gone } in filings {
+                for Filing { table, mut meta, mut added, removed, deleted, also, gone, by } in filings {
                     added.iter_mut().for_each(|d| stamp_file(d, seg, ts));
                     meta.files.extend(added.iter().cloned());
                     meta.rows_at = seg;
                     puts.push((table_key(&table), json(&meta))); // (the leader's, under the lake's lock)
                     puts.extend(also); // (a COPY INTO file's record: in the commit that records its rows)
                     lost.extend(gone);
-                    files.insert(table, Filed { added, removed, deleted });
+                    files.insert(table, Filed { added, removed, deleted, by: own.place(by.as_ref()) });
                 }
+                let (authors, by) = own.fields();
                 *next += span(&parts, &files);
                 if f.path.is_empty() && !f.data.is_empty() {
                     puts.push((data_key(seg), f.data.to_vec()));
                 }
-                puts.push((seg_key(seg), json(&Segment { path: f.path, parts, ts_ms: ts, files })));
+                puts.push((seg_key(seg), json(&Segment { path: f.path, parts, ts_ms: ts, files, authors, by })));
                 seg
             }
         };
@@ -1492,7 +1550,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         let seg = *next;
         *next += span(&inline_parts, &BTreeMap::new());
         puts.push((data_key(seg), inline));
-        puts.push((seg_key(seg), json(&Segment { path: String::new(), parts: inline_parts, ts_ms: now_ms(), files: BTreeMap::new() })));
+        let (authors, by) = inline_authors.fields();
+        puts.push((seg_key(seg), json(&Segment { path: String::new(), parts: inline_parts, ts_ms: now_ms(), files: BTreeMap::new(), authors, by })));
         for (_, o) in replies.iter_mut() {
             if let Outcome::Acks(acks) = o {
                 acks.iter_mut().filter(|a| a.seg == u64::MAX).for_each(|a| a.seg = seg);
