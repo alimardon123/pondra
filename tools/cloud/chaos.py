@@ -12,7 +12,8 @@ did (reruns, spread and shuffle).
 Each query runs on one node (?spread=0) and spread (?spread=1), best of --runs: the baseline.
 Then, for each fault and each --at fraction, the spread query starts on nodes[0] in a thread;
 after that fraction of its baseline time the fault lands. kill and stop hit nodes[1] (SIGKILL, or
-SIGSTOP for --stop-secs); leader hits the leader unless it is nodes[0]; coordinator kills nodes[0],
+SIGSTOP for --stop-secs); leader kills the leader (when that is nodes[0], the query starts on nodes[1]: a member
+coordinates; 12-20's gate skipped 5 of 6 such runs); coordinator kills nodes[0],
 so the query fails, and the same query is retried on nodes[1] once the rest have re-formed. The
 answer must equal the one-node answer. Then the member is put back (a killed node is started
 again) and the cluster must form again before the next case. Clock shifts are not a fault here:
@@ -98,12 +99,13 @@ def case(cluster, nodes, q, sql, base, one, fault, frac):
     """One fault on one query: the spread query runs in a thread, the fault lands, the answer is checked."""
     rec = {"q": q, "fault": fault, "at": frac, "target": None, "landed": None, "same": None, "s": None,
            "error": None, "retry_s": None, "counters": {}}
+    by = 0  # (the node the query is sent to)
     if fault == "leader":
         li = leader_of(nodes)
-        if li is None or li == 0:
-            rec["error"] = "skipped: the leader is coordinating" if li == 0 else "skipped: no leader answers"
+        if li is None:
+            rec["error"] = "skipped: no leader answers"
             return rec
-        target = li
+        target, by = li, (1 if li == 0 else 0)  # (a member coordinates: when the first node leads, the second)
     else:
         target = TARGET[fault]
     rec["target"] = nodes[target]
@@ -113,7 +115,7 @@ def case(cluster, nodes, q, sql, base, one, fault, frac):
     def run():
         t0 = time.time()
         try:
-            box["s"], box["rows"] = driver.best(nodes[0], sql, 1, 1)
+            box["s"], box["rows"] = driver.best(nodes[by], sql, 1, 1)
         except Exception as e:  # (the coordinator's death ends its query with a broken connection)
             box["s"], box["error"] = round(time.time() - t0, 3), f"{type(e).__name__}: {e}"[:300]
 
@@ -157,7 +159,7 @@ def plan_case(cluster, nodes, q, fault, frac):
         note(f"sleep {A.stop_secs} s")
         send(cluster, 1, signal.SIGCONT)
     elif fault == "leader":
-        note(f"SIGKILL the leader, unless it is {nodes[0]} (then the case is skipped), and start it again")
+        note(f"SIGKILL the leader (when it is {nodes[0]}, {nodes[1]} runs the query), and start it again")
     else:
         send(cluster, target, signal.SIGKILL)
         if fault == "coordinator":
