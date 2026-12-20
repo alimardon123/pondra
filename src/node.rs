@@ -232,17 +232,28 @@ pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: 
     node
 }
 
+impl Native {
+    /// Is this node no longer the one its host runs? Its term is led beside it (`handed`), or it was halted (its work ended:
+    /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
+    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
+    fn retired(&self) -> bool {
+        // (a lifecycle whose node was never set is not retired: a test's Native; a node dropped or halted is)
+        self.handed.load(SeqCst) || self.node.get().is_some_and(|w| w.upgrade().is_none_or(|n| n.tasks.ended()))
+    }
+}
+
 impl crate::lifecycle::Lifecycle for Native {
     fn stop(&self, why: String) {
-        if self.handed.load(SeqCst) {
-            eprintln!("the node that claimed, retiring beside the one that leads: {why}");
+        if self.retired() {
+            eprintln!("a node its host no longer runs (it retired beside the one that leads, or was halted): {why}");
             return;
         }
         stop(why, self.host.as_ref())
     }
     fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! {
-        if self.handed.load(SeqCst) {
-            // (the task that asked ends; the host halts this node once it is idle, and nothing starts again here)
+        if self.retired() {
+            // (the task that asked ends; a retiring node is halted by its host once it is idle, a halted one already
+            // was: nothing starts again here)
             std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
         }
         let node = self.node.get().and_then(std::sync::Weak::upgrade);
@@ -4438,6 +4449,57 @@ mod tests {
         .await
     }
 
+    /// A kind that wakes at each commit starts no run while the catalog holds nothing under its `looks_at` (12-20: 5 tasks
+    /// aside per write on a node without views, tasks or feeds), once one run has seen it so: neither a commit nor its quiet
+    /// time starts one. A streaming task made wakes its kind's runs again; once it is dropped, one more run cleans up after
+    /// it, and then none. (A member's kinds: its "tasks" runs are the streaming tasks' and the feeds' alone.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kind_with_nothing_to_look_at_starts_no_run() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let ran = || lake.node.metrics.runs().into_iter().find(|(k, _, _)| *k == "tasks").map_or(0, |(_, n, _)| n);
+            // (the count once it stops moving: a look each 50 ms at most, so 400 ms without a run is none to come)
+            let settled = || async {
+                let mut last = ran();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    match ran() {
+                        now if now == last => return now,
+                        now => last = now,
+                    }
+                }
+            };
+            let writes = || async {
+                for i in 0..20 {
+                    run_sql(&app, &node, &format!("INSERT INTO ev VALUES ('{i}')")).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            run_sql(&app, &node, "CREATE TABLE ev (v VARCHAR)").await.unwrap();
+            crate::jobs::start(&app, false, false, crate::jobs::Paces { quiet: std::time::Duration::from_millis(50), round: None, every: None });
+            let first = settled().await;
+            assert!(first > 0, "each kind runs once, and sees there is nothing");
+            writes().await;
+            assert_eq!(settled().await, first, "20 commits and the quiet times between start no run");
+            let task = serde_json::from_value::<crate::tasks::Task>(serde_json::json!({"source": "ev", "target": "ev_out", "sql": "SELECT * FROM ev"})).unwrap();
+            crate::tasks::create(&lake, "copy", &task, &node.scope).await.unwrap();
+            let before = ran();
+            writes().await;
+            assert!(ran() > before, "a streaming task's commits start its kind's runs: {before} -> {}", ran());
+            let dropped = ran();
+            crate::tasks::drop_task(&lake, "copy").await.unwrap();
+            let gone = settled().await;
+            assert!(gone > dropped, "a run after the drop cleans up after it");
+            writes().await;
+            assert_eq!(settled().await, gone, "and then none");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// M10b: a view with a key and `scd = 2` (no sequence_by) keeps a version of each key's row from each commit that changed
     /// it, one only when a value changed: two commits in one run each give theirs; a gone key's version ends, and one back
     /// opens another; `track` opens one only when its columns change, updating the open one in place for another column;
@@ -7238,7 +7300,7 @@ mod tests {
     /// 12-09 audit M1: a job kind's panic is its failure (`jobs::run_of`), as an error's is: noted with its message.
     #[tokio::test]
     async fn a_kinds_panic_is_its_failure() {
-        static P: crate::jobs::Kind = crate::jobs::Kind { name: "p", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", run: |_| Box::pin(async { panic!("boom") }), extension: "a", backups: false, vital: false };
+        static P: crate::jobs::Kind = crate::jobs::Kind { name: "p", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", run: |_| Box::pin(async { panic!("boom") }), extension: "a", backups: false, vital: false, looks_at: &[] };
         let (app, marks) = lake_app().await;
         let e = crate::jobs::run_of(&P, app.clone()).await.expect_err("a panic");
         assert!(format!("{e:#}").contains("internal error: boom"), "{e:#}");
@@ -11226,7 +11288,7 @@ mod tests {
         .await;
         let path = format!("{dir}/choices.txt");
         let head = "# The path each statement of statements.sql takes (P1, `src/chosen.rs`), written by\n# `PONDRA_BLESS=1 … every_statement_takes_its_pinned_path`. A change here is a change of plan: say why in its PR.\n\n";
-        if crate::env::is_set("PONDRA_BLESS") {
+        if std::env::var_os("PONDRA_BLESS").is_some() { // (a test's own switch, which no node reads: no setting, as PONDRA_KEEP_CORPUS)
             return std::fs::write(&path, format!("{head}{said}")).unwrap();
         }
         let pinned = std::fs::read_to_string(&path).unwrap_or_default();

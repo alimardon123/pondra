@@ -132,6 +132,7 @@ pub(crate) const KIND: jobs::Kind = jobs::Kind {
     extension: "telemetry",
     backups: true, // (a backup is when an operator watches, and a push writes nothing to the lake)
     vital: false,
+    looks_at: &[],
 };
 
 /// What the push keeps for its lake (`lake_state.rs`): when it last pushed, and when its counters began (the node's start,
