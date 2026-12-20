@@ -14,7 +14,7 @@ fetch -> wasm32  15
 flight -> tls  3
 git -> crypto  1
 hot -> unsafe  3
-jemalloc -> unsafe  4
+jemalloc -> unsafe  5
 kafka -> tls  3
 kafka_client -> crypto  7
 kafka_client -> wasm32  2

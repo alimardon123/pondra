@@ -32,6 +32,22 @@ pub fn thread_net() -> i64 {
     unsafe { (*allocated as i64).wrapping_sub(*freed as i64) }
 }
 
+/// What jemalloc doesn't serve: C libraries allocate through glibc's malloc, zstd's decompressors above all (96 KB each,
+/// one for every Parquet column chunk read or written and every Arrow IPC buffer of the log). glibc gives each thread that
+/// asks an arena of its own, up to eight a core, and keeps what is freed there: a soak's leader on R2 (12-20) held ~100 MB in
+/// 26 arenas with a few KB of them in use, and failed the soak's memory line. Two arenas, and a trim threshold set (which
+/// also stops glibc raising it, and its mmap threshold, as it goes), hold it to a few MB. The program's alone (`main.rs`):
+/// in the library a host's malloc is the host's. `GLIBC_TUNABLES`, where whoever runs it set them, win.
+pub fn few_glibc_arenas() {
+    if std::env::var_os("GLIBC_TUNABLES").is_none() {
+        // SAFETY: mallopt only sets malloc's parameters, under malloc's own lock.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 128 << 10);
+        }
+    }
+}
+
 /// Every arena's free pages go back to the OS (4096 is `MALLCTL_ARENAS_ALL`); the command takes no value, and a failed
 /// purge leaves the pages where they were, so its return code is ignored.
 pub fn purge() {
