@@ -1,0 +1,68 @@
+# A filter that DataFusion moves down a plan finds each of its columns by NAME in the node below (`same_names.rs`).
+# Where a join's output holds two columns of one name (`a.c` and `b.c`), a filter on the second read the first, and a
+# semi join sent a filter on its key to the other side's column of that name, which needn't be the paired key. Each
+# answer below is DuckDB 2.0's (12-20); Pondra's main answered 0, refused and 0.
+
+statement ok
+CREATE TABLE a (k INT, c BIGINT, v INT)
+
+statement ok
+INSERT INTO a SELECT i % 50, 5000 + i, i FROM generate_series(1, 2000) g(i)
+
+statement ok
+CREATE TABLE b (k INT, c BIGINT, w INT)
+
+statement ok
+INSERT INTO b SELECT i, i * 10, i % 7 FROM generate_series(1, 100) g(i)
+
+# the semi join's filter on `f` (from `b.c`) comes down through the probe side's join of `a` and `b`, which holds `c` twice
+query I
+SELECT count(*) n FROM ((SELECT a.v AS e, CASE WHEN b.c < 1000 THEN 1 ELSE 2 END AS f FROM a LEFT JOIN b ON a.k = b.k WHERE a.v < 40)
+  INTERSECT (SELECT a.v AS e, CASE WHEN b.c < 1000 THEN 1 ELSE 2 END AS f FROM a LEFT JOIN b ON a.k = b.k
+             WHERE a.c > 5001 OR b.w = 3 OR (a.v < 10 AND a.k > 3 AND b.w < 2 AND a.c < 5050))) x
+----
+38
+
+# the same with `a.c` a DATE: the filter on `b.c < 1000` that read `a.c` was refused (a DATE is no number)
+statement ok
+CREATE TABLE ad (k INT, c DATE, v INT)
+
+statement ok
+INSERT INTO ad SELECT i % 50, DATE '2026-01-01' + i % 300, i FROM generate_series(1, 2000) g(i)
+
+statement ok
+CREATE TABLE bd (k INT, c BIGINT, w INT)
+
+statement ok
+INSERT INTO bd SELECT i % 70, i, i % 7 FROM generate_series(1, 2000) g(i)
+
+query I
+SELECT count(*) n FROM ((SELECT a.v AS e, CASE WHEN b.c < 1000 THEN 1 ELSE 2 END AS f FROM ad a LEFT JOIN bd b ON a.k = b.k WHERE a.v < 40)
+  INTERSECT (SELECT a.v AS e, CASE WHEN b.c < 1000 THEN 1 ELSE 2 END AS f FROM ad a LEFT JOIN bd b ON a.k = b.k
+             WHERE a.c > DATE '2026-01-03' OR b.w = 3 OR (a.v < 10 AND a.k > 3 AND b.w < 2 AND a.c < DATE '2026-02-20'))) x
+----
+74
+
+# a semi join's key filter goes to its other side only at the key it is paired with: `q`'s `k` is the INTERSECT's `v`
+statement ok
+CREATE TABLE p (k INT, v INT)
+
+statement ok
+INSERT INTO p SELECT i, i + 1000 FROM generate_series(1, 2000) g(i)
+
+statement ok
+CREATE TABLE q (k INT, v INT)
+
+statement ok
+INSERT INTO q SELECT i + 1000, i FROM generate_series(1, 2000) g(i)
+
+statement ok
+CREATE TABLE s (k INT)
+
+statement ok
+INSERT INTO s SELECT i FROM generate_series(1, 10) g(i)
+
+query I
+SELECT count(*) n FROM s JOIN (SELECT k, v FROM p INTERSECT SELECT v, k FROM q) x ON s.k = x.k
+----
+10
