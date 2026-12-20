@@ -358,6 +358,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::constraints::ChangeLock>();
             states.add::<crate::locks::Tables>();
             states.add::<crate::serve::PointPlans>();
+            states.add::<crate::serve::PointForms>();
             states.add::<crate::pg_types::Shapes>();
             states.add::<crate::serve::TailKeys>();
         }
