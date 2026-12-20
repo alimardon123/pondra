@@ -946,28 +946,28 @@ const COMPACTION: &str = "compaction";
 /// (`App::tier_step`), and compaction (`App::compact_step`: each second, and as the paced round asks). A wake starts the
 /// due ones in this order.
 pub(crate) static KINDS: &[crate::jobs::Kind] = &[
-    crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::tasks::STREAMS.prefix],
         run: |a| Box::pin(async move { crate::tasks::run_all(&a).await }) },
-    crate::jobs::Kind { name: "filling views", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "filling views", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { crate::views::fill_all(&a).await }) },
-    crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { crate::views::join_all(&a).await }) },
-    crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { match &a.seq { Some(seq) => crate::rerun::run_all(&a, seq).await, None => Ok(()) } }) },
-    crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[],
         run: |a| Box::pin(crate::runs::ticks(a)) },
-    crate::jobs::Kind { name: "emission", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "emission", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "emission", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "emission", extension: "engine", backups: false, vital: false, looks_at: &[],
         run: |a| Box::pin(async move { crate::views::emit_all(&a).await }) },
     // (the paced round's tier step: a round a period from its start, and a panic stops the node; a backup tends its
     // clones' pins in it: `backup::tend`, hourly. Its merges follow: it asks for them)
-    crate::jobs::Kind { name: "tiering", wakes: crate::jobs::Wakes::Round, on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: true, vital: true,
+    crate::jobs::Kind { name: "tiering", wakes: crate::jobs::Wakes::Round, on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: true, vital: true, looks_at: &[],
         run: |a| Box::pin(async move { let tiered = a.tier(0, true).await; crate::jobs::ask(&a.lake, COMPACTION); tiered.map(|_| ()) }) },
     // (a backup has no backlog: the paced kind tends its pins, as both loops did)
-    crate::jobs::Kind { name: "tiering backlog", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true,
+    crate::jobs::Kind { name: "tiering backlog", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true, looks_at: &[],
         run: |a| Box::pin(async move { a.tier(1_000_000, false).await.map(|_| ()) }) },
     // (merges outside the lake's lock, then retention: each second, as the million-row trigger's round merged, and as the
     // paced round asks; a panic stops the node, as the round's did)
-    crate::jobs::Kind { name: COMPACTION, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true,
+    crate::jobs::Kind { name: COMPACTION, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true, looks_at: &[],
         run: |a| Box::pin(async move { a.compact().await }) },
 ];
 
