@@ -290,11 +290,22 @@ fn plain_select(q: &Query) -> Option<&ast::Select> {
     plain.then_some(s.as_ref())
 }
 
-/// The plain columns a GROUP BY names (none for no GROUP BY), or None for any other grouping (ROLLUP, ALL, a position, an
-/// expression).
+/// The plain columns a GROUP BY names (none for no GROUP BY), each term as `column` reads it (a position through
+/// `positioned`), or None for any other grouping (ROLLUP, ALL, an expression).
 fn grouped<C>(g: &GroupByExpr, column: impl Fn(&Expr) -> Option<C>) -> Option<Vec<C>> {
     match g {
         GroupByExpr::Expressions(exprs, modifiers) if modifiers.is_empty() => exprs.iter().map(column).collect(),
+        _ => None,
+    }
+}
+
+/// A GROUP BY term as the SELECT item it stands for: a position (`GROUP BY 1`, as BI tools write it and a split view's
+/// partial query is kept) is its item's expression, any other term itself. None for a position no item of one holds.
+fn positioned(s: &ast::Select, e: &Expr) -> Option<Expr> {
+    let Expr::Value(v) = e else { return Some(e.clone()) };
+    let Value::Number(n, _) = &v.value else { return None };
+    match s.projection.get(n.parse::<usize>().ok()?.checked_sub(1)?)? {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
         _ => None,
     }
 }
@@ -330,16 +341,7 @@ fn kept<'r>(r: &'r Rollup, table: &str, lake: &str, types: &HashMap<String, Hash
     let last = rels.0.len() - 1;
     let col = |e: &Expr| rels.column(e, last);
     let now = |c: &(usize, String)| types.get(&rels.0[c.0].table)?.get(&c.1).map(String::as_str);
-    // (a split view's partial query groups by position, `GROUP BY 1, 2`: each its SELECT item's expression)
-    let item = |e: &Expr| -> Option<Expr> {
-        let Expr::Value(v) = e else { return Some(e.clone()) };
-        let Value::Number(n, _) = &v.value else { return None };
-        match s.projection.get(n.parse::<usize>().ok()?.checked_sub(1)?)? {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
-            _ => None,
-        }
-    };
-    let by = grouped(&s.group_by, |e| col(&item(e)?))?;
+    let by = grouped(&s.group_by, |e| col(&positioned(s, e)?))?;
     let shown: HashMap<&str, (&str, Option<&str>)> = r.columns.iter().map(|(c, t, m)| (c.as_str(), (t.as_str(), m.as_deref()))).collect();
     let (mut groups, mut aggs) = (HashMap::new(), HashMap::new());
     for item in &s.projection {
@@ -493,7 +495,7 @@ fn rolled(q: &Query, facts: &Facts<'_>) -> Option<Query> {
     }
     let last = rels.0.len() - 1;
     let col = |e: &Expr| rels.column(e, last);
-    let by = grouped(&s.group_by, col)?;
+    let by = grouped(&s.group_by, |e| col(&positioned(s, e)?))?;
     let mut fits: Vec<(&Kept, Query)> = Vec::new();
     let candidates: Vec<Kept> = views.iter().filter(|r| r.rows.saturating_mul(2) < *rows).filter_map(|r| kept(r, &table, &facts.name, types)).collect();
     for k in candidates.iter().filter(|k| k.rels.same_join(&rels)) {
@@ -631,7 +633,7 @@ fn rewritten(q: &Query, s: &ast::Select, k: &Kept, rels: &Relations, by: &[(usiz
     }
     if let GroupByExpr::Expressions(exprs, _) = &mut select.group_by {
         for e in exprs.iter_mut() {
-            *e = group_at(e)?;
+            *e = group_at(&positioned(s, e)?)?;
         }
     }
     select.selection = where_terms.into_iter().reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) });
@@ -862,6 +864,18 @@ mod tests {
         assert!(read("SELECT pondra_mean_parts(qty) FROM orders", rolled()).is_none(), "an average's state reads the table");
         assert!(read("SELECT region, approx_distinct(qty) FROM orders GROUP BY region", rolled()).is_none(), "no sketch of qty");
         assert!(read("SELECT region, approx_distinct(customer) FILTER (WHERE qty > 1) FROM orders GROUP BY region", rolled()).is_none(), "a FILTER the view doesn't keep");
+    }
+
+    /// A query grouped by position (`GROUP BY 1, 2`, as BI tools send it) reads the view as grouped by those items' columns.
+    #[test]
+    fn a_query_grouped_by_position_reads_the_rollup() {
+        let got = read("SELECT region, day, sum(qty) AS q FROM orders GROUP BY 1, 2 ORDER BY 1", daily());
+        assert_eq!(
+            got.as_deref(),
+            Some("SELECT orders.\"region\" AS \"region\", orders.\"day\" AS \"day\", sum(orders.\"qty\") AS q FROM \"sales_daily\" AS orders GROUP BY orders.\"region\", orders.\"day\" ORDER BY 1")
+        );
+        assert!(read("SELECT region, sum(qty) FROM orders GROUP BY 2", daily()).is_none(), "a position naming an aggregate");
+        assert!(read("SELECT region, sum(qty) FROM orders GROUP BY 3", daily()).is_none(), "a position past the items");
     }
 
     #[test]
