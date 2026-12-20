@@ -761,18 +761,18 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
     crate::writer::first_seq(&producer, first).map_err(PLAIN.err())?; // (0 is "nothing yet": its batch would be taken for a retry)
     let (app, log2, table2) = (app.clone(), log.clone(), table.clone());
     let mut load = crate::writer::Load::new(&app, who.clone(), "Flight DoPut", &table); // (its line in the audit log, as its acks end)
-    let mut who = Some(who); // (the caller, for its grants in the task below)
+    let mut who = who; // (the caller, for its grants in the task below)
     let (acks_tx, mut acks_rx) = tokio::sync::mpsc::channel::<Result<crate::writer::Queued, Status>>(256);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel(); // (acks are small; a client may read them only at the end)
     let node = app.lake.node.clone();
     node.tasks.spawn_as(crate::auth::caller(), async move {
         let mut batches = std::pin::pin!(batches);
         // (a refusal is said as the writer's caller is told: `Worded`)
-        let worded = |who: &Option<crate::auth::Principal>| who.as_ref().map_or(PLAIN, |w| Worded::of(&w.scope));
-        let denied_as = |who: &Option<crate::auth::Principal>, e: anyhow::Error| worded(who).denied(e);
+        let worded = |who: &crate::auth::Principal| Worded::of(&who.scope);
+        let denied_as = |who: &crate::auth::Principal, e: anyhow::Error| worded(who).denied(e);
         // (a keyed table's rows replace their keys', and rows marked _deleted delete them: S11)
-        let opened = |who: Option<crate::auth::Principal>| crate::writer::Writer::open_load(&app, who, &table);
-        let opened_or = |who: &Option<crate::auth::Principal>, w: Result<crate::writer::Writer, crate::writer::Refused>| match w {
+        let opened = |who: crate::auth::Principal| crate::writer::Writer::open_load(&app, who, &table);
+        let opened_or = |who: &crate::auth::Principal, w: Result<crate::writer::Writer, crate::writer::Refused>| match w {
             Ok(w) => Ok(w),
             Err(crate::writer::Refused::Rights(e)) => Err(denied_as(who, e)),
             Err(_) => Err(refused("42P01", format!("no table {table}"))), // (SQL's names: ADR-022)
@@ -787,15 +787,15 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
         let mut i = 0;
         while let Some(b) = batches.next().await {
             // (who may do what changed since the last batch: signed in again, and the writer opened again as it is now)
-            if let (Some(w), Some(a)) = (&who, &again) {
-                let now = match signed_again(&app, w, a).await {
+            if let Some(a) = &again {
+                let now = match signed_again(&app, &who, a).await {
                     None => Ok(None),
-                    Some(Ok(p)) => opened_or(&Some(p.clone()), opened(Some(p.clone())).await).map(|w| Some((p, w))),
+                    Some(Ok(p)) => opened_or(&p, opened(p.clone()).await).map(|w| Some((p, w))),
                     Some(Err(e)) => Err(e),
                 };
                 match now {
                     Ok(None) => {}
-                    Ok(Some((p, w))) => (who, writer) = (Some(p), w),
+                    Ok(Some((p, w))) => (who, writer) = (p, w),
                     Err(e) => {
                         let _ = acks_tx.send(Err(e)).await;
                         break;
@@ -1128,7 +1128,7 @@ impl FlightSqlService for Sql {
         let w = Worded::of(&who.scope);
         let mut batches = arrow_flight::decode::FlightRecordBatchStream::new_from_flight_data(req.into_inner().map_err(Into::into)).map_err(move |e| w.stream(e)).peekable();
         let mut exists = crate::objects::table_entry(&self.0.lake, &table).await.map_err(w.err())?.is_some();
-        crate::writer::may(Some(&who), &crate::auth::catalog_name(&table), None, false).map_err(|e| {
+        crate::writer::may(&who, &crate::auth::catalog_name(&table), None, false).map_err(|e| {
             crate::writer::Load::refused(&self.0, who.clone(), "Flight DoPut", &table, &e); // (in the audit log, as every refusal at a door is)
             w.denied(e)
         })?; // (the row doors' one check)
@@ -1179,7 +1179,7 @@ impl FlightSqlService for Sql {
         };
         // (as its caller's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
         let table = crate::auth::WHO.scope(who.clone(), crate::writer::place(&self.0.lake, &table)).await.map_err(w.err())?;
-        crate::writer::may(Some(&who), &crate::auth::catalog_name(&table), None, false).map_err(|e| {
+        crate::writer::may(&who, &crate::auth::catalog_name(&table), None, false).map_err(|e| {
             crate::writer::Load::refused(&self.0, who.clone(), "Flight DoPut", &table, &e); // (in the audit log, as every refusal at a door is)
             w.denied(e)
         })?; // (the row doors' one check, before a batch is read)
@@ -1333,7 +1333,7 @@ impl FlightService for Door {
                 },
                 (None, Some(table)) => {
                     // Its schema names every column: a user needs SELECT on all of them, as its log stream does (checked before the table is looked up, so an unreadable one isn't told apart).
-                    crate::follow::may(Some(&who), table).map_err(|e| w.denied(e))?;
+                    crate::follow::may(&who, table).map_err(|e| w.denied(e))?;
                     let meta = crate::objects::table_entry(&app.lake, table).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
                     let full = crate::answer::schema(&meta.logical_columns()).map_err(w.err())?;
                     let order = meta.sql_order(); // (no columns asked: SQL's order, as the log stream sends them)
@@ -1371,7 +1371,7 @@ impl FlightService for Door {
                 }
                 (None, Some(table)) => {
                     let name = crate::auth::catalog_name(&table);
-                    crate::follow::may(Some(&signed), &name).map_err(|e| w.denied(e))?; // (a stream of rows: every column, as `/watch` needs)
+                    crate::follow::may(&signed, &name).map_err(|e| w.denied(e))?; // (a stream of rows: every column, as `/watch` needs)
                     let header = req.metadata().get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
                     let revoked = crate::follow::until(app.clone(), Some(signed), crate::auth::operator(), header, &name);
                     Ok(Response::new(log_stream(w, app.clone(), table, json.after, json.columns, json.follow, revoked).await?))

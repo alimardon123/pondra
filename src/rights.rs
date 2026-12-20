@@ -215,12 +215,12 @@ pub async fn noting<F: std::future::Future>(f: F) -> (F::Output, bool) {
 /// The request being served was told that a table it holds no privilege on isn't there (`noting`).
 pub fn told_unseen() { let _ = UNSEEN.try_with(|u| u.store(true, std::sync::atomic::Ordering::Relaxed)); }
 
-/// A statement's planning error as the request being served is told it. A column that isn't there is said without the
-/// columns that are (DataFusion lists them, or the nearest one, "Did you mean …"), unless the scope is whole: they may
-/// be columns it may not read, which no answer names (`query::Guarded::shown`).
-pub fn said(e: datafusion::error::DataFusionError) -> datafusion::error::DataFusionError {
+/// A statement's planning error as `scope` (its planning session's, `Scope::of_session`) is told it. A column that isn't
+/// there is said without the columns that are (DataFusion lists them, or the nearest one, "Did you mean …"), unless the
+/// scope is whole: they may be columns it may not read, which no answer names (`query::Guarded::shown`).
+pub fn said_to(scope: &Scope, e: datafusion::error::DataFusionError) -> datafusion::error::DataFusionError {
     use datafusion::{common::SchemaError, error::DataFusionError};
-    if scope().whole() {
+    if scope.whole() {
         return e;
     }
     let missing = match e.find_root() {
@@ -254,7 +254,7 @@ impl From<Refusal> for anyhow::Error {
 }
 
 /// READ ONLY, its own option or a role's: it reads, whatever it is granted. The session's temporary tables and its
-/// `$variables` write nothing to the lake and never ask (`may_run`); a CALL asks nothing itself, and its statements ask.
+/// `$variables` write nothing to the lake and never ask (`may_write`); a CALL asks nothing itself, and its statements ask.
 fn reads_only(who: &Principal, action: Action) -> Result<(), Refusal> {
     match matches!(action, Action::Select | Action::SelectAll) {
         true => Ok(()),
@@ -304,23 +304,13 @@ pub enum Via {
     /// A row door's `writer::Writer` (COPY, Kafka's produce, Flight's DoPut, `/append`): each row it inserts meets its writer's
     /// INSERT filter (`Writer::shape`, `write::held`), but its UPDATE and DELETE replace or delete rows by their key, unread.
     Writer,
-    /// SQL's own write (`may_run`): it reads the rows it changes through its writer's filters on them (`change.rs`), and each
+    /// SQL's own write (`may_write`): it reads the rows it changes through its writer's filters on them (`change.rs`), and each
     /// row it inserts meets its INSERT filter (`write::held`).
     Sql,
 }
 
-/// `may`, for `who` (None: the request being served's) and a write that comes `via` one way.
-pub fn may_via(who: Option<&Principal>, action: Action, object: Object, via: Via) -> anyhow::Result<()> {
-    let served;
-    let who = match who {
-        Some(who) => who,
-        None => {
-            served = self::served(action)?;
-            &served
-        }
-    };
-    Ok(may_in(who, action, object, via)?)
-}
+/// `may`, for `who` and a write that comes `via` one way. `who` is given by its caller, never read off the task.
+pub fn may_via(who: &Principal, action: Action, object: Object, via: Via) -> anyhow::Result<()> { Ok(may_in(who, action, object, via)?) }
 
 fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(), Refusal> {
     let superuser = who.superuser();
@@ -383,59 +373,26 @@ fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(
     Err(Refusal::new(format!("permission denied: {what} {table} (GRANT {p} ON {table} TO {})", who.name)))
 }
 
-/// The same, for the request being served. The node's own work (`auth::as_node`) may do anything an admin token may,
-/// and a door still writes no row of Pondra's own tables for it. Work with neither is refused (`nobody`).
-pub fn may_here(action: Action, object: Object) -> anyhow::Result<()> { may_via(None, action, object, Via::Door) }
-
-/// The principal of the request being served: the node's own work's is an admin token.
-fn served(action: Action) -> Result<Principal, Refusal> {
-    match crate::auth::current() {
-        Some(p) => Ok(p),
-        None if crate::auth::node_work() => Ok(Principal::node()),
-        None => Err(nobody(action)),
-    }
-}
-
-/// Work that no request is served by and that isn't the node's own: work a request started, spawned without its caller
-/// (`auth::carried`). It gets no rights, rather than an admin's.
-fn nobody(action: Action) -> Refusal {
-    Refusal::new(format!("nobody asked for this, so it may not {}: work a request starts runs as its caller (auth::carried)", action.words()))
-}
-
-/// The same, for the request being served with `role`: its door's, a statement's `Who` (step 8's session carries one
-/// principal, and this goes).
-pub fn may_as(role: Role, action: Action, object: Object) -> anyhow::Result<()> { Ok(may(&as_role(role, action)?, action, object)?) }
-
-/// The principal of the request being served, with `role` (the node's own work: a token of it). `action` names a refusal.
-fn as_role(role: Role, action: Action) -> Result<Principal, Refusal> {
-    match crate::auth::current() {
-        Some(p) => Ok(Principal { role, ..p }),
-        None if crate::auth::node_work() => Ok(Principal::of(role)),
-        None => Err(nobody(action)),
-    }
-}
-
-/// May the request being served, with `role` (`may_as`), run this write? Every action the write asks of its table, as
-/// `asks` lists them.
-pub fn may_run(role: Role, stmt: &Stmt) -> anyhow::Result<()> {
+/// May `who` run this write? Every action the write asks of its table, as `asks` lists them. `who` asks with its
+/// statement's role: a door's, a statement's `Who` (`routines::Who::asker`), given by its caller, never read off the task.
+pub fn may_write(who: &Principal, stmt: &Stmt) -> anyhow::Result<()> {
     if let Stmt::Truncate(tables) = stmt {
-        return tables.iter().try_for_each(|t| may_run(role, &Stmt::Delete(t.clone(), None))); // (every table's, before any is written)
+        return tables.iter().try_for_each(|t| may_write(who, &Stmt::Delete(t.clone(), None))); // (every table's, before any is written)
     }
     if crate::temp::own(stmt) {
         return Ok(()); // (the session's own tables and views: any role may keep them)
     }
     let (table, actions) = asks(stmt);
     let Some(&first) = actions.first() else { return Ok(()) };
-    let who = as_role(role, first)?;
     // (CLONE is enough to make a branch, and its owner drops it: `branch::door` checks. Not READ ONLY's: 11-20 audit L1)
     if !who.scope.whole() && matches!(stmt, Stmt::Ddl(ds) if ds.len() == 1 && matches!(ds[0], crate::ddl::Ddl::CreateDatabase { clone: Some(_), .. } | crate::ddl::Ddl::DropDatabase { .. })) {
-        reads_only(&who, first)?;
-        outside_branch(&who, first, Object::Lake)?;
+        reads_only(who, first)?;
+        outside_branch(who, first, Object::Lake)?;
         return Ok(());
     }
     let object = if table.is_empty() { Object::Lake } else { Object::Table(&table) };
     for action in actions {
-        may_in(&who, action, object, Via::Sql)?;
+        may_in(who, action, object, Via::Sql)?;
     }
     Ok(())
 }
@@ -729,7 +686,7 @@ pub fn asks(stmt: &Stmt) -> (String, Vec<Action>) {
         Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::CopyInto(t, ..) => (catalog_name(t), vec![Action::Insert]), // (COPY INTO's rows are an INSERT's)
         Stmt::Update(t, ..) => (catalog_name(t), vec![Action::Update]),
         Stmt::Delete(t, _) => (catalog_name(t), vec![Action::Delete]),
-        Stmt::Truncate(ts) => (ts.first().map(|t| catalog_name(t)).unwrap_or_default(), vec![Action::Delete]), // (each one's: `may_run`)
+        Stmt::Truncate(ts) => (ts.first().map(|t| catalog_name(t)).unwrap_or_default(), vec![Action::Delete]), // (each one's: `may_write`)
         Stmt::Merge(m) => (catalog_name(&m.target), m.privileges().iter().filter_map(Action::of).collect()),
         // (a `$` table is Pondra's: a superuser's CREATE or definition of one is refused as a row write to it is. A replace's
         // staged table is defined by the leader's own steps, which no door checks: `write::create_as`)
@@ -986,49 +943,21 @@ mod tests {
         use datafusion::common::{field_not_found, DFSchema};
         let schema = DFSchema::try_from_qualified_schema("t", &Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("card", DataType::Utf8, true)])).unwrap();
         let schema = &schema;
-        let told = move |p: Principal| crate::auth::WHO.scope(p, async move { super::said(field_not_found(Some("t"), "car", schema)).to_string() });
+        let told = move |p: Principal| async move { super::said_to(&p.scope, field_not_found(Some("t"), "car", schema)).to_string() };
         let ann = user(&[("select", On::Table("t".into()), &["id"])]);
         assert_eq!(told(ann).await, "Schema error: No field named t.car.", "the column as the statement named it, and no other");
         let admin = told(Principal::token(Role::Admin)).await;
         assert!(admin.contains("Did you mean 't.card'?") && admin.contains("Valid fields are t.id, t.card."), "{admin}");
-        assert_eq!(crate::codes::of(&anyhow::Error::new(super::said(field_not_found(Some("t"), "car", schema)))), "42703"); // (no caller: whole)
+        assert_eq!(crate::codes::of(&anyhow::Error::new(super::said_to(&Scope::nothing(), field_not_found(Some("t"), "car", schema)))), "42703");
         // (where the column stood stays, without the planner's words beside it, which may name another)
         use datafusion::common::{Diagnostic, Location, Span};
         let span = Span::new(Location { line: 1, column: 8 }, Location { line: 1, column: 12 });
         let placed = move || field_not_found(Some("t"), "car", schema).with_diagnostic(Diagnostic::new_error("column 't.car' not found", Some(span)).with_help("did you mean 't.card'?", None));
         let ann = user(&[("select", On::Table("t".into()), &["id"])]);
-        let e = crate::auth::WHO.scope(ann, async move { anyhow::Error::new(super::said(placed())) }).await;
+        let e = anyhow::Error::new(super::said_to(&ann.scope, placed()));
         assert_eq!((crate::engine::spot(&e), e.to_string()), (Some((1, 8)), "Schema error: No field named t.car.".to_string()));
         let words = format!("{:?}", e.chain().find_map(|c| c.downcast_ref::<datafusion::error::DataFusionError>()).and_then(|d| d.diagnostic()));
         assert!(!words.contains("card"), "{words}");
-    }
-
-    /// Work with no caller is refused, not given an admin's rights: work a request spawns without `auth::carried` loses
-    /// its caller. Only the node's own work (`auth::as_node`) is decided as an admin token's, and what it spawns with
-    /// `carried` stays so.
-    #[tokio::test]
-    async fn work_with_no_caller_is_refused() {
-        use crate::auth::{as_node, carried, WHO};
-        let t = Object::Table("t");
-        let told = |r: anyhow::Result<()>| r.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into());
-        let nobody = "nobody asked for this, so it may not write: work a request starts runs as its caller (auth::carried)";
-        assert_eq!(told(may_here(Action::Insert, t)), nobody);
-        assert_eq!(told(may_as(Role::Admin, Action::Insert, t)), nobody);
-        assert_eq!(told(may_run(Role::Admin, &Stmt::Delete("t".into(), None))), nobody);
-        assert_eq!(crate::codes::of(&may_here(Action::Insert, t).unwrap_err()), "42501");
-        let (lost, kept) = WHO
-            .scope(Principal::token(Role::Admin), async {
-                let lost = tokio::spawn(async move { told(may_here(Action::Insert, t)) }).await.unwrap();
-                (lost, tokio::spawn(carried(async move { told(may_here(Action::Insert, t)) })).await.unwrap())
-            })
-            .await;
-        assert_eq!((lost.as_str(), kept.as_str()), (nobody, "ok"), "spawned without its caller: refused, not an admin's");
-        let node = as_node(async {
-            let audit = told(may_here(Action::Insert, Object::Table("pondra$audit")));
-            (told(may_here(Action::Insert, t)), audit, tokio::spawn(carried(async move { told(may_as(Role::Write, Action::Insert, t)) })).await.unwrap())
-        })
-        .await;
-        assert_eq!(node, ("ok".to_string(), "pondra$audit is written by Pondra alone".to_string(), "ok".to_string()));
     }
 
     /// What work with no caller sees: nothing (11-08 audit M8), as it may do nothing. No table, column or name, no code,

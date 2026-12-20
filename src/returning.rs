@@ -12,7 +12,6 @@
 //! again writes nothing, and its first answer's rows aren't kept, so it is refused by name (55000) rather than answered
 //! with no rows.
 
-use crate::auth::Role;
 use crate::app::App;
 use crate::write::Stmt;
 use anyhow::{bail, Result};
@@ -143,13 +142,13 @@ impl Returning {
 
 /// Runs the write and answers its rows as its RETURNING asks. Everything that can refuse it is checked before anything is
 /// written: the write itself, the table, the items, and that the caller may read the table's rows.
-pub async fn run(app: &App, r: &Returning, role: Role, files: bool, by: &crate::auth::Principal, job: Option<String>) -> Result<RecordBatch> {
+pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Principal, job: Option<String>) -> Result<RecordBatch> {
     let stmt = parsed(r)?;
-    crate::rights::may_run(role, &stmt)?;
+    crate::rights::may_write(by, &stmt)?;
     let (table, shown) = target(app, r, &stmt).await?;
     let items = r.items();
     answer(app, &items, RecordBatch::new_empty(shown.clone()), &by.scope).await?; // (a wrong item refuses the write, as Postgres refuses it)
-    crate::rights::may_via(None, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table), crate::rights::Via::Sql)?; // (RETURNING reads the rows it wrote: SELECT on every column, as Postgres asks; as SQL's own write, which MAX_ROWS doesn't refuse as a stream: `rights::uncut`)
+    crate::rights::may_via(by, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table), crate::rights::Via::Sql)?; // (RETURNING reads the rows it wrote: SELECT on every column, as Postgres asks; as SQL's own write, which MAX_ROWS doesn't refuse as a stream: `rights::uncut`)
     let kept = Arc::new(Mutex::new(None));
     let out = KEPT.scope(kept.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;
     if out["duplicate"] == true {

@@ -505,16 +505,16 @@ struct AppendParams {
 async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Query<AppendParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Bytes) -> Result<Json<Ack>, E> {
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
     // (the audit log's line for the rows, with the words its caller was told: S23)
-    crate::writer::audited(&app, &who, "/append", &name, |e: &E| e.told(&who.scope), append_rows(&app, &name, p, headers, body)).await
+    crate::writer::audited(&app, &who, "/append", &name, |e: &E| e.told(&who.scope), append_rows(&app, &name, p, headers, body, &who)).await
 }
 
-async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap, body: Bytes) -> Result<Json<Ack>, E> {
+async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap, body: Bytes, who: &crate::auth::Principal) -> Result<Json<Ack>, E> {
     app.log()?; // (a read-only node refuses before anything is read)
     if !p.producer.is_empty() && p.seq == 0 {
         return Err(E(anyhow::anyhow!(crate::writer::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
     }
     let name = &crate::writer::place(&app.lake, name).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
-    let writer = crate::writer::Writer::open_load(app, None, name).await?; // (the caller's rights first: `writer::may`)
+    let writer = crate::writer::Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
     let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
     let (batch, left_out) = writer.read_sent(&body, arrow)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
@@ -582,7 +582,7 @@ pub(crate) fn cluster_call(app: &App, headers: &HeaderMap) -> bool {
 /// comma-separated, in the key's column order.
 async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Path((name, key)): Path<(String, String)>) -> Result<Response, E> {
     let who = signed_of(who);
-    let rows = crate::statement::key_row(&app.lake, &name, &key, &who.scope).await?;
+    let rows = crate::statement::key_row(&app.lake, &name, &key, &who).await?;
     Ok(([("content-type", "application/json")], crate::answer::json(&rows)?).into_response())
 }
 
@@ -782,11 +782,13 @@ struct WatchParams {
 /// New rows of a table as NDJSON, pushed the moment they commit (a view's rows included); with
 /// `?changes=true`, its changes: UPDATE's and DELETE's too, with the rows' system columns.
 async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query<WatchParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap) -> Response {
-    if let Err(e) = crate::follow::may(None, &name) {
+    let who = who.map(|w| w.0); // (the sign-in's, which every route behind it has: none, nobody asks, and nothing is followed)
+    let may = who.as_ref().map_or_else(|| Err(crate::codes::coded("42501", format!("permission denied: no one signed in to follow {name}"))), |w| crate::follow::may(w, &name));
+    if let Err(e) = may {
         return (StatusCode::FORBIDDEN, crate::codes::said(&e)).into_response(); // (a user's: the whole rows)
     }
     let (operator, header) = caller(&headers);
-    let revoked = crate::follow::until(app.clone(), who.map(|w| w.0), operator, header, &name);
+    let revoked = crate::follow::until(app.clone(), who, operator, header, &name);
     let after = p.after.unwrap_or_else(|| app.lake.visible());
     let kind = if p.changes { crate::follow::Kind::Changes } else { crate::follow::Kind::Rows };
     let marks = p.marks;

@@ -1083,7 +1083,7 @@ impl Backend {
         }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
         let placed = crate::path::table(&self.app.lake, &c.table).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
-        crate::writer::may(None, &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
+        crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
         // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
         // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
         // log as they come, as before (as DDL does, ADR-067 §7), and a notice says it ran at once. READ ONLY and a failed
@@ -1100,7 +1100,7 @@ impl Backend {
                 };
                 let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
             }
-            let writer = copy_writer(&self.app, None, &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
+            let writer = copy_writer(&self.app, self.who(), &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
             let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
             return Ok((Copy { table: placed, ..c }, n, None));
         }
@@ -1123,7 +1123,7 @@ impl Backend {
         }
         // (the caller's rights first, as every row door asks them (`writer::may`), and again for each chunk (`load`): a
         // keyed table's rows replace their keys', UPDATE too; a `_deleted` column named may delete them: S11)
-        let writer = copy_writer(&self.app, None, &table, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
+        let writer = copy_writer(&self.app, self.who(), &table, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
         let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
         Ok((Copy { table, ..c }, n, kept))
     }
@@ -1153,7 +1153,7 @@ impl Backend {
         // Each chunk is written by the caller as it is now: signed in again once who may do what changed (`signed`: one
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
-        let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, Some(who), &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
+        let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
         let rules = writer.rules().clone();
         let table = rules.schema.clone(); // (SQL's names: ADR-022)
         let given: Vec<String> = if p.copy.columns.is_empty() { rules.order.iter().filter(|c| *c != "_deleted").cloned().collect() } else { p.copy.columns.clone() }; // (as `SELECT *` shows it)
@@ -1902,7 +1902,7 @@ async fn stop_copy_at(me: std::sync::Weak<Backend>, left: std::time::Duration) {
 
 /// A COPY FROM's writer: a table this session's transaction made (`txn::made_in`) as the transaction has it, which nobody
 /// else's sees yet; another as the lake has it.
-async fn copy_writer(app: &crate::app::App, who: Option<crate::auth::Principal>, table: &str, deletes: bool) -> Result<crate::writer::Writer, crate::writer::Refused> {
+async fn copy_writer(app: &crate::app::App, who: crate::auth::Principal, table: &str, deletes: bool) -> Result<crate::writer::Writer, crate::writer::Refused> {
     let ask = crate::writer::Ask::Load { deletes };
     match crate::txn::made_in(&app.lake, table) {
         Some(meta) => {

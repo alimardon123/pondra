@@ -2701,7 +2701,7 @@ async fn shape_new(writer: &crate::writer::Writer, new: &mut Vec<RecordBatch>) -
 fn statement_writer(app: &crate::app::App, by: &crate::auth::Principal, name: &str, stored: &Arc<TableMeta>, stmt: &Stmt, inserts: bool) -> Result<crate::writer::Writer> {
     let how = if inserts { crate::rules::How::Load } else { crate::rules::How::Change };
     let ask = crate::writer::Ask::Sql(crate::rights::asks(stmt).1);
-    Ok(crate::writer::Writer::with(app, Some(by.clone()), name, stored.clone(), stored.rules()?, how, ask)?)
+    Ok(crate::writer::Writer::with(app, by.clone(), name, stored.clone(), stored.rules()?, how, ask)?)
 }
 
 /// The answer of a write: the rows it replaced and added, as SQL's counts say them.
@@ -3298,11 +3298,13 @@ impl Visitor for Locking {
 
 /// A locking read in a transaction (ADR-067 §3): a single table's `SELECT … FOR UPDATE` (or `FOR SHARE`, the same locks
 /// here) locks the rows it returns. It runs with their keys appended to its columns, so `ORDER BY 1` means what it says.
-/// Outside a transaction, and for any other statement, None: a plain read.
-pub async fn locked_read(app: &crate::app::App, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Vec<RecordBatch>>> {
+/// Outside a transaction, and for any other statement, None: a plain read. `who` asks it: its scope reads the rows, and
+/// it may lock them (`lock_select`).
+pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines::Who) -> Result<Option<Vec<RecordBatch>>> {
     if !LOCKING.is_match(sql) {
         return Ok(None);
     }
+    let scope = &who.scope;
     // (the door's own text: macros expanded, the path written in, Postgres's weaker locks as `FOR UPDATE`)
     let expanded = crate::routines::expand(&app.lake, sql, scope).await?;
     let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, &expanded) else { return Ok(None) }; // (the door reports the error)
@@ -3310,7 +3312,7 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, scope: &crate::rights
         // (SKIP LOCKED: refused here, and outside a transaction at the front, `dialect_stmts::skip_locked`)
         if let Some((q, lock)) = lock_clause(stmt)? {
             let Some(open) = with_txn(|t| (t.level, t.read_only, t.snapshot)) else { return Ok(None) }; // (outside one, a locking read is a plain read)
-            return Ok(Some(lock_select(app, open, q, lock, scope).await?));
+            return Ok(Some(lock_select(app, open, q, lock, who).await?));
         }
     }
     Ok(None)
@@ -3340,7 +3342,8 @@ fn lock_clause(stmt: &Statement) -> Result<Option<(&Query, &LockClause)>> {
 
 /// One locking read in the transaction (`locked_read`): its rows are locked (waited for as `lock_timeout` says; at once with
 /// NOWAIT) and returned as they are under the locks. The answer's rows are the last run's, without the key columns.
-async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool, u64), q: &Query, lock: &LockClause, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool, u64), q: &Query, lock: &LockClause, who: &crate::routines::Who) -> Result<Vec<RecordBatch>> {
+    let scope = &who.scope;
     let lake = &app.lake;
     if ro {
         let word = if matches!(lock.lock_type, LockType::Share) { "SELECT FOR SHARE" } else { "SELECT FOR UPDATE" };
@@ -3373,7 +3376,7 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
         return Err(crate::codes::coded("0A000", format!("{name} is a merge table: its rows add up as they're read, so there is no row to lock")));
     }
     ensure!(meta.ids, "{name} holds rows from before row ids (made before Pondra 0.19): copy it once and change the copy");
-    crate::rights::may_here(crate::rights::Action::Lock, crate::rights::Object::Table(&name))?; // (the right to UPDATE it: Postgres asks that of FOR UPDATE)
+    crate::rights::may(&who.asker(), crate::rights::Action::Lock, crate::rights::Object::Table(&name))?; // (the right to UPDATE it: Postgres asks that of FOR UPDATE)
     let append = meta.key.is_empty();
     let cols = if append { vec![crate::text::ROW_ID.to_string()] } else { meta.key.clone() };
     let (n, table_name) = (cols.len(), name.as_str());
