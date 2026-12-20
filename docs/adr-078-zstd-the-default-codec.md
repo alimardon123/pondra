@@ -32,17 +32,11 @@ Checked on 2026-12-19 (TPC-H SF1, main eafc32a89, release, 4 cores):
    is needed; Trino and Athena read a table's old LZ4 files only once they are rewritten.
 4. **Not a codec per column.** No codec on the columns ZSTD saves less than 10% of, ZSTD on the rest, ran 0.997 of
    all-ZSTD's time on TPC-H SF1 with the hot tier off (noise), with files 0.3% bigger: not worth a second write path.
-5. **The page keeps a Snappy chunk as it is** (added 2026-12-20: `keep_parquet::kept_as_is`, on a machine with one loop).
-   In wasm, recompressing is most of a load, and it holds the page's only loop. The page loaded TPC-H SF1's Snappy
-   files in 8.2-9.6 s in ZSTD and in 4.8-5.4 s copied as they are (DuckDB-WASM: 5.0-6.7 s). The 22 queries took the
-   same time either way (3.4-4.4 s, three runs of each, within one machine's noise), and the page held about 15% more
-   memory after the load. Every engine reads Snappy, and only the page reads its files. A node still recompresses: its
-   compressor is cheap, and its files go to buckets.
 
 ## Consequences
 
-- Files are a quarter smaller in buckets and on SSD caches, and every engine of the lake format reads them. A page's
-  own writes are ZSTD too; a file it loads keeps its Snappy pages (5).
+- Files are a quarter smaller in buckets, on SSD caches and in a page's storage, and every engine of the lake format
+  reads them.
 - A scan that decodes every file from local disk (a first read, a table bigger than memory with the hot tier off)
   costs about 16% more CPU. A later step could let the SSD cache keep decoded copies of the files it fetches.
 - The hot tier's guess of a decoded file's size is four times its bytes, ZSTD's ratio (three times for LZ4).

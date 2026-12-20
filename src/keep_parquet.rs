@@ -139,7 +139,7 @@ fn as_is(c: &ColumnChunkMetaData, to: Compression) -> bool { kept_as_is(c.compre
 /// Whether a chunk in `codec` is copied as it is: it is in `to` already (ZSTD at any level), or, on a `page` (its one
 /// loop), it is Snappy, which every engine reads. There recompressing is most of a load, and it holds the page's only loop:
 /// TPC-H SF1's Snappy files loaded in 4.8-5.4 s kept as they are and 8.2-9.6 s recompressed in ZSTD, the queries the same
-/// either way, the page holding about 15% more memory after the load kept as they are (12-20, ADR-078). A node's compressor
+/// either way, the page holding about 15% more memory after the load kept as they are (12-20, ADR-081). A node's compressor
 /// is cheap (its kept loads came out faster in ZSTD than in LZ4), and its files go to buckets, which read fewer bytes
 /// faster: it recompresses them.
 fn kept_as_is(codec: Compression, to: Compression, page: bool) -> bool {
