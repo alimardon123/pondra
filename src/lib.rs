@@ -38,6 +38,7 @@ pub mod in_task;
 pub mod request_body;
 pub use pondra_base::text;
 pub use pondra_base::hashes;
+use pondra_base::hll_registers;
 use pondra_base::words;
 use pondra_base::ledger;
 pub use pondra_base::reaches;
