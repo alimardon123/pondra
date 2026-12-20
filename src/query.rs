@@ -1046,8 +1046,9 @@ async fn view_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<Tab
 
 /// The materialized views' parts a query reads (`"parts:<view>"`, `finish::PARTS`), by name: sorted, each once.
 fn parts_names(sql: &str) -> Vec<String> {
-    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""(parts:[^"]+)""#).expect("a regex"));
-    let mut out: Vec<String> = NAMES.captures_iter(sql).map(|c| c[1].to_string()).collect();
+    // (a quote inside the name is printed doubled, `"parts:a""b"`: the name is `parts:a"b`, as the SQL's identifier reads)
+    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""(parts:(?:[^"]|"")+)""#).expect("a regex"));
+    let mut out: Vec<String> = NAMES.captures_iter(sql).map(|c| c[1].replace("\"\"", "\"")).collect();
     out.sort();
     out.dedup();
     out
@@ -3249,6 +3250,13 @@ pub async fn deleted_rows(lake: &Lake, seg: &Segment, table: &str) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
+
+    /// The views' parts a query reads, by name as its identifiers read them: a quote inside one is printed doubled.
+    #[test]
+    fn parts_names_read_a_quote_inside_a_name() {
+        let sql = r#"SELECT * FROM "parts:a""b" AS x JOIN "parts:s.v" ON true JOIN "parts:a""b" ON true, "c""d""#;
+        assert_eq!(super::parts_names(sql), ["parts:a\"b", "parts:s.v"]);
+    }
 
     /// A kept tail's rows of segments (`after`, `u`] (`Tail::between`, what a weighing spans, J8 P9): `after` inside the tail
     /// skips the rows of the segments up to it, a segment with no rows of the table counts none, and past the tail's last

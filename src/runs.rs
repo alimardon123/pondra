@@ -983,7 +983,7 @@ pub async fn execute(app: &App, name: String, args: Vec<(String, String)>, who: 
     crate::rights::may_run(who.role, &asked(HashMap::new()))?; // (before its values: a caller who may not run it runs none of their queries)
     let mut params = HashMap::new();
     if !args.is_empty() {
-        let select = args.iter().map(|(k, v)| format!("({v}) AS \"{k}\"")).collect::<Vec<_>>().join(", ");
+        let select = args.iter().map(|(k, v)| format!("({v}) AS {}", crate::text::quoted(k))).collect::<Vec<_>>().join(", ");
         let rows = Box::pin(app.query(&format!("SELECT {select}"), Some("0"), &who.scope)).await?;
         let row = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
         params = crate::routines::values_of(&row)?;
