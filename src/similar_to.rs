@@ -161,7 +161,7 @@ pub(crate) fn similar_regex(pattern: &str, escape: Option<char>) -> Result<Strin
         out.push(')');
     }
     out.push_str(")$");
-    Ok(out)
+    Ok(crate::pg_regex::escapes(&out).unwrap_or(out))
 }
 
 #[cfg(test)]
@@ -230,6 +230,7 @@ mod tests {
             ("a\u{8}", "a\\b", BS, true),
             ("a.b", "a.b", None, true),
             ("a", "a|", BS, true),
+            ("hello world", "%\\mworld", BS, true),
         ];
         for (s, p, e, want) in cases {
             let re = regex::Regex::new(&similar_regex(p, *e).unwrap()).unwrap();

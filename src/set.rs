@@ -32,17 +32,77 @@ pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: 
 /// Is this one of the statements kept here? (`USE`, too: the session's search path, `path.rs`.)
 pub fn is(sql: &str) -> bool {
     let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_uppercase();
-    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "USE")
+    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
 }
 
-/// What Postgres's tools send that has nothing to do here (dbt and BI tools send it): `ANALYZE [t]`, since statistics
-/// are kept with every write. (`REFRESH MATERIALIZED VIEW v` is the leader's: `rerun::refresh`.)
+/// What Postgres's tools send that has nothing to do here (dbt and BI tools send it, and `pgbench -i` its `v` step): `ANALYZE
+/// [t]`, since statistics are kept with every write; `VACUUM` in Postgres's forms (`vacuum`), since each table's upkeep
+/// (compaction, tiering) runs on its own, which a notice says, with CHECKPOINT to do it now for the whole lake. As in
+/// Postgres, VACUUM refuses a transaction block (25001). (`REFRESH MATERIALIZED VIEW v` is the leader's: `rerun::refresh`.)
 fn current(sql: &str) -> Result<Option<Done>> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
     let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
-    Ok((word(&mut p, "analyze") || word(&mut p, "analyse")).then(|| Done::Said(Kind::new("ANALYZE"))))
+    if word(&mut p, "analyze") || word(&mut p, "analyse") {
+        return Ok(Some(Done::Said(Kind::new("ANALYZE"))));
+    }
+    if !word(&mut p, "vacuum") {
+        return Ok(None);
+    }
+    vacuum(&mut p)?;
+    if crate::txn::open() {
+        return Err(crate::codes::coded("25001", "VACUUM cannot run inside a transaction block"));
+    }
+    crate::routines::heard(crate::answer::Notice::notice(VACUUMED));
+    Ok(Some(Done::Said(Kind::new("VACUUM"))))
+}
+
+/// What a VACUUM says it did (`current`).
+const VACUUMED: &str = "VACUUM: nothing to do here, as each table's upkeep (compaction, tiering) runs on its own; CHECKPOINT writes every table's log into Parquet now";
+
+/// Postgres 16's options of `VACUUM (option [value], …)`.
+const VACUUM_OPTIONS: [&str; 14] = ["full", "freeze", "verbose", "analyze", "disable_page_skipping", "skip_locked", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats", "only_database_stats", "buffer_usage_limit"];
+
+/// The rest of a VACUUM after its first word, in either of Postgres's forms: `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE]
+/// [t [(c, …)], …]` and `VACUUM (option [value], …) [t [(c, …)], …]`. An option Postgres doesn't know is refused, as
+/// Postgres refuses it (42601); the tables aren't looked up, as ANALYZE's aren't.
+fn vacuum(p: &mut Parser) -> Result<()> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let end = |p: &Parser| matches!(p.peek_token().token, Token::SemiColon | Token::EOF);
+    if p.consume_token(&Token::LParen) {
+        loop {
+            let option = p.parse_identifier()?.value.to_lowercase();
+            if !VACUUM_OPTIONS.contains(&option.as_str()) {
+                return Err(crate::codes::coded("42601", format!("unrecognized \"vacuum\" option \"{option}\"")));
+            }
+            while !matches!(p.peek_token().token, Token::Comma | Token::RParen | Token::EOF) {
+                p.next_token(); // (its value: ON, 0, 'auto', 256 kB)
+            }
+            if !p.consume_token(&Token::Comma) {
+                break;
+            }
+        }
+        p.expect_token(&Token::RParen)?;
+    } else {
+        for w in ["full", "freeze", "verbose"] {
+            crate::routines::word(p, w);
+        }
+        let _ = crate::routines::word(p, "analyze") || crate::routines::word(p, "analyse");
+    }
+    if !end(p) {
+        p.parse_comma_separated(|p| {
+            p.parse_object_name(false)?;
+            if p.consume_token(&Token::LParen) {
+                p.parse_comma_separated(|p| p.parse_identifier())?;
+                p.expect_token(&Token::RParen)?;
+            }
+            Ok(())
+        })?;
+    }
+    let _ = p.consume_token(&Token::SemiColon);
+    p.expect_token(&Token::EOF)?;
+    Ok(())
 }
 
 /// What a statement kept here comes to.
@@ -261,6 +321,26 @@ fn name(n: &str) -> String {
         Some(s) => s.kept_as.map_or_else(|| s.name(), str::to_string),
         None => n,
     }
+}
+
+/// `name(n)` without a String made, for a name written as the code asks it (ASCII, lowercase): a session setting's
+/// names and the name it is kept by, found once from the registry. Any other name is `name`'s. (A fast hash: the names
+/// are the registry's, and a statement asks it some five times.)
+fn key(n: &str) -> std::borrow::Cow<'_, str> {
+    static KEPT: std::sync::LazyLock<datafusion::common::HashMap<String, String>> = std::sync::LazyLock::new(|| {
+        crate::settings::all()
+            .iter()
+            .filter(|s| s.scope == Scope::Session && matches!(s.who, Who::Node | Who::Session))
+            .flat_map(|s| {
+                let kept = s.kept_as.map_or_else(|| s.name(), str::to_string);
+                std::iter::once(s.name()).chain(s.also.iter().map(|a| a.to_ascii_lowercase())).map(move |n| (n, kept.clone()))
+            })
+            .collect()
+    });
+    if !n.is_ascii() || n.bytes().any(|b| b.is_ascii_uppercase()) {
+        return std::borrow::Cow::Owned(name(n));
+    }
+    KEPT.get(n).map_or(std::borrow::Cow::Borrowed(n), |k| std::borrow::Cow::Borrowed(k.as_str()))
 }
 
 /// A value as `SET` takes it: a string's text, a number, a word.
@@ -820,7 +900,7 @@ pub fn shown(n: &str) -> Option<String> {
 
 /// A setting session `s` of `at` set (`shown`), read where it isn't the current session (a statement's end: `txn::Busy`).
 pub fn shown_by(at: &crate::temp::Sessions, s: &str, n: &str) -> Option<String> {
-    at.peek(s, |x| x.settings.get(&name(n)).cloned()).filter(|v| !v.eq_ignore_ascii_case("default")) // (a peek: reading a setting makes no session)
+    at.peek(s, |x| x.settings.get(&*key(n)).cloned()).filter(|v| !v.eq_ignore_ascii_case("default")) // (a peek: reading a setting makes no session)
 }
 
 /// `EXECUTE`'s arguments put where `$1`, `$2`, … are.
@@ -855,6 +935,22 @@ impl VisitorMut for Arguments {
 mod tests {
     use super::*;
 
+    /// `key` answers what `name` does for every name a session setting is read by: its own, its `also` names, lower and
+    /// upper case, so the lookup made without a String is the one `name` makes.
+    #[test]
+    fn key_answers_what_name_does() {
+        for s in crate::settings::all() {
+            let mut names = vec![s.name()];
+            names.extend(s.also.iter().map(|a| a.to_ascii_lowercase()));
+            for n in names.clone() {
+                names.push(n.to_ascii_uppercase());
+            }
+            for n in &names {
+                assert_eq!(&*key(n), name(n).as_str(), "{n}");
+            }
+        }
+    }
+
     /// `measure_checks` (semantic S3-7): NOTICE where neither the session nor the role says, else the strictest of the two,
     /// so an agent's ERROR can't be set off by a session.
     #[test]
@@ -867,6 +963,28 @@ mod tests {
         let agent = Limits { to_branch: Some(true), ..Default::default() };
         assert_eq!(measure_checks(Some(&agent)), Checks::Error, "an agent's errors by default");
         assert_eq!(measure_checks(Some(&Limits { to_branch: Some(true), measure_checks: Some(Checks::Off), ..Default::default() })), Checks::Off, "an agent's role that says no to the default");
+    }
+
+    /// VACUUM in Postgres's two forms (`pgbench -i`'s `vacuum analyze pgbench_branches` among them) is taken as ANALYZE is,
+    /// with the notice that says the tables' upkeep does it; an option Postgres doesn't know, or a form it doesn't read,
+    /// is refused, 42601 as Postgres's.
+    #[test]
+    fn vacuum_is_taken_in_postgres_forms_and_its_mistakes_refused() {
+        let tag = |sql: &str| match current(sql) {
+            Ok(Some(Done::Said(k))) => k.words().to_string(),
+            Ok(_) => "none".into(),
+            Err(e) => format!("{}: {}", crate::codes::of(&e), crate::codes::words(&e)),
+        };
+        for sql in ["VACUUM", "vacuum analyze pgbench_branches", "VACUUM FULL t;", "VACUUM FULL FREEZE VERBOSE ANALYZE s.t (a, b), u",
+                    "VACUUM (ANALYZE, VERBOSE false, INDEX_CLEANUP auto, BUFFER_USAGE_LIMIT '256kB', PARALLEL 2) t", "vacuum (full) \"T\"(\"c\")"] {
+            assert!(is(sql), "{sql}");
+            assert_eq!(tag(sql), "VACUUM", "{sql}");
+        }
+        assert_eq!(tag("ANALYZE t"), "ANALYZE");
+        assert_eq!(tag("VACUUM (nosuch) t"), "42601: unrecognized \"vacuum\" option \"nosuch\"");
+        for sql in ["VACUUM t u", "VACUUM ANALYZE FULL t", "VACUUM (FULL t", "VACUUM t (", "VACUUM t, "] {
+            assert!(tag(sql).starts_with("42601"), "{sql}: {}", tag(sql));
+        }
     }
 
     /// A session takes no other role or user by the setting's name either, as SET ROLE and SET SESSION AUTHORIZATION refuse

@@ -2975,8 +2975,15 @@ mod tests {
         let mut gone = lake.send("data/t/gone.parquet").await?;
         gone.write(vec![7; 20 << 20]).await?;
         drop(gone);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let left: Vec<_> = std::fs::read_dir(dir.join("data/t"))?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<_>>()?;
+        // (its parts are taken away by a task of their own: waited for, up to a loaded runner's 10 s, not a fixed sleep)
+        let ends = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let left = loop {
+            let left: Vec<_> = std::fs::read_dir(dir.join("data/t"))?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<_>>()?;
+            if left.len() == 1 || std::time::Instant::now() > ends {
+                break left;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
         assert_eq!(left.len(), 1, "an upload dropped before its end leaves nothing, its parts neither: {left:?}");
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;

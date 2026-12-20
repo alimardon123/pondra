@@ -21569,14 +21569,14 @@ def begin():
         all(t9[dd]["altered"] == want9["altered"] for dd in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
-    # made again as a keyed table). Its default steps add a VACUUM ANALYZE of each table (`v`, which waits for VACUUM, step
-    # 11): `-I dtgp` here.
+    # made again as a keyed table), with its default steps: a VACUUM ANALYZE of each table (`v`) between them, which a
+    # notice answers (the tables' upkeep runs on its own).
     if shutil.which("pgbench"):
-        r = subprocess.run(["pgbench", "-i", "-I", "dtgp", "-s", "1", "-h", "127.0.0.1", "-p", str(pga), "-U", "u", "lake"], capture_output=True, text=True, timeout=600)
+        r = subprocess.run(["pgbench", "-i", "-s", "1", "-h", "127.0.0.1", "-p", str(pga), "-U", "u", "lake"], capture_output=True, text=True, timeout=600)
         made = r.returncode == 0 and [q(f"SELECT count(*) AS n FROM pgbench_{t}")[0]["n"] for t in ("branches", "tellers", "accounts", "history")]
         keyed = r.returncode == 0 and [http(A.port, f"INSERT INTO pgbench_{t} ({c}) VALUES (1)")[1] for t, c in (("branches", "bid"), ("tellers", "tid"), ("accounts", "aid"))]
         info["pgbench -i"] = {"code": r.returncode, "out": r.stdout[-400:], "err": r.stderr[-800:], "rows": made, "keyed": keyed}
-        checks["pgbench -i -I dtgp (BEGIN, TRUNCATE of four tables, COPY … FROM STDIN WITH (FREEZE on), COMMIT, ADD PRIMARY KEY of three): 1 branch, 10 tellers, 100,000 accounts, each key once (a held key's INSERT 23505)"] = \
+        checks["pgbench -i, its default steps (BEGIN, TRUNCATE of four tables, COPY … FROM STDIN WITH (FREEZE on), COMMIT, VACUUM ANALYZE of each, ADD PRIMARY KEY of three): 1 branch, 10 tellers, 100,000 accounts, each key once (a held key's INSERT 23505)"] = \
             made == [1, 10, 100000, 0] and keyed == ["23505"] * 3
     else:
         info["pgbench -i"] = "not installed: not run"
@@ -31101,6 +31101,58 @@ def rollups():
             info["by_day over the new t"] = view()
             checks["a new t made after the old one's DROP (by_day's UNDROP tried too): every query answers alike, from t itself"] = \
                 alike("a new t", rolled=False)
+        # S2-3: a view whose answers finish as they are read (an average: its own state; a distinct count: its sketch,
+        # `hll_accumulate`, 500 names a region, past its exact 256) is read from the parts its table keeps, "parts:seen".
+        # Region none's qty and price are all NULL: their averages and sum NULL, count(qty) 0. A FILTER the view doesn't keep,
+        # and a transaction left open, read u itself.
+        for s in ["CREATE TABLE u (id BIGINT, region VARCHAR, qty BIGINT, who VARCHAR, price DECIMAL(10, 2))",
+                  "INSERT INTO u VALUES " + ", ".join(f"({i}, '{REGIONS[i % 4]}', {1 + i % 7}, 'c{i % 2000}', {(i % 13) + 0.25:.2f})" for i in range(2400)),
+                  "INSERT INTO u VALUES (5000, 'none', NULL, 'z1', NULL), (5001, 'none', NULL, NULL, NULL)",
+                  "CREATE MATERIALIZED VIEW seen AS SELECT region, avg(qty) AS a, avg(price) AS ap, sum(qty) AS s, count(qty) AS c, "
+                  "approx_distinct(who) AS d, count(*) AS n FROM u GROUP BY region"]:
+            on.execute(s)
+        SPLIT = {
+            "averages by region": "SELECT region, avg(qty) AS a, avg(price) AS ap, sum(qty) AS s, count(qty) AS c, count(*) AS n FROM u GROUP BY region ORDER BY region",
+            "whole": "SELECT avg(qty), avg(price), sum(qty), count(qty), approx_distinct(who) FROM u",
+            "distinct counts by region": "SELECT region, approx_distinct(who) AS d FROM u GROUP BY region ORDER BY region",
+            "sketches": "SELECT region, hll_accumulate(who) AS s FROM u GROUP BY region ORDER BY region",
+            "grouped by position": "SELECT region, approx_distinct(who) AS d, avg(price) AS ap FROM u GROUP BY 1 ORDER BY 1",  # (as BI tools send it)
+        }
+        FILTERED = "SELECT region, avg(qty) FILTER (WHERE id > 5) AS a FROM u GROUP BY region ORDER BY region"
+
+        def split_alike(after):
+            """Every SPLIT query answers alike in both sessions (rows, names, types), the on session's EXPLAIN of each naming
+            seen (waiting for the rows to reach its files); FILTERED answers alike and names none. A difference is kept in info."""
+            until(lambda: all("seen" in explained(on, q) for q in SPLIT.values()), True, 60)
+            same = True
+            for name, q in [*SPLIT.items(), ("a FILTER", FILTERED)]:
+                a, b, plan = answer(on, q), answer(off, q), explained(on, q)
+                if a != b or a[0] == "error" or ("seen" in plan) != (q != FILTERED):
+                    info["differ"][f"split {after}: {name}"] = {"on": a, "off": b, "explain": plan[:300]}
+                    same = False
+            return same
+
+        checks["S2-3: a view keeping an average and a distinct count is read from its parts (a group all NULL; a FILTER reads u): every query answers alike"] = \
+            split_alike("built")
+        for what, statements in [
+            ("an INSERT (more NULLs in none, new names)", ["INSERT INTO u VALUES (5002, 'none', NULL, 'z2', NULL), (5003, 'east', 9, 'new1', 2.50), (5004, 'west', NULL, 'new2', 1.25)"]),
+            ("an UPDATE that moves rows and one that sets qty NULL", ["UPDATE u SET region = 'west' WHERE id % 11 = 0", "UPDATE u SET qty = NULL, price = price + 1 WHERE id % 13 = 0"]),
+            ("a DELETE", ["DELETE FROM u WHERE id % 17 = 0 OR id = 5000"]),
+        ]:
+            for s in statements:
+                on.execute(s)
+            checks[f"S2-3: after {what}: every query over seen answers alike"] = split_alike(what)
+        txs = connect(False)
+        txs.execute("BEGIN")
+        txs.execute("INSERT INTO u VALUES (5005, 'north', 4, 'tx', 3.00)")
+        # (each whole plan is read, as its TableScan, last, names the table; info keeps its start)
+        in_txn = {name: (answer(txs, q), explained(txs, q)) for name, q in SPLIT.items()}
+        info["split in a transaction"] = {name: (a, plan[:300]) for name, (a, plan) in in_txn.items()}
+        checks["S2-3: in a transaction still open, no query reads seen's parts, and each sees its own INSERT"] = \
+            all("seen" not in plan and a[0] != "error" for a, plan in in_txn.values()) \
+            and in_txn["averages by region"][0] != answer(off, SPLIT["averages by region"])
+        txs.execute("ROLLBACK")
+        txs.close()
         # S2-2: a view that joins. orders has rows that match no customer (a NULL region group). A view of a LEFT JOIN and one of
         # an INNER JOIN; a query over the same join reads its view, and answers as with `SET rollups = off`.
         REGION_OF = lambda i: REGIONS[i % 4]
@@ -31187,7 +31239,7 @@ def rollups():
         on, off = connect(False, "boss", "boss-password-1"), connect(True, "boss", "boss-password-1")
         on.execute("CREATE USER ann PASSWORD 'ann-password-1'")
         for s in ["GRANT SELECT ON orders TO ann", "GRANT SELECT ON customers TO ann WHERE tier = 'gold'", "GRANT SELECT ON by_region TO ann",
-                  "GRANT SELECT ON gold_by_day TO ann"]:
+                  "GRANT SELECT ON gold_by_day TO ann", "GRANT SELECT ON u TO ann", "GRANT SELECT ON seen TO ann"]:
             on.execute(s)
         try:
             ann = psycopg.connect(host="127.0.0.1", port=pg_port, user="ann", password="ann-password-1", dbname="pondra", connect_timeout=10, autocommit=True)
@@ -31196,6 +31248,12 @@ def rollups():
             info["ann"] = str(e)[:300]
         checks["an asker whose grant on customers is a row filter names no view, and answers its own rows"] = ann is not None and \
             all(view not in explained(ann, q) for view, q in JOINED.values()) and answer(ann, JOINED["left by region"][1])[0] != "error"
+        # (S2-3: ann is granted u and seen, so reads by her grants, not as one who reads every table: a split view's parts are
+        # read only by such an asker, as "parts:seen" itself is, so ann's queries read u, never a 42501)
+        for_ann = {name: (answer(ann, q), explained(ann, q)) for name, q in SPLIT.items()} if ann is not None else {}
+        info["split for ann"] = {name: (a, plan[:300]) for name, (a, plan) in for_ann.items()}
+        checks["S2-3: an asker granted u and seen (not a superuser) reads u itself, never seen's parts, and answers as rollups off"] = \
+            ann is not None and all("seen" not in plan and a == answer(off, SPLIT[name]) for name, (a, plan) in for_ann.items())
         if ann is not None:
             ann.close()
         checks["...and the same queries from a signed-in superuser read their views and answer alike: rows, names and types"] = joined_alike("after the asker")
@@ -31205,7 +31263,7 @@ def rollups():
         info["exceptions"].append(f"{type(e).__name__}: {e}"[:500])
     finally:
         node.stop()
-    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 39
+    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 45
     print(json.dumps({"rollups": checks, "ok": ok, "info": info}, indent=1, default=str))
     return ok
 
@@ -41350,7 +41408,7 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
         "compacting": 34, "behind": 31, "copies": 31, "finals": 31, "users": 29, "pace": 26, "found": 24, "writes": 24,
         "begin": 22, "flows": 21, "tails": 21, "fence": 20, "load": 20, "objects": 20, "history": 18, "live": 17,
         "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 12,
-        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 30, "publishing": 12, "columns": 11, "followers": 11,
+        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 40, "publishing": 12, "columns": 11, "followers": 11,
         "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 9, "outside": 9,
         "temps": 9, "bykey": 8, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 7, "sequences": 7,
         "sso_flow": 7, "sso_pg": 7, "windows": 7, "dialects": 6, "find": 6, "recursive": 6, "unique_doors": 6,

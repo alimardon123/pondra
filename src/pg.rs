@@ -737,7 +737,8 @@ impl Backend {
             None if schema.fields().is_empty() && status.kind.is_none() => Box::pin(self.planned_columns(sql, values, user)).await?, // (rare, and planning's future is big: boxed)
             None => schema,
         };
-        let schema = crate::pg_types::typed(&schema, &self.shape_of(sql).await);
+        let shape = self.shape_of(sql).await;
+        let schema = crate::pg_types::typed(&schema, &shape);
         let mut answer = rows(&schema, batches, format)?;
         if let Some(prefix) = rows_tag(status.kind.as_ref()) {
             answer.command_tag = prefix;
@@ -754,8 +755,9 @@ impl Backend {
     /// The Postgres types of `sql`'s rows as the client wrote it (its uuids, enums and names, which the plan's Arrow types
     /// lose): an EXECUTE's by the statement it runs (M3), its `$name`s bound and its names placed as the run reads them; a key
     /// lookup's by its point plan, which `point_first` worked out already (`serve::point` keeps it by text: no parse on
-    /// pgbench -S), else by tracing the statement (`pg_types::columns`). Nothing known: the plan's types.
-    async fn shape_of(&self, sql: &str) -> crate::pg_types::Shape {
+    /// pgbench -S; not where a temporary table may stand for the lake's, as its run asks), else by tracing the statement,
+    /// kept by its text (`pg_types::columns_kept`: a statement sent again parses nothing here). Nothing known: the plan's types.
+    async fn shape_of(&self, sql: &str) -> Arc<crate::pg_types::Shape> {
         let executed = crate::set::executed(sql);
         let Ok(bound) = crate::vars::bound(executed.as_deref().unwrap_or(sql)) else { return Default::default() };
         let written = match crate::path::current(&self.app.lake) {
@@ -766,10 +768,12 @@ impl Backend {
             None => bound,
         };
         let scope = self.who().scope;
-        if let Ok(Some(p)) = crate::serve::point(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
-            return p.types().into();
+        if !crate::temp::mentioned(&written) {
+            if let Ok(Some(p)) = crate::serve::point(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
+                return Arc::new(p.types().into());
+            }
         }
-        crate::pg_types::columns(&self.app.lake, &written, &scope).await
+        crate::pg_types::columns_kept(&self.app.lake, &written, &scope).await
     }
 
     /// The columns of a query that answered no rows and no schema, planned and not run, as the run read it (the door's text,
@@ -816,7 +820,7 @@ impl Backend {
             Err(answer) => {
                 // (its columns as the client wrote the statement, read in the statement's session and sign-in: `shape_of`)
                 let shape = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.who(), self.shape_of(sql))).await;
-                let (rows, ended) = self.streamed(answer, shape, format);
+                let (rows, ended) = self.streamed(answer, &shape, format);
                 *self.ended.lock().unwrap() = Some(ended);
                 Ok(Response::Query(rows))
             }
@@ -830,8 +834,8 @@ impl Backend {
     /// An answer handed to `told` as its plan makes it: its rows as DataRows, encoded a batch at a time as the client takes
     /// them, typed by the statement's columns (`shape_of`). One whose statement fails after its rows ends with that
     /// error, an ErrorResponse after them, never as if whole; a suspended portal holds it between Executes.
-    fn streamed(&self, answer: crate::answer::Answer, shape: crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
-        let schema = crate::pg_types::typed(&answer.schema, &shape);
+    fn streamed(&self, answer: crate::answer::Answer, shape: &crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
+        let schema = crate::pg_types::typed(&answer.schema, shape);
         let (info, types) = fields(&schema, &|i| format.format_for(i));
         let (each, marked, failed) = (info.clone(), schema.fields().clone(), self.err());
         let ended = crate::answer::Ended::default();
@@ -973,7 +977,7 @@ impl Backend {
         let sql = match &c.query {
             Some(q) => q.clone(),
             None if c.columns.is_empty() => format!("SELECT * FROM {}", c.table),
-            None => format!("SELECT {} FROM {}", c.columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", "), c.table),
+            None => format!("SELECT {} FROM {}", c.columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", "), c.table),
         };
         let scope = self.who().scope;
         let (batches, ran) = self.copied(&sql, &scope).await.map_err(self.err())?; // (its rows are the answer)
@@ -1810,7 +1814,7 @@ impl Copy {
         }
         let mut c = Copy { table: String::new(), columns: vec![], query: None, to, format: "text".into(), header: false, delimiter: None, null: None };
         match source {
-            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.into_iter().map(|i| i.value).collect()),
+            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.iter().map(crate::text::ident).collect()), // (`A` is a, `"A"` is A, as Postgres folds them)
             CopySource::Query(q) => c.query = Some(crate::text::print(&*q)), // (as written, its values' quotes too: `text::print`)
         }
         for o in options {
@@ -2759,7 +2763,7 @@ impl Backend {
                 }
             }
         };
-        let marks = crate::pg_types::columns(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written, as `run` has them)
+        let marks = crate::pg_types::columns_kept(&self.app.lake, &written, &self.who().scope).await; // (its uuids, from the statement as written, as `run` has them)
         let schema = crate::pg_types::typed(&schema, &marks);
         Ok((described(&schema, format), Columns::Kept { schema, given: false }))
     }
@@ -3046,6 +3050,13 @@ mod tests {
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER 1)"), Some(("t".into(), "csv".into(), true)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER off, FREEZE 0)"), Some(("t".into(), "csv".into(), false)));
         assert!(matches!(Copy::of("COPY t FROM STDIN WITH (FREEZE maybe)"), Some(Err(_))), "not a boolean: refused as before");
+    }
+
+    /// A COPY's column list folds an unquoted name to lower case and keeps a quoted one as written, as Postgres does.
+    #[test]
+    fn a_copys_columns_fold_as_postgres_names() {
+        let columns = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| c.columns);
+        assert_eq!(columns("COPY t (Id, NAME, \"Mixed\") FROM STDIN"), Some(vec!["id".into(), "name".into(), "Mixed".into()]));
     }
 
     /// A dictionary is typed as its values, as Arrow's answer sends it (`pg_type`): a Hive partition's column is TEXT, and a

@@ -122,6 +122,65 @@ pub async fn columns(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Sh
     Shape { types, names }
 }
 
+/// `columns`, kept by the statement's text and its asker while the catalog stays at the version it was traced at, as
+/// `serve::point` keeps a point plan: a query the door is sent again (a dashboard's, a pool's, one the results cache
+/// answers) is neither parsed nor traced again. The door's columns are the statement's only parse on a remembered answer.
+/// Traced each time where the session holds temporary tables or views, which may stand for the lake's (a stored view's
+/// names too: `temp::columns_of`), and on a node whose catalog has no version (a follower between seeds).
+pub async fn columns_kept(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Arc<Shape> {
+    let now = traced_at(lake).filter(|_| !crate::temp::holds_relations());
+    let (Some(now), Ok(shapes)) = (now, lake.state::<Shapes>()) else { return Arc::new(columns(lake, sql, scope).await) };
+    let key = format!("{}{}{}|{sql}", scope.key(), scope.operator() as u8, scope.superuser() as u8); // (traced for the asker: `Asking::of`)
+    if let Some((at, shape)) = shapes.0.lock().unwrap().get(&key) {
+        if *at == now {
+            return shape.clone();
+        }
+    }
+    let shape = Arc::new(columns(lake, sql, scope).await);
+    let bytes = 64 + key.len() + shape.bytes();
+    let left = shapes.0.lock().unwrap().put(key, (now, shape.clone()), bytes);
+    drop(left); // (after the lock)
+    shape
+}
+
+/// What a shape traced on `lake` holds at (`columns_kept`): its catalog's version, and each attached lake's, whose tables
+/// and views a name may stand for (`ddl::resolve`). None where one has none.
+fn traced_at(lake: &Lake) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let own = lake.cat.version()?;
+    let attached = lake.attached.read().unwrap();
+    if attached.is_empty() {
+        return Some(own);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    own.hash(&mut h);
+    for (name, other) in attached.iter() {
+        (name, other.cat.version()?).hash(&mut h);
+    }
+    Some(h.finish())
+}
+
+impl Shape {
+    /// About what it holds, as `Shapes` charges it.
+    fn bytes(&self) -> usize {
+        let named = |i: &pg_names::Item| 32 + match i { pg_names::Item::Named(n) => n.len(), pg_names::Item::Spread => 0 };
+        self.types.len() * 32 + self.names.as_ref().map_or(0, |n| n.iter().map(named).sum())
+    }
+}
+
+/// The shapes `columns_kept` traced on a lake, by asker and text, with the catalog's version each was traced at: the newest
+/// 4096, each charged to the lake's line, which takes them back when it needs the memory (`cache_bytes{cache="pg_shapes"}`).
+pub struct Shapes(Arc<std::sync::Mutex<crate::ledger::ByteLru<String, (u64, Arc<Shape>)>>>);
+
+impl crate::lake_state::LakeState for Shapes {
+    const NAME: &'static str = "pg_shapes";
+    const ABOUT: &'static str = "the Postgres door's column types and names of the statements it answered, with the catalog's version each was traced at";
+
+    fn make() -> Self { Shapes(Arc::new(std::sync::Mutex::new(crate::ledger::ByteLru::new(usize::MAX).with_count(4096)))) }
+
+    fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> { Some(self.0.clone()) }
+}
+
 /// Which of `sql`'s parameters are uuids or jsonbs, by their number less one (`$1` is 0), with that type. A uuid: one cast
 /// to uuid, one a uuid column is compared with in any expression (a WHERE, a join's ON, an item, a CASE), an INSERT's
 /// value for a uuid column, an UPDATE's `SET c = $1`. A jsonb: one a jsonb column is compared with by equality, as its

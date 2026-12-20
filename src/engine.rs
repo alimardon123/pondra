@@ -321,6 +321,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::page_records::Counted>();
             states.add::<crate::ext::Stores>();
             states.add::<crate::ext::Tokens>();
+            states.add::<crate::ext::AttachedRead>();
             states.add::<crate::table_formats::Current>(); // (the current metadata of the tables another format keeps, by file: table_formats.rs)
             states.add::<crate::outside::Round>(); // (the publishing round's turn and what it last published: outside.rs)
             states.add::<crate::spmd::Shuffles>();
@@ -328,6 +329,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::monitors::Kept>();
             states.add::<crate::history::Writers>();
             states.add::<crate::query::FactsKept>();
+            states.add::<crate::query::StoredViews>();
             states.add::<crate::views::Kept>();
             states.add::<crate::jobs::Runner>();
             states.add::<crate::rerun::Kept>();
@@ -356,6 +358,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::constraints::ChangeLock>();
             states.add::<crate::locks::Tables>();
             states.add::<crate::serve::PointPlans>();
+            states.add::<crate::pg_types::Shapes>();
             states.add::<crate::serve::TailKeys>();
         }
         #[cfg(feature = "lake")] // (the engine floor's catalog records: `records`)
@@ -456,6 +459,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::fsum::register(&ctx); // sum(DOUBLE): the same answer in any order
     crate::fvar::register(&ctx); // var, stddev (and avg, below) over DOUBLE: the same answer in any order
     crate::avg::register(&ctx); // avg(DECIMAL): as sum / count answers it
+    crate::hll::register(&ctx); // approx_distinct, hll_accumulate, hll_combine, hll_estimate: Pondra's own, over the stable hash (before dialect_fns: duck_list_aggs copies the session's approx_distinct)
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
     crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
@@ -559,7 +563,19 @@ fn substrings() -> Arc<dyn ExprPlanner> {
 struct Substrings;
 
 impl ExprPlanner for Substrings {
+    // (Postgres reads `substring(x FROM p)` with a text p as a regular expression: its first group's match, else the whole
+    // match, NULL where none; DuckDB reads an integer text as a position)
     fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
+        use datafusion::logical_expr::lit;
+        if let [x, pattern] = args.as_slice() {
+            if let Some(p) = crate::pg_regex::text_of(pattern) {
+                if let Ok(n) = p.trim().parse::<i64>() {
+                    return Ok(PlannerResult::Planned(substr().call(vec![x.clone(), lit(n)])));
+                }
+                let found = datafusion::functions::regex::regexp_match().call(vec![x.clone(), pattern.clone()]);
+                return Ok(PlannerResult::Planned(datafusion::functions_nested::extract::array_element_udf().call(vec![found, lit(1i64)])));
+            }
+        }
         Ok(PlannerResult::Planned(substr().call(args)))
     }
     // (DataFusion passes `(string, substring)`, which is strpos's order)

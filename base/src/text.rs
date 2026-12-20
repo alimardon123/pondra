@@ -627,8 +627,68 @@ pub fn words_of(sql: &str) -> std::collections::HashSet<String> {
 
 /// The statement's first word, lowercased (`create` for `CREATE TABLE …`, past comments): what a
 /// statement's own regexes are looked at for, so a query compiles none of them.
-pub fn head(sql: &str) -> String {
-    first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default().to_ascii_lowercase()
+pub fn head(sql: &str) -> Head {
+    let word = first_word(sql);
+    let n = word.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let mut h = Head::default();
+    if n <= h.bytes.len() {
+        for (to, b) in h.bytes.iter_mut().zip(word.bytes().take(n)) {
+            *to = b.to_ascii_lowercase();
+        }
+        h.len = n as u8;
+    }
+    h
+}
+
+/// A statement's first word, lowercased (`head`): held inline, so asking it makes no String (the front asks it some 13
+/// times a statement). A word longer than 31 letters is no statement's, and reads as "".
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Head {
+    len: u8,
+    bytes: [u8; 31],
+}
+
+impl Head {
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(self.as_bytes()).unwrap_or_default()
+    }
+
+    /// Its letters (`head` keeps ASCII letters alone): what its comparisons read, with no UTF-8 check each time.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes[..usize::from(self.len)] }
+}
+
+impl std::ops::Deref for Head {
+    type Target = str;
+    fn deref(&self) -> &str { self.as_str() }
+}
+
+impl PartialEq<&str> for Head {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool { self.as_bytes() == other.as_bytes() }
+}
+
+impl PartialEq<str> for Head {
+    #[inline]
+    fn eq(&self, other: &str) -> bool { self.as_bytes() == other.as_bytes() }
+}
+
+impl PartialEq<String> for Head {
+    #[inline]
+    fn eq(&self, other: &String) -> bool { self.as_bytes() == other.as_bytes() }
+}
+
+impl PartialEq<Head> for &str {
+    #[inline]
+    fn eq(&self, other: &Head) -> bool { self.as_bytes() == other.as_bytes() }
+}
+
+impl std::fmt::Debug for Head {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl Display for Head {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
 }
 
 /// The one of `names` a word that names none of them most likely meant, when one is near enough (pcli1202 C3): the one
@@ -710,12 +770,40 @@ pub fn has_word_ci(hay: &str, words: &[&str]) -> bool {
     let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
     let whole = |start: usize, end: usize| !(start > 0 && word(start - 1)) && !word(end);
     if hay.len() <= SCANNED_BY_BYTES {
-        return words.iter().any(|w| !w.is_empty() && b.windows(w.len()).enumerate().any(|(i, x)| x.eq_ignore_ascii_case(w.as_bytes()) && whole(i, i + w.len())));
+        return spelled_whole(hay, words, whole);
     }
     match aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(words) {
         Ok(ac) => ac.find_overlapping_iter(hay).any(|m| whole(m.start(), m.end())),
-        Err(_) => words.iter().any(|w| !w.is_empty() && b.windows(w.len()).enumerate().any(|(i, x)| x.eq_ignore_ascii_case(w.as_bytes()) && whole(i, i + w.len()))),
+        Err(_) => spelled_whole(hay, words, whole),
     }
+}
+
+/// Whether one of `words` is spelled in `hay` (ASCII's case) where `whole` says a whole word stands. `hay` is lowered once:
+/// ASCII lowering keeps every byte's position, so an index into the copy is one into `hay`. A word with no capital is searched
+/// as it is; each occurrence is walked, overlapping ones too (`.."` in `"..."`), since a word with a non-word char at an edge
+/// may be whole only at one of them.
+fn spelled_whole(hay: &str, words: &[&str], whole: impl Fn(usize, usize) -> bool) -> bool {
+    let lowered = hay.to_ascii_lowercase();
+    words.iter().filter(|w| !w.is_empty()).any(|w| {
+        let lw: std::borrow::Cow<str> = match w.bytes().any(|c| c.is_ascii_uppercase()) {
+            true => std::borrow::Cow::Owned(w.to_ascii_lowercase()),
+            false => std::borrow::Cow::Borrowed(w),
+        };
+        if !lowered.contains(&*lw) {
+            return false;
+        }
+        // (a miss steps past the word's first char, so `from` stays on a char boundary: a step of one byte would split `é`)
+        let step = lw.chars().next().map_or(1, char::len_utf8);
+        let mut from = 0;
+        while let Some(at) = lowered[from..].find(&*lw) {
+            let i = from + at;
+            if whole(i, i + lw.len()) {
+                return true;
+            }
+            from = i + step;
+        }
+        false
+    })
 }
 
 /// The longest text `contains_any_ci` and `has_word_ci` read without an automaton: building one costs about what reading
@@ -1426,6 +1514,21 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// `head` is a statement's first word, lowercased, past comments; a word of more than 31 letters is "".
+    #[test]
+    fn head_is_the_first_word_lowercased_held_inline() {
+        assert_eq!(head("  /* c */ SELECT 1"), "select");
+        assert_eq!(head("COPY(SELECT 1)"), "copy");
+        assert_eq!(head("1"), "");
+        assert_eq!(head(&"a".repeat(40)), "");
+        assert_eq!(head("  /* c */ SELECT 1").to_string(), "select");
+        assert!(head("SHOW x") == *"show");
+        assert_eq!(head("SELECT 1"), head("select 2"), "one word, whatever follows it");
+        // (each comparison reads its bytes: a word, a String and a word on the left, and a prefix or a longer word is no match)
+        assert!("select" == head("SELECT 1") && head("SELECT 1") == "select".to_string() && head("Select") == "select");
+        assert!(head("SELECT 1") != "sel" && head("SEL 1") != "select" && head("") == "" && "" == head("1"));
+    }
+
     /// A text's shape takes each string literal's content out, its prefix and its quotes kept, and leaves the rest as it is
     /// written: a quote in a comment or in a quoted name is no literal's. A short text, one outside a statement, one with
     /// no quote and one the tokenizer refuses are their own shapes.
@@ -1515,6 +1618,48 @@ mod tests {
             assert_eq!(has_word_ci(&format!("SELECT 1{tail}"), words), found, "short: {tail}");
         }
         assert!(!has_word_ci("halfvecs", words) && has_word_ci("halfvec", words) && !has_word_ci("", words) && !has_word_ci("halfvec", &[]));
+    }
+
+    /// `has_word_ci` as it was: each word's every window, compared byte by byte, in a short text (the long path is unchanged).
+    fn reference(hay: &str, words: &[&str]) -> bool {
+        let b = hay.as_bytes();
+        let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+        let whole = |start: usize, end: usize| !(start > 0 && word(start - 1)) && !word(end);
+        words.iter().any(|w| !w.is_empty() && b.windows(w.len()).enumerate().any(|(i, x)| x.eq_ignore_ascii_case(w.as_bytes()) && whole(i, i + w.len())))
+    }
+
+    /// The new short path, its walk and its fallback agree with the windows loop on every combination of these texts and word
+    /// lists, the edges and overlaps, the capitals and the non-ASCII ones included.
+    #[test]
+    fn the_word_walk_answers_as_the_windows_loop_does() {
+        let hays = [
+            "", "...", "a..b", "x..", "=>", "pondra.", "SELECT 1", "SELECT SUM(x) FROM t", "sum(x)", "étsum(", "sumé", "SUM",
+            "éé", "é", "xééé", "a sum", "sum sum", "SUM\u{e9}", "SUMsum", "_sum_", "1 halfvec", "Halfvec 2", "(sum)", "ÉSUM",
+            "UPDATE pgbench_accounts SET abalance = abalance + 5 WHERE aid = 7", "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES (1, 1, 7, 5, CURRENT_TIMESTAMP)",
+            "(1, 'vector of halfvecs', NULL), x HALFVEC(3), \"Tensor\"", "ét\u{e9}tensor",
+        ];
+        let pool = ["=>", "pondra.", "..", "SUM", "sum", "éé", "É", "é", "halfvec", "a", "sum(", "", "CURRENT_TIMESTAMP", "tensor", "ÉSUM", "x"];
+        let mut lists: Vec<Vec<&str>> = vec![vec![], pool.to_vec()];
+        for w in pool {
+            lists.push(vec![w]);
+        }
+        for (i, w) in pool.iter().enumerate() {
+            for v in &pool[i + 1..] {
+                lists.push(vec![w, v]);
+            }
+        }
+        for hay in hays {
+            assert!(hay.len() <= SCANNED_BY_BYTES, "{hay}");
+            for words in &lists {
+                assert_eq!(has_word_ci(hay, words), reference(hay, words), "{hay:?} with {words:?}");
+            }
+        }
+        assert!(has_word_ci("xééé", &["éé"]) == reference("xééé", &["éé"]) && !has_word_ci("é", &["É"]) && !reference("é", &["É"]));
+        assert!(has_word_ci("...", &[".."]) && has_word_ci("a..b", &[".."]) == reference("a..b", &[".."]));
+        assert!(has_word_ci("étsum(", &["sum("]) == reference("étsum(", &["sum("]) && has_word_ci("sumé", &["sum"]) == reference("sumé", &["sum"]));
+        // (the fallback's walk is the same one: an automaton's failure is no part of the answers)
+        assert!(spelled_whole("xééé", &["éé"], |s, e| !(s > 0 && "xééé".as_bytes()[s - 1].is_ascii_alphanumeric()) && e <= 7) == reference("xééé", &["éé"]));
+        assert!(!has_word_ci("", &["a"]) && !has_word_ci("halfvec", &[]) && !has_word_ci("", &[]));
     }
 
     /// A plain name is a lower-case word SQL reads bare: no dot, no capital, no leading digit.

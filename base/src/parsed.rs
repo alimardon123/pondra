@@ -74,7 +74,7 @@ fn made(sql: &str) -> Parsed {
         Some(t) => Parser::new(&crate::dialect::Generic).with_tokens_with_locations(Arc::try_unwrap(t).map_or_else(|t| t.spanned(), crate::text::Tokens::into_spanned)).parse_statements(),
         None => Parser::parse_sql(&GenericDialect {}, sql),
     }
-    .map(signed_all);
+    .map(|s| signed_parse(sql, s));
     if let (Ok(stmts), true) = (&parsed, checked()) {
         // (a panic: a request's is answered as an error, so a gate's run names the text)
         for s in stmts.iter().filter(|s| matches!(s, Statement::Query(_))) {
@@ -115,6 +115,9 @@ pub fn signed_all(mut stmts: Vec<Statement>) -> Vec<Statement> {
     stmts
 }
 
+/// `signed_all` on what `sql` parsed to, when it may have a minus to fix: a text without a `-` parses to none (`signed`).
+fn signed_parse(sql: &str, stmts: Vec<Statement>) -> Vec<Statement> { if sql.contains('-') { signed_all(stmts) } else { stmts } }
+
 /// Whether `s` prints as a text that reads back as it means: one statement, `s` again (as `generic` parses it), or one
 /// that prints as the same text (a print sqlparser reads back to another tree of the same text). A print that a comment
 /// or a quote cut short reads back as less, or not at all.
@@ -144,7 +147,7 @@ pub fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
         }
     }
     match theirs {
-        Ok(stmts) => Ok(signed_all(stmts)),
+        Ok(stmts) => Ok(signed_parse(sql, stmts)),
         Err(e) if reached(&e) > reached(&refused) => Err(e),
         Err(_) => Err(refused),
     }
@@ -372,5 +375,13 @@ mod tests {
         assert!(reads_back(&generic(sql).unwrap()[0]));
         let sql = r"SELECT * FROM spark_sql('SELECT ''it\''s'' AS j, locate('''', ''abc'', 9) AS k')";
         assert!(reads_back(&generic(sql).unwrap()[0]));
+    }
+
+    /// `signed_parse` skips the walk for a text without a `-`: such a text parses to no minus to fix, so `generic` reads it
+    /// as sqlparser does, and one with a minus still prints `- -3` as `-(-3)`.
+    #[test]
+    fn a_text_without_a_minus_parses_as_the_parser_reads_it_and_one_with_is_signed() {
+        assert_eq!(generic("SELECT 1 + 2").unwrap(), Parser::parse_sql(&GenericDialect {}, "SELECT 1 + 2").unwrap());
+        assert!(generic("SELECT - -3").unwrap()[0].to_string().contains("-(-3)"));
     }
 }

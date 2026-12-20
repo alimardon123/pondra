@@ -119,6 +119,84 @@ async fn a_frozen_leader_is_fenced_and_rejoins_as_a_follower() {
     }
 }
 
+/// An acknowledged change is committed once through a lead beside (invariant 497, ADR-077 part 2: design §6.4). Two
+/// members ack as replicated, two copies: a write is acknowledged once member 1's replica log holds it, before the
+/// bucket has it (member 0's bucket is an hour away). Then member 0 dies, or freezes. Member 1 claims the next term, and a
+/// node started beside its old one leads it, handed the old node's replica log: it recovers the write from that log
+/// alone (no other member holds it), and the row is there exactly once. The old node is kept retiring meanwhile (a
+/// statement of a client's runs on it). The frozen member 0, thawed, still believes it leads and writes again: that
+/// write is acknowledged only if the new leader commits it. Two guards hold that, either alone: the old node's mirror
+/// ended before the new node read the log (`Cluster::won`, invariant 497), and the log helps no older leader once a newer
+/// one read it (`ReplicaLog::serve` raises its term, `hold` refuses an older one). With neither (12-20, by hand), member
+/// 0's late write was acknowledged by the retiring node's mirror and lost.
+#[tokio::test(start_paused = true)]
+async fn an_acked_replica_change_is_committed_once_through_a_lead_beside() {
+    for seed in seeds() {
+        for frozen in [false, true] {
+            committed_once_through_a_lead_beside(seed, frozen).await;
+        }
+    }
+}
+
+/// The scenario of `an_acked_replica_change_is_committed_once_through_a_lead_beside`: member 0 frozen and thawed, or killed.
+async fn committed_once_through_a_lead_beside(seed: u64, frozen: bool) {
+    let c = Cluster::new(seed, 2);
+    c.set_setting("PONDRA_ACK", "replicated");
+    c.set_setting("PONDRA_REPLICAS", "2");
+    c.start(0).await.unwrap();
+    c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+    c.start(1).await.unwrap();
+    // (member 1 listed in the catalog ("m", `replica::members`), and so counted: its copy, not the bucket, acknowledges)
+    let listed = || async { c.lake(0)?.cat.get::<Vec<String>>("m").await.ok()? };
+    c.until("the leader counts member 1's copies", Duration::from_secs(30), || async { listed().await.is_some_and(|m| m == [c.name(1)]) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    tokio::time::sleep(Duration::from_secs(2)).await; // (the listing in the bucket, and counted from then on: `Catalog::set_members`)
+    c.faults(0).far(Duration::from_secs(3600)); // (each bucket call of member 0's from now on waits an hour before it goes)
+    let asked = crate::clock::Instant::now();
+    c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(5), "seed {seed}: the write was acknowledged {took:?} after it was sent: by the bucket, not member 1's copy");
+    let before = c.node(1).expect("member 1 runs");
+    let held = before.drain.busy(); // (a client's statement on member 1's old node: it retires beside the new one, its mirror ended)
+    if frozen {
+        c.faults(0).freeze();
+    } else {
+        c.kill(0);
+    }
+    // (the window polled as `a_claimer_leads_beside_its_old_node` polls it: member 1's supervisor never `Restarting`)
+    let (gone, mut restarting) = (crate::clock::Instant::now(), false);
+    while !(c.node(1).is_some_and(|n| n.id != before.id) && c.role(1).await.as_deref() == Some("leader")) {
+        restarting |= matches!(c.state(1), crate::node::State::Restarting(_));
+        assert!(gone.elapsed() < Duration::from_secs(60), "seed {seed} (frozen {frozen}): no node beside member 1's led within 60 s\n{}", c.met());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!restarting, "seed {seed} (frozen {frozen}): member 1's supervisor went through Restarting to lead\n{}", c.met());
+    let late = if frozen {
+        // (its bucket still an hour away, member 0 can't see the newer term there, and still believes it leads: what may
+        // acknowledge its write now is a copy, and the only one is in the log the node beside member 1's recovered)
+        c.faults(0).thaw();
+        let late = c.sql(0, "INSERT INTO t VALUES (2)").await;
+        c.kill(0); // (its part played: an hour from its bucket, it would take that long to see the newer term)
+        Some(late.is_ok())
+    } else {
+        None
+    };
+    drop(held);
+    let counts = || async { c.sql(1, "SELECT k, count(*) AS n FROM t GROUP BY k ORDER BY k").await.ok().map(|a| rows(&a)) };
+    let once = |k: i64| serde_json::json!({"k": k, "n": 1});
+    let fits = |got: &[serde_json::Value]| match late {
+        Some(true) => got == [once(1), once(2)],
+        Some(false) => got == [once(1)] || got == [once(1), once(2)], // (a write refused may still have landed, once)
+        None => got == [once(1)],
+    };
+    if let Err(e) = c.until("each acknowledged row once on the new leader", Duration::from_secs(60), || async { counts().await.is_some_and(|g| fits(&g)) }).await {
+        panic!("seed {seed} (frozen {frozen}, the late write acknowledged {late:?}): {e}: {:?}\n{}", counts().await, c.met());
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let got = counts().await.unwrap_or_default();
+    assert!(fits(&got), "seed {seed} (frozen {frozen}): 10 s later, {got:?}");
+    println!("seed {seed} (frozen {frozen}): acknowledged in {took:?} before the bucket had it; once on the node beside member 1's, the late write acknowledged {late:?}");
+}
+
 /// A leader's death drops no query a member is running (step 11, piece 11.11), and the member that runs it leads the next
 /// term beside it (ADR-077 part 2). Member 1 coordinates a query spread over the three; member 2 is frozen for 12 s as its
 /// first step has put its pieces, which holds the query past the takeover (a lease, 5 s), and the leader, member 0, is

@@ -752,7 +752,7 @@ pub fn files(catalog: &std::collections::BTreeMap<String, bytes::Bytes>) -> Vec<
 /// (`listed`).
 #[cfg(feature = "lake")]
 #[derive(Default)]
-pub struct Listed(std::sync::Mutex<Option<(u64, Arc<Vec<(String, Installed)>>)>>);
+pub struct Listed(crate::lake_state::ByVersion<Arc<Vec<(String, Installed)>>>);
 
 #[cfg(feature = "lake")]
 impl crate::lake_state::LakeState for Listed {
@@ -766,17 +766,7 @@ impl crate::lake_state::LakeState for Listed {
 #[cfg(feature = "lake")]
 pub async fn listed(lake: &Lake) -> Result<Vec<(String, Installed)>> {
     let seen = lake.state::<Listed>()?;
-    let version = lake.cat.version();
-    if let (Some(v), Some((at, all))) = (version, seen.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()) {
-        if *at == v {
-            return Ok(all.to_vec());
-        }
-    }
-    let all: Arc<Vec<(String, Installed)>> = Arc::new(lake.cat.scan::<Installed>("xt/", "xt0").await?.into_iter().map(|(k, v)| (k["xt/".len()..].to_string(), v)).collect());
-    if let Some(v) = version {
-        *seen.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((v, all.clone()));
-    }
-    Ok(all.to_vec())
+    Ok(seen.0.get(lake.cat.version(), || async { Ok(Arc::new(lake.cat.scan::<Installed>("xt/", "xt0").await?.into_iter().map(|(k, v)| (k["xt/".len()..].to_string(), v)).collect())) }).await?.to_vec())
 }
 
 /// `SET <extension>.<name> = value` (`pondra:settings`, step 15-4), where `n`'s first part names one of the lake's installed
@@ -872,8 +862,7 @@ const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "
 #[cfg(feature = "lake")]
 fn last_listed(lake: &dyn std::any::Any) -> Vec<(String, Installed)> {
     let Some(seen) = lake.downcast_ref::<Lake>().and_then(|l| l.state::<Listed>().ok()) else { return vec![] };
-    let last = seen.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    last.as_ref().map(|(_, all)| all.to_vec()).unwrap_or_default()
+    seen.0.last().map(|all| all.to_vec()).unwrap_or_default()
 }
 
 /// `pondra.settings`' rows for the lake's installed extensions' settings, in its columns (`settings::rows`): each by its

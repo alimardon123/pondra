@@ -356,11 +356,11 @@ pub async fn session_view(lake: &Lake, name: &str) -> bool {
 /// `reads_current`, with its errors: the stored views `sql` names, and the views those name, read as
 /// they were made (not expanded). Each view is looked at once.
 async fn stored_current(lake: &Lake, sql: &str) -> Result<bool> {
-    let stored = lake.cat.scan_raw("q/", "q0").await?; // (as `query::stored_views` reads them)
+    let stored = crate::query::stored(lake).await?; // (as `query::stored_views` reads them)
     let (mut text, mut seen) = (sql.to_string(), HashSet::<String>::new());
     loop {
         let mut found = false;
-        for (k, raw) in &stored {
+        for (k, raw) in stored.iter() {
             let name = &k[2..];
             if seen.contains(name) || !crate::text::mentions(&text, name) {
                 continue;
@@ -382,7 +382,7 @@ async fn stored_current(lake: &Lake, sql: &str) -> Result<bool> {
 /// A name in SQL: its part as it is when it is a plain lower-case word, quoted otherwise.
 fn plain(p: &str) -> bool { !p.is_empty() && p.chars().enumerate().all(|(i, c)| c == '_' || c.is_ascii_lowercase() || (i > 0 && c.is_ascii_digit())) }
 
-fn quoted(p: &str) -> String { if plain(p) { p.into() } else { format!("\"{p}\"") } }
+fn quoted(p: &str) -> String { if plain(p) { p.into() } else { crate::text::quoted(p) } }
 
 fn qualified(parts: &[String]) -> String { parts.iter().map(|p| quoted(p)).collect::<Vec<_>>().join(".") }
 
@@ -1257,5 +1257,11 @@ mod tests {
         assert!(!is_use("SELECT 1"));
         assert_eq!(text_of("lake", &[("lake".to_string(), "crm".to_string())]), "crm");
         assert_eq!(text_of("lake", &[("dev".to_string(), "public".to_string())]), "dev.public");
+        // (a quote inside a name is doubled, and the text reads back as the same entries)
+        let entries = [("lake".to_string(), "a\"b".to_string()), ("d\"e".to_string(), "Sales".to_string())];
+        let text = text_of("lake", &entries);
+        assert_eq!(text, r#""a""b", "d""e"."Sales""#);
+        assert_eq!(parse("lake", &text).entries, entries.to_vec(), "{text}");
+        assert_eq!(qualified(&["a\"b".to_string(), "t".to_string()]), r#""a""b".t"#);
     }
 }

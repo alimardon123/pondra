@@ -946,7 +946,7 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
     let key = format!("{kept}|{}|{}|{}|{values}{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
     Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, params, files, scope, takes)).await? {
-        Kept::Bytes(body) => Some(takes.kept(body)?),
+        Kept::Bytes(kept) => Some(takes.kept(kept)?),
         Kept::Own(answer) => answer,
     })
 }
@@ -1646,7 +1646,7 @@ pub(crate) async fn shared_json(app: &App, sql: &str, scope: &crate::rights::Sco
     };
     let Some(version) = version else { return Ok(run().await?.1) };
     Ok(match app.remembered(format!("live|{}|{sql}", scope.key()), sql, version, None, scope, run).await? {
-        Kept::Bytes(rows) => (rows, String::new()),
+        Kept::Bytes(kept) => (kept.body, String::new()),
         Kept::Own(own) => own,
     })
 }

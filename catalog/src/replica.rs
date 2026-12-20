@@ -29,11 +29,13 @@ pub enum Ack {
 }
 
 impl Ack {
-    /// This node's, as it was given: `PONDRA_REPLICAS` 1 (or none) is durable whatever `PONDRA_ACK` says; more is
-    /// replicated, or auto when `PONDRA_ACK` says so.
-    pub fn given() -> Ack {
-        let copies = crate::env::value::<usize>("PONDRA_REPLICAS");
-        Ack::of(crate::env::get("PONDRA_ACK").as_deref(), copies)
+    /// `node`'s, as it was given: `PONDRA_REPLICAS` 1 (or none) is durable whatever `PONDRA_ACK` says; more is
+    /// replicated, or auto when `PONDRA_ACK` says so. Each is the node's own setting where it has one (a sim member's,
+    /// `Cluster::set_setting`: the members of one process may ack apart), else the process's.
+    pub fn given(node: &crate::node_state::NodeState) -> Ack {
+        let copies = node.settings.parse::<usize>("PONDRA_REPLICAS").unwrap_or_else(|| crate::env::value("PONDRA_REPLICAS"));
+        let ack = node.settings.get("PONDRA_ACK").map(str::to_string).or_else(|| crate::env::get("PONDRA_ACK"));
+        Ack::of(ack.as_deref(), copies)
     }
 
     fn of(ack: Option<&str>, copies: usize) -> Ack {
