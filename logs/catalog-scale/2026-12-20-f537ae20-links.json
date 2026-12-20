@@ -1,0 +1,283 @@
+{
+ "bin": "pondra-m1898 (release, f537ae20f: 252a85714 + #1898)",
+ "lake": "folder",
+ "steps": [
+  {
+   "tables": 1000,
+   "tables_made_per_s": 432.7,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 4.0,
+   "leader_idle_writes_per_s": 0.0,
+   "commit_insert": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 3.68
+   },
+   "select": {
+    "reads": 4,
+    "writes": 0,
+    "p50_ms": 3.75
+   },
+   "commit_create": {
+    "reads": 12,
+    "writes": 2,
+    "p50_ms": 4.69
+   },
+   "commit_insert_linked": {
+    "reads": 13,
+    "writes": 5,
+    "p50_ms": 3.5,
+    "object_reads": 0
+   },
+   "commit_insert_unlinked": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 4.28,
+    "object_reads": 0
+   },
+   "commit_insert_orphan": {
+    "reads": 13,
+    "writes": 5,
+    "p50_ms": 3.26,
+    "object_reads": 0
+   },
+   "commit_insert_ruled": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 3.18,
+    "object_reads": 0
+   },
+   "leader_rss_mb": 195.4,
+   "leader_lookup": {
+    "p50_ms": 0.139,
+    "p99_ms": 0.302
+   },
+   "follower_start_s": 0.12370464099967649,
+   "follower_first_query_ms": 6.4,
+   "follower_rss_mb": 126.4,
+   "follower_lookup": {
+    "p50_ms": 0.123,
+    "p99_ms": 0.252
+   },
+   "leader_idle_later_reads_per_s": 1.2,
+   "leader_idle_later_writes_per_s": 0.0,
+   "leader_start_s": 0.05985449800027709,
+   "leader_restarted_rss_mb": 151.8
+  },
+  {
+   "tables": 10000,
+   "tables_made_per_s": 365.5,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 12.4,
+   "leader_idle_writes_per_s": 0.6,
+   "commit_insert": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 4.84
+   },
+   "select": {
+    "reads": 4,
+    "writes": 0,
+    "p50_ms": 4.48
+   },
+   "commit_create": {
+    "reads": 14,
+    "writes": 2,
+    "p50_ms": 5.44
+   },
+   "commit_insert_linked": {
+    "reads": 13,
+    "writes": 5,
+    "p50_ms": 5.57,
+    "object_reads": 0
+   },
+   "commit_insert_unlinked": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 4.72,
+    "object_reads": 0
+   },
+   "commit_insert_orphan": {
+    "reads": 13,
+    "writes": 5,
+    "p50_ms": 4.42,
+    "object_reads": 0
+   },
+   "commit_insert_ruled": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 4.6,
+    "object_reads": 0
+   },
+   "leader_rss_mb": 326.7,
+   "leader_lookup": {
+    "p50_ms": 0.128,
+    "p99_ms": 0.454
+   },
+   "follower_start_s": 0.22692879000078392,
+   "follower_first_query_ms": 4.6,
+   "follower_rss_mb": 154.4,
+   "follower_lookup": {
+    "p50_ms": 0.119,
+    "p99_ms": 0.566
+   },
+   "leader_idle_later_reads_per_s": 797.6,
+   "leader_idle_later_writes_per_s": 1560.4,
+   "leader_start_s": 0.19048584299980575,
+   "leader_restarted_rss_mb": 291.9
+  },
+  {
+   "tables": 50000,
+   "tables_made_per_s": 332.5,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 347.4,
+   "leader_idle_writes_per_s": 664.6,
+   "commit_insert": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 6.13
+   },
+   "select": {
+    "reads": 4,
+    "writes": 0,
+    "p50_ms": 3.16
+   },
+   "commit_create": {
+    "reads": 14,
+    "writes": 2,
+    "p50_ms": 5.98
+   },
+   "commit_insert_linked": {
+    "reads": 13,
+    "writes": 5,
+    "p50_ms": 5.85,
+    "object_reads": 0
+   },
+   "commit_insert_unlinked": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 4.38,
+    "object_reads": 0
+   },
+   "commit_insert_orphan": {
+    "reads": 13,
+    "writes": 5,
+    "p50_ms": 4.57,
+    "object_reads": 0
+   },
+   "commit_insert_ruled": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 5.1,
+    "object_reads": 0
+   },
+   "leader_rss_mb": 597.0,
+   "leader_lookup": {
+    "p50_ms": 0.156,
+    "p99_ms": 0.687
+   },
+   "follower_start_s": 0.596434772000066,
+   "follower_first_query_ms": 4.2,
+   "follower_rss_mb": 235.6,
+   "follower_lookup": {
+    "p50_ms": 0.11,
+    "p99_ms": 0.378
+   },
+   "leader_idle_later_reads_per_s": 1150.2,
+   "leader_idle_later_writes_per_s": 2297.2,
+   "leader_start_s": 0.6548991850004313,
+   "leader_restarted_rss_mb": 329.2
+  },
+  {
+   "tables": 100000,
+   "tables_made_per_s": 304.7,
+   "metrics_scrape_reads": 0,
+   "leader_idle_reads_per_s": 1045.4,
+   "leader_idle_writes_per_s": 2058.8,
+   "commit_insert": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 4.62
+   },
+   "select": {
+    "reads": 4,
+    "writes": 0,
+    "p50_ms": 3.77
+   },
+   "commit_create": {
+    "reads": 14,
+    "writes": 2,
+    "p50_ms": 5.96
+   },
+   "commit_insert_linked": {
+    "reads": 13,
+    "writes": 5,
+    "p50_ms": 4.39,
+    "object_reads": 0
+   },
+   "commit_insert_unlinked": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 3.58,
+    "object_reads": 0
+   },
+   "commit_insert_orphan": {
+    "reads": 13,
+    "writes": 5,
+    "p50_ms": 3.47,
+    "object_reads": 0
+   },
+   "commit_insert_ruled": {
+    "reads": 11,
+    "writes": 5,
+    "p50_ms": 3.96,
+    "object_reads": 0
+   },
+   "leader_rss_mb": 770.0,
+   "leader_lookup": {
+    "p50_ms": 0.189,
+    "p99_ms": 0.655
+   },
+   "follower_start_s": 1.063273640999796,
+   "follower_first_query_ms": 4.9,
+   "follower_rss_mb": 310.0,
+   "follower_lookup": {
+    "p50_ms": 0.132,
+    "p99_ms": 0.485
+   },
+   "leader_idle_later_reads_per_s": 243.0,
+   "leader_idle_later_writes_per_s": 482.6,
+   "leader_start_s": 1.1454011180003363,
+   "leader_restarted_rss_mb": 417.8
+  }
+ ],
+ "version": "pondra 0.34.0",
+ "links_after_parent_grew": {
+  "parent_rows": 1000000,
+  "parent_grew_s": 3.4,
+  "commit_insert_linked": {
+   "reads": 13,
+   "writes": 5,
+   "p50_ms": 3.96,
+   "object_reads": 0
+  },
+  "commit_insert_unlinked": {
+   "reads": 11,
+   "writes": 5,
+   "p50_ms": 3.51,
+   "object_reads": 0
+  },
+  "commit_insert_orphan": {
+   "reads": 13,
+   "writes": 5,
+   "p50_ms": 3.61,
+   "object_reads": 0
+  },
+  "commit_insert_ruled": {
+   "reads": 11,
+   "writes": 5,
+   "p50_ms": 3.48,
+   "object_reads": 0
+  }
+ }
+}

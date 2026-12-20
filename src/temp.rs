@@ -499,7 +499,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
                 return Ok(Some(j!({what: name, "temporary": true, "exists": true}))); // (IF NOT EXISTS)
             }
             ensure!(*replace || !had, "temporary {what} {name} exists (CREATE OR REPLACE TEMP {} replaces it)", what.to_uppercase());
-            let r = crate::routines::temporary(&app.lake, name, (**r).clone()).await?;
+            let r = crate::routines::temporary(&app.lake, name, (**r).clone(), &by.scope).await?;
             with(&s, true, |x| Ok(x.routines.insert(name.clone(), r)))?;
             return Ok(Some(j!({what: name, "temporary": true})));
         }
@@ -616,7 +616,7 @@ async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query:
     };
     let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
     let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
-    let rows = crate::write::rows(&app.lake, &ctx, &rules, name, &query, crate::rules::How::Load).await?; // (Load: its key is checked over all its rows, `check_key`: R6)
+    let rows = crate::write::rows(&app.lake, &ctx, &rules, name, &query, crate::rules::How::Load, scope).await?; // (Load: its key is checked over all its rows, `check_key`: R6)
     let n = rows.rows().num_rows();
     apply(s, name, HashSet::new(), vec![rows])?;
     Ok(j!({"rows": n}))
@@ -631,7 +631,7 @@ async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::righ
     let inserted: usize = new.iter().map(|b| b.column_by_name(crate::text::ROW_ID).map_or(b.num_rows(), |c| c.null_count())).sum();
     let (replaced, added) = (count(&old), count(&new));
     let gone: HashSet<i64> = old.iter().filter_map(|b| b.column_by_name(crate::text::ROW_ID)).flat_map(|c| c.as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).collect();
-    let host = crate::defaults::Node::new(&app.lake);
+    let host = crate::defaults::Node::new(&app.lake, scope);
     let mut shaped = Vec::with_capacity(new.len());
     for b in new {
         shaped.push(crate::rules::shape(&rules, name, crate::rules::Rows::Whole(b), crate::rules::How::Change, &host).await?);

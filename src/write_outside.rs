@@ -259,3 +259,29 @@ pub async fn put_new(lake: &Lake, url: &str, body: Vec<u8>, scope: &crate::right
         Err(e) => Err(e).with_context(|| format!("writing {url}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Step 9's third meaning fix (designs/redesign/redesign.md, the write path): an INSERT into another engine's table
+    /// refuses a row with a NULL in a column its format says is NOT NULL (Delta's `nullable: false`, Iceberg's `required`)
+    /// with 23502, as a lake table refuses it, before any of the batch is written; a batch with none passes, its column
+    /// held not null as the table's schema says.
+    #[tokio::test]
+    async fn a_null_in_a_column_its_format_holds_not_null_is_refused_23502() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let target = [Field::new("k", DataType::Int64, false), Field::new("v", DataType::Int64, true)];
+        let fit_of = |df: &datafusion::prelude::DataFrame| Fit::new(df, &target, vec![DataType::Int64, DataType::Int64], vec![Some("k".into()), None], "other.t", None).unwrap();
+        let df = ctx.sql("SELECT * FROM (VALUES (CAST(1 AS BIGINT), CAST(2 AS BIGINT)), (CAST(NULL AS BIGINT), CAST(3 AS BIGINT))) AS t(k, v)").await.unwrap();
+        let fit = fit_of(&df);
+        let batch = datafusion::arrow::compute::concat_batches(&df.schema().inner().clone(), &df.collect().await.unwrap()).unwrap();
+        let e = fit.fit(batch).expect_err("a NULL k");
+        assert_eq!((crate::codes::of(&e), crate::codes::words(&e)), ("23502", "other.t: column k is NOT NULL, and a row gives it no value".to_string()));
+        let df = ctx.sql("SELECT * FROM (VALUES (CAST(1 AS BIGINT), CAST(NULL AS BIGINT))) AS t(k, v)").await.unwrap();
+        let fit = fit_of(&df);
+        let batch = datafusion::arrow::compute::concat_batches(&df.schema().inner().clone(), &df.collect().await.unwrap()).unwrap();
+        let fitted = fit.fit(batch).expect("no NULL k: a NULL v is the table's to hold");
+        assert!(!fitted.schema().field(0).is_nullable() && fitted.column(1).is_null(0), "{fitted:?}");
+    }
+}

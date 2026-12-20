@@ -281,7 +281,7 @@ fn named(expr: &str) -> Vec<String> { NAMED.captures_iter(expr).map(|c| object_o
 /// `INSERT … VALUES` whose defaults take sequences' values: `defaults` are the defaults its rows
 /// take, in order. DataFusion plans a `VALUES` with a call in it as one-row projections run at
 /// once, so the values are taken here, in the rows' order, and written in as numbers (`put`).
-pub async fn taken(lake: &Lake, defaults: &[String]) -> Result<HashMap<String, std::collections::VecDeque<i64>>> {
+pub async fn taken(lake: &Lake, defaults: &[String], scope: &crate::rights::Scope) -> Result<HashMap<String, std::collections::VecDeque<i64>>> {
     let mut wanted: Vec<(String, usize)> = vec![];
     for name in defaults.iter().flat_map(|d| named(d)) {
         match wanted.iter_mut().find(|(n, _)| *n == name) {
@@ -291,7 +291,7 @@ pub async fn taken(lake: &Lake, defaults: &[String]) -> Result<HashMap<String, s
     }
     let mut out = HashMap::new();
     for (name, n) in wanted {
-        out.insert(name.clone(), next(lake, &name, n).await?.into());
+        out.insert(name.clone(), next(lake, &name, n, scope).await?.into());
     }
     Ok(out)
 }
@@ -366,10 +366,10 @@ const FIRST: u64 = 32; // a node's first block (CACHE asks for more)
 const MOST: u64 = 1 << 20;
 
 /// `n` values of the sequence `name` for this node's rows, in order.
-pub async fn next(lake: &Lake, name: &str, n: usize) -> Result<Vec<i64>> {
+pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scope) -> Result<Vec<i64>> {
     let (name, s) = find(lake, name).await?.ok_or_else(|| crate::codes::coded("42P01", format!("relation \"{name}\" does not exist (CREATE SEQUENCE {name})")))?;
     gone_with(lake, &name, &s).await?;
-    may_move(lake, &name, &s, false).await?;
+    may_move(lake, &name, &s, false, scope).await?;
     let base = (shape(&s.declared)?.cache as u64).max(if lake.to.get().is_some() { FIRST } else { 1 });
     let blocks = lake.state::<Blocks>()?;
     let mut blocks = blocks.0.lock().await; // (one refill at a time: the others wait for it)
@@ -402,10 +402,10 @@ pub async fn next(lake: &Lake, name: &str, n: usize) -> Result<Vec<i64>> {
 
 /// `setval('s', value [, is_called])`: the sequence's next value is the one after `value` (or
 /// `value` itself when not called). Every node's block from before goes.
-async fn set(lake: &Lake, name: &str, value: i64, called: bool) -> Result<i64> {
+async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::rights::Scope) -> Result<i64> {
     let (name, s) = find(lake, name).await?.ok_or_else(|| crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")))?;
     gone_with(lake, &name, &s).await?;
-    may_move(lake, &name, &s, true).await?;
+    may_move(lake, &name, &s, true, scope).await?;
     submit(lake, Op::Set { name: name.clone(), value, called }).await?;
     lake.state::<Blocks>()?.0.lock().await.remove(&name);
     Ok(value)
@@ -414,18 +414,18 @@ async fn set(lake: &Lake, name: &str, value: i64, called: bool) -> Result<i64> {
 /// A sequence moves for a writer only (11-09 audit H1): a token of role Write or more, a superuser, or a user who may
 /// INSERT or UPDATE a table that takes values from it (`takers`), and UPDATE one for `setval` (`set`), which can make
 /// later rows take values already taken, as Postgres asks UPDATE on the sequence for it. A user granted only SELECT, a
-/// read token, and work that lost its caller never move one; the node's own work does (`auth::as_node`). Nor does any
-/// caller at a door that reads only (`auth::reading`), whoever it is, nor in a transaction that reads only (`txn::reads_only`).
-async fn may_move(lake: &Lake, name: &str, s: &Sequence, set: bool) -> Result<()> {
+/// read token, and a scope that asks for no one never move one. Nor does a caller at a door that reads only
+/// (`auth::reading`, `Scope::reads_only_door`), whoever it is, nor a transaction that reads only (`txn::reads_only`).
+/// The node's own work moves it too: its scope is a whole admin's (`defaults::Node::of_node`), which meets the READ ONLY
+/// transaction check like any other (a read-only transaction refuses the node's work too).
+async fn may_move(lake: &Lake, name: &str, s: &Sequence, set: bool, scope: &crate::rights::Scope) -> Result<()> {
     use crate::rights::{Action, Object};
     let call = if set { "setval" } else { "nextval" };
     let refused = |why: &str| crate::codes::coded("42501", format!("permission denied for sequence {name}: {call} is {why}"));
-    let p = match crate::auth::current() {
-        Some(p) => p,
-        None if crate::auth::node_work() => return Ok(()),
-        None => return Err(refused("a writer's, and no one asks")),
-    };
-    if p.reads {
+    if scope.asker().is_none() {
+        return Err(refused("a writer's, and no one asks"));
+    }
+    if scope.reads_only_door() {
         // (Postgres's words, as a read-only transaction says them: a door that reads only writes nothing, a sequence's move neither)
         return Err(crate::codes::coded("25006", format!("cannot execute {call}() in a read-only transaction: this door reads only, and {call} moves sequence {name}")));
     }
@@ -433,14 +433,14 @@ async fn may_move(lake: &Lake, name: &str, s: &Sequence, set: bool) -> Result<()
         // (a transaction begun READ ONLY, or `default_transaction_read_only`: Postgres's 25006, whoever asks; 11-10 audit M3)
         return Err(crate::codes::coded("25006", format!("cannot execute {call}() in a read-only transaction: {call} moves sequence {name}")));
     }
-    if p.scope.whole() {
-        return match p.role >= crate::auth::Role::Write {
+    if scope.whole() {
+        return match scope.writer() {
             true => Ok(()),
             false => Err(refused("a writer's: this token reads only")),
         };
     }
     let asks: &[Action] = if set { &[Action::Update] } else { &[Action::Insert, Action::Update] };
-    let may = |t: &str| asks.iter().any(|a| crate::rights::may(&p, *a, Object::Table(t)).is_ok());
+    let may = |t: &str| asks.iter().any(|a| crate::rights::may_scoped(scope, *a, Object::Table(t)).is_ok());
     let owner = s.owned.as_deref().and_then(|o| o.rsplit_once('.')).map(|(t, _)| t);
     if owner.is_some_and(may) || takers(lake, name).await?.iter().any(|t| may(t)) {
         return Ok(());
@@ -507,9 +507,10 @@ impl crate::lake_state::LakeState for Takers {
 /// value its `nextval` gave.
 pub fn register(ctx: &SessionContext, lake: Arc<Lake>) {
     let session = crate::temp::here();
-    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake: lake.clone(), setval: false, session: session.clone(), signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
+    let asking = crate::rights::Asking::of(ctx); // (whom they move for: the session's scope, told as the statement's session gets it)
+    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake: lake.clone(), setval: false, session: session.clone(), asking: asking.clone(), signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(Current { lake: lake.clone(), session: session.clone(), signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
-    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake, setval: true, session: session.clone(), signature: Signature::variadic_any(Volatility::Volatile) })).into_scalar_udf());
+    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake, setval: true, session: session.clone(), asking, signature: Signature::variadic_any(Volatility::Volatile) })).into_scalar_udf());
 }
 
 /// `currval(name)`: the session's last `nextval` of the sequence. Asynchronous, so a sequence whose
@@ -564,6 +565,7 @@ struct Counter {
     lake: Arc<Lake>,
     setval: bool,
     session: Option<crate::temp::Named>,
+    asking: Arc<crate::rights::Asking>, // (its session's: `seq::may_move` asks its scope)
     signature: Signature,
 }
 
@@ -585,6 +587,7 @@ impl ScalarUDFImpl for Counter {
 #[async_trait::async_trait]
 impl AsyncScalarUDFImpl for Counter {
     async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let scope = self.asking.scope(); // (who asks: the planning session's)
         let rows = args.number_rows;
         let arrays: Vec<_> = args.args.iter().map(|a| a.to_array(rows)).collect::<DfResult<_>>()?;
         let text = |i: usize| datafusion::arrow::compute::cast(&arrays[i], &DataType::Utf8);
@@ -600,7 +603,7 @@ impl AsyncScalarUDFImpl for Counter {
                 by_name.entry(names.value(i)).or_default().push(i);
             }
             for (name, at) in by_name {
-                let values = crate::temp::SESSION.scope(session.clone(), next(&self.lake, &object_of(name), at.len())).await.map_err(err)?;
+                let values = crate::temp::SESSION.scope(session.clone(), next(&self.lake, &object_of(name), at.len(), &scope)).await.map_err(err)?;
                 at.iter().zip(values).for_each(|(i, v)| out[*i] = Some(v));
             }
             return Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))));
@@ -613,7 +616,7 @@ impl AsyncScalarUDFImpl for Counter {
         let mut out = vec![];
         for i in 0..rows {
             let called = called.as_ref().is_none_or(|c| c.as_boolean().value(i));
-            out.push(crate::temp::SESSION.scope(session.clone(), set(&self.lake, &object_of(names.value(i)), values.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(i), called)).await.map_err(err)?);
+            out.push(crate::temp::SESSION.scope(session.clone(), set(&self.lake, &object_of(names.value(i)), values.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(i), called, &scope)).await.map_err(err)?);
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
     }
@@ -621,32 +624,106 @@ impl AsyncScalarUDFImpl for Counter {
 
 #[cfg(test)]
 mod tests {
-    use crate::auth::{Principal, Role, WHO};
+    use crate::auth::{Principal, Role};
+    use crate::rights::Scope;
+    use crate::store::Lake;
+    use crate::users::{Access, Grant, On};
+    use super::Sequence;
+    use datafusion::prelude::SessionContext;
+    use std::sync::Arc;
 
-    /// A door that reads only (`auth::reading`) moves no sequence, for whoever asks there, the operator's token too, and
-    /// wherever its caller goes: into work spawned for it (`auth::carried`), as a view's query runs. The same caller moves
-    /// it at any other door, and the node's own work moves it at every one (11-09 audit H1). The harness's `listings`
-    /// reads a view that calls `nextval` through each door.
+    /// The words `may_move` says for `r`, or "ok".
+    fn said(r: anyhow::Result<()>) -> String { r.map_or_else(|e| format!("{e:#}"), |_| "ok".into()) }
+
+    /// A lake with a sequence `s` committed as `CREATE SEQUENCE` leaves it (no table it goes with).
+    async fn lake_with_s(dir: &std::path::Path) -> anyhow::Result<Arc<Lake>> {
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let s = Sequence { object_id: Default::default(), declared: vec![], last: 0, called: false, version: 0, owned: None };
+        lake.cat.commit(vec![(super::key("s"), crate::store::json(&s))], &[]).await?;
+        Ok(lake.arc())
+    }
+
+    /// A sequence moves for whoever may move it, and for no one else (11-09 audit H1): a scope is asked by its principal, so
+    /// a door that reads only, a read token, a scope that asks for no one, and a user with no grant on a table that takes its
+    /// values are each refused, in the words they were refused in before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_door_that_reads_only_moves_no_sequence() -> anyhow::Result<()> {
+    async fn a_sequence_moves_for_the_scope_that_asks() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-reads-{}", uuid::Uuid::new_v4()));
-        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let s = super::Sequence { object_id: Default::default(), declared: vec![], last: 0, called: false, version: 0, owned: None };
-        let moves = |set: bool| {
-            let (lake, s) = (lake.clone(), s.clone());
-            async move { super::may_move(&lake, "s", &s, set).await }
+        let lake = lake_with_s(&dir).await?;
+        let s = Sequence { object_id: Default::default(), declared: vec![], last: 0, called: false, version: 0, owned: None };
+        let owned_by_t = Sequence { owned: Some("t.x".into()), ..s.clone() };
+        let mover = |scope: &Scope, set: bool, s: &Sequence| {
+            let (lake, s, scope) = (lake.clone(), s.clone(), scope.clone());
+            async move { said(super::may_move(&lake, "s", &s, set, &scope).await) }
         };
-        let read_only = |r: anyhow::Result<()>, call: &str| r.is_err_and(|e| format!("{e:#}").contains(&format!("cannot execute {call}() in a read-only transaction")));
-        let admin = Principal::token(Role::Admin).at("test", None);
+        let user = |access: Access| Principal { name: "ann".into(), scope: Scope::granted(Arc::new(access)), ..Principal::of(Role::Read) }.asking();
+        let grant = |privilege: &str| Grant { privilege: privilege.into(), on: On::Table("t".into()), columns: vec![], rows: None };
+        let (door, read, write, admin) = (Principal::of(Role::Admin).reading().scope, Principal::token(Role::Read).scope, Principal::token(Role::Write).scope, Principal::token(Role::Admin).scope);
         for (set, call) in [(false, "nextval"), (true, "setval")] {
-            WHO.scope(admin.clone(), moves(set)).await?;
-            crate::auth::as_node(moves(set)).await?;
-            assert!(read_only(WHO.scope(admin.clone(), crate::auth::reading(moves(set))).await, call), "{call} at a door that reads only");
-            let spawned = WHO.scope(admin.clone(), crate::auth::reading(async { tokio::spawn(crate::auth::carried(moves(set))).await })).await?;
-            assert!(read_only(spawned, call), "{call} in work spawned at a door that reads only");
+            assert!(mover(&door, set, &s).await.contains(&format!("cannot execute {call}() in a read-only transaction: this door reads only")), "{call} at a door that reads only");
+            assert!(mover(&read, set, &s).await.contains("this token reads only"), "{call} by a read token");
+            assert!(mover(&Scope::nothing(), set, &s).await.contains("no one asks"), "{call} by a scope that asks for no one");
+            assert_eq!(mover(&write, set, &s).await, "ok", "{call} by a write token");
+            assert_eq!(mover(&admin, set, &s).await, "ok", "{call} by an admin token");
         }
-        assert!(WHO.scope(admin.clone(), crate::auth::reading(async { crate::auth::current().is_some_and(|p| p.reads) })).await, "reading marks its caller");
-        assert!(crate::auth::reading(async { crate::auth::current().is_none() }).await, "and makes no caller of none");
+        let inserts = user(Access::granted(vec![grant("insert")]));
+        assert_eq!(mover(&inserts.scope, false, &owned_by_t).await, "ok", "nextval for a user granted INSERT on the table that owns it");
+        assert!(mover(&inserts.scope, true, &owned_by_t).await.contains("UPDATE"), "setval needs UPDATE, not INSERT");
+        assert!(mover(&user(Access::granted(vec![grant("select")])).scope, false, &owned_by_t).await.contains("INSERT or UPDATE"), "a SELECT grant moves nothing");
+        assert!(mover(&inserts.scope, false, &s).await.contains("INSERT or UPDATE"), "a sequence no grant reaches");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A session carries the scope of the request planning it (`Scope::onto`), and its `nextval` and `setval` refuse a door that
+    /// reads only and a read token with the words above, through the UDFs, not only `may_move`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_s_sequence_calls_ask_its_scope() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-reads-{}", uuid::Uuid::new_v4()));
+        let lake = lake_with_s(&dir).await?;
+        for (scope, words) in [(Principal::of(Role::Admin).reading().scope, "read-only transaction"), (Principal::token(Role::Read).scope, "this token reads only")] {
+            for registered_first in [true, false] {
+                // (a statement's session registers them as it is made and is told its scope after: `query::session_reading`;
+                // a DEFAULT's, after: `defaults::Node`)
+                let ctx = SessionContext::new();
+                if registered_first {
+                    super::register(&ctx, lake.clone());
+                    scope.onto(&ctx);
+                } else {
+                    scope.onto(&ctx);
+                    super::register(&ctx, lake.clone());
+                }
+                for sql in ["SELECT nextval('s')", "SELECT setval('s', 5)"] {
+                    let e = ctx.sql(sql).await?.collect().await.expect_err(sql);
+                    assert!(format!("{e:#}").contains(words), "{sql} (registered first: {registered_first}): {e:#}");
+                }
+            }
+        }
+        let ctx = SessionContext::new();
+        super::register(&ctx, lake.clone());
+        Principal::token(Role::Write).scope.onto(&ctx);
+        // (a writer's may move it, told after its functions were registered: refused only for want of a leader, which this lake hasn't)
+        let e = ctx.sql("SELECT nextval('s')").await?.collect().await.expect_err("no leader here");
+        assert!(format!("{e:#}").contains("lake's leader") && !format!("{e:#}").contains("permission denied"), "{e:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A DEFAULT's `nextval` is planned for its node's scope (`defaults::Node`): the writer's, so a writer at a door that reads
+    /// only is refused as it is in a query, and no one asking is refused too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_default_s_nextval_asks_its_writers_scope() -> anyhow::Result<()> {
+        use crate::rules::Host;
+        let dir = std::env::temp_dir().join(format!("pondra-reads-{}", uuid::Uuid::new_v4()));
+        let lake = lake_with_s(&dir).await?;
+        let int = datafusion::arrow::datatypes::DataType::Int64;
+        let door = crate::defaults::Node::new(&lake, &Principal::of(Role::Admin).reading().scope);
+        let e = door.values("nextval('s')", 1, &int).await.expect_err("a door that reads only");
+        assert!(format!("{e:#}").contains("read-only transaction"), "{e:#}");
+        let none = crate::defaults::Node::new(&lake, &Scope::nothing());
+        let e = none.values("nextval('s')", 1, &int).await.expect_err("no one asks");
+        assert!(format!("{e:#}").contains("no one asks"), "{e:#}");
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

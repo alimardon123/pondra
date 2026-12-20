@@ -157,7 +157,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     // they are taken here. The session is looked for first: a USE with none says so, by name.
     if crate::path::is_use(sql) {
         let session = session()?;
-        set(&session, "search_path", crate::path::use_of(lake, sql).await?)?;
+        set(&session, "search_path", crate::path::use_of(lake, sql, scope).await?)?;
         return Ok(Done::Said(Kind::new("USE")));
     }
     if let Some(schema) = crate::path::set_schema(sql) {
