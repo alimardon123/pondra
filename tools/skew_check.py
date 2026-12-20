@@ -128,9 +128,10 @@ def main():
         "every answer equals one node's, without sharing": all(without["same"].values()),
         "every answer equals one node's, with hot partitions shared out": all(shared["same"].values()),
         "hot partitions were shared out": shared["splits"] > 0 and without["splits"] == 0,
-        # (0.2: since the join filters (step 11.8, 12-03) the run without sharing moves less, its busiest share 1.53-1.58
-        # at 2M rows against ADR-016's 1.95; shared out it is where it was, 1.27-1.28)
-        "the busiest node read much less": shared["busiest_over_average"] < without["busiest_over_average"] - 0.2,
+        # (0.2: since the join filters (step 11.8, 12-03) the run without sharing moves less, its busiest share 1.56 at 2M
+        # rows with h's join among the hot ones, against ADR-016's 1.95; shared out 1.24, where it was. The cap of 1.4 fails
+        # a loss in sharing itself, whatever the run without it does: L2's review)
+        "the busiest node read much less": shared["busiest_over_average"] < min(without["busiest_over_average"] - 0.2, 1.4),
         "no shuffle was given up and run again": without["reruns"] == 0 and shared["reruns"] == 0 and late["reruns"] == 0,
         "every answer equals one node's, with joins gone broadcast after all": all(late["same"].values()),
         "a join went broadcast after all only where a side under the cap may": late["broadcast"] > 0 and without["broadcast"] == 0 and shared["broadcast"] == 0,
