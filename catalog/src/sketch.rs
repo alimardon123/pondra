@@ -50,7 +50,7 @@ impl Sketches {
             }
             // (a null counts for nothing: its hash is NULL_HASH, which a value's is but once in 2^64. A column with none is read
             // without a look at each row)
-            match c.null_count() {
+            match c.logical_null_count() {
                 0 => hashes.iter().for_each(|&h| crate::hll_registers::add(regs, h)),
                 _ => hashes.iter().filter(|&&h| h != crate::hashes::NULL_HASH).for_each(|&h| crate::hll_registers::add(regs, h)),
             }
