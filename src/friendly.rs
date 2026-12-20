@@ -360,8 +360,8 @@ fn regex_aliases(sql: &str) -> bool {
 
 /// Whether a name given with AS is a word again in `sql`. True for every text that `alias_in_where`, `alias_later_in_list` or
 /// `alias_twice` says yes to, when the text has no quoted name: each of those looks reads the name after an AS and finds it
-/// as a word elsewhere. (Non-ASCII text is
-/// true too: `(?i)` folds `ſ` and the Kelvin sign onto `s` and `k`, so an AS of the regex may be a word of none here.)
+/// as a word elsewhere. (Non-ASCII text is true too: `(?i)` folds `ſ` and the Kelvin sign onto `s` and `k`, so an AS of
+/// the regex may be a word of none here.)
 fn as_name_met_again(sql: &str) -> bool {
     if !sql.is_ascii() {
         return true;
