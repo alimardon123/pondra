@@ -204,8 +204,9 @@ pub(crate) enum Event {
     Failed(String),
     /// `Opened::close`.
     Close,
-    /// The node's member claimed term n: the host leads it beside the node (`Lifecycle::hand_over`).
-    Lead(u64),
+    /// The node's member claimed a term, or found one led elsewhere: the host starts a node beside the node that leads or
+    /// follows it (`Lifecycle::hand_over`).
+    Beside(crate::lifecycle::Beside),
 }
 
 /// The lifecycle of a node in this process (`lifecycle::Lifecycle`): the program's, a library's (`hosted`) or a page's.
@@ -216,7 +217,7 @@ pub struct Native {
     host: Option<Host>, // (who is told of its failures and restarts, and takes its lake's moves: `Options::host`)
     claims: Arc<crate::node_state::Claims>, // (the node's: its restart says in them that it is coming back, `restart_with`)
     node: std::sync::OnceLock<std::sync::Weak<crate::node_state::NodeState>>, // (the node it is the lifecycle of: its restart lets its requests answer first)
-    handed: AtomicBool, // (its term is led beside it now: its own trouble ends it alone, never the node its host runs now)
+    handed: AtomicBool, // (a node beside it leads or follows now: its own trouble ends it alone, never the node its host runs now)
 }
 
 /// A node's state as the code below the hosts sees it, with this host's lifecycle: a guest's when `guest`.
@@ -233,7 +234,7 @@ pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: 
 }
 
 impl Native {
-    /// Is this node no longer the one its host runs? Its term is led beside it (`handed`), or it was halted (its work ended:
+    /// Is this node no longer the one its host runs? A node beside it leads or follows now (`handed`), or it was halted (its work ended:
     /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
     /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
     fn retired(&self) -> bool {
@@ -245,7 +246,7 @@ impl Native {
 impl crate::lifecycle::Lifecycle for Native {
     fn stop(&self, why: String) {
         if self.retired() {
-            eprintln!("a node its host no longer runs (it retired beside the one that leads, or was halted): {why}");
+            eprintln!("a node its host no longer runs (it retired beside the one its host runs now, or was halted): {why}");
             return;
         }
         stop(why, self.host.as_ref())
@@ -259,11 +260,14 @@ impl crate::lifecycle::Lifecycle for Native {
         let node = self.node.get().and_then(std::sync::Weak::upgrade);
         restart_with(self.guest, &self.claims, why, carried, self.host.as_ref(), node.as_deref())
     }
-    fn hand_over(&self, why: &str, term: u64) -> bool {
+    fn hand_over(&self, why: &str, beside: crate::lifecycle::Beside) -> bool {
         let Some(host) = self.host.as_ref().filter(|h| !self.guest && restarts_in_place(Some(h))) else { return false };
         self.handed.store(true, SeqCst);
-        self.say(&format!("{why}: term {term} is led beside this node, in this process"));
-        host.tell(Event::Lead(term));
+        match beside {
+            crate::lifecycle::Beside::Lead(n) => self.say(&format!("{why}: term {n} is led beside this node, in this process")),
+            crate::lifecycle::Beside::Follow => self.say(&format!("{why}: a node beside this one follows it, in this process")),
+        }
+        host.tell(Event::Beside(beside));
         true
     }
     /// (a library's host and a `pondra sql` guest's shell show only trouble, so there it is not said)
@@ -7994,6 +7998,7 @@ mod tests {
     /// `pondra.usage` (step 12) counts each table's and view's statements in the history: reads by how many users, the last,
     /// the top readers, writes and the last; one nobody used has a row of 0s. A failed statement counts for nothing. A user
     /// granted SELECT on `t` and `copy_t` sees those two, counted from her own statements, as `pondra.history` shows her.
+    /// `since` is the oldest statement the counts read (the history's first, to each asker hers), null with history off.
     #[tokio::test]
     async fn usage_counts_each_objects_statements_from_the_history() {
         use crate::users::{Access, Grant, On};
@@ -8035,31 +8040,41 @@ mod tests {
                 Arc::new(StringArray::from(vec!["write", "write", "write", "write", "write", "read", "ddl"])),
             ]).unwrap();
             let history: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![history]]).unwrap());
-            let ask = |scope: crate::rights::Scope| {
+            let ask_with = |scope: crate::rights::Scope, kept: bool| {
                 let (lake, history) = (lake.clone(), history.clone());
                 async move {
                     let ctx = datafusion::prelude::SessionContext::new();
-                    let seen = crate::history::visible(&ctx, history, &scope).ok();
+                    let seen = crate::history::visible(&ctx, history, &scope).ok().filter(|_| kept);
                     ctx.register_table("usage", Box::pin(crate::usage::table(&lake, &ctx, seen, &scope)).await.unwrap()).unwrap();
                     rows_of(&ctx.sql("SELECT * FROM usage ORDER BY name").await.unwrap().collect().await.unwrap())
                 }
             };
+            let ask = |scope: crate::rights::Scope| ask_with(scope, true);
             assert_eq!(ask(node.scope.clone()).await, [
-                "copy_t | table | 0 | 0 | - | - | 3 | 1970-01-01T00:00:03Z",
-                "t | table | 4 | 2 | 1970-01-01T00:00:06Z | ann (3), carl (1) | 1 | 1970-01-01T00:00:04Z",
-                "u | table | 0 | 0 | - | - | 0 | -",
-                "v | view | 1 | 1 | 1970-01-01T00:00:03Z | bob (1) | 0 | -",
-            ], "everything, to the node: u is unused");
+                "copy_t | table | 0 | 0 | - | - | 3 | 1970-01-01T00:00:03Z | 1970-01-01T00:00:01Z",
+                "t | table | 4 | 2 | 1970-01-01T00:00:06Z | ann (3), carl (1) | 1 | 1970-01-01T00:00:04Z | 1970-01-01T00:00:01Z",
+                "u | table | 0 | 0 | - | - | 0 | - | 1970-01-01T00:00:01Z",
+                "v | view | 1 | 1 | 1970-01-01T00:00:03Z | bob (1) | 0 | - | 1970-01-01T00:00:01Z",
+            ], "everything, to the node: u is unused since the history's first statement");
             let grants = Arc::new(Access::granted(vec![
                 Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None },
                 Grant { privilege: "select".into(), on: On::Table("copy_t".into()), columns: vec![], rows: None },
             ]));
             let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
             assert_eq!(ask(ann.scope).await, [
-                "copy_t | table | 0 | 0 | - | - | 2 | 1970-01-01T00:00:02Z",
-                "t | table | 3 | 1 | 1970-01-01T00:00:04Z | ann (3) | 1 | 1970-01-01T00:00:04Z",
+                "copy_t | table | 0 | 0 | - | - | 2 | 1970-01-01T00:00:02Z | 1970-01-01T00:00:01Z",
+                "t | table | 3 | 1 | 1970-01-01T00:00:04Z | ann (3) | 1 | 1970-01-01T00:00:04Z | 1970-01-01T00:00:01Z",
             ], "what she may read, from her own statements");
-            assert_eq!(ask(crate::rights::Scope::everything()).await.len(), 4, "a scope that names no one: every object, no statement");
+            let nobody = ask(crate::rights::Scope::everything()).await;
+            assert_eq!(nobody.len(), 4, "a scope that names no one: every object, no statement");
+            assert!(nobody.iter().all(|r| r.ends_with("| 0 | - | -")), "no statement of its own: no since: {nobody:?}");
+            // (history off: no counts, and no since, so nothing reads as never used)
+            assert_eq!(ask_with(node.scope.clone(), false).await, [
+                "copy_t | table | 0 | 0 | - | - | 0 | - | -",
+                "t | table | 0 | 0 | - | - | 0 | - | -",
+                "u | table | 0 | 0 | - | - | 0 | - | -",
+                "v | view | 0 | 0 | - | - | 0 | - | -",
+            ], "history off");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })

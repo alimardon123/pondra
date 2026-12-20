@@ -855,16 +855,30 @@ impl Backend {
     }
 
     /// A new statement while this node stops: refused, so it goes to another node, as a new connection does (`drain.rs`).
-    fn stopping(&self) -> PgWireResult<()> {
-        match self.app.lake.node.drain.draining() {
-            true => Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into())))),
-            false => Ok(()),
+    /// But a statement of a transaction at work when the stop came is taken, so the transaction ends, committed or rolled
+    /// back by its client (ADR-079): the stop waits for it (`txn::working`), and for the statement by the count this gives,
+    /// which its caller holds until it ends (a COMMIT takes its transaction out of the book first). A transaction whose
+    /// statement is refused is rolled back now, its locks let go: its COMMIT can't land half of it later.
+    fn stopping(&self) -> PgWireResult<Option<crate::node_state::Busy>> {
+        let d = &self.app.lake.node.drain;
+        if !d.draining() {
+            return Ok(None); // (one atomic load outside a drain)
         }
+        // (only a stop takes them: a restart to rejoin or to follow a newer leader can't commit them, their locks being at a
+        // leader that is gone)
+        let named = d.stopping().then(|| self.named()).flatten();
+        if let Some(n) = &named {
+            if d.waits(crate::env::secs("PONDRA_DRAIN_SECS")) && crate::txn::works(&n.at, &n.name) {
+                return Ok(Some(d.carried()));
+            }
+            crate::txn::end(&n.at, &n.name);
+        }
+        Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))))
     }
 
     /// `run`, a panic in it answered as an error (`panics.rs`); in a transaction, an error fails it.
     async fn caught(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
-        self.stopping()?;
+        let _taken = self.stopping()?; // (held until the statement ends: the stop waits for it)
         // (boxed where it is made, as each statement future here is: moved by value through `panics::door`,
         // `audit::statement` and `authored::door`, its 100 KB and more were copied at each, 60% of a remembered answer's
         // instructions at this door)
@@ -1035,7 +1049,7 @@ impl Backend {
     /// stops, in its user's quota and timeout, one line of the audit log and of `pondra.history` as it ends, or now if it
     /// is refused; and counted by the drain until it ends, as an answer sent in pieces is (`Drain::carried`).
     async fn copy_in<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, sql: &str, c: Copy) -> PgWireResult<Response> {
-        self.stopping()?;
+        let _taken = self.stopping()?; // (the pending COPY holds its own `carried` and `talking` marks until it ends, below: this one ends here)
         let mut held = crate::audit::Held::new::<PgWireError>(&self.app, &self.who(), sql).await?;
         let (begun, unseen) = crate::rights::noting(self.copy_begun(client, c)).await; // (a table it can't see: refused in the audit log)
         held.told_unseen(unseen);

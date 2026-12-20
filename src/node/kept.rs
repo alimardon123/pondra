@@ -2,7 +2,8 @@
 //! (`library::Opened`), and each database of a folder of lakes (`dbserver.rs`), several in one process. The node never
 //! takes the process down: a restart halts it and starts it again in place, and a failure stops it and says why to every
 //! request after, until it is closed. Its host reaches it through its doors while it runs (`Running`). A node whose member
-//! claims a term is followed by one that leads it beside it, in place (ADR-077 part 2): the claimer retires once it answers.
+//! claims a term, or finds a newer one led elsewhere, is followed by one started beside it that leads or follows from it, in
+//! place (ADR-077 part 2): the old node retires once it answers.
 use super::{Event, Held, Host, Node, Options, Restarting};
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
@@ -108,7 +109,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
     // node's accept loops end at its door's close, instead of waiting in the backlog of a node that won't start again; a
     // restart and a move keep them for the next start)
     let quiet = program.as_ref().map_or(Duration::ZERO, Host::idle_exit); // (`--idle-exit`: zero for never)
-    // (the claimer that a start beside leads, and what the next start is handed by it: `Event::Lead`)
+    // (the old node a start beside leads or follows from, and what the next start is handed by it: `Event::Beside`)
     let mut handing: Option<(Arc<super::run::Handover>, Retiring)> = None;
     // (its doors are there exactly while the node runs: a request at any other time is told why)
     let set = |s: State| {
@@ -123,7 +124,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
         set(State::Starting);
         // (a start can be told to restart by a task it started, or unwind with `Restarting` itself)
         let held = Arc::new(Held::default()); // (this start's: a start dropped midway still ends what it started, `halt`)
-        // (a start after a claim is handed the claimer's term, log and lake: `Event::Lead`, not a restart)
+        // (a start beside is handed the old node's log and lake, and its claim when it leads: `Event::Beside`, not a restart)
         let o = match &handing {
             Some((h, _)) => Options { handover: Some(h.clone()), ..options.clone() },
             None => options.clone(),
@@ -132,11 +133,11 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
         let why = tokio::select! {
             started = start => {
                 if !matches!(started, Ok(Ok(_))) {
-                    drop(handing.take()); // (a start beside that didn't lead: the claimer halts, and what follows is a start's failure, as before)
+                    drop(handing.take()); // (a start beside that didn't lead or follow: the old node halts, and what follows is a start's failure, as before)
                 }
                 match started {
                     Ok(Ok(mut node)) => {
-                        // (the start beside led: the claimer retires now, beside it)
+                        // (the start beside leads or follows: the old node retires now, beside it)
                         let mut retiring = handing.take().map(|(_, r)| Box::pin(retire(r)));
                         *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { router: node.router(), pg: node.pg(), kafka: node.kafka(), flight: node.flight() });
                         set(State::Running);
@@ -184,11 +185,11 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             }
                         };
                         match next {
-                            Some(Event::Lead(term)) => {
-                                // The node's member claimed `term`: the next start leads it beside this node, handed its claim,
-                                // replica log and lake (`Node::handing_over`, which first stops this node taking connections).
-                                // Not a restart: not counted.
-                                let handed = Arc::new(node.handing_over(term));
+                            Some(Event::Beside(beside)) => {
+                                // The node's member claimed a term, or found one led elsewhere: the next start leads it or follows
+                                // it beside this node, handed its replica log and lake, and its claim when it leads
+                                // (`Node::handing_over`, which first stops this node taking connections). Not a restart: not counted.
+                                let handed = Arc::new(node.handing_over(beside));
                                 running.lock().unwrap_or_else(PoisonError::into_inner).take(); // (its doors are the next node's once it serves)
                                 drop(retiring.take()); // (one retires at a time: an earlier one halts now)
                                 handing = Some((handed, Retiring(held, Some(node))));
@@ -263,12 +264,16 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                 }
             },
             e = events.recv() => {
-                drop(handing.take()); // (a start beside that is told anything: the claimer halts, as the start gives up)
+                drop(handing.take()); // (a start beside that is told anything: the old node halts, as the start gives up)
                 match e {
-                    Some(Event::Lead(term)) => {
+                    Some(Event::Beside(crate::lifecycle::Beside::Lead(term))) => {
                         held.coming_back();
                         halt(&held, None);
                         format!("term {term} was claimed before the node served")
+                    }
+                    Some(Event::Beside(crate::lifecycle::Beside::Follow)) => {
+                        halt(&held, None);
+                        "a newer term was led elsewhere before the node served".to_string()
                     }
                     Some(Event::Restart(why)) => {
                         halt(&held, None); // (the start's future is dropped: what it took goes with its statics)
@@ -319,7 +324,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
     }
 }
 
-/// A node retiring: the one that claimed a term, which a node started beside it leads (ADR-077 part 2). Halted when this
+/// A node retiring: the old node, which a node started beside it leads or follows from (ADR-077 part 2). Halted when this
 /// goes, however that comes: its wait ended (`retire`), the start beside failed, or its host closed, restarted or moved,
 /// or the sim killed the member (the supervisor's future dropped).
 struct Retiring(Arc<Held>, Option<Node>);
