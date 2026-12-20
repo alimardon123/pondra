@@ -53,11 +53,16 @@ pub struct Note {
     requests: Option<crate::requests::Counts>, // (the bucket requests it made here: `requests.rs`)
     pub(crate) columns: Option<std::collections::BTreeSet<(String, String)>>, // (each table's or view's columns its queries named: `named_columns`)
     pub(crate) ids: std::collections::BTreeMap<String, String>, // (each table's and view's lasting id, by its name here, as its reads found it: `resolved`)
+    id: Option<String>, // (its id, made the first time it is asked for: its row's, and its rows' author's, W1 `statement_id`)
 }
 
 impl Note {
     /// The rows the statement answered with, when it said how many (its span's `db.response.returned_rows`).
     pub fn rows(&self) -> Option<u64> { self.rows }
+
+    /// The note of a statement whose work came in several messages (`audit::Held`, a COPY FROM STDIN): nothing but its id,
+    /// which its rows named as it wrote them (W1).
+    pub fn of_statement(id: String) -> Note { Note { id: Some(id), ..Default::default() } }
 }
 
 /// What a write wrote, as `touched` keeps it: the table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes
@@ -118,6 +123,11 @@ pub async fn noted<T>(f: impl std::future::Future<Output = T>) -> (T, Note) {
     note.requests = Some(requests.counts());
     (out, note)
 }
+
+/// The id of the statement running here (`noted`), made the first time it is asked for: what its row in `pondra.history`
+/// is under, and what the rows it writes name as theirs (`log::By::statement`, through `auth::Principal::author`, W1). None
+/// outside a statement: a row door's rows (`/append`, DoPut, Kafka), the node's own work.
+pub fn statement_id() -> Option<String> { NOTE.try_with(|(_, note)| note.lock().unwrap().id.get_or_insert_with(crate::runs::new_id).clone()).ok() }
 
 fn with(f: impl FnOnce(Instant, &mut Note)) {
     let _ = NOTE.try_with(|(start, note)| f(*start, &mut note.lock().unwrap()));
@@ -435,7 +445,7 @@ pub(crate) fn page_ended(app: &App, by: &crate::auth::Principal, class: &'static
 
 /// A row, as `by` did it (none: the node).
 #[allow(clippy::too_many_arguments)]
-fn record(app: &App, by: Option<&crate::auth::Principal>, class: &'static str, sql: &str, outcome: &'static str, error: Option<String>, took: Duration, note: Note, page: bool) {
+fn record(app: &App, by: Option<&crate::auth::Principal>, class: &'static str, sql: &str, outcome: &'static str, error: Option<String>, took: Duration, mut note: Note, page: bool) {
     if !on() || app.log.is_none() || !app.members.keeps_records() {
         return; // (a read-only node writes nothing)
     }
@@ -450,7 +460,8 @@ fn record(app: &App, by: Option<&crate::auth::Principal>, class: &'static str, s
         // (a library's host or a `pondra sql` guest doesn't print it: `Lifecycle::say`. It is in pondra.history)
         app.lake.node.life.say(&format!("slow statement: {} ms, {user} by {door}{}: {}", took.as_millis(), note.nodes.map(|n| format!(" on {n} nodes")).unwrap_or_default(), cut(statement.replace('\n', " "), 300)));
     }
-    let line = Line { at: crate::log::now_ms(), id: crate::runs::new_id(), user, door, from, session: crate::temp::current(), class, statement, sql: sql.to_string(), outcome, error, ms: took.as_millis() as i64, note };
+    let id = note.id.take().unwrap_or_else(crate::runs::new_id); // (the one its rows name, when it wrote any: `statement_id`)
+    let line = Line { at: crate::log::now_ms(), id, user, door, from, session: crate::temp::current(), class, statement, sql: sql.to_string(), outcome, error, ms: took.as_millis() as i64, note };
     let tx = history.writer.get_or_init(|| writer(app, TABLE, crate::ddl::Ddl::HistoryLog, Duration::from_secs(1), batch));
     let _ = tx.send(line);
 }
@@ -868,6 +879,18 @@ pub fn empty() -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A statement's id is made the first time it is asked for, stays the same for the rest of it, and is the note's, under
+    /// which its row is written; outside a statement there is none (W1: what its rows name, `Principal::author`).
+    #[tokio::test]
+    async fn a_statement_has_one_id_its_rows_and_its_row_share() {
+        assert_eq!(statement_id(), None, "no statement here");
+        let ((first, again), note) = noted(async { (statement_id(), statement_id()) }).await;
+        assert!(first.is_some() && first == again, "{first:?} {again:?}");
+        assert_eq!(note.id, first, "its row is written under it (`record`)");
+        assert_eq!(noted(async {}).await.1.id, None, "a statement nobody asked made none: its row makes its own");
+        assert_eq!(Note::of_statement("x".into()).id.as_deref(), Some("x"));
+    }
     use datafusion::arrow::array::{Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
 

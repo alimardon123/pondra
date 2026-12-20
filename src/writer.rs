@@ -664,8 +664,12 @@ impl Writer {
     }
 
     /// Rows `shape` made, into the log's queue, with the rows their checks' findings make (`views::table_checked`), which
-    /// commit with them.
-    pub async fn queue(&self, shaped: Shaped, src: Src) -> Result<Queued, Refused> {
+    /// commit with them. They name their caller as who made them (`Principal::author`, W1), unless `src` names someone already
+    /// (a COPY's, under its statement's id).
+    pub async fn queue(&self, shaped: Shaped, mut src: Src) -> Result<Queued, Refused> {
+        if src.by.is_none() {
+            src.by = Some(self.who.author());
+        }
         let shaped = match shaped.expected().is_empty() {
             true => shaped,
             false => {
