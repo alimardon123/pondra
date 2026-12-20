@@ -3166,7 +3166,7 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
                 None => k,
             });
         }
-        return Ok((keys.context("no table")?.distinct()?.collect().await?, None));
+        return Ok((frame_rows(&lake.node, keys.context("no table")?.distinct()?).await?, None));
     }
     // (the lowest key node's keys over the changed rows, through the nodes under it alone: a filter there,
     // the view's WHERE under a GROUP BY, cuts the keys as it cuts the view's rows)
@@ -4105,7 +4105,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
                     true => vec![],
                     false => {
                         let keys = sys.read_batches(cols(&written, &by)?)?.alias("__keys")?;
-                        then.clone().join_on(keys, JoinType::LeftSemi, on(&by, "__keys"))?.collect().await?
+                        frame_rows(&lake.node, then.clone().join_on(keys, JoinType::LeftSemi, on(&by, "__keys"))?).await?
                     }
                 };
                 (by, some(&old), some(&w.new).iter().map(live).collect::<Result<Vec<_>>>()?)
@@ -4192,8 +4192,8 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
         // (every group: the ones it holds, and the ones its query gives now)
         let named = keys.iter().map(|k| format!("\"{}\"", k.replace('"', "\"\""))).collect::<Vec<_>>().join(", ");
         let held = format!("SELECT {named} FROM {}", crate::write::sql_name(target));
-        let held = session_for(lake, &held, "", Some(at), scope).await?.sql(&held).await?.collect().await?;
-        for b in held.iter().chain(&now.clone().collect().await?) {
+        let held = frame_rows(&lake.node, session_for(lake, &held, "", Some(at), scope).await?.sql(&held).await?).await?;
+        for b in held.iter().chain(&frame_rows(&lake.node, now.clone()).await?) {
             let idx = keys.iter().map(|k| b.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?;
             touched.push(b.project(&idx)?);
         }
@@ -4203,7 +4203,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
         return Ok((vec![], vec![]));
     }
     let rows = match plain {
-        false => now.collect().await?,
+        false => frame_rows(&lake.node, now).await?,
         true => {
             let t = MemTable::try_new(touched[0].schema(), vec![touched.clone()])?;
             let groups = LogicalPlanBuilder::scan("__touched", datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?;
