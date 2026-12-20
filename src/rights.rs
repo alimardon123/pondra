@@ -335,8 +335,8 @@ fn may_in(name: &str, role: Role, scope: &Scope, action: Action, object: Object,
         };
         return Err(Refusal::new(format!("this {} may not {}: it needs {needs}", if token { "token" } else { "user" }, action.words())));
     }
-    let Object::Table(name) = object else { return Ok(()) };
-    let table = scope.own(name).unwrap_or_else(|| catalog_name(name)); // (its branch's table: its grants here, `Scope::own`)
+    let Object::Table(t) = object else { return Ok(()) };
+    let table = scope.own(t).unwrap_or_else(|| catalog_name(t)); // (its branch's table: its grants here, `Scope::own`)
     // (the lake's records and a table's old versions: Pondra writes them, and only a superuser streams their rows; SQL
     // reads the records through `pondra.audit` and `pondra.history`, which show a user its own statements only)
     if crate::sys::hidden(&table) && (action.writes() || action == Action::Define) {
@@ -447,7 +447,7 @@ impl datafusion::common::config::ExtensionOptions for Asked {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
     fn cloned(&self) -> Box<dyn datafusion::common::config::ExtensionOptions> { Box::new(self.clone()) }
     fn set(&mut self, _: &str, _: &str) -> datafusion::common::Result<()> {
-        Err(datafusion::common::DataFusionError::External(crate::codes::coded("42501", "who is asking is set by the door, not by SET").into()))
+        Err(crate::codes::for_datafusion(crate::codes::coded("42501", "who is asking is set by the door, not by SET")))
     }
     fn entries(&self) -> Vec<datafusion::common::config::ConfigEntry> { vec![] } // (so `SHOW ALL` lists nothing)
 }
@@ -1241,7 +1241,7 @@ mod tests {
     /// `may_scoped` decides as `may` does, for a token and a user with grants; a scope with no asker is refused.
     #[test]
     fn may_scoped_decides_as_may_does() {
-        let ann = user(&[("select", On::Table("t".into()), &[]), ("insert", On::Table("t".into()), &[])]);
+        let ann = user(&[("select", On::Table("t".into()), &[]), ("insert", On::Table("t".into()), &[])]).asking(); // (a door's principal: its scope knows whom it is for)
         let cases = [
             (ann.clone(), Action::Insert, Object::Table("t")),
             (ann.clone(), Action::Delete, Object::Table("t")),
