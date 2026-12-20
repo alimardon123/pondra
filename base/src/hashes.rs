@@ -319,11 +319,18 @@ fn fill(a: &dyn Array, out: &mut Vec<u64>) -> Result<()> {
         t => return not_impl_err!("no stable hash for {t}"),
     }
     // A null row is NULL_HASH whatever its values hashed to. (A null buffer with no nulls, as a nullable column's batches
-    // often carry, needs no pass.)
+    // often carry, needs no pass; one with some is read 64 rows to a word, and only a null's bit is visited.)
     if let Some(nulls) = a.logical_nulls().filter(|n| n.null_count() > 0) {
-        for (h, valid) in out[start..].iter_mut().zip(nulls.iter()) {
-            if !valid {
-                *h = NULL_HASH;
+        let hashes = &mut out[start..];
+        for (word, valid) in nulls.inner().bit_chunks().iter_padded().enumerate() {
+            let mut null = !valid;
+            while null != 0 {
+                let i = word * 64 + null.trailing_zeros() as usize;
+                if i >= hashes.len() {
+                    break; // (the last word's padding)
+                }
+                hashes[i] = NULL_HASH;
+                null &= null - 1;
             }
         }
     }
@@ -720,6 +727,18 @@ mod tests {
         for a in &arrays {
             assert_eq!(hashes_of(a.as_ref()), want);
             assert_eq!(hashes_of(a.slice(3, 20).as_ref()), want[3..23].to_vec());
+        }
+    }
+
+    /// The null pass reads the bitmap 64 rows to a word: nulls on and around word edges, in arrays sliced at and off an
+    /// edge, are NULL_HASH and every other row its value's hash.
+    #[test]
+    fn nulls_at_word_edges_hash_as_null() {
+        let null = |i: i64| i % 7 == 0 || [63, 64, 65, 127, 128, 199].contains(&i);
+        let a = Int64Array::from((0..200i64).map(|i| (!null(i)).then_some(i * 3)).collect::<Vec<_>>());
+        for (at, len) in [(0, 200), (5, 150), (64, 100), (130, 70), (63, 2)] {
+            let want: Vec<u64> = (at..at + len).map(|i| if null(i as i64) { NULL_HASH } else { int_hash(i as i64 * 3) }).collect();
+            assert_eq!(hashes_of(&a.slice(at, len)), want, "slice at {at}, {len} rows");
         }
     }
 
