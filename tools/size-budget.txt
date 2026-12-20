@@ -59,7 +59,13 @@
 # and 11, L1's own Iceberg tables): no one change is large, and no merge since changed the lock file, so the bytes are
 # our own code. The catalog cut's raise left 0.25% for growth, used up in four hours. Raised on the owner's go-ahead
 # (12-13, on a card). Again about 2% for growth.
-linux-x64 191800000 69700000
+# 12-20, at 252a85714 (main's own run 50608385925): the program 191,300,080 bytes, its download 69,866,598, 500 KB under
+# and 167 KB past the line. Main has been red on the download since 0b9adc04c (12-19 13:16, run 50491932461: 69,752,253,
+# 52 KB over), growing with each merge since (12-19 and 12-20: steps 8, 10, 11 and 12, lead in place, the audits' fixes):
+# no one change is large, and no merge since changed the lock file, so the bytes are our own code. A red main builds no
+# pondra-linux-x64, so the nightly cluster bench and the soak had no binary. Raised on the owner's go-ahead (12-20, on a
+# card) to 195,200,000 and 71,300,000, again about 2% for growth; the size pass right after the redesign cuts it back.
+linux-x64 195200000 71300000
 #
 # A pull request's own build is held to linux-x64-release (build.yml), so a pull request that adds bytes fails itself,
 # not main after it. That build is the release profile (no LTO, 16 codegen units, not stripped), about twice the
