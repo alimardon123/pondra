@@ -136,7 +136,8 @@ pub struct Session {
 /// A node's sessions, a state of its home lake (they were the process's): each one's temporary tables, views and
 /// settings (`Session`), as `with` makes them, and a count of their changes (`changes`). `reap` ends the idle ones.
 pub struct Sessions {
-    all: Mutex<HashMap<String, Session>>,
+    /// (by a fast hash: a statement looks its session up some ten times)
+    all: Mutex<datafusion::common::HashMap<String, Session>>,
     changes: tokio::sync::watch::Sender<u64>,
     /// Its sessions' transactions (`txn::Book`).
     pub(crate) book: Mutex<crate::txn::Book>,
