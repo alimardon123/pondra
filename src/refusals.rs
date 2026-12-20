@@ -132,8 +132,9 @@ impl Refusals {
     /// tokenized only where an entry's first word starts it and its other words are in it (a byte scan), so a CREATE
     /// TABLE pays nothing.
     fn refusal(&self, sql: &str, taken: impl Fn(&str) -> usize) -> Option<(&'static Refused, String)> {
-        let first = crate::text::head(sql);
-        let spelled = |r: &Refused| r.words[0].as_bytes().eq_ignore_ascii_case(first.as_str().as_bytes()) && r.words[1..].iter().all(|w| *w == "*" || crate::text::contains_ci(sql, w));
+        let head = crate::text::head(sql);
+        let first = head.as_str().as_bytes();
+        let spelled = |r: &Refused| r.words[0].as_bytes().eq_ignore_ascii_case(first) && r.words[1..].iter().all(|w| *w == "*" || crate::text::contains_ci(sql, w));
         let mut entries: Vec<&'static Refused> = self.all.iter().copied().filter(|r| spelled(r)).collect();
         if entries.is_empty() {
             return None;
