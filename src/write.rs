@@ -1940,7 +1940,7 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
         // (`nextval` in rows of VALUES: taken here, in the rows' order: `seq::taken`)
         let used = std::cell::RefCell::new(vec![]);
         crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).inspect(|d| used.borrow_mut().push(d.clone())), scope)?;
-        let taken = std::cell::RefCell::new(crate::seq::taken(lake, &used.into_inner()).await?);
+        let taken = std::cell::RefCell::new(crate::seq::taken(lake, &used.into_inner(), scope).await?);
         return crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).map(|d| crate::seq::put(&d, &mut taken.borrow_mut())), scope);
     }
     crate::rules::rows::whole_for(table, &columns, names, query, parsed, &default, scope)
@@ -2089,8 +2089,8 @@ pub async fn follows(lake: &Lake, table: &str) -> Result<bool> {
 
 /// Run a row query here, its rows shaped once for `t`, the table `name` (`shaped`): in the table's column order and types,
 /// with `how` saying which rules they meet. `lake` is the table's own: the one a DEFAULT's `nextval` takes its values from.
-pub async fn rows(lake: &Lake, ctx: &SessionContext, t: &Arc<crate::rules::Table>, name: &str, sql: &str, how: crate::rules::How) -> Result<crate::rules::Shaped> {
-    shaped(lake, t, name, planned(ctx, &t.schema, sql).await?, how).await
+pub async fn rows(lake: &Lake, ctx: &SessionContext, t: &Arc<crate::rules::Table>, name: &str, sql: &str, how: crate::rules::How, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
+    shaped(lake, t, name, planned(ctx, &t.schema, sql).await?, how, scope).await
 }
 
 /// A query's rows as planned in `ctx`, before they fit the table (`rows`); None when it gives none.
@@ -2115,8 +2115,8 @@ pub(crate) async fn planned(ctx: &SessionContext, target: &SchemaRef, sql: &str)
 /// A query's rows (`all`; None: it gave none) shaped once for `t`, the table `name` (`rules::shape`): by position, the
 /// columns left out at the end given their DEFAULT, held forms, the checks, and for `How::Insert` no key twice. `home` is the
 /// table's own lake: the one a DEFAULT's `nextval` takes its values from.
-async fn shaped(home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How) -> Result<crate::rules::Shaped> {
-    crate::rules::shape(t, name, positional(t, all), how, &crate::defaults::Node::new(home)).await
+async fn shaped(home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
+    crate::rules::shape(t, name, positional(t, all), how, &crate::defaults::Node::new(home, scope)).await
 }
 
 /// A query's rows as `rules::shape` takes them: by position, or none (`all` None), in the table's columns already.
@@ -2144,7 +2144,7 @@ pub async fn rows_of(lake: &Lake, home: &Lake, t: &Arc<crate::rules::Table>, nam
 /// `rows_of` for rows already made (`all`: a query's rows by position, None: it gave none): shaped once for `t` and held to
 /// the writer's INSERT row filter, as `rows_of` does them.
 pub(crate) async fn rows_from(lake: &Lake, home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
-    let rows = shaped(home, t, name, all, how).await?;
+    let rows = shaped(home, t, name, all, how, scope).await?;
     if std::ptr::eq(lake, home) {
         held(lake, name, rows.rows(), scope).await?;
     }
@@ -2362,7 +2362,7 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
         let (left, right): (Vec<String>, Vec<String>) = (0..l.columns.len()).map(|i| (format!("__c{i}"), format!("__k{i}"))).unzip();
         let (left, right): (Vec<&str>, Vec<&str>) = (left.iter().map(String::as_str).collect(), right.iter().map(String::as_str).collect());
         let mut stream = children.join(parents, JoinType::LeftAnti, &left, &right, None)?.execute_stream().await?;
-        let node = crate::defaults::Node::new(lake);
+        let node = crate::defaults::Node::of_node(lake); // (`held` probes a parent's rows and plans no DEFAULT: the node's own work, as `settled`'s caller has no scope)
         let (mut count, mut orphans) = (0i64, vec![]);
         while let Some(b) = stream.next().await {
             let b = b?;
@@ -2587,6 +2587,7 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
     let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
+    let scope = crate::rights::Scope::of_session(ctx.state().config()); // (whom the DEFAULTs' `nextval`s move for: the session's, `session_for`)
     // (the query's start: a left-out column's `DEFAULT now()` is the `now()` its SELECT gives)
     let at = df.clone().into_parts().0.execution_props().query_execution_start_time;
     let (columns, df, rules) = match &meta {
@@ -2614,7 +2615,7 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
     let sink = Arc::new(Sink::default()); // (this try's: a second makes its own)
     let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| match &rules {
-        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, rows, sink.clone()),
+        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, scope.clone(), rows, sink.clone()),
         None => refusals(rows),
     }).map(|rows| match stamp {
         Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
@@ -2632,7 +2633,7 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
 /// the files hold (ADR-022). A value the query's reader refuses as its column's type (`read_csv`'s `types`) gets the words a
 /// cast's refusal gets (`refusals`).
 /// What the table's checks that keep or leave out a row find goes into `sink`, for the write's commit.
-fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, rows: datafusion::execution::SendableRecordBatchStream, sink: Arc<Sink>) -> datafusion::execution::SendableRecordBatchStream {
+fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, scope: crate::rights::Scope, rows: datafusion::execution::SendableRecordBatchStream, sink: Arc<Sink>) -> datafusion::execution::SendableRecordBatchStream {
     use futures::StreamExt;
     let stored: Vec<_> = t.schema.fields().iter().map(|f| match t.column(f.name()) {
         Some(c) => Arc::new(f.as_ref().clone().with_name(&c.stored)), // (by lookup, each at once: `b` stored as `a` while `a` is `a~2`)
@@ -2641,10 +2642,10 @@ fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, name
     let out = Arc::new(datafusion::arrow::datatypes::Schema::new(stored));
     let (schema, table) = (out.clone(), table.to_string());
     let shaped = refusals(rows).then(move |b| {
-        let (lake, t, table, names, out, sink) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone(), sink.clone());
+        let (lake, t, table, names, out, sink, scope) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone(), sink.clone(), scope.clone());
         async move {
             let rows = crate::rules::Rows::Named(b?, crate::rules::left_out(&t, &names));
-            let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, at).spanning()).await.map_err(refused)?;
+            let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, &scope, at).spanning()).await.map_err(refused)?;
             let (rows, found) = shaped.into_parts();
             sink.add(found).map_err(refused)?;
             Ok(RecordBatch::try_new(out, rows.columns().to_vec())?)
@@ -3704,7 +3705,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
     let n = rows.rows().num_rows();
-    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None }).await?.ack.await?;
+    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
 }
 
@@ -4467,7 +4468,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 crate::constraints::key_check(target, table, s, None, rows.rows(), false).await?; // (the keys are new: checked here, where the rows are)
             }
             let (ack, _) = tokio::sync::oneshot::channel();
-            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None };
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None };
             let (batch, found) = rows.into_parts();
             let also = match (&stored, found.is_empty()) {
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
@@ -5157,11 +5158,11 @@ mod tests {
         assert_eq!(none.rows().schema(), t.schema);
         // (the same by a query's own session: `rows` shapes what `planned` gives, for the table as it is)
         let ctx = SessionContext::new();
-        let shaped = rows(&lake, &ctx, &t, "t", "SELECT 1, 5, NULL", How::Insert).await?;
+        let shaped = rows(&lake, &ctx, &t, "t", "SELECT 1, 5, NULL", How::Insert, &crate::auth::Principal::node().scope).await?;
         assert_eq!(shaped.rows().num_rows(), 1);
         assert!(Arc::ptr_eq(shaped.table(), &t));
         assert_eq!(text(shaped.rows(), "d"), "x");
-        assert_eq!(rows(&lake, &ctx, &t, "t", "SELECT 1, 5, NULL WHERE false", How::Insert).await?.rows().num_rows(), 0);
+        assert_eq!(rows(&lake, &ctx, &t, "t", "SELECT 1, 5, NULL WHERE false", How::Insert, &crate::auth::Principal::node().scope).await?.rows().num_rows(), 0);
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

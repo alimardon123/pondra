@@ -47,9 +47,6 @@ node users.rs 2
 node views.rs 10  # (views::taken: a window's or a session's run the leader hands a member is the node's own work there, as on the leader: `aside`)
 node write.rs 2  # (write::holds_rows: before a keyed table's SEQUENCE BY changes, the leader asks whether it has any row, granted or not, as constraints.rs's checks do)
 node writer.rs 1  # (`Unstage`: a staged INSERT stopped before it answered leaves its page's files to the node's own task, which deletes them)
-reads path.rs 1
-reads python.rs 1  # (python::ask: a Python function's error, its lines cut, raised in DataFusion's batches, where only the task carries its caller)
-reads seq.rs 1
 whole apply.rs 1
 whole auth.rs 1
 whole server.rs 1

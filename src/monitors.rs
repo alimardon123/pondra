@@ -145,7 +145,7 @@ async fn sweep_tables(app: &crate::app::App, most: usize) -> Result<()> {
         if grow {
             Box::pin(crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
         }
-        let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false, for_table: None }; // (its own table: no other takes its name)
+        let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false, for_table: None, by: None }; // (its own table: no other takes its name)
         Box::pin(app.log()?.append(TABLE.into(), src, batch)).await?; // (the rows are in before the sweep moves on: a failure reads them again)
     }
     *kept.marks.lock().unwrap_or_else(|e| e.into_inner()) = Some((marks, counted, reached.or(after)));

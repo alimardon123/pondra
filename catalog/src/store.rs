@@ -1736,6 +1736,15 @@ pub struct Segment {
     /// Queries and tiering don't: the files are the tables' own already.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, Filed>,
+    /// Who made its rows (W1, `log::By`), each once, in the order they were first named: its parts', then its files'.
+    /// Empty: no part said (a segment from before, or rows no one named), and then neither field is written, so its
+    /// bytes are as they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<crate::log::By>,
+    /// Per table, beside `parts[table]` and as long: each part's author, by its place in `authors`. A table missing here:
+    /// none of its parts said.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by: BTreeMap<String, Vec<Option<u32>>>,
 }
 
 /// One table's files in a file commit, as they were then.
@@ -1748,6 +1757,9 @@ pub struct Filed {
     /// Files it deleted rows of by position: each as it was, with the deletes it took.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted: Vec<(DataFile, Vec<crate::scan::Delete>)>,
+    /// Who made its files, by its place in the segment's `authors`. None: not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<u32>,
 }
 
 impl Segment {
@@ -1755,6 +1767,18 @@ impl Segment {
     pub fn rows_of(&self, table: &str) -> u64 {
         let parts = self.parts.get(table).map_or(0, |p| p.iter().map(|x| x.2).sum::<u64>());
         parts + self.files.get(table).map_or(0, |f| f.added.iter().map(|d| d.rows).sum::<u64>())
+    }
+
+    /// Who made part `i` of `table`'s rows here (`by`), if it said.
+    pub fn author(&self, table: &str, i: usize) -> Option<&crate::log::By> {
+        let at = self.by.get(table)?.get(i).copied()??;
+        self.authors.get(at as usize)
+    }
+
+    /// Who made `table`'s files in this file commit (`Filed::by`), if it said.
+    pub fn filed_by(&self, table: &str) -> Option<&crate::log::By> {
+        let at = self.files.get(table)?.by?;
+        self.authors.get(at as usize)
     }
 }
 
@@ -6339,7 +6363,7 @@ pub(crate) mod tests {
         let cat = { let node = NodeState::unhosted(); Catalog::writer(kv::writer(store, "memory://t", None, true, node.clone()).await?, Instant::now(), &node).await? };
         let seg = |n: u64, rows: u64| -> Result<Bytes> {
             let parts = ["pgbench_accounts", "pgbench_tellers", "pgbench_branches", "pgbench_history"].map(|t| (t.to_string(), vec![(n, 300, rows)]));
-            Ok(Bytes::from(serde_json::to_vec(&Segment { path: String::new(), parts: parts.into_iter().collect(), ts_ms: n, files: BTreeMap::new() })?))
+            Ok(Bytes::from(serde_json::to_vec(&Segment { path: String::new(), parts: parts.into_iter().collect(), ts_ms: n, ..Default::default() })?))
         };
         let entries = |rows: u64| -> Result<BTreeMap<String, Bytes>> { (1..=5000).map(|n| Ok((seg_key(n), seg(n, rows)?))).collect() };
         let t = Instant::now();

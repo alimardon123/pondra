@@ -1741,7 +1741,7 @@ mod tests {
                 ("body", Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))) as ArrayRef),
                 ("_deleted", Arc::new(BooleanArray::from_iter(rows.iter().map(|r| Some(r.2)))) as ArrayRef),
             ])?;
-            let src = Src { producer: format!("tail-keys-{k}"), seq: 1, prev: None, door: false, for_table: None };
+            let src = Src { producer: format!("tail-keys-{k}"), seq: 1, prev: None, door: false, for_table: None, by: None };
             let (ack, _) = tokio::sync::oneshot::channel();
             let flush = crate::log::pack(&lake, &[Append { table: "t".into(), src, batch, ack, placed: None, rules: None, also: vec![], followed: None }]).await.expect("packed");
             assert!(matches!(seq.submit(flush).await.expect("committed"), Outcome::Acks(_)), "commit {k}");

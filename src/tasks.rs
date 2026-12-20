@@ -210,7 +210,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 }
             };
             kept.shard_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let src = Src { producer, seq: hwm, prev: Some(done), door: false, for_table: meta.marks.clone() }; // output + progress, if progress is still `done`, into the target it read
+            let src = Src { producer, seq: hwm, prev: Some(done), door: false, for_table: meta.marks.clone(), by: None }; // output + progress, if progress is still `done`, into the target it read
             let target = task.target.clone();
             let rows_out = batch.num_rows() as u64;
             runs.push(async move {
@@ -269,7 +269,7 @@ fn target_rows(meta: &TableMeta, task: &Task, rows: &RecordBatch) -> Result<Reco
 /// a pipeline's rows meet the same rules as every door's (step 9).
 async fn shape(lake: &Lake, meta: &std::sync::Arc<TableMeta>, target: &str, batch: RecordBatch, producer: &str) -> Result<crate::rules::Shaped> {
     let rows = crate::rules::Rows::Named(batch, crate::rules::LeftOut::None); // (the target's columns already: `target_rows`)
-    let shaped = crate::rules::shape(&meta.rules()?, target, rows, crate::rules::How::Load, &crate::defaults::Node::new(lake)).await?;
+    let shaped = crate::rules::shape(&meta.rules()?, target, rows, crate::rules::How::Load, &crate::defaults::Node::of_node(lake)).await?; // (a streaming task is the node's own work)
     let found = crate::views::table_checked(meta, target, producer, shaped.expected())?;
     Ok(shaped.with_derived(found))
 }

@@ -255,26 +255,26 @@ impl From<Refusal> for anyhow::Error {
 
 /// READ ONLY, its own option or a role's: it reads, whatever it is granted. The session's temporary tables and its
 /// `$variables` write nothing to the lake and never ask (`may_write`); a CALL asks nothing itself, and its statements ask.
-fn reads_only(who: &Principal, action: Action) -> Result<(), Refusal> {
+fn reads_only(name: &str, scope: &Scope, action: Action) -> Result<(), Refusal> {
     match matches!(action, Action::Select | Action::SelectAll) {
         true => Ok(()),
-        false => who.scope.read_only_refusal(&who.name, action.words()).map_or(Ok(()), |words| Err(Refusal::new(words))),
+        false => scope.read_only_refusal(name, action.words()).map_or(Ok(()), |words| Err(Refusal::new(words))),
     }
 }
 
 /// WRITES TO BRANCH (step 6 piece 6d): its writes land on its branch alone. A write to anything but its branch's tables
 /// (this database's tables and the lake itself, another database's) is refused naming its branch, at every door: the row
 /// doors write this database, so they refuse it before a row is read. Its branch's tables it writes with its grants here.
-fn outside_branch(who: &Principal, action: Action, object: Object) -> Result<(), Refusal> {
-    let Some(branch) = who.scope.branch() else { return Ok(()) };
-    if matches!(action, Action::Select | Action::SelectAll) || matches!(object, Object::Table(t) if who.scope.own(t).is_some()) {
+fn outside_branch(name: &str, scope: &Scope, action: Action, object: Object) -> Result<(), Refusal> {
+    let Some(branch) = scope.branch() else { return Ok(()) };
+    if matches!(action, Action::Select | Action::SelectAll) || matches!(object, Object::Table(t) if scope.own(t).is_some()) {
         return Ok(());
     }
     let what = match object {
         Object::Table(t) => format!("{} {t}", action.words()),
         Object::Lake => action.words().to_string(),
     };
-    Err(Refusal::new(format!("permission denied: {}'s writes go to its branch {branch} (WRITES TO BRANCH), so it may not {what} here: its sessions start in {branch}, where SQL's INSERT, UPDATE, DELETE and MERGE write", who.name)))
+    Err(Refusal::new(format!("permission denied: {}'s writes go to its branch {branch} (WRITES TO BRANCH), so it may not {what} here: its sessions start in {branch}, where SQL's INSERT, UPDATE, DELETE and MERGE write", name)))
 }
 
 /// MAX_ROWS (step 6 piece 6b): an answer its member is sent holds n rows at most, and a read of a table's rows whole (a
@@ -282,18 +282,18 @@ fn outside_branch(who: &Principal, action: Action, object: Object) -> Result<(),
 /// cut at, so it is refused, at every door at once. What asks as SQL (`Via::Sql`) isn't a stream: SQL's own write reading
 /// the rows it wrote (RETURNING, its answer a statement's, cut there), and a key's one row (`/lookup`, which n >= 1 never
 /// cuts).
-fn uncut(who: &Principal, action: Action, via: Via) -> Result<(), Refusal> {
-    match who.scope.max_rows() {
+fn uncut(name: &str, scope: &Scope, action: Action, via: Via) -> Result<(), Refusal> {
+    match scope.max_rows() {
         Some(n) if action == Action::SelectAll && via != Via::Sql => Err(Refusal::new(format!(
             "permission denied: MAX_ROWS {n} holds {} (an option of its own or of a role it holds), and a stream of a table's rows has no end to cut at: query it, with a LIMIT",
-            who.name
+            name
         ))),
         _ => Ok(()),
     }
 }
 
 /// May `who` do `action` to `object`?
-pub fn may(who: &Principal, action: Action, object: Object) -> Result<(), Refusal> { may_in(who, action, object, Via::Door) }
+pub fn may(who: &Principal, action: Action, object: Object) -> Result<(), Refusal> { may_in(&who.name, who.role, &who.scope, action, object, Via::Door) }
 
 /// The way a write comes, and so what a filter on the rows of a grant lets it do (`may_in`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -310,17 +310,24 @@ pub enum Via {
 }
 
 /// `may`, for `who` and a write that comes `via` one way. `who` is given by its caller, never read off the task.
-pub fn may_via(who: &Principal, action: Action, object: Object, via: Via) -> anyhow::Result<()> { Ok(may_in(who, action, object, via)?) }
+pub fn may_via(who: &Principal, action: Action, object: Object, via: Via) -> anyhow::Result<()> { Ok(may_in(&who.name, who.role, &who.scope, action, object, via)?) }
 
-fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(), Refusal> {
-    let superuser = who.superuser();
-    reads_only(who, action)?;
-    outside_branch(who, action, object)?;
-    uncut(who, action, via)?;
+/// `may`, for the asker a scope is for (`Scope::asked_by`): what a planning session asks of its own rights, by the same rule
+/// (`may_in`), so a check made from a scope and one made from its principal can't differ. No asker: refused, as no one asks.
+pub fn may_scoped(scope: &Scope, action: Action, object: Object) -> Result<(), Refusal> {
+    let Some(a) = scope.asker.as_deref() else { return Err(Refusal::new("permission denied: no one asks".into())) };
+    may_in(&a.name, a.role, scope, action, object, Via::Door)
+}
+
+fn may_in(name: &str, role: Role, scope: &Scope, action: Action, object: Object, via: Via) -> Result<(), Refusal> {
+    let superuser = role == Role::Admin && scope.whole();
+    reads_only(name, scope, action)?;
+    outside_branch(name, scope, action, object)?;
+    uncut(name, scope, action, via)?;
     // (a role first: a token's, a user's for what no grant names, and whoever isn't signed in, which sees nothing)
     let need = action.role();
-    let token = who.scope.whole() || who.role == Role::None;
-    if (token || action.privilege().is_none()) && who.role < need {
+    let token = scope.whole() || role == Role::None;
+    if (token || action.privilege().is_none()) && role < need {
         let needs = match need {
             Role::Admin => "an admin token, or a superuser",
             Role::Write => "a write token, or a user granted a write",
@@ -328,8 +335,8 @@ fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(
         };
         return Err(Refusal::new(format!("this {} may not {}: it needs {needs}", if token { "token" } else { "user" }, action.words())));
     }
-    let Object::Table(name) = object else { return Ok(()) };
-    let table = who.scope.own(name).unwrap_or_else(|| catalog_name(name)); // (its branch's table: its grants here, `Scope::own`)
+    let Object::Table(t) = object else { return Ok(()) };
+    let table = scope.own(t).unwrap_or_else(|| catalog_name(t)); // (its branch's table: its grants here, `Scope::own`)
     // (the lake's records and a table's old versions: Pondra writes them, and only a superuser streams their rows; SQL
     // reads the records through `pondra.audit` and `pondra.history`, which show a user its own statements only)
     if crate::sys::hidden(&table) && (action.writes() || action == Action::Define) {
@@ -338,27 +345,27 @@ fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(
     if crate::sys::hidden(&table) && action == Action::SelectAll && !superuser {
         return Err(Refusal::new(format!("permission denied: {table} is Pondra's own, and its rows stream to a superuser only")));
     }
-    let (Some(a), Some(privilege)) = (&who.scope.access, action.privilege()) else { return Ok(()) };
+    let (Some(a), Some(privilege)) = (&scope.access, action.privilege()) else { return Ok(()) };
     let granted = match action {
         Action::SelectAll => a.columns(&privilege, &table) == Some(None),
         _ => a.may(&privilege, &table),
     };
     // (every column and every row, `Scope::reads_all`: a table some of whose rows its grants hide is read with SELECT, which
     // filters them)
-    if granted && action == Action::SelectAll && !who.scope.reads_all(&table) {
-        return Err(Refusal::new(format!("permission denied: {table} shows {} some of its rows only (a filter on its rows in a grant): read it with SELECT", who.name)));
+    if granted && action == Action::SelectAll && !scope.reads_all(&table) {
+        return Err(Refusal::new(format!("permission denied: {table} shows {} some of its rows only (a filter on its rows in a grant): read it with SELECT", name)));
     }
     // (a load's rows replace their keys' rows or delete them, unread: a writer some of whose rows its grants hide changes them
     // with SQL, which reads them through the filter, so it never replaces or deletes a row it can't read)
     // (and a door that takes a table whole doesn't check its new rows against a filter on the rows its writer may insert:
     // SQL's INSERT and the row doors' writer check each)
     if granted && via == Via::Door && action == Action::Insert && a.rows(&Privilege::Insert, &table, false).is_some() {
-        return Err(Refusal::new(format!("permission denied: {table} lets {} insert some rows only (a filter on its rows in a grant): insert them with SQL's INSERT, COPY, Kafka, Flight's DoPut or /append, which check each", who.name)));
+        return Err(Refusal::new(format!("permission denied: {table} lets {} insert some rows only (a filter on its rows in a grant): insert them with SQL's INSERT, COPY, Kafka, Flight's DoPut or /append, which check each", name)));
     }
     if granted && via != Via::Sql && matches!(action, Action::Update | Action::Delete) && [&privilege, &Privilege::Select].iter().any(|p| a.rows(p, &table, false).is_some()) {
         let held = match a.rows(&Privilege::Select, &table, false) {
-            Some(_) => format!("shows {} some of its rows only", who.name),
-            None => format!("lets {} {} some of its rows only", who.name, privilege.word()),
+            Some(_) => format!("shows {} some of its rows only", name),
+            None => format!("lets {} {} some of its rows only", name, privilege.word()),
         };
         return Err(Refusal::new(format!("permission denied: {table} {held} (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT")));
     }
@@ -370,7 +377,7 @@ fn may_in(who: &Principal, action: Action, object: Object, via: Via) -> Result<(
     }
     let p = privilege.to_string();
     let what = if action == Action::SelectAll { format!("{p} on every column of") } else { format!("{p} on") };
-    Err(Refusal::new(format!("permission denied: {what} {table} (GRANT {p} ON {table} TO {})", who.name)))
+    Err(Refusal::new(format!("permission denied: {what} {table} (GRANT {p} ON {table} TO {})", name)))
 }
 
 /// May `who` run this write? Every action the write asks of its table, as `asks` lists them. `who` asks with its
@@ -386,13 +393,13 @@ pub fn may_write(who: &Principal, stmt: &Stmt) -> anyhow::Result<()> {
     let Some(&first) = actions.first() else { return Ok(()) };
     // (CLONE is enough to make a branch, and its owner drops it: `branch::door` checks. Not READ ONLY's: 11-20 audit L1)
     if !who.scope.whole() && matches!(stmt, Stmt::Ddl(ds) if ds.len() == 1 && matches!(ds[0], crate::ddl::Ddl::CreateDatabase { clone: Some(_), .. } | crate::ddl::Ddl::DropDatabase { .. })) {
-        reads_only(who, first)?;
-        outside_branch(who, first, Object::Lake)?;
+        reads_only(&who.name, &who.scope, first)?;
+        outside_branch(&who.name, &who.scope, first, Object::Lake)?;
         return Ok(());
     }
     let object = if table.is_empty() { Object::Lake } else { Object::Table(&table) };
     for action in actions {
-        may_in(who, action, object, Via::Sql)?;
+        may_in(&who.name, who.role, &who.scope, action, object, Via::Sql)?;
     }
     Ok(())
 }
@@ -416,14 +423,46 @@ pub struct Scope {
 /// values.
 struct Asker {
     name: String,
+    role: Role,         // (its role: Admin with a whole scope is a superuser's, `Scope::superuser`; `Scope::writer`)
+    door: &'static str, // (which door it came in by: `Scope::on_postgres`)
+    reads: bool,        // (it asked at a door that reads only: `Scope::reads_only_door`, `auth::reading`)
     roles: Vec<String>, // (its roles, direct and inherited, sorted: a filter's `current_roles()`, `row_filter::Reader`)
-    admin: bool,    // (its role is Admin: with a whole scope, a superuser's, `Scope::superuser`)
-    operator: bool, // (whoever runs the nodes: `Principal::operator`, `Scope::operator`)
+    operator: bool,     // (whoever runs the nodes: `Principal::operator`, `Scope::operator`)
+}
+
+/// Who asks, for a function its statement's session registers before the session is told (`seq::register`: a statement's
+/// set, added as the session is made, before `Scope::onto`): one slot per session, which the function holds and reads when
+/// it is called, and `onto` fills. A UDF can't read the session's extensions when it is called, only its options, and a
+/// scope in the options would copy them every statement (1.3 µs: `options_mut`); the slot costs an `Arc` (#1921, L1's M2).
+#[derive(Default)]
+pub struct Asking(std::sync::RwLock<Option<Scope>>);
+
+impl std::fmt::Debug for Asking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Asking") }
+}
+
+impl Asking {
+    /// `ctx`'s slot, made the first time one of its functions asks: with the session's scope when it has one already.
+    pub fn of(ctx: &datafusion::prelude::SessionContext) -> std::sync::Arc<Asking> {
+        let state = ctx.state_ref();
+        let mut state = state.write();
+        if let Some(a) = state.config().get_extension::<Asking>() {
+            return a;
+        }
+        let a = std::sync::Arc::new(Asking(std::sync::RwLock::new(state.config().get_extension::<Scope>().map(|s| (*s).clone()))));
+        state.config_mut().set_extension(a.clone());
+        a
+    }
+
+    /// Whom it asks for: the session's scope, or nothing before it has one (M8: never whole).
+    pub fn scope(&self) -> Scope { self.0.read().unwrap().clone().unwrap_or_else(Scope::nothing) }
 }
 
 /// The scope of the request being served: its principal's (`Principal::scope`), or the node's own work's (`auth::as_node`:
 /// `Principal::node`'s, whole). Work with neither sees nothing (M8): work a request started and lost its caller on the way
-/// (spawned without `auth::carried`) reads no table and lists none, as `may_here` refuses it every right.
+/// (spawned without `auth::carried`) reads no table and lists none.
+/// (Test-only now: no code reads the request's scope from here; the doors pass theirs.)
+#[cfg(test)]
 pub fn scope() -> Scope {
     match crate::auth::current() {
         Some(p) => p.scope,
@@ -452,9 +491,15 @@ impl Scope {
         config.get_extension::<Scope>().map_or_else(Scope::nothing, |s| (*s).clone())
     }
 
-    /// Give `ctx` this scope, for everything planned in it to read (`of_session`).
+    /// Give `ctx` this scope, for everything planned in it to read (`of_session`), and for the functions it registered
+    /// before (`Asking`).
     pub fn onto(&self, ctx: &datafusion::prelude::SessionContext) {
-        ctx.state_ref().write().config_mut().set_extension(std::sync::Arc::new(self.clone()));
+        let state = ctx.state_ref();
+        let mut state = state.write();
+        if let Some(a) = state.config().get_extension::<Asking>() {
+            *a.0.write().unwrap() = Some(self.clone());
+        }
+        state.config_mut().set_extension(std::sync::Arc::new(self.clone()));
     }
 
     /// A user's own quota (`users::quota`); None: whole, which has none.
@@ -484,7 +529,7 @@ impl Scope {
     pub(crate) fn asked_by(&self, p: &Principal) -> Scope {
         let mut roles: Vec<String> = self.names().map_or(vec![], |n| n.iter().filter(|r| **r != p.name && *r != "public").cloned().collect());
         roles.sort();
-        let asker = Asker { name: p.name.clone(), roles, admin: p.role == Role::Admin, operator: p.operator };
+        let asker = Asker { name: p.name.clone(), role: p.role, door: p.door, reads: p.reads, roles, operator: p.operator };
         let reader = crate::row_filter::Reader { name: &asker.name, roles: &asker.roles };
         // (a filter that names its reader answers per reader: its filled-in text goes in the key, step 6 piece 5)
         let key = self.access.as_ref().filter(|a| a.filters().next().is_some()).map(|a| {
@@ -498,10 +543,20 @@ impl Scope {
 
     /// Is it a superuser's (`pondra.audit`, every row of `pondra.history`)? Whole, and its principal an admin. Never whole
     /// alone: a read token's is whole too, and a scope made without a principal is no one's.
-    pub fn superuser(&self) -> bool { self.whole() && self.asker.as_ref().is_some_and(|a| a.admin) }
+    pub fn superuser(&self) -> bool { self.whole() && self.asker.as_ref().is_some_and(|a| a.role == Role::Admin) }
 
     /// The name of whom it is for (its principal's: "" for nobody's), or None for a scope made without a principal.
     pub fn asker(&self) -> Option<&str> { self.asker.as_ref().map(|a| a.name.as_str()) }
+
+    /// Did whom it is for ask at a door that reads only (`auth::reading`: MCP's query tool, a Flight ticket), so nothing it runs
+    /// moves a sequence. False without an asker.
+    pub fn reads_only_door(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.reads) }
+
+    /// Is whom it is for a writer (its role is Write or Admin)? False without an asker.
+    pub fn writer(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.role >= Role::Write) }
+
+    /// Did whom it is for come in by Postgres's door? False without an asker.
+    pub fn on_postgres(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.door == "postgres") }
 
     /// Is it for whoever runs the nodes (one of their tokens, their key, the program that started this one:
     /// `Principal::operator`)? A scope made without a principal is not.
@@ -874,7 +929,7 @@ mod tests {
         assert_eq!(said(may(&bot, Action::SelectAll, Object::Table("t"))), refused);
         assert_eq!(may(&bot, Action::SelectAll, Object::Table("t")).err().map(|r| r.code), Some("42501"));
         assert_eq!(said(may(&bot, Action::Select, Object::Table("t"))), "ok", "a query: its answer is cut instead");
-        assert_eq!(may_in(&bot, Action::SelectAll, Object::Table("t"), Via::Sql).map_err(|r| r.text), Ok(()), "RETURNING, a key's row: as SQL");
+        assert_eq!(may_in(&bot.name, bot.role, &bot.scope, Action::SelectAll, Object::Table("t"), Via::Sql).map_err(|r| r.text), Ok(()), "RETURNING, a key's row: as SQL");
         for unlimited in [capped(None), capped(Some(0))] {
             assert_eq!(said(may(&unlimited, Action::SelectAll, Object::Table("t"))), "ok", "no MAX_ROWS, or MAX_ROWS 0: streams as before");
         }
@@ -1085,7 +1140,7 @@ mod tests {
         let writer = as_("ann", &access(vec![grant("select", t(), Some("owner = current_user")), grant("insert", t(), None), grant("update", t(), None), grant("delete", t(), None)]));
         for action in [Action::Update, Action::Delete] {
             assert_eq!(said(may(&writer, action, Object::Table("t"))), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT", "a load's rows replace or delete rows by their key, unread");
-            assert_eq!(said(may_in(&writer, action, Object::Table("t"), Via::Sql)), "ok", "SQL's change reads them through the filter");
+            assert_eq!(said(may_in(&writer.name, writer.role, &writer.scope, action, Object::Table("t"), Via::Sql)), "ok", "SQL's change reads them through the filter");
         }
         assert_eq!(said(may(&writer, Action::Insert, Object::Table("t"))), "ok", "a load's new rows change no row");
 
@@ -1101,14 +1156,14 @@ mod tests {
         assert_eq!(updater.scope.writing(&Privilege::Update, "t").rows(&Privilege::Select, "t").as_deref(), Some("owner = 'ann'"));
         assert!(editor.scope.filtered("t") && updater.scope.filtered("t") && !updater.scope.filtered("u") && !Principal::node().scope.filtered("t"));
         assert_eq!(said(may(&updater, Action::Update, Object::Table("t"))), "permission denied: t lets ann update some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT");
-        assert_eq!(said(may_in(&updater, Action::Update, Object::Table("t"), Via::Sql)), "ok");
+        assert_eq!(said(may_in(&updater.name, updater.role, &updater.scope, Action::Update, Object::Table("t"), Via::Sql)), "ok");
         // (INSERT's, piece 5c-2 and step 9 2a: a door that takes a table whole is refused; SQL's INSERT and a row door's
         // writer check each row, `Writer::shape`)
         let inserter = as_("ann", &access(vec![grant("select", t(), None), grant("insert", t(), Some("owner = current_user"))]));
         assert_eq!(said(may(&inserter, Action::Insert, Object::Table("t"))), "permission denied: t lets ann insert some rows only (a filter on its rows in a grant): insert them with SQL's INSERT, COPY, Kafka, Flight's DoPut or /append, which check each");
-        assert_eq!(said(may_in(&inserter, Action::Insert, Object::Table("t"), Via::Sql)), "ok");
-        assert_eq!(said(may_in(&inserter, Action::Insert, Object::Table("t"), Via::Writer)), "ok", "a row door's writer checks each batch");
-        assert_eq!(said(may_in(&writer, Action::Update, Object::Table("t"), Via::Writer)), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT", "a load's rows replace rows unread, through a writer too");
+        assert_eq!(said(may_in(&inserter.name, inserter.role, &inserter.scope, Action::Insert, Object::Table("t"), Via::Sql)), "ok");
+        assert_eq!(said(may_in(&inserter.name, inserter.role, &inserter.scope, Action::Insert, Object::Table("t"), Via::Writer)), "ok", "a row door's writer checks each batch");
+        assert_eq!(said(may_in(&writer.name, writer.role, &writer.scope, Action::Update, Object::Table("t"), Via::Writer)), "permission denied: t shows ann some of its rows only (a filter on its rows in a grant): change them with SQL's UPDATE, DELETE, MERGE or INSERT … ON CONFLICT", "a load's rows replace rows unread, through a writer too");
         assert!(inserter.scope.filtered("t"));
         assert!(!ann.scope.reads("t", ["owner"].into_iter()), "a key lookup: SQL answers it, through its filter");
         assert!(as_("ann", &plain).scope.reads("t", ["owner"].into_iter()));
@@ -1122,5 +1177,72 @@ mod tests {
         assert_eq!(changing(false, true).collect::<Vec<_>>(), vec![Action::Delete]);
         assert_eq!(asks(&Stmt::Delete("public.t".into(), None)), ("t".to_string(), vec![Action::Delete]));
         assert_eq!(asks(&Stmt::Ddl(vec![])), (String::new(), vec![Action::Define]));
+    }
+
+    /// A session's functions read whom it asks for through its slot (`Asking`): one made before `onto` is told by it, one
+    /// made after reads the session's scope at once, and before any it is nothing, never whole. Each session has its own.
+    #[test]
+    fn a_sessions_slot_says_whom_it_asks_for() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let before = Asking::of(&ctx);
+        assert!(before.scope().asker().is_none() && !before.scope().whole(), "no scope yet: nothing");
+        Principal::of(Role::Write).scope.onto(&ctx);
+        assert!(before.scope().writer(), "told by onto");
+        assert!(std::sync::Arc::ptr_eq(&before, &Asking::of(&ctx)), "one slot a session");
+        let other = datafusion::prelude::SessionContext::new();
+        Principal::of(Role::Read).scope.onto(&other);
+        assert!(!Asking::of(&other).scope().writer() && before.scope().writer(), "made after onto: its session's; another session's apart");
+        assert!(Scope::of_session(ctx.state().config()).writer(), "and planning reads the session's");
+    }
+
+    /// A reading door's principal marks its scope, as it marks the caller (`auth::reading`).
+    #[test]
+    fn a_reading_door_marks_the_scope() {
+        assert!(!Principal::of(Role::Read).scope.reads_only_door());
+        assert!(Principal::of(Role::Read).reading().reads);
+        assert!(Principal::of(Role::Read).reading().scope.reads_only_door());
+        assert!(!Principal::of(Role::Write).scope.reads_only_door());
+        assert!(Principal::of(Role::Write).scope.writer() && !Principal::of(Role::Read).scope.writer());
+    }
+
+    /// `may_scoped` decides as `may` does, for a token and a user with grants; a scope with no asker is refused.
+    #[test]
+    fn may_scoped_decides_as_may_does() {
+        let ann = user(&[("select", On::Table("t".into()), &[]), ("insert", On::Table("t".into()), &[])]).asking(); // (a door's principal: its scope knows whom it is for)
+        let cases = [
+            (ann.clone(), Action::Insert, Object::Table("t")),
+            (ann.clone(), Action::Delete, Object::Table("t")),
+            (Principal::token(Role::Read), Action::Insert, Object::Table("t")),
+            (Principal::token(Role::Write), Action::Define, Object::Lake),
+        ];
+        for (p, action, object) in cases {
+            assert_eq!(said(may(&p, action, object)), said(may_scoped(&p.scope, action, object)), "{action:?}");
+        }
+        assert_eq!(said(may_scoped(&ann.scope, Action::Insert, Object::Table("t"))), "ok");
+        assert_eq!(said(may_scoped(&ann.scope, Action::Delete, Object::Table("t"))), said(may(&ann, Action::Delete, Object::Table("t"))));
+        assert_eq!(said(may_scoped(&Scope::nothing(), Action::Select, Object::Table("t"))), "permission denied: no one asks");
+    }
+
+    /// What a scope costs a statement: `onto`, and its functions' slot (`Asking::of`). A measure run by hand, never a check:
+    /// `cargo test --release --lib what_a_scope_costs -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn what_a_scope_costs() -> anyhow::Result<()> {
+        crate::auth::as_node(async move {
+            let dir = std::env::temp_dir().join(format!("pondra-scope-costs-{}", uuid::Uuid::new_v4()));
+            let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+            const N: u32 = 4000;
+            let sessions: Vec<_> = (0..N).map(|_| lake.session()).collect(); // (each a statement's: its sequences' slot made)
+            let scope = Principal::of(Role::Write).scope;
+            let t = std::time::Instant::now();
+            for ctx in &sessions {
+                scope.onto(ctx);
+            }
+            let ns = t.elapsed().as_nanos() as f64 / N as f64;
+            println!("onto, a lake.session()'s sequences told: {ns:.0} ns each");
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(())
+        })
+        .await
     }
 }
