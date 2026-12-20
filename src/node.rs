@@ -204,8 +204,9 @@ pub(crate) enum Event {
     Failed(String),
     /// `Opened::close`.
     Close,
-    /// The node's member claimed term n: the host leads it beside the node (`Lifecycle::hand_over`).
-    Lead(u64),
+    /// The node's member claimed a term, or found one led elsewhere: the host starts a node beside the node that leads or
+    /// follows it (`Lifecycle::hand_over`).
+    Beside(crate::lifecycle::Beside),
 }
 
 /// The lifecycle of a node in this process (`lifecycle::Lifecycle`): the program's, a library's (`hosted`) or a page's.
@@ -216,7 +217,7 @@ pub struct Native {
     host: Option<Host>, // (who is told of its failures and restarts, and takes its lake's moves: `Options::host`)
     claims: Arc<crate::node_state::Claims>, // (the node's: its restart says in them that it is coming back, `restart_with`)
     node: std::sync::OnceLock<std::sync::Weak<crate::node_state::NodeState>>, // (the node it is the lifecycle of: its restart lets its requests answer first)
-    handed: AtomicBool, // (its term is led beside it now: its own trouble ends it alone, never the node its host runs now)
+    handed: AtomicBool, // (a node beside it leads or follows now: its own trouble ends it alone, never the node its host runs now)
 }
 
 /// A node's state as the code below the hosts sees it, with this host's lifecycle: a guest's when `guest`.
@@ -233,7 +234,7 @@ pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: 
 }
 
 impl Native {
-    /// Is this node no longer the one its host runs? Its term is led beside it (`handed`), or it was halted (its work ended:
+    /// Is this node no longer the one its host runs? A node beside it leads or follows now (`handed`), or it was halted (its work ended:
     /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
     /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
     fn retired(&self) -> bool {
@@ -245,7 +246,7 @@ impl Native {
 impl crate::lifecycle::Lifecycle for Native {
     fn stop(&self, why: String) {
         if self.retired() {
-            eprintln!("a node its host no longer runs (it retired beside the one that leads, or was halted): {why}");
+            eprintln!("a node its host no longer runs (it retired beside the one its host runs now, or was halted): {why}");
             return;
         }
         stop(why, self.host.as_ref())
@@ -259,11 +260,14 @@ impl crate::lifecycle::Lifecycle for Native {
         let node = self.node.get().and_then(std::sync::Weak::upgrade);
         restart_with(self.guest, &self.claims, why, carried, self.host.as_ref(), node.as_deref())
     }
-    fn hand_over(&self, why: &str, term: u64) -> bool {
+    fn hand_over(&self, why: &str, beside: crate::lifecycle::Beside) -> bool {
         let Some(host) = self.host.as_ref().filter(|h| !self.guest && restarts_in_place(Some(h))) else { return false };
         self.handed.store(true, SeqCst);
-        self.say(&format!("{why}: term {term} is led beside this node, in this process"));
-        host.tell(Event::Lead(term));
+        match beside {
+            crate::lifecycle::Beside::Lead(n) => self.say(&format!("{why}: term {n} is led beside this node, in this process")),
+            crate::lifecycle::Beside::Follow => self.say(&format!("{why}: a node beside this one follows it, in this process")),
+        }
+        host.tell(Event::Beside(beside));
         true
     }
     /// (a library's host and a `pondra sql` guest's shell show only trouble, so there it is not said)

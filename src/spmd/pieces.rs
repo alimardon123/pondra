@@ -17,6 +17,7 @@
 //!   lake's own content skips it by the rule a lake's `.versions` meets (`sync::hidden`).
 use super::{Job, Shuffle};
 use crate::spill::{Fill, Filler, Spill};
+use crate::node_state::NodeState;
 use crate::store::{Lake, Store};
 use anyhow::{ensure, Context, Result};
 use futures::future::BoxFuture;
@@ -30,9 +31,11 @@ pub(super) trait Pieces: Send + Sync {
     fn put<'a>(&'a self, job: &'a Job, sh: &'a Shuffle, made: Vec<Vec<Spill>>) -> BoxFuture<'a, Result<()>>;
 
     /// What member `from` (a number in `sh.nodes`) made of exchange `k` for member `to`: its `parts` partitions, or `part`
-    /// alone, each a bucket that fills as its pieces come in onto this node, read in on a task of the node's own
-    /// (`filled`). A sender with fewer partitions (an all-gather's one) leaves the rest empty.
-    fn take(&self, job: &Arc<Job>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>>;
+    /// alone, each a bucket that fills as its pieces come in onto this node, read in on a task of `here`'s, the node serving
+    /// the step (`filled`): a step's takes are the request's that serves it, and a job adopted from the node it was made on,
+    /// started beside it (ADR-077), outlives that node's halt. A sender with fewer partitions (an all-gather's one) leaves the
+    /// rest empty.
+    fn take(&self, job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>>;
 
     /// The coordinator's job `id` has ended, its last step in or given up on: nobody takes its pieces any more.
     fn gone<'a>(&'a self, id: &'a str) -> BoxFuture<'a, ()>;
@@ -73,18 +76,18 @@ fn whole(job: &Job, bucket: Vec<Spill>, part: Option<usize>, parts: usize) -> Re
 }
 
 /// The buckets of a take from `from` (a member's address, or its number): `parts` of them, or `part`'s one, filled on a
-/// task of this node's own from the frames `body` brings (what `reply` framed), each as its pieces come; `pick` is the
+/// task of `here`'s, the node serving the step (`Pieces::take`), from the frames `body` brings (what `reply` framed), each as its pieces come; `pick` is the
 /// one partition of those it brings to keep (a store's object holds them all; a member sends the one asked for). A
 /// take that fails fails every bucket it hadn't ended, and one nobody reads any more (its step ended, or was given
 /// up on) stops at its next piece. The pieces take names of their own on this node's disk (`named`).
 #[allow(clippy::too_many_arguments)]
-fn filled(job: &Job, sh: &Shuffle, k: usize, to: usize, from: &str, part: Option<usize>, parts: usize, pick: Option<usize>, host: Option<String>, body: impl std::future::Future<Output = Result<futures::stream::BoxStream<'static, Result<bytes::Bytes>>>> + Send + 'static) -> Result<Vec<Fill>> {
+fn filled(job: &Job, here: &Arc<NodeState>, sh: &Shuffle, k: usize, to: usize, from: &str, part: Option<usize>, parts: usize, pick: Option<usize>, host: Option<String>, body: impl std::future::Future<Output = Result<futures::stream::BoxStream<'static, Result<bytes::Bytes>>>> + Send + 'static) -> Result<Vec<Fill>> {
     let (dir, name) = (crate::spill::dir(&job.id, &job.node)?, named(sh, k, to, from, part)); // (the job's key: a stand-in's apart)
     std::fs::create_dir_all(&dir)?; // (once, here: a piece written after the job's folder was cleared fails, and never brings it back)
     let n = if part.is_some() { 1 } else { parts };
     let (fillers, fills): (std::collections::VecDeque<Filler>, Vec<Fill>) = (0..n).map(|p| Filler::new(dir.clone(), format!("{name}-{p}"), &job.node.metrics)).unzip();
-    let here = job.node.clone();
-    let _ = job.node.tasks.aside(crate::auth::caller(), async move { // (as the step that starts it: it reads no table, only the sender's pieces)
+    let asks = here.clone(); // (the job's folder and counters are its own: `Job::node`)
+    let _ = here.tasks.aside(crate::auth::caller(), async move { // (as the step that starts it: it reads no table, only the sender's pieces)
         let mut fillers = fillers;
         let read = async {
             let body = body.await?;
@@ -93,7 +96,7 @@ fn filled(job: &Job, sh: &Shuffle, k: usize, to: usize, from: &str, part: Option
         // (from a member: given up if it stops answering, as a frozen one does, so its pieces are taken again from its
         // stand-in, 11.5d; from the store: nobody to ask)
         let read = match &host {
-            Some(host) => super::while_answers(&here, host, read).await,
+            Some(host) => super::while_answers(&asks, host, read).await,
             None => read.await,
         };
         if let Err(e) = read {
@@ -165,13 +168,13 @@ pub(super) async fn kept_when(job: &Job, exchange: usize, to: usize) -> Result<V
 }
 
 /// This node's own buckets of a streamed job's exchange `k` for member `to`, as `take` gives them, while the step that
-/// makes them may still be on its way: whole once it has put them (`kept_when`), on a task of this node's own, or failed
-/// as that step failed.
-fn later(job: &Arc<Job>, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
+/// makes them may still be on its way: whole once it has put them (`kept_when`), on a task of `here`'s (`Pieces::take`), or
+/// failed as that step failed.
+fn later(job: &Arc<Job>, here: &NodeState, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
     let dir = crate::spill::dir(&job.id, &job.node)?;
     let n = if part.is_some() { 1 } else { parts };
     let (fillers, fills): (Vec<Filler>, Vec<Fill>) = (0..n).map(|p| Filler::new(dir.clone(), format!("own-{k}-{to}-{p}"), &job.node.metrics)).unzip();
-    let (job, tasks) = (job.clone(), &job.node.tasks);
+    let (job, tasks) = (job.clone(), &here.tasks);
     let _ = tasks.aside(crate::auth::caller(), async move { // (as the step that starts it, as `filled`'s)
         let kept = tokio::time::timeout(super::WAITED, kept_when(&job, k, to)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("shuffle {}: step {k} didn't put its pieces here in {} s", job.id, super::WAITED.as_secs())));
         let bucket = kept.map(|b| one(b, part)).and_then(|b| {
@@ -202,20 +205,20 @@ impl Pieces for Members {
     }
 
     // (another member's is streamed onto this node's disk piece by piece, never held whole in memory)
-    fn take(&self, job: &Arc<Job>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
+    fn take(&self, job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
         if from == sh.me {
             return match sh.streamed {
-                true => later(job, k, to, part, parts),
+                true => later(job, here, k, to, part, parts),
                 false => whole(job, one(kept(job, k, to)?, part), part, parts),
             };
         }
-        let (here, (node, key)) = (job.node.clone(), sh.host(from)); // (member `from`'s part, or its stand-in's: `Shuffle::host`)
+        let (asks, (node, key)) = (here.clone(), sh.host(from)); // (member `from`'s part, or its stand-in's: `Shuffle::host`)
         let only = part.map(|q| format!("&part={q}")).unwrap_or_default();
         let wait = if sh.streamed { "&wait=true" } else { "" }; // (its step may not have put them yet: `spmd::bucket`)
         let path = format!("/cluster/shuffle?id={key}&exchange={k}&to={to}{only}{wait}");
         let label = if key == sh.id { node.clone() } else { format!("{node}~{from}") }; // (a stand-in's part, apart from its host's own)
-        filled(job, sh, k, to, &label, part, parts, None, Some(node.clone()), async move {
-            let res = super::get(&here, &node, path).await?;
+        filled(job, here, sh, k, to, &label, part, parts, None, Some(node.clone()), async move {
+            let res = super::get(&asks, &node, path).await?;
             ensure!(res.ok(), "{node}: {}", res.text().await?);
             Ok(res.stream())
         })
@@ -279,9 +282,9 @@ impl Pieces for InStore {
     }
 
     // (a partition alone: the object holds them all, and the others' pieces are read past)
-    fn take(&self, job: &Arc<Job>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
+    fn take(&self, job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, from: usize, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
         let (store, path, id) = (self.0.clone(), at(&sh.id, k, from, to), sh.id.clone());
-        filled(job, sh, k, to, &from.to_string(), part, parts, part, None, async move {
+        filled(job, here, sh, k, to, &from.to_string(), part, parts, part, None, async move {
             let got = store.get(&path).await.with_context(|| format!("shuffle {id}: member {from}'s step {k} for member {to}"))?;
             Ok(got.into_stream().map_err(anyhow::Error::from).boxed())
         })

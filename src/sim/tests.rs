@@ -126,7 +126,7 @@ async fn a_frozen_leader_is_fenced_and_rejoins_as_a_follower() {
 /// alone (no other member holds it), and the row is there exactly once. The old node is kept retiring meanwhile (a
 /// statement of a client's runs on it). The frozen member 0, thawed, still believes it leads and writes again: that
 /// write is acknowledged only if the new leader commits it. Two guards hold that, either alone: the old node's mirror
-/// ended before the new node read the log (`Cluster::won`, invariant 497), and the log helps no older leader once a newer
+/// ended before the new node read the log (`Cluster::beside`, invariant 497), and the log helps no older leader once a newer
 /// one read it (`ReplicaLog::serve` raises its term, `hold` refuses an older one). With neither (12-20, by hand), member
 /// 0's late write was acknowledged by the retiring node's mirror and lost.
 #[tokio::test(start_paused = true)]
@@ -276,10 +276,10 @@ async fn a_leaders_death_cuts_no_long_statement_on_a_member_that_follows() {
 
 /// The scenario of `a_leaders_death_cuts_no_long_statement_on_a_member_that_follows`. Member 1 runs a client's statement,
 /// held here as a request's two marks (`Drain::busy`, counted in flight, and its reading of the lake from its start,
-/// `readings.rs`), from before the leader, member 0, is killed; member 1 or 2 claims the next term. Member 2: member 1
-/// follows it, and waits: 30 s past the rejoin's 10 s its node has not halted, and the new leader has not listed it; once
-/// the statement ends it restarts and rejoins. Member 1: a node of it leads the term beside the node running the statement,
-/// which halts once the statement ends. The new leader's materialized view counts each row once (member 1's job runner
+/// `readings.rs`), from before the leader, member 0, is killed; member 1 or 2 claims the next term. Member 2: a node of member 1
+/// follows it beside the node running the statement: within 3 s the new leader lists member 1 and member 1 serves, while the
+/// old node, 30 s on, has not halted, and it halts once the statement ends. Member 1: a node of it leads the term beside the
+/// node running the statement, which halts once the statement ends. The new leader's materialized view counts each row once (member 1's job runner
 /// started nothing while it waited). `wait` is the default setting; without it (`PONDRA_FOLLOW_DRAIN_SECS=0`) member 1's
 /// node halts under its statement, as before. With `beside`, member 2 is frozen from the kill until member 1 leads, so
 /// member 1 claims (left alone, the sim's idle member 2 claims first).
@@ -314,14 +314,16 @@ async fn a_follower_keeps_its_statement_through_a_leaders_death(seed: u64, wait:
     if wait {
         if l == 2 {
             c.until("member 1 follows term 2", Duration::from_secs(30), || async { before.drain.following() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            c.until("member 2 lists member 1 and member 1 serves", Duration::from_secs(3), || async {
+                c.stats(2).await.and_then(|s| s["nodes"].as_array().cloned()).unwrap_or_default().iter().any(|n| n.as_str() == Some(c.name(1))) && c.sql(1, "SELECT count(*) AS n FROM t").await.is_ok()
+            })
+            .await
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert!(c.node(1).is_some_and(|n| n.id != before.id), "seed {seed}: member 1 follows term 2 on a node beside the one running its statement");
         }
         for s in 0..30 {
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert!(!halted(), "seed {seed}: member 1's node halted under its statement, {s} s into its wait ({:?} after the kill; member {l} leads)", killed.elapsed());
-            if l == 2 {
-                let listed = c.stats(2).await.and_then(|s| s["nodes"].as_array().cloned()).unwrap_or_default();
-                assert!(!listed.iter().any(|n| n.as_str() == Some(c.name(1))), "seed {seed}: the new leader listed member 1 while it waited");
-            }
         }
         assert!(before.drain.draining(), "seed {seed}: member 1's node turns new requests away while its statement runs (member {l} leads)");
         drop(held);
@@ -385,9 +387,9 @@ async fn a_new_leader_deletes_no_file_before_its_members_can_have_said_what_they
 /// whichever member claims the next term. Member 1 coordinates a query spread over the members that say its release, 0-2;
 /// member 3 says another, so it runs no part. Member 2 is frozen between two of its steps (`after_shuffle_put`), its part
 /// running, when the leader, member 0, is killed, and member 1 or 3 claims the next term (member 1 leads it beside the node
-/// running the query: `kept::retire`). Member 2 waits to follow it while the part runs, and is frozen again at its next step,
-/// so it doesn't restart between the parts: the query answers as on one node, on the same member 2, and no member is given
-/// up (`streamed_failed` doesn't move). With `PONDRA_FOLLOW_DRAIN_SECS=0` member 2 restarts between its parts, as before:
+/// running the query: `kept::retire`). Member 2 follows it beside the node running the part, which is frozen again at its next
+/// step, so the old node is still running the part when the query answers: the query answers as on one node, and no member
+/// is given up (`streamed_failed` doesn't move). With `PONDRA_FOLLOW_DRAIN_SECS=0` member 2 restarts between its parts, as before:
 /// the answer may be lost, and must be the plain run's if there is one.
 #[tokio::test(start_paused = true)]
 async fn a_leaders_death_cuts_no_spread_part_on_a_member_that_follows() {
@@ -399,7 +401,9 @@ async fn a_leaders_death_cuts_no_spread_part_on_a_member_that_follows() {
 }
 
 /// The scenario of `a_leaders_death_cuts_no_spread_part_on_a_member_that_follows`: `wait` (the default setting) asserts that member 2
-/// followed and hadn't restarted when the query answered; without it (`PONDRA_FOLLOW_DRAIN_SECS=0`) member 2 restarts as before.
+/// was following when the query answered, and that no member was given up; without it (`PONDRA_FOLLOW_DRAIN_SECS=0`) member 2 restarts as before.
+/// (Member 2's old node halts once its own part has answered, as soon as it is idle, so it may be gone when the query answers: the
+/// query's later steps on member 2 are then run by its new node, and the answer is the same.)
 /// With `beside`, member 3 is frozen from the kill until member 1 leads, so member 1, the query's coordinator, claims (left
 /// alone, the sim's idle member 3 claims first).
 async fn a_follower_keeps_its_parts_through_a_leaders_death(seed: u64, wait: bool, beside: bool) {
@@ -450,7 +454,7 @@ async fn a_follower_keeps_its_parts_through_a_leaders_death(seed: u64, wait: boo
         let began = crate::clock::Instant::now();
         let asked = c.ask(1, "POST", "/sql?spread=1", format!("{q} -- through a leader's death").into_bytes()).await;
         let answered = crate::clock::Instant::now();
-        let at_answer = (before.drain.following(), c.node(2).is_some_and(|n| n.id == before.id), failed() == failed_then);
+        let at_answer = (before.drain.following(), failed() == failed_then);
         (asked, began, answered, at_answer)
     };
     let watch = async {
@@ -473,7 +477,7 @@ async fn a_follower_keeps_its_parts_through_a_leaders_death(seed: u64, wait: boo
         }
         (claimed, followed)
     };
-    let ((), (asked, began, answered, (following, same, quiet)), (claimed, followed)) = tokio::join!(thaw, ask, watch);
+    let ((), (asked, began, answered, (following, quiet)), (claimed, followed)) = tokio::join!(thaw, ask, watch);
     let at = killed.get().expect("member 0 was killed");
     println!("seed {seed} (wait {wait}, beside {beside}): (member, after the kill) {claimed:?} claimed, member 2 followed {followed:?} after it, the answer came {:?} after it", answered.saturating_duration_since(at));
     let l = match claimed {
@@ -486,7 +490,6 @@ async fn a_follower_keeps_its_parts_through_a_leaders_death(seed: u64, wait: boo
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&spread).unwrap(), here, "seed {seed}: the answer through the leader's death");
             if wait {
                 assert!(following, "seed {seed}: member 2 was following when its query answered (member {l} leads)");
-                assert!(same, "seed {seed}: member 2 restarted before its query answered (member {l} leads)");
                 assert!(quiet, "seed {seed}: a member was given up while the query ran (streamed_failed moved; member {l} leads)");
                 assert_eq!(c.role(l).await.as_deref(), Some("leader"), "seed {seed}: member {l} leads");
             }
@@ -494,7 +497,7 @@ async fn a_follower_keeps_its_parts_through_a_leaders_death(seed: u64, wait: boo
         Ok((status, body)) => assert!(!wait, "seed {seed}: after {:?}: {status} {}", began.elapsed(), String::from_utf8_lossy(&body)),
         Err(e) => assert!(!wait, "seed {seed}: no answer after {:?}: {e}", began.elapsed()),
     }
-    c.until("member 2 restarted to rejoin", Duration::from_secs(60), || async { c.node(2).is_some_and(|n| n.id != before.id) && c.role(2).await.is_some() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    c.until("member 2's old node halted after the query", Duration::from_secs(60), || async { before.tasks.ended() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     c.until(&format!("member {l} lists member 2"), Duration::from_secs(30), || async {
         c.stats(l).await.and_then(|s| s["nodes"].as_array().cloned()).unwrap_or_default().iter().any(|n| n.as_str() == Some(c.name(2)))
     })
@@ -555,6 +558,111 @@ async fn a_busy_member_takes_over_as_soon_as_an_idle_one() {
             println!("seed {seed}: the leader killed, member 1 led after {:?} and a write committed through it after {:?}, running {doing:?} ({:?} and {:?} idle)", busy.0, busy.1, idle.0, idle.1);
             assert!(busy.1 <= idle.1 + Duration::from_millis(500), "seed {seed}: running {doing:?}, member 1's first commit came {:?} after the kill, idle {:?}", busy.1, idle.1);
         }
+    }
+}
+
+/// From when member 1 begins to follow a newer term, until the new leader lists it and until it serves a new request, while it
+/// runs `doing` for `hold` from then (`a_follower_rejoins_beside_what_it_runs`). Member 2 claims (member 1 frozen meanwhile).
+async fn rejoin_gap(seed: u64, doing: Doing, hold: Duration) -> (Duration, Duration) {
+    let c = three(seed).await;
+    c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+    c.until("member 1 sees t", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    let node = c.node(1).expect("member 1 runs");
+    let held: Vec<Box<dyn std::any::Any>> = match doing {
+        Doing::Nothing => vec![],
+        Doing::Statement => vec![Box::new(node.drain.busy()), Box::new(c.reading(1).expect("member 1 serves"))],
+        Doing::Part => vec![Box::new(node.drain.part().expect("counted"))],
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    c.kill(0);
+    c.faults(1).freeze();
+    c.until("member 2 leads", Duration::from_secs(60), || async { c.role(2).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    c.faults(1).thaw();
+    c.until("member 1 follows term 2", Duration::from_secs(30), || async { node.drain.following() || node.tasks.ended() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    let from = crate::clock::Instant::now();
+    let release = async {
+        tokio::time::sleep(hold).await;
+        drop(held);
+    };
+    let watch = async {
+        let (mut listed, mut serves) = (None, None);
+        while listed.is_none() || serves.is_none() {
+            if listed.is_none() && c.stats(2).await.and_then(|s| s["nodes"].as_array().cloned()).unwrap_or_default().iter().any(|n| n.as_str() == Some(c.name(1))) {
+                listed = Some(from.elapsed());
+            }
+            if serves.is_none() && c.sql(1, "SELECT count(*) AS n FROM t").await.is_ok() {
+                serves = Some(from.elapsed());
+            }
+            assert!(from.elapsed() < Duration::from_secs(400), "seed {seed} ({doing:?}): listed {listed:?}, serves {serves:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        (listed.unwrap(), serves.unwrap())
+    };
+    let ((), gap) = tokio::join!(release, watch);
+    gap
+}
+
+/// A follower rejoins beside what it runs (`cluster::Cluster::before_following`, ADR-077 part 2): from when member 1 begins to
+/// follow a newer term, until the new leader lists it and until it serves a new request, whatever it runs for 20 s from then.
+/// Before, it restarted once its statement or part answered, so it was listed and served 1.5 s and 0.5 s idle, 21.6 s and 20.6 s
+/// with a 20 s statement, and 26.6 s and 25.6 s with a 20 s spread part (seeds 1-8). Beside, the node that follows is listed
+/// within 2.5 s and serves within 1.5 s, idle or not: asserted here for each.
+#[tokio::test(start_paused = true)]
+async fn a_follower_rejoins_beside_what_it_runs() {
+    for seed in seeds() {
+        for doing in [Doing::Nothing, Doing::Statement, Doing::Part] {
+            let (listed, serves) = rejoin_gap(seed, doing, Duration::from_secs(20)).await;
+            println!("seed {seed} {doing:?}: listed {listed:?}, serves {serves:?} after it began to follow");
+            assert!(listed <= Duration::from_millis(2500), "seed {seed} ({doing:?}): listed {listed:?} after it began to follow");
+            assert!(serves <= Duration::from_millis(1500), "seed {seed} ({doing:?}): serves {serves:?} after it began to follow");
+        }
+    }
+}
+
+/// A new leader deletes no file that a follower's old node still reads (`readings::unheard`, `cluster::Cluster::before_following`).
+/// Member 1 follows term 2 beside its old node, and the new node is slow to start (`PONDRA_TEST_BESIDE_PAUSE_MS`, 15 s), so its
+/// first beat comes late. The old node says what it reads from the first second, until it halts (`tell`), so the new leader
+/// keeps the files of the statement it reads, past `UNHEARD`, until that statement ends. Its files go once it has ended.
+#[tokio::test(start_paused = true)]
+async fn a_new_leader_deletes_no_file_a_followers_old_node_still_reads() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.set_start(|s| (s.tier_secs, s.retain_secs) = (1.0, 0));
+        c.set_setting("PONDRA_TEST_BESIDE_PAUSE_MS", "15000");
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears all three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t SELECT i FROM generate_series(0, 999) AS s(i)").await.unwrap();
+        c.ask(0, "POST", "/tier", vec![]).await.unwrap();
+        let files = || async { c.bucket().paths("lake/data/t").await.into_iter().filter(|p| p.ends_with(".parquet")).collect::<Vec<_>>() };
+        c.until("member 1 sees the rows", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(1000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let r = c.reading(1).expect("member 1 serves"); // (a statement reading t on member 1)
+        let held = files().await;
+        assert!(!held.is_empty(), "seed {seed}: t has files");
+        let before = c.node(1).expect("member 1 runs");
+        c.faults(1).freeze();
+        c.kill(0);
+        c.until("member 2 leads the next term", Duration::from_secs(60), || async { c.role(2).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        tokio::time::sleep(crate::readings::UNHEARD + Duration::from_secs(2)).await; // (the new leader's own window for unheard members is over)
+        c.faults(1).thaw();
+        c.until("member 1's old node follows", Duration::from_secs(30), || async { before.drain.following() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        c.until("member 2 truncates t", Duration::from_secs(10), || async { c.sql(2, "TRUNCATE t").await.is_ok() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        tokio::time::sleep(Duration::from_secs(10)).await; // (past the 10 s between two retention rounds, `App::retain`)
+        c.ask(2, "POST", "/tier", vec![]).await.unwrap();
+        assert!(c.node(1).is_some_and(|n| n.id == before.id), "seed {seed}: member 1's new node started before the check");
+        let kept = files().await;
+        assert!(held.iter().all(|p| kept.contains(p)), "seed {seed}: a file t let go of went while member 1's old node still read it: {held:?} {kept:?}");
+        drop(r);
+        c.until("past it, they go", Duration::from_secs(60), || async {
+            let _ = c.ask(2, "POST", "/tier", vec![]).await;
+            let now = files().await;
+            !held.iter().any(|p| now.contains(p))
+        })
+        .await
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
 }
 

@@ -1,7 +1,7 @@
 # ADR-077: A node restarts in place in every form, and a claimer leads beside its follower node
 
-**Date:** 2026-12-19 · **Status:** accepted; part 1 built (the program restarts in place), part 2 next (a claimer
-leads beside) · **Builds on:** ADR-061 §5 (a library's node restarts in place), ADR-039 (stopping without dropping
+**Date:** 2026-12-19 · **Status:** accepted; part 1 built (the program restarts in place), part 2 built (a claimer
+leads beside, and a follower follows beside) · **Builds on:** ADR-061 §5 (a library's node restarts in place), ADR-039 (stopping without dropping
 anything), step 11's plan §5 (lead in place, L1's call 12-19)
 
 ## Context
@@ -46,28 +46,44 @@ plus the new process's start, so every write waited. On Google Cloud (3 nodes, T
 
 ## Part 2, as built
 
-The order, for a member that wins a term (`Cluster::won`): the claim is won → the follow loop stops following (no new
-turn, requests turned away, the view emptied: `stop_following`) → its mirror is stopped and awaited (`stop_mirror`), so
-nothing more goes into the replica log → the host is told `Event::Lead(term)` (`Lifecycle::hand_over`) → the old node's
+The order, for a member that wins a term (`won`, which calls `Cluster::beside`): the claim is won → the follow loop
+stops following (no new turn, requests turned away, the view emptied: `stop_following`) → its mirror is stopped and awaited
+(`stop_mirror`), so nothing more goes into the replica log → the host is told `Event::Beside(Beside::Lead(term))`
+(`Lifecycle::hand_over`) → the old node's
 door shuts and its claims say it is coming back (`Node::handing_over`) → the supervisor starts a node beside it through
 its one start path, with the handover in its options (`Options::handover`): the claim (`Claims::hand`), the replica log,
 and the lake's `Shuffles`, `Pages` and `Readings` adopted (`States::adopt`) → the new node serves, and the doors move to
 it → the old node retires (`Node::retire`): its running requests and spread parts answer, at most
 `PONDRA_FOLLOW_DRAIN_SECS`, then it halts. A handover is not a restart: it is not counted and has no pause.
 
+- **Followers too.** A member that follows a newer term starts a node beside it that follows it (`Beside::Follow`), handed
+  the replica log and the lake but no claim: the same order (`Cluster::beside` through `before_following`, after the
+  `led_elsewhere` and bound checks), with no `Claims::hand`. The old node goes on telling the new leader what it reads
+  until it halts (`tell`, `kept::retire`: at most `PONDRA_FOLLOW_DRAIN_SECS`, and no longer than it is busy). The sim's gap
+  from a member's first following to the new leader's listing it and to its first served request
+  (`sim::tests::a_follower_rejoins_beside_what_it_runs`, seeds 1-8): before, 1.5 s and 0.5 s idle, 21.6 s and 20.6 s with a
+  20 s statement, 26.6 s and 25.6 s with a 20 s spread part; beside, the test asserts at most 2.5 s and 1.5 s for each.
+  Measured on this branch (seeds 1-8, the same for Nothing, Statement and Part): listed after 1 s, serving at once.
 - A start beside that fails gives the term's lock back (the claims say it is coming back), and the start in place after
-  it takes the term back: a failure costs what a claim costs now (`PONDRA_TEST_FAIL_BESIDE` makes one for a test).
+  it takes the term back: a failure costs what a claim costs now (`PONDRA_TEST_FAIL_BESIDE` makes one for a test). A
+  follower's failed start beside halts its old node at once, cutting its statements where today they'd drain, and then it
+  restarts in place as today.
 - A host that can't hand over (a guest, a page, a program whose file changed) restarts as before: `hand_over` is false.
 - The old node's own trouble after the handover ends it alone (`Native.handed`): its stop is said and ignored, its
   restart unwinds the task that asked, and the host halts it once it is idle.
 - `Readings` is adopted, so the new leader counts the old node's running statements: no feed over HTTP in process.
+- `Shuffles` is adopted: a step of a job the old node made that reaches the new node (a later step, or one run again for
+  a member stood in for) takes its pieces on the new node's tasks (`pieces::Pieces::take`). The job keeps only its folder
+  and counters, so the old node halts on its own requests and parts, and no take is cut by its halt.
 - SSD tier: the tier is not handed. A `Disk` holds its node's state and its watch is that node's task. The new node
   opens its own `Disk` on the same folder (P2b-1 keeps a live fetch's `.tmp`); a read of a file the other evicted falls
   back to the store (`cache.rs`: NotFound forgets the key), so the window costs a refetch of such a file and at most two
   caps. It lasts the retire: a few seconds, or up to `PONDRA_FOLLOW_DRAIN_SECS` while the old node runs a statement. On
   Windows a delete of a file the other has open fails, and the file waits for a later eviction. Accepted for that window.
-- A host that calls its node in its own process (a library, a folder's server, the sim) has no backlog: while the new
-  node starts, its requests are answered as during a start (`State::Starting`), as a restart answered them.
+- A host that calls its node in its own process (a library, a folder's server) has no backlog: while the new node
+  starts, its requests are answered as during a start (`State::Starting`), as a restart answered them. The sim's members
+  are reached as over their ports: a peer's call waits for the node that serves next while one starts (`sim::net`), and
+  the test's own requests are told at once.
 - One known race, harmless: a task of the old node that read `handed` false just before the hand-over may still ask a
   restart after it, which restarts the new leader once.
 - A busy member claims as an idle one does. Before, a member running a statement for a second waited 3 s for another
