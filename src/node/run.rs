@@ -43,7 +43,6 @@ pub struct Options {
 /// What a node that leads beside its old node is handed by it (ADR-077 part 2): the term's lock (`Claims::hand`), the
 /// replica log (one folder per lake and address, which two openers would each prune), and the old lake, whose
 /// request-scoped states it adopts (`Lake::adopt`).
-#[cfg_attr(not(test), allow(dead_code))] // (P2b-2's handover makes it)
 pub(crate) struct Handover {
     pub(crate) term: u64,
     pub(crate) claims: Arc<crate::node_state::Claims>, // the old node's: its entry `term` is handed (`Claims::hand`)
@@ -170,9 +169,19 @@ pub(crate) struct Held {
     detach: OnceLock<()>,
     /// The node's state (`node_state.rs`), set as its start begins: what its drain and its door's close act on.
     node: OnceLock<Arc<crate::node_state::NodeState>>,
+    /// The node's replica log once its start opened it or was handed it: what a handover hands (`Node::handing_over`).
+    replica: OnceLock<Arc<replica::ReplicaLog>>,
 }
 
 impl Held {
+    /// Says the node's claims that it is coming back (`node::coming_back`), when its node is set: a start beside that fails
+    /// lets the term's lock go, and the start in place after it takes the term back.
+    pub(crate) fn coming_back(&self) {
+        if let Some(node) = self.node.get() {
+            super::coming_back(&node.claims);
+        }
+    }
+
     /// Ends every task the node started but the one asking (`NodeState::tasks`). The loops of its states end as they go,
     /// with its lake (`spawns::Loops`).
     pub(crate) fn abort_tasks(&self) {
@@ -331,7 +340,13 @@ impl Node {
         let routed = host.as_ref().is_some_and(crate::node::Host::keeps_beside); // (its host reaches it in this process: no door of its own, `Options::database`)
         let here = crate::node::native_with(!lives, settings, host, &given);
         if let Some(h) = &handover {
-            h.claims.hand(h.term, &here.claims); // (the term's lock moves here, still held: the old node lets go of nothing)
+            // (the term's lock moves here, still held: the old node lets go of nothing)
+            if !h.claims.hand(h.term, &here.claims) {
+                eprintln!("term {}'s lock wasn't held by the node that claimed it: this node takes the term again as it joins", h.term);
+            }
+            if here.settings.is_set("PONDRA_TEST_FAIL_BESIDE") {
+                anyhow::bail!("leading term {} beside the node that claimed it: PONDRA_TEST_FAIL_BESIDE", h.term); // (a test's failed start beside)
+            }
         }
         if let Some(started) = &given.started {
             started(&here); // (the sim keeps it, to end its tasks when it kills the member)
@@ -439,11 +454,15 @@ impl Node {
         let _ = held.lake.set(lake.clone()); // (a stop from here on makes the lake durable first: `Held::stop`)
         // Adopted right here, before anything serves and before `start_app` makes and charges `Pages`: adopting later would
         // replace a state already charged. Peers take the pieces of the old node's spread parts through this node's router,
-        // and a client pages an answer the old node made, so both states must be this lake's from the start. Both keep the
-        // default `stop`, which does nothing, so the old lake going doesn't stop them for this one (`States::adopt`).
+        // and a client pages an answer the old node made, so both states must be this lake's from the start. The old lake's
+        // entries are marked handed, so their stop runs with this lake (`States::adopt`). `Readings` is adopted too, made on
+        // the old lake first so there is one to share: a statement the old node begins later counts in the same one, and
+        // the new leader counts the old node's running statements without a feed over HTTP.
         if let Some(from) = handover.as_ref().and_then(|h| h.from.upgrade()) {
             lake.adopt::<crate::spmd::Shuffles>(&from);
             lake.adopt::<crate::pages::Pages>(&from);
+            let _ = from.state::<crate::readings::Readings>();
+            lake.adopt::<crate::readings::Readings>(&from);
         }
         if lives && cluster.after_a_node() {
             crate::readings::unheard(&lake); // (the term before's members may still read files it would let go of)
@@ -470,6 +489,9 @@ impl Node {
         // The lakes attached in SQL (`ATTACH … AS …`), and later ATTACHes and DETACHes.
         tr("lakes attached");
         let replica = if !lives || reader || crate::memory_lake::in_memory(&dir) { None } else if let Some(r) = handover.as_ref().and_then(|h| h.replica.clone()) { Some(r) } else { Some(replica::ReplicaLog::open(replica::dir(&dir, &addr)?)?) }; // (a lake in memory has no followers to hold changes for; a guest is on no network; a handed-over log is the old node's, open already)
+        if let Some(r) = &replica {
+            let _ = held.replica.set(r.clone()); // (what a handover hands: `Node::handing_over`)
+        }
         let app = node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start).await?;
         tr("the app");
         if leader && !lives {
@@ -540,6 +562,7 @@ impl Node {
             }),
             false => None,
         };
+        // (a folder's server drops a cancel, its node unknown there: dbserver.rs; so a start's own registry is enough)
         let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening(), pg::cancels()))); // (its host hands it the connections: `Node::pg`)
         let flight_door = routed.then(|| flight::door(app.clone())); // (and the Flight calls naming it: `Node::flight`)
         // (likewise its Kafka door, when its server serves Kafka: `Options::database`; a Kafka door's address is the server's)
@@ -579,6 +602,21 @@ impl Node {
 
     /// The node's state (`node_state.rs`): its lifecycle, its drain and its uses.
     fn here(&self) -> &Arc<crate::node_state::NodeState> { self.held.node.get().expect("a started node's state") }
+
+    /// What the node that leads term `term` beside this one is handed (`Handover`, ADR-077 part 2). First this node stops
+    /// taking connections (`drain::shut_door`: they wait in the backlog for the new node, and its requests in flight answer),
+    /// and its claims say it is coming back (`node::coming_back`): a start beside that fails lets the term's lock go, and the
+    /// start in place after it takes the term back.
+    pub(crate) fn handing_over(&self, term: u64) -> Handover {
+        let here = self.here();
+        crate::drain::shut_door(here);
+        super::coming_back(&here.claims);
+        Handover { term, claims: here.claims.clone(), replica: self.held.replica.get().cloned(), from: self.held.lake.get().map_or_else(std::sync::Weak::new, Arc::downgrade) }
+    }
+
+    /// The node that claimed, once the node beside it leads (`kept::retire`): until its requests and spread parts answered
+    /// (`cluster::retire`).
+    pub(crate) async fn retire(&self) { crate::cluster::retire(self.here()).await }
 
     /// Drains the node before its stop (`drain::drain`): it stops being ready, turns new requests away, and waits for the
     /// ones in flight.

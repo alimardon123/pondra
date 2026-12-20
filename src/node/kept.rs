@@ -1,7 +1,8 @@
 //! A node its host keeps in its process across restarts, until the host closes it (ADR-061 §5, §9): a library's
 //! (`library::Opened`), and each database of a folder of lakes (`dbserver.rs`), several in one process. The node never
 //! takes the process down: a restart halts it and starts it again in place, and a failure stops it and says why to every
-//! request after, until it is closed. Its host reaches it through its doors while it runs (`Running`).
+//! request after, until it is closed. Its host reaches it through its doors while it runs (`Running`). A node whose member
+//! claims a term is followed by one that leads it beside it, in place (ADR-077 part 2): the claimer retires once it answers.
 use super::{Event, Held, Host, Node, Options, Restarting};
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
@@ -107,6 +108,8 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
     // the running node's accept loops end at its door's close, instead of waiting in the backlog of a node that won't start
     // again; a restart and a move keep them for the next start)
     let quiet = program.as_ref().map_or(Duration::ZERO, Host::idle_exit); // (`--idle-exit`: zero for never)
+    // (the claimer that a start beside leads, and what the next start is handed by it: `Event::Lead`)
+    let mut handing: Option<(Arc<super::run::Handover>, Retiring)> = None;
     // (its doors are there exactly while the node runs: a request at any other time is told why)
     let set = |s: State| {
         let mut r = running.lock().unwrap_or_else(PoisonError::into_inner);
@@ -116,133 +119,171 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
         *state.lock().unwrap_or_else(PoisonError::into_inner) = s;
     };
     let mut restarts: Vec<Instant> = vec![];
-    loop {
+    'starts: loop {
         set(State::Starting);
         // (a start can be told to restart by a task it started, or unwind with `Restarting` itself)
         let held = Arc::new(Held::default()); // (this start's: a start dropped midway still ends what it started, `halt`)
-        let start = AssertUnwindSafe(Node::open_in(options.clone(), held.clone())).catch_unwind();
+        // (a start after a claim is handed the claimer's term, log and lake: `Event::Lead`, not a restart)
+        let o = match &handing {
+            Some((h, _)) => Options { handover: Some(h.clone()), ..options.clone() },
+            None => options.clone(),
+        };
+        let start = AssertUnwindSafe(Node::open_in(o, held.clone())).catch_unwind();
         let why = tokio::select! {
-            started = start => match started {
-                Ok(Ok(mut node)) => {
-                    *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { router: node.router(), pg: node.pg(), kafka: node.kafka(), flight: node.flight() });
-                    set(State::Running);
-                    if let Some(f) = first.take() {
-                        let _ = f.send(Ok(()));
-                    }
-                    let since = Instant::now();
-                    let mut idle = Box::pin(node.idle(quiet.as_secs_f64())); // (this node's uses, counted from its start)
-                    let next = tokio::select! {
-                        e = events.recv() => e,
-                        Some(m) = moves.recv() => {
-                            // The lake moves: its requests answered, the node stopped, its objects settled on the
-                            // target, and the node started there. A move is not a restart, so it is not counted.
-                            node.drain().await;
-                            set(State::Restarting(format!("moving the lake to {}", m.to)));
-                            node.stop().await;
-                            if close_queued(events) {
-                                set(State::Closed);
-                                return Ended::Closed;
-                            }
-                            if let Err(e) = crate::memory::settle(&m).await {
-                                // (the lake stays in memory: the node starts again on it, and says why in `/stats`)
-                                options.move_failed = Some(crate::memory::move_failed(&m.to, &e));
-                                continue;
-                            }
-                            (options.dir, options.move_failed) = (m.to, None);
-                            continue;
+            started = start => {
+                if !matches!(started, Ok(Ok(_))) {
+                    drop(handing.take()); // (a start beside that didn't lead: the claimer halts, and what follows is a start's failure, as before)
+                }
+                match started {
+                    Ok(Ok(mut node)) => {
+                        // (the start beside led: the claimer retires now, beside it)
+                        let mut retiring = handing.take().map(|(_, r)| Box::pin(retire(r)));
+                        *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { router: node.router(), pg: node.pg(), kafka: node.kafka(), flight: node.flight() });
+                        set(State::Running);
+                        if let Some(f) = first.take() {
+                            let _ = f.send(Ok(()));
                         }
-                        _ = &mut idle => {
-                            eprintln!("nobody has used this node for {quiet:?} and it has nothing left to do: it stops (--idle-exit)");
-                            Some(Event::Close)
-                        }
-                        // (the node's HTTP door ended: an error ends it as a failure, a clean end as a close)
-                        served = node.serving() => match served {
-                            Err(e) => Some(Event::Failed(format!("{e:#}"))),
-                            Ok(()) => {
-                                set(State::Closed);
-                                return Ended::Closed;
+                        let since = Instant::now();
+                        let mut idle = Box::pin(node.idle(quiet.as_secs_f64())); // (this node's uses, counted from its start)
+                        let next = loop {
+                            tokio::select! {
+                                e = events.recv() => break e,
+                                Some(m) = moves.recv() => {
+                                    drop(retiring.take()); // (a move stops every node of the lake: the one retiring halts first)
+                                    // The lake moves: its requests answered, the node stopped, its objects settled on the
+                                    // target, and the node started there. A move is not a restart, so it is not counted.
+                                    node.drain().await;
+                                    set(State::Restarting(format!("moving the lake to {}", m.to)));
+                                    node.stop().await;
+                                    if close_queued(events) {
+                                        set(State::Closed);
+                                        return Ended::Closed;
+                                    }
+                                    if let Err(e) = crate::memory::settle(&m).await {
+                                        // (the lake stays in memory: the node starts again on it, and says why in `/stats`)
+                                        options.move_failed = Some(crate::memory::move_failed(&m.to, &e));
+                                        continue 'starts;
+                                    }
+                                    (options.dir, options.move_failed) = (m.to, None);
+                                    continue 'starts;
+                                }
+                                _ = &mut idle => {
+                                    eprintln!("nobody has used this node for {quiet:?} and it has nothing left to do: it stops (--idle-exit)");
+                                    break Some(Event::Close)
+                                }
+                                // (the node's HTTP door ended: an error ends it as a failure, a clean end as a close)
+                                served = node.serving() => match served {
+                                    Err(e) => break Some(Event::Failed(format!("{e:#}"))),
+                                    Ok(()) => {
+                                        drop(retiring.take()); // (the one retiring halts first: this node is the one that serves)
+                                        set(State::Closed);
+                                        return Ended::Closed;
+                                    }
+                                },
+                                () = async { retiring.as_mut().expect("polled only while there").await }, if retiring.is_some() => retiring = None,
                             }
-                        },
-                    };
-                    match next {
-                        Some(Event::Restart(why)) => {
-                            node.rejoining().await; // (its requests in flight answered first: the router stays till then, 11.11)
-                            running.lock().unwrap_or_else(PoisonError::into_inner).take(); // (no request reaches a node being halted)
-                            halt(&held, Some(node));
-                            if since.elapsed() >= Duration::from_secs(60) {
-                                restarts.clear(); // (a node that served a minute starts the count again)
+                        };
+                        match next {
+                            Some(Event::Lead(term)) => {
+                                // The node's member claimed `term`: the next start leads it beside this node, handed its claim,
+                                // replica log and lake (`Node::handing_over`, which first stops this node taking connections).
+                                // Not a restart: not counted.
+                                let handed = Arc::new(node.handing_over(term));
+                                running.lock().unwrap_or_else(PoisonError::into_inner).take(); // (its doors are the next node's once it serves)
+                                drop(retiring.take()); // (one retires at a time: an earlier one halts now)
+                                handing = Some((handed, Retiring(held, Some(node))));
+                                continue 'starts;
                             }
-                            why
-                        }
-                        Some(Event::Failed(why)) => {
-                            options.ports = None;
-                            set(State::Failed(why.clone())); // (said at once: the stop may wait on the bucket)
-                            failed_stop(&held, node.stop()).await;
-                            return failed_until_closed(&set, why, events, first.take(), program.is_some()).await;
-                        }
-                        Some(Event::Close) | None => {
-                            (options.ports, *closing) = (None, true);
-                            let t0 = crate::clock::Instant::now();
-                            {
-                                // (a second close while the requests drain hurries it: the door and the rest stop at once)
-                                let drain = node.drain();
-                                tokio::pin!(drain);
-                                loop {
-                                    tokio::select! {
-                                        _ = &mut drain => break,
-                                        // (anything else said while it drains is let go on purpose: the stop follows)
-                                        e = events.recv() => if matches!(e, Some(Event::Close) | None) {
-                                            node.hurry();
-                                            break
+                            Some(Event::Restart(why)) => {
+                                node.rejoining().await; // (its requests in flight answered first: the router stays till then, 11.11)
+                                running.lock().unwrap_or_else(PoisonError::into_inner).take(); // (no request reaches a node being halted)
+                                drop(retiring.take());
+                                halt(&held, Some(node));
+                                if since.elapsed() >= Duration::from_secs(60) {
+                                    restarts.clear(); // (a node that served a minute starts the count again)
+                                }
+                                why
+                            }
+                            Some(Event::Failed(why)) => {
+                                options.ports = None;
+                                set(State::Failed(why.clone())); // (said at once: the stop may wait on the bucket)
+                                drop(retiring.take());
+                                failed_stop(&held, node.stop()).await;
+                                return failed_until_closed(&set, why, events, first.take(), program.is_some()).await;
+                            }
+                            Some(Event::Close) | None => {
+                                (options.ports, *closing) = (None, true);
+                                let t0 = crate::clock::Instant::now();
+                                {
+                                    // (a second close while the requests drain hurries it: the door and the rest stop at once)
+                                    let drain = node.drain();
+                                    tokio::pin!(drain);
+                                    loop {
+                                        tokio::select! {
+                                            _ = &mut drain => break,
+                                            // (anything else said while it drains is let go on purpose: the stop follows)
+                                            e = events.recv() => if matches!(e, Some(Event::Close) | None) {
+                                                node.hurry();
+                                                break
+                                            }
                                         }
                                     }
                                 }
+                                if crate::env::is_set("PONDRA_TRACE_START") {
+                                    eprintln!("stop: drained {:.2} s", t0.elapsed().as_secs_f64());
+                                }
+                                running.lock().unwrap_or_else(PoisonError::into_inner).take();
+                                node.stop().await;
+                                drop(retiring.take());
+                                set(State::Closed);
+                                return Ended::Closed;
                             }
-                            if crate::env::is_set("PONDRA_TRACE_START") {
-                                eprintln!("stop: drained {:.2} s", t0.elapsed().as_secs_f64());
-                            }
-                            running.lock().unwrap_or_else(PoisonError::into_inner).take();
-                            node.stop().await;
-                            set(State::Closed);
-                            return Ended::Closed;
                         }
                     }
-                }
-                Ok(Err(e)) if program.is_some() && first.is_some() => {
-                    // (the program's first start failed: said at once, with no retry, so `pondra serve` with its port taken fails with the error)
-                    return failed_until_closed(&set, format!("{e:#}"), events, first.take(), true).await;
-                }
-                Ok(Err(e)) if e.downcast_ref::<crate::format::Newer>().is_some() || crate::memory_lake::torn(&e) => {
-                    options.ports = None;
-                    return failed_until_closed(&set, format!("{e:#}"), events, first.take(), program.is_some()).await; // (no try will open it: nor a place a move didn't finish)
-                }
-                Ok(Err(e)) => format!("{e:#}"), // (`Node::open` gave back what it took)
-                Err(p) => {
-                    halt(&held, None);
-                    match p.downcast::<Restarting>() {
-                        Ok(r) => r.0,
-                        Err(p) => {
-                            options.ports = None;
-                            return failed_until_closed(&set, crate::spawns::said(&*p), events, first.take(), program.is_some()).await;
+                    Ok(Err(e)) if program.is_some() && first.is_some() => {
+                        // (the program's first start failed: said at once, with no retry, so `pondra serve` with its port taken fails with the error)
+                        return failed_until_closed(&set, format!("{e:#}"), events, first.take(), true).await;
+                    }
+                    Ok(Err(e)) if e.downcast_ref::<crate::format::Newer>().is_some() || crate::memory_lake::torn(&e) => {
+                        options.ports = None;
+                        return failed_until_closed(&set, format!("{e:#}"), events, first.take(), program.is_some()).await; // (no try will open it: nor a place a move didn't finish)
+                    }
+                    Ok(Err(e)) => format!("{e:#}"), // (`Node::open` gave back what it took)
+                    Err(p) => {
+                        halt(&held, None);
+                        match p.downcast::<Restarting>() {
+                            Ok(r) => r.0,
+                            Err(p) => {
+                                options.ports = None;
+                                return failed_until_closed(&set, crate::spawns::said(&*p), events, first.take(), program.is_some()).await;
+                            }
                         }
                     }
                 }
             },
-            e = events.recv() => match e {
-                Some(Event::Restart(why)) => {
-                    halt(&held, None); // (the start's future is dropped: what it took goes with its statics)
-                    why
-                }
-                Some(Event::Failed(why)) => {
-                    options.ports = None;
-                    failed_stop(&held, held.stop()).await;
-                    return failed_until_closed(&set, why, events, first.take(), program.is_some()).await;
-                }
-                Some(Event::Close) | None => {
-                    (options.ports, *closing) = (None, true);
-                    held.stop().await; // (a leader gives back its term, so the next node leads at once)
-                    set(State::Closed);
-                    return Ended::Closed;
+            e = events.recv() => {
+                drop(handing.take()); // (a start beside that is told anything: the claimer halts, as the start gives up)
+                match e {
+                    Some(Event::Lead(term)) => {
+                        held.coming_back();
+                        halt(&held, None);
+                        format!("term {term} was claimed before the node served")
+                    }
+                    Some(Event::Restart(why)) => {
+                        halt(&held, None); // (the start's future is dropped: what it took goes with its statics)
+                        why
+                    }
+                    Some(Event::Failed(why)) => {
+                        options.ports = None;
+                        failed_stop(&held, held.stop()).await;
+                        return failed_until_closed(&set, why, events, first.take(), program.is_some()).await;
+                    }
+                    Some(Event::Close) | None => {
+                        (options.ports, *closing) = (None, true);
+                        held.stop().await; // (a leader gives back its term, so the next node leads at once)
+                        set(State::Closed);
+                        return Ended::Closed;
+                    }
                 }
             },
         };
@@ -273,6 +314,24 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                 return Ended::Closed;
             },
         }
+    }
+}
+
+/// A node retiring: the one that claimed a term, which a node started beside it leads (ADR-077 part 2). Halted when this
+/// goes, however that comes: its wait ended (`retire`), the start beside failed, or its host closed, restarted or moved,
+/// or the sim killed the member (the supervisor's future dropped).
+struct Retiring(Arc<Held>, Option<Node>);
+
+impl Drop for Retiring {
+    fn drop(&mut self) { halt(&self.0, self.1.take()) }
+}
+
+/// `r`'s node, once the node beside it serves: its running requests and spread parts answer, as long as they run and for
+/// at most `PONDRA_FOLLOW_DRAIN_SECS` (`Node::retire`), then it halts as `r` goes. (`r` is the argument, so an unpolled
+/// future still halts it as it drops.)
+async fn retire(r: Retiring) {
+    if let Some(n) = &r.1 {
+        n.retire().await;
     }
 }
 

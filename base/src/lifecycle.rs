@@ -48,6 +48,11 @@ pub trait Lifecycle: Send + Sync {
     /// Hands a move to the host, which answers for it once the node has begun to stop. Refused (`NO_MOVE`) where the node
     /// has no host to take it.
     fn move_lake(&self, _m: Move) -> anyhow::Result<()> { anyhow::bail!(NO_MOVE) }
+
+    /// This node won term `term` (`why`): its host starts a node that leads it beside this one, in this process, handed this
+    /// node's claim, replica log and lake (ADR-077 part 2), and this node finishes its requests and halts. True when the host
+    /// was told; false where there is no such host (a guest, a page, a program whose binary changed): the caller restarts.
+    fn hand_over(&self, _why: &str, _term: u64) -> bool { false }
 }
 
 /// Why a lake can't move where its node has no host that restarts it ([`Lifecycle::move_lake`]).

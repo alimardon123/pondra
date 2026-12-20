@@ -723,6 +723,7 @@ pub const CORE: &[Setting] = &[
     test("PONDRA_TEST_FORMAT", Int, No),
     test("PONDRA_TEST_NO_GATE", Switch, No),
     test("PONDRA_TEST_CHECKS", Switch, No),
+    test("PONDRA_TEST_FAIL_BESIDE", Switch, No),
     test("PONDRA_TEST_PANICS", Bool, No),
     test("PONDRA_TEST_REFUSE_PARTS", Switch, No),
 ];
