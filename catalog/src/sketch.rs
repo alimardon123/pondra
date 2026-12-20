@@ -121,10 +121,26 @@ pub fn span(lo: &ScalarValue, hi: &ScalarValue) -> Option<u64> {
 
 /// How many different values a column holds, as the planner may take it: the smallest of its sketch's count and what its
 /// range could hold (`span`), no more than the rows and at least one. None when neither is known.
+///
+/// A sketch's count within its error of that bound (`CLOSE`) is the bound. A key's values all differ, but its count can
+/// land a little under its rows. A join onto the key then seems to multiply the rows it meets, and a plan that turns on it
+/// changes. On 12-20, TPC-H q18's 150,000 customers counted 137,550. Its orders' join then expected 1.64 million rows of
+/// 1.5 million, so its build was hashed apart rather than shared, and q18 ran 12% slower.
 pub fn distinct(sketched: Option<u64>, range: Option<(&ScalarValue, &ScalarValue)>, rows: u64) -> Option<usize> {
     let spanned = range.and_then(|(lo, hi)| span(lo, hi));
-    [sketched, spanned].into_iter().flatten().min().map(|n| (n as usize).min(rows as usize).max(1))
+    let bound = spanned.map_or(rows, |n| n.min(rows));
+    let n = match sketched {
+        Some(n) if n as f64 >= bound as f64 * (1.0 - CLOSE) => bound,
+        Some(n) => n.min(bound),
+        None => spanned?.min(rows),
+    };
+    Some((n as usize).max(1))
 }
+
+/// How far under its true count a sketch's count may land, as a share of it: three standard errors of HyperLogLog's
+/// estimate over M registers (1.04/√M each), about a fifth at 256. A key's count falls further than this about once in
+/// a thousand sketches.
+const CLOSE: f64 = 3.0 * 1.04 / 16.0; // (√M, M = 256)
 
 /// The least and greatest value in `cols` (None if they can't be ordered).
 pub fn min_max(cols: &[ArrayRef]) -> Option<(ScalarValue, ScalarValue)> {
@@ -245,6 +261,23 @@ mod tests {
         let format_1 = base64::engine::general_purpose::STANDARD.encode(std::iter::once(FORMAT).chain(bad.iter().copied()).collect::<Vec<u8>>());
         assert_eq!(estimate(&format_0), None);
         assert_eq!(estimate(&format_1), None);
+    }
+
+    /// A count within a sketch's error of what the column could hold (its range's span, no more than its rows) is all of
+    /// it, and one further under stays. With no sketch the span is taken, and with neither nothing is known.
+    #[test]
+    fn a_count_near_its_bound_is_the_bound() {
+        let (lo, hi) = (ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(150_000)));
+        let range = Some((&lo, &hi));
+        // q18's customers: 150,000 keys counted 137,550
+        assert_eq!(distinct(Some(137_550), range, 150_000), Some(150_000));
+        assert_eq!(distinct(Some(137_550), None, 150_000), Some(150_000));
+        assert_eq!(distinct(Some(137_550), range, 1_000_000), Some(150_000));
+        assert_eq!(distinct(Some(160_000), range, 150_000), Some(150_000));
+        assert_eq!(distinct(Some(100_000), range, 150_000), Some(100_000));
+        assert_eq!(distinct(None, range, 100), Some(100));
+        assert_eq!(distinct(None, None, 100), None);
+        assert_eq!(distinct(Some(0), None, 0), Some(1));
     }
 
     /// `sketch::add` keeps the table's sketch when a file's is a text with a register past the rule.
