@@ -1,4 +1,4 @@
-//! DuckDB's aggregates Pondra lacks: `approx_quantile` (DataFusion's t-digest, rounded as DuckDB rounds an integer), `approx_top_k`
+//! DuckDB's aggregates Pondra lacks: `approx_quantile` (Pondra's percentile sketch, rounded as DuckDB rounds an integer), `approx_top_k`
 //! (the values seen most often), `histogram_exact` (a MAP of how many x equal each bin), `sem` (the standard error of the mean,
 //! by Welford's update) and `lttb` (Largest-Triangle-Three-Buckets downsampling). `register` adds them to every session
 //! (`dialect_fns::register` calls it last).
@@ -10,13 +10,14 @@ use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type, UInt64Type};
 use datafusion::common::{plan_err, DataFusionError, Result, ScalarValue};
-use datafusion::functions_aggregate::approx_percentile_cont::ApproxPercentileAccumulator;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility};
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
+
+use crate::quantile_sketch::{merge_states, Quantiles, Rank};
 
 /// Registers `approx_quantile`, `approx_top_k`, `histogram_exact`, `sem` and `lttb` in `ctx`.
 pub fn register(ctx: &SessionContext) {
@@ -41,25 +42,12 @@ fn literal(expr: &Arc<dyn PhysicalExpr>, what: &str) -> Result<ScalarValue> {
     }
 }
 
-/// The six state fields of a t-digest, as DataFusion's `approx_percentile_cont` gives them (`TDigest::to_scalar_state`): the
-/// digest's max size, sum, count, max and min, and its centroids' (mean, weight) pairs.
-fn digest_fields(name: &str) -> Vec<FieldRef> {
-    let centroids = DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)));
-    vec![
-        Arc::new(Field::new(format_state_name(name, "max_size"), DataType::UInt64, false)),
-        Arc::new(Field::new(format_state_name(name, "sum"), DataType::Float64, false)),
-        Arc::new(Field::new(format_state_name(name, "count"), DataType::Float64, false)),
-        Arc::new(Field::new(format_state_name(name, "max"), DataType::Float64, false)),
-        Arc::new(Field::new(format_state_name(name, "min"), DataType::Float64, false)),
-        Arc::new(Field::new(format_state_name(name, "centroids"), centroids, false)),
-    ]
-}
-
-/// `approx_quantile(x, p)`: DuckDB's approximate quantile of x's type, from DataFusion's t-digest (`approx_percentile_cont`).
-/// DuckDB rounds an integer's answer to the nearest, half to even (`1..4` at 0.5 is 2, the digest's 2.5), and a DATE's is its
-/// day. A list of percentiles answers a list. Numbers and DATEs (42883 for others); `p` a literal from 0 to 1 (22003 otherwise).
-/// The state is one t-digest of at most `DIGEST` centroids, kept as the values arrive (its size bounded, whatever the rows) and
-/// merged across parts; each percentile is read from it at the end.
+/// `approx_quantile(x, p)`: DuckDB's approximate quantile of x's type, from Pondra's percentile sketch (`quantile_sketch`: exact
+/// up to 1,024 values, within 0.5% past that), read at DuckDB's rank (`Rank::Mid`: its t-digest's, so 1 to 4 at 0.75 is 3.5,
+/// where percentile_cont's is 3.25). DuckDB rounds an integer's answer to the nearest, half to even (`1..4` at 0.5 is
+/// 2, the answer 2.5), and a DATE's is its day. A list of percentiles answers a list. Numbers and DATEs (42883 for others); `p`
+/// a literal from 0 to 1 (22003 otherwise). The state is one sketch, kept as the values arrive and merged across parts; each
+/// percentile is read from it at the end.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ApproxQuantile(Signature);
 
@@ -100,23 +88,18 @@ impl AggregateUDFImpl for ApproxQuantile {
                 None => return Err(refuse("22003", "approx_quantile's percentile is a number from 0 to 1: not NULL")),
             }
         }
-        let digest = ApproxPercentileAccumulator::new_with_max_size(checked.first().copied().unwrap_or(0.5), DataType::Float64, DIGEST);
-        Ok(Box::new(Approx { digest, ps: checked, list, ty, out: args.return_field.data_type().clone() }))
+        Ok(Box::new(Approx { sketch: Quantiles::new(), ps: checked, list, ty, out: args.return_field.data_type().clone() }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        Ok(digest_fields(args.name))
+        Ok(vec![Arc::new(Field::new(format_state_name(args.name, "sketch"), DataType::Binary, false))])
     }
 }
 
-/// The centroids `approx_quantile`'s digest keeps: DataFusion's default 100 drifts 2% off the median of 1 to 100000 over many
-/// parts (DuckDB answers it exactly); 1000 stays within 0.1%, at most 16 KB a group.
-const DIGEST: usize = 1000;
-
-/// `approx_quantile`'s accumulator: one t-digest fed the values (as Float64: a DATE's day), whose state is the state; each of
-/// `ps` is read from a copy of it at the end. `ty` is x's type (the answer's), `out` the return type.
+/// `approx_quantile`'s accumulator: one sketch fed the values (as Float64: a DATE's day), whose state is the state; each of
+/// `ps` is read from it at the end. `ty` is x's type (the answer's), `out` the return type.
 #[derive(Debug)]
 struct Approx {
-    digest: ApproxPercentileAccumulator,
+    sketch: Quantiles,
     ps: Vec<f64>,
     list: bool,
     ty: DataType,
@@ -127,31 +110,30 @@ impl Accumulator for Approx {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let x = if values[0].data_type() == &DataType::Date32 { cast(&values[0], &DataType::Int32)? } else { values[0].clone() };
         let x = cast(&x, &DataType::Float64)?;
-        self.digest.update_batch(std::slice::from_ref(&x))
+        let xs = x.as_primitive::<Float64Type>();
+        match xs.nulls() {
+            None => self.sketch.add_all(xs.values()),
+            Some(_) => {
+                let kept: Vec<f64> = xs.iter().flatten().collect();
+                self.sketch.add_all(&kept);
+            }
+        }
+        Ok(())
     }
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        self.digest.merge_batch(states)
+        merge_states(&mut self.sketch, states[0].as_ref())
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        self.digest.state()
+        let mut out = Vec::new();
+        self.sketch.encode(&mut out);
+        Ok(vec![ScalarValue::Binary(Some(out))])
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let state = match self.ps.len() {
-            0 | 1 => vec![],
-            _ => self.digest.state()?.iter().map(|s| s.to_array()).collect::<Result<Vec<_>>>()?,
-        };
         let mut answers = Vec::with_capacity(self.ps.len());
-        for (i, &p) in self.ps.iter().enumerate() {
-            let q = if i == 0 {
-                self.digest.evaluate()?
-            } else {
-                let mut copy = ApproxPercentileAccumulator::new_with_max_size(p, DataType::Float64, DIGEST);
-                copy.merge_batch(&state)?;
-                copy.evaluate()?
-            };
-            let q = match q {
-                ScalarValue::Float64(Some(q)) => q,
-                _ => return ScalarValue::try_from(&self.out),
+        for &p in &self.ps {
+            let q = match self.sketch.quantile_by(p, Rank::Mid) {
+                Some(q) => q,
+                None => return ScalarValue::try_from(&self.out),
             };
             answers.push(match &self.ty {
                 DataType::Date32 => ScalarValue::Date32(Some(q.round_ties_even() as i32)),
@@ -166,7 +148,7 @@ impl Accumulator for Approx {
         }
     }
     fn size(&self) -> usize {
-        size_of::<Self>() + self.digest.size() - size_of::<ApproxPercentileAccumulator>() + self.ps.capacity() * size_of::<f64>()
+        size_of::<Self>() - size_of::<Quantiles>() + self.sketch.size() + self.ps.capacity() * size_of::<f64>()
     }
 }
 
@@ -788,7 +770,7 @@ mod tests {
         into.merge_batch(&arrays).unwrap();
     }
 
-    /// `approx_quantile` over 100000 rows is within 1% of the true quantiles (its digest is bounded, not the rows).
+    /// `approx_quantile` over 100000 rows is within 1% of the true quantiles (its sketch is bounded, not the rows).
     #[tokio::test]
     async fn approx_quantile_is_within_one_percent_over_many_rows() {
         let ints_of = |s: &ScalarValue| match s {
@@ -810,11 +792,11 @@ mod tests {
         assert_eq!(answers(sql).await, vec![ints(&[0, 1, 2])]);
     }
 
-    /// Both accumulators stay under 64 KB after 100000 distinct values (the digest and the table are bounded).
+    /// Both accumulators stay under 64 KB after 100000 distinct values (the sketch and the table are bounded).
     #[test]
     fn approx_accumulators_stay_bounded_in_size() {
         let xs: ArrayRef = Arc::new(Int64Array::from_iter_values(0..100_000));
-        let mut quantile = Approx { digest: ApproxPercentileAccumulator::new_with_max_size(0.5, DataType::Float64, DIGEST), ps: vec![0.5], list: false, ty: DataType::Int64, out: DataType::Int64 };
+        let mut quantile = Approx { sketch: Quantiles::new(), ps: vec![0.5], list: false, ty: DataType::Int64, out: DataType::Int64 };
         quantile.update_batch(std::slice::from_ref(&xs)).unwrap();
         assert!(quantile.size() < 64 * 1024, "approx_quantile is {} bytes", quantile.size());
         let mut top = TopK::new(3, 64, DataType::Int64, DataType::Int64);
@@ -836,17 +818,29 @@ mod tests {
         assert_eq!(all.evaluate().unwrap(), ints(&[1, 2, 3]));
     }
 
-    /// The same for `approx_quantile`: the merged digest answers what one digest fed everything does.
+    /// The same for `approx_quantile`: the merged sketch answers what one sketch fed everything does.
     #[test]
     fn approx_quantile_merged_halves_answer_as_one_pass() {
         let col = |xs: &[i64]| -> ArrayRef { Arc::new(Int64Array::from(xs.to_vec())) };
-        let fresh = || Approx { digest: ApproxPercentileAccumulator::new_with_max_size(0.5, DataType::Float64, DIGEST), ps: vec![0.5], list: false, ty: DataType::Int64, out: DataType::Int64 };
+        let fresh = || Approx { sketch: Quantiles::new(), ps: vec![0.5], list: false, ty: DataType::Int64, out: DataType::Int64 };
         let (mut a, mut b, mut all) = (fresh(), fresh(), fresh());
         a.update_batch(&[col(&[1, 2, 3, 4])]).unwrap();
         b.update_batch(&[col(&[5, 6, 7, 8])]).unwrap();
         all.update_batch(&[col(&[1, 2, 3, 4, 5, 6, 7, 8])]).unwrap();
         merge_state(&mut a, &mut b);
         assert_eq!(a.evaluate().unwrap(), all.evaluate().unwrap());
+    }
+
+    /// `approx_quantile` over 5,000 values reads all three percentiles from one sketch: each is the sketch's answer, rounded
+    /// as the rules say (an integer's to the nearest, half to even).
+    #[tokio::test]
+    async fn approx_quantile_reads_each_percentile_from_one_sketch() {
+        let got = answers("SELECT approx_quantile(x, [0.25, 0.5, 0.75]) FROM range(1, 5001) AS t(x)").await;
+        let mut q = Quantiles::new();
+        q.add_all(&(1..=5000).map(|i| i as f64).collect::<Vec<_>>());
+        let want: Vec<i64> = [0.25, 0.5, 0.75].iter().map(|&p| q.quantile_by(p, Rank::Mid).unwrap().round_ties_even() as i64).collect();
+        let ScalarValue::List(l) = &got[0] else { panic!("{:?}", got[0]) };
+        assert_eq!(l.value(0).as_primitive::<Int64Type>().values().to_vec(), want);
     }
 
     /// DuckDB's `histogram_exact(x, [0, 1, 2])` over 1, 2, 2, 5, NULL: the counts 0, 1, 2 and 1 for the value in no bin, keyed by

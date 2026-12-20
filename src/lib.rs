@@ -27,6 +27,7 @@ pub mod fsum;
 pub mod fvar;
 pub mod avg;
 mod hll;
+mod quantile_sketch;
 mod string_agg;
 pub mod casts;
 pub mod intervals;
