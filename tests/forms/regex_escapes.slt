@@ -1,0 +1,7 @@
+# Postgres's regular expression escapes (`pg_regex.rs`): `\m` and `[[:<:]]` a word's start, `\M` a word's end, `\y` a
+# word boundary, read by every function that takes a pattern, the DuckDB ones the front writes as Postgres's included
+# (regexp_extract as regexp_match, regexp_full_match as regexp_like, str_split_regex as string_split_regex), at every form.
+query TTBIITTTBB
+SELECT regexp_extract('a cat', '\mcat'), regexp_extract('a cat', '\m(c)at', 1), regexp_full_match('cat', '\mcat\M'), regexp_count('cat cat', '\mcat'), regexp_instr('a cat', '\mcat'), array_to_string(regexp_extract_all('cat scat cat', '\mcat'), '|'), array_to_string(str_split_regex('a cat dog', '\y\s'), '|'), array_to_string(regexp_split_to_array('a cat', '\y\s\y'), '|'), 'a cat' ~* '\mCAT', regexp_like('scat', '[[:<:]]cat')
+----
+cat c true 2 3 cat|cat a|cat|dog a|cat true false

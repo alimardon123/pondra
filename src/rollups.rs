@@ -6,8 +6,8 @@
 //! answer is the query's: the same rows, column names (`DataFusion`'s, each unnamed aggregate given its own as an alias)
 //! and types (a decimal sum cast back to the view's sum's type, a count that is 0 over no rows). A sum or an average of
 //! floating point numbers is never rolled up: added in another order, its last bits could differ. An average of integers
-//! is the view's exact sum over its count, where DataFusion's own sums in floats: the two agree while a sum stays under
-//! 2^53. A distinct count (`approx_distinct`) is the view's sketches of its column unioned (`hll_combine`): exactly the
+//! is the view's sums added exactly (as DECIMAL(38, 0): no total of them overflows) over its count, where avg's own sums
+//! in floats (`fvar`): the two agree while a sum stays under 2^53. A distinct count (`approx_distinct`) is the view's sketches of its column unioned (`hll_combine`): exactly the
 //! table's own. A view that finishes its answers as it reads them (an average, a distinct count) is read by the partial
 //! query its table keeps, from its parts (`Rollup::parts`): an average there is its own state (`pondra_mean_parts`)
 //! combined, a whole number's or a decimal's, as the query's own answer. `SET rollups = off` turns it off for a session; EXPLAIN shows the
@@ -692,7 +692,10 @@ fn rolled_up(f: &Function, agg: Agg, of: Option<(usize, String)>, k: &Kept, at: 
             if float(t) || decimal(t).is_some() {
                 return None; // (a decimal's average has a type of its own, and a float's sum may differ in its last bits)
             }
-            let sum = cast(called("sum", vec![at(s)]), DataType::Double(ExactNumberInfo::None));
+            // (the view's sums added as DECIMAL(38, 0), which no total of them overflows, where a BIGINT's sum past its
+            // range is refused and avg answers: then divided as a DOUBLE, avg's own answer while the total stays under 2^53)
+            let whole = cast(at(s), DataType::Decimal(ExactNumberInfo::PrecisionAndScale(38, 0)));
+            let sum = cast(called("sum", vec![whole]), DataType::Double(ExactNumberInfo::None));
             Expr::BinaryOp { left: Box::new(sum), op: BinaryOperator::Divide, right: Box::new(called("sum", vec![at(n)])) }
         }
         Agg::Min | Agg::Max => {
@@ -818,7 +821,7 @@ mod tests {
             got.as_deref(),
             Some(
                 "SELECT orders.\"region\" AS \"region\", CAST(sum(orders.\"amount\") AS DECIMAL(22,2)) AS \"sum(orders.amount)\", coalesce(sum(orders.\"n\"), 0) AS \"count(*)\", \
-                 CAST(sum(orders.\"qty\") AS DOUBLE) / sum(orders.\"nq\") AS \"avg(orders.qty)\", min(orders.\"lo\") AS lo FROM \"sales_daily\" AS orders \
+                 CAST(sum(CAST(orders.\"qty\" AS DECIMAL(38,0))) AS DOUBLE) / sum(orders.\"nq\") AS \"avg(orders.qty)\", min(orders.\"lo\") AS lo FROM \"sales_daily\" AS orders \
                  WHERE orders.\"day\" >= DATE '2026-12-01' GROUP BY orders.\"region\" ORDER BY CAST(sum(orders.\"amount\") AS DECIMAL(22,2)) DESC"
             )
         );
