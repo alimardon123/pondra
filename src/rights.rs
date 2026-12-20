@@ -459,7 +459,7 @@ impl datafusion::common::config::ConfigExtension for Asked {
 
 /// The scope of the request being served: its principal's (`Principal::scope`), or the node's own work's (`auth::as_node`:
 /// `Principal::node`'s, whole). Work with neither sees nothing (M8): work a request started and lost its caller on the way
-/// (spawned without `auth::carried`) reads no table and lists none, as `may_here` refuses it every right.
+/// (spawned without `auth::carried`) reads no table and lists none.
 /// (Test-only now: no code reads the request's scope from here; the doors pass theirs.)
 #[cfg(test)]
 pub fn scope() -> Scope {
