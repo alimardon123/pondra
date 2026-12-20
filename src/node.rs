@@ -1558,6 +1558,41 @@ mod tests {
         .await;
     }
 
+    /// An answer whose plan calls a function that moves (`engine::moves`) is never remembered, however its text spells it:
+    /// `statement_timestamp()` and `transaction_timestamp()` (planned as `now()`), `pg_sleep` (it waits each time), `random()`;
+    /// one whose plan calls only immutable functions is (12-20 audit M2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_whose_plan_moves_is_not_remembered() {
+        use futures::TryStreamExt;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            // (the answer's bytes, and whether a remembered one: `chosen`'s note)
+            let run = |sql: &str| {
+                let sql = sql.to_string();
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
+                    let parts: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("an answer").encoded().try_collect().await.unwrap();
+                    (parts.concat(), chosen.iter().any(|c| c.starts_with("remembered")))
+                }
+            };
+            for sql in ["CREATE TABLE a (v BIGINT, k VARCHAR)", "INSERT INTO a VALUES (1, 'x'), (2, 'y')"] {
+                run(sql).await;
+            }
+            for sql in ["SELECT statement_timestamp() AS t", "SELECT transaction_timestamp() AS t", "SELECT pg_sleep(0) AS s", "SELECT v FROM a WHERE random() >= 0 ORDER BY v", "SELECT max(v) AS m, now() AS t FROM a"] {
+                run(sql).await;
+                assert!(!run(sql).await.1, "{sql}: asked again, run again");
+            }
+            let (first, _) = run("SELECT upper(k) AS u FROM a ORDER BY u").await;
+            let (again, kept) = run("SELECT upper(k) AS u FROM a ORDER BY u").await;
+            assert!(kept && again == first, "an immutable function's answer is remembered");
+        })
+        .await;
+    }
+
     /// A query bound with typed values is remembered under its values as well as its text: the same values ask again
     /// and get the remembered answer, other values (or the same values of another type) run, and a commit to the table
     /// it reads drops the answer.
@@ -1741,7 +1776,7 @@ mod tests {
             let reads = |sql: &str| {
                 let (lake, scope, sql) = (app.lake.clone(), node.scope.clone(), sql.to_string());
                 async move {
-                    let (ctx, tables) = crate::query::reading(crate::query::session_for(&lake, &sql, "", None, &scope)).await;
+                    let (ctx, crate::query::Read { tables, .. }) = crate::query::reading(crate::query::session_for(&lake, &sql, "", None, &scope)).await;
                     ctx.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                     tables
                 }

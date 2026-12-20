@@ -1075,12 +1075,13 @@ impl App {
             }
         };
         let (keep, own) = out?;
-        // (a run told something, a table tagged deprecated (`set::tell_checks`), is told it each time it is asked: its
-        // answer isn't kept, and those it covered run on their own)
-        if let Some(body) = keep.filter(|_| crate::routines::said() == said) {
+        // (a run told something, a table tagged deprecated (`set::tell_checks`), is told it each time it is asked, and one whose
+        // plan calls a function that moves (`now()`, `pg_sleep`: `engine::moves`) answers anew: its answer isn't kept, and
+        // those it covered run on their own)
+        if let Some(body) = keep.filter(|_| crate::routines::said() == said && !read.moves) {
             // (kept by the versions of the tables it read, where a whole scope's run named them all; else by the catalog's version)
             // (a catalog answer reads the catalog, which no table's version says: kept by `version_for`'s, which does)
-            let kept = match (scope.whole(), at, read) {
+            let kept = match (scope.whole(), at, read.tables) {
                 (true, Some(at), Some(t)) if catalog_reads(query) == (false, false) => self.lake.cat.seen(t, crate::store::Part::Rows, at).map(crate::store::KeptBy::Seen),
                 _ => None,
             }
