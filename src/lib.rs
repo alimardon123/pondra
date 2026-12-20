@@ -162,6 +162,7 @@ mod few_groups;
 mod zeros_in;
 mod zones;
 mod similar_to;
+mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
 mod wrap_order;
 mod held;
 mod keys_below;

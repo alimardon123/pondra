@@ -563,7 +563,19 @@ fn substrings() -> Arc<dyn ExprPlanner> {
 struct Substrings;
 
 impl ExprPlanner for Substrings {
+    // (Postgres reads `substring(x FROM p)` with a text p as a regular expression: its first group's match, else the whole
+    // match, NULL where none; DuckDB reads an integer text as a position)
     fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
+        use datafusion::logical_expr::lit;
+        if let [x, pattern] = args.as_slice() {
+            if let Some(p) = crate::pg_regex::text_of(pattern) {
+                if let Ok(n) = p.trim().parse::<i64>() {
+                    return Ok(PlannerResult::Planned(substr().call(vec![x.clone(), lit(n)])));
+                }
+                let found = datafusion::functions::regex::regexp_match().call(vec![x.clone(), pattern.clone()]);
+                return Ok(PlannerResult::Planned(datafusion::functions_nested::extract::array_element_udf().call(vec![found, lit(1i64)])));
+            }
+        }
         Ok(PlannerResult::Planned(substr().call(args)))
     }
     // (DataFusion passes `(string, substring)`, which is strpos's order)
