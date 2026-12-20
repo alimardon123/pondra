@@ -31100,6 +31100,7 @@ def rollups():
             "whole": "SELECT avg(qty), avg(price), sum(qty), count(qty), approx_distinct(who) FROM u",
             "distinct counts by region": "SELECT region, approx_distinct(who) AS d FROM u GROUP BY region ORDER BY region",
             "sketches": "SELECT region, hll_accumulate(who) AS s FROM u GROUP BY region ORDER BY region",
+            "grouped by position": "SELECT region, approx_distinct(who) AS d, avg(price) AS ap FROM u GROUP BY 1 ORDER BY 1",  # (as BI tools send it)
         }
         FILTERED = "SELECT region, avg(qty) FILTER (WHERE id > 5) AS a FROM u GROUP BY region ORDER BY region"
 
@@ -31128,10 +31129,12 @@ def rollups():
         txs = connect(False)
         txs.execute("BEGIN")
         txs.execute("INSERT INTO u VALUES (5005, 'north', 4, 'tx', 3.00)")
-        info["split in a transaction"] = {name: (answer(txs, q), explained(txs, q)[:300]) for name, q in SPLIT.items()}
+        # (each whole plan is read, as its TableScan, last, names the table; info keeps its start)
+        in_txn = {name: (answer(txs, q), explained(txs, q)) for name, q in SPLIT.items()}
+        info["split in a transaction"] = {name: (a, plan[:300]) for name, (a, plan) in in_txn.items()}
         checks["S2-3: in a transaction still open, no query reads seen's parts, and each sees its own INSERT"] = \
-            all("seen" not in plan and a[0] != "error" for a, plan in info["split in a transaction"].values()) \
-            and info["split in a transaction"]["averages by region"][0] != answer(off, SPLIT["averages by region"])
+            all("seen" not in plan and a[0] != "error" for a, plan in in_txn.values()) \
+            and in_txn["averages by region"][0] != answer(off, SPLIT["averages by region"])
         txs.execute("ROLLBACK")
         txs.close()
         # S2-2: a view that joins. orders has rows that match no customer (a NULL region group). A view of a LEFT JOIN and one of
@@ -31220,7 +31223,7 @@ def rollups():
         on, off = connect(False, "boss", "boss-password-1"), connect(True, "boss", "boss-password-1")
         on.execute("CREATE USER ann PASSWORD 'ann-password-1'")
         for s in ["GRANT SELECT ON orders TO ann", "GRANT SELECT ON customers TO ann WHERE tier = 'gold'", "GRANT SELECT ON by_region TO ann",
-                  "GRANT SELECT ON gold_by_day TO ann"]:
+                  "GRANT SELECT ON gold_by_day TO ann", "GRANT SELECT ON u TO ann", "GRANT SELECT ON seen TO ann"]:
             on.execute(s)
         try:
             ann = psycopg.connect(host="127.0.0.1", port=pg_port, user="ann", password="ann-password-1", dbname="pondra", connect_timeout=10, autocommit=True)
@@ -31229,6 +31232,12 @@ def rollups():
             info["ann"] = str(e)[:300]
         checks["an asker whose grant on customers is a row filter names no view, and answers its own rows"] = ann is not None and \
             all(view not in explained(ann, q) for view, q in JOINED.values()) and answer(ann, JOINED["left by region"][1])[0] != "error"
+        # (S2-3: ann is granted u and seen, so reads by her grants, not as one who reads every table: a split view's parts are
+        # read only by such an asker, as "parts:seen" itself is, so ann's queries read u, never a 42501)
+        for_ann = {name: (answer(ann, q), explained(ann, q)) for name, q in SPLIT.items()} if ann is not None else {}
+        info["split for ann"] = {name: (a, plan[:300]) for name, (a, plan) in for_ann.items()}
+        checks["S2-3: an asker granted u and seen (not a superuser) reads u itself, never seen's parts, and answers as rollups off"] = \
+            ann is not None and all("seen" not in plan and a == answer(off, SPLIT[name]) for name, (a, plan) in for_ann.items())
         if ann is not None:
             ann.close()
         checks["...and the same queries from a signed-in superuser read their views and answer alike: rows, names and types"] = joined_alike("after the asker")
@@ -31238,7 +31247,7 @@ def rollups():
         info["exceptions"].append(f"{type(e).__name__}: {e}"[:500])
     finally:
         node.stop()
-    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 44
+    ok = all(checks.values()) and not info["exceptions"] and len(checks) >= 45
     print(json.dumps({"rollups": checks, "ok": ok, "info": info}, indent=1, default=str))
     return ok
 
@@ -41383,7 +41392,7 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
         "compacting": 34, "behind": 31, "copies": 31, "finals": 31, "users": 29, "pace": 26, "found": 24, "writes": 24,
         "begin": 22, "flows": 21, "tails": 21, "fence": 20, "load": 20, "objects": 20, "history": 18, "live": 17,
         "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 12,
-        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 36, "publishing": 12, "columns": 11, "followers": 11,
+        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 40, "publishing": 12, "columns": 11, "followers": 11,
         "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 9, "outside": 9,
         "temps": 9, "bykey": 8, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 7, "sequences": 7,
         "sso_flow": 7, "sso_pg": 7, "windows": 7, "dialects": 6, "find": 6, "recursive": 6, "unique_doors": 6,
