@@ -503,6 +503,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         // functions' answers, the logs and manifests of the Delta and Iceberg tables it reads, and its queries' planning
         // facts; each is charged to the lake's line as it is made, `Lake::state`)
         lake.state::<crate::serve::PointPlans>()?;
+        lake.state::<crate::serve::PointForms>()?;
         lake.state::<crate::serve::TailKeys>()?;
         lake.state::<crate::pages::Pages>()?;
         lake.state::<crate::pyfn::Answered>()?;
@@ -1552,8 +1553,43 @@ mod tests {
             run("UPDATE k SET v = 20 WHERE id = 1").await;
             assert!(run(point).await.0.windows(2).any(|w| w == b"20"), "the lookup returns the new row");
             assert!(std::sync::Arc::ptr_eq(&p1, &plan().await), "a row's change keeps the plan: its entry didn't move");
+            // Another key's text has the same form: its plan is the first one's, with its own key, not a plan of its own.
+            run("INSERT INTO k VALUES (2, 30)").await;
+            let two = "SELECT v FROM k WHERE id = 2";
+            let p2 = crate::serve::point(&app.lake, two, &scope).await.unwrap().expect("a point query");
+            assert_eq!(p2.key, vec![Some("2".to_string())]);
+            assert!(!app.lake.state::<crate::serve::PointPlans>().unwrap().holds(two), "served by its form, not planned");
+            assert!(run(two).await.0.windows(2).any(|w| w == b"30"), "the lookup returns its row");
+            assert!(run("SELECT v FROM k WHERE id = 3").await.0.windows(2).all(|w| w != b"30" && w != b"20"), "no row for a key not there");
             run("ALTER TABLE k ADD COLUMN w BIGINT").await;
             assert!(!std::sync::Arc::ptr_eq(&p1, &plan().await), "worked out again after an ALTER TABLE");
+            let p2b = crate::serve::point(&app.lake, two, &scope).await.unwrap().expect("a point query");
+            assert!(!std::sync::Arc::ptr_eq(&p2.meta, &p2b.meta), "a form's plan is worked out again after an ALTER TABLE too");
+
+            // Texts of one form answer as a fresh parse of each would. The first's plan serves the others where its form is
+            // kept; a text whose key can't come from its literals (`5*1`, `k1 = 5 AND k2 = 5`) is parsed each time.
+            run("CREATE TABLE q (id BIGINT PRIMARY KEY, v BIGINT)").await;
+            run("CREATE TABLE r (a BIGINT, b BIGINT, v BIGINT, PRIMARY KEY (a, b))").await;
+            let same = |a: Option<&crate::serve::Point>, b: Option<&crate::serve::Point>| match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.table == b.table && a.names == b.names && a.shown == b.shown && a.key == b.key,
+                _ => false,
+            };
+            for (first, second, by_form) in [
+                ("SELECT v FROM q WHERE id = 5", "SELECT v FROM q WHERE id = 6", true),
+                ("SELECT v FROM q WHERE id = -0", "SELECT v FROM q WHERE id = -5", false),
+                ("SELECT v FROM q WHERE id = 5*1", "SELECT v FROM q WHERE id = 5*2", false),
+                ("SELECT v FROM r WHERE a = 5 AND b = 5", "SELECT v FROM r WHERE a = 6 AND b = 5", false),
+                ("SELECT v FROM q WHERE id = '5'", "SELECT v FROM q WHERE id = 'abc'", true),
+            ] {
+                let one = crate::serve::point(&app.lake, first, &scope).await.unwrap();
+                assert!(one.is_some(), "{first}: a point query");
+                let got = crate::serve::point(&app.lake, second, &scope).await.unwrap();
+                let fresh = crate::serve::point_of(&app.lake, second).await.unwrap();
+                assert!(same(got.as_deref(), fresh.as_ref()), "{second}: as a fresh parse says");
+                let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+                assert_eq!(plans.holds(second), !by_form, "{second}: by its form only where its form is kept");
+            }
         })
         .await;
     }
