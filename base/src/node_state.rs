@@ -358,10 +358,19 @@ impl Drain {
     /// (a part's next step may be on its way). Once a second has passed with some still running, `waiting` is told how many,
     /// once. One wait, for a restart and a stop alike (`drain::rejoin`, `drain::drain`, `cluster::Cluster::before_following`).
     pub async fn settle(&self, own: usize, bound: std::time::Duration, quiet: std::time::Duration, waiting: impl Fn(usize)) -> usize {
+        self.settle_with(own, bound, quiet, || 0, waiting).await
+    }
+
+    /// `settle`, also waiting while `also` gives more than 0: what else the stop waits for besides the requests in flight
+    /// (the transactions at work, `txn::working`: `drain::drain`).
+    pub async fn settle_with(&self, own: usize, bound: std::time::Duration, quiet: std::time::Duration, also: impl Fn() -> usize, waiting: impl Fn(usize)) -> usize {
         let start = crate::clock::Instant::now();
         let mut said = false;
         loop {
-            let left = self.in_flight().saturating_sub(own) + self.parts();
+            // (`also` is read first: a statement taken from a transaction holds a `carried` count before its COMMIT takes the
+            // transaction out of the book, so it shows in one of the two reads)
+            let also = also();
+            let left = self.in_flight().saturating_sub(own) + self.parts() + also;
             let last = self.parts.last();
             let quiet_now = quiet.is_zero() || last == 0 || self.parts.now().saturating_sub(last) >= quiet.as_millis() as u64;
             if (left == 0 && quiet_now) || start.elapsed() >= bound {
@@ -373,6 +382,14 @@ impl Drain {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    /// Is the stop's wait still on: `most` (`PONDRA_DRAIN_SECS`) not passed since the drain began, and no second signal? Past
+    /// it, no statement of a transaction is taken any more (`pg.rs`'s `stopping`): the row locks are let go and the leader
+    /// checkpoints and gives up its term. Before the wait starts (the grace), on.
+    pub fn waits(&self, most: std::time::Duration) -> bool {
+        let started = *self.started.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        !self.hurried.load(SeqCst) && started.map_or(true, |start| start.elapsed() < most)
     }
 
     /// The drain of a stop began (`drain::drain`, before anything else). A restart waiting to follow a new leader

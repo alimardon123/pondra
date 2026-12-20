@@ -1249,6 +1249,11 @@ def drain_check(new_bin, work, port):
         pg = psycopg.connect(host="127.0.0.1", port=pg_port, user="admin", password=TOKEN, dbname="pondra", autocommit=True)
         pg.execute("SELECT 1").fetchall()
         pg.execute("SELECT %s::bigint AS v", (1,), prepare=True).fetchall()  # (extended, and prepared on the node: run again below)
+        # Two transactions of their own (ADR-079): one at work when the stop came, one left idle, its last statement a second
+        # or more before it.
+        pg_work, pg_idle = (psycopg.connect(host="127.0.0.1", port=pg_port, user="admin", password=TOKEN, dbname="pondra", autocommit=False) for _ in range(2))
+        pg_idle.execute("INSERT INTO copied VALUES (20)")
+        t_idle = time.time()
     except ImportError:
         pg = None
     try:
@@ -1262,11 +1267,32 @@ def drain_check(new_bin, work, port):
     kept.request("POST", "/sql", body="SELECT 1 AS one", headers={"authorization": f"Bearer {TOKEN}"})
     kept_first = kept.getresponse()
     kept_first.read()
+    def pg_said(call):  # (the statement's answer, or its SQLSTATE)
+        try:
+            call()
+            return "answered"
+        except psycopg.Error as e:
+            return e.sqlstate
+    time.sleep(max(0, 1.2 - (time.time() - t_idle)) if pg else 0)  # (the idle one's last statement is a second or more old when the stop comes)
     th = threading.Thread(target=ask, args=(rows,))
     th.start()
     time.sleep(0.5)
+    if pg:
+        pg_work.execute("INSERT INTO copied VALUES (10)")  # (at work when the stop comes: its last statement is under a second old)
     n.p.send_signal(signal.SIGTERM)
     time.sleep(0.2)
+    work_said, idle_said, tw = [], None, None
+    if pg:
+        def at_work(query=th):  # (its statements taken while the query still runs, then its COMMIT: the stop waits for it)
+            work_said.append(pg_said(lambda: pg_work.execute("INSERT INTO copied VALUES (11)")))
+            while query.is_alive():
+                work_said.append(pg_said(lambda: pg_work.execute("SELECT 1").fetchall()))
+                time.sleep(0.3)
+            time.sleep(0.3)
+            work_said.append(pg_said(lambda: pg_work.commit()))
+        tw = threading.Thread(target=at_work)
+        tw.start()
+        idle_said = pg_said(lambda: pg_idle.execute("INSERT INTO copied VALUES (21)"))  # (left idle: refused, and rolled back)
     ready, health, new = n.plain("GET", "/ready"), n.plain("GET", "/healthz"), n.plain("POST", "/sql", "SELECT 1")
     kept.request("POST", "/sql", body="SELECT 2 AS two", headers={"authorization": f"Bearer {TOKEN}"})
     kept_then = kept.getresponse()
@@ -1299,12 +1325,6 @@ def drain_check(new_bin, work, port):
     else:
         info["Flight while stopping"] = "not checked: pip install pyarrow"
     if pg:
-        def pg_said(call):
-            try:
-                call()
-                return "answered"
-            except psycopg.Error as e:
-                return e.sqlstate
         def copy_in():
             with pg.cursor().copy("COPY copied FROM STDIN") as c:
                 c.write_row((1,))
@@ -1325,6 +1345,13 @@ def drain_check(new_bin, work, port):
         info["Postgres while stopping"] = "not checked: pip install psycopg"
     info["the query still running once every door was asked"] = th.is_alive()  # (if not, a door's refusal may be its socket's: see above)
     th.join()
+    if tw:
+        tw.join()
+        for c in (pg_work, pg_idle):
+            c.close()
+        checks["…a transaction at work when it was told to stop ends (its statements answered, its COMMIT committed); one left idle is answered 57P01 and rolled back"] = (
+            len(work_said) > 2 and all(v == "answered" for v in work_said) and idle_said == "57P01")
+        info["a transaction at work, told to stop"] = {"its statements and COMMIT": work_said, "one left idle": idle_said}
     n.p.wait(60)
     info["while stopping"] = {"/ready": ready[0], "/healthz": health[0], "a new query": [new[0], new[2][:80], {k.lower(): v for k, v in new[1].items()}.get("retry-after")]}
     checks["told to stop, a node isn't ready, and turns new requests away to be retried (503, Retry-After)"] = ready[0] == 503 and health[0] == 200 and new[0] == 503 and "retry-after" in {k.lower() for k in new[1]}
@@ -1335,6 +1362,10 @@ def drain_check(new_bin, work, port):
     info["the query running"] = {k: v for k, v in got.items() if k != "at"}
     checks["…and then stops (exit 0)"] = n.p.returncode == 0 and time.time() - got["at"] < 5
     n = Node(new_bin, os.path.join(work, "drain-lake"), port, work, env={"PONDRA_DRAIN_SECS": "1"}).start()
+    if pg:
+        kept_rows = n.q("SELECT v FROM copied WHERE v >= 10 ORDER BY v")
+        info["rows of copied from 10 on, after the stop"] = kept_rows
+        checks["…its COMMIT's rows are in the table (10 and 11), the idle transaction's are not (20 and 21)"] = kept_rows == [{"v": 10}, {"v": 11}]
     th = threading.Thread(target=ask, args=(rows * 4,))
     th.start()
     time.sleep(0.5)

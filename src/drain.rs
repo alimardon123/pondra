@@ -12,7 +12,9 @@
 //! 3. requests in flight at every door that has them (HTTP, each Postgres statement, each Flight call until
 //!    its stream is read, each Kafka produce and offset commit until its answer is written) finish, for up to `PONDRA_DRAIN_SECS` (30). Only those that came before the signal are waited for: a leader's
 //!    followers keep sending it flushes until it steps down, and on a bucket one is always in flight,
-//!    so waiting for none held a leader the whole 30 s (and a scheduler's kill came first);
+//!    so waiting for none held a leader the whole 30 s (and a scheduler's kill came first). A transaction at work
+//!    when the signal came (`txn::working`) is waited for too, and its statements are taken until it ends; one left
+//!    idle is rolled back at the stop (ADR-079);
 //! 4. then the leader checkpoints its catalog. Everything acknowledged was durable already
 //!    (`--ack durable`) or is held by the followers (`--ack replicated`), so nothing waits on the
 //!    bucket here;
@@ -33,17 +35,19 @@ use crate::node_state::{Door, NodeState};
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-/// Drain: stop being ready, wait out the grace, then for the requests in flight (bounded). The node's state says what
-/// is in flight (`node_state::Drain`): a door asks it, never this module. The row locks of its transactions are let go
-/// by the node after this (`Node::drain` in `node/run.rs`, which has its home lake), not here.
-pub async fn drain(node: &NodeState) {
+/// Drain: stop being ready, wait out the grace, then for the requests in flight and the transactions at work (bounded).
+/// `also` counts the transactions at work (`txn::working`, ADR-079), read on each pass: the node's home lake's sessions,
+/// which `Node::drain` gives. The node's state says what is in flight (`node_state::Drain`): a door asks it, never this
+/// module. The row locks of its transactions are let go by the node after this (`Node::drain` in `node/run.rs`, which has
+/// its home lake), not here.
+pub async fn drain(node: &NodeState, also: impl Fn() -> usize) {
     let d = &node.drain;
     d.stop_begins();
     d.begin();
     tokio::time::sleep(crate::env::secs("PONDRA_DRAIN_GRACE_SECS")).await;
     let (start, most) = (tokio::time::Instant::now(), crate::env::secs("PONDRA_DRAIN_SECS"));
     *d.started.lock().unwrap_or_else(|e| e.into_inner()) = Some(start); // (the door's wait is what is left of `most`: `door_bound`)
-    let left = d.settle(0, most, Duration::ZERO, |_| {}).await;
+    let left = d.settle_with(0, most, Duration::ZERO, &also, |_| {}).await;
     if left > 0 {
         eprintln!("stopping with {left} {} still running after {:?} (PONDRA_DRAIN_SECS)", requests(left), most);
     }
@@ -164,6 +168,30 @@ mod tests {
         rejoin(&node, 2).await;
         assert!(node.drain.draining() && !node.drain.busy().counted(), "a rejoin turns new requests away");
         drop((own, stuck));
+    }
+
+    /// `settle_with` also waits while its count is more than 0: until it drops to 0, and at the bound while it stays up.
+    #[tokio::test(start_paused = true)]
+    async fn settle_with_waits_for_what_else_the_stop_counts() {
+        let node = NodeState::unhosted();
+        let ten = Duration::from_secs(10);
+        let also = std::sync::atomic::AtomicUsize::new(1);
+        let t = tokio::time::Instant::now();
+        let also_ref = &also;
+        tokio::join!(
+            async {
+                assert_eq!(node.drain.settle_with(0, ten, Duration::ZERO, || also_ref.load(SeqCst), |_| {}).await, 0);
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                also_ref.store(0, SeqCst);
+            }
+        );
+        assert!(t.elapsed() >= Duration::from_secs(2) && t.elapsed() < Duration::from_millis(2100), "until the transaction ended: {:?}", t.elapsed());
+        also.store(1, SeqCst);
+        let t = tokio::time::Instant::now();
+        assert_eq!(node.drain.settle_with(0, ten, Duration::ZERO, || also_ref.load(SeqCst), |_| {}).await, 1, "one never ends");
+        assert!(t.elapsed() >= ten && t.elapsed() < Duration::from_millis(10_100), "given up at the bound: {:?}", t.elapsed());
     }
 
     /// `shut_door` moves a door that is open, or never opened, to closing without waiting, so its accept loops end; a door
