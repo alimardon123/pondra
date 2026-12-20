@@ -39,13 +39,23 @@ use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// Accept Postgres clients on `addr`, with the TLS its host hands it (`Door::new`).
-pub async fn serve(app: App, addr: String, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+/// Accept Postgres clients on `listener`, with the TLS its host hands it (`Door::new`). The loop ends when the node's door
+/// closes: the socket may be its host's (`node::Ports`), and the next start's loop must be the only one taking from it.
+pub async fn serve(app: App, listener: tokio::net::TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> anyhow::Result<()> {
+    let mut closing = Box::pin(app.lake.node.drain.closing()); // (taken before `Door::new` moves `app`)
     let door = Door::new(app, tls, listening);
     loop {
-        let (socket, _) = listener.accept().await?;
-        door.take(socket);
+        tokio::select! {
+            biased;
+            _ = &mut closing => return Ok(()),
+            r = listener.accept() => match r {
+                Ok((socket, _)) => door.take(socket),
+                // (a client gone before its accept: the next one. The socket outlives the node, so an error ends neither
+                // the door nor, with it, the node: out of file handles, a moment, as `tls::Doors::serve` waits)
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset) => {}
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            },
+        }
     }
 }
 

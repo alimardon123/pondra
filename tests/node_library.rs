@@ -199,8 +199,10 @@ fn takes_over(at: &At, dir: &Path) {
 
     // The leader is killed without a word to the lake. The node sees its leader is gone (at once: the
     // leader's process ended on this machine, invariant 370), claims the next term and restarts in
-    // place: its state says Restarting, and its door answers no connection (or 503) until it is up again. A read before the restart may still come from the node's own view
-    // of the lake, so reads are asked until one is answered after the restart.
+    // place: its state says Restarting. Its port stays bound, so a read sent during the restart waits in the
+    // socket's backlog and is answered by the next start (ADR-077), or times out; the reads are short, so the
+    // state is still looked at through the restart. A read before the restart may still come from the node's own
+    // view of the lake, so reads are asked until one is answered after the restart.
     leader.kill();
     let mut seen = BTreeSet::new(); // (the reads' answers)
     let mut states = BTreeSet::new(); // (the node's states, from the kill on)
@@ -211,7 +213,7 @@ fn takes_over(at: &At, dir: &Path) {
         let state = node.state();
         restarted |= matches!(state, State::Restarting(_));
         states.insert(state_name(&state));
-        let r = at.send(&node_url, &count_sql("t"));
+        let r = at.send_within(&node_url, &count_sql("t"), Duration::from_millis(200));
         seen.insert(r.label());
         if restarted {
             read = r.count();
