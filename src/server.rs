@@ -202,8 +202,15 @@ async fn said_no(app: &App, path: &str, headers: &axum::http::HeaderMap, r: crat
 /// role too.
 async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
+    // (while a stop drains, a `/sql` request naming a session whose transaction is at work is decided after the sign-in, as
+    // `statement::stop_takes` says: ADR-079. Every other request is turned away now.)
+    let mut deferred = false;
+    let mut taken = None;
     if app.lake.node.drain.draining() && !crate::node_state::still_taken(path) {
-        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], "this node is stopping: ask another").into_response(); // (`drain.rs`)
+        if !crate::statement::stop_may_take(&app.lake, path, req.headers()) {
+            return stopping_says(); // (`drain.rs`)
+        }
+        deferred = true;
     }
     if app.members.cut_off() && !crate::node_state::still_taken(path) {
         // (a leader that can't reach the bucket can't commit, and its reads may already be stale:
@@ -329,6 +336,12 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
         },
         _ => who,
     };
+    if deferred {
+        taken = crate::statement::stop_takes(&app.lake, req.headers(), &who.name);
+        if taken.is_none() {
+            return stopping_says();
+        }
+    }
     req.extensions_mut().insert(who.role);
     req.extensions_mut().insert(who.clone()); // (the principal itself, for a door that plans for it: `routines::Who`)
     let heavy = queries(req.uri().path());
@@ -341,10 +354,19 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     let run = crate::auth::WHO.scope(who, next.run(req));
     // (a statement the node stopped for memory fails its session's transaction, as an error's does: `guarded_request`)
     match crate::statement::guarded_request(&app.lake, heavy, applying, asked, run).await {
-        Ok(r) => told_to(shows_code, r),
+        Ok(r) => {
+            let r = told_to(shows_code, r);
+            match taken {
+                Some(held) => r.map(|body| Body::new(Holding { body, _held: held })), // (the count and the mark hold until the answer is written)
+                None => r,
+            }
+        }
         Err(m) => E(anyhow::anyhow!(m)).into_response(), // (and the node stays up)
     }
 }
+
+/// What a request gets from a stopping node that doesn't take it (`guard`): a retry, at another node.
+fn stopping_says() -> Response { (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], "this node is stopping: ask another").into_response() }
 
 /// The queries the node may stop for memory (`oom.rs`): a client's query, which its client asks again
 /// or gives up on, and a joined page's staged INSERT (`writer::insert_staged`), which its page sends again. Not

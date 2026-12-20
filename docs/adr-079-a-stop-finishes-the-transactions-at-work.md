@@ -1,7 +1,7 @@
 # ADR-079: A stop finishes the transactions at work
 
-**Date:** 2026-12-20 · **Status:** accepted, built for the Postgres door (piece A); the HTTP and Flight doors are piece B,
-next · **Builds on:** ADR-039 §6 (a node drains before it stops), ADR-067 (transactions)
+**Date:** 2026-12-20 · **Status:** accepted, built for the Postgres and HTTP doors (pieces A and B); Flight SQL's calls stay
+refused · **Builds on:** ADR-039 §6 (a node drains before it stops), ADR-067 (transactions)
 
 ## Context
 
@@ -19,9 +19,9 @@ same. A rolling upgrade under an ORM (every save is BEGIN, a write, COMMIT) lost
    - a statement of its own is running (`Txn.busy`, a wait for a row lock included);
    - its session is answering its client (the door's message in progress, `book.talking`);
    - its last statement ended less than `WORKING` ago (`Txn.used`).
-2. **A statement of a transaction at work is taken** through the Postgres door while the stop waits (`pg.rs`'s
-   `stopping`). The transaction ends there: committed, or rolled back by its client. The statement is counted by the
-   drain until it ends, so the stop waits for it.
+2. **A statement of a transaction at work is taken** through the Postgres and HTTP doors while the stop waits
+   (`txn::taken_in_stop`, asked by `pg.rs` and `server.rs`'s `guard`). The transaction ends there: committed, or rolled
+   back by its client. The statement is counted by the drain until it ends, so the stop waits for it.
 3. **`WORKING` is 1 s.** An application's next statement in its transaction comes within milliseconds. A longer quiet
    is an idle transaction, which the stop does not wait for.
 4. **An idle transaction is rolled back at the stop.** Its next statement gets 57P01, and the transaction is rolled back
@@ -47,8 +47,18 @@ same. A rolling upgrade under an ORM (every save is BEGIN, a write, COMMIT) lost
 - A transaction left idle when the stop came is rolled back at the stop. Its client finds out at its next statement, as
   with Postgres's fast shutdown.
 
+## Piece B: HTTP, and the doors that refuse
+
+- The HTTP door takes a `/sql` request naming an `x-pondra-session` whose transaction is at work, while the stop waits.
+  It is decided after the sign-in (`server.rs`'s `guard`), the session's talking mark taken first, and its count is held
+  until the body is written. Every other request is refused as before.
+- Flight SQL's calls stay refused: the transaction they name is in the body, read after the gate. A stop rolls such a
+  transaction back by the sweep below, within `WORKING` of its last call.
+- The sweep: while the stop waits, every open transaction not at work is rolled back at each look, its row locks let go
+  (`txn::finishing`), so an idle transaction's locks never hold up one at work.
+- A taken Postgres statement's count is held until its message's answer is written (`on_query`, `on_sync`). After a
+  simple query's error, pgwire writes the answer just after `on_query` returns, in microseconds: nothing needs to cover it.
+
 ## Not yet
 
-- **Piece B: the HTTP door's `x-pondra-session` transactions and Flight SQL's.** Until then their transactions are
-  counted as at work, so they can hold a stop up to `WORKING`, but their statements stay refused.
 - The node's new-connection refusal is unchanged: a new connection has no transaction.
