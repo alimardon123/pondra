@@ -13,5 +13,7 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc; // (its
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pondra_platform::jemalloc::few_glibc_arenas(); // (what C libraries allocate: before the node starts a thread)
     pondra::cli::main()
 }

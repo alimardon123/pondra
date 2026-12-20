@@ -1,0 +1,55 @@
+# -0.0 and 0.0 are one value wherever rows are keyed, as `=` makes them, in Postgres and DuckDB (`zeros_in::zeroed`).
+# INTERSECT ALL and EXCEPT ALL count them as one, as INTERSECT without ALL already did: the closing run's random case 0
+# (L6, 12-20) found 0.0 INTERSECT ALL -0.0 empty, and 0.0, 0.0 EXCEPT ALL -0.0 both rows (`set_all` counted the rows'
+# bytes, which differ for the two zeros).
+statement ok
+CREATE TABLE zc (x BIGINT, d DOUBLE)
+
+statement ok
+INSERT INTO zc VALUES (1, 0.0), (NULL, -0.5), (3, 2.0)
+
+query I
+SELECT count(*) AS n FROM (SELECT d * 0.0 AS z FROM zc WHERE d >= 0 INTERSECT ALL SELECT d * 0.0 FROM zc WHERE d < 0) s
+----
+1
+
+query I
+SELECT count(*) AS n FROM (SELECT d * 0.0 AS z FROM zc WHERE d >= 0 EXCEPT ALL SELECT d * 0.0 FROM zc WHERE d < 0) s
+----
+1
+
+query I
+SELECT count(*) AS n FROM (SELECT d * 0.0 AS z FROM zc WHERE d >= 0 INTERSECT SELECT d * 0.0 FROM zc WHERE d < 0) s
+----
+1
+
+statement ok
+DROP TABLE zc
+
+# A key and UNIQUE refuse the two zeros in one INSERT, as they refuse them in two, and ON CONFLICT DO NOTHING keeps the
+# first (12-20: one INSERT of both took both, and DO NOTHING kept the second's row)
+statement ok
+CREATE TABLE zk (d DOUBLE PRIMARY KEY, v INT)
+
+statement error 23505
+INSERT INTO zk VALUES (0.0, 1), (CAST(-0.5 AS DOUBLE) * 0.0, 2)
+
+statement ok
+CREATE TABLE zu (d DOUBLE UNIQUE, v INT)
+
+statement error 23505
+INSERT INTO zu VALUES (0.0, 1), (CAST(-0.5 AS DOUBLE) * 0.0, 2)
+
+statement ok
+INSERT INTO zk VALUES (0.0, 1), (CAST(-0.5 AS DOUBLE) * 0.0, 2) ON CONFLICT DO NOTHING
+
+query I
+SELECT v FROM zk
+----
+1
+
+statement ok
+DROP TABLE zk
+
+statement ok
+DROP TABLE zu

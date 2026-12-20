@@ -46,6 +46,9 @@ same. A rolling upgrade under an ORM (every save is BEGIN, a write, COMMIT) lost
   than the bound.
 - A transaction left idle when the stop came is rolled back at the stop. Its client finds out at its next statement, as
   with Postgres's fast shutdown.
+- The idle limit (`PONDRA_TXN_IDLE_SECS`, a session's `idle_in_transaction_session_timeout`) counts from the end of
+  the answer, not the end of the statement: the talking mark's drop sets `Txn.used` under the lock that clears it. That
+  is Postgres's meaning, which counts from ReadyForQuery.
 
 ## Piece B: HTTP, and the doors that refuse
 

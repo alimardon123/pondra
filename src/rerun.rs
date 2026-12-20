@@ -2564,8 +2564,24 @@ async fn run_session(lake: &Lake, v: &View, now: u64) -> Result<SessionContext> 
 /// `plan`'s rows; under `PONDRA_TRACE_RERUN`, with each of its operators' rows and bytes on stderr as it ends (DataFusion's
 /// own metrics, as `EXPLAIN ANALYZE` has them): the peaks a run's `peak_memory` is made of (J9), what each spilled and read,
 /// and the rows its scans read in all (`scans_read`), which tools/bench/ivm_batches.py adds up over a run (J8's P8).
-async fn collected(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
-    rows_of(ctx.execute_logical_plan(plan).await?).await
+async fn collected(node: &crate::node_state::NodeState, ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
+    Ok(rows_at(node, ctx, plan).await?.0)
+}
+
+/// `collected`'s rows, and the wall ms its `now()` read (`worked_out_at`). A run that ran out of memory runs once more
+/// frugally, as a query does (`query::frugally`: hash joins as sort-merge joins, a ranking's top K by a sort, which spill),
+/// so a view whose run outgrows the pool is not stale at every run (L7's 12-20 gate: Nexmark q9's top-N). The retry
+/// reads at its own start, so its `now()` and its rows agree. A streaming window's refusal is not retried (`held.rs`).
+async fn rows_at(node: &crate::node_state::NodeState, ctx: &SessionContext, plan: LogicalPlan) -> Result<(Vec<RecordBatch>, Option<u64>)> {
+    crate::query::frugally(node, ctx, |ctx| {
+        let plan = plan.clone();
+        async move {
+            let (state, plan) = ctx.execute_logical_plan(plan).await?.into_parts(); // (its state read, not copied)
+            let at = state.execution_props().query_execution_start_time.and_then(|t| u64::try_from(t.timestamp_millis()).ok());
+            Ok((rows_of(DataFrame::new(state, plan)).await?, at))
+        }
+    })
+    .await
 }
 
 /// `collected`'s rows of a frame made.
@@ -2628,10 +2644,10 @@ async fn added(lake: &Lake, v: &View, r: &Rerun, done: u64, now: u64) -> Result<
     let first = match Top::beneath(&plan) {
         // (a window's: the rows under it read, and each key's first counted from them, not sorted whole by the window)
         Some((under, shown)) => {
-            let input = collected(&ctx, over_rows(&under)?).await?;
+            let input = collected(&lake.node, &ctx, over_rows(&under)?).await?;
             vec![top.rows(&Arc::new(peeled(&plan).schema().as_arrow().clone()), &input, &shown)?]
         }
-        None => collected(&ctx, over_rows(&plan)?).await?,
+        None => collected(&lake.node, &ctx, over_rows(&plan)?).await?,
     };
     #[cfg(test)]
     FROM_CHANGE.lock().unwrap().insert(r.id.clone());
@@ -3150,7 +3166,7 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
                 None => k,
             });
         }
-        return Ok((keys.context("no table")?.distinct()?.collect().await?, None));
+        return Ok((frame_rows(&lake.node, keys.context("no table")?.distinct()?).await?, None));
     }
     // (the lowest key node's keys over the changed rows, through the nodes under it alone: a filter there,
     // the view's WHERE under a GROUP BY, cuts the keys as it cuts the view's rows)
@@ -3160,14 +3176,14 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
     let Some(f) = spanned.then(|| Frame::of(plan)).flatten() else {
         let p = LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?;
-        return Ok((collected(ctx, p).await?, None));
+        return Ok((collected(&lake.node, ctx, p).await?, None));
     };
     use datafusion::arrow::array::AsArray;
     use datafusion::functions_aggregate::expr_fn::{bool_or, max, min};
     let n = keys.len();
     let values = [min(f.order.clone()).alias("__lo"), max(f.order.clone()).alias("__hi"), bool_or(f.order.clone().is_null()).alias("__none")];
     let p = LogicalPlanBuilder::from(low).aggregate(keys, values)?.build()?;
-    let got = collected(ctx, p).await?;
+    let got = collected(&lake.node, ctx, p).await?;
     let touched = got.iter().map(|b| b.project(&(0..n).collect::<Vec<_>>())).collect::<Result<Vec<_>, _>>()?;
     let column = |i: usize| got.iter().map(|b| b.column(i).clone()).collect::<Vec<ArrayRef>>();
     let none = got.iter().any(|b| b.column(n + 2).as_boolean().true_count() > 0);
@@ -3248,7 +3264,7 @@ async fn stepped(lake: &Lake, v: &View, done: u64, now: u64, steps: &Steps, move
         let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
         let k = keyed(&plan)?;
         let by: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
-        let Some(keys) = step_keys(ctx.state(), k.low, &by, t, &changed, was, is).await? else { return Ok(None) };
+        let Some(keys) = step_keys(&lake.node, ctx.state(), k.low, &by, t, &changed, was, is).await? else { return Ok(None) };
         touched.extend(keys);
     }
     Ok(Some(touched))
@@ -3509,10 +3525,10 @@ pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64, sc
     if meta.key.is_empty() {
         let (wrote, gone) = change(lake, table, done, now, scope).await?;
         let gone = match gone {
-            Some(g) => frame_rows(g).await?,
+            Some(g) => frame_rows(&lake.node, g).await?,
             None => vec![],
         };
-        return Ok(Moved { added: shaped(frame_rows(wrote).await?)?, gone: shaped(gone)? });
+        return Ok(Moved { added: shaped(frame_rows(&lake.node, wrote).await?)?, gone: shaped(gone)? });
     }
     let by: Vec<String> = meta.key.iter().map(|c| meta.name_of(c).to_string()).collect(); // (SQL's names, as the log's rows have them)
     let written = crate::query::tail(lake, table, done, Some(now), false).await?;
@@ -3532,13 +3548,13 @@ async fn of_keys(lake: &Lake, table: &str, by: &[String], keys: &Touched, at: u6
     let ctx = crate::query::session_as_of(lake, &format!("SELECT * FROM {}", crate::write::sql_name(table)), at, scope).await?;
     kept_as_written(&ctx);
     let rows = ctx.table(table_ref(table)).await?.into_unoptimized_plan();
-    collected(&ctx, semi(&rows, &by.iter().map(|c| ident(c)).collect::<Vec<_>>(), keys)?).await
+    collected(&lake.node, &ctx, semi(&rows, &by.iter().map(|c| ident(c)).collect::<Vec<_>>(), keys)?).await
 }
 
 /// A frame's rows, read as `collected` reads them.
-async fn frame_rows(df: DataFrame) -> Result<Vec<RecordBatch>> {
+async fn frame_rows(node: &crate::node_state::NodeState, df: DataFrame) -> Result<Vec<RecordBatch>> {
     let (state, plan) = df.into_parts();
-    collected(&SessionContext::new_with_state(state), plan).await
+    collected(node, &SessionContext::new_with_state(state), plan).await
 }
 
 /// The keys a run works out again: a table of them to join with, and each key's least and
@@ -3608,9 +3624,7 @@ pub(crate) async fn worked_out(lake: &Lake, v: &View, now: u64, touched: Option<
 /// `clock::wall_us`). A timed run's mark keeps it (`ages_out`).
 pub(crate) async fn worked_out_at(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<(Vec<RecordBatch>, Option<u64>)> {
     let (ctx, plan) = work_plan(lake, v, now, touched).await?;
-    let (state, plan) = ctx.execute_logical_plan(plan).await?.into_parts(); // (its state read, not copied)
-    let at = state.execution_props().query_execution_start_time.and_then(|t| u64::try_from(t.timestamp_millis()).ok());
-    Ok((rows_of(datafusion::prelude::DataFrame::new(state, plan)).await?, at))
+    rows_at(&lake.node, &ctx, plan).await
 }
 
 /// `worked_out`'s plan in its session, before it runs (a test reads the window's rows from its metrics, G1e). A GROUP BY
@@ -3810,7 +3824,7 @@ pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: 
         }
         plan = semi(&plan, &keys.iter().map(|k| ident(k)).collect::<Vec<_>>(), t)?;
     }
-    collected(&ctx, plan).await
+    collected(&lake.node, &ctx, plan).await
 }
 
 /// The view's rows `old` as a run reads them (`old_rows`), in one batch of its table's columns, then `_row_id`,
@@ -3931,7 +3945,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
     };
     let low = cut_scan(&k.low, &|_: &LogicalPlan| Ok(changed.clone()))?;
     let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
-    let touched = some(&collected(&ctx, LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?).await?);
+    let touched = some(&collected(&lake.node, &ctx, LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?).await?);
     if touched.is_empty() {
         return Ok(vec![]);
     }
@@ -3957,7 +3971,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
         Some(n) => union(after, n)?,
         None => after,
     };
-    collected(&ctx, semi(&after, &k.by, &touched)?).await
+    collected(&lake.node, &ctx, semi(&after, &k.by, &touched)?).await
 }
 
 /// A table a write changed, as a GROUP BY view that reads it works its groups out again (M18b, `views::rework`): its
@@ -4003,11 +4017,11 @@ impl Steps {
 /// `by` over them, each once. None when the rule can't (`table` read on both sides of a join): the caller works every
 /// group out. `changed` is the very provider `plan` scans, a `MemTable`: `delta` finds its scan by that pointer, and a
 /// `ViewTable` is inlined, so no scan would hold it. Its rows are read as `collected` reads them (`frame_rows`).
-pub(crate) async fn step_keys(state: datafusion::execution::SessionState, plan: LogicalPlan, by: &[Expr], table: &str, changed: &Arc<dyn datafusion::catalog::TableProvider>, was: &Arc<dyn datafusion::catalog::TableProvider>, is: &Arc<dyn datafusion::catalog::TableProvider>) -> Result<Option<Vec<RecordBatch>>> {
+pub(crate) async fn step_keys(node: &crate::node_state::NodeState, state: datafusion::execution::SessionState, plan: LogicalPlan, by: &[Expr], table: &str, changed: &Arc<dyn datafusion::catalog::TableProvider>, was: &Arc<dyn datafusion::catalog::TableProvider>, is: &Arc<dyn datafusion::catalog::TableProvider>) -> Result<Option<Vec<RecordBatch>>> {
     let Some(plan) = crate::rules_of_change::delta(plan, table, changed, was, is)? else {
         return Ok(None);
     };
-    Ok(Some(frame_rows(DataFrame::new(state, plan).select(by.to_vec())?.distinct()?).await?))
+    Ok(Some(frame_rows(node, DataFrame::new(state, plan).select(by.to_vec())?.distinct()?).await?))
 }
 
 /// `p`'s rows as a table's columns (`schema`), by name: what it lacks is NULL.
@@ -4091,7 +4105,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
                     true => vec![],
                     false => {
                         let keys = sys.read_batches(cols(&written, &by)?)?.alias("__keys")?;
-                        then.clone().join_on(keys, JoinType::LeftSemi, on(&by, "__keys"))?.collect().await?
+                        frame_rows(&lake.node, then.clone().join_on(keys, JoinType::LeftSemi, on(&by, "__keys"))?).await?
                     }
                 };
                 (by, some(&old), some(&w.new).iter().map(live).collect::<Result<Vec<_>>>()?)
@@ -4162,7 +4176,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             }
             let written: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(MemTable::try_new(schema.clone(), vec![rows])?);
             let (state, plan) = with(as_of(i, written.clone())).await?.into_parts();
-            let Some(found) = step_keys(state, plan, &by, &w.table, &written, &view(was), &view(kept)).await? else {
+            let Some(found) = step_keys(&lake.node, state, plan, &by, &w.table, &written, &view(was), &view(kept)).await? else {
                 plain = false; // (its rows meet themselves: every group, below)
                 touched.clear();
                 break;
@@ -4178,8 +4192,8 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
         // (every group: the ones it holds, and the ones its query gives now)
         let named = keys.iter().map(|k| format!("\"{}\"", k.replace('"', "\"\""))).collect::<Vec<_>>().join(", ");
         let held = format!("SELECT {named} FROM {}", crate::write::sql_name(target));
-        let held = session_for(lake, &held, "", Some(at), scope).await?.sql(&held).await?.collect().await?;
-        for b in held.iter().chain(&now.clone().collect().await?) {
+        let held = frame_rows(&lake.node, session_for(lake, &held, "", Some(at), scope).await?.sql(&held).await?).await?;
+        for b in held.iter().chain(&frame_rows(&lake.node, now.clone()).await?) {
             let idx = keys.iter().map(|k| b.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?;
             touched.push(b.project(&idx)?);
         }
@@ -4189,14 +4203,14 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
         return Ok((vec![], vec![]));
     }
     let rows = match plain {
-        false => now.collect().await?,
+        false => frame_rows(&lake.node, now).await?,
         true => {
             let t = MemTable::try_new(touched[0].schema(), vec![touched.clone()])?;
             let groups = LogicalPlanBuilder::scan("__touched", datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?;
             let on: Vec<Expr> = keys.iter().map(|k| same(Expr::Column(Column::new(Some("__now"), k)), Expr::Column(Column::new(Some("__touched"), k)))).collect();
             let plan = LogicalPlanBuilder::from(now.into_unoptimized_plan()).alias("__now")?.join_on(groups, JoinType::LeftSemi, on)?.build()?;
             let ctx = session_for(lake, &sql, "", Some(at), scope).await?;
-            collected(&ctx, plan).await?
+            collected(&lake.node, &ctx, plan).await?
         }
     };
     Ok((touched, rows))
@@ -4275,6 +4289,55 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray, TimestampMicrosecondArray};
     use datafusion::arrow::datatypes::{Int64Type, TimeUnit, TimestampMicrosecondType};
+
+    /// A view's run that ran out of memory runs once more frugally, as a query does (`rows_at`, `query::frugally`): a plan the
+    /// pool refuses on its first try answers on the frugal retry, and a plan refused for another reason is not run again.
+    #[tokio::test]
+    async fn a_runs_rows_are_worked_out_again_frugally_when_memory_ran_out() -> Result<()> {
+        use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature};
+        /// Refused as the pool refuses (`frugal`) or with another error (not), except in a frugal session; its calls counted.
+        #[derive(Debug)]
+        struct Tight(Signature, bool, std::sync::atomic::AtomicUsize);
+        impl PartialEq for Tight {
+            fn eq(&self, other: &Self) -> bool { self.1 == other.1 }
+        }
+        impl Eq for Tight {}
+        impl std::hash::Hash for Tight {
+            fn hash<H: std::hash::Hasher>(&self, h: &mut H) { self.1.hash(h) }
+        }
+        impl ScalarUDFImpl for Tight {
+            fn name(&self) -> &str { if self.1 { "pondra_tight" } else { "pondra_wrong" } }
+            fn signature(&self) -> &Signature { &self.0 }
+            fn return_type(&self, _: &[DataType]) -> datafusion::error::Result<DataType> { Ok(DataType::Int64) }
+            fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> {
+                self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match (crate::frugal::is_on(&args.config_options), self.1) {
+                    (true, _) => Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1)))),
+                    (false, true) => Err(datafusion::error::DataFusionError::ResourcesExhausted("Failed to allocate additional 64.0 MB for a test".into())),
+                    (false, false) => Err(datafusion::error::DataFusionError::Execution("division by zero".into())),
+                }
+            }
+        }
+        let node = crate::node_state::NodeState::unhosted();
+        for memory in [true, false] {
+            let ctx = SessionContext::new();
+            let udf = Arc::new(Tight(Signature::nullary(Volatility::Volatile), memory, Default::default()));
+            ctx.register_udf(ScalarUDF::new_from_shared_impl(udf.clone() as Arc<dyn ScalarUDFImpl>));
+            let plan = ctx.sql(&format!("SELECT {}() AS n", udf.name())).await?.into_unoptimized_plan();
+            let got = rows_at(&node, &ctx, plan.clone()).await;
+            let calls = udf.2.load(std::sync::atomic::Ordering::Relaxed);
+            match memory {
+                true => {
+                    let (rows, at) = got?;
+                    assert_eq!((rows[0].column(0).as_primitive::<Int64Type>().value(0), calls), (1, 2), "answered on the frugal retry");
+                    assert!(at.is_some(), "the retry's own start");
+                    assert!(!crate::frugal::is_on(ctx.state().config().options()), "the run's session is as it was");
+                }
+                false => assert!(got.is_err_and(|e| format!("{e:#}").contains("division by zero")) && calls == 1, "another error: not run again"),
+            }
+        }
+        Ok(())
+    }
 
     /// `scans_read` adds up what each scan of a plan read: a file's scan its `output_rows`, past the row groups its filter
     /// rules out; a memory scan, which counts none, the rows it holds. What J8's P8 measure adds up from the trace.

@@ -1796,7 +1796,8 @@ async fn gather(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, send: Opti
     let pool = task.memory_pool().clone();
     let held = MemoryConsumer::new("an answer").register(&pool);
     let mut counted = RecordBatchMemoryCounter::new(); // (each buffer once: batches cut from one batch or page share theirs)
-    let mut stream = datafusion::physical_plan::execute_stream(plan, task)?;
+    // (its partition tasks start on the queries' runtime, with no wait for each on the node's: `spawns::starts_on_queries`)
+    let mut stream = crate::spawns::starts_on_queries(|| datafusion::physical_plan::execute_stream(plan, task))?;
     let mut out = vec![];
     while let Some(batch) = stream.try_next().await? {
         // (made what its door sends (`answer::as_sent`) before it is counted when it may be handed over: the hand-off measures
@@ -3550,6 +3551,79 @@ mod tests {
         pieces.end(Ok(()), vec![late.clone()]).await;
         assert_eq!(read.await??, 3_000_000);
         assert_eq!(ended.lock().unwrap().take().map(|s| s.notices), Some(vec![late]));
+        Ok(())
+    }
+
+    /// A heavy plan's run starts with the queries' runtime entered (`spawns::starts_on_queries`): its partition tasks are that
+    /// runtime's from the start, with no wait for each left on the node's runtime, whose end woke a parked thread of it
+    /// (#1140's hop: q20 at SF1 14% slower). They run off the node's runtime as before, so its own work never waits behind
+    /// them; a run that goes stops them, and a partition's panic is its query's. A light plan's stay where its query runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_heavy_plans_partitions_start_on_the_queries_runtime() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::logical_expr::{create_udf, ColumnarValue, Volatility};
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        crate::oom::trace();
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        // (4 partitions of `batches` batches of `rows` rows: 4 x 1,000 x 30 is past `LIGHT_ROWS`, and a partition's polls end
+        // every 128 batches, DataFusion's cooperative scan, so a stop is seen within its run)
+        let table = |batches: i64, rows: i64| -> anyhow::Result<Arc<datafusion::datasource::MemTable>> {
+            let batch = |at: i64| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(at * rows..(at + 1) * rows)) as ArrayRef]);
+            let parts = (0..4).map(|p| (0..batches).map(|b| batch(p * batches + b)).collect::<Result<Vec<_>, _>>()).collect::<Result<Vec<_>, _>>()?;
+            Ok(Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), parts)?))
+        };
+        let udf = |name: &str, f: Arc<dyn Fn(usize) -> datafusion::error::Result<ArrayRef> + Send + Sync>| {
+            create_udf(name, vec![DataType::Int64], DataType::Utf8, Volatility::Volatile, Arc::new(move |args: &[ColumnarValue]| {
+                let n = match &args[0] { ColumnarValue::Array(a) => a.len(), ColumnarValue::Scalar(_) => 1 };
+                f(n).map(ColumnarValue::Array)
+            }))
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let ctx = datafusion::prelude::SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(4));
+        ctx.register_table("heavy", table(1_000, 30)?)?;
+        ctx.register_table("light", table(1, 1)?)?;
+        ctx.register_udf(udf("at", Arc::new(|n| Ok(Arc::new(StringArray::from(vec![std::thread::current().name().unwrap_or("?").to_string(); n])) as ArrayRef))));
+        ctx.register_udf(udf("slow", Arc::new(move |n| {
+            std::thread::sleep(Duration::from_millis(1)); // (a batch's work, which keeps its thread)
+            c.fetch_add(1, Relaxed);
+            Ok(Arc::new(StringArray::from(vec!["x"; n])) as ArrayRef)
+        })));
+        ctx.register_udf(udf("boom", Arc::new(|_| panic!("a partition's own panic"))));
+        let plan = |sql: &'static str| {
+            let ctx = ctx.clone();
+            async move { anyhow::Ok(ctx.sql(sql).await?.create_physical_plan().await?) }
+        };
+        let threads = |batches: Vec<RecordBatch>| batches.iter().flat_map(|b| b.column(0).as_string::<i32>().iter().flatten().map(String::from).collect::<Vec<_>>()).collect::<std::collections::BTreeSet<_>>();
+
+        let (heavy, light) = (plan("SELECT DISTINCT at(v) FROM heavy").await?, plan("SELECT DISTINCT at(v) FROM light").await?);
+        assert!(!super::light(&heavy) && super::light(&light));
+        assert_eq!(threads(super::collect(heavy, ctx.task_ctx()).await?), ["pondra-query".to_string()].into(), "a heavy plan's partitions run on the queries' runtime");
+        assert!(!threads(super::collect(light, ctx.task_ctx()).await?).contains("pondra-query"), "a light plan's run where its query runs");
+
+        // (its partitions start on the queries' runtime with no wait left on the node's, whose own work waits behind none of it)
+        let node = tokio::runtime::Handle::current().metrics();
+        let before = node.num_alive_tasks();
+        let run = tokio::spawn(super::collect(plan("SELECT count(slow(v)) FROM heavy").await?, ctx.task_ctx())); // (4,000 batches, 1 ms each, 4 at a time: a second)
+        let t0 = Instant::now();
+        tokio::spawn(tokio::time::sleep(Duration::from_millis(20))).await?; // (the node's own work: a heartbeat's answer)
+        assert!(t0.elapsed() < Duration::from_millis(500), "the node's work waited {:?} behind a run", t0.elapsed());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(calls.load(Relaxed) > 0, "its partitions run");
+        assert_eq!(node.num_alive_tasks(), before + 1, "the run is the node's runtime's one task: no wait for each of its partitions");
+        run.abort();
+        tokio::time::sleep(Duration::from_millis(400)).await; // (the polls under way end, at most 128 batches each)
+        let stopped = calls.load(Relaxed);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(calls.load(Relaxed), stopped, "a run that went still ran");
+        assert!(stopped < 4_000, "it ran to its end ({stopped} batches) before it went");
+
+        let failed = tokio::spawn(super::collect(plan("SELECT count(boom(v)) FROM heavy").await?, ctx.task_ctx())).await;
+        assert!(failed.is_err_and(|e| e.is_panic()), "a partition's panic is its query's");
         Ok(())
     }
 

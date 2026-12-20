@@ -443,7 +443,16 @@ pub mod runtime {
         {
             crate::task::spawn(future)
         }
+
+        /// Enters the runtime, as tokio's does (no handle is ever given on a page, so this is for the core to name).
+        pub fn enter(&self) -> EnterGuard<'_> {
+            EnterGuard(std::marker::PhantomData)
+        }
     }
+
+    /// What `Handle::enter` gives: on a page, nothing to leave.
+    #[derive(Debug)]
+    pub struct EnterGuard<'a>(std::marker::PhantomData<&'a Handle>);
 
     /// No runtime is running the current task.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
