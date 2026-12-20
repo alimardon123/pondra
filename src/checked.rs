@@ -66,12 +66,22 @@ impl PhysicalOptimizerRule for Checked {
 /// filter and a MATCH_RECOGNIZE DEFINE's. Every expression worked out outside a plan is planned here (12-07 audit H1: a
 /// keyed UPDATE by its key and a CHECK wrapped round where a query refused).
 pub(crate) fn physical(session: &dyn datafusion::catalog::Session, e: Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
-    Ok(checked(&session.create_physical_expr(e, schema)?)?.data)
+    Ok(checked(&session.create_physical_expr(e, schema)?, schema.as_arrow())?.data)
 }
 
 /// `e` with each `+`, `-` and `*` in it checked, and each negation (a column's `-x`, whose BIGINT -9223372036854775808
-/// DataFusion's negation wraps round to itself).
-pub(crate) fn checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+/// DataFusion's negation wraps round to itself), over `schema`'s rows. Where DataFusion proved `e` never NULL and can't
+/// prove the checked one (a CASE's proof sees through a `NegativeExpr` only: `CASE WHEN x IS NOT NULL THEN -x ELSE 0
+/// END`), the checked one is `Proven`.
+pub(crate) fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+    let t = arithmetic_checked(e)?;
+    if t.transformed && !e.nullable(schema)? && t.data.nullable(schema)? {
+        return Ok(Transformed::yes(Arc::new(Proven(t.data))));
+    }
+    Ok(t)
+}
+
+fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     Arc::clone(e).transform_up(|x| {
         if let Some(b) = x.downcast_ref::<BinaryExpr>().filter(|b| matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply)) {
             let b = BinaryExpr::new(Arc::clone(b.left()), *b.op(), Arc::clone(b.right())).with_fail_on_overflow(true);
@@ -143,6 +153,63 @@ impl PhysicalExpr for Negated {
     }
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         self.0.get_properties(children)
+    }
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt_sql(f)
+    }
+}
+
+/// An expression DataFusion proved never NULL before its arithmetic was checked: the checked one gives the same values (or
+/// refuses), so it is never NULL either, which its plan's schema says. Otherwise it is its expression, which it shows.
+#[derive(Debug, Eq)]
+struct Proven(Arc<dyn PhysicalExpr>);
+
+impl PartialEq for Proven {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq(&other.0)
+    }
+}
+
+impl std::hash::Hash for Proven {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state)
+    }
+}
+
+impl std::fmt::Display for Proven {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PhysicalExpr for Proven {
+    fn data_type(&self, schema: &Schema) -> Result<DataType> {
+        self.0.data_type(schema)
+    }
+    fn nullable(&self, _: &Schema) -> Result<bool> {
+        Ok(false)
+    }
+    fn return_field(&self, schema: &Schema) -> Result<FieldRef> {
+        Ok(Arc::new(self.0.return_field(schema)?.as_ref().clone().with_nullable(false)))
+    }
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        self.0.evaluate(batch)
+    }
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.0]
+    }
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn PhysicalExpr>>) -> Result<Arc<dyn PhysicalExpr>> {
+        let [e]: [Arc<dyn PhysicalExpr>; 1] = children.try_into().map_err(|_| datafusion::common::DataFusionError::Internal("a proven expression has one child".into()))?;
+        Ok(Arc::new(Proven(e)))
+    }
+    fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
+        Ok(children[0].clone())
+    }
+    fn propagate_constraints(&self, interval: &Interval, children: &[&Interval]) -> Result<Option<Vec<Interval>>> {
+        Ok(interval.intersect(children[0])?.map(|i| vec![i]))
+    }
+    fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
+        Ok(children[0].clone())
     }
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt_sql(f)
@@ -235,11 +302,11 @@ fn bigints(l: &ColumnarValue, r: &ColumnarValue, f: impl Fn(i64, i64) -> (i64, b
     (!over).then(|| ColumnarValue::Array(Arc::new(Int64Array::new(values.into(), nulls))))
 }
 
-/// Each of `es` checked, and whether any had arithmetic to check.
-fn all<'a>(es: impl IntoIterator<Item = &'a Arc<dyn PhysicalExpr>>, any: &mut bool) -> Result<Exprs> {
+/// Each of `es` checked over `schema`'s rows, and whether any had arithmetic to check.
+fn all<'a>(es: impl IntoIterator<Item = &'a Arc<dyn PhysicalExpr>>, schema: &Schema, any: &mut bool) -> Result<Exprs> {
     es.into_iter()
         .map(|e| {
-            let t = checked(e)?;
+            let t = checked(e, schema)?;
             *any |= t.transformed;
             Ok(t.data)
         })
@@ -251,22 +318,22 @@ fn all<'a>(es: impl IntoIterator<Item = &'a Arc<dyn PhysicalExpr>>, any: &mut bo
 fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let mut any = false;
     let new: Arc<dyn ExecutionPlan> = if let Some(x) = p.downcast_ref::<ProjectionExec>() {
-        let es = all(x.expr().iter().map(|e| &e.expr), &mut any)?;
+        let es = all(x.expr().iter().map(|e| &e.expr), &x.input().schema(), &mut any)?;
         if !any {
             return Ok(Transformed::no(p));
         }
         let named = es.into_iter().zip(x.expr()).map(|(e, old)| ProjectionExpr::new(e, old.alias.clone()));
         Arc::new(ProjectionExec::try_new_with_schema_metadata(named, Arc::clone(x.input()), &x.schema())?)
     } else if let Some(x) = p.downcast_ref::<FilterExec>() {
-        let e = all([x.predicate()], &mut any)?.remove(0);
+        let e = all([x.predicate()], &x.input().schema(), &mut any)?.remove(0);
         if !any {
             return Ok(Transformed::no(p));
         }
         Arc::new(FilterExecBuilder::from(x).with_predicate(e).build()?)
     } else if let Some(x) = p.downcast_ref::<AggregateExec>() {
-        let g = x.group_expr();
-        let groups = all(g.expr().iter().map(|(e, _)| e), &mut any)?;
-        let filters: Vec<Option<Arc<dyn PhysicalExpr>>> = x.filter_expr().iter().map(|f| f.as_ref().map(|f| all([f], &mut any).map(|mut v| v.remove(0))).transpose()).collect::<Result<_>>()?;
+        let (g, rows, input) = (x.group_expr(), x.input().schema(), x.input_schema());
+        let groups = all(g.expr().iter().map(|(e, _)| e), &rows, &mut any)?;
+        let filters: Vec<Option<Arc<dyn PhysicalExpr>>> = x.filter_expr().iter().map(|f| f.as_ref().map(|f| all([f], &input, &mut any).map(|mut v| v.remove(0))).transpose()).collect::<Result<_>>()?;
         let aggregates = x
             .aggr_expr()
             .iter()
@@ -280,7 +347,7 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
                     .args
                     .iter()
                     .map(|e| {
-                        let t = checked(e)?;
+                        let t = checked(e, &input)?;
                         here |= t.transformed;
                         Ok(match filter {
                             Some(f) if t.transformed && !is_volatile(f) => Arc::new(CaseExpr::try_new(None, vec![(Arc::clone(f), t.data)], None)?) as Arc<dyn PhysicalExpr>,
@@ -288,7 +355,7 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
                         })
                     })
                     .collect::<Result<Exprs>>()?;
-                let order = all(&parts.order_by_exprs, &mut here)?;
+                let order = all(&parts.order_by_exprs, &input, &mut here)?;
                 any |= here;
                 Ok(match here.then(|| a.with_new_expressions(args, order)).flatten() {
                     Some(new) => Arc::new(new),
@@ -302,7 +369,7 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
         let groups = PhysicalGroupBy::new(groups.into_iter().zip(g.expr()).map(|(e, (_, n))| (e, n.clone())).collect(), g.null_expr().to_vec(), g.groups().to_vec(), g.has_grouping_set());
         Arc::new(AggregateExec::try_new(*x.mode(), groups, aggregates, filters, Arc::clone(x.input()), x.input_schema())?)
     } else if let Some(x) = p.downcast_ref::<SortExec>() {
-        let es = all(x.expr().iter().map(|s| &s.expr), &mut any)?;
+        let es = all(x.expr().iter().map(|s| &s.expr), &x.input().schema(), &mut any)?;
         if !any {
             return Ok(Transformed::no(p));
         }
@@ -323,7 +390,8 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
         }
         Arc::new(WindowAggExec::try_new(ws, Arc::clone(x.input()), repartitions(config))?)
     } else if let Some(x) = p.downcast_ref::<HashJoinExec>() {
-        let on = x.on().iter().map(|(l, r)| Ok((all([l], &mut any)?.remove(0), all([r], &mut any)?.remove(0)))).collect::<Result<_>>()?;
+        let (left, right) = (x.left().schema(), x.right().schema());
+        let on = x.on().iter().map(|(l, r)| Ok((all([l], &left, &mut any)?.remove(0), all([r], &right, &mut any)?.remove(0)))).collect::<Result<_>>()?;
         let filter = x.filter().map(|f| join_filter(f, &mut any)).transpose()?;
         if !any {
             return Ok(Transformed::no(p));
@@ -353,12 +421,12 @@ fn windows(ws: &[Arc<dyn WindowExpr>], input: &Schema, any: &mut bool) -> Result
         .map(|w| {
             let mut here = false;
             let parts = w.all_expressions();
-            let (args, by, sorts) = (all(&parts.args, &mut here)?, all(&parts.partition_by_exprs, &mut here)?, all(&parts.order_by_exprs, &mut here)?);
+            let (args, by, sorts) = (all(&parts.args, input, &mut here)?, all(&parts.partition_by_exprs, input, &mut here)?, all(&parts.order_by_exprs, input, &mut here)?);
             let order: Vec<PhysicalSortExpr> = sorts.iter().zip(w.order_by()).map(|(e, s)| PhysicalSortExpr { expr: Arc::clone(e), options: s.options }).collect();
             let frame = Arc::clone(w.get_window_frame());
             let new: Option<Arc<dyn WindowExpr>> = if let Some(p) = w.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
                 let a = p.get_aggregate_expr();
-                let a_sorts = all(a.order_bys().iter().map(|s| &s.expr), &mut here)?;
+                let a_sorts = all(a.order_bys().iter().map(|s| &s.expr), input, &mut here)?;
                 let unfiltered = format!("{p:?}").ends_with("filter: None }");
                 a.with_new_expressions(args, a_sorts).filter(|_| unfiltered).map(|a| Arc::new(PlainAggregateWindowExpr::new(Arc::new(a), &by, &order, frame, None)) as _)
             } else if let Some(s) = w.as_any().downcast_ref::<StandardWindowExpr>() {
@@ -367,7 +435,7 @@ fn windows(ws: &[Arc<dyn WindowExpr>], input: &Schema, any: &mut bool) -> Result
                     Some(u) => {
                         let shown = format!("{u:?}");
                         let ignore_nulls = shown.ends_with("is_reversed: false, ignore_nulls: true }");
-                        let args = all(u.args(), &mut here)?;
+                        let args = all(u.args(), input, &mut here)?;
                         (ignore_nulls || shown.ends_with("is_reversed: false, ignore_nulls: false }")).then(|| create_udwf_window_expr(u.fun(), &args, input, func.name().to_string(), ignore_nulls)).transpose()?
                     }
                     None => None,
@@ -388,7 +456,7 @@ fn repartitions(config: &ConfigOptions) -> bool {
 }
 
 fn join_filter(f: &JoinFilter, any: &mut bool) -> Result<JoinFilter> {
-    let e = all([f.expression()], any)?.remove(0);
+    let e = all([f.expression()], f.schema(), any)?.remove(0);
     Ok(JoinFilter::new(e, f.column_indices().to_vec(), Arc::clone(f.schema())))
 }
 
@@ -1099,6 +1167,24 @@ mod tests {
         assert!(!Arc::ptr_eq(&arithmetic, &checked), "a plan with `+` and `*` was not rebuilt");
         let again = Checked.optimize(checked.clone(), ctx.state().config_options())?;
         assert!(Arc::ptr_eq(&checked, &again), "a plan with nothing left to check was rebuilt");
+        Ok(())
+    }
+
+    /// A CASE DataFusion proved never NULL stays so with its arithmetic checked: `THEN -x` was refused as the plan's schema
+    /// changing (the CASE's proof sees through a `NegativeExpr` only), in a projection, under a cast and in a group; its
+    /// checked negation still refuses the least BIGINT (22003).
+    #[tokio::test]
+    async fn a_case_proved_never_null_stays_so_checked() -> anyhow::Result<()> {
+        let ctx = session();
+        let t = "(VALUES (CAST(1 AS BIGINT)), (NULL), (3)) t(x)";
+        let case = "CASE WHEN x IS NOT NULL THEN -x ELSE 0 END";
+        assert_eq!(rows(&ctx, &format!("SELECT {case} AS e FROM {t} ORDER BY e")).await?, ["-3", "-1", "0"]);
+        assert_eq!(rows(&ctx, &format!("SELECT CASE WHEN x IS NOT NULL THEN CAST(-x AS DOUBLE) ELSE 0 END AS e FROM {t} ORDER BY e")).await?, ["-3.0", "-1.0", "0.0"]);
+        assert_eq!(rows(&ctx, &format!("SELECT {case} AS e, count(*) FROM {t} GROUP BY e ORDER BY e")).await?, ["-3,1", "-1,1", "0,1"]);
+        let plan = crate::engine::sql(&ctx, &format!("SELECT {case} AS e FROM {t}")).await?.create_physical_plan().await?;
+        assert!(!plan.schema().field(0).is_nullable(), "the checked CASE is said to be NULL somewhere");
+        let least = rows(&ctx, &format!("SELECT {case} FROM (VALUES (CAST(NULL AS BIGINT)), (-9223372036854775807 - 1)) t(x)")).await;
+        assert_eq!(least.as_ref().map_err(crate::codes::of).err(), Some("22003"), "{least:?}");
         Ok(())
     }
 
