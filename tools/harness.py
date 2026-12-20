@@ -31129,10 +31129,12 @@ def rollups():
         txs = connect(False)
         txs.execute("BEGIN")
         txs.execute("INSERT INTO u VALUES (5005, 'north', 4, 'tx', 3.00)")
-        info["split in a transaction"] = {name: (answer(txs, q), explained(txs, q)[:300]) for name, q in SPLIT.items()}
+        # (each whole plan is read, as its TableScan, last, names the table; info keeps its start)
+        in_txn = {name: (answer(txs, q), explained(txs, q)) for name, q in SPLIT.items()}
+        info["split in a transaction"] = {name: (a, plan[:300]) for name, (a, plan) in in_txn.items()}
         checks["S2-3: in a transaction still open, no query reads seen's parts, and each sees its own INSERT"] = \
-            all("seen" not in plan and a[0] != "error" for a, plan in info["split in a transaction"].values()) \
-            and info["split in a transaction"]["averages by region"][0] != answer(off, SPLIT["averages by region"])
+            all("seen" not in plan and a[0] != "error" for a, plan in in_txn.values()) \
+            and in_txn["averages by region"][0] != answer(off, SPLIT["averages by region"])
         txs.execute("ROLLBACK")
         txs.close()
         # S2-2: a view that joins. orders has rows that match no customer (a NULL region group). A view of a LEFT JOIN and one of
@@ -31232,9 +31234,10 @@ def rollups():
             all(view not in explained(ann, q) for view, q in JOINED.values()) and answer(ann, JOINED["left by region"][1])[0] != "error"
         # (S2-3: ann is granted u and seen, so reads by her grants, not as one who reads every table: a split view's parts are
         # read only by such an asker, as "parts:seen" itself is, so ann's queries read u, never a 42501)
-        info["split for ann"] = {name: (answer(ann, q), explained(ann, q)[:300]) for name, q in SPLIT.items()} if ann is not None else None
+        for_ann = {name: (answer(ann, q), explained(ann, q)) for name, q in SPLIT.items()} if ann is not None else {}
+        info["split for ann"] = {name: (a, plan[:300]) for name, (a, plan) in for_ann.items()}
         checks["S2-3: an asker granted u and seen (not a superuser) reads u itself, never seen's parts, and answers as rollups off"] = \
-            ann is not None and all("seen" not in plan and a == answer(off, SPLIT[name]) for name, (a, plan) in info["split for ann"].items())
+            ann is not None and all("seen" not in plan and a == answer(off, SPLIT[name]) for name, (a, plan) in for_ann.items())
         if ann is not None:
             ann.close()
         checks["...and the same queries from a signed-in superuser read their views and answer alike: rows, names and types"] = joined_alike("after the asker")
