@@ -72,13 +72,18 @@ it → the old node retires (`Node::retire`): its running requests and spread pa
 - The old node's own trouble after the handover ends it alone (`Native.handed`): its stop is said and ignored, its
   restart unwinds the task that asked, and the host halts it once it is idle.
 - `Readings` is adopted, so the new leader counts the old node's running statements: no feed over HTTP in process.
+- `Shuffles` is adopted: a step of a job the old node made that reaches the new node (a later step, or one run again for
+  a member stood in for) takes its pieces on the new node's tasks (`pieces::Pieces::take`). The job keeps only its folder
+  and counters, so the old node halts on its own requests and parts, and no take is cut by its halt.
 - SSD tier: the tier is not handed. A `Disk` holds its node's state and its watch is that node's task. The new node
   opens its own `Disk` on the same folder (P2b-1 keeps a live fetch's `.tmp`); a read of a file the other evicted falls
   back to the store (`cache.rs`: NotFound forgets the key), so the window costs a refetch of such a file and at most two
   caps. It lasts the retire: a few seconds, or up to `PONDRA_FOLLOW_DRAIN_SECS` while the old node runs a statement. On
   Windows a delete of a file the other has open fails, and the file waits for a later eviction. Accepted for that window.
-- A host that calls its node in its own process (a library, a folder's server, the sim) has no backlog: while the new
-  node starts, its requests are answered as during a start (`State::Starting`), as a restart answered them.
+- A host that calls its node in its own process (a library, a folder's server) has no backlog: while the new node
+  starts, its requests are answered as during a start (`State::Starting`), as a restart answered them. The sim's members
+  are reached as over their ports: a peer's call waits for the node that serves next while one starts (`sim::net`), and
+  the test's own requests are told at once.
 - One known race, harmless: a task of the old node that read `handed` false just before the hand-over may still ask a
   restart after it, which restarts the new leader once.
 - A busy member claims as an idle one does. Before, a member running a statement for a second waited 3 s for another
