@@ -1211,8 +1211,8 @@ class Load:
 def drain_check(new_bin, work, port):
     """A node told to stop drains first (ADR-039, `drain.rs`); a leader then steps down."""
     checks, info = {}, {}
-    pg_port = port + 50
-    n = Node(new_bin, os.path.join(work, "drain-lake"), port, work, "--pg", f"127.0.0.1:{pg_port}").start()
+    pg_port, flight_port = port + 50, port + 51
+    n = Node(new_bin, os.path.join(work, "drain-lake"), port, work, "--pg", f"127.0.0.1:{pg_port}", "--flight", f"127.0.0.1:{flight_port}").start()
     checks["/healthz and /ready answer 200, without a token"] = n.plain("GET", "/healthz")[0] == 200 and n.plain("GET", "/ready")[0] == 200
     # A query that takes a few seconds here (each size its own: no remembered answer).
     long = lambda rows: f"SELECT sum(value % 7) AS s FROM range(0, {rows})"
@@ -1240,24 +1240,78 @@ def drain_check(new_bin, work, port):
             got["error"] = str(e)[:300]
         got["at"] = time.time()
 
+    # Each door's connection is open, and has been answered, before the node is told to stop: a node that drains takes no
+    # new statement on any of them (ADR-077 part 2: the old node beside a claimer, whose catalog no longer moves, must
+    # never answer one stale), while the statement it runs goes on to its end.
+    n.q("CREATE TABLE copied (v BIGINT)")
     try:
         import psycopg
         pg = psycopg.connect(host="127.0.0.1", port=pg_port, user="admin", password=TOKEN, dbname="pondra", autocommit=True)
         pg.execute("SELECT 1").fetchall()
+        pg.execute("SELECT %s::bigint AS v", (1,), prepare=True).fetchall()  # (extended, and prepared on the node: run again below)
     except ImportError:
         pg = None
+    try:
+        import pyarrow as pa, pyarrow.flight as fl
+        flight = fl.FlightClient(f"grpc://127.0.0.1:{flight_port}")
+        signed = fl.FlightCallOptions(headers=[(b"authorization", f"Bearer {TOKEN}".encode())])
+        flight.do_get(fl.Ticket(json.dumps({"sql": "SELECT 1 AS one"})), options=signed).read_all()
+    except ImportError:
+        flight = None
+    kept = http.client.HTTPConnection("127.0.0.1", port, timeout=30)  # (kept alive: its second request comes on it)
+    kept.request("POST", "/sql", body="SELECT 1 AS one", headers={"authorization": f"Bearer {TOKEN}"})
+    kept_first = kept.getresponse()
+    kept_first.read()
     th = threading.Thread(target=ask, args=(rows,))
     th.start()
     time.sleep(0.5)
     n.p.send_signal(signal.SIGTERM)
     time.sleep(0.2)
     ready, health, new = n.plain("GET", "/ready"), n.plain("GET", "/healthz"), n.plain("POST", "/sql", "SELECT 1")
+    kept.request("POST", "/sql", body="SELECT 2 AS two", headers={"authorization": f"Bearer {TOKEN}"})
+    kept_then = kept.getresponse()
+    kept_then = (kept_then.status, kept_then.read().decode(errors="replace"))
+    kept.close()
+    info["HTTP while stopping, on a connection kept alive"] = {"before": kept_first.status, "then": [kept_then[0], kept_then[1][:80]]}
+    if flight:
+        def flown(call):  # (the node's own refusal names it; a node already gone would be refused by the socket)
+            try:
+                call()
+                return "answered"
+            except Exception as e:
+                return "stopping" if "this node is stopping" in str(e) else str(e)[:120]
+        def put():
+            w, r = flight.do_put(fl.FlightDescriptor.for_path("copied"), pa.schema([("v", pa.int64())]), options=signed)
+            w.write_table(pa.table({"v": [1]}))
+            w.close()
+        calls = {
+            "DoGet": flown(lambda: flight.do_get(fl.Ticket(json.dumps({"sql": "SELECT 2 AS two"})), options=signed).read_all()),
+            "GetFlightInfo": flown(lambda: flight.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": "SELECT 3 AS three"})), options=signed)),
+            "DoAction": flown(lambda: list(flight.do_action(fl.Action("BeginTransaction", b""), options=signed))),
+            "DoPut": flown(put),
+        }
+        flight.close()
+        info["Flight while stopping, on a connection open before"] = calls
+        checks["…each Flight call on a connection open before (DoGet, GetFlightInfo, DoAction, DoPut) is answered 57P01, \"this node is stopping\""] = \
+            all(v == "stopping" for v in calls.values())
+    else:
+        info["Flight while stopping"] = "not checked: pip install pyarrow"
     if pg:
-        try:
-            pg.execute("SELECT 1").fetchall()
-            said = "answered"
-        except psycopg.Error as e:
-            said = e.sqlstate
+        def pg_said(call):
+            try:
+                call()
+                return "answered"
+            except psycopg.Error as e:
+                return e.sqlstate
+        def copy_in():
+            with pg.cursor().copy("COPY copied FROM STDIN") as c:
+                c.write_row((1,))
+        said = pg_said(lambda: pg.execute("SELECT 1").fetchall())
+        ways = {"extended, prepared before": pg_said(lambda: pg.execute("SELECT %s::bigint AS v", (2,), prepare=True).fetchall()),
+                "extended, new": pg_said(lambda: pg.execute("SELECT %s::bigint + 1 AS v", (2,)).fetchall()),
+                "COPY FROM STDIN": pg_said(copy_in)}
+        info["Postgres while stopping, on a connection open before"] = ways
+        checks["…and so is a statement sent by the extended protocol (prepared before, or new) and a COPY FROM STDIN (57P01)"] = all(v == "57P01" for v in ways.values())
         try:
             psycopg.connect(host="127.0.0.1", port=pg_port, user="admin", password=TOKEN, dbname="pondra", connect_timeout=5).close()
             again = "connected"
@@ -1267,10 +1321,13 @@ def drain_check(new_bin, work, port):
         checks["…a statement on a Postgres connection open before is answered 57P01, a new connection refused"] = said == "57P01" and again == "refused"
     else:
         info["Postgres while stopping"] = "not checked: pip install psycopg"
+    info["the query still running once every door was asked"] = th.is_alive()  # (if not, a door's refusal may be its socket's: see above)
     th.join()
     n.p.wait(60)
     info["while stopping"] = {"/ready": ready[0], "/healthz": health[0], "a new query": [new[0], new[2][:80], {k.lower(): v for k, v in new[1].items()}.get("retry-after")]}
     checks["told to stop, a node isn't ready, and turns new requests away to be retried (503, Retry-After)"] = ready[0] == 503 and health[0] == 200 and new[0] == 503 and "retry-after" in {k.lower() for k in new[1]}
+    checks["…a request on an HTTP connection kept alive from before too (503), never answered"] = (
+        kept_first.status == 200 and kept_then[0] == 503 and "this node is stopping" in kept_then[1])
     want = (rows // 7) * 21 + sum(range(rows % 7))
     checks["…finishes the requests it has first"] = got.get("rows") == [{"s": want}]
     info["the query running"] = {k: v for k, v in got.items() if k != "at"}
