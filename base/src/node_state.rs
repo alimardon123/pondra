@@ -499,14 +499,26 @@ impl Idle {
 }
 
 /// The lock files of the terms a node claimed (`terms::claim`), or took back after a restart (`cluster::relock`): each locked
-/// until the term is let go (`terms::release`), the node stops (`clear`), or the process ends, however it ends: the OS lets
-/// go at whichever comes first. Keyed by term number. (A node holds one claim per term number: one lake at a time.)
+/// until the term is let go (`terms::release`), the node stops (`clear`), the term is handed to another node of this process
+/// (`hand`), or the process ends, however it ends: the OS lets go at whichever comes first. Keyed by term number. (A node
+/// holds one claim per term number: one lake at a time.)
 #[derive(Default)]
 pub struct Claims(pub Mutex<std::collections::BTreeMap<u64, (std::path::PathBuf, std::fs::File)>>);
 
 impl Claims {
     /// Let go of every claim's lock (the node stops). The files stay, for the next claimer to see it ended.
     pub fn clear(&self) { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear() }
+
+    /// Moves term `n`'s claim into `to`, the same open file, so its flock is never let go: dropping the `File` would let the
+    /// lock go, and another process could then read term `n` as gone (`terms::gone_here`). Returns whether `n` was held.
+    pub fn hand(&self, n: u64, to: &Claims) -> bool {
+        // The entry leaves this map in its own statement, so the guard is gone before `to` is locked: two claims handing
+        // to each other would otherwise hold both locks at once.
+        let held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&n);
+        let Some(entry) = held else { return false };
+        to.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(n, entry);
+        true
+    }
 }
 
 /// Held while a use lasts (`Idle::begin`).
@@ -598,5 +610,24 @@ mod tests {
         assert_eq!(plain.drain.parts(), 1, "a part that came before a drain counts");
         assert!(plain.drain.part().is_none(), "a part after a plain drain doesn't");
         drop(before);
+    }
+
+    /// A held term's lock moves to the other node's claims and stays held: another open of the file still finds it locked,
+    /// and the first claims no longer has it.
+    #[test]
+    fn hand_keeps_the_lock() {
+        let p = std::env::temp_dir().join(format!("pondra-hand-{}.lock", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&p).unwrap();
+        file.try_lock().unwrap();
+        let (from, to) = (Claims::default(), Claims::default());
+        from.0.lock().unwrap().insert(7, (p.clone(), file));
+        assert!(from.hand(7, &to), "term 7 was held");
+        let other = std::fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "the lock is still held");
+        assert!(!from.0.lock().unwrap().contains_key(&7), "the first claims let it go");
+        assert!(to.0.lock().unwrap().contains_key(&7), "the second claims holds it");
+        assert!(!from.hand(7, &to), "nothing left to hand");
+        drop(to);
+        std::fs::remove_file(&p).unwrap();
     }
 }

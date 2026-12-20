@@ -39,11 +39,17 @@ use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+/// The registry a door's connections are kept in, by the key a cancel request names (`Door::new`).
+pub(crate) type Cancels = Arc<ConnectionManager>;
+
+/// A new registry for a node's doors (`node::Ports`).
+pub(crate) fn cancels() -> Cancels { Arc::new(ConnectionManager::new()) }
+
 /// Accept Postgres clients on `listener`, with the TLS its host hands it (`Door::new`). The loop ends when the node's door
 /// closes: the socket may be its host's (`node::Ports`), and the next start's loop must be the only one taking from it.
-pub async fn serve(app: App, listener: tokio::net::TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> anyhow::Result<()> {
+pub async fn serve(app: App, listener: tokio::net::TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> anyhow::Result<()> {
     let mut closing = Box::pin(app.lake.node.drain.closing()); // (taken before `Door::new` moves `app`)
-    let door = Door::new(app, tls, listening);
+    let door = Door::new(app, tls, listening, cancels);
     loop {
         tokio::select! {
             biased;
@@ -67,14 +73,14 @@ pub struct Door {
     tls: Option<tokio_rustls::TlsAcceptor>, // (sslmode=require: its host's TLS, `tls::pg`)
     listening: crate::net::Listening, // (what a plain connection may carry: `tls::listening`)
     parser: Arc<Parser>,
-    cancels: Arc<ConnectionManager>,
+    pub(crate) cancels: Cancels,
     cancel: Arc<DefaultCancelHandler>,
 }
 
 impl Door {
-    /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by.
-    pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> Door {
-        let cancels = Arc::new(ConnectionManager::new());
+    /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by. Its
+    /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`).
+    pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> Door {
         Door { app, tls, listening, parser: Arc::new(Parser), cancel: Arc::new(DefaultCancelHandler::new(cancels.clone())), cancels }
     }
 
@@ -217,7 +223,7 @@ struct Startup {
     scram: tokio::sync::Mutex<Option<(crate::users::Scram, String)>>, // (the exchange so far, and whose)
     plain: tokio::sync::Mutex<bool>, // (a token asked for as a plain password)
     oauth: tokio::sync::Mutex<Option<Bearer>>, // (a token asked for by OAUTHBEARER, psql 18's)
-    cancels: Arc<ConnectionManager>, // (the server's connections, by the key a cancel request names)
+    cancels: Cancels, // (the server's connections, by the key a cancel request names)
     peer: Option<Peer>, // (a client its host passed on: `peer`)
     listening: crate::net::Listening, // (its door's: `Door::new`)
 }

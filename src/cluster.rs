@@ -70,6 +70,8 @@ pub struct Cluster {
     view_offers: Mutex<Option<BTreeMap<String, Vec<Need>>>>, // follower: their offers (`Cluster::offers`), as told with them (None: a leader that doesn't)
     last_ok: Mutex<Instant>,                 // follower: last heartbeat the leader answered
     heard: std::sync::atomic::AtomicBool,    // follower: the leader has answered us at least once
+    /// A follower's mirror tasks (`mirror`), kept so a claim that wins can stop them before its node leads (`stop_mirror`).
+    mirrored: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     cut_off: std::sync::atomic::AtomicBool,       // leader: it can't reach the bucket (`keep_alive`)
     others: std::sync::atomic::AtomicBool,        // leader cut off: another node was there meanwhile
     may_lead: bool, // false: our store is another node's (pondra://), which leads: we never claim a term (`served.rs`)
@@ -91,6 +93,22 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// Keeps the mirror tasks `mirror` started, so `stop_mirror` can stop them.
+    pub fn mirroring(&self, handles: Vec<tokio::task::JoinHandle<()>>) { self.mirrored.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(handles) }
+
+    /// Stops the mirror tasks and waits until they have ended: when it returns, nothing more goes into the replica log. Each
+    /// frame and its `hold` are synchronous, so aborting between frames tears no replica write.
+    /// (P2b-2 calls it from `follow`'s claim-won branch, before the node is told to lead.)
+    #[cfg_attr(not(test), allow(dead_code))] // (P2b-2: the claim won stops it before the handover)
+    pub async fn stop_mirror(&self) {
+        // The guard is taken and dropped in its own statement: it isn't held across the await (the future isn't `Send`).
+        let hs = std::mem::take(&mut *self.mirrored.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for h in hs {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
     /// Follow a live leader; lead if nobody leads (or the latest term is ours, and we're coming back
     /// from our own restart: `coming_back`). `may_lead` false: our store is another node's (`pondra://`),
     /// which leads its lake; we follow it, and wait for it, and never claim a term (invariant 299). `serves_store`
@@ -651,7 +669,7 @@ fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bo
     // its first answer, not 30 s later, so the restart check in `follow` can fire)
     let last_ok = Mutex::new(if may_lead { Instant::now() + STARTUP } else { Instant::now() }); // until we first hear from the leader
     let (beats, heard) = (Default::default(), Default::default());
-    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
+    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, mirrored: Default::default(), cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
 }
 
 /// A guest that writes through the bucket's inbox (`Cluster::guest`): it reads the lake as a `Reads` guest does, and says so.
@@ -763,12 +781,12 @@ fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
 /// (`replica`) of a leader that replicates commits also keeps every change on local disk and
 /// says so: that is what lets the leader acknowledge a write before the bucket has it. `down` says whether the leader's
 /// commit stream is down (`watch_leader` reads it: a read-only node then looks for a new leader).
-pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<ReplicaLog>>, down: Arc<std::sync::atomic::AtomicBool>) {
+pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<ReplicaLog>>, down: Arc<std::sync::atomic::AtomicBool>) -> Vec<tokio::task::JoinHandle<()>> {
     // Acks, coalesced: however many changes arrive meanwhile, one request says "up to here".
     let (held, mut to_ack) = tokio::sync::watch::channel((0u64, 0u64, 0u64)); // term, first, last
     let l = leader.clone();
     let node = lake.node.clone();
-    lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+    let acks = lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         while to_ack.changed().await.is_ok() {
             let (term, first, upto) = *to_ack.borrow_and_update();
             let ack = Call::post(format!("/cluster/ack?from={me}&term={term}&first={first}&upto={upto}"), bytes::Bytes::new());
@@ -816,7 +834,8 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
         down.store(true, std::sync::atomic::Ordering::Relaxed);
         gone.upgrade().iter().for_each(|lake| lake.cat.heard(None));
     };
-    lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, members::follow(Arc::downgrade(&lake), open, frame, down, true));
+    let follow = lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, members::follow(Arc::downgrade(&lake), open, frame, down, true));
+    vec![acks, follow]
 }
 
 /// Is this node coming back to its own term `t` after its own restart (an exec, Windows' new process,
@@ -838,6 +857,15 @@ fn coming_back(t: &Term, claims: Option<&crate::node_state::Claims>) -> bool {
 /// process's end, let go of it) and clear what it said. Windows may not have let the old process go
 /// yet: then wait for its lock in the background.
 fn relock(t: &Term, node: &Arc<crate::node_state::NodeState>) {
+    // A claim handed over from the old node of this process (`Claims::hand`) is still locked by its own file: a second
+    // open here would wait on that flock for good. So it only says what the term's file says, and keeps its lock.
+    {
+        let claims = node.claims.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, f)) = claims.get(&t.n) {
+            say(f, "");
+            return;
+        }
+    }
     let Some(path) = lock_path(t) else { return };
     let Ok(f) = open_lock(&path) else { return };
     let n = t.n;
@@ -931,5 +959,42 @@ mod tests {
             assert!(hung.elapsed() < Duration::from_secs(15), "a hung leader is passed in about HEARD, not THERE");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
+
+    /// A claim the old node handed over (`Claims::hand`) is still held by this process: `relock` keeps it, clears what the
+    /// term's file says, and opens no second file on it (a second flock would wait on the first for good).
+    #[test]
+    fn relock_keeps_a_handed_over_claim() {
+        let Some(dir) = super::lock_dir() else { return }; // (no folder for lock files here: nothing to relock)
+        let id = "0123456789abcdef0123456789abcdef";
+        let path = dir.join(format!("{id}.lock"));
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        f.try_lock().unwrap();
+        let node = crate::node_state::NodeState::unhosted();
+        node.claims.0.lock().unwrap().insert(1, (path.clone(), f));
+        super::say(&node.claims.0.lock().unwrap()[&1].1, "restarting 1");
+        let t = super::Term { n: 1, addr: String::new(), lock: id.into(), bell: false };
+        super::relock(&t, &node);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "what the term's file says is cleared");
+        assert!(node.claims.0.lock().unwrap().contains_key(&1), "the claim is still held");
+        node.claims.clear();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `stop_mirror` ends the mirror tasks it was given and waits for them: a task that held a clone of `x` lets it go.
+    #[tokio::test]
+    async fn stop_mirror_ends_the_mirror_tasks() {
+        use std::sync::Arc;
+        let node = crate::node_state::NodeState::unhosted();
+        let c = super::made("10.0.0.2:8080", super::Term { n: 9_102, addr: String::new(), lock: String::new(), bell: false }, false, false, false, (false, false), node);
+        let x = Arc::new(());
+        let held = x.clone();
+        let h = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await
+        });
+        c.mirroring(vec![h]);
+        c.stop_mirror().await;
+        assert_eq!(Arc::strong_count(&x), 1, "the task ended, and let its clone go");
     }
 }

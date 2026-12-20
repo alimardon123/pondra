@@ -3171,6 +3171,10 @@ impl Lake {
     /// line when it is a cache, and stopped when the lake goes. Refused when no extension of this build registered `P`.
     pub fn state<P: crate::lake_state::LakeState>(&self) -> Result<Arc<P>> { self.states.get(self.ledger()) }
 
+    /// Takes over `P` from `from`, the lake this one replaces in this process (`States::adopt`): the same state, charged to this
+    /// lake's line. Only for a state whose `stop` does nothing. Returns whether `from` held one.
+    pub fn adopt<P: crate::lake_state::LakeState>(&self, from: &Lake) -> bool { self.states.adopt::<P>(&from.states, self.ledger()) }
+
     /// This lake's caches, each by the name `/metrics` gives it, in the order they give memory back when the node needs it
     /// (`ledger::Charged`; each is charged to the lake's line as it opens). The hot columns go first, decoded again from
     /// the files when they are read; then the row groups for lookups and the tables' tails, read again from the files and

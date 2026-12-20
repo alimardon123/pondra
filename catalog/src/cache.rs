@@ -44,6 +44,11 @@ pub(crate) fn default_tier_cap(space: Option<(u64, u64)>, hosted: bool, dir_set:
     Some(space.map_or(20 << 30, |(free, _)| (free / 4).min(20 << 30)))
 }
 
+/// How long a fetch's temporary file must be untouched before an open of the tier deletes it. A node beside may still be
+/// writing its own (a handover, `node/run.rs`): deleting one then would make its rename after the fetch fail. A crashed
+/// fetch's file lives until an open this long after.
+const STALE_TMP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// The local SSD tier: whole lake objects under `dir`, at their lake paths, least recently used
 /// evicted past its limit (`resize`).
 pub struct Disk {
@@ -69,7 +74,12 @@ impl Disk {
                 let (path, meta) = (e.path(), e.metadata()?);
                 match meta.is_dir() {
                     true => todo.push(path),
-                    false if path.extension().is_some_and(|x| x == "tmp") => drop(std::fs::remove_file(path)),
+                    // A temporary file is never indexed: only a stale one goes, and a fresh one is skipped, not indexed.
+                    false if path.extension().is_some_and(|x| x == "tmp") => {
+                        if meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a >= STALE_TMP) {
+                            drop(std::fs::remove_file(path));
+                        }
+                    }
                     false => found.push((meta.modified()?, path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"), meta.len())),
                 }
             }
@@ -930,5 +940,23 @@ mod tests {
         assert!(own.get("data/t/z.parquet").is_none() && base_tier.get("data/t/z.parquet").is_none(), "a lake with no tier keeps none");
         std::fs::remove_dir_all(&own_dir).unwrap();
         std::fs::remove_dir_all(&base_dir).unwrap();
+    }
+
+    /// A fetch's temporary file is never indexed: a fresh one, which a node beside may still be writing, is kept; a stale one,
+    /// left by a crashed fetch 11 minutes back, is deleted as the tier opens.
+    #[test]
+    fn a_fetch_s_temporary_file_is_kept_until_it_is_stale() {
+        let dir = std::env::temp_dir().join(format!("pondra-tmp-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fresh, stale) = (dir.join("x.tmp"), dir.join("y.tmp"));
+        std::fs::write(&fresh, [0; 1]).unwrap();
+        std::fs::write(&stale, [0; 1]).unwrap();
+        std::fs::File::options().write(true).open(&stale).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(11 * 60)).unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let disk = Disk::open(dir.clone(), Some(10), store, crate::node_state::NodeState::unhosted()).unwrap();
+        assert!(fresh.exists(), "a fresh one is kept");
+        assert!(disk.get("x.tmp").is_none(), "and it is never indexed");
+        assert!(!stale.exists(), "a stale one is deleted");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -6,8 +6,9 @@
 //! The rules, so a lake's state stays listed and never becomes a bag of anything:
 //! 1. Each state is a registry entry (`Registered`): its name and what it holds. One nobody registered is refused, so the
 //!    section lists every lake's state in one place.
-//! 2. A state is made once a lake, the first time it is asked for, and never shared with another lake. It never holds
-//!    who is asking: that goes with the session.
+//! 2. A state is made once a lake, the first time it is asked for, and never shared with another lake, except one adopted
+//!    by the lake that takes over from it in this process (`adopt`), whose `stop` does nothing. It never holds who is
+//!    asking: that goes with the session.
 //! 3. When the lake goes, its states stop (`LakeState::stop`), the last made first.
 //! 4. A state that is a cache is charged to the lake's line as it is made, and gives memory back when the line needs it
 //!    (`LakeState::cache`). A cache every query reads (the lookups' row groups, the tables' tails) is made as its lake
@@ -236,6 +237,28 @@ impl States {
         }
     }
 
+    /// Adopts the `P` that `from` holds, for this lake: this `States` keeps the same `Arc`, and the same cache entry, in
+    /// its own slot for `P` if it has one, and charges it to `line` as `get_any` does. The lake that takes over from
+    /// `from` in this process needs it: a request-scoped state of the old lake's answers for the new one too. Only for a
+    /// state whose `stop` does nothing: each `States`' `Drop` stops what it holds, so the first lake to go would stop it
+    /// for both. The old line keeps its weak charge until the old lake goes, so the cache is counted twice meanwhile:
+    /// that is fine, for a moment. Returns whether `from` held a `P`.
+    pub fn adopt<P: LakeState>(&self, from: &States, line: Option<&Arc<Ledger>>) -> bool {
+        // The guard of `from` is gone at the end of this statement, before `self` is locked.
+        let found = from.0.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|m| m.id == TypeId::of::<P>()).map(|m| (m.state.clone(), m.cache.clone()));
+        let Some((state, cache)) = found else { return false };
+        if let (Some(line), Some(cache)) = (line, &cache) {
+            line.charge(P::NAME, Arc::downgrade(cache)); // (weak: it goes with its lake, as `get_any` charges it)
+        }
+        let made = Made { id: TypeId::of::<P>(), name: P::NAME, state, cache };
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match all.iter().position(|m| m.id == made.id) {
+            Some(i) => all[i] = made,
+            None => all.push(made),
+        }
+        true
+    }
+
     /// Does any of the states keep what files hold (`LakeState::keeps_files`)?
     pub fn keep_files(&self) -> bool {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|m| m.state.keeps_files_kept())
@@ -434,5 +457,24 @@ mod tests {
         k.add::<Held>();
         k.add::<Held>();
         assert!(k.check(&Registry::default()).unwrap_err().contains("one type"));
+    }
+
+    /// A state the lake before this one holds is adopted: this lake gets the same `Arc` and the same cache entry, charged to
+    /// its own line, and the old lake going leaves it. `Opened` stops nothing, so the first lake to go stops nothing for both.
+    /// Adopting from a lake with no such state returns false.
+    #[test]
+    fn a_state_is_adopted_from_the_lake_before() {
+        let r = Registry::build(&[&BuiltIn { name: "test", requires: &[], register: |r| r.section_mut::<Registered>().add::<Opened>() }]);
+        let (line1, line2) = (Ledger::new(1 << 20, 1 << 20), Ledger::new(1 << 20, 1 << 20));
+        let (old, new) = (States::default(), States::default());
+        assert!(!new.adopt::<Opened>(&old, Some(&line2)), "nothing to adopt yet");
+        let made = old.get_in::<Opened>(&r, Some(&line1)).unwrap();
+        *made.0.lock().unwrap() = 4096;
+        assert!(new.adopt::<Opened>(&old, Some(&line2)), "adopted");
+        let got = new.get_in::<Opened>(&r, Some(&line2)).unwrap();
+        assert!(Arc::ptr_eq(&made, &got), "the same state, not a new one");
+        assert_eq!(line2.held(), 4096, "charged to the new lake's line");
+        drop(old);
+        assert_eq!(*got.0.lock().unwrap(), 4096, "the old lake going leaves it");
     }
 }

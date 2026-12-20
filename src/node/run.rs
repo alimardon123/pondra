@@ -35,12 +35,35 @@ pub struct Options {
     /// The ports its host bound once, for every start of the node (`Ports`): None where no host binds them (a database
     /// of a folder, a member, a guest, a test), and each start binds its own as it did before.
     pub(crate) ports: Option<Arc<Ports>>,
+    /// For one start only: its host sets it on the clone it starts, never on the options it keeps (a later restart in
+    /// place would hand over again: a stale claim, a stale log, a halted lake). None for every other start.
+    pub(crate) handover: Option<Arc<Handover>>,
+}
+
+/// What a node that leads beside its old node is handed by it (ADR-077 part 2): the term's lock (`Claims::hand`), the
+/// replica log (one folder per lake and address, which two openers would each prune), and the old lake, whose
+/// request-scoped states it adopts (`Lake::adopt`).
+#[cfg_attr(not(test), allow(dead_code))] // (P2b-2's handover makes it)
+pub(crate) struct Handover {
+    pub(crate) term: u64,
+    pub(crate) claims: Arc<crate::node_state::Claims>, // the old node's: its entry `term` is handed (`Claims::hand`)
+    pub(crate) replica: Option<Arc<replica::ReplicaLog>>,
+    pub(crate) from: std::sync::Weak<store::Lake>,
 }
 
 /// The ports a kept node's host binds once, for every start of the node (ADR-077): a restart in place serves the same
 /// sockets, so a connection that comes between two starts waits in the backlog instead of being refused.
 #[derive(Default)]
-pub(crate) struct Ports { http: Option<std::net::TcpListener>, pg: Option<std::net::TcpListener>, kafka: Option<std::net::TcpListener>, flight: Option<std::net::TcpListener> }
+pub(crate) struct Ports {
+    http: Option<std::net::TcpListener>,
+    pg: Option<std::net::TcpListener>,
+    kafka: Option<std::net::TcpListener>,
+    flight: Option<std::net::TcpListener>,
+    /// The Postgres cancel registry every start's Postgres door shares. Postgres sends a cancel on a new connection to the
+    /// same port, and the node that takes it after a handover must find a session still running on the old one. Pids and
+    /// keys are random, so two doors share one registry.
+    pg_cancels: pg::Cancels,
+}
 
 impl Ports {
     /// Binds the ports `o` gives and makes `o.ports` hold them (`pondra serve`, a library). A port given as 0
@@ -66,7 +89,7 @@ impl Ports {
     /// Postgres on 5432, psql would otherwise talk to that one.
     fn doors(pg: &Option<String>, kafka: &Option<String>, flight: &Option<String>) -> anyhow::Result<Ports> {
         let bind = |flag: &str, a: &Option<String>| a.as_deref().map(|a| listening(a).map_err(|e| anyhow::anyhow!("--{flag} {a}: {e}"))).transpose();
-        Ok(Ports { http: None, pg: bind("pg", pg)?, kafka: bind("kafka", kafka)?, flight: bind("flight", flight)? })
+        Ok(Ports { http: None, pg: bind("pg", pg)?, kafka: bind("kafka", kafka)?, flight: bind("flight", flight)?, pg_cancels: pg::cancels() })
     }
 }
 
@@ -99,7 +122,7 @@ impl Options {
     /// library opens (ADR-061 §2).
     pub fn local(dir: &str, listen: &str) -> Options {
         Options { dir: dir.into(), listen: listen.into(), advertise: None, start: Start::default(),
-                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach: vec![], attach_found: None, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None }
+                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach: vec![], attach_found: None, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None, handover: None }
     }
 
     /// The sim's member `name` of the lake at `dir` (`sim::Cluster`): a node that lives, and what the sim gives it (`given`).
@@ -119,7 +142,7 @@ impl Options {
         let guest = if crate::memory_lake::in_memory(dir) { Guest::Writes } else { guest };
         let auth = auth::Auth::from_env().owned_by(Some(uuid::Uuid::new_v4().simple().to_string()));
         Options { dir: dir.into(), listen: String::new(), advertise: None, start: Start { tier_secs: 0.0, auth: Arc::new(auth), ..Start::default() },
-                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach, attach_found: None, guest: Some(guest), settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None }
+                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach, attach_found: None, guest: Some(guest), settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None, handover: None }
     }
 
     /// Database `dir` of a folder of lakes (`pondra serve <folder>`, `dbserver.rs`): a node that lives in its server's
@@ -133,7 +156,7 @@ impl Options {
     pub(crate) fn database(dir: &str, advertise: String, folder: &str, start: Start, server: &str, host: crate::node::Host, kafka: Option<String>) -> Options {
         let settings = crate::settings::Values::now().with("PONDRA_SERVER_URL", format!("http://{server}")).without("PONDRA_IDLE_EXIT_SECS");
         Options { dir: dir.into(), listen: String::new(), advertise: Some(advertise), start, pg: None, kafka: None, kafka_advertise: kafka, flight: None,
-                  attach: vec![], attach_found: Some(folder.into()), guest: None, settings, move_failed: None, host: Some(host), given: Default::default(), ports: None }
+                  attach: vec![], attach_found: Some(folder.into()), guest: None, settings, move_failed: None, host: Some(host), given: Default::default(), ports: None, handover: None }
     }
 }
 
@@ -295,7 +318,7 @@ impl Node {
 
     /// `start`'s body, as its box polls it.
     async fn start_body(o: Options, held: Arc<Held>) -> anyhow::Result<Node> {
-        let Options { dir, listen, advertise, start, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest, settings, move_failed, host, given, ports } = o;
+        let Options { dir, listen, advertise, start, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest, settings, move_failed, host, given, ports, handover } = o;
         // (a guest answers one program's statements and ends: none of the loops and doors a node that lives keeps, so
         // every `lives` below keeps them for a node that lives only)
         let lives = guest.is_none();
@@ -307,6 +330,9 @@ impl Node {
         // (what this node does when it must stop or start again, and what its stop waits for: its lakes and its member hold it)
         let routed = host.as_ref().is_some_and(crate::node::Host::keeps_beside); // (its host reaches it in this process: no door of its own, `Options::database`)
         let here = crate::node::native_with(!lives, settings, host, &given);
+        if let Some(h) = &handover {
+            h.claims.hand(h.term, &here.claims); // (the term's lock moves here, still held: the old node lets go of nothing)
+        }
         if let Some(started) = &given.started {
             started(&here); // (the sim keeps it, to end its tasks when it kills the member)
         }
@@ -411,6 +437,14 @@ impl Node {
             lake => lake?,
         };
         let _ = held.lake.set(lake.clone()); // (a stop from here on makes the lake durable first: `Held::stop`)
+        // Adopted right here, before anything serves and before `start_app` makes and charges `Pages`: adopting later would
+        // replace a state already charged. Peers take the pieces of the old node's spread parts through this node's router,
+        // and a client pages an answer the old node made, so both states must be this lake's from the start. Both keep the
+        // default `stop`, which does nothing, so the old lake going doesn't stop them for this one (`States::adopt`).
+        if let Some(from) = handover.as_ref().and_then(|h| h.from.upgrade()) {
+            lake.adopt::<crate::spmd::Shuffles>(&from);
+            lake.adopt::<crate::pages::Pages>(&from);
+        }
         if lives && cluster.after_a_node() {
             crate::readings::unheard(&lake); // (the term before's members may still read files it would let go of)
         }
@@ -435,7 +469,7 @@ impl Node {
         }
         // The lakes attached in SQL (`ATTACH … AS …`), and later ATTACHes and DETACHes.
         tr("lakes attached");
-        let replica = if !lives || reader || crate::memory_lake::in_memory(&dir) { None } else { Some(replica::ReplicaLog::open(replica::dir(&dir, &addr)?)?) }; // (a lake in memory has no followers to hold changes for; a guest is on no network)
+        let replica = if !lives || reader || crate::memory_lake::in_memory(&dir) { None } else if let Some(r) = handover.as_ref().and_then(|h| h.replica.clone()) { Some(r) } else { Some(replica::ReplicaLog::open(replica::dir(&dir, &addr)?)?) }; // (a lake in memory has no followers to hold changes for; a guest is on no network; a handed-over log is the old node's, open already)
         let app = node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start).await?;
         tr("the app");
         if leader && !lives {
@@ -449,8 +483,8 @@ impl Node {
             None => Arc::new(Ports::doors(&pg, &kafka, &flight)?),
         };
         if let Some(l) = taken(&ports.pg)? {
-            let a = app.clone();
-            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { pg::serve(a, l, crate::tls::pg(), crate::tls::listening()).await.map_err(|e| eprintln!("postgres protocol: {e:#}")) });
+            let (a, cancels) = (app.clone(), ports.pg_cancels.clone()); // (the registry every start's door shares: `Ports::pg_cancels`)
+            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { pg::serve(a, l, crate::tls::pg(), crate::tls::listening(), cancels).await.map_err(|e| eprintln!("postgres protocol: {e:#}")) });
         }
         if let (Some(kafka_addr), Some(l)) = (kafka, taken(&ports.kafka)?) {
             let advertise = kafka::advertised(&kafka_addr, &addr, kafka_advertise.clone())?; // (the address clients are told: `--kafka-advertise`, else the host of `--addr` with this port; a database's node has no `kafka`)
@@ -481,7 +515,7 @@ impl Node {
                 }
             }
             if streamed {
-                cluster::mirror(lake.clone(), cluster.leader.addr.clone(), addr.clone(), replica, down.clone());
+                cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader.addr.clone(), addr.clone(), replica, down.clone()));
                 if !lives {
                     // (a guest synced the lakes attached in SQL once, in `start_app`, from a view that skips the WAL, and
                     // syncs no more: an ATTACH its leader made in the last few seconds wasn't there yet, and `pondra sql`
@@ -506,7 +540,7 @@ impl Node {
             }),
             false => None,
         };
-        let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening()))); // (its host hands it the connections: `Node::pg`)
+        let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening(), pg::cancels()))); // (its host hands it the connections: `Node::pg`)
         let flight_door = routed.then(|| flight::door(app.clone())); // (and the Flight calls naming it: `Node::flight`)
         // (likewise its Kafka door, when its server serves Kafka: `Options::database`; a Kafka door's address is the server's)
         let kafka_door = match (routed, &kafka_advertise) {
@@ -742,4 +776,31 @@ pub(crate) async fn lead_once(dir: &str, values: &crate::settings::Values, reach
     let out = child.wait_with_output().await?;
     anyhow::ensure!(out.status.success(), "couldn't lead the lake at {dir}: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgwire::messages::startup::SecretKey;
+
+    /// Two Postgres doors made with one registry share it: a cancel that comes to the second finds the connection the first
+    /// registered. After a handover the old node's session is still running, and the new node must find it. A door made with
+    /// a registry of its own doesn't.
+    #[tokio::test]
+    async fn doors_sharing_a_registry_find_each_others_connections() {
+        let url = format!("memory://pg-cancels-{}", uuid::Uuid::new_v4().simple());
+        let node = crate::node::native(true); // (a guest's: `node::start_app` starts no loops)
+        let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+        let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+        let app = crate::node::start_app(lake, alone, None, &crate::node::Start::default()).await.unwrap();
+        let shared = pg::cancels();
+        let a = pg::Door::new(app.clone(), None, crate::tls::listening(), shared.clone());
+        let b = pg::Door::new(app.clone(), None, crate::tls::listening(), shared.clone());
+        assert!(Arc::ptr_eq(&a.cancels, &b.cancels), "one registry");
+        let _held = a.cancels.register(7, SecretKey::I32(42));
+        assert!(b.cancels.cancel(7, &SecretKey::I32(42)).await, "the second door finds the first's connection");
+        let apart = pg::Door::new(app.clone(), None, crate::tls::listening(), pg::cancels());
+        assert!(!apart.cancels.cancel(7, &SecretKey::I32(42)).await, "a registry of its own finds nothing");
+        marks.abort();
+    }
 }
