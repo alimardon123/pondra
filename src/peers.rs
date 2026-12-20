@@ -190,13 +190,18 @@ async fn said(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum
 /// sequencer sees it, so its follower knows it was never taken and asks again once it follows the leader there is
 /// (`log::led`): a leader killed and started again may come back a follower of the term another took, while followers of
 /// its old term still send it their flushes until their next beat.
-async fn commit(State(app): State<App>, body: Bytes) -> Result<Json<crate::log::Outcome>, Response> {
+async fn commit(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, body: Bytes) -> Result<Json<crate::log::Outcome>, Response> {
     let Some(seq) = app.seq.as_ref() else {
         return Err(error_response(Some(StatusCode::MISDIRECTED_REQUEST), &anyhow::anyhow!("not the leader")));
     };
     async {
-        let flush = decode_flush(body)?;
+        let mut flush = decode_flush(body)?;
         crate::auth::flush_from_writer(&flush)?; // (a write token's: rows, and no more)
+        if let Some(by) = writers_own(&who) {
+            for s in flush.parts.iter_mut().filter_map(|p| p.src.as_mut()) {
+                s.by = Some(by.clone()); // (a writer's rows are its own, whoever its flush says made them)
+            }
+        }
         anyhow::Ok(Json(seq.submit(flush).await?))
     }
     .await
@@ -458,25 +463,34 @@ async fn replica(State(app): State<App>, Query(p): Query<AckParams>) -> Result<V
     Ok(app.replica.as_ref().ok_or(StatusCode::NOT_FOUND)?.serve(p.term, p.after))
 }
 
+/// Who a writer's rows are by, whatever its request says (W1): its own sign-in's, below an admin's (a write token's, which
+/// reaches `/cluster/files` and `/cluster/commit`); None for the nodes, whose requests say whose rows they carry.
+fn writers_own(who: &Option<axum::Extension<crate::auth::Principal>>) -> Option<crate::log::By> {
+    who.as_ref().filter(|w| w.role < crate::auth::Role::Admin).map(|w| w.author())
+}
+
 /// Record an INSERT's files (from another node, or a `pondra sql` somewhere else).
-async fn files(State(app): State<App>, Json(f): Json<crate::write::Files>) -> Result<Json<Value>, E> {
+async fn files(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(mut f): Json<crate::write::Files>) -> Result<Json<Value>, E> {
     let meta = app.lake.cat.meta(&table_key(f.table())).await?;
     crate::auth::files_from_writer(f.table(), meta.as_ref().map(|m| m.folder(f.table())), &f.paths())?; // (a write token's: into its table's folder)
+    if let Some(by) = writers_own(&who) {
+        f.by = Some(by);
+    }
     Ok(Json(app.record_files(f).await?))
 }
 
-/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job]`.
 /// Leader: a transaction's writes from a follower, one commit (ADR-036 §5).
 async fn txn(State(app): State<App>, body: Bytes) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, crate::txn::Commit::sent(&body)?).await?))
 }
 
-async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((sql, job, sent)): Json<(String, String, crate::change::Sent)>) -> Result<Json<Value>, E> {
+/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job, sent]`, with who made its rows fourth (W1).
+async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(b): Json<crate::write::ChangeBody>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;
-    let sent = Arc::new(crate::change::unpack(&sent)?); // (what it reads that this node can't: `change::for_leader`)
-    Ok(Json(crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &sql, None, &job, &scope_of(who))).await?))
+    let sent = Arc::new(crate::change::unpack(&b.sent)?); // (what it reads that this node can't: `change::for_leader`)
+    Ok(Json(crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &b.sql, None, &b.job, &scope_of(who), b.by.as_ref())).await?))
 }
 
 /// A `CREATE`/`DROP` of a schema, view or table that a follower's SQL asked for (`ddl.rs`), and a
@@ -519,4 +533,20 @@ async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate
         out.as_object_mut().map(|o| o.remove("key"));
     }
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A writer's rows are its own, whatever its request says (W1): its sign-in's author, below an admin's; none for an admin
+    /// (the nodes, whose requests say whose rows they carry), nor for a request that isn't signed.
+    #[test]
+    fn a_writers_rows_are_its_own_and_a_nodes_are_what_they_say() {
+        let writer = crate::auth::Principal { name: "ann".into(), ..crate::auth::Principal::of(crate::auth::Role::Write) }.at("http", None);
+        let ann = crate::log::By { user: "ann".into(), door: "http".into(), statement: None };
+        assert_eq!(writers_own(&Some(axum::Extension(writer))), Some(ann));
+        assert_eq!(writers_own(&Some(axum::Extension(crate::auth::Principal::node()))), None);
+        assert_eq!(writers_own(&None), None);
+    }
 }

@@ -127,7 +127,7 @@ fn checks<F>(which: fn(&Checks) -> Option<F>) -> Result<F> {
 /// Who made rows: the principal's name, the door it came in by ("pg", "http", "flight", "kafka", …; "task", "job" or
 /// "view" for the process's own work, whose `user` is "pondra"), and the id of the statement that wrote them
 /// (`pondra.history`'s), when there was one (redesign W1). Filled once, by whoever holds the principal; the leader only
-/// copies it into the segment.
+/// copies it into the segment. "node" is the node's own work and the program's (`Principal::author`), as "task" is a task's.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct By {
     pub user: String,

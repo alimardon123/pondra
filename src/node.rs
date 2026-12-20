@@ -3318,6 +3318,76 @@ mod tests {
             .unwrap();
     }
 
+    /// The newest segment that names `t` (parts or files): later commits, of history or views, can't hide the one asked for.
+    async fn newest_naming(lake: &crate::store::Lake, t: &str) -> std::sync::Arc<crate::store::Segment> {
+        lake.segments_after(0).await.unwrap().into_iter().rev().map(|(_, s)| s)
+            .find(|s| s.parts.contains_key(t) || s.files.contains_key(t)).expect("a segment naming it")
+    }
+
+    /// The leader's commits name who made their rows (W1): a transaction's by its first write, an UPDATE's, a bulk INSERT's and
+    /// a CREATE TABLE … AS's by the caller, a follower's change by the author it names, and the node's own work as "pondra".
+    #[test]
+    fn the_leaders_commits_name_who_made_their_rows() {
+        // (a debug build's write path and this test's frames pass a test thread's 8 MiB: `monitors_steps`)
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(author_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn author_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let ann = crate::auth::Principal { name: "ann".into(), ..crate::auth::Principal::node() }.at("pg", None);
+            let ann_by = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };
+            Box::pin(in_session(&app, "s", "CREATE TABLE t (x BIGINT)")).await.unwrap();
+            Box::pin(in_session_as(&app, "a", &ann, "BEGIN")).await.unwrap();
+            Box::pin(in_session_as(&app, "a", &ann, "INSERT INTO t VALUES (1)")).await.unwrap();
+            Box::pin(in_session_as(&app, "a", &ann, "COMMIT")).await.unwrap();
+            assert_eq!(newest_naming(&lake, "t").await.author("t", 0), Some(&ann_by), "a transaction's COMMIT names her");
+            Box::pin(in_session_as(&app, "s", &ann, "UPDATE t SET x = 2")).await.unwrap();
+            assert_eq!(newest_naming(&lake, "t").await.author("t", 0), Some(&ann_by), "an UPDATE the leader carries out names her");
+            let change = bytes::Bytes::from_static(br#"["UPDATE t SET x = 3", "j-w1", [], {"user": "bob", "door": "http"}]"#);
+            let req = crate::write::Request::from_inbox("change", change).unwrap();
+            crate::write::handle(&lake, app.seq.as_ref().expect("leads"), &app.lock, req).await.unwrap();
+            let bob = crate::log::By { user: "bob".into(), door: "http".into(), statement: None };
+            assert_eq!(newest_naming(&lake, "t").await.author("t", 0), Some(&bob), "a follower's change names the author it sent");
+            crate::writer::insert_rows(&app, "t", "j-w1f".into(), "SELECT CAST(4 AS BIGINT) AS x".into(), &ann).await.unwrap();
+            assert_eq!(newest_naming(&lake, "t").await.filed_by("t"), Some(&ann_by), "a bulk INSERT's files name her");
+            Box::pin(in_session_as(&app, "s", &ann, "CREATE TABLE c AS SELECT CAST(5 AS BIGINT) AS x")).await.unwrap();
+            assert_eq!(newest_naming(&lake, "c").await.filed_by("c"), Some(&ann_by), "a CREATE TABLE … AS names her too");
+            Box::pin(in_session(&app, "s", "BEGIN")).await.unwrap();
+            Box::pin(in_session(&app, "s", "INSERT INTO t VALUES (6)")).await.unwrap();
+            Box::pin(in_session(&app, "s", "COMMIT")).await.unwrap();
+            let node = crate::log::By { user: "pondra".into(), door: "node".into(), statement: None };
+            assert_eq!(newest_naming(&lake, "t").await.author("t", 0), Some(&node), "the node's own work is pondra's");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// A follower names its rows' author only once the lake is at `format::AUTHORS`, which every node's leader reads (W1):
+    /// before, a leader from before refuses the request whole (`write::to_leader`).
+    #[tokio::test]
+    async fn a_follower_names_the_author_only_once_the_lake_is_at_authors() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let by = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };
+            assert!(crate::write::to_leader(&lake, Some(by.clone())).await.is_none(), "a lake before AUTHORS names nobody");
+            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
+            assert_eq!(crate::write::to_leader(&lake, Some(by.clone())).await, Some(by), "at AUTHORS it does");
+            assert!(crate::write::to_leader(&lake, None).await.is_none());
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     async fn object_id_start_steps() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
@@ -12493,10 +12563,15 @@ mod tests {
     }
 
     async fn in_session(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<()> {
+        in_session_as(app, session, &crate::auth::Principal::node(), sql).await
+    }
+
+    /// `in_session`, as `by` (its rows name `by` as their author, W1).
+    async fn in_session_as(app: &crate::app::App, session: &str, by: &crate::auth::Principal, sql: &str) -> anyhow::Result<()> {
         if let Some(at) = crate::temp::sessions(&app.lake) {
             at.with(session, false, |_| Ok(()))?; // (held as a session, as a door holds one)
         }
-        let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+        let who = crate::routines::Who::signed(by.clone(), by.role, false);
         let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
         let run = crate::statement::run_rows(app, req, crate::statement::How::NONE, who);
         crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map(|_| ()).map_err(|e| e.context(sql.to_string()))

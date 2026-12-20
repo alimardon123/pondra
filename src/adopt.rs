@@ -348,6 +348,8 @@ pub struct FileCommit {
     pub columns: Vec<(String, String)>,
     /// …and the rows its snapshot added (`Pointer::rows`), which its job's load record keeps in place of its files' (it has none).
     pub rows: Option<u64>,
+    /// Who made its files' rows (W1): its `Filing::by`, and its job mark's `Src::by`.
+    pub by: Option<crate::log::By>,
 }
 
 impl FileCommit {
@@ -445,7 +447,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
                     }
                 }
             }
-            let src = Src { producer: c.producer(), seq: 1, prev: None, door: false, for_table: None, by: None }; // (the job, once)
+            let src = Src { producer: c.producer(), seq: 1, prev: None, door: false, for_table: None, by: c.by.clone() }; // (the job, once)
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
             marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone(), followed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
@@ -453,7 +455,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
                 Some(load) => crate::copy::entries(lake, &load, &c.job, c.rows.unwrap_or_else(|| c.added.iter().map(|f| f.rows).sum())).await?,
                 None => (vec![], vec![]),
             };
-            filings.push(Filing { table: c.table.clone(), meta, added: files, removed: gone, deleted: hit, also: record, gone: lost, by: None });
+            filings.push(Filing { table: c.table.clone(), meta, added: files, removed: gone, deleted: hit, also: record, gone: lost, by: c.by.clone() });
         }
         let hold = crate::views::holding(lake, seq, &marks).await?; // (before it is packed: `change::queue_defining`)
         let mut flush = crate::log::pack_with(lake, &marks, followed, followed_by).await?;

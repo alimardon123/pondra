@@ -701,18 +701,19 @@ fn first_of_each(rows: &RecordBatch, on: &[String]) -> Result<RecordBatch> {
 
 /// Leader: carry out an UPDATE or DELETE of an append table, or a MERGE into any table (`sql`),
 /// under the lake's lock. A retried `job` changes nothing twice. `parsed`: `sql`'s own parse, when the node that parsed it
-/// hands it on (`write::run_listed`, a MERGE's: its `sql` is that parse's print); None parses `sql`.
-pub async fn run(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
-    crate::views::LOCKED.scope(true, run_locked(lake, seq, sql, parsed, job, scope)).await // (its views' reworks: `views::derive`)
+/// hands it on (`write::run_listed`, a MERGE's: its `sql` is that parse's print); None parses `sql`. `by`: who made the rows
+/// (W1, `log::By`), put on each of their parts; None where no request says (a leader's own work, or a node's from before).
+pub async fn run(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
+    crate::views::LOCKED.scope(true, run_locked(lake, seq, sql, parsed, job, scope, by)).await // (its views' reworks: `views::derive`)
 }
 
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, parsed: Option<crate::write::Stmt>, job: &'a str, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Value>> {
-    Box::pin(run_locked_body(lake, seq, sql, parsed, job, scope))
+fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, parsed: Option<crate::write::Stmt>, job: &'a str, scope: &'a crate::rights::Scope, by: Option<&'a crate::log::By>) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(run_locked_body(lake, seq, sql, parsed, job, scope, by))
 }
 
 /// `run_locked`'s body, as its box polls it.
-async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope) -> Result<Value> {
+async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
     // (`write::parse` reads the text alone, no lake: a parse made before the lock is the one made under it)
     let stmt = match parsed {
         Some(stmt) => stmt,
@@ -818,7 +819,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
             crate::constraints::distinct_keys(&stored, &table, &new)?;
         }
     }
-    commit(lake, seq, &table, &stored, (old, new), job, plain, insert, (found, made_for)).await
+    commit(lake, seq, &table, &stored, (old, new), job, plain, insert, (found, made_for), by).await
 }
 
 /// A plain INSERT's rows into `table` (one with an enforced UNIQUE: `constraints.rs`), as of `upto`, shaped once
@@ -1434,15 +1435,15 @@ async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[Stri
 /// `found`: what the change's checks that keep or leave out a row found (`decided`, `inserted`), committed with its rows, and
 /// the rules its new rows were checked for (`appends`' `made_for`).
 #[allow(clippy::too_many_arguments)]
-async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, shaped: bool, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>)) -> Result<Value> {
+async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, shaped: bool, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
     // A retried job's change is in already: say so before the key check, which would find the
     // change's own rows and refuse a retried plain INSERT (23505) where the job is a duplicate.
     if !shaped && !job.is_empty() && lake.cat.get::<u64>(&producer_key(&format!("sql:{job}"))).await?.unwrap_or(0) > 0 {
         return Ok(j!({"duplicate": true}));
     }
     let producer = format!("sql:{job}");
-    let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, shaped, made_for).await?;
-    carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?)?;
+    let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, shaped, made_for, by).await?;
+    carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?, by)?;
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
@@ -1490,7 +1491,7 @@ async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// among them again. `made_for`: the rules a writer shaped the new rows for (`Writer::shape`, a transaction's statements):
 /// they aren't checked again while `meta`'s rules are those, as the log's queue doesn't (`Writer::queue`).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool, made_for: Option<&Arc<crate::rules::Table>>) -> Result<(Vec<Append>, (usize, usize, usize))> {
+pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool, made_for: Option<&Arc<crate::rules::Table>>, by: Option<&crate::log::By>) -> Result<(Vec<Append>, (usize, usize, usize))> {
     crate::history::resolved(table, &meta.object_id.0); // (the table it writes, as its statement's history keeps it: `write_ids`)
     let rows = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let (replaced, added) = (rows(&old), rows(&new));
@@ -1526,7 +1527,7 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
         crate::constraints::check(lake, table, meta, old.as_ref(), new.as_ref(), plain, shaped).await?; // (under the lake's lock: no other write of the table between)
     }
     let inserted = new.as_ref().and_then(|n| Some(n.column_by_name(ROW_ID)?.null_count())).unwrap_or(0); // (new rows: no id yet)
-    let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false, for_table: None, by: None };
+    let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false, for_table: None, by: by.cloned() };
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
     let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], followed: None };
     let mut pending = vec![];
@@ -1574,14 +1575,14 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
 /// A change's appends (`pending`, as `appends` made them) with the rows its checks' findings make (`also`: `views::table_checked`),
 /// on its table's append, which commits them once (`Append::also`): an empty one under the change's producer (`producer`, seq
 /// 1) when every row was left out.
-pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, producer: &str, also: Vec<(String, RecordBatch)>) -> Result<()> {
+pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, producer: &str, also: Vec<(String, RecordBatch)>, by: Option<&crate::log::By>) -> Result<()> {
     if also.is_empty() {
         return Ok(());
     }
     match pending.iter_mut().find(|a| a.table == table) {
         Some(a) => a.also.extend(also),
         None => {
-            let src = Src { producer: producer.to_string(), seq: 1, prev: None, door: false, for_table: None, by: None };
+            let src = Src { producer: producer.to_string(), seq: 1, prev: None, door: false, for_table: None, by: by.cloned() };
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
             pending.push(Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also, followed: None });
         }

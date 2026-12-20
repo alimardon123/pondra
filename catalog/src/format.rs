@@ -84,7 +84,9 @@ use std::time::Duration;
 /// writes the entry again, so the next write would mint another and split its history and lineage (`OBJECT_IDS`).
 /// 33: a materialized view that keeps a distinct count's sketch (S2-3: `hll_accumulate`, merged by `hll_combine`), which a node
 /// from before can't plan, and refuses at each change (`SKETCHES`).
-pub const FORMAT: u32 = 33;
+/// 34: who made each commit's rows, on what a follower sends its leader (`txn::Commit::by`, a change's fourth part, W1), which a leader
+/// from before refuses whole (`AUTHORS`).
+pub const FORMAT: u32 = 34;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -246,6 +248,12 @@ pub const OBJECT_IDS: u32 = 32;
 /// it (`views::made_body`, `reached`); below it the view is made as before, its query run again. (Main's FORMAT + 1 when it
 /// rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
 pub const SKETCHES: u32 = 33;
+
+/// The format whose followers name who made a commit's rows on the requests they send their leader (`log::By`, W1): a leader
+/// from before refuses such a transaction's commit or change whole, so a follower sends one only once the lake is here
+/// (`write::to_leader`). A lake moves to it by itself once every node knows it (`by_itself`), and a new lake starts there.
+/// (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
+pub const AUTHORS: u32 = 34;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -543,11 +551,13 @@ pub fn raise(lake: Arc<Lake>, members: Arc<dyn Members>) {
 /// before the lists).
 fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
 
-/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `OBJECT_IDS` once every node
-/// knows it, `TOLD` once they know that, `STAMPS` once they know that, else `BOUNDS` at most. The formats between move only by
-/// `require`, when something needs one, unless `STAMPS`, `TOLD` or `OBJECT_IDS` takes the lake past them: then every node knows them too.
+/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `AUTHORS` once every node
+/// knows it, `OBJECT_IDS` once they know that, `TOLD` once they know that, `STAMPS` once they know that, else `BOUNDS` at most. The
+/// formats between move only by `require`, when something needs one, unless `STAMPS`, `TOLD`, `OBJECT_IDS` or `AUTHORS` takes the
+/// lake past them (`AUTHORS` takes it past `SKETCHES` too): then every node knows them too.
 fn by_itself(ready: u32) -> u32 {
     match ready {
+        r if r >= AUTHORS => AUTHORS,
         r if r >= OBJECT_IDS => OBJECT_IDS,
         r if r >= TOLD => TOLD,
         r if r >= STAMPS => STAMPS,
@@ -618,6 +628,13 @@ mod tests {
         for bucket in ["s3://bucket/lake", "gs://b/l", "az://c/l", "abfss://c@a.dfs.core.windows.net/l"] {
             assert!(!moves_alone(bucket, true) && !moves_alone(bucket, false), "{bucket}");
         }
+    }
+
+    /// A lake moves by itself to `AUTHORS` once every node knows it, `OBJECT_IDS` once they know only that much, and a new lake
+    /// starts where its commits name their rows' makers (`by_itself`).
+    #[test]
+    fn a_lake_moves_to_authors_once_every_node_knows_it() {
+        assert_eq!((by_itself(OBJECT_IDS), by_itself(SKETCHES), by_itself(AUTHORS), by_itself(AUTHORS + 1)), (OBJECT_IDS, OBJECT_IDS, AUTHORS, AUTHORS));
     }
 
 }
