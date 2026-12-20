@@ -186,7 +186,7 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
             Some(bound) => Some(bound),
             None => match routines::bind_given(&req.sql, &req.params) {
                 Ok(bound) => Some(bound),
-                Err(e) if crate::codes::of(&e) == "0A000" => return Err(e),
+                Err(e) if routines::refused(&e) => return Err(e),
                 Err(_) => None,
             },
         };
