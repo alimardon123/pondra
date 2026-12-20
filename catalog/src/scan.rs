@@ -339,8 +339,18 @@ fn name_mapping(json: &str) -> std::collections::HashMap<String, i64> {
     }).collect()
 }
 
-/// A file's object path in its store (as the log names it: escapes kept).
+/// A file's URL in one spelling: `file:/abs/path`, one slash (as Iceberg Java and Hadoop name a local file), as the
+/// `file:///abs/path` it is (as `url_of` and `ListingTableUrl::parse` read it); any other as it is.
+pub fn one_spelling(path: &str) -> std::borrow::Cow<'_, str> {
+    match path.strip_prefix("file:/").filter(|rest| !rest.starts_with('/')) {
+        Some(rest) => format!("file:///{rest}").into(),
+        None => path.into(),
+    }
+}
+
+/// A file's object path in its store (as the log names it: escapes kept), whichever way its URL is spelled (`one_spelling`).
 pub(crate) fn key_of(path: &str, root: &url::Url) -> Result<String> {
+    let path = &*one_spelling(path);
     match path.contains("://") {
         true => Ok(path[root[..url::Position::BeforePath].len()..].trim_start_matches('/').to_string()),
         false => Ok(file_url(path).and_then(|u| datafusion::object_store::path::Path::from_url_path(u.path()).ok()).map_or_else(|| path.trim_start_matches('/').to_string(), |p| p.to_string())), // (this machine's: the whole path, `C:/…` on Windows)
@@ -889,6 +899,17 @@ mod tests {
             assert_eq!(all, kept, "{k} ranges: every row not deleted, once");
         }
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// `file:/abs/path` (one slash: Iceberg Java's and Hadoop's local files) is the object `file:///abs/path` names, in the
+    /// store `url_of` gives it: as the manifest list, its data and delete files read where they are.
+    #[test]
+    fn a_file_url_with_one_slash_is_the_same_object() -> Result<()> {
+        for path in ["file:/tmp/t/data/a.parquet", "file:///tmp/t/data/a.parquet"] {
+            let url = url_of(path)?;
+            assert_eq!((&url[..url::Position::BeforePath], key_of(path, &url)?.as_str()), ("file://", "tmp/t/data/a.parquet"), "{path}");
+        }
         Ok(())
     }
 }

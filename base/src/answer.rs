@@ -1261,7 +1261,21 @@ pub fn fixed_name(t: &DataType, fixed: bool) -> String {
             DataType::FixedSizeList(Arc::new(Field::new_list_field(stored(f.data_type()), true)), n).to_string()
         }
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => format!("{}[]", fixed_name(f.data_type(), fixed)),
-        t => t.to_string(),
+        t => unmarked(&t).to_string(),
+    }
+}
+
+/// `t` without its nested fields' metadata (Parquet's field ids: an Iceberg struct's, map's), which a type's text can't
+/// say: Arrow's parser reads none back (`dtype`), and a table whose column's type it named was unreadable, every column of it.
+fn unmarked(t: &DataType) -> DataType {
+    let field = |f: &Arc<Field>| Arc::new(Field::new(f.name(), unmarked(f.data_type()), f.is_nullable()));
+    match t {
+        DataType::Struct(fs) => DataType::Struct(fs.iter().map(field).collect()),
+        DataType::List(f) => DataType::List(field(f)),
+        DataType::LargeList(f) => DataType::LargeList(field(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(field(f), *n),
+        DataType::Map(f, sorted) => DataType::Map(field(f), *sorted),
+        t => t.clone(),
     }
 }
 
@@ -1842,5 +1856,19 @@ mod tests {
         assert_eq!(Status { said: said(4), rows: Some(10), ..Default::default() }.written(), Some(4), "a write's count first");
         assert_eq!(Status { said: Some(j!({"job": "x"})), ..Default::default() }.written(), None, "said, but no rows");
         assert_eq!(Status::default().written(), None, "a query, a CALL");
+    }
+
+    /// A nested field's metadata (an Iceberg struct's and map's field ids, as Parquet carries them) is left out of a type's
+    /// text, which `dtype` reads back: the type it names, its fields' names, types and NULLs as they were.
+    #[test]
+    fn a_type_name_reads_back_without_its_fields_ids() {
+        let id = |f: Field, n: &str| f.with_metadata([("PARQUET:field_id".to_string(), n.to_string())].into());
+        let point = DataType::Struct(Fields::from(vec![id(Field::new("lat", DataType::Float64, false), "5"), id(Field::new("lon", DataType::Float64, false), "6")]));
+        let entries = Field::new("key_value", DataType::Struct(Fields::from(vec![id(Field::new("key", DataType::Utf8, false), "8"), id(Field::new("value", DataType::Int32, true), "9")])), false);
+        for t in [point, DataType::Map(Arc::new(entries), false)] {
+            let back = dtype(&type_name(&t)).unwrap();
+            assert_eq!(back, unmarked(&t), "{t}");
+            assert!(!type_name(&t).contains("metadata"), "{}", type_name(&t));
+        }
     }
 }

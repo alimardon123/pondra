@@ -284,10 +284,14 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
     let schema = current_schema(meta).with_context(|| format!("{at}: no current schema"))?;
     let columns = fields(&schema).with_context(|| at.to_string())?;
     let ids: HashMap<i64, (String, DataType)> = columns.iter().map(|(n, id, t)| (*id, (n.clone(), t.clone()))).collect();
-    // A table moved since it was written names its files where they were (DuckDB's option).
-    let location = meta["location"].as_str().unwrap_or_default().trim_end_matches('/').to_string();
+    // A table moved since it was written names its files where they were (DuckDB's option), however its writer spells a
+    // local file's URL: Iceberg Java's location is `file:///…`, its files `file:/…` (`scan::one_spelling`).
+    let location = crate::scan::one_spelling(meta["location"].as_str().unwrap_or_default()).trim_end_matches('/').to_string();
     let moved = options.get("allow_moved_paths").is_some_and(|v| v == "true");
-    let place = |p: &str| if moved && !location.is_empty() && p.starts_with(&location) { format!("{url}{}", &p[location.len()..]) } else { p.to_string() };
+    let place = |p: &str| match crate::scan::one_spelling(p) {
+        at if moved && !location.is_empty() && at.starts_with(&location) => format!("{url}{}", &at[location.len()..]),
+        _ => p.to_string(),
+    };
     let mut out = TableMeta::with_columns(columns.iter().map(|(n, _, t)| (n.clone(), crate::answer::type_name(t))).collect());
     out.outside = Some(crate::scan::Table { field_ids: columns.iter().map(|(n, id, _)| (n.clone(), *id)).collect(), name_mapping: meta["properties"]["schema.name-mapping.default"].as_str().map(str::to_string) });
     let Some(snapshot) = snapshot(meta, options)? else { return Ok(out) }; // (no snapshot yet: no rows)
@@ -749,7 +753,7 @@ fn fields(schema: &Value) -> Result<Vec<(String, i64, DataType)>> {
 }
 
 /// An Iceberg type as Arrow's (nested fields carry their ids as Parquet does).
-fn arrow_type(t: &Value) -> Result<DataType> {
+pub(crate) fn arrow_type(t: &Value) -> Result<DataType> {
     let field = |name: &str, id: &Value, t: &Value, required: bool| -> Result<Arc<Field>> {
         let f = Field::new(name, arrow_type(t)?, !required);
         Ok(Arc::new(match id.as_i64() {

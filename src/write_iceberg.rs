@@ -938,4 +938,122 @@ mod tests {
         assert_eq!(candidate(&json!({"manifest_length": 100, "partitions": float, "partition_spec_id": 1}), 8_388_608, &orders), None, "a float field with a bound");
         assert_eq!(candidate(&json!({"manifest_length": 8, "partitions": nulls, "partition_spec_id": 0}), 8, &orders), None, "too big");
     }
+
+    /// A transform case's source values (Iceberg's language-neutral JSON: a long as text, bytes as hex, a time as ISO text)
+    /// as an array of the type Pondra reads `source` as (`read_iceberg::arrow_type`; `unknown` as Arrow's Null).
+    fn case_values(source: &str, values: &[Value]) -> Option<(DataType, ArrayRef)> {
+        use datafusion::arrow::array::{BinaryArray, FixedSizeBinaryArray, StringArray};
+        let dt = match source {
+            "unknown" => DataType::Null,
+            t => crate::read_iceberg::arrow_type(&json!(t)).ok()?,
+        };
+        let hex = |v: &Value| v.as_str().map(|s| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>());
+        let a: ArrayRef = match &dt {
+            DataType::Null => datafusion::arrow::array::new_null_array(&dt, values.len()),
+            DataType::Binary => Arc::new(BinaryArray::from_iter(values.iter().map(hex))),
+            DataType::FixedSizeBinary(16) => Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.iter().map(|v| v.as_str().map(|u| *uuid::Uuid::parse_str(u).unwrap().as_bytes())), 16).unwrap()),
+            DataType::FixedSizeBinary(n) => Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.iter().map(hex), *n).unwrap()),
+            _ => {
+                let texts = StringArray::from_iter(values.iter().map(|v| match v { Value::Null => None, Value::String(s) => Some(s.clone()), v => Some(v.to_string()) }));
+                datafusion::arrow::compute::cast(&texts, &dt).unwrap()
+            }
+        };
+        Some((dt, a))
+    }
+
+    /// A case's expected value as `transform` gives one (JSON numbers): a date as its day from 1970, a timestamp as its
+    /// microseconds, a long from its text.
+    fn case_value(v: &Value, result: &str) -> Value {
+        use datafusion::arrow::array::{AsArray, StringArray};
+        use datafusion::arrow::datatypes::{Date32Type, TimestampMicrosecondType};
+        let Some(s) = v.as_str() else { return v.clone() };
+        let one = |t: DataType| datafusion::arrow::compute::cast(&StringArray::from(vec![s]), &t).unwrap();
+        match result {
+            "date" => json!(one(DataType::Date32).as_primitive::<Date32Type>().value(0)),
+            "timestamp" => json!(one(DataType::Timestamp(TimeUnit::Microsecond, None)).as_primitive::<TimestampMicrosecondType>().value(0)),
+            "timestamptz" => json!(one(DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))).as_primitive::<TimestampMicrosecondType>().value(0)),
+            "long" => json!(s.parse::<i64>().unwrap()),
+            _ => v.clone(),
+        }
+    }
+
+    /// The result types a partition field's Avro type (`avro_type`) holds: an int is Iceberg's int and its date.
+    fn held(avro: &Value) -> &'static [&'static str] {
+        match (avro.as_str(), avro["logicalType"].as_str()) {
+            (Some("int"), _) => &["int", "date"],
+            (Some("long"), _) => &["long"],
+            (Some("string"), _) => &["string"],
+            (Some("boolean"), _) => &["boolean"],
+            (_, Some("timestamp-micros")) => &["timestamptz"],
+            (_, Some("local-timestamp-micros")) => &["timestamp"],
+            _ => &[],
+        }
+    }
+
+    /// apache/iceberg-verification's 75 partition transform cases (`tests/fixtures/iceberg-verification/`, pinned at its
+    /// commit 1ef6b84), each case's values through the transform a write into an Iceberg table gives its files' partition
+    /// values by (`transform`, its Avro type `avro_type`), and the bucket and truncate cases through a table's own PARTITION
+    /// BY (`partition::split`: a published table's metadata carries its parts), so the two agree. Each value equals the case's,
+    /// in a type the case allows, or the case's source type is refused by name ("aren't written yet", PARTITION BY's words);
+    /// none is wrong. The counts pin which are read: one more read is a count to raise here.
+    #[tokio::test]
+    async fn the_iceberg_partition_transform_cases_give_their_values() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/iceberg-verification/table-spec/partition-transforms");
+        let (mut written, mut own, mut wrong) = ([0, 0], [0, 0], vec![]); // ([right, refused by name], …)
+        for dir in ["bucket", "day", "hour", "identity", "month", "truncate", "void", "year"] {
+            let cases: Value = serde_json::from_slice(&std::fs::read(format!("{root}/{dir}/cases.json")).unwrap()).unwrap();
+            for c in cases["cases"].as_array().unwrap() {
+                let (id, t, source) = (c["id"].as_str().unwrap(), c["input"]["transform"].as_str().unwrap(), c["input"]["source_type"].as_str().unwrap());
+                let allowed: Vec<&str> = c["decoded"]["result_types"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
+                let want = c["decoded"]["values"].as_array().unwrap();
+                let Some((dt, a)) = case_values(source, c["input"]["values"].as_array().unwrap()) else {
+                    written[1] += 1; // (geometry, geography: no type Pondra reads them as, `arrow_type` refuses them by name)
+                    continue;
+                };
+                // (a write into an Iceberg table: its field's Avro type, then each value's)
+                match avro_type(t, &dt).and_then(|avro| Ok((avro, transform(&a, t)?))) {
+                    Err(e) if ["aren't written yet", " partition of a "].iter().any(|w| e.to_string().contains(w)) => written[1] += 1, // (its type named)
+                    Err(e) => wrong.push(format!("{dir}/{id}: {e}")),
+                    Ok((avro, got)) => {
+                        let result = allowed.iter().find(|r| held(&avro).contains(r));
+                        match result {
+                            None => wrong.push(format!("{dir}/{id} result_type: {avro} for {allowed:?}")),
+                            Some(r) => match want.iter().map(|v| case_value(v, r)).collect::<Vec<_>>() {
+                                w if w == got => written[0] += 1,
+                                w => wrong.push(format!("{dir}/{id} values: {got:?}, the case's {w:?}")),
+                            },
+                        }
+                    }
+                }
+                // (a table's own PARTITION BY: its part's text, a value at a time)
+                let own_text = match t.split_once('[') {
+                    Some(("bucket", n)) => format!("bucket({}, c)", n.trim_end_matches(']')),
+                    Some(("truncate", w)) => format!("truncate({}, c)", w.trim_end_matches(']')),
+                    _ => continue,
+                };
+                let columns = [("c".to_string(), crate::answer::type_name(&dt))];
+                if let Err(e) = crate::partition::Spec::parse(&own_text).and_then(|s| s.check(&columns)) {
+                    assert!(e.to_string().contains("PARTITION BY:"), "{dir}/{id}: {e}");
+                    own[1] += 1;
+                    continue;
+                }
+                let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![Field::new("c", dt.clone(), true)]));
+                let mut parts = vec![];
+                for i in 0..a.len() {
+                    let one = RecordBatch::try_new(schema.clone(), vec![a.slice(i, 1)]).unwrap();
+                    let split = crate::partition::split(&own_text, vec![one]).await.unwrap();
+                    parts.push(split[0].0.clone());
+                }
+                let texts: Vec<String> = want.iter().map(|v| match v { Value::Null => "null".into(), Value::String(s) => s.clone(), v => v.to_string() }).collect();
+                match parts == texts {
+                    true => own[0] += 1,
+                    false => wrong.push(format!("{dir}/{id} PARTITION BY {own_text}: {parts:?}, the case's {texts:?}")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // (a write into an Iceberg table refuses a nanosecond time, a decimal, a float, bytes and a time of day; PARTITION BY's
+        // bucket refuses a uuid and a fixed, its truncate bytes)
+        assert_eq!((written, own), ([34, 41], [17, 3]), "75 cases, right and refused by name: as a write into an Iceberg table, and the bucket and truncate cases as PARTITION BY");
+    }
 }
