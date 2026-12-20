@@ -967,7 +967,6 @@ impl Sequencer {
 }
 
 /// What the log keeps for a lake between its commits (`Lake::log`).
-#[derive(Default)]
 pub struct Kept {
     /// Producers whose progress left the catalog (a view dropped: `emit:`, `join:`, `fill:`): the lake's sequencer forgets
     /// what it remembered of them, so a view made again under the name starts over (`forget_producers`).
@@ -983,13 +982,23 @@ pub struct Kept {
     /// mode's own, `Ack`): its leader's commits say it (`acked_on`), a follower's beats (`Ack::copies_with` the lake's live
     /// nodes, `Cluster::follow`). What its flushes pack for (`inline_bytes`), and what `SHOW ack` and `/stats` say.
     copies: Arc<std::sync::atomic::AtomicUsize>,
+    /// Its node's acks, as the node was given them (`Ack::given`).
+    ack: crate::replica::Ack,
 }
 
 impl Kept {
+    /// What a lake whose node acks as `ack` keeps: nothing yet.
+    pub fn of(ack: crate::replica::Ack) -> Kept {
+        Kept { forgotten: Default::default(), renamed: Default::default(), untaken: Default::default(), copies: Default::default(), ack }
+    }
+
+    /// Its node's acks (`--ack`, `PONDRA_REPLICAS`).
+    pub fn ack(&self) -> crate::replica::Ack { self.ack }
+
     /// The copies of a write its ack waits for now (1: the bucket's alone).
     pub fn copies(&self) -> usize {
         match self.copies.load(Ordering::Relaxed) {
-            0 => crate::replica::Ack::given().copies_with(1),
+            0 => self.ack.copies_with(1),
             n => n,
         }
     }
@@ -1000,8 +1009,8 @@ impl Kept {
 
 /// Follower: what its beats tell it of the lake's live nodes sets the copies its leader's acks wait for (`Cluster::follow`).
 pub fn heard(kept: &Kept) -> Box<dyn Fn(usize) + Send + Sync> {
-    let copies = kept.copies.clone();
-    Box::new(move |nodes| copies.store(crate::replica::Ack::given().copies_with(nodes), Ordering::Relaxed))
+    let (copies, ack) = (kept.copies.clone(), kept.ack);
+    Box::new(move |nodes| copies.store(ack.copies_with(nodes), Ordering::Relaxed))
 }
 
 pub fn forget_producers(lake: &Lake, names: impl IntoIterator<Item = String>) { lake.log.forgotten.lock().unwrap().extend(names); }

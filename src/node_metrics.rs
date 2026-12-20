@@ -128,7 +128,7 @@ const fn of_process(m: Metric) -> Metric { Metric { process: true, ..m } }
 static CORE: &[Metric] = &[
     gauge("visible_segment", 1, "newest log segment readable here", |l| one(l.visible() as f64)),
     gauge("ack_copies", 1, "the copies of a write its acknowledgement waits for now, the leader's among them: 1 is the bucket's alone (`--ack durable`, or `auto` in a lake of fewer than 3 nodes), 2 or more that many nodes, the bucket a moment later (`replicated`); its label is the node's `--ack`", |l| {
-        by("ack", [(crate::replica::Ack::given().word(), l.log.copies() as f64)])
+        by("ack", [(l.log.ack().word(), l.log.copies() as f64)])
     }),
     counter("rows_in_total", 1, "rows taken into the log here", |l| one(get(&l.node.metrics.rows_in))),
     counter("queries_total", 1, "SQL queries run here", |l| one(get(&l.node.metrics.queries))),
