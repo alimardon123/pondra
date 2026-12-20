@@ -29,11 +29,22 @@ measure a leader at its own paces, as a run without `--monitors` does. The bar: 
 is daily). (The catalog records read in a run's window are not given: right after a grow the leader's other rounds still
 read the grow's leftovers in that window, until they are let go after the grace, see `leader_idle_later_*`.)
 
+With `--links` (step 9's gate: "a declared link's check costs no scan of the referenced table per commit (a key lookup
+on its index), measured at 100,000 tables; ... a whole-table rule costs no scan per commit"), three more tables are made
+at the start: `linked` (k BIGINT REFERENCES kv (k) NOT ENFORCED, the default warn), `unlinked` (k BIGINT, nothing
+declared) and `ruled` (k BIGINT with a whole-table rule, EXPECT (sum(k) >= 0), and kv's 100,000 keys as its rows). Each
+step times one-row INSERTs (`commit_insert_linked` and `commit_insert_unlinked`: a key kv holds, so the warn counts
+nothing; `commit_insert_orphan`: a key it doesn't hold, which the warn counts; `commit_insert_ruled`), with the object
+store's reads beside the records (`object_reads`: a scan reads the table's files, a key lookup or a running total reads
+none or a few). After the last step kv and ruled grow to `--parent` rows (one million by default) and the four are timed
+again (`links_after_parent_grew`). The bar: the linked and ruled rows read and take the same at every step and after
+the tables grew, a few records and requests above the unlinked row.
+
 A CREATE TABLE reads its own records since piece 10c, so the four steps take about half an hour on 4 cores
 (`logs/catalog-scale/`: each run's numbers, and docs/roadmap.md's row "Many tables in one lake").
 
   catalog_scale.py [--bin target/release/pondra] [--lake DIR | s3://bucket/prefix] [--steps 1000,10000,50000,100000]
-                   [--workers 8] [--out results.json] [--monitors]
+                   [--workers 8] [--out results.json] [--monitors] [--links [--parent 1000000]]
 
 For a bucket, the node takes AWS_ENDPOINT, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGION from the
 environment (MinIO: AWS_ALLOW_HTTP=true)."""
@@ -49,6 +60,8 @@ ap.add_argument("--workers", type=int, default=8, help="requests making tables a
 ap.add_argument("--port", type=int, default=9740)
 ap.add_argument("--lookups", type=int, default=2000)
 ap.add_argument("--out", default="")
+ap.add_argument("--links", action="store_true", help="also measure a declared link's check and a whole-table rule at each step (commit_insert_linked, _unlinked, _orphan, _ruled, links_after_parent_grew)")
+ap.add_argument("--parent", type=int, default=1_000_000, help="with --links: the rows kv and ruled grow to after the last step")
 ap.add_argument("--monitors", action="store_true", help="also measure the monitors' sweep at each step (monitors_full, monitors_after_commits, monitors_idle)")
 A = ap.parse_args()
 STEPS = [int(s) for s in A.steps.split(",")]
@@ -121,6 +134,12 @@ def records(port):
     return float(got.get("read", 0)), float(got.get("write", 0))
 
 
+def object_reads(port):
+    m = call(port, "GET", "/metrics").decode()
+    got = re.search(r'pondra_object_requests_total\{op="read"\} (\S+)', m)
+    return float(got.group(1)) if got else 0.0
+
+
 def scrape(port):
     """What one read of /metrics reads itself (its per-table rows scan every table's record), with what the node
     read idle meanwhile: the least of five back-to-back reads. The rows below subtract it."""
@@ -146,23 +165,41 @@ def quiet(port, base, secs=0.3, most=20):
         r0, w0 = r1, w1
 
 
-def per_commit(port, statement, base):
+def per_commit(port, statement, base, objects=False):
     """The records one commit reads and writes: the least of five, each in a quiet moment, less what reading /metrics
-    read (`scrape`)."""
+    read (`scrape`). With `objects`, also the object store's reads in that try (/metrics itself reads none)."""
     tries = []
     for i in range(5):
         quiet(port, base)
+        o0 = object_reads(port) if objects else 0.0
         r0, w0 = records(port)
         t0 = time.perf_counter()
         sql(port, statement(i))
         took = time.perf_counter() - t0
         r1, w1 = records(port)
-        tries.append((r1 - r0 - base[0], w1 - w0 - base[1], took))
+        o1 = object_reads(port) if objects else 0.0
+        tries.append((r1 - r0 - base[0], w1 - w0 - base[1], took, o1 - o0))
         time.sleep(0.2)
     # (the try with the fewest records: the least a background pass added. A commit also carries the sequencer's
     # expiry of producers' marks that fell due, up to 10,000 a commit (`log.rs` `settle`): after a grow, each try has some)
     best = min(tries, key=lambda t: (t[0] + t[1], t[2]))
-    return {"reads": max(0, int(best[0])), "writes": max(0, int(best[1])), "p50_ms": round(statistics.median(t[2] for t in tries) * 1000, 2)}
+    row = {"reads": max(0, int(best[0])), "writes": max(0, int(best[1])), "p50_ms": round(statistics.median(t[2] for t in tries) * 1000, 2)}
+    if objects:
+        row["object_reads"] = int(min(t[3] for t in tries))
+    return row
+
+
+def links(port, base, parent_rows):
+    """A one-row INSERT into a table with a declared link to kv, into one with none, one whose key kv doesn't hold
+    (counted by the link's default warn), and one into a table with a whole-table rule: `per_commit` each, with the
+    object store's reads."""
+    held = lambda i: (i * 7919) % parent_rows + 1
+    return {
+        "commit_insert_linked": per_commit(port, lambda i: f"INSERT INTO linked VALUES ({held(i)})", base, objects=True),
+        "commit_insert_unlinked": per_commit(port, lambda i: f"INSERT INTO unlinked VALUES ({held(i)})", base, objects=True),
+        "commit_insert_orphan": per_commit(port, lambda i: f"INSERT INTO linked VALUES ({-1 - i})", base, objects=True),
+        "commit_insert_ruled": per_commit(port, lambda i: f"INSERT INTO ruled VALUES ({held(i)})", base, objects=True),
+    }
 
 
 def idle_rate(port, base, secs=5):
@@ -254,6 +291,11 @@ try:
     leader, _ = start(A.port)
     sql(A.port, "CREATE TABLE kv (k BIGINT PRIMARY KEY, v VARCHAR)")
     sql(A.port, "INSERT INTO kv SELECT value, 'value ' || value FROM generate_series(1, 100000)")
+    if A.links:
+        sql(A.port, "CREATE TABLE linked (k BIGINT REFERENCES kv (k) NOT ENFORCED)")
+        sql(A.port, "CREATE TABLE unlinked (k BIGINT)")
+        sql(A.port, "CREATE TABLE ruled (k BIGINT, CONSTRAINT nonneg EXPECT (sum(k) >= 0))")
+        sql(A.port, "INSERT INTO ruled SELECT k FROM kv")
     sql(A.port, "CHECKPOINT")
     have = 0
     for n in STEPS:
@@ -267,6 +309,8 @@ try:
         row["commit_insert"] = per_commit(A.port, lambda i: f"INSERT INTO t{(i * 7919) % n:06d} VALUES (-1)", base)
         row["select"] = per_commit(A.port, lambda i: f"SELECT count(*) FROM t{(i * 104729) % n:06d}", base)  # (a statement's reads: the tables it names)
         row["commit_create"] = per_commit(A.port, lambda i: f"CREATE TABLE probe_{n}_{i} (x BIGINT)", base)
+        if A.links:
+            row.update(links(A.port, base, 100_000))
         row["leader_rss_mb"] = rss_settled(leader.pid)
         row["leader_lookup"] = lookups(A.port)
         follower, row["follower_start_s"] = start(A.port + 1, reader=True)
@@ -290,6 +334,18 @@ try:
         row["leader_restarted_rss_mb"] = rss_settled(leader.pid)
         out["steps"].append(row)
         print(json.dumps(row), flush=True)
+    if A.links:
+        # (the parent and the ruled table ten times bigger: a scan per commit would read ten times more, a key lookup and a
+        # running total read the same)
+        t0 = time.perf_counter()
+        sql(A.port, f"INSERT INTO kv SELECT value, 'value ' || value FROM generate_series(100001, {A.parent})")
+        sql(A.port, f"INSERT INTO ruled SELECT value FROM generate_series(100001, {A.parent})")
+        sql(A.port, "CHECKPOINT")
+        grew = {"parent_rows": A.parent, "parent_grew_s": round(time.perf_counter() - t0, 1)}
+        base = scrape(A.port)
+        grew.update(links(A.port, base, A.parent))
+        out["links_after_parent_grew"] = grew
+        print(json.dumps(grew), flush=True)
 finally:
     for p in NODES:
         stop(p)
