@@ -147,7 +147,7 @@ pub async fn define_for_load(app: &App, table: &str, schema: &datafusion::arrow:
 /// A table's name as a row door is sent it (`/append`'s, a DoPut's, COPY FROM STDIN's), placed by its caller's search
 /// path as SQL's names are (`path::table`): an agent's `t` is its branch's. What the door opens its writer on.
 #[cfg(feature = "doors")]
-pub async fn place(lake: &crate::store::Lake, name: &str) -> Result<String> { crate::path::table(lake, name).await }
+pub async fn place(lake: &crate::store::Lake, name: &str, scope: &crate::rights::Scope) -> Result<String> { crate::path::table(lake, name, scope).await }
 
 /// The first seq a door's producer sends (`/append`'s, a DoPut's): batches count from 1, as the log keeps them (0 is
 /// "nothing yet", and its batch would be taken for a retry: `log::SEQ_FROM_1`). No producer (""): any. Refused 22023.
@@ -633,14 +633,13 @@ impl Writer {
     /// inserted rows (a MERGE's, an upsert's) were checked as it proposed them (`change::proposed_rows`). A caller that
     /// sees the rows before they go (RETURNING) or checks them against others' (a key's lock) has them here.
     pub async fn shape(&self, rows: Rows) -> Result<Shaped, Refused> {
-        // (its DEFAULTs run as its caller, so an identity's or a default's `nextval` moves its sequence for whoever may move
-        // it, `seq::may_move`: a door that holds its caller in hand, not in scope, as Postgres's COPY between its messages
-        // does, has it here)
+        // (its DEFAULTs run for its scope, so an identity's or a default's `nextval` moves its sequence for whoever may move
+        // it, `seq::may_move`: the writer's, given in hand, not read off the task; a door that holds its caller in hand, as
+        // Postgres's COPY between its messages does, has it here)
         // (another database's table: its DEFAULTs' and identities' sequences are that database's, by the table's name there)
         let (lake, table) = self.placed();
-        let node = crate::defaults::Node::new(lake);
-        let shape = crate::rules::shape(&self.rules, table, rows, self.how, &node);
-        let shaped = crate::auth::WHO.scope(self.who.clone(), shape).await.map_err(Refused::Rows)?;
+        let node = crate::defaults::Node::new(lake, &self.who.scope);
+        let shaped = crate::rules::shape(&self.rules, table, rows, self.how, &node).await.map_err(Refused::Rows)?;
         let name = crate::auth::catalog_name(&self.table);
         if let Ask::Load { .. } = self.ask {
             let marked = shaped.rows().column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>()).is_some_and(|d| d.true_count() > 0);
@@ -693,8 +692,7 @@ impl Writer {
         if self.there.is_some() {
             return Err(Refused::Table(crate::codes::coded("0A000", format!("{}: another database's table takes a door's rows a batch at a time (`/append`, COPY, DoPut), or SQL's INSERT … SELECT", self.table))));
         }
-        // (its DEFAULTs' `nextval` moves sequences as its caller, as `shape`'s do)
-        let write = crate::write::write_files(&self.app.lake, ctx, &self.table, query, job, stamp);
-        crate::auth::WHO.scope(self.who.clone(), write).await.map_err(Refused::Rows)
+        // (its DEFAULTs' `nextval` moves sequences for its scope, which the session `ctx` carries, as `shape`'s do)
+        crate::write::write_files(&self.app.lake, ctx, &self.table, query, job, stamp).await.map_err(Refused::Rows)
     }
 }
