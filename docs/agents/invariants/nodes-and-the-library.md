@@ -252,3 +252,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the node in memory again, saying why in `/stats` (`move_failed`) and to `db.save`. A lake a branch is
    pinned to doesn't move. `harness.py memorylake`: "every write acknowledged is there once…", "a move
    whose second pass fails leaves the lake in memory…".
+
+497. A node that leads a term beside the node that claimed it (ADR-077 part 2) starts only after the claimer's mirror has
+ended (`Cluster::won` awaits `stop_mirror`): the replica log takes nothing more before the new node's `replica::recover`
+reads it, so a change the followers' copies acknowledged is committed exactly once. Test:
+`sim::tests::an_acked_replica_change_is_committed_once_through_a_lead_beside`.

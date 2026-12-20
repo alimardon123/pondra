@@ -204,6 +204,8 @@ pub(crate) enum Event {
     Failed(String),
     /// `Opened::close`.
     Close,
+    /// The node's member claimed term n: the host leads it beside the node (`Lifecycle::hand_over`).
+    Lead(u64),
 }
 
 /// The lifecycle of a node in this process (`lifecycle::Lifecycle`): the program's, a library's (`hosted`) or a page's.
@@ -214,6 +216,7 @@ pub struct Native {
     host: Option<Host>, // (who is told of its failures and restarts, and takes its lake's moves: `Options::host`)
     claims: Arc<crate::node_state::Claims>, // (the node's: its restart says in them that it is coming back, `restart_with`)
     node: std::sync::OnceLock<std::sync::Weak<crate::node_state::NodeState>>, // (the node it is the lifecycle of: its restart lets its requests answer first)
+    handed: AtomicBool, // (its term is led beside it now: its own trouble ends it alone, never the node its host runs now)
 }
 
 /// A node's state as the code below the hosts sees it, with this host's lifecycle: a guest's when `guest`.
@@ -223,17 +226,34 @@ pub fn native(guest: bool) -> Arc<crate::node_state::NodeState> { native_with(gu
 /// `native`, the node starting with `settings` (`Options::settings`) under `host` (`Options::host`).
 pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: Option<Host>, given: &crate::node_state::Given) -> Arc<crate::node_state::NodeState> {
     let claims = Arc::<crate::node_state::Claims>::default();
-    let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default() });
+    let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default(), handed: Default::default() });
     let node = crate::node_state::NodeState::claiming(native.clone(), settings, claims, given);
     let _ = native.node.set(Arc::downgrade(&node));
     node
 }
 
 impl crate::lifecycle::Lifecycle for Native {
-    fn stop(&self, why: String) { stop(why, self.host.as_ref()) }
+    fn stop(&self, why: String) {
+        if self.handed.load(SeqCst) {
+            eprintln!("the node that claimed, retiring beside the one that leads: {why}");
+            return;
+        }
+        stop(why, self.host.as_ref())
+    }
     fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! {
+        if self.handed.load(SeqCst) {
+            // (the task that asked ends; the host halts this node once it is idle, and nothing starts again here)
+            std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
+        }
         let node = self.node.get().and_then(std::sync::Weak::upgrade);
         restart_with(self.guest, &self.claims, why, carried, self.host.as_ref(), node.as_deref())
+    }
+    fn hand_over(&self, why: &str, term: u64) -> bool {
+        let Some(host) = self.host.as_ref().filter(|h| !self.guest && restarts_in_place(Some(h))) else { return false };
+        self.handed.store(true, SeqCst);
+        self.say(&format!("{why}: term {term} is led beside this node, in this process"));
+        host.tell(Event::Lead(term));
+        true
     }
     /// (a library's host and a `pondra sql` guest's shell show only trouble, so there it is not said)
     fn say(&self, line: &str) {
@@ -318,7 +338,7 @@ fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carr
     if !guest {
         coming_back(claims);
     }
-    if hosted() || host.is_some_and(Host::in_place) {
+    if restarts_in_place(host) {
         if let Some(h) = host {
             h.tell(Event::Restart(why.to_string())); // (in place: a library's host keeps its process, a lakes server its other databases)
         }
@@ -343,6 +363,10 @@ fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carr
         unreachable!("stop ends an unhosted process")
     }
 }
+
+/// Is the node restarted in place: this process is a library's (`hosted`), or its host keeps it so (`Host::in_place`). A
+/// library's host is `Host::new`, which is not in place itself: the process is hosted.
+fn restarts_in_place(host: Option<&Host>) -> bool { hosted() || host.is_some_and(Host::in_place) }
 
 /// Our claims' lock files say we're coming back: an exec, a new process on Windows, or a node halted in place lets go of
 /// them for a moment, and nobody here may take that for our end within 30 s of this (`terms::gone_here`).
@@ -1001,7 +1025,7 @@ mod tests {
         use crate::lifecycle::{Lifecycle, Move, NO_MOVE};
         let to = |to: &str| Move { from: "memory://a".into(), to: to.into(), copied: Default::default() };
         let (host, mut told) = super::Host::new();
-        let node = super::Native { guest: false, settings: crate::settings::Values::now(), host: Some(host), claims: Default::default(), node: Default::default() };
+        let node = super::Native { guest: false, settings: crate::settings::Values::now(), host: Some(host), claims: Default::default(), node: Default::default(), handed: Default::default() };
         assert!(node.movable());
         node.move_lake(to("/tmp/b")).unwrap();
         assert_eq!(told.moves.try_recv().map(|m| m.to).ok().as_deref(), Some("/tmp/b"));
@@ -1010,7 +1034,7 @@ mod tests {
         drop(told); // (the host is gone)
         assert!(!node.movable());
         assert_eq!(node.move_lake(to("/tmp/c")).unwrap_err().to_string(), NO_MOVE);
-        let alone = super::Native { guest: false, settings: crate::settings::Values::now(), host: None, claims: Default::default(), node: Default::default() };
+        let alone = super::Native { guest: false, settings: crate::settings::Values::now(), host: None, claims: Default::default(), node: Default::default(), handed: Default::default() };
         assert!(!alone.movable());
         assert_eq!(alone.move_lake(to("/tmp/d")).unwrap_err().to_string(), NO_MOVE);
     }

@@ -43,3 +43,29 @@ plus the new process's start, so every write waited. On Google Cloud (3 nodes, T
 - Rejected: promoting the running node to leader (every leader-only piece made switchable: the catalog's store and
   writer, the App's sequencer and log, the member's term, a new start and stop for each loop); counting the parts that
   arrive during a claimer's drain (no serving leader for up to 10 s).
+
+## Part 2, as built
+
+The order, for a member that wins a term (`Cluster::won`): the claim is won → the follow loop stops following (no new
+turn, requests turned away, the view emptied: `stop_following`) → its mirror is stopped and awaited (`stop_mirror`), so
+nothing more goes into the replica log → the host is told `Event::Lead(term)` (`Lifecycle::hand_over`) → the old node's
+door shuts and its claims say it is coming back (`Node::handing_over`) → the supervisor starts a node beside it through
+its one start path, with the handover in its options (`Options::handover`): the claim (`Claims::hand`), the replica log,
+and the lake's `Shuffles`, `Pages` and `Readings` adopted (`States::adopt`) → the new node serves, and the doors move to
+it → the old node retires (`Node::retire`): its running requests and spread parts answer, at most
+`PONDRA_FOLLOW_DRAIN_SECS`, then it halts. A handover is not a restart: it is not counted and has no pause.
+
+- A start beside that fails gives the term's lock back (the claims say it is coming back), and the start in place after
+  it takes the term back: a failure costs what a claim costs now (`PONDRA_TEST_FAIL_BESIDE` makes one for a test).
+- A host that can't hand over (a guest, a page, a program whose file changed) restarts as before: `hand_over` is false.
+- The old node's own trouble after the handover ends it alone (`Native.handed`): its stop is said and ignored, its
+  restart unwinds the task that asked, and the host halts it once it is idle.
+- `Readings` is adopted, so the new leader counts the old node's running statements: no feed over HTTP in process.
+- SSD tier: the tier is not handed. A `Disk` holds its node's state and its watch is that node's task. The new node
+  opens its own `Disk` on the same folder (P2b-1 keeps a live fetch's `.tmp`); a read of a file the other evicted falls
+  back to the store (`cache.rs`: NotFound forgets the key), so the window costs at most two caps for the retire's few
+  seconds.
+- A host that calls its node in its own process (a library, a folder's server, the sim) has no backlog: while the new
+  node starts, its requests are answered as during a start (`State::Starting`), as a restart answered them.
+- One known race, harmless: a task of the old node that read `handed` false just before the hand-over may still ask a
+  restart after it, which restarts the new leader once.
