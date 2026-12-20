@@ -9,8 +9,8 @@
 //!    on an open one answered 57P01, simple, extended or a COPY; a new Flight call answered 57P01, on an
 //!    open connection too; a new Kafka connection is closed at once, and an open one before its next request),
 //!    except the cluster's own calls, which a leader's followers and a query's other nodes still need;
-//! 3. requests in flight at every door that has them (HTTP, each Postgres statement, each Kafka produce
-//!    and offset commit until its answer is written) finish, for up to `PONDRA_DRAIN_SECS` (30). Only those that came before the signal are waited for: a leader's
+//! 3. requests in flight at every door that has them (HTTP, each Postgres statement, each Flight call until
+//!    its stream is read, each Kafka produce and offset commit until its answer is written) finish, for up to `PONDRA_DRAIN_SECS` (30). Only those that came before the signal are waited for: a leader's
 //!    followers keep sending it flushes until it steps down, and on a bucket one is always in flight,
 //!    so waiting for none held a leader the whole 30 s (and a scheduler's kill came first);
 //! 4. then the leader checkpoints its catalog. Everything acknowledged was durable already

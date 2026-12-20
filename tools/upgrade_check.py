@@ -1284,10 +1284,12 @@ def drain_check(new_bin, work, port):
             w, r = flight.do_put(fl.FlightDescriptor.for_path("copied"), pa.schema([("v", pa.int64())]), options=signed)
             w.write_table(pa.table({"v": [1]}))
             w.close()
+        url = b"type.googleapis.com/arrow.flight.protocol.sql.ActionBeginTransactionRequest"
+        begin = bytes([0x0A, len(url)]) + url + b"\x12\x00"  # (an Any: its type, and an empty ActionBeginTransactionRequest)
         calls = {
             "DoGet": flown(lambda: flight.do_get(fl.Ticket(json.dumps({"sql": "SELECT 2 AS two"})), options=signed).read_all()),
             "GetFlightInfo": flown(lambda: flight.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": "SELECT 3 AS three"})), options=signed)),
-            "DoAction": flown(lambda: list(flight.do_action(fl.Action("BeginTransaction", b""), options=signed))),
+            "DoAction": flown(lambda: list(flight.do_action(fl.Action("BeginTransaction", begin), options=signed))),
             "DoPut": flown(put),
         }
         flight.close()
