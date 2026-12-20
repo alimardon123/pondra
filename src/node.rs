@@ -237,7 +237,8 @@ impl Native {
     /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
     /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
     fn retired(&self) -> bool {
-        self.handed.load(SeqCst) || self.node.get().and_then(std::sync::Weak::upgrade).is_none_or(|n| n.tasks.ended())
+        // (a lifecycle whose node was never set is not retired: a test's Native; a node dropped or halted is)
+        self.handed.load(SeqCst) || self.node.get().is_some_and(|w| w.upgrade().is_none_or(|n| n.tasks.ended()))
     }
 }
 
