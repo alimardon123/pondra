@@ -108,7 +108,7 @@ def case(cluster, nodes, q, sql, base, one, fault, frac):
         target, by = li, (1 if li == 0 else 0)  # (a member coordinates: when the first node leads, the second)
     else:
         target = TARGET[fault]
-    rec["target"] = nodes[target]
+    rec["target"], rec["by"] = nodes[target], nodes[by]  # (by: the node that ran the query, which a leader case moves)
     before = snap(nodes)
     box = {}
 
