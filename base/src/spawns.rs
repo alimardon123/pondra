@@ -428,6 +428,10 @@ impl Tasks {
     /// node is a new list (`NodeState`), so nothing that ends here is started again on it; what must outlive the end, a
     /// catalog's close, runs untracked (`node::run::Held::stop`).
     pub fn abort_all(&self) { self.started.end() }
+
+    /// Has the node's stop ended its work (`abort_all`)? Asked of a node kept after its host started another: the sim's
+    /// tests ask whether a member's old node had halted yet.
+    pub fn ended(&self) -> bool { self.started.lists.iter().any(|l| lock(l).ended) }
 }
 
 /// The node's own work, as a [`Carry`] ([`Tasks::aside`] of a view's run): [`as_node`].

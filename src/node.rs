@@ -232,17 +232,28 @@ pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: 
     node
 }
 
+impl Native {
+    /// Is this node no longer the one its host runs? Its term is led beside it (`handed`), or it was halted (its work ended:
+    /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
+    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
+    fn retired(&self) -> bool {
+        // (a lifecycle whose node was never set is not retired: a test's Native; a node dropped or halted is)
+        self.handed.load(SeqCst) || self.node.get().is_some_and(|w| w.upgrade().is_none_or(|n| n.tasks.ended()))
+    }
+}
+
 impl crate::lifecycle::Lifecycle for Native {
     fn stop(&self, why: String) {
-        if self.handed.load(SeqCst) {
-            eprintln!("the node that claimed, retiring beside the one that leads: {why}");
+        if self.retired() {
+            eprintln!("a node its host no longer runs (it retired beside the one that leads, or was halted): {why}");
             return;
         }
         stop(why, self.host.as_ref())
     }
     fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! {
-        if self.handed.load(SeqCst) {
-            // (the task that asked ends; the host halts this node once it is idle, and nothing starts again here)
+        if self.retired() {
+            // (the task that asked ends; a retiring node is halted by its host once it is idle, a halted one already
+            // was: nothing starts again here)
             std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
         }
         let node = self.node.get().and_then(std::sync::Weak::upgrade);

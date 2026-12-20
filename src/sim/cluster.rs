@@ -341,8 +341,8 @@ impl Cluster {
     /// Member `m`'s node as it runs now, if it is up.
     pub fn node(&self, m: usize) -> Option<Arc<crate::node_state::NodeState>> { lock(&self.members[m].node).upgrade() }
 
-    /// A reading of member `m`'s lake, as a statement running there holds it from its start (`readings.rs`): its node is
-    /// busy once it has run a second (`cluster::Cluster::yields`). None while the member doesn't serve.
+    /// A reading of member `m`'s lake, as a statement running there holds it from its start (`readings.rs`): the files let
+    /// go of meanwhile stay till it ends. None while the member doesn't serve.
     pub fn reading(&self, m: usize) -> Option<crate::readings::Reading> { Some(self.lake(m)?.state::<crate::readings::Readings>().ok()?.begin()) }
 
     /// Member `m`'s lake as its node serves it now (the lake its doors hold), or None while it doesn't serve.

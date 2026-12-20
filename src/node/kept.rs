@@ -104,9 +104,9 @@ async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, m
 async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Slot, told: &mut super::Told, first: &mut Option<std::sync::mpsc::Sender<Result<(), String>>>, closing: &mut bool) -> Ended {
     let super::Told { events, moves } = told; // (its nodes': their failures, restarts and the close; their lakes' moves)
     let program = options.host.as_ref().filter(|h| h.ends()).cloned(); // (the program's host: a failure ends the program)
-    // (a final stop lets its host's ports go first, `options.ports = None`, before its slow steps: a connection is refused once
-    // the running node's accept loops end at its door's close, instead of waiting in the backlog of a node that won't start
-    // again; a restart and a move keep them for the next start)
+    // (a final stop lets its host's ports go first, `let_go`, before its slow steps: a connection is refused once the running
+    // node's accept loops end at its door's close, instead of waiting in the backlog of a node that won't start again; a
+    // restart and a move keep them for the next start)
     let quiet = program.as_ref().map_or(Duration::ZERO, Host::idle_exit); // (`--idle-exit`: zero for never)
     // (the claimer that a start beside leads, and what the next start is handed by it: `Event::Lead`)
     let mut handing: Option<(Arc<super::run::Handover>, Retiring)> = None;
@@ -205,14 +205,15 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                                 why
                             }
                             Some(Event::Failed(why)) => {
-                                options.ports = None;
+                                let_go(&mut options);
                                 set(State::Failed(why.clone())); // (said at once: the stop may wait on the bucket)
                                 drop(retiring.take());
                                 failed_stop(&held, node.stop()).await;
                                 return failed_until_closed(&set, why, events, first.take(), program.is_some()).await;
                             }
                             Some(Event::Close) | None => {
-                                (options.ports, *closing) = (None, true);
+                                let_go(&mut options);
+                                *closing = true;
                                 let t0 = crate::clock::Instant::now();
                                 {
                                     // (a second close while the requests drain hurries it: the door and the rest stop at once)
@@ -245,7 +246,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                         return failed_until_closed(&set, format!("{e:#}"), events, first.take(), true).await;
                     }
                     Ok(Err(e)) if e.downcast_ref::<crate::format::Newer>().is_some() || crate::memory_lake::torn(&e) => {
-                        options.ports = None;
+                        let_go(&mut options);
                         return failed_until_closed(&set, format!("{e:#}"), events, first.take(), program.is_some()).await; // (no try will open it: nor a place a move didn't finish)
                     }
                     Ok(Err(e)) => format!("{e:#}"), // (`Node::open` gave back what it took)
@@ -254,7 +255,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                         match p.downcast::<Restarting>() {
                             Ok(r) => r.0,
                             Err(p) => {
-                                options.ports = None;
+                                let_go(&mut options);
                                 return failed_until_closed(&set, crate::spawns::said(&*p), events, first.take(), program.is_some()).await;
                             }
                         }
@@ -274,12 +275,13 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                         why
                     }
                     Some(Event::Failed(why)) => {
-                        options.ports = None;
+                        let_go(&mut options);
                         failed_stop(&held, held.stop()).await;
                         return failed_until_closed(&set, why, events, first.take(), program.is_some()).await;
                     }
                     Some(Event::Close) | None => {
-                        (options.ports, *closing) = (None, true);
+                        let_go(&mut options);
+                        *closing = true;
                         held.stop().await; // (a leader gives back its term, so the next node leads at once)
                         set(State::Closed);
                         return Ended::Closed;
@@ -297,7 +299,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
             // (the program never gives up restarting, as exec didn't: it keeps the last pause)
             None if program.is_some() => PAUSES[PAUSES.len() - 1],
             None => {
-                options.ports = None;
+                let_go(&mut options);
                 return failed_until_closed(&set, format!("restarted {} times within a minute; the last time: {why}", PAUSES.len()), events, first.take(), false).await;
             }
         };
@@ -351,6 +353,14 @@ async fn failed_stop(held: &Held, stop: impl std::future::Future<Output = ()>) {
     if tokio::time::timeout(Duration::from_secs(30), stop).await.is_err() {
         eprintln!("the node's stop took over 30 s: it ends now");
         halt(held, None);
+    }
+}
+
+/// A final stop's or a failure's: the host's ports let go for every holder of the options (`Ports::let_go`), not only this
+/// copy: `supervised` keeps one for a restart (audit 12-20 L6).
+fn let_go(options: &mut Options) {
+    if let Some(p) = options.ports.take() {
+        p.let_go();
     }
 }
 
