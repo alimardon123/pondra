@@ -5599,7 +5599,7 @@ mod tests {
     /// (`keep_readers`, `outputs_over`): the lake's definitions, the same for every asker. A mover who may read `t` and not
     /// `s` moves `t`'s column under a materialized view of both; the move goes, the view runs its query with `t` read as it
     /// was, and the move's answer names the view and holds no row of either table. The same mover's own new view of `s` plans for them, and is
-    /// refused. At a door, a mover granted SELECT only is refused before the move starts (`rights::may_run`, which
+    /// refused. At a door, a mover granted SELECT only is refused before the move starts (`rights::may_write`, which
     /// `routines::one_of` asks, for every door): an ALTER needs an admin token or a superuser, who sees every table, so
     /// the move below, asked of `apply` itself, is the lake's part for an asker a later grant (an owner's ALTER) may make.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5619,7 +5619,7 @@ mod tests {
         let mover = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
         let at_a_door = crate::auth::Principal { name: "mover".into(), role: crate::auth::Role::Read, scope: mover.clone(), door: "test", from: None, client_name: None, operator: false, epoch: 0, until: None, reads: false, provider: None };
         let stmt = crate::write::parse("ALTER TABLE t ALTER COLUMN b FIRST").expect("an ALTER");
-        let refused = crate::auth::WHO.scope(at_a_door.clone(), async { crate::rights::may_run(crate::auth::Role::Read, &stmt) }).await.expect_err("a SELECT-only mover is refused at a door");
+        let refused = crate::rights::may_write(&at_a_door, &stmt).expect_err("a SELECT-only mover is refused at a door");
         assert!(refused.to_string().contains("it needs an admin token, or a superuser"), "{refused}");
         let out = apply(&lake, Ddl::AlterColumn { table: "t".into(), column: "b".into(), change: Change::Place(Place::First) }, &at_a_door).await?;
         assert_eq!(out, j!({"table": "t", "altered": {"column": "b", "place": "FIRST"}, "readers": ["materialized view v lists its columns in the new order, its rows kept"]}), "the move goes, names its reader, and answers no row");

@@ -1244,15 +1244,25 @@ def drain_check(new_bin, work, port):
     # new statement on any of them (ADR-077 part 2: the old node beside a claimer, whose catalog no longer moves, must
     # never answer one stale), while the statement it runs goes on to its end.
     n.q("CREATE TABLE copied (v BIGINT)")
+    def http_said(name, sql):  # (the status a statement in the HTTP session `name` gets: 200 answered, else its code: ADR-079)
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/sql", data=sql.encode(), method="POST",
+                                     headers={"Authorization": f"Bearer {TOKEN}", "x-pondra-owner": OWNER, "x-pondra-session": name})
+        try:
+            urllib.request.urlopen(req, timeout=120).read()
+            return 200
+        except urllib.error.HTTPError as e:
+            return e.code
+    http_work, http_idle = "drain-http-work", "drain-http-idle"
     try:
         import psycopg
         pg = psycopg.connect(host="127.0.0.1", port=pg_port, user="admin", password=TOKEN, dbname="pondra", autocommit=True)
         pg.execute("SELECT 1").fetchall()
         pg.execute("SELECT %s::bigint AS v", (1,), prepare=True).fetchall()  # (extended, and prepared on the node: run again below)
         # Two transactions of their own (ADR-079): one at work when the stop came, one left idle, its last statement a second
-        # or more before it.
+        # or more before it. Two more over HTTP, in sessions named by `x-pondra-session` (piece B), made the same way below.
         pg_work, pg_idle = (psycopg.connect(host="127.0.0.1", port=pg_port, user="admin", password=TOKEN, dbname="pondra", autocommit=False) for _ in range(2))
         pg_idle.execute("INSERT INTO copied VALUES (20)")
+        http_before = {"idle": [http_said(http_idle, "BEGIN"), http_said(http_idle, "INSERT INTO copied VALUES (40)")]}  # (the HTTP one left idle)
         t_idle = time.time()
     except ImportError:
         pg = None
@@ -1279,9 +1289,11 @@ def drain_check(new_bin, work, port):
     time.sleep(0.5)
     if pg:
         pg_work.execute("INSERT INTO copied VALUES (10)")  # (at work when the stop comes: its last statement is under a second old)
+        http_before["work"] = [http_said(http_work, "BEGIN"), http_said(http_work, "INSERT INTO copied VALUES (30)")]  # (the HTTP one at work)
     n.p.send_signal(signal.SIGTERM)
     time.sleep(0.2)
     work_said, idle_said, tw = [], None, None
+    http_work_said, http_idle_said, thh = [], None, None
     if pg:
         def at_work(query=th):  # (its statements taken while the query still runs, then its COMMIT: the stop waits for it)
             work_said.append(pg_said(lambda: pg_work.execute("INSERT INTO copied VALUES (11)")))
@@ -1292,7 +1304,17 @@ def drain_check(new_bin, work, port):
             work_said.append(pg_said(lambda: pg_work.commit()))
         tw = threading.Thread(target=at_work)
         tw.start()
+        def at_work_http(query=th):  # (the HTTP session's, in a thread of its own: as the Postgres one's, its COMMIT after its last statement)
+            http_work_said.append(http_said(http_work, "INSERT INTO copied VALUES (31)"))
+            while query.is_alive():
+                http_work_said.append(http_said(http_work, "SELECT 1"))
+                time.sleep(0.3)
+            time.sleep(0.3)
+            http_work_said.append(http_said(http_work, "COMMIT"))
+        thh = threading.Thread(target=at_work_http)
+        thh.start()
         idle_said = pg_said(lambda: pg_idle.execute("INSERT INTO copied VALUES (21)"))  # (left idle: refused, and rolled back)
+        http_idle_said = http_said(http_idle, "INSERT INTO copied VALUES (41)")  # (the HTTP one left idle: 503, rolled back)
     ready, health, new = n.plain("GET", "/ready"), n.plain("GET", "/healthz"), n.plain("POST", "/sql", "SELECT 1")
     kept.request("POST", "/sql", body="SELECT 2 AS two", headers={"authorization": f"Bearer {TOKEN}"})
     kept_then = kept.getresponse()
@@ -1347,11 +1369,16 @@ def drain_check(new_bin, work, port):
     th.join()
     if tw:
         tw.join()
+        thh.join()
         for c in (pg_work, pg_idle):
             c.close()
+        http_work_all = http_before["work"] + http_work_said
         checks["…a transaction at work when it was told to stop ends (its statements answered, its COMMIT committed); one left idle is answered 57P01 and rolled back"] = (
             len(work_said) > 2 and all(v == "answered" for v in work_said) and idle_said == "57P01")
         info["a transaction at work, told to stop"] = {"its statements and COMMIT": work_said, "one left idle": idle_said}
+        checks["…over HTTP too (x-pondra-session): a transaction at work ends (every statement 200, its COMMIT too), one left idle is answered 503 and rolled back"] = (
+            len(http_work_said) > 2 and all(v == 200 for v in http_work_all) and http_before["idle"] == [200, 200] and http_idle_said == 503)
+        info["a transaction at work over HTTP, told to stop"] = {"its statements and COMMIT": http_work_all, "one left idle": http_idle_said}
     n.p.wait(60)
     info["while stopping"] = {"/ready": ready[0], "/healthz": health[0], "a new query": [new[0], new[2][:80], {k.lower(): v for k, v in new[1].items()}.get("retry-after")]}
     checks["told to stop, a node isn't ready, and turns new requests away to be retried (503, Retry-After)"] = ready[0] == 503 and health[0] == 200 and new[0] == 503 and "retry-after" in {k.lower() for k in new[1]}
@@ -1365,7 +1392,7 @@ def drain_check(new_bin, work, port):
     if pg:
         kept_rows = n.q("SELECT v FROM copied WHERE v >= 10 ORDER BY v")
         info["rows of copied from 10 on, after the stop"] = kept_rows
-        checks["…its COMMIT's rows are in the table (10 and 11), the idle transaction's are not (20 and 21)"] = kept_rows == [{"v": 10}, {"v": 11}]
+        checks["…its COMMIT's rows are in the table (10, 11, and over HTTP 30 and 31), the idle transactions' are not (20, 21, 40 and 41)"] = kept_rows == [{"v": 10}, {"v": 11}, {"v": 30}, {"v": 31}]
     th = threading.Thread(target=ask, args=(rows * 4,))
     th.start()
     time.sleep(0.5)

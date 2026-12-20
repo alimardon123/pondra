@@ -109,7 +109,7 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, meta: &TableMeta, asked: &V
     let changes = verified(lake, name, &folder, &current, &snapshots, &schemas, unchecked.as_deref()).await?;
     // (INSERT the door asked of every commit first: `writer::may_commit`; rows taken out, or deleted, DELETE; the definition, DEFINE)
     let defines = updates.iter().any(|u| DEFINES.iter().any(|a| u["action"] == *a));
-    crate::writer::may_commit_changes(Some(who), name, crate::writer::Changes { deletes: changes, defines, ..Default::default() }).map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
+    crate::writer::may_commit_changes(who, name, crate::writer::Changes { deletes: changes, defines, ..Default::default() }).map_err(|e| refused(403, "ForbiddenException", crate::codes::said(&e)))?;
     let next = crate::read_iceberg::next_metadata(&current, &at, &updates, crate::log::now_ms() as i64).map_err(|e| bad(format!("{name}: {e}")))?;
     let written = crate::ext::in_kept_folder(folder, crate::read_iceberg::commit_file(lake, name, &at, &next, &who.scope)).await.map_err(failed)?;
     let to = written.ok_or_else(|| conflict(format!("{name}: another writer's metadata came first: {CONFLICT}")))?;

@@ -376,7 +376,7 @@ which are read most, by whom, and which nobody uses (a row of zeros).
 | `last_read` | when the last of them ran, or null |
 | `top_readers` | the users who read it most, with their statements: `ann (412), etl (31)` (five at most) |
 | `writes`, `last_write` | how many statements wrote rows into it (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `CREATE TABLE … AS`), and when the last ran |
-| `since` | when the oldest statement the counts read ran: they cover from then to now. Null when history is off (`PONDRA_HISTORY=off`), where every count is 0 |
+| `since` | when the oldest statement the history keeps (that you may see, failed ones included) ran: the counts cover from then to now. Null when history is off (`PONDRA_HISTORY=off`), where every count is 0 |
 
 The counts are of the statements `pondra.history` shows you: everyone's to a superuser, your own to anyone
 else, over the history kept (`PONDRA_HISTORY_DAYS`, 7). A statement that failed counts for nothing. So a 0 means

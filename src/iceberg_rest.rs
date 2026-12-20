@@ -448,7 +448,7 @@ async fn made(app: &crate::statement::App, who: &crate::auth::Principal, target:
     if data.is_empty() {
         return Ok(axum::Json(current));
     }
-    let taken = match prepare(lake, name, &current, &json!({"requirements": [], "updates": data})).await.map_err(door) {
+    let taken = match prepare(lake, name, &current, &json!({"requirements": [], "updates": data}), who).await.map_err(door) {
         Ok(Some(c)) => commit(app, lake, vec![c]).await,
         Ok(None) => Ok(current),
         Err(e) => Err(e),
@@ -530,14 +530,14 @@ async fn replaced(app: &crate::statement::App, who: &crate::auth::Principal, tar
     let job = format!("iceberg-replace:{name}:{}", snapshot.as_ref().map_or_else(|| uuid::Uuid::new_v4().to_string(), |s| s["snapshot-id"].to_string()));
     let (as_written, schema_id) = (aligned(&request["schema"]), snapshot.map_or(Value::Null, |s| s["schema-id"].clone()));
     let said = std::sync::Arc::new(std::sync::Mutex::new(None::<(Refusal, String)>)); // (the fill's commit's refusal, if it was refused, and its staged table)
-    let (app_, lake_, said_) = (app.clone(), lake.clone(), said.clone());
+    let (app_, lake_, said_, who_) = (app.clone(), lake.clone(), said.clone(), who.clone());
     let fill = move |staged: String| -> futures::future::BoxFuture<'static, Option<anyhow::Result<Value>>> {
         Box::pin(async move {
             if data.is_empty() {
                 return None; // (REPLACE TABLE without rows)
             }
             let current = json!({"metadata": {"current-schema-id": schema_id}}); // (the staged table's: the schema the replace made current)
-            let taken = match prepare_as(&lake_, &staged, &current, &json!({"requirements": [], "updates": data}), as_written).await.map_err(door) {
+            let taken = match prepare_as(&lake_, &staged, &current, &json!({"requirements": [], "updates": data}), as_written, &who_).await.map_err(door) {
                 Ok(Some(c)) => commit(&app_, &lake_, vec![c]).await,
                 Ok(None) => Ok(Value::Null),
                 Err(e) => Err(e),
@@ -813,7 +813,7 @@ async fn load(axum::extract::State(app): axum::extract::State<crate::statement::
     // metadata table `files` of `t`, as Spark does)
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
-    may_read(&crate::text::join(&schema, &table))?;
+    may_read(&who, &crate::text::join(&schema, &table))?;
     let history = q.get("snapshots").is_none_or(|s| s != "refs");
     let served = crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms, history).await;
     // (a table it doesn't serve from its record, refused saying why: `iceberg::unserved`)
@@ -843,7 +843,7 @@ fn signing(out: &mut Value, lake: &Lake, ns: &str, table: &str) {
 async fn sign(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
     let (_, lake, schema) = space(&app, &ns, &who.scope).await?;
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the request to sign: {e}")))?;
-    let signed = crate::iceberg_sign::sign(&lake, &crate::text::join(&schema, &table), &asked).await;
+    let signed = crate::iceberg_sign::sign(&lake, &crate::text::join(&schema, &table), &asked, &who).await;
     Ok(axum::Json(signed.map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Other))?))
 }
 
@@ -853,15 +853,15 @@ async fn exists(axum::extract::State(app): axum::extract::State<crate::statement
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
     let name = crate::text::join(&schema, &table);
-    may_read(&name)?;
+    may_read(&who, &name)?;
     let served = crate::iceberg::is_published(&lake, &name).await.unwrap_or(false) || lake.table_meta_if(&name).await.ok().flatten().is_some_and(|m| crate::iceberg::unserved(&m).is_none() || crate::iceberg_own::is_own(&m));
     served.then_some(axum::http::StatusCode::NO_CONTENT).ok_or_else(no_table)
 }
 
-/// May the caller read table `name` through this door? A user's right to all of it, as a follow's (`follow::may`): an
+/// May `who` read table `name` through this door? A user's right to all of it, as a follow's (`follow::may`): an
 /// engine reads the whole files (one it doesn't know of is no such table, `Scope::knows`).
-fn may_read(name: &str) -> Result<(), Refusal> {
-    crate::follow::may(None, name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Other))
+fn may_read(who: &crate::auth::Principal, name: &str) -> Result<(), Refusal> {
+    crate::follow::may(who, name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Other))
 }
 
 /// `POST …/tables/{table}/plan`: a scan's files, from the catalog (`iceberg::plan`). /v1/config asks clients to plan on the
@@ -888,7 +888,7 @@ async fn scanned(app: &crate::statement::App, who: &crate::auth::Principal, ns: 
     let no_table = || missing(&format!("table {}.{table}", ns.replace('\u{1f}', ".")), "NoSuchTableException");
     let (_, lake, schema) = space(app, ns, &who.scope).await.map_err(|_| no_table())?;
     let name = crate::text::join(&schema, table);
-    may_read(&name)?;
+    may_read(who, &name)?;
     Ok((lake, name))
 }
 
@@ -905,7 +905,7 @@ async fn scanned(app: &crate::statement::App, who: &crate::auth::Principal, ns: 
 async fn update(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
     let (parts, lake, schema) = space(&app, &ns, &who.scope).await?;
     let name = crate::text::join(&schema, &table);
-    crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
+    crate::writer::may_commit(&who, &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the commit: {e}")))?;
     if let Some(meta) = crate::iceberg_own::own(&lake, &name).await {
         // (a table this lake keeps in Iceberg: its own metadata, committed as it asks, I9 piece 10)
@@ -983,7 +983,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         }).await?;
         return published(&lake, &name, &current, changed).await;
     }
-    match prepare(&lake, &name, &current, &asked).await.map_err(door)? {
+    match prepare(&lake, &name, &current, &asked, &who).await.map_err(door)? {
         Some(c) => commit(&app, &lake, vec![c]).await.map(axum::Json),
         None => Ok(axum::Json(current)), // (this commit is in already: a retry, answered as it was)
     }
@@ -1038,7 +1038,7 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
         if at.as_ref().is_some_and(|l| !std::sync::Arc::ptr_eq(l, &lake)) {
             return Err(bad("a transaction over tables of two databases: each database commits its own".into()));
         }
-        crate::writer::may_commit(Some(&who), &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
+        crate::writer::may_commit(&who, &name).map_err(|e| exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit))?;
         if let Some(meta) = own {
             match crate::iceberg_own::prepare(&lake, &name, &meta, change, None, &who).await.map_err(door)? {
                 crate::iceberg_own::Prepared::Ready(r) => {
@@ -1056,7 +1056,7 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
             Err(_) => return Err(unpublished(&lake, &name, &format!("{}.{table}", ns.join("."))).await),
         };
         instead(&name, change).map_err(door)?;
-        if let Some(c) = prepare(&lake, &name, &current, change).await.map_err(door)? {
+        if let Some(c) = prepare(&lake, &name, &current, change, &who).await.map_err(door)? {
             commits.push(c);
         }
         at = Some(lake);

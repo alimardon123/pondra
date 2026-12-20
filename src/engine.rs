@@ -830,7 +830,7 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     .map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
-        let e = crate::rights::said(crate::dialect_fns::hinted(e, names.map(String::as_str)));
+        let e = crate::rights::said_to(&crate::rights::Scope::of_session(state.config()), crate::dialect_fns::hinted(e, names.map(String::as_str)));
         let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
         rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;

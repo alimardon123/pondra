@@ -61,7 +61,7 @@ pub async fn run(app: &App, args: &[FunctionArg], who: Who, job: Option<String>,
     }
     let runs_python = kind == "py" || kind == "ipynb" && notebook(&text)?.iter().any(|c| c.python);
     if runs_python {
-        crate::rights::may_as(who.role, crate::rights::Action::RunCode, crate::rights::Object::Lake)?; // (as DO is)
+        crate::rights::may(&who.asker(), crate::rights::Action::RunCode, crate::rights::Object::Lake)?; // (as DO is)
     }
     let log = crate::runs::Run::start(app, &format!("{path}@{version}"), who.role, job.as_deref(), &row, id);
     let inner = Who { depth: who.depth + 1, ..who };
