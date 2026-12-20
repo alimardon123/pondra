@@ -70,3 +70,9 @@ it → the old node retires (`Node::retire`): its running requests and spread pa
   node starts, its requests are answered as during a start (`State::Starting`), as a restart answered them.
 - One known race, harmless: a task of the old node that read `handed` false just before the hand-over may still ask a
   restart after it, which restarts the new leader once.
+- A busy member claims as an idle one does. Before, a member running a statement for a second waited 3 s for another
+  member to claim the term (running a spread part, 1 s), since its restart would have cut them; leading beside cuts
+  neither, so that wait went. In the sim, from the leader's kill to the first commit through the member that claims:
+  5.0 s idle, with a statement or a part, where they were 8.0 s and 6.0 s
+  (`sim::tests::a_busy_member_takes_over_as_soon_as_an_idle_one`). Where its host can't hand over, a busy claimer
+  restarts once its requests answer, at most `PONDRA_REJOIN_DRAIN_SECS` (`drain::rejoin`).
