@@ -2473,7 +2473,8 @@ def fence():
         a_after = "rejected"
     if a_after == "accepted":  # (taken as a follower's and forwarded: the new leader has it, or the old term took it and it is lost)
         on_leader = lambda: _try(lambda: sql(A.port + 1, "SELECT count(*) AS c FROM events WHERE producer = 'a'")[0]["c"])
-        a_after = "forwarded to the new leader" if until(on_leader, 200, 10) == 200 else "accepted by the old term (lost)"
+        got = until(on_leader, 200, 10)
+        a_after = "forwarded to the new leader" if got == 200 else f"accepted, but the new leader counts {got} of producer a's rows, not 200"
     t = time.time()
     role = None
     while time.time() - t < 20 and role != "follower":
