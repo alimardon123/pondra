@@ -105,7 +105,7 @@ pub async fn answer(lake: &Lake, sql: &str, user: &str, scope: &crate::rights::S
 /// `answer` for a request that speaks Postgres (`asked`): over HTTP, its SQL rewritten as the port rewrites it, its principal
 /// as `current_user`, the session's schema as `current_schema()`; at the port, as `speaking_as` says (`spoken`).
 pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
-    let (sql, user) = spoken(sql, || schema_of(crate::path::current(lake).as_ref()));
+    let (sql, user) = spoken(sql, || schema_of(crate::path::current(lake, scope).as_ref()));
     answer(lake, &sql, &user, scope).await
 }
 
@@ -161,7 +161,7 @@ async fn columns_from_files(lake: &Lake) -> bool {
 /// speaks (`POSTGRES`), who speaks (`current_user`: the rows it owns and may see), the session's path (`current_schema()`,
 /// and under `USE` an attached lake's catalog) and each database attached here, which every listing names. None when it
 /// may not be kept at all (`rememberable`), or an attached database's version can't be read.
-pub async fn kept_under(lake: &Lake, sql: &str, h: &mut (impl std::hash::Hasher + Send)) -> Option<()> {
+pub async fn kept_under(lake: &Lake, sql: &str, scope: &crate::rights::Scope, h: &mut (impl std::hash::Hasher + Send)) -> Option<()> {
     use std::hash::Hash;
     if !rememberable(lake, sql).await {
         return None;
@@ -169,7 +169,7 @@ pub async fn kept_under(lake: &Lake, sql: &str, h: &mut (impl std::hash::Hasher 
     let s = POSTGRES.try_with(Spoken::clone).ok();
     s.as_ref().map(|s| s.rewritten).hash(h);
     s.and_then(|s| s.user).map_or_else(crate::auth::name, |u| u.to_string()).hash(h);
-    crate::path::current(lake).map(|p| (p.here, p.entries)).hash(h);
+    crate::path::current(lake, scope).map(|p| (p.here, p.entries)).hash(h);
     for (name, other) in lake.attached.read().unwrap().iter() {
         (name, other.cat.version()?).hash(h);
     }
@@ -733,7 +733,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake), members, code: scope.shows_code(), others: vec![], functions: Arc::default() })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake, scope), members, code: scope.shows_code(), others: vec![], functions: Arc::default() })
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -1946,7 +1946,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| code.contains(w));
     // (under `USE` of an attached lake, its catalog is shown, as Postgres shows the connection's database's: its tables,
     // and its name as `table_catalog` and `current_database`'s row; the list of databases stays this node's)
-    let mut l = match crate::path::current(lake) {
+    let mut l = match crate::path::current(lake, &scope) {
         Some(p) if p.database() != p.here => {
             let db = p.database();
             let shown = crate::ddl::database(lake, db).await?.ok_or_else(|| anyhow::anyhow!("no database {db}"))?;
