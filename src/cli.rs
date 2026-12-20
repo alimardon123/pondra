@@ -592,7 +592,7 @@ async fn run() -> anyhow::Result<()> {
             let state = Arc::new(std::sync::Mutex::new(node::State::Starting));
             let running = node::kept::Slot::default();
             let (first, started) = std::sync::mpsc::channel();
-            let mut options = node::Options { dir, listen: addr, advertise, start: node::Start { reader, flush_ms, tier_secs, task_ms, retain_secs, backlog, python, auth }, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: Some(host.clone()), given: Default::default(), ports: None };
+            let mut options = node::Options { dir, listen: addr, advertise, start: node::Start { reader, flush_ms, tier_secs, task_ms, retain_secs, backlog, python, auth }, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: Some(host.clone()), given: Default::default(), ports: None, handover: None };
             // (the ports are bound before the node joins its cluster: a taken one fails the command, naming it, with no term taken)
             node::Ports::bind(&mut options)?;
             // (a pinned future, not a task: `Node::stop` ends every task a node started, and a restarted node starts again, so
