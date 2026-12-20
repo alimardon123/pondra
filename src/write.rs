@@ -3397,7 +3397,7 @@ pub(crate) async fn defining(app: &crate::app::App, tables: Vec<&str>) -> Result
 /// its DELETE of every row, kept, so its COMMIT writes them with the rest; outside one, the same in a transaction of its own
 /// (`txn::as_one`, the job naming its commit), so `TRUNCATE a, nope` empties no table. Each DELETE goes through every door's
 /// checks (`on_node_listed`: a temporary table's, a protected one's), after the caller's rights on every table were asked
-/// (`rights::may_run`).
+/// (`rights::may_write`).
 async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let all = || async {
         let mut rows = 0;
@@ -3673,7 +3673,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
                                 // (its writer's other end: the statement's rights, asked as its writer opens, `Ask::Sql`)
                                 Some(m) => {
                                     let ask = crate::writer::Ask::Sql(crate::rights::asks(&stmt).1);
-                                    let writer = crate::writer::Writer::with(app, Some(by.clone()), &table, m.clone(), m.rules()?, crate::rules::How::Load, ask)?;
+                                    let writer = crate::writer::Writer::with(app, by.clone(), &table, m.clone(), m.rules()?, crate::rules::How::Load, ask)?;
                                     Box::pin(writer.stage(&ctx, query, &job, stamped)).await?
                                 }
                                 // (a table the INSERT makes has no entry yet, so no rules: its rows go as the query gives them)
@@ -3706,7 +3706,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let rules = stored.rules()?;
     let how = if matches!(stmt, Stmt::Insert(..)) { crate::rules::How::Insert } else { crate::rules::How::Change };
     let ask = crate::writer::Ask::Sql(crate::rights::asks(&stmt).1);
-    let writer = crate::writer::Writer::with(app, Some(by.clone()), &table, stored, rules, how, ask)?;
+    let writer = crate::writer::Writer::with(app, by.clone(), &table, stored, rules, how, ask)?;
     let raw = rows_raw(lake, writer.rules(), &sql, None, files, &by.scope).await?;
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));

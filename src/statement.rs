@@ -330,7 +330,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
     if plain {
         // (a `dyn` future, as `routines::one_boxed` is: its locking read's and plan's drop glue made once, here)
         let read: futures::future::BoxFuture<'_, Result<Option<crate::answer::Answer>>> = Box::pin(async {
-            match crate::txn::locked_read(app, &one.text, &who.scope).await? {
+            match crate::txn::locked_read(app, &one.text, &who).await? {
                 Some(rows) => Ok(Some(written(crate::app::cut(rows, who.scope.max_rows())?.0, takes, &app.lake)?.1)), // (`MAX_ROWS`: a door's answer, cut as a query's is)
                 None => query(app, &one, how, who.files, &who.scope, takes).await,
             }
@@ -711,14 +711,14 @@ impl Lookup {
 /// `name`'s current row of one key, for serving reads (HTTP's `GET /lookup/{table}/{key}`), as `SELECT … WHERE key = …`
 /// answers it for `scope`: `key` is the key's values, comma-separated, in its columns' order (so a text value holding a comma
 /// can't be asked for), each read as its column's type (`serve::typed`: a quote, a date or a decimal is a value like any
-/// other; one its type can't read is refused, 22P02). The request
-/// being served needs SELECT on the whole row. An upsert table's row is read with no SQL (`serve::lookup`); any other
+/// other; one its type can't read is refused, 22P02). `who` needs SELECT on the whole row. An upsert table's row is read with no SQL (`serve::lookup`); any other
 /// table's rows of the key (a filter of typed values, never text) are combined as every read combines them, on one thread.
 /// Its columns as `SELECT *` shows them. No rows: no such key.
 #[cfg(feature = "doors")]
-pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &crate::auth::Principal) -> Result<Vec<RecordBatch>> {
     use datafusion::prelude::{lit, Expr};
-    crate::rights::may_via(None, crate::rights::Action::SelectAll, crate::rights::Object::Table(name), crate::rights::Via::Sql)?; // (a user's: the whole row. One row, an answer MAX_ROWS never cuts: asked as SQL, `rights::uncut`)
+    let scope = &who.scope;
+    crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name), crate::rights::Via::Sql)?; // (a user's: the whole row. One row, an answer MAX_ROWS never cuts: asked as SQL, `rights::uncut`)
     let meta = lake.table_meta(name).await?;
     anyhow::ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
     let parts: Vec<String> = key.split(',').map(str::to_string).collect();
@@ -1107,6 +1107,30 @@ pub fn talking(home: &crate::store::Lake, headers: &http::HeaderMap, user: &str)
     crate::txn::talking(temp::named(home, temp::of(home, headers, user).ok().flatten()))
 }
 
+/// Whether a request that came while the node stops may be taken at all (ADR-079, piece B): a `/sql` one naming a session
+/// (`x-pondra-session`) while a transaction of the node's sessions is at work. `server.rs`'s `guard` asks it before the
+/// sign-in, and `stop_takes` after.
+#[cfg(feature = "doors")]
+pub fn stop_may_take(home: &crate::store::Lake, path: &str, headers: &http::HeaderMap) -> bool {
+    path == "/sql"
+        && home.node.drain.stopping()
+        && headers.contains_key("x-pondra-session")
+        && temp::sessions(home).is_some_and(|at| crate::txn::any_at_work(&at))
+}
+
+/// Takes a `/sql` request of a stopping node if its session's transaction is at work (`txn::taken_in_stop`), the session's
+/// talking mark taken first: `/sql` marks its session only inside the handler, after the body is read, and in that gap the
+/// sweep could roll the transaction back, so the statement would autocommit. Both are held until the answer is written
+/// (`server.rs`). None: refused, and the session's transaction is rolled back by `taken_in_stop` when it was not taken.
+#[cfg(feature = "doors")]
+pub fn stop_takes(home: &crate::store::Lake, headers: &http::HeaderMap, user: &str) -> Option<(crate::node_state::Busy, crate::txn::Talking)> {
+    let s = temp::of(home, headers, user).ok().flatten()?;
+    let talking = crate::txn::talking(temp::named(home, Some(s.clone())));
+    let at = temp::sessions(home)?;
+    let busy = crate::txn::taken_in_stop(&home.node.drain, &at, &s)?;
+    Some((busy, talking))
+}
+
 /// What a node says to every request but the cluster's own while it leads but can't reach the bucket
 /// (`members::CUT_OFF_SAYS`, 57P03): it can't commit, and another node leads in a moment. A door that turns requests away
 /// before they run says it (HTTP's `guard`).
@@ -1278,7 +1302,7 @@ pub async fn drop_made(app: &App, who: &crate::auth::Principal, target: &str, jo
 /// `sql`, a CREATE OR REPLACE TABLE of table `name` in `lake`, run as `who` with `job`: its new table is filled by `fill`
 /// (given the staged table's name; None from it: no rows) before it takes the old one's place in one commit
 /// (`replace::replacing_with`). For a door whose rows are another engine's files, which it commits itself (Iceberg REST's
-/// replace through the catalog). Its rights are asked first, as SQL asks a statement's (`rights::may_run`), and each of its
+/// replace through the catalog). Its rights are asked first, as SQL asks a statement's (`rights::may_write`), and each of its
 /// steps runs as `who`'s statement would (`write::on_node_as`). None: `sql` isn't one CREATE TABLE, and nothing is asked.
 #[cfg(feature = "doors")]
 pub async fn replace_filled<G>(app: &App, who: &crate::auth::Principal, sql: &str, lake: &crate::store::Lake, name: &str, job: &str, fill: G) -> Option<Result<serde_json::Value>>
@@ -1287,7 +1311,7 @@ where
 {
     use crate::write::Stmt;
     let Some(Stmt::Create(c)) = crate::write::parse(sql) else { return None };
-    if let Err(e) = crate::rights::may_run(who.role, &Stmt::Create(c.clone())) {
+    if let Err(e) = crate::rights::may_write(who, &Stmt::Create(c.clone())) {
         return Some(Err(e));
     }
     let (app_, who_, job_) = (app.clone(), who.clone(), job.to_string());

@@ -443,7 +443,7 @@ impl Auth {
     /// The role of a Postgres user who got past the password check.
     pub fn role_of_user(&self, user: &str) -> Role { self.role(self.token_for(user).as_deref()) }
 
-    /// What an HTTP route needs (writes in `POST /sql` are checked by `rights::may_run`).
+    /// What an HTTP route needs (writes in `POST /sql` are checked by `rights::may_write`).
     pub fn needed(path: &str, method: &str) -> Role {
         let first = path.trim_start_matches('/').split('/').next().unwrap_or_default();
         match first {

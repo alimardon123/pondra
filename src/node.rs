@@ -3214,7 +3214,7 @@ mod tests {
                     ("_deleted", Arc::new(BooleanArray::from(vec![false, false])) as ArrayRef),
                 ])
                 .unwrap();
-                let w = crate::writer::Writer::open(&app, Some(node.clone()), "ft", crate::rules::How::Load, crate::writer::Ask::Load { deletes: true })
+                let w = crate::writer::Writer::open(&app, node.clone(), "ft", crate::rules::How::Load, crate::writer::Ask::Load { deletes: true })
                     .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
                 let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
                 q.ack.await.unwrap();
@@ -3468,7 +3468,7 @@ mod tests {
                         ("_deleted", Arc::new(BooleanArray::from(rows.iter().map(|r| r.4).collect::<Vec<_>>())) as ArrayRef),
                     ])
                     .unwrap();
-                    let w = crate::writer::Writer::open(&app, Some(node.clone()), t, crate::rules::How::Load, crate::writer::Ask::Load { deletes: true })
+                    let w = crate::writer::Writer::open(&app, node.clone(), t, crate::rules::How::Load, crate::writer::Ask::Load { deletes: true })
                         .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
                     let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
                     assert!(!q.ack.await.unwrap().duplicate);
@@ -6110,8 +6110,8 @@ mod tests {
                 run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             let row = |t: &'static str, k: &'static str| {
-                let (lake, scope) = (&app.lake, node.scope.clone());
-                async move { crate::statement::key_row(lake, t, k, &scope).await.map(|rows| texts(rows).join("\n")) }
+                let (lake, node) = (&app.lake, node.clone());
+                async move { crate::statement::key_row(lake, t, k, &node).await.map(|rows| texts(rows).join("\n")) }
             };
             assert_eq!(row("md", "2026-12-19").await.unwrap(), "2026-12-19 3", "a date key: its partial rows combined");
             assert_eq!(row("ms", "it's").await.unwrap(), "it's 1", "a quote in a text key");
@@ -12692,7 +12692,7 @@ mod tests {
             let send = |batch: RecordBatch, src: crate::log::Src| {
                 let (app, node) = (app.clone(), node.clone());
                 async move {
-                    let w = crate::writer::Writer::open(&app, Some(node.clone()), "t", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false })
+                    let w = crate::writer::Writer::open(&app, node.clone(), "t", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false })
                         .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
                     let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
                     q.ack.await.unwrap()
@@ -12722,7 +12722,7 @@ mod tests {
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1, 500, -3]))]).unwrap();
             let src = crate::log::Src { producer: "door-2".into(), seq: 1, prev: None, door: false, for_table: None, by: None };
-            let w = crate::writer::Writer::open(&app, Some(node.clone()), "u", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false })
+            let w = crate::writer::Writer::open(&app, node.clone(), "u", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false })
                 .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
             let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
             assert!(!q.ack.await.unwrap().duplicate, "the batch is new");
@@ -15755,7 +15755,7 @@ mod tests {
             }
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "1");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM p").await.unwrap(), "1");
-            let Err(crate::writer::Refused::Table(e)) = crate::writer::Writer::open(&app, Some(node.clone()), "ice", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }).await else {
+            let Err(crate::writer::Refused::Table(e)) = crate::writer::Writer::open(&app, node.clone(), "ice", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false }).await else {
                 panic!("a row door opened an own Iceberg table");
             };
             let text = format!("{e:#}");

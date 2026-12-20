@@ -544,7 +544,7 @@ pub async fn call(app: &App, name: &str, args: &[FunctionArg], who: Who) -> Resu
     let v = crate::apply::rows_json(&rows, 1)?.into_iter().next().unwrap_or_default();
     let folder = folder_of(v["folder"].as_str().unwrap_or_default())?;
     if verb != "git_status" {
-        crate::rights::may_as(who.role, crate::rights::Action::Write, crate::rights::Object::Lake)?; // (the workspace's files)
+        crate::rights::may(&who.asker(), crate::rights::Action::Write, crate::rights::Object::Lake)?; // (the workspace's files)
     }
     let (lake, secret) = (&app.lake, text(&v, "secret"));
     Ok(match verb {

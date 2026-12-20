@@ -1780,7 +1780,7 @@ pub async fn refresh(app: &crate::app::App, name: &str, who: crate::routines::Wh
         return Err(coded("0A000", format!("REFRESH MATERIALIZED VIEW {name}: a backup's views follow nothing (RESTORE DATABASE makes a lake where they run)")));
     }
     let ask = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::RefreshView { name: local }]);
-    crate::rights::may_run(who.role, &ask)?;
+    crate::rights::may_write(&who.asker(), &ask)?;
     app.keeping(crate::write::on_node_as(app, ask, None, who.files, &who.asker())).await?;
     done()
 }

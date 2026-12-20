@@ -91,7 +91,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default(), taken: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -159,6 +159,14 @@ struct Backend {
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
     late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
     in_turn: InTurn, // (the tags of a simple query's answers pgwire writes in turn: `Corked::retag`)
+    taken: std::sync::Mutex<Option<crate::node_state::Busy>>, // (a statement taken during a stop holds its count until its message's answer is written: `Answered`, ADR-079)
+}
+
+/// Lets go of a statement's taken count when its message's answer is written (`caught`): the stop waits until then.
+struct Answered<'a>(&'a std::sync::Mutex<Option<crate::node_state::Busy>>);
+
+impl Drop for Answered<'_> {
+    fn drop(&mut self) { self.0.lock().unwrap().take(); }
 }
 
 /// What a statement drops of the statements the protocol prepared (a Parse's), as Postgres's does.
@@ -855,30 +863,25 @@ impl Backend {
     }
 
     /// A new statement while this node stops: refused, so it goes to another node, as a new connection does (`drain.rs`).
-    /// But a statement of a transaction at work when the stop came is taken, so the transaction ends, committed or rolled
-    /// back by its client (ADR-079): the stop waits for it (`txn::working`), and for the statement by the count this gives,
-    /// which its caller holds until it ends (a COMMIT takes its transaction out of the book first). A transaction whose
-    /// statement is refused is rolled back now, its locks let go: its COMMIT can't land half of it later.
+    /// A statement of a transaction at work is taken instead (`txn::taken_in_stop`, ADR-079).
     fn stopping(&self) -> PgWireResult<Option<crate::node_state::Busy>> {
         let d = &self.app.lake.node.drain;
         if !d.draining() {
             return Ok(None); // (one atomic load outside a drain)
         }
-        // (only a stop takes them: a restart to rejoin or to follow a newer leader can't commit them, their locks being at a
-        // leader that is gone)
-        let named = d.stopping().then(|| self.named()).flatten();
-        if let Some(n) = &named {
-            if d.waits(crate::env::secs("PONDRA_DRAIN_SECS")) && crate::txn::works(&n.at, &n.name) {
-                return Ok(Some(d.carried()));
+        if let Some(n) = self.named() {
+            if let Some(b) = crate::txn::taken_in_stop(d, &n.at, &n.name) {
+                return Ok(Some(b));
             }
-            crate::txn::end(&n.at, &n.name);
         }
         Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))))
     }
 
     /// `run`, a panic in it answered as an error (`panics.rs`); in a transaction, an error fails it.
     async fn caught(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
-        let _taken = self.stopping()?; // (held until the statement ends: the stop waits for it)
+        if let Some(b) = self.stopping()? {
+            *self.taken.lock().unwrap() = Some(b); // (held until this message's answer is written: `on_query`, `on_sync`, ADR-079)
+        }
         // (boxed where it is made, as each statement future here is: moved by value through `panics::door`,
         // `audit::statement` and `authored::door`, its 100 KB and more were copied at each, 60% of a remembered answer's
         // instructions at this door)
@@ -1080,7 +1083,7 @@ impl Backend {
         }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
         let placed = crate::path::table(&self.app.lake, &c.table).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
-        crate::writer::may(None, &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
+        crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
         // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
         // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
         // log as they come, as before (as DDL does, ADR-067 §7), and a notice says it ran at once. READ ONLY and a failed
@@ -1097,7 +1100,7 @@ impl Backend {
                 };
                 let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
             }
-            let writer = copy_writer(&self.app, None, &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
+            let writer = copy_writer(&self.app, self.who(), &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
             let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
             return Ok((Copy { table: placed, ..c }, n, None));
         }
@@ -1120,7 +1123,7 @@ impl Backend {
         }
         // (the caller's rights first, as every row door asks them (`writer::may`), and again for each chunk (`load`): a
         // keyed table's rows replace their keys', UPDATE too; a `_deleted` column named may delete them: S11)
-        let writer = copy_writer(&self.app, None, &table, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
+        let writer = copy_writer(&self.app, self.who(), &table, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
         let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
         Ok((Copy { table, ..c }, n, kept))
     }
@@ -1151,7 +1154,7 @@ impl Backend {
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
         let author = who.author(); // (who made these rows, for a transaction's COPY: `txn::copied`, W1)
-        let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, Some(who), &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
+        let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
         let rules = writer.rules().clone();
         let table = rules.schema.clone(); // (SQL's names: ADR-022)
         let given: Vec<String> = if p.copy.columns.is_empty() { rules.order.iter().filter(|c| *c != "_deleted").cloned().collect() } else { p.copy.columns.clone() }; // (as `SELECT *` shows it)
@@ -1900,7 +1903,7 @@ async fn stop_copy_at(me: std::sync::Weak<Backend>, left: std::time::Duration) {
 
 /// A COPY FROM's writer: a table this session's transaction made (`txn::made_in`) as the transaction has it, which nobody
 /// else's sees yet; another as the lake has it.
-async fn copy_writer(app: &crate::app::App, who: Option<crate::auth::Principal>, table: &str, deletes: bool) -> Result<crate::writer::Writer, crate::writer::Refused> {
+async fn copy_writer(app: &crate::app::App, who: crate::auth::Principal, table: &str, deletes: bool) -> Result<crate::writer::Writer, crate::writer::Refused> {
     let ask = crate::writer::Ask::Load { deletes };
     match crate::txn::made_in(&app.lake, table) {
         Some(meta) => {
@@ -2280,6 +2283,7 @@ impl SimpleQueryHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        let _answered = Answered(&self.taken); // (before `_busy`: it drops after everything this call wrote)
         // (pgwire writes the answer's rows inside this call, so the drain counts the call until they are written)
         let _busy = self.app.lake.node.drain.busy();
         let _talking = crate::txn::talking(self.named()); // (nor is the session idle in its transaction while this message is answered: rows a slow client takes slowly included)
@@ -2412,6 +2416,22 @@ impl ExtendedQueryHandler for Backend {
     type QueryParser = Parser;
 
     fn query_parser(&self) -> Arc<Self::QueryParser> { self.parser.clone() }
+
+    // (pgwire's default answer to a Sync, copied here so the statements' taken counts let go once its ReadyForQuery is written,
+    // as `on_query` lets them go: ADR-079. pgwire-0.41.0 src/api/query.rs.)
+    async fn on_sync<C>(&self, client: &mut C, _message: pgwire::messages::extendedquery::Sync) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let _answered = Answered(&self.taken);
+        client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        client.send(PgWireBackendMessage::ReadyForQuery(pgwire::messages::response::ReadyForQuery::new(client.transaction_status()))).await?;
+        client.flush().await?;
+        Ok(())
+    }
 
     // (pgwire races the portal's statement with a cancel request, as it does a simple query: `cancelled`.)
     async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>

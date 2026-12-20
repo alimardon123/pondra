@@ -40,7 +40,7 @@ impl Target {
 /// `COPY … TO` a file or folder outside the lake: Parquet, CSV, JSON lines, Arrow or an installed extension's format
 /// (`ext_format`), by `FORMAT` or the name's extension. A name ending in `/` is a folder of files; otherwise one file, replaced if it
 /// is there. A folder that holds files already takes `OVERWRITE` (replace them) or `APPEND`
-/// (DuckDB's). With the secret covering it (an admin's statement anyway: `rights::may_run`), or, on
+/// (DuckDB's). With the secret covering it (an admin's statement anyway: `rights::may_write`), or, on
 /// the node's machine, from its owner. `over`: the cluster's members it may spread over, `me` among them.
 pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<String, String>, over: &crate::spmd::Over, me: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
     let formats = crate::ext_names::installed_formats(lake).await?; // (the file formats installed extensions add, their options and endings: step 15-6)

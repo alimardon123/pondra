@@ -3,7 +3,8 @@
 //! multiplies), `mix` over one word, and every Arrow value's hash (`value_hashes`), one rule per type. A sketch written to disk is
 //! merged by a later build, so a rule here is never changed for a type already taken: a change needs a new sketch
 //! format byte, not an edit. `text::fnv` stays in text.rs (names and fingerprints, one byte at a time, used across
-//! crates); this module is for values.
+//! crates); this module is for values. A column's rows may be hashed in any order (`by_length` takes them a length at a
+//! time): each row's hash is its own, so the order changes none.
 
 use datafusion::arrow::array::{Array, AsArray, GenericByteArray, GenericByteViewArray, ListLikeArray, RunArray};
 use datafusion::arrow::datatypes::{
@@ -122,6 +123,34 @@ fn read32(b: &[u8]) -> u64 {
     u64::from(u32::from_le_bytes(b[..4].try_into().expect("4 bytes")))
 }
 
+/// One xxh64 step over 8 bytes (`w`, read as a word): the round, the rotate and the multiply each 8-byte step does.
+#[inline(always)]
+fn step8(h: u64, w: u64) -> u64 {
+    (h ^ round(0, w)).rotate_left(27).wrapping_mul(P1).wrapping_add(P4)
+}
+
+/// One xxh64 step over 4 bytes (`w`, read as a u64 of the 4).
+#[inline(always)]
+fn step4(h: u64, w: u64) -> u64 {
+    (h ^ w.wrapping_mul(P1)).rotate_left(23).wrapping_mul(P2).wrapping_add(P3)
+}
+
+/// One xxh64 step over a single byte.
+#[inline(always)]
+fn step1(h: u64, b: u8) -> u64 {
+    (h ^ u64::from(b).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1)
+}
+
+/// xxh64's final mix: every bit of the state moves every bit of the answer.
+#[inline(always)]
+fn avalanche(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P3);
+    h ^ (h >> 32)
+}
+
 /// XXH64 with seed 0, per the xxHash specification.
 pub fn xxh64(bytes: &[u8]) -> u64 {
     let len = bytes.len();
@@ -145,24 +174,138 @@ pub fn xxh64(bytes: &[u8]) -> u64 {
     };
     h = h.wrapping_add(len as u64);
     while rest.len() >= 8 {
-        h ^= round(0, read64(rest));
-        h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+        h = step8(h, read64(rest));
         rest = &rest[8..];
     }
     if rest.len() >= 4 {
-        h ^= read32(rest).wrapping_mul(P1);
-        h = h.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
+        h = step4(h, read32(rest));
         rest = &rest[4..];
     }
     for &b in rest {
-        h ^= u64::from(b).wrapping_mul(P5);
-        h = h.rotate_left(11).wrapping_mul(P1);
+        h = step1(h, b);
     }
-    h ^= h >> 33;
-    h = h.wrapping_mul(P2);
-    h ^= h >> 29;
-    h = h.wrapping_mul(P3);
-    h ^ (h >> 32)
+    avalanche(h)
+}
+
+/// The lengths `xxh64_four` hashes four at a time: past the 12 bytes `bytes_hash` takes in view form, and under the 32
+/// bytes where xxh64 starts its stripes.
+const FOURS: std::ops::Range<usize> = 13..32;
+
+/// XXH64 (seed 0) of four inputs that are each `len` bytes, `len` in `FOURS`, the four in step: the same steps as
+/// `xxh64`, each lane beside the others'. Four serial multiply chains overlap, and one length means one path through the
+/// steps for all four.
+fn xxh64_four(len: usize, rows: [&[u8]; 4]) -> [u64; 4] {
+    debug_assert!(FOURS.contains(&len));
+    // one length for the four, so a read past it is a panic, never a wrong row
+    let rows = rows.map(|r| &r[..len]);
+    let mut h = [P5.wrapping_add(len as u64); 4];
+    let mut p = 0;
+    while p + 8 <= len {
+        for (hj, r) in h.iter_mut().zip(&rows) {
+            *hj = step8(*hj, read64(&r[p..]));
+        }
+        p += 8;
+    }
+    if p + 4 <= len {
+        for (hj, r) in h.iter_mut().zip(&rows) {
+            *hj = step4(*hj, read32(&r[p..]));
+        }
+        p += 4;
+    }
+    while p < len {
+        for (hj, r) in h.iter_mut().zip(&rows) {
+            *hj = step1(*hj, r[p]);
+        }
+        p += 1;
+    }
+    h.map(avalanche)
+}
+
+/// Rows shorter than this are bucketed by exact length in `by_length`; a longer row's stripes cost more than its
+/// branches, so it is hashed as it comes.
+const BY_LENGTH: usize = 128;
+
+/// How many rows `by_length` buckets at once: their bytes stay in cache while it reads them out of row order.
+const WINDOW: usize = 1024;
+
+/// Whether a column's rows are worth taking by length (`by_length`). Not for fewer than 256 rows (the buckets' fixed cost
+/// is not worth it). Else the first 64 rows decide: a length that seldom changes already takes one path row by row (the
+/// branch predictor learns it), and a column with few rows `xxh64` hashes (13 to 127 bytes) gains less than the buckets
+/// cost (measured: 1 to 8 bytes a row hash faster row by row), so the sample keeps the row-by-row walk for both. Which
+/// walk runs never changes a hash.
+fn varied(n: usize, len: impl Fn(usize) -> usize) -> bool {
+    if n < 256 {
+        return false;
+    }
+    let lens: [usize; 64] = std::array::from_fn(len);
+    let changes = lens.windows(2).filter(|w| w[0] != w[1]).count();
+    let hashed = lens.iter().filter(|&&l| (13..BY_LENGTH).contains(&l)).count();
+    changes >= 16 && hashed >= 16
+}
+
+/// Hashes a column's rows a length at a time: `out[i] = bytes_hash(row(i))` for every row `i` of `out`. Rows of one length go through `bytes_hash`'s and `xxh64`'s branches the same way,
+/// where rows of mixed lengths send each row down other branches than the last one's, and those mispredicted branches
+/// are most of a row's time. Rows of 13 to 31 bytes go four at a time through `xxh64_four`. The rows are taken `WINDOW`
+/// at a time, and each window's are read once in row order first, so reading them by length finds their bytes in cache.
+/// A row's hash is `bytes_hash`'s whatever the order, and nothing is kept between calls.
+fn by_length<'a>(out: &mut [u64], row: impl Fn(usize) -> &'a [u8]) {
+    let mut idx = [0u16; WINDOW]; // (a window's rows a length at a time, as offsets from its first row)
+    let mut touched = 0u8;
+    for first in (0..out.len()).step_by(WINDOW) {
+        let rows = first..(first + WINDOW).min(out.len());
+        // pass 1, in row order: how many rows each short length has, a longer row hashed here, and each row's first and
+        // last byte read, which brings its bytes into cache in address order (measured: without it, 60 to 120 bytes a
+        // row out of cache hash 2x slower than row by row)
+        let mut count = [0u16; BY_LENGTH];
+        for i in rows.clone() {
+            let b = row(i);
+            if let (Some(f), Some(l)) = (b.first(), b.last()) {
+                touched ^= f ^ l;
+            }
+            if b.len() < BY_LENGTH {
+                count[b.len()] += 1;
+            } else {
+                out[i] = bytes_hash(b);
+            }
+        }
+        // pass 2: each short length's rows, in row order, one length after another
+        let mut start = [0u16; BY_LENGTH];
+        let mut total = 0u16;
+        for (s, c) in start.iter_mut().zip(&count) {
+            *s = total;
+            total += c;
+        }
+        for i in rows.clone() {
+            let len = row(i).len();
+            if len < BY_LENGTH {
+                idx[usize::from(start[len])] = (i - first) as u16; // (under WINDOW)
+                start[len] += 1;
+            }
+        }
+        // pass 3: each length's rows, four at a time where the length has a four-lane step
+        let mut lo = 0usize;
+        for (len, &n) in count.iter().enumerate() {
+            let of_len = &idx[lo..lo + usize::from(n)];
+            lo += usize::from(n);
+            let mut rest = of_len;
+            if FOURS.contains(&len) {
+                let mut lanes = of_len.chunks_exact(4);
+                for g in &mut lanes {
+                    let b: [&[u8]; 4] = std::array::from_fn(|j| row(first + usize::from(g[j])));
+                    let h = xxh64_four(len, b);
+                    for (&i, &v) in g.iter().zip(&h) {
+                        out[first + usize::from(i)] = v;
+                    }
+                }
+                rest = lanes.remainder();
+            }
+            for &i in rest {
+                let i = first + usize::from(i);
+                out[i] = bytes_hash(row(i));
+            }
+        }
+    }
+    std::hint::black_box(touched); // (so the reads of pass 1 stay)
 }
 
 /// Which types `value_hashes` takes: every type below, Null included. Anything else is refused.
@@ -223,22 +366,22 @@ fn fill(a: &dyn Array, out: &mut Vec<u64>) -> Result<()> {
         }
         // Instants: (seconds, nanoseconds) since the epoch, the zone ignored.
         DataType::Date32 => out.extend(a.as_primitive::<Date32Type>().values().iter().map(|&d| instant(i64::from(d) * 86_400, 0))),
-        DataType::Date64 => instants::<Date64Type>(a, 1_000, out),
+        DataType::Date64 => instants::<Date64Type, 1_000>(a, out),
         DataType::Timestamp(unit, _) => match unit {
-            TimeUnit::Second => instants::<TimestampSecondType>(a, 1, out),
-            TimeUnit::Millisecond => instants::<TimestampMillisecondType>(a, 1_000, out),
-            TimeUnit::Microsecond => instants::<TimestampMicrosecondType>(a, 1_000_000, out),
-            TimeUnit::Nanosecond => instants::<TimestampNanosecondType>(a, 1_000_000_000, out),
+            TimeUnit::Second => instants::<TimestampSecondType, 1>(a, out),
+            TimeUnit::Millisecond => instants::<TimestampMillisecondType, 1_000>(a, out),
+            TimeUnit::Microsecond => instants::<TimestampMicrosecondType, 1_000_000>(a, out),
+            TimeUnit::Nanosecond => instants::<TimestampNanosecondType, 1_000_000_000>(a, out),
         },
-        DataType::Time32(TimeUnit::Second) => instants::<Time32SecondType>(a, 1, out),
-        DataType::Time32(TimeUnit::Millisecond) => instants::<Time32MillisecondType>(a, 1_000, out),
-        DataType::Time64(TimeUnit::Microsecond) => instants::<Time64MicrosecondType>(a, 1_000_000, out),
-        DataType::Time64(TimeUnit::Nanosecond) => instants::<Time64NanosecondType>(a, 1_000_000_000, out),
+        DataType::Time32(TimeUnit::Second) => instants::<Time32SecondType, 1>(a, out),
+        DataType::Time32(TimeUnit::Millisecond) => instants::<Time32MillisecondType, 1_000>(a, out),
+        DataType::Time64(TimeUnit::Microsecond) => instants::<Time64MicrosecondType, 1_000_000>(a, out),
+        DataType::Time64(TimeUnit::Nanosecond) => instants::<Time64NanosecondType, 1_000_000_000>(a, out),
         DataType::Duration(unit) => match unit {
-            TimeUnit::Second => instants::<DurationSecondType>(a, 1, out),
-            TimeUnit::Millisecond => instants::<DurationMillisecondType>(a, 1_000, out),
-            TimeUnit::Microsecond => instants::<DurationMicrosecondType>(a, 1_000_000, out),
-            TimeUnit::Nanosecond => instants::<DurationNanosecondType>(a, 1_000_000_000, out),
+            TimeUnit::Second => instants::<DurationSecondType, 1>(a, out),
+            TimeUnit::Millisecond => instants::<DurationMillisecondType, 1_000>(a, out),
+            TimeUnit::Microsecond => instants::<DurationMicrosecondType, 1_000_000>(a, out),
+            TimeUnit::Nanosecond => instants::<DurationNanosecondType, 1_000_000_000>(a, out),
         },
         // Intervals: (months, days, nanoseconds), each part as it is.
         DataType::Interval(IntervalUnit::YearMonth) => {
@@ -340,8 +483,16 @@ fn fill(a: &dyn Array, out: &mut Vec<u64>) -> Result<()> {
 /// A byte array's hashes, walked over its offsets: each row's slice of the values buffer. A null row's offsets are still
 /// valid, so its slice is hashed too and then replaced by the null pass in `fill`.
 fn byte_hashes<T: ByteArrayType>(a: &GenericByteArray<T>, out: &mut Vec<u64>) {
+    let start = out.len();
     let values = a.values();
-    out.extend(a.value_offsets().windows(2).map(|w| bytes_hash(&values[w[0].as_usize()..w[1].as_usize()])));
+    let offsets = a.value_offsets();
+    let row = |i: usize| &values[offsets[i].as_usize()..offsets[i + 1].as_usize()];
+    if varied(a.len(), |i| row(i).len()) {
+        out.resize(start + a.len(), 0);
+        by_length(&mut out[start..], row);
+        return;
+    }
+    out.extend(offsets.windows(2).map(|w| bytes_hash(&values[w[0].as_usize()..w[1].as_usize()])));
 }
 
 /// A list row: its length, then each element's hash. The elements are hashed once, as one array.
@@ -418,16 +569,17 @@ fn instant(secs: i64, nanos: u32) -> u64 {
     mix(mix(secs as u64) ^ u64::from(nanos))
 }
 
-/// A count of `per_sec` units per second, floored into (seconds, nanoseconds).
-fn unit_instant(v: i64, per_sec: i64) -> u64 {
-    instant(v.div_euclid(per_sec), (v.rem_euclid(per_sec) * (1_000_000_000 / per_sec)) as u32)
+/// A count of `PER_SEC` units per second, floored into (seconds, nanoseconds). The unit is a constant, so the division is
+/// a multiply.
+fn unit_instant<const PER_SEC: i64>(v: i64) -> u64 {
+    instant(v.div_euclid(PER_SEC), (v.rem_euclid(PER_SEC) * (1_000_000_000 / PER_SEC)) as u32)
 }
 
-fn instants<T: ArrowPrimitiveType>(a: &dyn Array, per_sec: i64, out: &mut Vec<u64>)
+fn instants<T: ArrowPrimitiveType, const PER_SEC: i64>(a: &dyn Array, out: &mut Vec<u64>)
 where
     T::Native: Wide,
 {
-    out.extend(a.as_primitive::<T>().values().iter().map(|&v| unit_instant(v.wide(), per_sec)));
+    out.extend(a.as_primitive::<T>().values().iter().map(|&v| unit_instant::<PER_SEC>(v.wide())));
 }
 
 /// (months, days, nanoseconds) of an interval, each part as it is.
@@ -556,9 +708,10 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{
         ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Decimal256Array, DictionaryArray, Float16Array,
-        Float32Array, Float64Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, IntervalYearMonthArray,
-        LargeBinaryArray, LargeStringArray, ListArray, NullArray, StringArray, StringViewArray, StructArray,
-        Time64MicrosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        Date64Array, DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray, Float32Array,
+        Float64Array, Int32Array, Int64Array, IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeBinaryArray, LargeStringArray,
+        ListArray, NullArray, StringArray, StringViewArray, StructArray, Time32MillisecondArray, Time32SecondArray,
+        Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
         TimestampSecondArray, UInt8Array, UnionArray,
     };
     use datafusion::arrow::datatypes::{ArrowPrimitiveType, Field, Float16Type, IntervalMonthDayNano, UnionFields};
@@ -615,6 +768,27 @@ mod tests {
         // a time of day is an instant too: 12:34:00 is 45240 seconds past midnight
         let t = hashes_of(&Time64MicrosecondArray::from(vec![45_240_000_000i64]))[0];
         assert_eq!(t, instant(45_240, 0));
+    }
+
+    #[test]
+    fn every_time_unit_floors_to_its_instant() {
+        // -1.5 s floors to -2 s and 0.5 s, in every unit with a sub-second part
+        let sub = instant(-2, 500_000_000);
+        assert_eq!(hashes_of(&TimestampMillisecondArray::from(vec![-1_500i64]))[0], sub);
+        assert_eq!(hashes_of(&TimestampMicrosecondArray::from(vec![-1_500_000i64]))[0], sub);
+        assert_eq!(hashes_of(&TimestampNanosecondArray::from(vec![-1_500_000_000i64]))[0], sub);
+        assert_eq!(hashes_of(&DurationMillisecondArray::from(vec![-1_500i64]))[0], sub);
+        assert_eq!(hashes_of(&DurationMicrosecondArray::from(vec![-1_500_000i64]))[0], sub);
+        assert_eq!(hashes_of(&DurationNanosecondArray::from(vec![-1_500_000_000i64]))[0], sub);
+        assert_eq!(hashes_of(&Time32MillisecondArray::from(vec![-1_500i32]))[0], sub);
+        assert_eq!(hashes_of(&Time64MicrosecondArray::from(vec![-1_500_000i64]))[0], sub);
+        assert_eq!(hashes_of(&Time64NanosecondArray::from(vec![-1_500_000_000i64]))[0], sub);
+        assert_eq!(hashes_of(&Date64Array::from(vec![-1_500i64]))[0], sub);
+        // -2 s in each unit with no sub-second part is the whole instant
+        let whole = instant(-2, 0);
+        assert_eq!(hashes_of(&TimestampSecondArray::from(vec![-2i64]))[0], whole);
+        assert_eq!(hashes_of(&DurationSecondArray::from(vec![-2i64]))[0], whole);
+        assert_eq!(hashes_of(&Time32SecondArray::from(vec![-2i32]))[0], whole);
     }
 
     #[test]
@@ -760,6 +934,50 @@ mod tests {
         assert_ne!(h[0], NULL_HASH);
     }
 
+    #[test]
+    fn xxh64_four_is_xxh64_at_each_length() {
+        for len in 13..=31usize {
+            let rows: Vec<Vec<u8>> = (0..4usize)
+                .map(|j| if j == 3 { vec![0xff; len] } else { (0..len).map(|i| (i * 37 + 11 + 5 * j) as u8).collect() })
+                .collect();
+            let refs: [&[u8]; 4] = std::array::from_fn(|j| rows[j].as_slice());
+            assert_eq!(xxh64_four(len, refs), refs.map(xxh64), "len {len}");
+        }
+    }
+
+    #[test]
+    fn columns_of_varying_lengths_hash_row_by_row() {
+        let n = 1_000usize;
+        let len_of = |i: usize| (mix(i as u64) % 160) as usize;
+        let byte = |i: usize, j: usize| b'a' + (mix((i * 1000 + j) as u64) % 26) as u8;
+        // a null every 7th row; a null's bytes are not in the array
+        let rows: Vec<Option<String>> = (0..n)
+            .map(|i| (i % 7 != 6).then(|| (0..len_of(i)).map(|j| char::from(byte(i, j))).collect::<String>()))
+            .collect();
+        let want: Vec<u64> = rows.iter().map(|r| r.as_ref().map_or(NULL_HASH, |s| bytes_hash(s.as_bytes()))).collect();
+        let utf8 = rows.iter().map(|r| r.as_deref()).collect::<StringArray>();
+        let large = rows.iter().map(|r| r.as_deref()).collect::<LargeStringArray>();
+        let binary = rows.iter().map(|r| r.as_deref().map(str::as_bytes)).collect::<BinaryArray>();
+        let large_binary = rows.iter().map(|r| r.as_deref().map(str::as_bytes)).collect::<LargeBinaryArray>();
+        let view = rows.iter().map(|r| r.as_deref()).collect::<StringViewArray>();
+        assert!(varied(utf8.len(), |i| utf8.value(i).len()));
+        assert_eq!(hashes_of(&utf8), want);
+        assert_eq!(hashes_of(&large), want);
+        assert_eq!(hashes_of(&binary), want);
+        assert_eq!(hashes_of(&large_binary), want);
+        assert_eq!(hashes_of(&view), want);
+        // a slice of the Utf8 array: its offsets start partway into the values buffer
+        let sliced = utf8.slice(5, 900);
+        assert!(varied(sliced.len(), |i| sliced.value(i).len()));
+        assert_eq!(hashes_of(&sliced), &want[5..905]);
+        // one length (30 bytes, contents varying) and no nulls: not worth taking by length, and still each row's hash
+        let same: Vec<String> = (0..n).map(|i| (0..30).map(|j| char::from(byte(i, j))).collect()).collect();
+        let one = same.iter().map(|s| Some(s.as_str())).collect::<StringArray>();
+        assert!(!varied(one.len(), |i| one.value(i).len()));
+        let want_one: Vec<u64> = same.iter().map(|s| bytes_hash(s.as_bytes())).collect();
+        assert_eq!(hashes_of(&one), want_one);
+    }
+
     /// The rules pinned: kept sketches depend on these. Changing a rule for a type already taken needs a new sketch
     /// format byte, never an edit here.
     #[test]
@@ -775,6 +993,8 @@ mod tests {
             ("utf8 16 bytes", Arc::new(StringArray::from(vec!["abcdefghijklmnop"])), 0x71CE_8137_CA2D_D53D),
             ("utf8 17 bytes", Arc::new(StringArray::from(vec!["abcdefghijklmnopq"])), 0x8FEF_F49D_8F62_F402),
             ("timestamp us", Arc::new(TimestampMicrosecondArray::from(vec![1_700_000_000_123_456i64])), 0x6750_1BDB_17A3_23BD),
+            ("timestamp ns", Arc::new(TimestampNanosecondArray::from(vec![1_700_000_000_123_456_789i64])), 0xAA83_836A_7FB3_527E),
+            ("timestamp before 1970 ms", Arc::new(TimestampMillisecondArray::from(vec![-1_500i64])), 0xBA41_5BEB_B8D8_148C),
             ("date32", Arc::new(Date32Array::from(vec![19_675])), 0x2366_A339_33A8_00EB),
             ("time64 us", Arc::new(Time64MicrosecondArray::from(vec![45_240_000_000i64])), 0x6E76_2C0F_A9B6_E975),
             ("decimal(10,2) 1.50", Arc::new(Decimal128Array::from(vec![150i128]).with_precision_and_scale(10, 2).expect("valid")), 0x4759_1D03_0EF2_0E02),

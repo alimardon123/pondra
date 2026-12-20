@@ -16,12 +16,12 @@ pub enum Kind {
     Changes,
 }
 
-/// May `who` (None: the request being served's) follow `table`: its rows come whole, so it needs SELECT on every column and
+/// May `who` follow `table`: its rows come whole, so it needs SELECT on every column and
 /// every row of it (`Action::SelectAll`, as a filter on a grant's rows can't be kept on a stream of whole rows). One rule for
 /// every door that hands a table's rows on (`/watch`, Flight's table stream and its schema, MCP's `changes`) or its files
 /// whole (Iceberg REST's load, HEAD and scan planning: an engine reads them all), asked before
 /// anything is read, so a table it may not read isn't told apart from one that isn't there.
-pub fn may(who: Option<&crate::auth::Principal>, table: &str) -> anyhow::Result<()> {
+pub fn may(who: &crate::auth::Principal, table: &str) -> anyhow::Result<()> {
     crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(table), crate::rights::Via::Door)
 }
 
@@ -30,7 +30,7 @@ pub fn may(who: Option<&crate::auth::Principal>, table: &str) -> anyhow::Result<
 /// is checked again with each commit that moves the rights, the door's way (`header`, `operator`: 11-02 audit H3, 11-03 H1).
 pub fn until(app: crate::app::App, who: Option<crate::auth::Principal>, operator: bool, header: Option<String>, table: &str) -> impl std::future::Future<Output = ()> + Send + 'static {
     let table = table.to_string();
-    crate::rights::follow_until(app, who, operator, header, move |p| may(Some(p), &table).is_ok())
+    crate::rights::follow_until(app, who, operator, header, move |p| may(p, &table).is_ok())
 }
 
 /// `rights::followed`, for a stream that answers as its caller asks it rather than a table's rows (`/live`): when it ends
@@ -309,7 +309,7 @@ pub async fn some(lake: &Lake, table: &str, after: Option<u64>, kind: Kind, abou
 pub async fn some_named(app: &crate::app::App, who: &crate::auth::Principal, table: &str, after: Option<u64>, kind: Kind, about: usize) -> anyhow::Result<(Vec<RecordBatch>, u64)> {
     let found = lakes(app).into_iter().rev().find_map(|(p, l)| Some((table.strip_prefix(p.as_str())?.to_string(), p, l)));
     let (name, prefix, lake) = found.ok_or_else(|| crate::codes::coded("42P01", format!("no table {table}")))?;
-    may(Some(who), table)?; // (a user's: every column of the rows, as `/watch` and Kafka need, before anything is read)
+    may(who, table)?; // (a user's: every column of the rows, as `/watch` and Kafka need, before anything is read)
     if !prefix.is_empty() {
         crate::signin::across(&app.lake, &lake, prefix.trim_end_matches('.'), &who.scope).await?; // (an attached lake that signs in on its own: its own sign-in, as queries use)
     }
