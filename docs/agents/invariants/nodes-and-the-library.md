@@ -255,5 +255,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 
 497. A node that leads a term beside the node that claimed it (ADR-077 part 2) starts only after the claimer's mirror has
 ended (`Cluster::won` awaits `stop_mirror`): the replica log takes nothing more before the new node's `replica::recover`
-reads it, so a change the followers' copies acknowledged is committed exactly once. Test:
+reads it, and the log helps no older leader once a newer one read it (`ReplicaLog::serve` raises the term `hold` checks,
+under one lock), so a change the followers' copies acknowledged is committed exactly once. Either guard alone holds it;
+the test fails without both. Test:
 `sim::tests::an_acked_replica_change_is_committed_once_through_a_lead_beside`.
