@@ -834,9 +834,13 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
         rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
-    let moving = moving_in(&plan); // (read before the optimizer folds `now()` into the moment it planned at)
-    if !moving.is_empty() {
-        crate::query::moving(moving);
+    // (read before the optimizer folds `now()` into the moment it planned at; and only for a run whose answer may be kept:
+    // a write's or a transaction's plan isn't walked)
+    if crate::query::recording() {
+        let moving = moving_in(&plan);
+        if !moving.is_empty() {
+            crate::query::moving(moving);
+        }
     }
     Ok(plan)
 }
