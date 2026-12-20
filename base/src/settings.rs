@@ -706,7 +706,6 @@ pub const CORE: &[Setting] = &[
         .on(Topic::SetByPondra, r#"set by `pondra serve` on a folder of lakes, in each database's node's settings (its nodes run in its process): where the process that serves the folder is, for `DROP DATABASE`"#),
     starter("PONDRA_SUPERVISED", Switch, No)
         .on(Topic::SetByPondra, r#"set by `pondra server`, for the node it starts: `1`: a service manager runs the node. A node that must restart to rejoin exits with status 75, and the manager starts it again"#),
-    test("PONDRA_BLESS", Switch, No),
     test("PONDRA_CRASH", Text, No),
     test("PONDRA_DROP_BEATS", Path, No),
     test("PONDRA_NO_DIRECT", Switch, No),

@@ -11241,7 +11241,7 @@ mod tests {
         .await;
         let path = format!("{dir}/choices.txt");
         let head = "# The path each statement of statements.sql takes (P1, `src/chosen.rs`), written by\n# `PONDRA_BLESS=1 … every_statement_takes_its_pinned_path`. A change here is a change of plan: say why in its PR.\n\n";
-        if crate::env::is_set("PONDRA_BLESS") {
+        if std::env::var_os("PONDRA_BLESS").is_some() { // (a test's own switch, which no node reads: no setting, as PONDRA_KEEP_CORPUS)
             return std::fs::write(&path, format!("{head}{said}")).unwrap();
         }
         let pinned = std::fs::read_to_string(&path).unwrap_or_default();
