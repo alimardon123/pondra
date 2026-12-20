@@ -40,25 +40,47 @@ pub fn is(sql: &str) -> bool {
 /// What Postgres's tools send that has nothing to do here (dbt and BI tools send it, and `pgbench -i` its `v` step): `ANALYZE
 /// [t]`, since statistics are kept with every write; `VACUUM` in Postgres's forms (`vacuum`), since each table's upkeep
 /// (compaction, tiering) runs on its own, which a notice says, with CHECKPOINT to do it now for the whole lake. As in
-/// Postgres, VACUUM refuses a transaction block (25001). (`REFRESH MATERIALIZED VIEW v` is the leader's: `rerun::refresh`.)
-fn current(sql: &str) -> Result<Option<Done>> {
+/// Postgres, VACUUM refuses a transaction block (25001), and then a table it names that isn't there (42P01: `there`).
+/// (`REFRESH MATERIALIZED VIEW v` is the leader's: `rerun::refresh`.)
+fn upkeep(sql: &str) -> Result<Option<Upkeep>> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
     let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
     if word(&mut p, "analyze") || word(&mut p, "analyse") {
-        return Ok(Some(Done::Said(Kind::new("ANALYZE"))));
+        return Ok(Some(Upkeep::Analyze));
     }
     if !word(&mut p, "vacuum") {
         return Ok(None);
     }
-    vacuum(&mut p)?;
+    let tables = vacuum(&mut p)?;
     if crate::txn::open() {
         return Err(crate::codes::coded("25001", "VACUUM cannot run inside a transaction block"));
     }
-    crate::routines::heard(crate::answer::Notice::notice(VACUUMED));
-    Ok(Some(Done::Said(Kind::new("VACUUM"))))
+    Ok(Some(Upkeep::Vacuum(tables)))
 }
 
-/// What a VACUUM says it did (`current`).
+/// What `upkeep` read: an ANALYZE, or a VACUUM and the tables it names (none: every table).
+enum Upkeep {
+    Analyze,
+    Vacuum(Vec<ast::ObjectName>),
+}
+
+/// Each of a VACUUM's tables, as its asker would read it (its search path, its session's temporary tables, attached lakes,
+/// its rights: `query::session_for`, as PREPARE plans its statement): one that isn't there is refused as Postgres refuses
+/// it, by its name as written (42P01; 12-20 audit L9). A view or one whose plan fails otherwise is there.
+async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::Scope) -> Result<()> {
+    for name in tables {
+        let probe = format!("SELECT 1 FROM {} WHERE false", crate::text::print(name));
+        let planned = async { crate::query::session_for(lake, &probe, "", None, scope).await?.state().create_logical_plan(&probe).await.map_err(anyhow::Error::from) };
+        if let Err(e) = planned.await {
+            if crate::codes::of(&e) == "42P01" {
+                return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a VACUUM says it did (`statement`).
 const VACUUMED: &str = "VACUUM: nothing to do here, as each table's upkeep (compaction, tiering) runs on its own; CHECKPOINT writes every table's log into Parquet now";
 
 /// Postgres 16's options of `VACUUM (option [value], …)`.
@@ -66,8 +88,8 @@ const VACUUM_OPTIONS: [&str; 14] = ["full", "freeze", "verbose", "analyze", "dis
 
 /// The rest of a VACUUM after its first word, in either of Postgres's forms: `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE]
 /// [t [(c, …)], …]` and `VACUUM (option [value], …) [t [(c, …)], …]`. An option Postgres doesn't know is refused, as
-/// Postgres refuses it (42601); the tables aren't looked up, as ANALYZE's aren't.
-fn vacuum(p: &mut Parser) -> Result<()> {
+/// Postgres refuses it (42601). Its tables, for `there` to look up (ANALYZE's aren't: statistics are every table's).
+fn vacuum(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
     use datafusion::sql::sqlparser::tokenizer::Token;
     let end = |p: &Parser| matches!(p.peek_token().token, Token::SemiColon | Token::EOF);
     if p.consume_token(&Token::LParen) {
@@ -90,19 +112,20 @@ fn vacuum(p: &mut Parser) -> Result<()> {
         }
         let _ = crate::routines::word(p, "analyze") || crate::routines::word(p, "analyse");
     }
-    if !end(p) {
-        p.parse_comma_separated(|p| {
-            p.parse_object_name(false)?;
+    let tables = match end(p) {
+        true => vec![],
+        false => p.parse_comma_separated(|p| {
+            let name = p.parse_object_name(false)?;
             if p.consume_token(&Token::LParen) {
                 p.parse_comma_separated(|p| p.parse_identifier())?;
                 p.expect_token(&Token::RParen)?;
             }
-            Ok(())
-        })?;
-    }
-    p.consume_token(&Token::SemiColon);
+            Ok(name)
+        })?,
+    };
+    let _ = p.consume_token(&Token::SemiColon);
     p.expect_token(&Token::EOF)?;
-    Ok(())
+    Ok(tables)
 }
 
 /// What a statement kept here comes to.
@@ -119,8 +142,14 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         crate::routines::heard(crate::answer::Notice::notice(said.notice));
         return Ok(Done::Said(Kind::new(said.tag)));
     }
-    if let Some(done) = current(sql)? {
-        return Ok(done);
+    match upkeep(sql)? {
+        Some(Upkeep::Analyze) => return Ok(Done::Said(Kind::new("ANALYZE"))),
+        Some(Upkeep::Vacuum(tables)) => {
+            there(lake, &tables, scope).await?;
+            crate::routines::heard(crate::answer::Notice::notice(VACUUMED));
+            return Ok(Done::Said(Kind::new("VACUUM")));
+        }
+        None => {}
     }
     let session = crate::temp::current();
     let session = || session.clone().context(NO_SESSION);
@@ -698,6 +727,17 @@ pub fn dialect() -> Option<Box<dyn datafusion::sql::sqlparser::dialect::Dialect>
     datafusion::sql::sqlparser::dialect::dialect_from_str(d)
 }
 
+/// Whether the session's dialect (`dialect`) would read the string value `s`, written into a text as Pondra's own SQL
+/// writes it (`'…'`, its quotes doubled: the generic dialect's), as something else: a `\` where that dialect reads
+/// backslash escapes (MySQL, BigQuery, Snowflake, ClickHouse, Redshift), where `\'` ends the string; a leading `'` where
+/// `'''` opens a string (BigQuery's triple quotes), where `'''x` does. Read otherwise, what follows the value is read as
+/// SQL (12-20 audit H1).
+pub fn reads_otherwise(s: &str) -> bool {
+    // (the cheap tests on the value first: a value with neither never asks for the session)
+    let (backslash, quote) = (s.contains('\\'), s.starts_with('\''));
+    (backslash || quote) && dialect().is_some_and(|d| backslash && d.supports_string_literal_backslash_escape() || quote && d.supports_triple_quoted_string())
+}
+
 /// The language the session's statements are written in (`languages.rs`): its own `SET language` (or the dialect's
 /// setting that names one), else the node's (`PONDRA_LANGUAGE`, or `PONDRA_SQL_OPTIONS`'s dialect where that names one),
 /// else Pondra's SQL.
@@ -970,9 +1010,10 @@ mod tests {
     /// is refused, 42601 as Postgres's.
     #[test]
     fn vacuum_is_taken_in_postgres_forms_and_its_mistakes_refused() {
-        let tag = |sql: &str| match current(sql) {
-            Ok(Some(Done::Said(k))) => k.words().to_string(),
-            Ok(_) => "none".into(),
+        let tag = |sql: &str| match upkeep(sql) {
+            Ok(Some(Upkeep::Vacuum(_))) => "VACUUM".to_string(),
+            Ok(Some(Upkeep::Analyze)) => "ANALYZE".into(),
+            Ok(None) => "none".into(),
             Err(e) => format!("{}: {}", crate::codes::of(&e), crate::codes::words(&e)),
         };
         for sql in ["VACUUM", "vacuum analyze pgbench_branches", "VACUUM FULL t;", "VACUUM FULL FREEZE VERBOSE ANALYZE s.t (a, b), u",
@@ -985,6 +1026,26 @@ mod tests {
         for sql in ["VACUUM t u", "VACUUM ANALYZE FULL t", "VACUUM (FULL t", "VACUUM t (", "VACUUM t, "] {
             assert!(tag(sql).starts_with("42601"), "{sql}: {}", tag(sql));
         }
+    }
+
+    /// A VACUUM's tables are looked up as its asker reads them: one that isn't there is refused as Postgres refuses it
+    /// (42P01), alone or in a list; the lake's own, a bare VACUUM and a quoted name that is there pass (12-20 audit L9).
+    #[tokio::test]
+    async fn a_vacuum_of_a_table_that_isnt_there_is_refused() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-vacuum-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["id", "Int64"]]}"#).await?;
+        let scope = crate::rights::Scope::everything();
+        for sql in ["VACUUM", "VACUUM t", "vacuum analyze \"t\" (id)", "VACUUM (VERBOSE) t"] {
+            statement(&lake, sql, &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        }
+        for sql in ["VACUUM nosuch", "VACUUM FULL t, nosuch", "VACUUM \"T\""] {
+            let e = statement(&lake, sql, &scope).await.err().unwrap_or_else(|| panic!("{sql}: refused"));
+            assert_eq!(crate::codes::of(&e), "42P01", "{sql}: {e:#}");
+            assert!(crate::codes::words(&e).starts_with("relation \""), "{sql}: {e:#}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// A session takes no other role or user by the setting's name either, as SET ROLE and SET SESSION AUTHORIZATION refuse

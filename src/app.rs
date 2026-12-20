@@ -225,7 +225,7 @@ fn catalog_reads(query: &str) -> (bool, bool) { crate::pg_catalog::reads(query) 
 
 /// The words that make an answer move, as `moves` finds them: the clock, random values, the session's user, sequences, the
 /// catalog's views that change without a commit. A word that is one of a longer name's end (`mynow()`) isn't one.
-const MOVING: &[&str] = &["now()", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
+const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transaction_timestamp(", "clock_timestamp(", "timeofday(", "get_current_timestamp(", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
 
 /// Does `text` name a word that makes its answer move (`MOVING`), an `AT (OFFSET => …)` (a moment that moves: n seconds before
 /// now) or a file's `ext:` name? A word counts only where a word starts (`pondra_uuid(x)` reads its argument, `uuid()` makes one),
@@ -946,28 +946,28 @@ const COMPACTION: &str = "compaction";
 /// (`App::tier_step`), and compaction (`App::compact_step`: each second, and as the paced round asks). A wake starts the
 /// due ones in this order.
 pub(crate) static KINDS: &[crate::jobs::Kind] = &[
-    crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "streaming tasks", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::tasks::STREAMS.prefix],
         run: |a| Box::pin(async move { crate::tasks::run_all(&a).await }) },
-    crate::jobs::Kind { name: "filling views", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "filling views", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { crate::views::fill_all(&a).await }) },
-    crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { crate::views::join_all(&a).await }) },
-    crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { match &a.seq { Some(seq) => crate::rerun::run_all(&a, seq).await, None => Ok(()) } }) },
-    crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[],
         run: |a| Box::pin(crate::runs::ticks(a)) },
-    crate::jobs::Kind { name: "emission", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "emission", extension: "engine", backups: false, vital: false,
+    crate::jobs::Kind { name: "emission", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "emission", extension: "engine", backups: false, vital: false, looks_at: &[],
         run: |a| Box::pin(async move { crate::views::emit_all(&a).await }) },
     // (the paced round's tier step: a round a period from its start, and a panic stops the node; a backup tends its
     // clones' pins in it: `backup::tend`, hourly. Its merges follow: it asks for them)
-    crate::jobs::Kind { name: "tiering", wakes: crate::jobs::Wakes::Round, on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: true, vital: true,
+    crate::jobs::Kind { name: "tiering", wakes: crate::jobs::Wakes::Round, on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: true, vital: true, looks_at: &[],
         run: |a| Box::pin(async move { let tiered = a.tier(0, true).await; crate::jobs::ask(&a.lake, COMPACTION); tiered.map(|_| ()) }) },
     // (a backup has no backlog: the paced kind tends its pins, as both loops did)
-    crate::jobs::Kind { name: "tiering backlog", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true,
+    crate::jobs::Kind { name: "tiering backlog", wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true, looks_at: &[],
         run: |a| Box::pin(async move { a.tier(1_000_000, false).await.map(|_| ()) }) },
     // (merges outside the lake's lock, then retention: each second, as the million-row trigger's round merged, and as the
     // paced round asks; a panic stops the node, as the round's did)
-    crate::jobs::Kind { name: COMPACTION, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true,
+    crate::jobs::Kind { name: COMPACTION, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_secs(1)), on: crate::jobs::On::Rounds, counted: "tiering", extension: "engine", backups: false, vital: true, looks_at: &[],
         run: |a| Box::pin(async move { a.compact().await }) },
 ];
 
@@ -1019,6 +1019,14 @@ impl App {
             true => None,
             false => self.version_for(query, scope).await,
         }
+    }
+
+    /// Does an answer whose plans call `moving` (`engine::moving_in`) answer otherwise next time? A user's Python function is
+    /// planned as Volatile whatever it says: its word is its routine's (IMMUTABLE or STABLE is kept), which `remembers` took
+    /// already (`routines::volatile`). Any other moves.
+    async fn moves(&self, moving: &std::collections::BTreeSet<String>) -> bool {
+        let Ok(all) = crate::routines::listed(&self.lake).await else { return true };
+        moving.iter().any(|f| all.get(f).is_none_or(|r| !r.python()))
     }
 
     /// The answer under `key` at `version` (`remembers`): remembered, or made by `run`, once for
@@ -1075,12 +1083,14 @@ impl App {
             }
         };
         let (keep, own) = out?;
-        // (a run told something, a table tagged deprecated (`set::tell_checks`), is told it each time it is asked: its
-        // answer isn't kept, and those it covered run on their own)
-        if let Some(body) = keep.filter(|_| crate::routines::said() == said) {
+        // (a run told something, a table tagged deprecated (`set::tell_checks`), is told it each time it is asked, and one whose
+        // plan calls a function that moves (`now()`, `pg_sleep`: `engine::moving_in`) answers anew: its answer isn't kept, and
+        // those it covered run on their own)
+        let moved = !read.moving.is_empty() && self.moves(&read.moving).await;
+        if let Some(body) = keep.filter(|_| crate::routines::said() == said && !moved) {
             // (kept by the versions of the tables it read, where a whole scope's run named them all; else by the catalog's version)
             // (a catalog answer reads the catalog, which no table's version says: kept by `version_for`'s, which does)
-            let kept = match (scope.whole(), at, read) {
+            let kept = match (scope.whole(), at, read.tables) {
                 (true, Some(at), Some(t)) if catalog_reads(query) == (false, false) => self.lake.cat.seen(t, crate::store::Part::Rows, at).map(crate::store::KeptBy::Seen),
                 _ => None,
             }
@@ -1102,7 +1112,7 @@ mod tests {
     /// table's name, `uuid(` after a space but not in `pondra_uuid(`.
     #[test]
     fn moves_finds_each_word_where_a_word_starts() {
-        for sql in ["select now()", "SELECT NOW()", "select x from pondra.history", "select * from t at (offset => -5)", r#"select * from "ext:abc""#] {
+        for sql in ["select now()", "SELECT NOW()", "select pg_sleep(1)", "select statement_timestamp()", "select x from pondra.history", "select * from t at (offset => -5)", r#"select * from "ext:abc""#] {
             assert!(moves(sql), "{sql}");
         }
         for sql in ["select 1", "select mynow() from t", "select x_uuid(1)", "select pondra_uuid(x)"] {

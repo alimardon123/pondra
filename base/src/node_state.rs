@@ -358,10 +358,19 @@ impl Drain {
     /// (a part's next step may be on its way). Once a second has passed with some still running, `waiting` is told how many,
     /// once. One wait, for a restart and a stop alike (`drain::rejoin`, `drain::drain`, `cluster::Cluster::before_following`).
     pub async fn settle(&self, own: usize, bound: std::time::Duration, quiet: std::time::Duration, waiting: impl Fn(usize)) -> usize {
+        self.settle_with(own, bound, quiet, || 0, waiting).await
+    }
+
+    /// `settle`, also waiting while `also` gives more than 0: what else the stop waits for besides the requests in flight
+    /// (the transactions at work, `txn::working`: `drain::drain`).
+    pub async fn settle_with(&self, own: usize, bound: std::time::Duration, quiet: std::time::Duration, also: impl Fn() -> usize, waiting: impl Fn(usize)) -> usize {
         let start = crate::clock::Instant::now();
         let mut said = false;
         loop {
-            let left = self.in_flight().saturating_sub(own) + self.parts();
+            // (`also` is read first: a statement taken from a transaction holds a `carried` count before its COMMIT takes the
+            // transaction out of the book, so it shows in one of the two reads)
+            let also = also();
+            let left = self.in_flight().saturating_sub(own) + self.parts() + also;
             let last = self.parts.last();
             let quiet_now = quiet.is_zero() || last == 0 || self.parts.now().saturating_sub(last) >= quiet.as_millis() as u64;
             if (left == 0 && quiet_now) || start.elapsed() >= bound {
@@ -373,6 +382,14 @@ impl Drain {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    /// Is the stop's wait still on: `most` (`PONDRA_DRAIN_SECS`) not passed since the drain began, and no second signal? Past
+    /// it, no statement of a transaction is taken any more (`pg.rs`'s `stopping`): the row locks are let go and the leader
+    /// checkpoints and gives up its term. Before the wait starts (the grace), on.
+    pub fn waits(&self, most: std::time::Duration) -> bool {
+        let started = *self.started.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        !self.hurried.load(SeqCst) && started.map_or(true, |start| start.elapsed() < most)
     }
 
     /// The drain of a stop began (`drain::drain`, before anything else). A restart waiting to follow a new leader
@@ -499,14 +516,26 @@ impl Idle {
 }
 
 /// The lock files of the terms a node claimed (`terms::claim`), or took back after a restart (`cluster::relock`): each locked
-/// until the term is let go (`terms::release`), the node stops (`clear`), or the process ends, however it ends: the OS lets
-/// go at whichever comes first. Keyed by term number. (A node holds one claim per term number: one lake at a time.)
+/// until the term is let go (`terms::release`), the node stops (`clear`), the term is handed to another node of this process
+/// (`hand`), or the process ends, however it ends: the OS lets go at whichever comes first. Keyed by term number. (A node
+/// holds one claim per term number: one lake at a time.)
 #[derive(Default)]
 pub struct Claims(pub Mutex<std::collections::BTreeMap<u64, (std::path::PathBuf, std::fs::File)>>);
 
 impl Claims {
     /// Let go of every claim's lock (the node stops). The files stay, for the next claimer to see it ended.
     pub fn clear(&self) { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear() }
+
+    /// Moves term `n`'s claim into `to`, the same open file, so its flock is never let go: dropping the `File` would let the
+    /// lock go, and another process could then read term `n` as gone (`terms::gone_here`). Returns whether `n` was held.
+    pub fn hand(&self, n: u64, to: &Claims) -> bool {
+        // The entry leaves this map in its own statement, so the guard is gone before `to` is locked: two claims handing
+        // to each other would otherwise hold both locks at once.
+        let held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&n);
+        let Some(entry) = held else { return false };
+        to.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(n, entry);
+        true
+    }
 }
 
 /// Held while a use lasts (`Idle::begin`).
@@ -598,5 +627,24 @@ mod tests {
         assert_eq!(plain.drain.parts(), 1, "a part that came before a drain counts");
         assert!(plain.drain.part().is_none(), "a part after a plain drain doesn't");
         drop(before);
+    }
+
+    /// A held term's lock moves to the other node's claims and stays held: another open of the file still finds it locked,
+    /// and the first claims no longer has it.
+    #[test]
+    fn hand_keeps_the_lock() {
+        let p = std::env::temp_dir().join(format!("pondra-hand-{}.lock", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&p).unwrap();
+        file.try_lock().unwrap();
+        let (from, to) = (Claims::default(), Claims::default());
+        from.0.lock().unwrap().insert(7, (p.clone(), file));
+        assert!(from.hand(7, &to), "term 7 was held");
+        let other = std::fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "the lock is still held");
+        assert!(!from.0.lock().unwrap().contains_key(&7), "the first claims let it go");
+        assert!(to.0.lock().unwrap().contains_key(&7), "the second claims holds it");
+        assert!(!from.hand(7, &to), "nothing left to hand");
+        drop(to);
+        std::fs::remove_file(&p).unwrap();
     }
 }

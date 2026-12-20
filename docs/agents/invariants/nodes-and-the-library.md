@@ -188,9 +188,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a vital loop's panic, the catalog's compactor failing and a lake newer than the build stop the
    node with the reason (`node::failed`), and every request is then 57P03 with it until it is
    opened again. A supervisor thread restarts it after 0.5, 1, 2, 4 and 8 s, and gives up after five
-   restarts within a minute. A process static that is a `Mutex` is read with
-   `lock().unwrap_or_else(PoisonError::into_inner)`, since a restart unwinds through it.
-   `tests/node_library.rs`: a node in process follows a leader that is killed, restarts and leads,
+   restarts within a minute. The program (`pondra serve <lake>`, `Host::program`) restarts its node in place
+   the same way, unless its executable file changed since it started (an upgrade put another binary there:
+   then the restart runs the new one by exec), and it never gives up: it keeps the last pause; a failure
+   ends the program with its reason, as `node/kept.rs`'s supervisor says (ADR-077). A process static that is a `Mutex` is read with
+   `lock().unwrap_or_else(PoisonError::into_inner)`, since a restart unwinds through it. A node its host no longer
+   runs (halted, or retiring beside the one that leads) ends alone: its late restart or stop tells the host nothing
+   (`Native::retired`), since the host runs another node now (`sim::tests::a_halted_nodes_late_trouble_leaves_its_hosts_new_node_alone`).
+   `tests/node_library.rs`: a node in process follows a leader that is killed, leads beside its old node (never Restarting),
    and its write lands once; `PONDRA_CRASH` in a vital loop is 57P03, then the lake opens again with
    its rows. `tools/per_node_check.py` fails a process mutex read with `.unwrap()`.
 304. **What a node starts, it starts with the launcher** (`node::exe()`): `pondra lead` and the
@@ -249,3 +254,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the node in memory again, saying why in `/stats` (`move_failed`) and to `db.save`. A lake a branch is
    pinned to doesn't move. `harness.py memorylake`: "every write acknowledged is there once…", "a move
    whose second pass fails leaves the lake in memory…".
+
+497. A node started beside the node that claimed a term or found a newer one (ADR-077 part 2, "followers too") starts only
+after the old node's mirror has ended (`Cluster::beside` awaits `stop_mirror`, for a lead and a follow alike): the replica
+log takes nothing more before the new node's `replica::recover` reads it, and the log helps no older leader once a newer
+one read it (`ReplicaLog::serve` raises the term `hold` checks, under one lock), so a change the followers' copies
+acknowledged is committed exactly once. Either guard alone holds it; the test fails without both. Test:
+`sim::tests::an_acked_replica_change_is_committed_once_through_a_lead_beside`.

@@ -39,6 +39,7 @@ registry base
 settings base
 text base
 hashes base
+hll_registers base
 ext_spec base
 byte_range base
 fetch base

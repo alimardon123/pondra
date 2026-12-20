@@ -2838,7 +2838,7 @@ impl Lake {
         cat.made_at.store(format.starts(), Relaxed); // (a lake made here: its entries' ids from its first write, `alone` or `raise` stamps it a moment later)
         let hwm = watch::Sender::new(cat.get::<u64>("n").await?.unwrap_or(1) - 1);
         cat.frozen.store(cat.get::<serde_json::Value>(crate::frozen::KEY).await?.is_some(), Relaxed); // (a backup: ADR-070)
-        let lake = Arc::new_cyclic(|me| Lake { url, store, cat, hwm, backlog: Default::default(), rt, tail: Default::default(), kept, disk, manifests: crate::manifest::kept(), format, log: Default::default(), states: Default::default(), attached: Default::default(), ids: Default::default(), cached: cached_store, caught: watch::channel(true).0, refused: Default::default(), to: Default::default(), owner_key: Default::default(), bases: Default::default(), sessions: Default::default(), me: me.clone(), node });
+        let lake = Arc::new_cyclic(|me| Lake { url, store, cat, hwm, backlog: Default::default(), rt, tail: Default::default(), kept, disk, manifests: crate::manifest::kept(), format, log: crate::log::Kept::of(crate::replica::Ack::given(&node)), states: Default::default(), attached: Default::default(), ids: Default::default(), cached: cached_store, caught: watch::channel(true).0, refused: Default::default(), to: Default::default(), owner_key: Default::default(), bases: Default::default(), sessions: Default::default(), me: me.clone(), node });
         lake.states.open(crate::registry::get(), &crate::lake_state::Opening { memory, ram: lake.node.machine.ram(), queries: node_memory(&lake.node) }); // (the caches every query reads, charged next among the lake's own)
         for (name, cache) in lake.caches() {
             ledger.charge(name, Arc::downgrade(&cache)); // (they give memory back when the node needs it: the one watch takes it, `oom.rs`)
@@ -3170,6 +3170,10 @@ impl Lake {
     /// What module `P` keeps for this lake (`lake_state.rs`): made the first time it is asked for, charged to the lake's
     /// line when it is a cache, and stopped when the lake goes. Refused when no extension of this build registered `P`.
     pub fn state<P: crate::lake_state::LakeState>(&self) -> Result<Arc<P>> { self.states.get(self.ledger()) }
+
+    /// Takes over `P` from `from`, the lake this one replaces in this process (`States::adopt`): the same state, charged to this
+    /// lake's line. Only for a state whose `stop` does nothing. Returns whether `from` held one.
+    pub fn adopt<P: crate::lake_state::LakeState>(&self, from: &Lake) -> bool { self.states.adopt::<P>(&from.states, self.ledger()) }
 
     /// This lake's caches, each by the name `/metrics` gives it, in the order they give memory back when the node needs it
     /// (`ledger::Charged`; each is charged to the lake's line as it opens). The hot columns go first, decoded again from
@@ -4211,7 +4215,7 @@ impl Catalog {
         if traced_commits() {
             Stages::sample_lag(Arc::downgrade(&cat.stages), node); // (a leader's commits are what it times)
         }
-        (cat.replicas, cat.auto) = match crate::replica::Ack::given() {
+        (cat.replicas, cat.auto) = match crate::replica::Ack::given(node) {
             crate::replica::Ack::Durable => (1, false),
             crate::replica::Ack::Replicated { copies } => (copies, false),
             crate::replica::Ack::Auto { copies } => (copies, true),

@@ -90,12 +90,46 @@ pub async fn lookup(lake: &Lake, table: &str, meta: &TableMeta, parts: &[String]
 /// Each part of a key (in key order, each as its value is written) as its column's type. A part its type can't read is
 /// the asker's mistake: 22P02 (invalid_text_representation, a 400), never a server's fault.
 pub(crate) fn typed<'a>(meta: &'a TableMeta, parts: &[String]) -> Result<Vec<(&'a str, ScalarValue)>> {
-    let types: HashMap<&str, &str> = meta.columns().collect();
     meta.key.iter().zip(parts).map(|(c, v)| {
-        let t: datafusion::arrow::datatypes::DataType = types[c.as_str()].parse()?;
+        let (_, type_name) = meta.columns().find(|(n, _)| *n == c.as_str()).with_context(|| format!("key column {c} isn't in its table"))?;
+        if let Some(value) = fast_typed(type_name, v) {
+            return Ok((c.as_str(), value));
+        }
+        let t: datafusion::arrow::datatypes::DataType = type_name.parse()?;
         let value = ScalarValue::try_from_string(v.clone(), &t).map_err(|e| crate::codes::coded("22P02", format!("key column {c}: {v:?} isn't a {t}: {e}")))?;
         Ok((c.as_str(), value))
     }).collect()
+}
+
+/// A key part typed by its column's type name, with no type parse and no cast: a whole number as digits, or a text, which
+/// is most keys. None for anything else, and for any step that fails (a sign alone, a number out of its type's range): the
+/// parse and the cast then decide, and say what they always said. Every value it types, they type the same.
+fn fast_typed(type_name: &str, v: &str) -> Option<ScalarValue> {
+    let digits = |s: &str, most: usize| (1..=most).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    match type_name {
+        "Int8" | "Int16" | "Int32" | "Int64" if digits(v.strip_prefix('-').unwrap_or(v), 19) => {
+            let x: i64 = v.parse().ok()?;
+            Some(match type_name {
+                "Int8" => ScalarValue::Int8(Some(i8::try_from(x).ok()?)),
+                "Int16" => ScalarValue::Int16(Some(i16::try_from(x).ok()?)),
+                "Int32" => ScalarValue::Int32(Some(i32::try_from(x).ok()?)),
+                _ => ScalarValue::Int64(Some(x)),
+            })
+        }
+        "UInt8" | "UInt16" | "UInt32" | "UInt64" if digits(v, 20) => {
+            let x: u64 = v.parse().ok()?;
+            Some(match type_name {
+                "UInt8" => ScalarValue::UInt8(Some(u8::try_from(x).ok()?)),
+                "UInt16" => ScalarValue::UInt16(Some(u16::try_from(x).ok()?)),
+                "UInt32" => ScalarValue::UInt32(Some(u32::try_from(x).ok()?)),
+                _ => ScalarValue::UInt64(Some(x)),
+            })
+        }
+        "Utf8" => Some(ScalarValue::Utf8(Some(v.to_string()))),
+        "LargeUtf8" => Some(ScalarValue::LargeUtf8(Some(v.to_string()))),
+        "Utf8View" => Some(ScalarValue::Utf8View(Some(v.to_string()))),
+        _ => None,
+    }
 }
 
 /// `lookup` of a key already typed (`typed`).
@@ -121,6 +155,7 @@ async fn found_one(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str, Sc
 /// A SQL point query: exactly `SELECT <columns or *> FROM <upsert table> WHERE <key> = <value>
 /// [AND …]` naming every key column, and nothing else. The value may be a literal or a parameter
 /// (`$1`: a prepared statement's, whose columns and parameter types are known without planning).
+#[derive(Clone)]
 pub struct Point {
     pub table: String,
     pub meta: Arc<TableMeta>,
@@ -128,17 +163,26 @@ pub struct Point {
     pub shown: Vec<String>,      // what its answer calls them (`SELECT name AS n`: n)
     pub key: Vec<Option<String>>, // each key column's value, in key order (None: a parameter)
     params: HashMap<String, String>, // a key column a parameter stands for -> its name (`$1`: "1", `$id`: "id")
+    schema: datafusion::arrow::datatypes::SchemaRef, // its answer's columns (`shown`), made once here, not per lookup
+    read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types
 }
 
 impl Point {
-    /// Its answer's columns.
-    pub fn schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { self.typed(&self.shown) }
-
-    /// The columns it reads, by their table's names, as the answer's types.
-    fn typed(&self, names: &[String]) -> Result<datafusion::arrow::datatypes::SchemaRef> {
-        let types: HashMap<&str, &str> = self.meta.columns().collect();
-        crate::answer::schema(&self.names.iter().zip(names).map(|(c, n)| (n.clone(), types[c.as_str()].to_string())).collect::<Vec<_>>())
+    /// A point query's plan, with its answer's and read columns made now, so a lookup builds its answer with no schema to
+    /// make. An error means SQL answers the statement (`point_of`).
+    pub fn new(table: String, meta: Arc<TableMeta>, names: Vec<String>, shown: Vec<String>, key: Vec<Option<String>>, params: HashMap<String, String>) -> Result<Point> {
+        let types: HashMap<&str, &str> = meta.columns().collect();
+        let schema_of = |labels: &[String]| -> Result<datafusion::arrow::datatypes::SchemaRef> {
+            let columns = names.iter().zip(labels).map(|(c, n)| Ok((n.clone(), types.get(c.as_str()).with_context(|| format!("column {c} isn't in its table"))?.to_string())))
+                .collect::<Result<Vec<_>>>()?;
+            crate::answer::schema(&columns)
+        };
+        let (schema, read) = (schema_of(&shown)?, schema_of(&names)?);
+        Ok(Point { table, meta, names, shown, key, params, schema, read })
     }
+
+    /// Its answer's columns.
+    pub fn schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { Ok(self.schema.clone()) }
 
     /// What it holds of its own, as the node's line counts it (its table's meta is the catalog's, shared).
     fn bytes(&self) -> usize {
@@ -146,6 +190,7 @@ impl Point {
         std::mem::size_of::<Point>() + self.table.len() + self.names.iter().chain(&self.shown).map(text).sum::<usize>()
             + self.key.iter().map(|k| 24 + k.as_ref().map_or(0, |k| k.len())).sum::<usize>()
             + self.params.iter().map(|(k, v)| text(k) + text(v)).sum::<usize>()
+            + self.schema.fields().iter().chain(self.read.fields().iter()).map(|f| 64 + f.name().len()).sum::<usize>()
     }
 
     /// Which types its columns are (`pg_types`: a uuid, json, jsonb, varchar(n) or named enum): its table's own, by name.
@@ -188,8 +233,8 @@ impl Point {
     /// A row of its table (its columns by the table's names, as `lookup_versioned` or a transaction gives it) as its answer: its
     /// columns, by name (a row from before an ADD COLUMN lacks one), under the names its answer gives them.
     pub fn shaped(&self, r: &RecordBatch) -> Result<RecordBatch> {
-        let read = crate::query::conform(r, &self.typed(&self.names)?)?;
-        Ok(RecordBatch::try_new(self.schema()?, read.columns().to_vec())?)
+        let read = crate::query::conform(r, &self.read)?;
+        Ok(RecordBatch::try_new(self.schema.clone(), read.columns().to_vec())?)
     }
 
     /// The row of `key` (`key_by`), or no rows: as its columns.
@@ -223,6 +268,14 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Arc<Point>>> {
             return Ok(p.clone());
         }
     }
+    // (a text that differs from one worked out only in its literals: the same plan, with its key's values from these)
+    let shape = form(sql);
+    let forms = lake.state::<PointForms>()?;
+    if let Some((f, lits)) = &shape {
+        if let Some(p) = by_form(lake, &forms, f, lits, now) {
+            return Ok(Some(p));
+        }
+    }
     let p = point_of(lake, sql).await?.map(Arc::new);
     // (a plan holds its table's columns and files, which its entry says: the rows are read live, so only the entry keeps it)
     let kept = match &p {
@@ -230,9 +283,99 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Arc<Point>>> {
         None => crate::store::KeptBy::At(now),
     };
     let bytes = 64 + sql.len() + p.as_ref().map_or(0, |p| p.bytes());
-    let left = plans.0.lock().unwrap().put(sql.to_string(), (kept, p.clone()), bytes);
+    let left = plans.0.lock().unwrap().put(sql.to_string(), (kept.clone(), p.clone()), bytes);
     drop(left); // (after the lock)
+    if let (Some((f, lits)), Some(p)) = (&shape, &p) {
+        if let Some(slots) = key_slots(p, lits) {
+            let bytes = 64 + f.len() + p.bytes() + 8 * slots.len();
+            let left = forms.0.lock().unwrap().put(f.clone(), (kept, p.clone(), slots), bytes);
+            drop(left); // (after the lock)
+        }
+    }
     Ok(p)
+}
+
+/// The plan kept under a text's `form` (`PointForms`), with its key's values from the text's literals `lits`, if the plan
+/// still holds. A clone with its key replaced: the kept plan itself is not touched.
+fn by_form(lake: &Lake, forms: &PointForms, form: &str, lits: &[&str], now: u64) -> Option<Arc<Point>> {
+    let mut map = forms.0.lock().unwrap();
+    let (kept, p, slots) = map.get(form)?;
+    if !kept.holds(&lake.cat, now) {
+        return None;
+    }
+    let key = slots.iter().zip(&p.meta.key).map(|(&j, k)| Some(spelled(&p.meta, k, lits.get(j)?.to_string()))).collect();
+    Some(Arc::new(Point { key, ..p.as_ref().clone() }))
+}
+
+/// Which literal of `lits` holds each of `p`'s key values, in key order, when each is exactly one literal's and no literal
+/// serves two keys. None otherwise, so the text is parsed each time: `id = 2*3` folds to 6, which is none of its literals;
+/// `k1 = 5 AND k2 = 5` could be either. The count must match too: then the literals are the key's and nothing else.
+fn key_slots(p: &Point, lits: &[&str]) -> Option<Vec<usize>> {
+    if !p.params.is_empty() || lits.len() != p.key.len() {
+        return None;
+    }
+    let mut used = vec![false; lits.len()];
+    p.meta.key.iter().zip(&p.key).map(|(k, v)| {
+        let v = v.as_ref()?;
+        let mut hits = (0..lits.len()).filter(|&j| spelled(&p.meta, k, lits[j].to_string()) == *v);
+        let j = hits.next()?;
+        (hits.next().is_none() && !std::mem::replace(&mut used[j], true)).then_some(j)
+    }).collect()
+}
+
+/// A text's form: the text with each number and plain string literal taken out (`\u{1}n` for a number, `\u{1}s` for a
+/// string), and each literal's text in order. Two texts of one form parse to the same tree but for their literals' values,
+/// so a plan worked out for one serves the other (`by_form`). The kind of each literal is in the form. This is an allow
+/// list, and conservative: None for anything it doesn't read as plain SQL (a `$`, a sign, a comment, a backtick, a
+/// backslash, a non-ASCII byte outside quotes), so such a text is parsed as before. It is its own pass over the bytes,
+/// not `text::tokens`: a pass over a short text's bytes costs far less than the tokenizer, which the profile names
+/// inside the parse's 9.5 µs. The tests tie it to the tokenizer.
+fn form(sql: &str) -> Option<(String, Vec<&str>)> {
+    if sql.len() > 4096 || sql.bytes().any(|b| b == 1 || b == b'\\') {
+        return None;
+    }
+    let b = sql.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let (mut out, mut lits, mut copied, mut i) = (String::with_capacity(sql.len()), vec![], 0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'\'' => {
+                if i > 0 && ident(b[i - 1]) {
+                    return None; // (E'…', N'…', B'…', X'…': not a plain string)
+                }
+                let end = i + 1 + b.get(i + 1..)?.iter().position(|&c| c == b'\'')?;
+                if b.get(end + 1) == Some(&b'\'') {
+                    return None; // (an escaped quote, `'a''b'`)
+                }
+                out.push_str(sql.get(copied..i)?);
+                out.push_str("\u{1}s");
+                lits.push(sql.get(i + 1..end)?);
+                i = end + 1;
+                copied = i;
+            }
+            b'"' => i = i + 1 + b.get(i + 1..)?.iter().position(|&c| c == b'"')? + 1, // (a quoted name: its digits are no literal)
+            b'0'..=b'9' if i > 0 && ident(b[i - 1]) => i += 1, // (a digit in a name: `t1`, `a_3`)
+            b'0'..=b'9' if i > 0 && b[i - 1] == b'.' => return None, // (`.5`)
+            b'0'..=b'9' => {
+                let end = i + b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+                if b.get(end).is_some_and(|&c| c == b'.' || ident(c)) {
+                    return None; // (`1.5`, `1e3`, `0x1F`, `5abc`)
+                }
+                out.push_str(sql.get(copied..i)?);
+                out.push_str("\u{1}n");
+                lits.push(sql.get(i..end)?);
+                i = end;
+                copied = i;
+            }
+            c if ident(c) || matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'=' | b',' | b'.' | b'(' | b')' | b'*') => i += 1,
+            _ => return None,
+        }
+    }
+    if lits.is_empty() {
+        return None; // (no literal: the exact text's plan covers it)
+    }
+    out.push_str(sql.get(copied..)?);
+    Some((out, lits))
 }
 
 /// The statements `point` worked out on a lake, by statement, with what each was worked out from (`KeptBy`: the versions
@@ -255,6 +398,20 @@ impl crate::lake_state::LakeState for PointPlans {
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self.0.clone()) }
 }
 
+/// The point queries worked out, by their text's form (`form`: its literals taken out), with the plan, and the slot of each
+/// key value's literal (`key_slots`): a text that differs only in its key's values needs no parse. The newest 1024, charged
+/// to the lake's line like `PointPlans`.
+pub struct PointForms(Arc<Mutex<ByteLru<String, (crate::store::KeptBy, Arc<Point>, Vec<usize>)>>>);
+
+impl crate::lake_state::LakeState for PointForms {
+    const NAME: &'static str = "point_forms";
+    const ABOUT: &'static str = "the point queries worked out, by their text's form (its literals taken out), so a text that differs only in its key's values needs no parse";
+
+    fn make() -> Self { PointForms(Arc::new(Mutex::new(ByteLru::new(usize::MAX).with_count(1024)))) }
+
+    fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self.0.clone()) }
+}
+
 /// Each of a lake's tables' `Tail`, by table: the newest 16 tables', each charged its index to the lake's line, which
 /// takes them back when it needs the memory (`cache_bytes{cache="tail_keys"}`).
 pub struct TailKeys(Arc<Mutex<ByteLru<String, Arc<Mutex<Tail>>>>>);
@@ -268,7 +425,7 @@ impl crate::lake_state::LakeState for TailKeys {
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self.0.clone()) }
 }
 
-async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
+pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
     use datafusion::sql::sqlparser::ast::*;
     let head = sql.trim_start();
     if !head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) || !sql.to_lowercase().contains(" where ") {
@@ -291,7 +448,7 @@ async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
     }
     let Some((key, params)) = key_of(&meta, filter) else { return Ok(None) };
     let Some((names, shown)) = answered(&meta, name, &s.projection) else { return Ok(None) };
-    Ok(Some(Point { table, meta, names, shown, key, params }))
+    Ok(Point::new(table, meta, names, shown, key, params).ok())
 }
 
 /// The columns a lookup's `SELECT` list reads, and what its answer calls each: `*`, or columns of `from` by name, bare
@@ -1112,9 +1269,73 @@ mod tests {
         assert!(full - empty <= 100_000 * 24 * 3, "not wildly more: {full}");
 
         let meta = Arc::new(TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into())]));
-        let p = |b: &str| Point { table: "t".into(), meta: meta.clone(), names: vec!["a".into(), "b".into()], shown: vec!["a".into(), "b".into()], key: vec![Some(b.into())], params: HashMap::new() };
+        let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], vec![Some(b.into())], HashMap::new()).unwrap();
         assert_eq!(p(&"x".repeat(1000)).bytes() - p("").bytes(), 1000, "its key's text");
         assert!(p("").bytes() < 1024, "its table's columns aren't its own");
+    }
+
+    /// A key part typed by its column's type name is typed as the parse and cast type it: the same values, and the same
+    /// error for a value out of its type's range or not a number.
+    #[test]
+    fn a_key_typed_by_its_type_name_types_as_the_cast_does() {
+        let cases: [(&str, &[&str]); 4] = [("Int32", &["7", "-7", "007", "0", "2147483647", "+1"]), ("Int64", &["-9223372036854775808", "123"]), ("UInt8", &["0", "255", "007"]), ("Utf8", &["", "007", "x y"])];
+        for (t, values) in cases {
+            let mut meta = TableMeta::with_columns(vec![("k".into(), t.into())]);
+            meta.key = vec!["k".into()];
+            let dt: DataType = t.parse().unwrap();
+            for v in values {
+                let got = typed(&meta, &[v.to_string()]).unwrap();
+                assert_eq!(got[0].1, ScalarValue::try_from_string(v.to_string(), &dt).unwrap(), "{t} {v:?}");
+            }
+        }
+        let mut meta = TableMeta::with_columns(vec![("k".into(), "Int32".into())]);
+        meta.key = vec!["k".into()];
+        for bad in ["99999999999", "-", "1.5"] {
+            assert!(typed(&meta, &[bad.to_string()]).is_err(), "{bad:?} isn't an Int32");
+        }
+        let mut narrow = TableMeta::with_columns(vec![("k".into(), "UInt8".into())]);
+        narrow.key = vec!["k".into()];
+        assert!(typed(&narrow, &["300".to_string()]).is_err(), "300 isn't a UInt8");
+        let mut wrong = TableMeta::with_columns(vec![("k".into(), "Int64".into())]);
+        wrong.key = vec!["k".into()];
+        assert!(typed(&wrong, &["abc".to_string()]).is_err(), "abc isn't an Int64");
+    }
+
+    /// `form` takes each number and plain string literal out, in order, and says None for any text it doesn't read as plain
+    /// SQL: each None case is one a sign, a comment, a dollar, an escape or a number's shape would change.
+    #[test]
+    fn a_text_is_its_form_with_its_literals_taken_out() {
+        assert_eq!(form("SELECT v FROM k WHERE id = 48213"), Some(("SELECT v FROM k WHERE id = \u{1}n".into(), vec!["48213"])));
+        assert_eq!(form("SELECT v FROM k WHERE name = 'ab c'"), Some(("SELECT v FROM k WHERE name = \u{1}s".into(), vec!["ab c"])));
+        assert_eq!(form("SELECT t1, \"col 2\", a_3 FROM k WHERE id = 7"), Some(("SELECT t1, \"col 2\", a_3 FROM k WHERE id = \u{1}n".into(), vec!["7"])));
+        assert_eq!(form("SELECT v FROM k WHERE a = 1 AND b = 'x'").map(|(_, l)| l), Some(vec!["1", "x"]));
+        let long = format!("SELECT v FROM k WHERE id = 1 {}", "x".repeat(4096));
+        let none = ["SELECT v FROM k WHERE id = $1", "SELECT v FROM k WHERE n = 'a''b'", "SELECT v FROM k WHERE n = E'x'", "SELECT v FROM k WHERE id = 1.5",
+                    "SELECT v FROM k WHERE id = 1e3", "SELECT v FROM k WHERE id = 0x1F", "SELECT v FROM k WHERE id = .5", "SELECT v FROM k WHERE id = -5",
+                    "SELECT v FROM k WHERE id = +5", "SELECT v FROM k WHERE id = 5 -- c", "SELECT v FROM k WHERE id = 5 /* c */", "SELECT v FROM k WHERE `id` = 5",
+                    "SELECT v FROM k WHERE id = 5::int", "SELECT v FROM k WHERE n = 'x", "SELECT v FROM k WHERE \"n = 'x'", "SELECT v FROM k WHERE id = 1 AND \"x",
+                    "SELECT v FROM k WHERE id = 5\\", long.as_str(), "SELECT v FROM k WHERE id IS NULL", "SELECT v FROM k WHERE id = 1 é"];
+        for sql in none {
+            assert_eq!(form(sql), None, "{sql:.60}");
+        }
+    }
+
+    /// `form`'s literals are the tokenizer's: for each text it reads, the number and string tokens are its literals, in order.
+    #[test]
+    fn a_forms_literals_are_the_tokenizers() {
+        use datafusion::sql::sqlparser::tokenizer::Token;
+        let texts = ["SELECT v FROM k WHERE id = 48213", "SELECT v FROM k WHERE name = 'ab c'", "SELECT t1, \"col 2\", a_3 FROM k WHERE id = 7",
+                     "SELECT v FROM k WHERE a = 1 AND b = 'x' AND c = 22", "SELECT v FROM k WHERE id = (5)", "SELECT v FROM k WHERE id = 5*1 AND w = 'a b'"];
+        for sql in texts {
+            let (_, lits) = form(sql).unwrap_or_else(|| panic!("{sql}: a form"));
+            let toks = crate::text::tokens(sql).unwrap();
+            let got: Vec<&str> = toks.toks.iter().filter_map(|t| match t {
+                Token::Number(n, _) => Some(n.as_str()),
+                Token::SingleQuotedString(s) => Some(s.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(got, lits, "{sql}");
+        }
     }
 
     /// A lookup's columns may be named as ORMs write them: with an alias, or by the table (`kv.name`). What SQL would answer

@@ -81,12 +81,13 @@ pub fn parse(here: &str, text: &str) -> Path {
 /// The path the current session set, if it set one other than this lake's public (else None). A session that set none,
 /// of a principal under WRITES TO BRANCH, starts in its branch once it is attached here (`home`).
 pub fn current(lake: &Lake) -> Option<Path> {
-    let here = lake_name(lake);
+    // (the lake's name is worked out only where there is a path or a branch: a statement asks this about four times, and
+    // most sessions have neither)
     let path = match crate::set::shown("search_path") {
-        Some(text) => parse(&here, &text),
-        None => home(&here)?,
+        Some(text) => parse(&lake_name(lake), &text),
+        None => home(lake)?,
     };
-    (path != Path::plain(&here)).then_some(path)
+    (path != Path::plain(&path.here)).then_some(path)
 }
 
 /// The request being served's principal: this file's one read of the task's caller (`tools/scope_check.py`), for the
@@ -96,9 +97,9 @@ fn asker() -> Option<crate::auth::Principal> { crate::auth::current() }
 /// Where a principal under WRITES TO BRANCH starts (step 6 piece 6d): its branch's public, as `USE DATABASE` puts a
 /// session there (`agent::ready` makes it as it signs in). Its branch, attached or not: one that isn't (it couldn't be
 /// made, or it expired unused) is refused by name (`world`), never read as this lake's (12-05 audit M2). None: this lake's.
-fn home(here: &str) -> Option<Path> {
+fn home(lake: &Lake) -> Option<Path> {
     let branch = asker()?.scope.branch()?.to_string();
-    Some(Path { here: here.to_string(), entries: vec![(branch, PUBLIC.to_string())] })
+    Some(Path { here: lake_name(lake), entries: vec![(branch, PUBLIC.to_string())] })
 }
 
 /// The refusal of a path's database that isn't attached (detached or dropped since the path was set, or a WRITES TO

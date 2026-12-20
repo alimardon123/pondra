@@ -23,7 +23,7 @@ use crate::calls::Call;
 use crate::log::now_ms;
 use crate::needs::Need;
 use crate::members::{self, Members};
-use crate::lifecycle::Guest;
+use crate::lifecycle::{Beside, Guest};
 use crate::replica::ReplicaLog;
 use crate::store::{Frame, Lake, Store};
 use crate::terms::{alive, claim, deaf, gone_here, holder, latest, listen, lock_dir, lock_path, mark_alive, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
@@ -36,28 +36,14 @@ use std::time::Duration;
 const STARTUP: Duration = Duration::from_secs(30); // a new leader may need this long to open the catalog
 
 /// What a node says to its leader beside its release: the oldest start (ms, its clock) of its running statements and the
-/// header that says it (`readings.rs`, which its host knows and this module doesn't name), None while none runs. Its
-/// start says too whether the node is busy (`yields`).
+/// header that says it (`readings.rs`, which its host knows and this module doesn't name), None while none runs.
 pub type Said = Arc<dyn Fn() -> Option<(&'static str, u64)> + Send + Sync>;
 const CUT_OFF: Duration = Duration::from_secs(15); // a leader that hasn't reached the bucket this long steps aside
 const THERE: Duration = Duration::from_secs(60); // how long past its lease a leader followers can't reach but that is there keeps its term (`still_there`)
 pub const CUT_OFF_HEADER: &str = "x-pondra-cut-off"; // (a heartbeat's answer from a leader cut off)
-/// A statement that has run this long makes its node busy: about to claim the next term, it first waits `YIELD` for
-/// another member to claim it (`yields`). Every client's statement counts from its start, a write that reads no file too
-/// (`readings::running`, held by `audit::statement`; a procedure's or a script's statements each count from theirs,
-/// `audit::Call`), and every statement reading the lake (its reading, begun in
-/// `query::session_for`), a background job's too (a task's shard, a view's rerun): a failover can come `YIELD` later while
-/// every member runs one, which a job's rerun doesn't need, but one count keeps one rule.
-const BUSY: Duration = Duration::from_secs(1);
-/// How long a busy node waits for another member to claim the next term instead of it (`yields`).
-const YIELD: Duration = Duration::from_secs(3);
-/// How long a node running spread parts but no client's statement waits (`Drain::parts`, `yields`): less than `YIELD`, so
-/// where no member is idle, it claims and a node running a statement follows it (the statement's answer is kept; the parts'
-/// coordinators run them again).
-const PART_YIELD: Duration = Duration::from_secs(1);
-/// How long a follower's spread parts must have been quiet before it restarts to follow a newer leader (`before_following`).
-/// A spread's steps on one member can be this far apart (in production, the coordinator's /healthz probes of a member it has lost,
-/// up to 5 s, before its stand-in reruns). A follower with no part running restarts at once.
+/// How long a node's spread parts must have been quiet before it halts or restarts to follow a newer leader (`before_following`,
+/// `retire`). A spread's steps on one member can be this far apart (in production, the coordinator's /healthz probes of a member
+/// it has lost, up to 5 s, before its stand-in reruns). A node with no part running halts or restarts at once.
 const QUIET: Duration = Duration::from_secs(5);
 
 pub struct Cluster {
@@ -70,6 +56,8 @@ pub struct Cluster {
     view_offers: Mutex<Option<BTreeMap<String, Vec<Need>>>>, // follower: their offers (`Cluster::offers`), as told with them (None: a leader that doesn't)
     last_ok: Mutex<Instant>,                 // follower: last heartbeat the leader answered
     heard: std::sync::atomic::AtomicBool,    // follower: the leader has answered us at least once
+    /// A follower's mirror tasks (`mirror`), kept so a node started beside this one can start once they have stopped (`stop_mirror`).
+    mirrored: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     cut_off: std::sync::atomic::AtomicBool,       // leader: it can't reach the bucket (`keep_alive`)
     others: std::sync::atomic::AtomicBool,        // leader cut off: another node was there meanwhile
     may_lead: bool, // false: our store is another node's (pondra://), which leads: we never claim a term (`served.rs`)
@@ -91,6 +79,20 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// Keeps the mirror tasks `mirror` started, so `stop_mirror` can stop them.
+    pub fn mirroring(&self, handles: Vec<tokio::task::JoinHandle<()>>) { self.mirrored.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(handles) }
+
+    /// Stops the mirror tasks and waits until they have ended: when it returns, nothing more goes into the replica log. Each
+    /// frame and its `hold` are synchronous, so aborting between frames tears no replica write.
+    pub async fn stop_mirror(&self) {
+        // The guard is taken and dropped in its own statement: it isn't held across the await (the future isn't `Send`).
+        let hs = std::mem::take(&mut *self.mirrored.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for h in hs {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
     /// Follow a live leader; lead if nobody leads (or the latest term is ours, and we're coming back
     /// from our own restart: `coming_back`). `may_lead` false: our store is another node's (`pondra://`),
     /// which leads its lake; we follow it, and wait for it, and never claim a term (invariant 299). `serves_store`
@@ -341,12 +343,12 @@ impl Cluster {
                             self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]);
                         }
                         Ok(_) if reached.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) => {
-                            if let Some(t) = self.yields(&store, &said).await {
-                                self.before_following(Some(&t), &said).await;
-                                self.node.life.restart(&format!("term {} has a newer leader", t.n), &[]);
-                            }
-                            if self.claim_next(&store, &lake, &said).await.is_ok() {
-                                self.node.life.restart("the leader can't reach the bucket: the next term was claimed", &[]);
+                            if let Ok(ours) = self.claim_next(&store, &lake, &said).await {
+                                let why = "the leader can't reach the bucket: the next term was claimed";
+                                if ours {
+                                    self.won(why).await;
+                                }
+                                self.node.life.restart(why, &[]);
                             }
                         }
                         Ok(_) => {}
@@ -378,16 +380,14 @@ impl Cluster {
                     }
                     // A leader that stepped down is gone for good: the next term at once.
                     Err(_) if self.may_lead && stepped_down(&store, self.leader.n).await => {
+                        let why = "the leader stepped down";
                         match latest(&store).await {
                             Ok(Some(t)) if t.n > self.leader.n => self.before_following(Some(&t), &said).await,
-                            _ => match self.yields(&store, &said).await {
-                                Some(t) => self.before_following(Some(&t), &said).await,
-                                None => {
-                                    self.claim_next(&store, &lake, &said).await.ok();
-                                }
+                            _ => if self.claim_next(&store, &lake, &said).await.unwrap_or(false) {
+                                self.won(why).await
                             },
                         }
-                        self.node.life.restart("the leader stepped down", &[]);
+                        self.node.life.restart(why, &[]);
                     }
                     // A member that lost the leader takes over after the lease (if no peer still
                     // hears it). One that never reached it — say, outside the cluster's network —
@@ -400,13 +400,12 @@ impl Cluster {
                         Ok(_) if self.peer_sees_leader().await => {}     // only our link to the leader is down
                         Ok(_) if slow && still_there(&store, &self.leader, &mut ear, &mut there_since).await => {} // a leader there, slow to reach
                         Ok(_) => {
-                            match self.yields(&store, &said).await {
-                                Some(t) => self.before_following(Some(&t), &said).await,
-                                None => {
-                                    self.claim_next(&store, &lake, &said).await.ok(); // we win the term, or someone else does
-                                }
+                            let why = "the leader stopped answering (and no peer hears it): the next term was claimed";
+                            // (we win the term, or someone else does)
+                            if self.claim_next(&store, &lake, &said).await.unwrap_or(false) {
+                                self.won(why).await;
                             }
-                            self.node.life.restart("the leader stopped answering (and no peer hears it): the next term was claimed", &[]);
+                            self.node.life.restart(why, &[]);
                         }
                         Err(_) => {} // can't reach the bucket either: wait
                     },
@@ -494,28 +493,38 @@ impl Cluster {
     /// there: then it restarts at once, as before.)
     fn led_elsewhere(&self, t: &Term) -> bool { t.n > self.leader.n && !t.addr.is_empty() && t.addr != self.addr && t.addr != self.leader.addr }
 
-    /// Before restarting to follow `t`: new requests are turned away and the running ones answer, for at most
-    /// `follow_bound`, while this node tells `t`'s leader each second what they read (`tell`). So a leader change cuts no
-    /// long statement or spread part here. Its job runner starts no new turn (`following`), and its view is emptied: `nodes()` is then empty,
-    /// so no shard and no new spread runs here, and the new leader's placement (`place::Shards::here`) never lists it, since it
-    /// never beats the new leader. A run already going finishes or fails; its commit is fenced by its progress mark.
+    /// This node follows its leader no more: its job runner starts no new turn (`Drain::follows`), new requests are turned away
+    /// (`Drain::begin`), and its view is emptied, so no shard and no new spread part is placed here (`before_following`, `won`).
+    fn stop_following(&self) {
+        self.node.drain.follows();
+        self.node.drain.begin();
+        *self.view.lock().unwrap() = vec![];
+        *self.view_releases.lock().unwrap() = None;
+        *self.view_offers.lock().unwrap() = None;
+    }
+
+    /// Before following `t`, this node's host starts a node beside it that follows `t` (`beside`), which this node's old node
+    /// then retires from; where it can't, this node restarts once its requests answer, for at most `follow_bound`, while it
+    /// tells `t`'s leader what they read (`tell`). Either way new requests are turned away, its view is emptied (no shard or
+    /// spread part is placed here), and a run already going finishes or fails, fenced by its progress mark.
     async fn before_following(&self, t: Option<&Term>, said: &Said) {
         let Some(t) = t.filter(|t| self.led_elsewhere(t)) else { return };
         let bound = follow_bound(&self.node);
         if bound.is_zero() {
             return;
         }
-        self.node.drain.follows();
-        self.node.drain.begin();
-        *self.view.lock().unwrap() = vec![];
-        *self.view_releases.lock().unwrap() = None;
-        *self.view_offers.lock().unwrap() = None;
+        self.stop_following();
         let tell = async {
             loop {
                 self.tell(&t.addr, said).await;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
+        // (the new node's first beat comes only once it has started, while this node says its oldest statement to the leader
+        // from the first second: so this node tells too, until it halts: `a_new_leader_deletes_no_file_a_followers_old_node_still_reads`)
+        if self.beside(&format!("term {} is led by {}", t.n, t.addr), Beside::Follow).await {
+            return tell.await; // (until the host halts this node, once its requests and parts answered: `kept::retire`)
+        }
         let left = tokio::select! {
             left = self.node.drain.settle(0, bound, QUIET, |left| eprintln!("term {} is led by {}: this node restarts to follow it once its {left} running request(s) and spread part(s) answer (at most {} s)", t.n, t.addr, bound.as_secs_f64())) => left,
             _ = tell => 0,
@@ -528,21 +537,23 @@ impl Cluster {
         }
     }
 
-    /// About to claim the next term while one of this node's statements has run `BUSY` or more (the oldest start it says, `said`):
-    /// waits `YIELD` for another member to claim it instead, so this node follows it (`before_following`) and the statement isn't
-    /// cut by the claimer's restart; while only spread parts run here (`Drain::parts`), `PART_YIELD`. The term another member
-    /// claimed meanwhile, or None: claim. (Failover is `YIELD` later only when every member runs a statement.)
-    async fn yields(&self, store: &Store, said: &Said) -> Option<Term> {
-        let busy = said().is_some_and(|(_, at)| crate::clock::wall_ms().saturating_sub(at) >= BUSY.as_millis() as u64);
-        let wait = match (busy, self.node.drain.parts() > 0) {
-            (true, _) => YIELD,
-            (false, true) => PART_YIELD,
-            (false, false) => return None,
-        };
-        tokio::time::sleep(wait).await;
-        match latest(store).await {
-            Ok(Some(t)) if self.led_elsewhere(&t) => Some(t),
-            _ => None,
+    /// This node's host starts a node beside it (`Lifecycle::hand_over`, ADR-077): one that leads the term this node claimed,
+    /// or one that follows the newest term. This node follows no more (`stop_following`, done by the caller), and its mirror has
+    /// ended before it asks (`stop_mirror`, awaited), so nothing more goes into the replica log the new node is handed
+    /// (invariant 497). False where the host can't. (On a host that can't hand over, the stop is harmless: an aborted mirror
+    /// never calls its `down`, so the old node's catalog stays at the leader's last published mark, and it takes no new request.)
+    async fn beside(&self, why: &str, beside: Beside) -> bool {
+        self.stop_mirror().await;
+        self.node.life.hand_over(why, beside)
+    }
+
+    /// This node claimed the term after its leader's (`claim_next`: Ok(true)), with `why`: a node beside it leads it
+    /// (`beside`), and this task waits for this node's halt. Returns where the host can't: the caller restarts to lead.
+    /// (Then this node already follows no more, so its rejoin waits for spread parts placed here meanwhile, at most its bound.)
+    async fn won(&self, why: &str) {
+        self.stop_following();
+        if self.beside(why, Beside::Lead(self.leader.n + 1)).await {
+            std::future::pending::<()>().await
         }
     }
 
@@ -626,11 +637,23 @@ impl Members for Cluster {
 /// leader's status) asks here, and answers 404 when there is none.
 pub fn of(app: &crate::app::App) -> Option<&Cluster> { app.members.as_any().downcast_ref::<Cluster>() }
 
-/// How long a node that follows a newer term led elsewhere lets its requests answer before it restarts (`PONDRA_FOLLOW_DRAIN_SECS`,
-/// 300; 0: as a claimer's restart): no claim waits on it, so no lease bounds it, as `drain::rejoin`'s cap does a claimer's. Its
+/// How long a node that follows a newer term led elsewhere lets its requests answer before it halts (beside the node that
+/// follows, `retire`) or restarts (where its host can't start one: `before_following`): `PONDRA_FOLLOW_DRAIN_SECS`, 300; 0: as a
+/// claimer's restart, at once. No claim waits on it, so no lease bounds it, as `drain::rejoin`'s cap does a claimer's. Its
 /// own settings first, as `tier.rs` reads its own, else the table's.
 fn follow_bound(node: &crate::node_state::NodeState) -> Duration {
     node.settings.parse::<f64>("PONDRA_FOLLOW_DRAIN_SECS").and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or_else(|| crate::env::secs("PONDRA_FOLLOW_DRAIN_SECS"))
+}
+
+/// The old node, which a node started beside it leads or follows from now (ADR-077 part 2: `node::kept`), before it halts:
+/// its running requests and spread parts answer, as long as they run and for at most `follow_bound`, as a follower's do
+/// before it restarts (`before_following`). The node beside it counts what they read: its lake adopted this one's `Readings`.
+pub(crate) async fn retire(node: &crate::node_state::NodeState) {
+    let bound = follow_bound(node);
+    let left = node.drain.settle(0, bound, QUIET, |left| eprintln!("the node beside serves now: this one halts once its {left} running request(s) and spread part(s) answer (at most {} s)", bound.as_secs_f64())).await;
+    if left > 0 {
+        eprintln!("the node retiring halts with {left} request(s) still running after {} s (PONDRA_FOLLOW_DRAIN_SECS)", bound.as_secs_f64());
+    }
 }
 
 /// Does term `t`'s leader answer from here, as its leader?
@@ -651,7 +674,7 @@ fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bo
     // its first answer, not 30 s later, so the restart check in `follow` can fire)
     let last_ok = Mutex::new(if may_lead { Instant::now() + STARTUP } else { Instant::now() }); // until we first hear from the leader
     let (beats, heard) = (Default::default(), Default::default());
-    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
+    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, mirrored: Default::default(), cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
 }
 
 /// A guest that writes through the bucket's inbox (`Cluster::guest`): it reads the lake as a `Reads` guest does, and says so.
@@ -763,12 +786,12 @@ fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
 /// (`replica`) of a leader that replicates commits also keeps every change on local disk and
 /// says so: that is what lets the leader acknowledge a write before the bucket has it. `down` says whether the leader's
 /// commit stream is down (`watch_leader` reads it: a read-only node then looks for a new leader).
-pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<ReplicaLog>>, down: Arc<std::sync::atomic::AtomicBool>) {
+pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<ReplicaLog>>, down: Arc<std::sync::atomic::AtomicBool>) -> Vec<tokio::task::JoinHandle<()>> {
     // Acks, coalesced: however many changes arrive meanwhile, one request says "up to here".
     let (held, mut to_ack) = tokio::sync::watch::channel((0u64, 0u64, 0u64)); // term, first, last
     let l = leader.clone();
     let node = lake.node.clone();
-    lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+    let acks = lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         while to_ack.changed().await.is_ok() {
             let (term, first, upto) = *to_ack.borrow_and_update();
             let ack = Call::post(format!("/cluster/ack?from={me}&term={term}&first={first}&upto={upto}"), bytes::Bytes::new());
@@ -816,7 +839,8 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
         down.store(true, std::sync::atomic::Ordering::Relaxed);
         gone.upgrade().iter().for_each(|lake| lake.cat.heard(None));
     };
-    lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, members::follow(Arc::downgrade(&lake), open, frame, down, true));
+    let follow = lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, members::follow(Arc::downgrade(&lake), open, frame, down, true));
+    vec![acks, follow]
 }
 
 /// Is this node coming back to its own term `t` after its own restart (an exec, Windows' new process,
@@ -838,6 +862,15 @@ fn coming_back(t: &Term, claims: Option<&crate::node_state::Claims>) -> bool {
 /// process's end, let go of it) and clear what it said. Windows may not have let the old process go
 /// yet: then wait for its lock in the background.
 fn relock(t: &Term, node: &Arc<crate::node_state::NodeState>) {
+    // A claim handed over from the old node of this process (`Claims::hand`) is still locked by its own file: a second
+    // open here would wait on that flock for good. So it only says what the term's file says, and keeps its lock.
+    {
+        let claims = node.claims.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, f)) = claims.get(&t.n) {
+            say(f, "");
+            return;
+        }
+    }
     let Some(path) = lock_path(t) else { return };
     let Ok(f) = open_lock(&path) else { return };
     let n = t.n;
@@ -931,5 +964,42 @@ mod tests {
             assert!(hung.elapsed() < Duration::from_secs(15), "a hung leader is passed in about HEARD, not THERE");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
+
+    /// A claim the old node handed over (`Claims::hand`) is still held by this process: `relock` keeps it, clears what the
+    /// term's file says, and opens no second file on it (a second flock would wait on the first for good).
+    #[test]
+    fn relock_keeps_a_handed_over_claim() {
+        let Some(dir) = super::lock_dir() else { return }; // (no folder for lock files here: nothing to relock)
+        let id = "0123456789abcdef0123456789abcdef";
+        let path = dir.join(format!("{id}.lock"));
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        f.try_lock().unwrap();
+        let node = crate::node_state::NodeState::unhosted();
+        node.claims.0.lock().unwrap().insert(1, (path.clone(), f));
+        super::say(&node.claims.0.lock().unwrap()[&1].1, "restarting 1");
+        let t = super::Term { n: 1, addr: String::new(), lock: id.into(), bell: false };
+        super::relock(&t, &node);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "what the term's file says is cleared");
+        assert!(node.claims.0.lock().unwrap().contains_key(&1), "the claim is still held");
+        node.claims.clear();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `stop_mirror` ends the mirror tasks it was given and waits for them: a task that held a clone of `x` lets it go.
+    #[tokio::test]
+    async fn stop_mirror_ends_the_mirror_tasks() {
+        use std::sync::Arc;
+        let node = crate::node_state::NodeState::unhosted();
+        let c = super::made("10.0.0.2:8080", super::Term { n: 9_102, addr: String::new(), lock: String::new(), bell: false }, false, false, false, (false, false), node);
+        let x = Arc::new(());
+        let held = x.clone();
+        let h = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await
+        });
+        c.mirroring(vec![h]);
+        c.stop_mirror().await;
+        assert_eq!(Arc::strong_count(&x), 1, "the task ended, and let its clone go");
     }
 }

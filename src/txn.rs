@@ -1794,9 +1794,12 @@ fn mark_of(t: &mut Txn, name: &str) -> Result<usize> {
     }
 }
 
-/// How long a transaction may sit idle before the idle timeout ends it (`PONDRA_TXN_IDLE_SECS`, 600).
+/// How long a transaction may sit idle before the idle timeout ends it (`PONDRA_TXN_IDLE_SECS`, 600). Read once: each
+/// statement's and each message's end in a transaction asks it (`Busy`, `Talking`), and a read of the environment there
+/// was most of their cost (pgbench -N, 12-20: 13 of 16 samples in 1,000 transactions).
 fn idle_limit() -> Duration {
-    crate::env::secs("PONDRA_TXN_IDLE_SECS")
+    static IDLE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| crate::env::secs("PONDRA_TXN_IDLE_SECS"))
 }
 
 /// The session's setting that bounds its idle transactions as Postgres's does (`set::SESSION`).
@@ -2047,6 +2050,28 @@ pub fn ended_while_idle(named: &Option<crate::temp::Named>) -> Option<anyhow::Er
     named.as_ref().and_then(|n| ended_in(&n.at, &n.name)).map(Idle::ended)
 }
 
+/// How long after its last statement a transaction still counts as at work when its node is told to stop (`working`): an
+/// application's next statement in it comes within milliseconds. One left idle longer is not waited for (`drain::drain`).
+#[cfg(feature = "doors")]
+const WORKING: Duration = Duration::from_secs(1);
+
+/// The transactions in `at`'s book at work (ADR-079): open, and running a statement, answering their client, or with
+/// their last statement ended under `WORKING` ago. A stopping node waits for them (`drain::drain`).
+#[cfg(feature = "doors")]
+pub fn working(at: &crate::temp::Sessions) -> usize {
+    let book = at.book.lock().unwrap();
+    book.txns.iter().filter(|(s, t)| at_work(t, book.talking.contains_key(*s))).count()
+}
+
+/// Is session `s`'s transaction at work, its own message aside? A stopping node takes its statements (`pg.rs`'s
+/// `stopping`). The message being checked holds its session's `talking` mark, so that mark isn't read here: an idle
+/// transaction's next statement would always look at work.
+#[cfg(feature = "doors")]
+pub fn works(at: &crate::temp::Sessions, s: &str) -> bool { at.book.lock().unwrap().txns.get(s).is_some_and(|t| at_work(t, false)) }
+
+#[cfg(feature = "doors")]
+fn at_work(t: &Txn, talking: bool) -> bool { t.state == State::Open && quiet_for(t, talking).is_none_or(|q| q < WORKING) }
+
 /// Before each statement, at each door (ADR-067 §1, §2): the gate (`gate`). The statement runs while the guard it returns
 /// lives: a transaction with a statement in progress isn't idle, even while that statement waits for a lock.
 pub async fn next(app: &crate::app::App, sql: &str) -> Result<Busy> {
@@ -2160,6 +2185,11 @@ pub fn unlock_all(at: &crate::temp::Sessions) -> Vec<Place> {
     at.book.lock().unwrap().txns.values_mut().filter(|t| t.locked).map(|t| { t.locked = false; place(t) }).collect()
 }
 
+/// How long transaction `t` has been quiet: None while a statement of its own runs (`busy`, a wait for a lock included) or
+/// its session answers its client (`talking`). `upkeep` ends one quiet for its idle limit; a stop waits for one quiet under
+/// `WORKING` (`working`).
+fn quiet_for(t: &Txn, talking: bool) -> Option<Duration> { (t.busy == 0 && !talking).then(|| t.used.elapsed()) }
+
 /// Every third of a lock's lease, and a quarter of the shortest idle limit (at most every 30 s, `Book::tick`; at once when
 /// one gets shorter): transactions idle for their limit (`Idle`) end, ended ones older than `ENDED_FOR` are forgotten, and
 /// the locks of the rest are renewed, so a
@@ -2182,7 +2212,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
             let book = &mut *book;
             let (txns, talking) = (&mut book.txns, &book.talking);
             let mut gone = vec![];
-            for t in txns.iter_mut().filter(|(s, t)| t.state == State::Open && t.busy == 0 && !talking.contains_key(*s) && t.used.elapsed() >= t.idle.after).map(|(_, t)| t) {
+            for t in txns.iter_mut().filter(|(s, t)| t.state == State::Open && quiet_for(t, talking.contains_key(*s)).is_some_and(|q| q >= t.idle.after)).map(|(_, t)| t) {
                 if t.locked {
                     gone.push(place(t));
                     t.locked = false;
@@ -4786,6 +4816,32 @@ mod tests {
         let floats = KeysIn::among(col("x"), Arc::new(Float64Array::from(vec![1.0, f64::NAN])))?;
         assert_eq!(floats.to_string(), "pondra_keys_in(x)");
         Ok(())
+    }
+
+    /// A transaction at work (ADR-079): open, and busy, talking or quiet under `WORKING`. `working` counts them, and `works`
+    /// asks one session's, its own message aside; an idle or ended one, or none, is not.
+    #[cfg(feature = "doors")]
+    #[tokio::test(start_paused = true)]
+    async fn a_transaction_at_work_is_one_busy_talking_or_quiet_under_a_second() {
+        let a = std::sync::Arc::new(crate::temp::Sessions::default());
+        let txn = || Txn {
+            id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
+            protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1,
+        };
+        assert_eq!((working(&a), works(&a, "ann~t")), (0, false), "no transaction");
+        a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
+        assert_eq!((working(&a), works(&a, "ann~t")), (1, true), "fresh and open");
+        tokio::time::advance(WORKING).await;
+        assert_eq!((working(&a), works(&a, "ann~t")), (0, false), "quiet for a second: idle");
+        a.book.lock().unwrap().talking.insert("ann~t".into(), 1);
+        assert_eq!((working(&a), works(&a, "ann~t")), (1, false), "answering its client counts; its own message's mark doesn't");
+        a.book.lock().unwrap().talking.remove("ann~t");
+        a.book.lock().unwrap().txns.get_mut("ann~t").unwrap().busy = 1;
+        assert_eq!((working(&a), works(&a, "ann~t")), (1, true), "a statement of its own runs");
+        a.book.lock().unwrap().txns.get_mut("ann~t").unwrap().busy = 0;
+        a.book.lock().unwrap().txns.get_mut("ann~t").unwrap().state = State::Ended(Instant::now());
+        assert_eq!((working(&a), works(&a, "ann~t")), (0, false), "ended");
     }
 
     #[test]

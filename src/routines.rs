@@ -691,7 +691,7 @@ pub(crate) fn bind_given(sql: &str, params: &HashMap<String, Value>) -> Result<S
     Ok(match crate::vars::uses(sql) || !values.is_empty() && sql.contains('$') { // (a value given may be for spark_sql('…')'s text)
         false => sql.to_string(),
         true => match bind_as(sql, &values, numbered) {
-            Err(_) if !crate::vars::uses(sql) => sql.to_string(), // (text sqlparser can't read, using no variable: as it is)
+            Err(e) if !crate::vars::uses(sql) && !refused(&e) => sql.to_string(), // (text sqlparser can't read, using no variable: as it is; a refusal reaches the client)
             out => out?,
         },
     })
@@ -726,6 +726,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
         uses
     });
     let mut missing: Vec<String> = vec![];
+    let mut refused: Option<anyhow::Error> = None; // (the first value the session's dialect would read otherwise: `into_text`)
     let _ = crate::walk::visit_expressions_mut(&mut stmts, |e| {
         match e {
             Expr::Value(v) => {
@@ -733,7 +734,10 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
                     let name = p.trim_start_matches('$');
                     match values.get(name) {
                         _ if !bound(p) => {}
-                        Some(to) => *e = put(to),
+                        Some(to) => {
+                            if refused.is_none() { refused = into_text(to).err(); } // (the first one kept)
+                            *e = put(to)
+                        }
                         None if !missing.contains(p) => missing.push(p.clone()),
                         None => {}
                     }
@@ -744,7 +748,9 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
                     if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] = &l.args[..] {
                         if let ast::Value::SingleQuotedString(name) = &v.value {
                             let null = || Expr::Value(ast::Value::Null.into());
-                            *e = Expr::Nested(Box::new(values.get(name.as_str()).cloned().unwrap_or_else(null)));
+                            let to = values.get(name.as_str()).cloned().unwrap_or_else(null);
+                            if refused.is_none() { refused = into_text(&to).err(); } // (the first one kept)
+                            *e = Expr::Nested(Box::new(to));
                         }
                     }
                 }
@@ -753,6 +759,9 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
         }
         ControlFlow::<()>::Continue(())
     });
+    if let Some(e) = refused {
+        return Err(e);
+    }
     if !missing.is_empty() {
         return Err(unbound(&missing, None));
     }
@@ -785,8 +794,32 @@ fn bare(to: &Expr) -> bool {
 /// (`bind_numbered`, and the Postgres door's COPY and catalog reads, `pg::bound`).
 pub(crate) fn written_in(v: &Value) -> Result<String> {
     let to = literal(v)?;
+    into_text(&to)?;
     let text = crate::text::print(&to);
     Ok(if bare(&to) { text } else { format!("({text})") }) // (`put`'s parentheses, as they print)
+}
+
+/// `into_text`'s code (feature_not_supported): what writes a value into a text there never reads as a bind that failed.
+const REFUSED: &str = "0A000";
+
+/// Is `e` `into_text`'s refusal, which its caller answers with rather than run the text as sent (a bind that failed does)?
+pub(crate) fn refused(e: &anyhow::Error) -> bool { crate::codes::of(e) == REFUSED }
+
+/// Refuses a value's tree (`literal`'s) that the session's dialect would read otherwise once written into a text
+/// (`set::reads_otherwise`): each string in it, a list's and a `{"sql": …}` expression's too. Every writer of a value
+/// into a text asks it (`bind_as`, `written_in`); one bound typed in the plan needn't (12-20 audit H1).
+fn into_text(to: &Expr) -> Result<()> {
+    let refused = crate::walk::visit_expressions(to, |x| match x {
+        Expr::Value(v) => match v.value.clone().into_string() {
+            Some(s) if crate::set::reads_otherwise(&s) => ControlFlow::Break(crate::codes::coded(REFUSED, "a value that would end its string in the session's SQL dialect (a backslash where it reads escapes, a leading quote where three open a string) can't be written into a statement there (datafusion.sql_parser.dialect): RESET datafusion.sql_parser.dialect for it, or write the value into the statement's text yourself")),
+            _ => ControlFlow::Continue(()),
+        },
+        _ => ControlFlow::Continue(()),
+    });
+    match refused {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(()),
+    }
 }
 
 /// `sql`'s numbered values written into its text where each `$n` stands (`text::numbered`: not in a string, a quoted

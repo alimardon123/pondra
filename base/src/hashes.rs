@@ -792,6 +792,20 @@ mod tests {
                 None,
                 vec![Arc::new(Int32Array::from(vec![7])) as ArrayRef],
             ).expect("union")), 0x9CD2_1FB9_4722_0BD4),
+            // (the types L2 found unpinned: each of these hashes as the value its name says)
+            ("double 1.5 (float32)", Arc::new(Float32Array::from(vec![1.5f32])), 0xD6DA_B18E_1392_608A),
+            ("fixed binary(3) abc", Arc::new(datafusion::arrow::array::FixedSizeBinaryArray::try_new(3, datafusion::arrow::buffer::Buffer::from_vec(b"abc".to_vec()), None).expect("valid")), 0x08B9_9C97_346B_18BA),
+            ("decimal(10,2) 1.50 (256)", Arc::new(Decimal256Array::from(vec![datafusion::arrow::datatypes::i256::from_i128(150)]).with_precision_and_scale(10, 2).expect("valid")), 0x4759_1D03_0EF2_0E02),
+            ("run-end of bigint 1", Arc::new(RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1]), &Int64Array::from(vec![1])).expect("valid")), 0xD153_941F_83D0_CC19),
+            ("boolean true", Arc::new(BooleanArray::from(vec![true])), 0x910A_2DEC_8902_5CC1),
+            ("map {\"a\": 1}", Arc::new({
+                let mut b = datafusion::arrow::array::MapBuilder::new(None, datafusion::arrow::array::StringBuilder::new(), datafusion::arrow::array::Int32Builder::new());
+                b.keys().append_value("a");
+                b.values().append_value(1);
+                b.append(true).expect("valid");
+                b.finish()
+            }), 0xCA06_1210_B1FF_36A1),
+            ("date64 19675 days", Arc::new(datafusion::arrow::array::Date64Array::from(vec![19_675i64 * 86_400_000])), 0x2366_A339_33A8_00EB),
         ];
         let bad: Vec<String> = cases
             .iter()

@@ -93,7 +93,7 @@ pub async fn claim(store: &Store, n: u64, addr: &str, node: At<'_>) -> Result<Op
     let claims = &node.claims;
     // (its id goes into the record: a process here can tell when we're gone; none reaches a lake in our memory)
     let lock = if crate::memory_lake::held_in_memory(store) { None } else { new_lock() };
-    let bell = answers_bell(addr, crate::replica::Ack::given());
+    let bell = answers_bell(addr, crate::replica::Ack::given(node.node));
     let term = Term { n, addr: addr.into(), lock: lock.as_ref().map(|(id, ..)| id.clone()).unwrap_or_default(), bell };
     let lock = lock.map(|(_, path, f)| (path, f));
     let opts = PutOptions { mode: PutMode::Create, ..Default::default() };

@@ -135,9 +135,12 @@ impl Cluster {
         lock(&self.settings).iter().for_each(|(var, value)| options.settings.put(*var, value));
         options.host = Some(host.clone());
         *lock(&member.host) = Some(host);
-        self.net.join(&member.name, member.running.clone(), member.faults.clone());
+        self.net.join(&member.name, member.running.clone(), member.state.clone(), member.faults.clone());
         let (first, started) = std::sync::mpsc::channel();
-        let supervised = crate::node::kept::supervise(options, member.state.clone(), member.running.clone(), told, first);
+        let (state, running) = (member.state.clone(), member.running.clone());
+        let supervised = async move {
+            let _ = crate::node::kept::supervise(options, state, running, told, first).await;
+        };
         *lock(&member.supervisor) = Some(crate::spawns::untracked(supervised));
         // (the supervisor says when the first start serves, or why it didn't: asked as the test's time passes)
         loop {
@@ -338,12 +341,21 @@ impl Cluster {
     /// Member `m`'s node as it runs now, if it is up.
     pub fn node(&self, m: usize) -> Option<Arc<crate::node_state::NodeState>> { lock(&self.members[m].node).upgrade() }
 
-    /// A reading of member `m`'s lake, as a statement running there holds it from its start (`readings.rs`): its node is
-    /// busy once it has run a second (`cluster::Cluster::yields`). None while the member doesn't serve.
-    pub fn reading(&self, m: usize) -> Option<crate::readings::Reading> {
-        let pg = lock(&self.members[m].running).as_ref()?.pg.clone()?;
-        Some(pg.lake().state::<crate::readings::Readings>().ok()?.begin())
-    }
+    /// A reading of member `m`'s lake, as a statement running there holds it from its start (`readings.rs`): the files let
+    /// go of meanwhile stay till it ends. None while the member doesn't serve.
+    pub fn reading(&self, m: usize) -> Option<crate::readings::Reading> { Some(self.lake(m)?.state::<crate::readings::Readings>().ok()?.begin()) }
+
+    /// Member `m`'s lake as its node serves it now (the lake its doors hold), or None while it doesn't serve.
+    pub fn lake(&self, m: usize) -> Option<Arc<crate::store::Lake>> { Some(lock(&self.members[m].running).as_ref()?.pg.clone()?.lake().clone()) }
+
+    /// Member `m`'s supervisor's state now: `Restarting` while it halts to start again, which a claim that leads beside its
+    /// old node never goes through (the test checks it at each poll of the window).
+    pub fn state(&self, m: usize) -> State { lock(&self.members[m].state).clone() }
+
+    /// The oldest start of a statement reading member `m`'s lake now, as the lake's `Readings` says it (the lake its doors
+    /// hold, as `reading` gets it). A node that took over a lake sees the statements its old node runs there as its own, so
+    /// this shows them across a handover. None while the member doesn't serve, or nothing reads.
+    pub fn oldest_read(&self, m: usize) -> Option<u64> { self.lake(m)?.state::<crate::readings::Readings>().ok()?.oldest() }
 }
 
 impl Drop for Cluster {

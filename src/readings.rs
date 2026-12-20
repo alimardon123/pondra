@@ -8,11 +8,9 @@
 //!   session, its plans' tasks and everything planned from it hold it. The last of them dropped, it ends.
 //! - A follower's: it says the oldest start of its own in its beat (`HEADER`), and the leader keeps it with the beat
 //!   (`heard`) for as long as the follower's beats come (`LEASE`). A follower's view, with the changes streamed over it,
-//!   can be a moment behind its leader's, and the two clocks can differ: its start counts `SLACK` earlier. The same start
-//!   makes it busy, about to claim a term, so it lets an idle member claim it (`cluster::Cluster::yields`): the one place a
-//!   node knows its oldest running statement.
-//! - A node that follows a newer term restarts once its running statements answer, telling the new leader meanwhile what they
-//!   read (`cluster::Cluster::before_following`). A new leader may not have heard that word, nor its members' first beats,
+//!   can be a moment behind its leader's, and the two clocks can differ: its start counts `SLACK` earlier.
+//! - A node that follows a newer term starts a node beside it, or restarts once its running statements answer, telling the new
+//!   leader meanwhile what they read (`cluster::Cluster::before_following`). A new leader may not have heard that word, nor its members' first beats,
 //!   in its first moments: a leader whose term came after one a node led (`cluster::Cluster::after_a_node`) keeps every
 //!   file let go of until `UNHEARD` has passed (`unheard`). Only deletes wait: the rest of its rounds run.
 //! - A statement past a day (`CAP`) holds no longer, so a session kept by mistake can't hold the lake's files for ever:
@@ -43,7 +41,7 @@ const LEASE: Duration = crate::terms::LEASE;
 /// last one's end, say what they read at their next beat or word to it (one a second, each answered within 2 s:
 /// `cluster::Cluster::follow`, `tell`), and their starts count `SLACK` earlier.
 #[cfg(feature = "doors")]
-const UNHEARD: Duration = Duration::from_secs(LEASE.as_secs() + 3 + SLACK.as_secs()); // (a lease, a round of reports, the slack)
+pub(crate) const UNHEARD: Duration = Duration::from_secs(LEASE.as_secs() + 3 + SLACK.as_secs()); // (a lease, a round of reports, the slack)
 
 /// A statement past this holds no longer (as a lock's `until` is capped: `store::UNTIL_CAP_MS`).
 pub const CAP: Duration = Duration::from_secs(24 * 3600);
@@ -144,9 +142,8 @@ impl Readings {
 }
 
 /// A client's statement begins on `lake` (`audit::statement`, a COPY's `audit::Held`; a procedure's, each of its statements:
-/// `audit::Call`): held while it runs, so its node is
-/// busy while it is (`cluster::Cluster::yields`), whether or not it reads a file (a long write too), and the files let go of
-/// meanwhile stay till it ends. None where the lake keeps no readings.
+/// `audit::Call`): held while it runs, whether or not it reads a file (a long write too), so the files let go of meanwhile
+/// stay till it ends. None where the lake keeps no readings.
 pub fn running(lake: &Lake) -> Reading { lake.state::<Readings>().map_or_else(|_| Reading::none(), |r| r.begin()) }
 
 /// What this node says to its leader of its lake's running statements (`cluster::Said`): the oldest one's start, if one runs.

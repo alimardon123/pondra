@@ -736,20 +736,35 @@ pub struct Doors {
 
 impl Doors {
     /// Listen on `addr`: the accept loop on `tasks` (the node's, or the database server's), and each connection's handshake
-    /// there as `conn` (a door's connection, `auth::Door`).
+    /// there as `conn` (a door's connection, `auth::Door`). The socket belongs to the door: it stops when the door is dropped.
     pub async fn bind(addr: &str, door: Door, tasks: &crate::spawns::Tasks, conn: impl crate::spawns::Carry + Copy) -> Result<Doors> {
         let listener = TcpListener::bind(addr).await.with_context(|| format!("listening on {addr}"))?;
+        Doors::serve(listener, door, tasks, conn, std::future::pending::<()>()).await
+    }
+
+    /// Serve a socket bound already (`pondra serve` and a library's host bind their ports once, for every start of a node:
+    /// ADR-077), until `until` is ready or the door is dropped, whichever comes first. A socket the door was given keeps
+    /// taking connections for the next start of the node, so the loop must stop at the node's close, not only when the
+    /// door is dropped: a Flight connection keeps the door open after its node has closed (tonic's `incoming`).
+    pub async fn serve(listener: TcpListener, door: Door, tasks: &crate::spawns::Tasks, conn: impl crate::spawns::Carry + Copy, until: impl std::future::Future<Output = ()> + Send + 'static) -> Result<Doors> {
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         let local = listener.local_addr()?;
         let handshakes = tasks.clone();
         tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+            tokio::pin!(until);
             loop {
-                let tcp = match listener.accept().await {
-                    Ok((tcp, _)) => tcp,
-                    Err(_) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await; // (out of file handles: a moment)
-                        continue;
-                    }
+                // (the stop comes first: a connection that is ready when the node has closed is left in the backlog for the next start, not taken and dropped)
+                let tcp = tokio::select! {
+                    biased;
+                    _ = &mut until => return,
+                    _ = tx.closed() => return,
+                    r = listener.accept() => match r {
+                        Ok((tcp, _)) => tcp,
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await; // (out of file handles: a moment)
+                            continue;
+                        }
+                    },
                 };
                 let tx = tx.clone();
                 handshakes.spawn_as(conn, async move {
@@ -785,7 +800,7 @@ impl axum::serve::Listener for Doors {
                 }
                 c
             }
-            None => std::future::pending().await, // (the accept loop never ends)
+            None => std::future::pending().await, // (the accept loop ends at its `until`, or when the door is dropped: no more connections)
         }
     }
     fn local_addr(&self) -> std::io::Result<Peer> { Ok(Peer { addr: self.addr, tls: false, signed: false, local: true }) }

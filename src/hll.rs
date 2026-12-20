@@ -5,9 +5,10 @@
 //! distinct hashes alone, so one pass, a GROUP BY's groups and any merge of any split agree exactly. And the state is one
 //! BINARY in Pondra's format (`view`): a small table of up to 256 distinct hashes, or 16,384 registers.
 //!
-//! The estimator uses IEEE-exact operations only (no `powi`, no `ln`), so its answer is the same on every platform.
+//! The estimator is `hll_registers::count`, which uses IEEE-exact operations only, so its answer is the same on every platform.
 
 use crate::hashes::{bool_hash, hashable, int_hash, value_hashes};
+use crate::hll_registers;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, BinaryViewArray, BooleanArray, LargeBinaryArray, UInt64Array};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, FieldRef, Int16Type, Int8Type, UInt16Type, UInt8Type};
@@ -34,10 +35,8 @@ pub fn register(ctx: &SessionContext) {
 /// 2^14 registers (p = 14): a 16 KiB dense sketch. The sparse form holds up to `SPARSE_LIMIT` distinct hashes.
 const HLL_P: usize = 14;
 const NUM_REGISTERS: usize = 1 << HLL_P;
-/// The bits of a hash that set a register's rho: 64 - p. The largest rho is `HLL_Q + 1`.
-const HLL_Q: usize = 64 - HLL_P;
-const MAX_RHO: u8 = (HLL_Q + 1) as u8;
-const P_MASK: u64 = NUM_REGISTERS as u64 - 1;
+/// The largest register: 64 - p + 1 (`hll_registers`' rule).
+const MAX_RHO: u8 = hll_registers::max_rho(HLL_P);
 const SPARSE_LIMIT: usize = 256;
 /// A sketch's first byte: the sparse list of hashes, or the dense registers.
 const SPARSE: u8 = 1;
@@ -248,7 +247,7 @@ impl GroupHll {
     fn count(&self) -> u64 {
         match self {
             GroupHll::Sparse(s) => u64::from(s.len) + u64::from(s.zero),
-            GroupHll::Dense(regs) => count_from_histogram(&histogram(&regs[..])),
+            GroupHll::Dense(regs) => hll_registers::count(&regs[..]),
         }
     }
 
@@ -323,87 +322,14 @@ fn read_word(bytes: &[u8]) -> u64 {
 fn estimate(bytes: &[u8]) -> Result<u64> {
     Ok(match view(bytes)? {
         View::Sparse(body) => (body.len() / size_of::<u64>()) as u64,
-        View::Dense(regs) => count_from_histogram(&histogram(regs)),
+        View::Dense(regs) => hll_registers::count(regs),
     })
 }
 
-/// Compute `index` and `rho` (register value) for a hash.
-#[inline]
-fn register_for_hash(hash: u64) -> (usize, u8) {
-    let index = (hash & P_MASK) as usize;
-    let rho = (((hash >> HLL_P) | (1_u64 << HLL_Q)).trailing_zeros() + 1) as u8;
-    (index, rho)
-}
-
+/// Adds a hash to dense registers (the rule is `hll_registers::add`'s).
 #[inline]
 fn add_hashed(regs: &mut Registers, hash: u64) {
-    let (index, rho) = register_for_hash(hash);
-    regs[index] = regs[index].max(rho);
-}
-
-fn histogram(regs: &[u8]) -> [u32; HLL_Q + 2] {
-    let mut histogram = [0u32; HLL_Q + 2];
-    for &r in regs {
-        histogram[r as usize] += 1;
-    }
-    histogram
-}
-
-/// The estimator of "New cardinality estimation algorithms for HyperLogLog sketches" (Otmar Ertl, arXiv:1702.01284), over
-/// a register histogram. `0.5 / ln 2` is written as its bits, the same value (0.7213475204444817).
-fn count_from_histogram(histogram: &[u32; HLL_Q + 2]) -> u64 {
-    let m = NUM_REGISTERS as f64;
-    let mut z = m * hll_tau((m - histogram[HLL_Q + 1] as f64) / m);
-    for i in histogram[1..=HLL_Q].iter().rev() {
-        z += *i as f64;
-        z *= 0.5;
-    }
-    z += m * hll_sigma(histogram[0] as f64 / m);
-    (f64::from_bits(0x3FE7_1547_652B_82FE) * m * m / z).round() as u64
-}
-
-/// Helper sigma of the estimator above.
-#[inline]
-fn hll_sigma(x: f64) -> f64 {
-    if x == 1. {
-        f64::INFINITY
-    } else {
-        let mut y = 1.0;
-        let mut z = x;
-        let mut x = x;
-        loop {
-            x *= x;
-            let z_prime = z;
-            z += x * y;
-            y += y;
-            if z_prime == z {
-                break;
-            }
-        }
-        z
-    }
-}
-
-/// Helper tau of the estimator above.
-#[inline]
-fn hll_tau(x: f64) -> f64 {
-    if x == 0.0 || x == 1.0 {
-        0.0
-    } else {
-        let mut y = 1.0;
-        let mut z = 1.0 - x;
-        let mut x = x;
-        loop {
-            x = x.sqrt();
-            let z_prime = z;
-            y *= 0.5;
-            z -= (1.0 - x) * (1.0 - x) * y;
-            if z_prime == z {
-                break;
-            }
-        }
-        z / 3.0
-    }
+    hll_registers::add(regs, hash);
 }
 
 /// A row's filter as a NullBuffer: rows the filter keeps (its value true, and not NULL).
@@ -1205,6 +1131,19 @@ mod tests {
         assert_eq!(xxh64(&big), 0xFA31_B2A9_DCFF_4447);
     }
 
+    /// The dense estimates, pinned before the register rule moves to `hll_registers`: `approx_distinct` and
+    /// `hll_estimate(hll_accumulate(..))` over 1..=1000 and over 1..=100000, both past the sparse limit, so both dense.
+    #[tokio::test]
+    async fn dense_estimates_are_pinned() {
+        let ctx = ctx();
+        for (n, pinned) in [(1000u64, 998u64), (100_000, 98_744)] {
+            let distinct = count(&ctx, &format!("SELECT approx_distinct(v) FROM (SELECT unnest(generate_series(1, {n})) AS v) t")).await;
+            assert_eq!(distinct, pinned, "approx_distinct over 1..={n}");
+            let estimate = count(&ctx, &format!("SELECT hll_estimate(hll_accumulate(v)) FROM (SELECT unnest(generate_series(1, {n})) AS v) t")).await;
+            assert_eq!(estimate, pinned, "hll_estimate over 1..={n}");
+        }
+    }
+
     /// `hll_estimate(hll_combine(s))` has approx_distinct's field: not nullable.
     #[tokio::test]
     async fn estimate_has_the_field_of_approx_distinct() {
@@ -1270,7 +1209,7 @@ mod tests {
         for &h in hashes {
             add_hashed(&mut regs, h);
         }
-        count_from_histogram(&histogram(&regs[..]))
+        hll_registers::count(&regs[..])
     }
 
     fn sorted(mut v: Vec<u64>) -> Vec<u64> {

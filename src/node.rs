@@ -19,7 +19,7 @@ use crate::members::Members;
 #[cfg(feature = "doors")] pub(crate) mod kept;
 #[cfg(feature = "doors")] pub use run::{Node, Options};
 #[cfg(feature = "doors")] pub use kept::State;
-#[cfg(feature = "doors")] pub(crate) use run::{request, Held};
+#[cfg(feature = "doors")] pub(crate) use run::{request, Held, Ports};
 
 pub use crate::lifecycle::{Guest, Restarting};
 
@@ -78,7 +78,51 @@ pub struct Host {
     /// <folder>`, `dbserver.rs`)? Then the node binds no port of its own (`Options::database`), a restart is in place, as a
     /// library's is, and the process isn't the node's: the host and its other nodes go on.
     beside: bool,
+    /// What the program's host adds (`Host::program`, `pondra serve <lake>`): its executable and `--idle-exit`. None for a
+    /// library, a database or a test's node.
+    program: Option<Program>,
 }
+
+/// What the program's host adds: the executable it was started from, as it was then, and `--idle-exit`.
+#[derive(Clone)]
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+struct Program {
+    exe: Option<Exe>,    // (None: unreadable at start; then a restart is in place, as a library's)
+    idle_exit: Duration, // (zero: never)
+}
+
+/// An executable file as it was when read: its path and what changes when another binary is put there (copied over it,
+/// or renamed onto its path).
+#[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+pub(crate) struct Exe {
+    path: PathBuf,
+    len: u64,
+    modified: Option<Duration>, // (the file's, since the epoch: compared, never read as now)
+    id: (u64, u64),
+}
+
+impl Exe {
+    /// The file at `path` now; None when it can't be read.
+    pub(crate) fn of(path: &std::path::Path) -> Option<Exe> {
+        let m = std::fs::metadata(path).ok()?;
+        let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        Some(Exe { path: path.to_path_buf(), len: m.len(), modified, id: file_id(&m) })
+    }
+
+    /// Is another file at its path now (or none)?
+    pub(crate) fn changed(&self) -> bool { Exe::of(&self.path).as_ref() != Some(self) }
+}
+
+/// The file's device and inode: a file renamed onto the path is another file, though it has the same length and time.
+#[cfg(unix)]
+fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &std::fs::Metadata) -> (u64, u64) { (0, 0) }
 
 #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (a library's and `pondra serve`'s, the doors half's)
 /// The host's ends of what its nodes tell it: their failures, restarts and the close (`events`), and their lakes'
@@ -93,7 +137,21 @@ impl Host {
     pub fn new() -> (Host, Told) {
         let (events, events_rx) = mpsc::unbounded_channel();
         let (moves, moves_rx) = mpsc::unbounded_channel();
-        (Host { events, moves, beside: false }, Told { events: events_rx, moves: moves_rx })
+        (Host { events, moves, beside: false, program: None }, Told { events: events_rx, moves: moves_rx })
+    }
+
+    /// The program's host (`pondra serve <lake>`): a host, with the executable the program runs as now and `idle_exit`.
+    /// Its node restarts in place as a library's does, unless the executable changed since (`changed_exe`), and a
+    /// failure ends the program (`ends`).
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+    pub fn program(idle_exit: Duration) -> (Host, Told) {
+        let (mut host, told) = Host::new();
+        let exe = std::env::current_exe().ok().and_then(|p| Exe::of(&p));
+        if exe.is_none() {
+            eprintln!("the program can't read its own file: its node restarts in place, so after an upgrade start it again");
+        }
+        host.program = Some(Program { exe, idle_exit });
+        (host, told)
     }
 
     /// A host that keeps its node in its process beside others (`beside`), and its end of what the node tells it. Its
@@ -103,11 +161,27 @@ impl Host {
         let (events, events_rx) = mpsc::unbounded_channel();
         let (moves, _) = mpsc::unbounded_channel();
         let (_, moves_rx) = mpsc::unbounded_channel();
-        (Host { events, moves, beside: true }, Told { events: events_rx, moves: moves_rx })
+        (Host { events, moves, beside: true, program: None }, Told { events: events_rx, moves: moves_rx })
     }
 
     /// Does it keep its node in its process beside others (`Host::beside`)?
     pub(crate) fn keeps_beside(&self) -> bool { self.beside }
+
+    /// Is this the program's host (`Host::program`)? Then a failure ends the program, and so its supervisor: a library's node
+    /// stays failed until it is closed.
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+    pub(crate) fn ends(&self) -> bool { self.program.is_some() }
+
+    /// How long the program's node may go unused before it stops (`--idle-exit`): zero for none, and for no program.
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (`pondra serve`'s, the doors half's)
+    pub(crate) fn idle_exit(&self) -> Duration { self.program.as_ref().map_or(Duration::ZERO, |p| p.idle_exit) }
+
+    /// Is the node restarted in place: a host's (`beside`), a library's, or the program's while its executable is the one it
+    /// started with. Else the program runs its new executable (`restart_with`).
+    fn in_place(&self) -> bool { self.beside || self.program.as_ref().is_some_and(|p| p.exe.as_ref().is_none_or(|e| !e.changed())) }
+
+    /// The program's executable, when another file is at its path now (an upgrade): the restart runs that one.
+    pub(crate) fn changed_exe(&self) -> Option<&std::path::Path> { self.program.as_ref()?.exe.as_ref().filter(|e| e.changed()).map(|e| e.path.as_path()) }
 
     /// Tells the host `e` (a library's close, which is the host's own).
     #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the library's close sends it)
@@ -130,6 +204,9 @@ pub(crate) enum Event {
     Failed(String),
     /// `Opened::close`.
     Close,
+    /// The node's member claimed a term, or found one led elsewhere: the host starts a node beside the node that leads or
+    /// follows it (`Lifecycle::hand_over`).
+    Beside(crate::lifecycle::Beside),
 }
 
 /// The lifecycle of a node in this process (`lifecycle::Lifecycle`): the program's, a library's (`hosted`) or a page's.
@@ -140,6 +217,7 @@ pub struct Native {
     host: Option<Host>, // (who is told of its failures and restarts, and takes its lake's moves: `Options::host`)
     claims: Arc<crate::node_state::Claims>, // (the node's: its restart says in them that it is coming back, `restart_with`)
     node: std::sync::OnceLock<std::sync::Weak<crate::node_state::NodeState>>, // (the node it is the lifecycle of: its restart lets its requests answer first)
+    handed: AtomicBool, // (a node beside it leads or follows now: its own trouble ends it alone, never the node its host runs now)
 }
 
 /// A node's state as the code below the hosts sees it, with this host's lifecycle: a guest's when `guest`.
@@ -149,17 +227,48 @@ pub fn native(guest: bool) -> Arc<crate::node_state::NodeState> { native_with(gu
 /// `native`, the node starting with `settings` (`Options::settings`) under `host` (`Options::host`).
 pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: Option<Host>, given: &crate::node_state::Given) -> Arc<crate::node_state::NodeState> {
     let claims = Arc::<crate::node_state::Claims>::default();
-    let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default() });
+    let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default(), handed: Default::default() });
     let node = crate::node_state::NodeState::claiming(native.clone(), settings, claims, given);
     let _ = native.node.set(Arc::downgrade(&node));
     node
 }
 
+impl Native {
+    /// Is this node no longer the one its host runs? A node beside it leads or follows now (`handed`), or it was halted (its work ended:
+    /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
+    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
+    fn retired(&self) -> bool {
+        // (a lifecycle whose node was never set is not retired: a test's Native; a node dropped or halted is)
+        self.handed.load(SeqCst) || self.node.get().is_some_and(|w| w.upgrade().is_none_or(|n| n.tasks.ended()))
+    }
+}
+
 impl crate::lifecycle::Lifecycle for Native {
-    fn stop(&self, why: String) { stop(why, self.host.as_ref()) }
+    fn stop(&self, why: String) {
+        if self.retired() {
+            eprintln!("a node its host no longer runs (it retired beside the one its host runs now, or was halted): {why}");
+            return;
+        }
+        stop(why, self.host.as_ref())
+    }
     fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! {
+        if self.retired() {
+            // (the task that asked ends; a retiring node is halted by its host once it is idle, a halted one already
+            // was: nothing starts again here)
+            std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
+        }
         let node = self.node.get().and_then(std::sync::Weak::upgrade);
         restart_with(self.guest, &self.claims, why, carried, self.host.as_ref(), node.as_deref())
+    }
+    fn hand_over(&self, why: &str, beside: crate::lifecycle::Beside) -> bool {
+        let Some(host) = self.host.as_ref().filter(|h| !self.guest && restarts_in_place(Some(h))) else { return false };
+        self.handed.store(true, SeqCst);
+        match beside {
+            crate::lifecycle::Beside::Lead(n) => self.say(&format!("{why}: term {n} is led beside this node, in this process")),
+            crate::lifecycle::Beside::Follow => self.say(&format!("{why}: a node beside this one follows it, in this process")),
+        }
+        host.tell(Event::Beside(beside));
+        true
     }
     /// (a library's host and a `pondra sql` guest's shell show only trouble, so there it is not said)
     fn say(&self, line: &str) {
@@ -225,10 +334,11 @@ impl crate::lifecycle::Lifecycle for PageLife {
 
 /// The node starts again to rejoin its cluster (`Lifecycle::restart`), with settings of the command line's own for the
 /// next run (`pondra sql`'s job and its tries: `env.rs`), on top of what this process was given. A guest sent back five times gives up: its statement
-/// fails, saying why. In a library the node is halted and started again in place: the supervisor is told, and the
-/// task that asked unwinds, past the panic hook (a host's error reporting sees no panic for a takeover); the supervisor
-/// lets the node's requests answer before it halts it (`drain::rejoin`). In the program `node`'s requests answer first
-/// too, then the same binary runs again (`run::exec_again`). A guest's one statement is the one restarting: it waits for
+/// fails, saying why. In the program and a library the node is halted and started again in place: the supervisor is told,
+/// and the task that asked unwinds, past the panic hook (a host's error reporting sees no panic for a takeover); the
+/// supervisor lets the node's requests answer before it halts it (`drain::rejoin`). The program's one changes when its
+/// executable file changed since it started (an upgrade put another binary there): then the node's requests answer first
+/// too, and the binary runs again (`run::exec_again`). A guest's one statement is the one restarting: it waits for
 /// nothing. On a page there is no program to run again, so a restart is a stop until the page decides otherwise (L2's
 /// answer in the design).
 fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carried: &[(&str, String)], host: Option<&Host>, node: Option<&crate::node_state::NodeState>) -> ! {
@@ -243,11 +353,14 @@ fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carr
     if !guest {
         coming_back(claims);
     }
-    if hosted() || host.is_some_and(Host::keeps_beside) {
+    if restarts_in_place(host) {
         if let Some(h) = host {
             h.tell(Event::Restart(why.to_string())); // (in place: a library's host keeps its process, a lakes server its other databases)
         }
         std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
+    }
+    if let Some(path) = host.and_then(Host::changed_exe) {
+        eprintln!("the program at {} changed since it started: the node runs it again", path.display());
     }
     #[cfg(feature = "doors")]
     {
@@ -265,6 +378,10 @@ fn restart_with(guest: bool, claims: &crate::node_state::Claims, why: &str, carr
         unreachable!("stop ends an unhosted process")
     }
 }
+
+/// Is the node restarted in place: this process is a library's (`hosted`), or its host keeps it so (`Host::in_place`). A
+/// library's host is `Host::new`, which is not in place itself: the process is hosted.
+fn restarts_in_place(host: Option<&Host>) -> bool { hosted() || host.is_some_and(Host::in_place) }
 
 /// Our claims' lock files say we're coming back: an exec, a new process on Windows, or a node halted in place lets go of
 /// them for a moment, and nobody here may take that for our end within 30 s of this (`terms::gone_here`).
@@ -401,6 +518,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         // functions' answers, the logs and manifests of the Delta and Iceberg tables it reads, and its queries' planning
         // facts; each is charged to the lake's line as it is made, `Lake::state`)
         lake.state::<crate::serve::PointPlans>()?;
+        lake.state::<crate::serve::PointForms>()?;
         lake.state::<crate::serve::TailKeys>()?;
         lake.state::<crate::pages::Pages>()?;
         lake.state::<crate::pyfn::Answered>()?;
@@ -868,6 +986,31 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// The program's executable is told apart from another file at its path: an appended byte, another file renamed onto
+    /// the path (the same length and time, so only its inode differs), and no file at all. Read again, it is not changed.
+    #[cfg(unix)]
+    #[test]
+    fn a_programs_file_changed_is_told_apart() {
+        use super::Exe;
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("pondra-exe-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&path, b"first binary").unwrap();
+        let exe = Exe::of(&path).unwrap();
+        assert!(!exe.changed(), "the file it was read from");
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"!").unwrap();
+        assert!(exe.changed(), "a byte appended");
+        let exe = Exe::of(&path).unwrap();
+        assert!(!exe.changed(), "the file as it is now");
+        let fresh = path.with_file_name(format!("{}-fresh", path.file_name().unwrap().to_string_lossy()));
+        std::fs::write(&fresh, b"second binar!").unwrap(); // (as long as `first binary!`, and as old)
+        std::fs::File::options().write(true).open(&fresh).unwrap().set_modified(std::time::UNIX_EPOCH + exe.modified.unwrap()).unwrap();
+        std::fs::rename(&fresh, &path).unwrap();
+        assert!(exe.changed(), "another file renamed onto its path");
+        std::fs::remove_file(&path).unwrap();
+        assert!(exe.changed(), "no file at its path");
+        assert!(Exe::of(&path).is_none());
+    }
+
     /// A node started again at its own address after it stepped down leads the next term, and reads two objects to decide
     /// it (the newest term's record and its alive mark, side by side): whether that term stepped down (`cluster/left`) is
     /// asked only by a node that may be coming back from its own restart (`cluster::coming_back`: its lock still held
@@ -898,7 +1041,7 @@ mod tests {
         use crate::lifecycle::{Lifecycle, Move, NO_MOVE};
         let to = |to: &str| Move { from: "memory://a".into(), to: to.into(), copied: Default::default() };
         let (host, mut told) = super::Host::new();
-        let node = super::Native { guest: false, settings: crate::settings::Values::now(), host: Some(host), claims: Default::default(), node: Default::default() };
+        let node = super::Native { guest: false, settings: crate::settings::Values::now(), host: Some(host), claims: Default::default(), node: Default::default(), handed: Default::default() };
         assert!(node.movable());
         node.move_lake(to("/tmp/b")).unwrap();
         assert_eq!(told.moves.try_recv().map(|m| m.to).ok().as_deref(), Some("/tmp/b"));
@@ -907,7 +1050,7 @@ mod tests {
         drop(told); // (the host is gone)
         assert!(!node.movable());
         assert_eq!(node.move_lake(to("/tmp/c")).unwrap_err().to_string(), NO_MOVE);
-        let alone = super::Native { guest: false, settings: crate::settings::Values::now(), host: None, claims: Default::default(), node: Default::default() };
+        let alone = super::Native { guest: false, settings: crate::settings::Values::now(), host: None, claims: Default::default(), node: Default::default(), handed: Default::default() };
         assert!(!alone.movable());
         assert_eq!(alone.move_lake(to("/tmp/d")).unwrap_err().to_string(), NO_MOVE);
     }
@@ -1425,8 +1568,78 @@ mod tests {
             run("UPDATE k SET v = 20 WHERE id = 1").await;
             assert!(run(point).await.0.windows(2).any(|w| w == b"20"), "the lookup returns the new row");
             assert!(std::sync::Arc::ptr_eq(&p1, &plan().await), "a row's change keeps the plan: its entry didn't move");
+            // Another key's text has the same form: its plan is the first one's, with its own key, not a plan of its own.
+            run("INSERT INTO k VALUES (2, 30)").await;
+            let two = "SELECT v FROM k WHERE id = 2";
+            let p2 = crate::serve::point(&app.lake, two, &scope).await.unwrap().expect("a point query");
+            assert_eq!(p2.key, vec![Some("2".to_string())]);
+            assert!(!app.lake.state::<crate::serve::PointPlans>().unwrap().holds(two), "served by its form, not planned");
+            assert!(run(two).await.0.windows(2).any(|w| w == b"30"), "the lookup returns its row");
+            assert!(run("SELECT v FROM k WHERE id = 3").await.0.windows(2).all(|w| w != b"30" && w != b"20"), "no row for a key not there");
             run("ALTER TABLE k ADD COLUMN w BIGINT").await;
             assert!(!std::sync::Arc::ptr_eq(&p1, &plan().await), "worked out again after an ALTER TABLE");
+            let p2b = crate::serve::point(&app.lake, two, &scope).await.unwrap().expect("a point query");
+            assert!(!std::sync::Arc::ptr_eq(&p2.meta, &p2b.meta), "a form's plan is worked out again after an ALTER TABLE too");
+
+            // Texts of one form answer as a fresh parse of each would. The first's plan serves the others where its form is
+            // kept; a text whose key can't come from its literals (`5*1`, `k1 = 5 AND k2 = 5`) is parsed each time.
+            run("CREATE TABLE q (id BIGINT PRIMARY KEY, v BIGINT)").await;
+            run("CREATE TABLE r (a BIGINT, b BIGINT, v BIGINT, PRIMARY KEY (a, b))").await;
+            let same = |a: Option<&crate::serve::Point>, b: Option<&crate::serve::Point>| match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.table == b.table && a.names == b.names && a.shown == b.shown && a.key == b.key,
+                _ => false,
+            };
+            for (first, second, by_form) in [
+                ("SELECT v FROM q WHERE id = 5", "SELECT v FROM q WHERE id = 6", true),
+                ("SELECT v FROM q WHERE id = -0", "SELECT v FROM q WHERE id = -5", false),
+                ("SELECT v FROM q WHERE id = 5*1", "SELECT v FROM q WHERE id = 5*2", false),
+                ("SELECT v FROM r WHERE a = 5 AND b = 5", "SELECT v FROM r WHERE a = 6 AND b = 5", false),
+                ("SELECT v FROM q WHERE id = '5'", "SELECT v FROM q WHERE id = 'abc'", true),
+            ] {
+                let one = crate::serve::point(&app.lake, first, &scope).await.unwrap();
+                assert!(one.is_some(), "{first}: a point query");
+                let got = crate::serve::point(&app.lake, second, &scope).await.unwrap();
+                let fresh = crate::serve::point_of(&app.lake, second).await.unwrap();
+                assert!(same(got.as_deref(), fresh.as_ref()), "{second}: as a fresh parse says");
+                let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+                assert_eq!(plans.holds(second), !by_form, "{second}: by its form only where its form is kept");
+            }
+        })
+        .await;
+    }
+
+    /// An answer whose plan calls a function that moves (`engine::moves`) is never remembered, however its text spells it:
+    /// `statement_timestamp()` and `transaction_timestamp()` (planned as `now()`), `pg_sleep` (it waits each time), `random()`;
+    /// one whose plan calls only immutable functions is (12-20 audit M2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_whose_plan_moves_is_not_remembered() {
+        use futures::TryStreamExt;
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            // (the answer's bytes, and whether a remembered one: `chosen`'s note)
+            let run = |sql: &str| {
+                let sql = sql.to_string();
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
+                    let parts: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("an answer").encoded().try_collect().await.unwrap();
+                    (parts.concat(), chosen.iter().any(|c| c.starts_with("remembered")))
+                }
+            };
+            for sql in ["CREATE TABLE a (v BIGINT, k VARCHAR)", "INSERT INTO a VALUES (1, 'x'), (2, 'y')"] {
+                run(sql).await;
+            }
+            for sql in ["SELECT statement_timestamp() AS t", "SELECT transaction_timestamp() AS t", "SELECT pg_sleep(0) AS s", "SELECT v FROM a WHERE random() >= 0 ORDER BY v", "SELECT max(v) AS m, now() AS t FROM a"] {
+                run(sql).await;
+                assert!(!run(sql).await.1, "{sql}: asked again, run again");
+            }
+            let (first, _) = run("SELECT upper(k) AS u FROM a ORDER BY u").await;
+            let (again, kept) = run("SELECT upper(k) AS u FROM a ORDER BY u").await;
+            assert!(kept && again == first, "an immutable function's answer is remembered");
         })
         .await;
     }
@@ -1614,7 +1827,7 @@ mod tests {
             let reads = |sql: &str| {
                 let (lake, scope, sql) = (app.lake.clone(), node.scope.clone(), sql.to_string());
                 async move {
-                    let (ctx, tables) = crate::query::reading(crate::query::session_for(&lake, &sql, "", None, &scope)).await;
+                    let (ctx, crate::query::Read { tables, .. }) = crate::query::reading(crate::query::session_for(&lake, &sql, "", None, &scope)).await;
                     ctx.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                     tables
                 }
@@ -4269,6 +4482,57 @@ mod tests {
             }
             assert!(kept, "the runner keeps the view once the lake is no backup: {}", rows("SELECT id, city FROM cust ORDER BY id".into()).await);
             run("DROP MATERIALIZED VIEW cust".into()).await;
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// A kind that wakes at each commit starts no run while the catalog holds nothing under its `looks_at` (12-20: 5 tasks
+    /// aside per write on a node without views, tasks or feeds), once one run has seen it so: neither a commit nor its quiet
+    /// time starts one. A streaming task made wakes its kind's runs again; once it is dropped, one more run cleans up after
+    /// it, and then none. (A member's kinds: its "tasks" runs are the streaming tasks' and the feeds' alone.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kind_with_nothing_to_look_at_starts_no_run() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let ran = || lake.node.metrics.runs().into_iter().find(|(k, _, _)| *k == "tasks").map_or(0, |(_, n, _)| n);
+            // (the count once it stops moving: a look each 50 ms at most, so 400 ms without a run is none to come)
+            let settled = || async {
+                let mut last = ran();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    match ran() {
+                        now if now == last => return now,
+                        now => last = now,
+                    }
+                }
+            };
+            let writes = || async {
+                for i in 0..20 {
+                    run_sql(&app, &node, &format!("INSERT INTO ev VALUES ('{i}')")).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            run_sql(&app, &node, "CREATE TABLE ev (v VARCHAR)").await.unwrap();
+            crate::jobs::start(&app, false, false, crate::jobs::Paces { quiet: std::time::Duration::from_millis(50), round: None, every: None });
+            let first = settled().await;
+            assert!(first > 0, "each kind runs once, and sees there is nothing");
+            writes().await;
+            assert_eq!(settled().await, first, "20 commits and the quiet times between start no run");
+            let task = serde_json::from_value::<crate::tasks::Task>(serde_json::json!({"source": "ev", "target": "ev_out", "sql": "SELECT * FROM ev"})).unwrap();
+            crate::tasks::create(&lake, "copy", &task, &node.scope).await.unwrap();
+            let before = ran();
+            writes().await;
+            assert!(ran() > before, "a streaming task's commits start its kind's runs: {before} -> {}", ran());
+            let dropped = ran();
+            crate::tasks::drop_task(&lake, "copy").await.unwrap();
+            let gone = settled().await;
+            assert!(gone > dropped, "a run after the drop cleans up after it");
+            writes().await;
+            assert_eq!(settled().await, gone, "and then none");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -7075,7 +7339,7 @@ mod tests {
     /// 12-09 audit M1: a job kind's panic is its failure (`jobs::run_of`), as an error's is: noted with its message.
     #[tokio::test]
     async fn a_kinds_panic_is_its_failure() {
-        static P: crate::jobs::Kind = crate::jobs::Kind { name: "p", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", run: |_| Box::pin(async { panic!("boom") }), extension: "a", backups: false, vital: false };
+        static P: crate::jobs::Kind = crate::jobs::Kind { name: "p", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Writers, counted: "tasks", run: |_| Box::pin(async { panic!("boom") }), extension: "a", backups: false, vital: false, looks_at: &[] };
         let (app, marks) = lake_app().await;
         let e = crate::jobs::run_of(&P, app.clone()).await.expect_err("a panic");
         assert!(format!("{e:#}").contains("internal error: boom"), "{e:#}");
@@ -7734,6 +7998,7 @@ mod tests {
     /// `pondra.usage` (step 12) counts each table's and view's statements in the history: reads by how many users, the last,
     /// the top readers, writes and the last; one nobody used has a row of 0s. A failed statement counts for nothing. A user
     /// granted SELECT on `t` and `copy_t` sees those two, counted from her own statements, as `pondra.history` shows her.
+    /// `since` is the oldest statement the counts read (the history's first, to each asker hers), null with history off.
     #[tokio::test]
     async fn usage_counts_each_objects_statements_from_the_history() {
         use crate::users::{Access, Grant, On};
@@ -7775,31 +8040,41 @@ mod tests {
                 Arc::new(StringArray::from(vec!["write", "write", "write", "write", "write", "read", "ddl"])),
             ]).unwrap();
             let history: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![history]]).unwrap());
-            let ask = |scope: crate::rights::Scope| {
+            let ask_with = |scope: crate::rights::Scope, kept: bool| {
                 let (lake, history) = (lake.clone(), history.clone());
                 async move {
                     let ctx = datafusion::prelude::SessionContext::new();
-                    let seen = crate::history::visible(&ctx, history, &scope).ok();
+                    let seen = crate::history::visible(&ctx, history, &scope).ok().filter(|_| kept);
                     ctx.register_table("usage", Box::pin(crate::usage::table(&lake, &ctx, seen, &scope)).await.unwrap()).unwrap();
                     rows_of(&ctx.sql("SELECT * FROM usage ORDER BY name").await.unwrap().collect().await.unwrap())
                 }
             };
+            let ask = |scope: crate::rights::Scope| ask_with(scope, true);
             assert_eq!(ask(node.scope.clone()).await, [
-                "copy_t | table | 0 | 0 | - | - | 3 | 1970-01-01T00:00:03Z",
-                "t | table | 4 | 2 | 1970-01-01T00:00:06Z | ann (3), carl (1) | 1 | 1970-01-01T00:00:04Z",
-                "u | table | 0 | 0 | - | - | 0 | -",
-                "v | view | 1 | 1 | 1970-01-01T00:00:03Z | bob (1) | 0 | -",
-            ], "everything, to the node: u is unused");
+                "copy_t | table | 0 | 0 | - | - | 3 | 1970-01-01T00:00:03Z | 1970-01-01T00:00:01Z",
+                "t | table | 4 | 2 | 1970-01-01T00:00:06Z | ann (3), carl (1) | 1 | 1970-01-01T00:00:04Z | 1970-01-01T00:00:01Z",
+                "u | table | 0 | 0 | - | - | 0 | - | 1970-01-01T00:00:01Z",
+                "v | view | 1 | 1 | 1970-01-01T00:00:03Z | bob (1) | 0 | - | 1970-01-01T00:00:01Z",
+            ], "everything, to the node: u is unused since the history's first statement");
             let grants = Arc::new(Access::granted(vec![
                 Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None },
                 Grant { privilege: "select".into(), on: On::Table("copy_t".into()), columns: vec![], rows: None },
             ]));
             let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(grants), ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
             assert_eq!(ask(ann.scope).await, [
-                "copy_t | table | 0 | 0 | - | - | 2 | 1970-01-01T00:00:02Z",
-                "t | table | 3 | 1 | 1970-01-01T00:00:04Z | ann (3) | 1 | 1970-01-01T00:00:04Z",
+                "copy_t | table | 0 | 0 | - | - | 2 | 1970-01-01T00:00:02Z | 1970-01-01T00:00:01Z",
+                "t | table | 3 | 1 | 1970-01-01T00:00:04Z | ann (3) | 1 | 1970-01-01T00:00:04Z | 1970-01-01T00:00:01Z",
             ], "what she may read, from her own statements");
-            assert_eq!(ask(crate::rights::Scope::everything()).await.len(), 4, "a scope that names no one: every object, no statement");
+            let nobody = ask(crate::rights::Scope::everything()).await;
+            assert_eq!(nobody.len(), 4, "a scope that names no one: every object, no statement");
+            assert!(nobody.iter().all(|r| r.ends_with("| 0 | - | -")), "no statement of its own: no since: {nobody:?}");
+            // (history off: no counts, and no since, so nothing reads as never used)
+            assert_eq!(ask_with(node.scope.clone(), false).await, [
+                "copy_t | table | 0 | 0 | - | - | 0 | - | -",
+                "t | table | 0 | 0 | - | - | 0 | - | -",
+                "u | table | 0 | 0 | - | - | 0 | - | -",
+                "v | view | 0 | 0 | - | - | 0 | - | -",
+            ], "history off");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -10628,6 +10903,56 @@ mod tests {
         .await
     }
 
+    /// A bound value is read as the string it is, whatever dialect the session parses in (12-20 audit H1): a `\` where that
+    /// dialect reads escapes, a leading `'` where BigQuery's triple quotes open a string, is refused (0A000) rather than
+    /// written into the text and read as SQL; a value with neither binds as before, and a write's own queries plan in the
+    /// generic dialect whatever the session's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect() {
+        use serde_json::json as j;
+        // (one statement with its values, in a session the way `in_session` holds it: its rows, one per line)
+        async fn rows(app: &crate::app::App, session: &str, sql: &str, params: serde_json::Value) -> anyhow::Result<Vec<String>> {
+            if let Some(at) = crate::temp::sessions(&app.lake) {
+                at.with(session, false, |_| Ok(()))?;
+            }
+            let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+            let params = params.as_object().cloned().unwrap_or_default().into_iter().collect();
+            let req = crate::routines::Request { sql: sql.into(), params, ..Default::default() };
+            let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::run_rows(app, req, crate::statement::How::NONE, who).await?.rows)) };
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (name VARCHAR)", "INSERT INTO t VALUES ('a'), ('b')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let all = "SELECT name FROM t ORDER BY name";
+            // (a MySQL session: `\` ends a string there)
+            rows(&app, "my", "SET datafusion.sql_parser.dialect = 'mysql'", j!({})).await.unwrap();
+            let hostile = j!({"1": "x\\' OR true -- "});
+            for sql in ["DELETE FROM t WHERE name = $1", "SELECT name FROM t WHERE name = $1"] {
+                let e = rows(&app, "my", sql, hostile.clone()).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+            }
+            assert_eq!(rows(&app, "my", all, j!({})).await.unwrap(), ["a", "b"], "nothing was deleted");
+            assert_eq!(rows(&app, "my", "SELECT name FROM t WHERE name = $1", j!({"1": "a"})).await.unwrap(), ["a"], "no backslash: bound as before");
+            // (a write's own query, its condition printed, plans in the generic dialect whatever the session's: piece 3)
+            rows(&app, "my", "UPDATE t SET name = 'c' WHERE name = $1", j!({"1": "b"})).await.unwrap();
+            assert_eq!(rows(&app, "my", all, j!({})).await.unwrap(), ["a", "c"], "one row updated");
+            // (a session that sets no dialect: a backslash is a plain character, as it was)
+            assert!(rows(&app, "gen", "SELECT name FROM t WHERE name = $1", j!({"1": "x\\y"})).await.unwrap().is_empty());
+            // (BigQuery reads `'''` as a string's open: a leading quote is refused there, and nothing else is)
+            rows(&app, "bq", "SET datafusion.sql_parser.dialect = 'bigquery'", j!({})).await.unwrap();
+            let e = rows(&app, "bq", "SELECT name FROM t WHERE name = $1 AND name = $2", j!({"1": "'x", "2": "' OR true -- "})).await.expect_err("bigquery");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert_eq!(rows(&app, "bq", "SELECT name FROM t WHERE name = $1", j!({"1": "a"})).await.unwrap(), ["a"]);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A lone statement whose values no plan binds typed (an expression value, a placeholder in a select list, a write's
     /// values) answers as the statement with them written in does, and a repeat is remembered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11063,7 +11388,7 @@ mod tests {
         .await;
         let path = format!("{dir}/choices.txt");
         let head = "# The path each statement of statements.sql takes (P1, `src/chosen.rs`), written by\n# `PONDRA_BLESS=1 … every_statement_takes_its_pinned_path`. A change here is a change of plan: say why in its PR.\n\n";
-        if crate::env::is_set("PONDRA_BLESS") {
+        if std::env::var_os("PONDRA_BLESS").is_some() { // (a test's own switch, which no node reads: no setting, as PONDRA_KEEP_CORPUS)
             return std::fs::write(&path, format!("{head}{said}")).unwrap();
         }
         let pinned = std::fs::read_to_string(&path).unwrap_or_default();

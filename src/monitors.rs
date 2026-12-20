@@ -50,6 +50,7 @@ pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind {
     extension: "engine",
     backups: false,
     vital: false,
+    looks_at: &[],
 };
 
 /// What the sweep kept last, as its rows say: the version of each table, the version each key fact was counted at, and the

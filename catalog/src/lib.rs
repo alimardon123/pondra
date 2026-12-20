@@ -8,7 +8,7 @@ extern crate pondra_tokio_web as tokio;
 
 // The base modules these files name, as `crate::<module>` paths resolve here: one line per gate, since a brace group
 // can't carry a cfg per item.
-use pondra_base::{answer, clock, codes, column, env, ext_spec, lake_state, ledger, lifecycle, lists, machine, memo, node_state, reaches, registry, text, type_names};
+use pondra_base::{answer, clock, codes, column, env, ext_spec, hashes, hll_registers, lake_state, ledger, lifecycle, lists, machine, memo, node_state, reaches, registry, text, type_names};
 #[cfg(test)] use pondra_base::settings; // (the tests' node settings: `store::tests`)
 #[cfg(feature = "lake")] use pondra_base::{buckets, calls, fetch, metrics, net, pace, requests, scratch, spawns, store_wire};
 use pondra_base::needs; // (a page has no folders: `store::folder`; a member's offers: `format`)

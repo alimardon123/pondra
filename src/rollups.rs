@@ -6,8 +6,8 @@
 //! answer is the query's: the same rows, column names (`DataFusion`'s, each unnamed aggregate given its own as an alias)
 //! and types (a decimal sum cast back to the view's sum's type, a count that is 0 over no rows). A sum or an average of
 //! floating point numbers is never rolled up: added in another order, its last bits could differ. An average of integers
-//! is the view's exact sum over its count, where DataFusion's own sums in floats: the two agree while a sum stays under
-//! 2^53. A distinct count (`approx_distinct`) is the view's sketches of its column unioned (`hll_combine`): exactly the
+//! is the view's sums added exactly (as DECIMAL(38, 0): no total of them overflows) over its count, where avg's own sums
+//! in floats (`fvar`): the two agree while a sum stays under 2^53. A distinct count (`approx_distinct`) is the view's sketches of its column unioned (`hll_combine`): exactly the
 //! table's own. A view that finishes its answers as it reads them (an average, a distinct count) is read by the partial
 //! query its table keeps, from its parts (`Rollup::parts`): an average there is its own state (`pondra_mean_parts`)
 //! combined, a whole number's or a decimal's, as the query's own answer. `SET rollups = off` turns it off for a session; EXPLAIN shows the
@@ -290,11 +290,22 @@ fn plain_select(q: &Query) -> Option<&ast::Select> {
     plain.then_some(s.as_ref())
 }
 
-/// The plain columns a GROUP BY names (none for no GROUP BY), or None for any other grouping (ROLLUP, ALL, a position, an
-/// expression).
+/// The plain columns a GROUP BY names (none for no GROUP BY), each term as `column` reads it (a position through
+/// `positioned`), or None for any other grouping (ROLLUP, ALL, an expression).
 fn grouped<C>(g: &GroupByExpr, column: impl Fn(&Expr) -> Option<C>) -> Option<Vec<C>> {
     match g {
         GroupByExpr::Expressions(exprs, modifiers) if modifiers.is_empty() => exprs.iter().map(column).collect(),
+        _ => None,
+    }
+}
+
+/// A GROUP BY term as the SELECT item it stands for: a position (`GROUP BY 1`, as BI tools write it and a split view's
+/// partial query is kept) is its item's expression, any other term itself. None for a position no item of one holds.
+fn positioned(s: &ast::Select, e: &Expr) -> Option<Expr> {
+    let Expr::Value(v) = e else { return Some(e.clone()) };
+    let Value::Number(n, _) = &v.value else { return None };
+    match s.projection.get(n.parse::<usize>().ok()?.checked_sub(1)?)? {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
         _ => None,
     }
 }
@@ -330,16 +341,7 @@ fn kept<'r>(r: &'r Rollup, table: &str, lake: &str, types: &HashMap<String, Hash
     let last = rels.0.len() - 1;
     let col = |e: &Expr| rels.column(e, last);
     let now = |c: &(usize, String)| types.get(&rels.0[c.0].table)?.get(&c.1).map(String::as_str);
-    // (a split view's partial query groups by position, `GROUP BY 1, 2`: each its SELECT item's expression)
-    let item = |e: &Expr| -> Option<Expr> {
-        let Expr::Value(v) = e else { return Some(e.clone()) };
-        let Value::Number(n, _) = &v.value else { return None };
-        match s.projection.get(n.parse::<usize>().ok()?.checked_sub(1)?)? {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
-            _ => None,
-        }
-    };
-    let by = grouped(&s.group_by, |e| col(&item(e)?))?;
+    let by = grouped(&s.group_by, |e| col(&positioned(s, e)?))?;
     let shown: HashMap<&str, (&str, Option<&str>)> = r.columns.iter().map(|(c, t, m)| (c.as_str(), (t.as_str(), m.as_deref()))).collect();
     let (mut groups, mut aggs) = (HashMap::new(), HashMap::new());
     for item in &s.projection {
@@ -493,7 +495,7 @@ fn rolled(q: &Query, facts: &Facts<'_>) -> Option<Query> {
     }
     let last = rels.0.len() - 1;
     let col = |e: &Expr| rels.column(e, last);
-    let by = grouped(&s.group_by, col)?;
+    let by = grouped(&s.group_by, |e| col(&positioned(s, e)?))?;
     let mut fits: Vec<(&Kept, Query)> = Vec::new();
     let candidates: Vec<Kept> = views.iter().filter(|r| r.rows.saturating_mul(2) < *rows).filter_map(|r| kept(r, &table, &facts.name, types)).collect();
     for k in candidates.iter().filter(|k| k.rels.same_join(&rels)) {
@@ -631,7 +633,7 @@ fn rewritten(q: &Query, s: &ast::Select, k: &Kept, rels: &Relations, by: &[(usiz
     }
     if let GroupByExpr::Expressions(exprs, _) = &mut select.group_by {
         for e in exprs.iter_mut() {
-            *e = group_at(e)?;
+            *e = group_at(&positioned(s, e)?)?;
         }
     }
     select.selection = where_terms.into_iter().reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) });
@@ -690,7 +692,10 @@ fn rolled_up(f: &Function, agg: Agg, of: Option<(usize, String)>, k: &Kept, at: 
             if float(t) || decimal(t).is_some() {
                 return None; // (a decimal's average has a type of its own, and a float's sum may differ in its last bits)
             }
-            let sum = cast(called("sum", vec![at(s)]), DataType::Double(ExactNumberInfo::None));
+            // (the view's sums added as DECIMAL(38, 0), which no total of them overflows, where a BIGINT's sum past its
+            // range is refused and avg answers: then divided as a DOUBLE, avg's own answer while the total stays under 2^53)
+            let whole = cast(at(s), DataType::Decimal(ExactNumberInfo::PrecisionAndScale(38, 0)));
+            let sum = cast(called("sum", vec![whole]), DataType::Double(ExactNumberInfo::None));
             Expr::BinaryOp { left: Box::new(sum), op: BinaryOperator::Divide, right: Box::new(called("sum", vec![at(n)])) }
         }
         Agg::Min | Agg::Max => {
@@ -816,7 +821,7 @@ mod tests {
             got.as_deref(),
             Some(
                 "SELECT orders.\"region\" AS \"region\", CAST(sum(orders.\"amount\") AS DECIMAL(22,2)) AS \"sum(orders.amount)\", coalesce(sum(orders.\"n\"), 0) AS \"count(*)\", \
-                 CAST(sum(orders.\"qty\") AS DOUBLE) / sum(orders.\"nq\") AS \"avg(orders.qty)\", min(orders.\"lo\") AS lo FROM \"sales_daily\" AS orders \
+                 CAST(sum(CAST(orders.\"qty\" AS DECIMAL(38,0))) AS DOUBLE) / sum(orders.\"nq\") AS \"avg(orders.qty)\", min(orders.\"lo\") AS lo FROM \"sales_daily\" AS orders \
                  WHERE orders.\"day\" >= DATE '2026-12-01' GROUP BY orders.\"region\" ORDER BY CAST(sum(orders.\"amount\") AS DECIMAL(22,2)) DESC"
             )
         );
@@ -862,6 +867,18 @@ mod tests {
         assert!(read("SELECT pondra_mean_parts(qty) FROM orders", rolled()).is_none(), "an average's state reads the table");
         assert!(read("SELECT region, approx_distinct(qty) FROM orders GROUP BY region", rolled()).is_none(), "no sketch of qty");
         assert!(read("SELECT region, approx_distinct(customer) FILTER (WHERE qty > 1) FROM orders GROUP BY region", rolled()).is_none(), "a FILTER the view doesn't keep");
+    }
+
+    /// A query grouped by position (`GROUP BY 1, 2`, as BI tools send it) reads the view as grouped by those items' columns.
+    #[test]
+    fn a_query_grouped_by_position_reads_the_rollup() {
+        let got = read("SELECT region, day, sum(qty) AS q FROM orders GROUP BY 1, 2 ORDER BY 1", daily());
+        assert_eq!(
+            got.as_deref(),
+            Some("SELECT orders.\"region\" AS \"region\", orders.\"day\" AS \"day\", sum(orders.\"qty\") AS q FROM \"sales_daily\" AS orders GROUP BY orders.\"region\", orders.\"day\" ORDER BY 1")
+        );
+        assert!(read("SELECT region, sum(qty) FROM orders GROUP BY 2", daily()).is_none(), "a position naming an aggregate");
+        assert!(read("SELECT region, sum(qty) FROM orders GROUP BY 3", daily()).is_none(), "a position past the items");
     }
 
     #[test]

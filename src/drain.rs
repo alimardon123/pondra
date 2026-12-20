@@ -12,7 +12,9 @@
 //! 3. requests in flight at every door that has them (HTTP, each Postgres statement, each Flight call until
 //!    its stream is read, each Kafka produce and offset commit until its answer is written) finish, for up to `PONDRA_DRAIN_SECS` (30). Only those that came before the signal are waited for: a leader's
 //!    followers keep sending it flushes until it steps down, and on a bucket one is always in flight,
-//!    so waiting for none held a leader the whole 30 s (and a scheduler's kill came first);
+//!    so waiting for none held a leader the whole 30 s (and a scheduler's kill came first). A transaction at work
+//!    when the signal came (`txn::working`) is waited for too, and its statements are taken until it ends; one left
+//!    idle is rolled back at the stop (ADR-079);
 //! 4. then the leader checkpoints its catalog. Everything acknowledged was durable already
 //!    (`--ack durable`) or is held by the followers (`--ack replicated`), so nothing waits on the
 //!    bucket here;
@@ -22,6 +24,10 @@
 //!    commit feed, a watch, a live query) end there, their clients reconnecting to another node.
 //!    Last, a leader gives up its term, so the next leader takes over at once.
 //!
+//! A restart in place to rejoin the cluster (`Node::rejoining`) answers its requests in flight first (`rejoin`), then closes
+//! the HTTP door too (`close_door`, at most 1 s): the connections the node's halted tasks left open (a client's kept-alive
+//! one) are closed or answered by the node that starts again, never answered 503 by the halted one.
+//!
 //! A connection is served on a task of its own, which a node's stop doesn't end: in a process that
 //! goes on after the node stops (a library, a lake moved), one still writing past the bound stays up
 //! on the old router until its client goes; a program's exit ends it, as before.
@@ -29,17 +35,19 @@ use crate::node_state::{Door, NodeState};
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-/// Drain: stop being ready, wait out the grace, then for the requests in flight (bounded). The node's state says what
-/// is in flight (`node_state::Drain`): a door asks it, never this module. The row locks of its transactions are let go
-/// by the node after this (`Node::drain` in `node/run.rs`, which has its home lake), not here.
-pub async fn drain(node: &NodeState) {
+/// Drain: stop being ready, wait out the grace, then for the requests in flight and the transactions at work (bounded).
+/// `also` counts the transactions at work (`txn::working`, ADR-079), read on each pass: the node's home lake's sessions,
+/// which `Node::drain` gives. The node's state says what is in flight (`node_state::Drain`): a door asks it, never this
+/// module. The row locks of its transactions are let go by the node after this (`Node::drain` in `node/run.rs`, which has
+/// its home lake), not here.
+pub async fn drain(node: &NodeState, also: impl Fn() -> usize) {
     let d = &node.drain;
     d.stop_begins();
     d.begin();
     tokio::time::sleep(crate::env::secs("PONDRA_DRAIN_GRACE_SECS")).await;
     let (start, most) = (tokio::time::Instant::now(), crate::env::secs("PONDRA_DRAIN_SECS"));
     *d.started.lock().unwrap_or_else(|e| e.into_inner()) = Some(start); // (the door's wait is what is left of `most`: `door_bound`)
-    let left = d.settle(0, most, Duration::ZERO, |_| {}).await;
+    let left = d.settle_with(0, most, Duration::ZERO, &also, |_| {}).await;
     if left > 0 {
         eprintln!("stopping with {left} {} still running after {:?} (PONDRA_DRAIN_SECS)", requests(left), most);
     }
@@ -85,24 +93,34 @@ fn door_bound(node: &NodeState) -> Duration {
     }
 }
 
+/// Stops the node's doors taking connections, without waiting: a door that is open, or never opened, goes to `Closing`, so
+/// every accept loop ends at `NodeState::closing` (the Postgres, Kafka and Flight loops too, of a node whose HTTP door
+/// never opened). Returns whether the HTTP door was open. (`close_door` waits for the rest.)
+pub fn shut_door(node: &NodeState) -> bool {
+    let mut was_open = false;
+    node.drain.door.send_if_modified(|door| {
+        was_open = *door == Door::Open;
+        let shut = matches!(*door, Door::Unopened | Door::Open);
+        if shut {
+            *door = Door::Closing;
+        }
+        shut
+    });
+    was_open
+}
+
 /// Closes the HTTP door (`Held::stop`, once the leader has checkpointed): the streams that never end by themselves end
 /// (`Drain::endless`), and the answers being written go out whole. Returns once the door has closed or `door_bound` has
 /// passed, and at least 250 ms after it began, which lets the last bytes hyper holds reach the client, when the door took
 /// a connection (a library's, asked in its process, mostly takes none: its close took 0.26 s for this wait alone).
 pub async fn close_door(node: &NodeState) {
     let d = &node.drain;
-    let opened = *d.door.borrow() != Door::Unopened;
-    if !opened {
+    let started = tokio::time::Instant::now();
+    let unopened = *d.door.borrow() == Door::Unopened;
+    shut_door(node); // (its accept loops end whether or not its HTTP door opened)
+    if unopened {
         return; // (no door was opened: a node that failed to start, or a program with no HTTP door)
     }
-    let started = tokio::time::Instant::now();
-    d.door.send_if_modified(|door| {
-        let serving = *door == Door::Open;
-        if serving {
-            *door = Door::Closing;
-        }
-        serving
-    });
     let bound = door_bound(node);
     let mut door = d.door.subscribe();
     let others = d.others.clone();
@@ -150,5 +168,43 @@ mod tests {
         rejoin(&node, 2).await;
         assert!(node.drain.draining() && !node.drain.busy().counted(), "a rejoin turns new requests away");
         drop((own, stuck));
+    }
+
+    /// `settle_with` also waits while its count is more than 0: until it drops to 0, and at the bound while it stays up.
+    #[tokio::test(start_paused = true)]
+    async fn settle_with_waits_for_what_else_the_stop_counts() {
+        let node = NodeState::unhosted();
+        let ten = Duration::from_secs(10);
+        let also = std::sync::atomic::AtomicUsize::new(1);
+        let t = tokio::time::Instant::now();
+        let also_ref = &also;
+        tokio::join!(
+            async {
+                assert_eq!(node.drain.settle_with(0, ten, Duration::ZERO, || also_ref.load(SeqCst), |_| {}).await, 0);
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                also_ref.store(0, SeqCst);
+            }
+        );
+        assert!(t.elapsed() >= Duration::from_secs(2) && t.elapsed() < Duration::from_millis(2100), "until the transaction ended: {:?}", t.elapsed());
+        also.store(1, SeqCst);
+        let t = tokio::time::Instant::now();
+        assert_eq!(node.drain.settle_with(0, ten, Duration::ZERO, || also_ref.load(SeqCst), |_| {}).await, 1, "one never ends");
+        assert!(t.elapsed() >= ten && t.elapsed() < Duration::from_millis(10_100), "given up at the bound: {:?}", t.elapsed());
+    }
+
+    /// `shut_door` moves a door that is open, or never opened, to closing without waiting, so its accept loops end; a door
+    /// that is already closing isn't open, and a second call finds nothing to shut.
+    #[tokio::test]
+    async fn shut_door_stops_the_accept_loops_without_waiting() {
+        let fresh = NodeState::unhosted();
+        assert!(!shut_door(&fresh), "never opened: not open");
+        assert!(futures::FutureExt::now_or_never(fresh.drain.closing()).is_some(), "its loops end");
+        let open = NodeState::unhosted();
+        open.drain.door_open();
+        assert!(shut_door(&open), "it was open");
+        assert!(futures::FutureExt::now_or_never(open.drain.closing()).is_some(), "its loops end");
+        assert!(!shut_door(&open), "a second call finds it closing");
     }
 }

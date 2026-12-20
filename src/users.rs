@@ -1894,7 +1894,10 @@ pub fn capped_session(lake: &Lake, scope: &crate::rights::Scope) -> Option<dataf
 /// limits (none for a scope that is whole, or no sign-in), its turns counted by `lake`'s node.
 pub fn quota(lake: &Lake, by: Option<&crate::auth::Principal>) -> Quota {
     // (a session that set `statement_timeout` keeps its own, 0 included; one that set none gets the node's default)
-    let session = crate::settings::limit(&crate::set::shown("statement_timeout").unwrap_or_else(|| crate::env::text("PONDRA_STATEMENT_TIMEOUT")));
+    let session = match crate::set::shown("statement_timeout") {
+        Some(set) => crate::settings::limit(&set),
+        None => node_timeout(),
+    };
     let Some((user, limits)) = by.and_then(|p| Some((p.name.clone(), p.scope.limits()?))) else { return Quota { turns: None, timeout: session, user: String::new(), by_session: session.is_some() } };
     let most = limits.max_queries.map(u64::from).or_else(|| crate::env::parse::<u64>("PONDRA_USER_QUERIES")).filter(|n| *n > 0).map(|n| n.min(10_000) as u32);
     let timeout = limits.timeout_secs.map(std::time::Duration::from_secs).or_else(|| crate::env::get("PONDRA_USER_STATEMENT_TIMEOUT").and_then(|v| crate::settings::limit(&v))).filter(|t| !t.is_zero());
@@ -1914,6 +1917,13 @@ pub fn quota(lake: &Lake, by: Option<&crate::auth::Principal>) -> Quota {
         Some((e.1.clone(), n))
     });
     Quota { turns, timeout, user, by_session }
+}
+
+/// The node's `statement_timeout`, for a session that set none (`PONDRA_STATEMENT_TIMEOUT`): read once, since every
+/// statement asks for it. The environment read and the table's default cost more than the rest of `quota` together.
+fn node_timeout() -> Option<std::time::Duration> {
+    static AT: std::sync::LazyLock<Option<std::time::Duration>> = std::sync::LazyLock::new(|| crate::settings::limit(&crate::env::text("PONDRA_STATEMENT_TIMEOUT")));
+    *AT
 }
 
 impl Quota {

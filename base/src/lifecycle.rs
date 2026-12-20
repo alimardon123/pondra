@@ -12,6 +12,15 @@ use std::sync::Arc;
 /// A node's lifecycle, shared by its lakes and its member.
 pub type Life = Arc<dyn Lifecycle>;
 
+/// What a node's host starts beside it (`Lifecycle::hand_over`, ADR-077): a node that leads term `n`, which this node's
+/// member claimed, or one that follows the newest term, which this node found led elsewhere
+/// (`cluster::Cluster::before_following`). Only a lead is handed a claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    Lead(u64),
+    Follow,
+}
+
 pub trait Lifecycle: Send + Sync {
     /// The node stops for good, with this reason, when its own work can't go on (a vital loop's panic, the catalog's
     /// compactor, a lake a newer Pondra wrote). Where the node has its process to itself the process ends; where it
@@ -48,6 +57,12 @@ pub trait Lifecycle: Send + Sync {
     /// Hands a move to the host, which answers for it once the node has begun to stop. Refused (`NO_MOVE`) where the node
     /// has no host to take it.
     fn move_lake(&self, _m: Move) -> anyhow::Result<()> { anyhow::bail!(NO_MOVE) }
+
+    /// This node won term `term` (`why`), or found a newer one led elsewhere: its host starts a node beside this one, in this
+    /// process, that leads the claimed term or follows the newest one (`beside`), handed this node's replica log and lake
+    /// (ADR-077 part 2), plus its claim when it leads; and this node finishes its requests and halts. True when the host
+    /// was told; false where there is no such host (a guest, a page, a program whose binary changed): the caller restarts.
+    fn hand_over(&self, _why: &str, _beside: Beside) -> bool { false }
 }
 
 /// Why a lake can't move where its node has no host that restarts it ([`Lifecycle::move_lake`]).

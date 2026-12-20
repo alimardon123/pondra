@@ -1,0 +1,22 @@
+# Rollups (S2-1, rollups.rs): a query that aggregates a table reads a kept view of it instead and answers as the table
+# does. An average of BIGINTs whose total is past BIGINT's range answers as avg does: the view's sums are added as
+# DECIMAL(38, 0), where a BIGINT's sum past its range is refused (12-19 audit L5).
+statement ok
+CREATE TABLE big (region VARCHAR, qty BIGINT)
+
+statement ok
+INSERT INTO big SELECT CASE WHEN i % 2 = 0 THEN 'a' ELSE 'b' END, 1500000000000000000 FROM generate_series(1, 10) AS g(i)
+
+statement ok
+CREATE MATERIALIZED VIEW big_by AS SELECT region, sum(qty) AS q, count(*) AS n, count(qty) AS nq FROM big GROUP BY region
+
+query R
+SELECT avg(qty) FROM big
+----
+1500000000000000000
+
+query TR rowsort
+SELECT region, avg(qty) FROM big GROUP BY region
+----
+a 1500000000000000000
+b 1500000000000000000

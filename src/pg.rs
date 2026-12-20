@@ -39,13 +39,29 @@ use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// Accept Postgres clients on `addr`, with the TLS its host hands it (`Door::new`).
-pub async fn serve(app: App, addr: String, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    let door = Door::new(app, tls, listening);
+/// The registry a door's connections are kept in, by the key a cancel request names (`Door::new`).
+pub(crate) type Cancels = Arc<ConnectionManager>;
+
+/// A new registry for a node's doors (`node::Ports`).
+pub(crate) fn cancels() -> Cancels { Arc::new(ConnectionManager::new()) }
+
+/// Accept Postgres clients on `listener`, with the TLS its host hands it (`Door::new`). The loop ends when the node's door
+/// closes: the socket may be its host's (`node::Ports`), and the next start's loop must be the only one taking from it.
+pub async fn serve(app: App, listener: tokio::net::TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> anyhow::Result<()> {
+    let mut closing = Box::pin(app.lake.node.drain.closing()); // (taken before `Door::new` moves `app`)
+    let door = Door::new(app, tls, listening, cancels);
     loop {
-        let (socket, _) = listener.accept().await?;
-        door.take(socket);
+        tokio::select! {
+            biased;
+            _ = &mut closing => return Ok(()),
+            r = listener.accept() => match r {
+                Ok((socket, _)) => door.take(socket),
+                // (a client gone before its accept: the next one. The socket outlives the node, so an error ends neither
+                // the door nor, with it, the node: out of file handles, a moment, as `tls::Doors::serve` waits)
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset) => {}
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            },
+        }
     }
 }
 
@@ -57,14 +73,14 @@ pub struct Door {
     tls: Option<tokio_rustls::TlsAcceptor>, // (sslmode=require: its host's TLS, `tls::pg`)
     listening: crate::net::Listening, // (what a plain connection may carry: `tls::listening`)
     parser: Arc<Parser>,
-    cancels: Arc<ConnectionManager>,
+    pub(crate) cancels: Cancels,
     cancel: Arc<DefaultCancelHandler>,
 }
 
 impl Door {
-    /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by.
-    pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening) -> Door {
-        let cancels = Arc::new(ConnectionManager::new());
+    /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by. Its
+    /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`).
+    pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> Door {
         Door { app, tls, listening, parser: Arc::new(Parser), cancel: Arc::new(DefaultCancelHandler::new(cancels.clone())), cancels }
     }
 
@@ -207,7 +223,7 @@ struct Startup {
     scram: tokio::sync::Mutex<Option<(crate::users::Scram, String)>>, // (the exchange so far, and whose)
     plain: tokio::sync::Mutex<bool>, // (a token asked for as a plain password)
     oauth: tokio::sync::Mutex<Option<Bearer>>, // (a token asked for by OAUTHBEARER, psql 18's)
-    cancels: Arc<ConnectionManager>, // (the server's connections, by the key a cancel request names)
+    cancels: Cancels, // (the server's connections, by the key a cancel request names)
     peer: Option<Peer>, // (a client its host passed on: `peer`)
     listening: crate::net::Listening, // (its door's: `Door::new`)
 }
@@ -764,7 +780,7 @@ impl Backend {
     /// its `$name`s bound, its macros expanded); an EXECUTE's statement with each `$i` as NULL, as Describe plans one.
     async fn planned_columns(&self, sql: &str, values: &Values, user: &str) -> PgWireResult<Arc<Schema>> {
         let executed = crate::set::executed(sql).map(|s| nulled(&s));
-        let given = (!values.is_empty()).then(|| bound(sql, values)); // (a Bind's values written in, as its Describe plans them)
+        let given = (!values.is_empty()).then(|| bound(sql, values)).transpose().map_err(self.err())?; // (a Bind's values written in, as its Describe plans them)
         let (text, _, _) = self.read_for_run(executed.as_deref().or(given.as_deref()).unwrap_or(sql), user).await?;
         let bound = crate::vars::bound(&text).map_err(self.err())?;
         let expanded = crate::routines::expand(&self.app.lake, &bound, &self.who().scope).await.map_err(self.err())?;
@@ -839,16 +855,30 @@ impl Backend {
     }
 
     /// A new statement while this node stops: refused, so it goes to another node, as a new connection does (`drain.rs`).
-    fn stopping(&self) -> PgWireResult<()> {
-        match self.app.lake.node.drain.draining() {
-            true => Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into())))),
-            false => Ok(()),
+    /// But a statement of a transaction at work when the stop came is taken, so the transaction ends, committed or rolled
+    /// back by its client (ADR-079): the stop waits for it (`txn::working`), and for the statement by the count this gives,
+    /// which its caller holds until it ends (a COMMIT takes its transaction out of the book first). A transaction whose
+    /// statement is refused is rolled back now, its locks let go: its COMMIT can't land half of it later.
+    fn stopping(&self) -> PgWireResult<Option<crate::node_state::Busy>> {
+        let d = &self.app.lake.node.drain;
+        if !d.draining() {
+            return Ok(None); // (one atomic load outside a drain)
         }
+        // (only a stop takes them: a restart to rejoin or to follow a newer leader can't commit them, their locks being at a
+        // leader that is gone)
+        let named = d.stopping().then(|| self.named()).flatten();
+        if let Some(n) = &named {
+            if d.waits(crate::env::secs("PONDRA_DRAIN_SECS")) && crate::txn::works(&n.at, &n.name) {
+                return Ok(Some(d.carried()));
+            }
+            crate::txn::end(&n.at, &n.name);
+        }
+        Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))))
     }
 
     /// `run`, a panic in it answered as an error (`panics.rs`); in a transaction, an error fails it.
     async fn caught(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
-        self.stopping()?;
+        let _taken = self.stopping()?; // (held until the statement ends: the stop waits for it)
         // (boxed where it is made, as each statement future here is: moved by value through `panics::door`,
         // `audit::statement` and `authored::door`, its 100 KB and more were copied at each, 60% of a remembered answer's
         // instructions at this door)
@@ -1019,7 +1049,7 @@ impl Backend {
     /// stops, in its user's quota and timeout, one line of the audit log and of `pondra.history` as it ends, or now if it
     /// is refused; and counted by the drain until it ends, as an answer sent in pieces is (`Drain::carried`).
     async fn copy_in<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, sql: &str, c: Copy) -> PgWireResult<Response> {
-        self.stopping()?;
+        let _taken = self.stopping()?; // (the pending COPY holds its own `carried` and `talking` marks until it ends, below: this one ends here)
         let mut held = crate::audit::Held::new::<PgWireError>(&self.app, &self.who(), sql).await?;
         let (begun, unseen) = crate::rights::noting(self.copy_begun(client, c)).await; // (a table it can't see: refused in the audit log)
         held.told_unseen(unseen);
@@ -1798,7 +1828,7 @@ impl Copy {
         }
         let mut c = Copy { table: String::new(), columns: vec![], query: None, to, format: "text".into(), header: false, delimiter: None, null: None };
         match source {
-            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.into_iter().map(|i| i.value).collect()),
+            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.iter().map(crate::text::ident).collect()), // (`A` is a, `"A"` is A, as Postgres folds them)
             CopySource::Query(q) => c.query = Some(crate::text::print(&*q)), // (as written, its values' quotes too: `text::print`)
         }
         for o in options {
@@ -2213,16 +2243,25 @@ fn reads_literals(sql: &str) -> bool { Copy::of(sql).is_some() || crate::pg_cata
 /// Describe's plan, an empty answer's columns, a COPY's query, a read of Postgres's catalog): by its tree, as its Execute's
 /// run binds them (`routines::bind_given`: a `$1` in a string or a comment is no value's); by their places in the text, each
 /// as its SQL text (`routines::written_in`, as the run's own binding by place writes it), for a text that reads its literals (`reads_literals`: its shape is what is
-/// read, so it is kept) or that its tree can't bind.
-fn bound(sql: &str, values: &Values) -> String {
-    let by_tree = (!reads_literals(sql)).then(|| crate::routines::bind_given(sql, values).ok()).flatten().filter(|b| b != sql);
-    by_tree.unwrap_or_else(|| {
-        let literal = |i: usize| values.get(&i.to_string()).map_or_else(|| Ok("NULL".into()), crate::routines::written_in);
-        match (1..=values.len()).map(literal).collect::<anyhow::Result<Vec<String>>>() {
-            Ok(literals) => crate::pg_values::substitute(sql, &literals),
-            Err(_) => sql.to_string(), // (a value no literal reads: the text as sent, whose run says which `$n` it can't bind)
-        }
-    })
+/// read, so it is kept) or that its tree can't bind. A value the session's dialect would read otherwise in a text is
+/// refused, as the run refuses it (`routines::refused`).
+fn bound(sql: &str, values: &Values) -> anyhow::Result<String> {
+    let by_tree = match reads_literals(sql) {
+        true => None,
+        false => match crate::routines::bind_given(sql, values) {
+            Err(e) if crate::routines::refused(&e) => return Err(e),
+            by_tree => by_tree.ok().filter(|b| b != sql),
+        },
+    };
+    if let Some(by_tree) = by_tree {
+        return Ok(by_tree);
+    }
+    let literal = |i: usize| values.get(&i.to_string()).map_or_else(|| Ok("NULL".into()), crate::routines::written_in);
+    match (1..=values.len()).map(literal).collect::<anyhow::Result<Vec<String>>>() {
+        Ok(literals) => Ok(crate::pg_values::substitute(sql, &literals)),
+        Err(e) if crate::routines::refused(&e) => Err(e),
+        Err(_) => Ok(sql.to_string()), // (a value no literal reads: the text as sent, whose run says which `$n` it can't bind)
+    }
 }
 
 fn list<T: ToString>(v: Option<Vec<Option<T>>>) -> Option<String> {
@@ -2517,7 +2556,7 @@ impl ExtendedQueryHandler for Backend {
             let values = values_of(portal, inferred.await)?;
             match written {
                 false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,
-                true => self.told(client, &user, &bound(&statement.sql, &values), Values::new(), &portal.result_column_format, true).await,
+                true => self.told(client, &user, &bound(&statement.sql, &values).map_err(self.err())?, Values::new(), &portal.result_column_format, true).await,
             }
         });
         // (a spot is one in its Parse's text, the client's, unless another language's read made that text
@@ -2590,7 +2629,7 @@ impl ExtendedQueryHandler for Backend {
             // (a text that reads its literals has them written in first, as its Execute's has: `do_query`'s `written`)
             let written = reads_literals(&statement.sql);
             let (sent, values) = match written {
-                true => (bound(&statement.sql, &values), Values::new()),
+                true => (bound(&statement.sql, &values).map_err(self.err())?, Values::new()),
                 false => (statement.sql.clone(), values),
             };
             // (a plan's error says where it stood in its Parse's text, the client's, unless another language's read made that
@@ -2724,7 +2763,7 @@ impl Backend {
         // (a Bind's values written in by the tree (`bound`), or each `$i` as NULL: no plan reads a placeholder)
         let probe = match values.is_empty() {
             true => nulled(sql),
-            false => bound(sql, values),
+            false => bound(sql, values).map_err(self.err())?,
         };
         let schema = match crate::statement::described_here(&self.app, &probe, &self.who().scope).await.map_err(self.err())? {
             // (FETCH's columns are its cursor's, which a DECLARE may change: asked each time)
@@ -2952,7 +2991,7 @@ where
     if crate::cursors::columns(&crate::cursors::Cmd::Fetch { name: cursor.clone(), rows: None }).is_err() {
         return; // (a DECLARE that failed: no cursor of that name)
     }
-    let fetch = format!("FETCH ALL FROM \"{cursor}\"");
+    let fetch = format!("FETCH ALL FROM {}", crate::text::quoted(&cursor)); // (its name's quotes doubled, as `text::quoted` does)
     let statement = Arc::new(StoredStatement::new(cursor.clone(), Prepared::new(fetch), vec![])); // (pgwire's struct is non-exhaustive: its constructor)
     client.portal_store().put_portal(Arc::new(Portal::new_cursor(cursor, statement)));
 }
@@ -3004,7 +3043,31 @@ mod tests {
     #[test]
     fn a_copys_values_go_in_as_the_run_writes_them() {
         let values = Values::from([("1".to_string(), serde_json::json!(-5)), ("2".to_string(), serde_json::json!("it's"))]);
-        assert_eq!(bound("COPY (SELECT 5 -$1, '$1', $2) TO STDOUT", &values), "COPY (SELECT 5 -(-5), '$1', 'it''s') TO STDOUT");
+        assert_eq!(bound("COPY (SELECT 5 -$1, '$1', $2) TO STDOUT", &values).unwrap(), "COPY (SELECT 5 -(-5), '$1', 'it''s') TO STDOUT");
+    }
+
+    /// A Bind's value written into a text in a session whose dialect reads `\'` as a string's end is refused (0A000), by
+    /// its place (a COPY's query) and by its tree (a Describe's plan) alike, as the run refuses it: never the text as sent,
+    /// whose run would only say a `$1` has no value (12-20 audit H1).
+    #[tokio::test]
+    async fn a_binds_value_the_sessions_dialect_reads_otherwise_is_refused() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-bound-{}", uuid::Uuid::new_v4()));
+        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::temp::sessions(&lake).expect("a lake keeps sessions").with("my", true, |x| {
+            x.settings.insert("datafusion.sql_parser.dialect".into(), "mysql".into());
+            Ok(())
+        })?;
+        let (hostile, plain) = (Values::from([("1".to_string(), serde_json::json!("x\\' OR true -- "))]), Values::from([("1".to_string(), serde_json::json!("a"))]));
+        crate::temp::SESSION.scope(crate::temp::named(&lake, Some("my".into())), async {
+            for sql in ["COPY (SELECT * FROM t WHERE name = $1) TO STDOUT", "DELETE FROM t WHERE name = $1"] {
+                let e = bound(sql, &hostile).expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+            }
+            assert_eq!(bound("COPY (SELECT * FROM t WHERE name = $1) TO STDOUT", &plain).unwrap(), "COPY (SELECT * FROM t WHERE name = 'a') TO STDOUT");
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// A `varchar(n)` column goes as character varying with its typmod `n + 4`, and a named enum's as its type's oid, as
@@ -3034,6 +3097,13 @@ mod tests {
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER 1)"), Some(("t".into(), "csv".into(), true)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER off, FREEZE 0)"), Some(("t".into(), "csv".into(), false)));
         assert!(matches!(Copy::of("COPY t FROM STDIN WITH (FREEZE maybe)"), Some(Err(_))), "not a boolean: refused as before");
+    }
+
+    /// A COPY's column list folds an unquoted name to lower case and keeps a quoted one as written, as Postgres does.
+    #[test]
+    fn a_copys_columns_fold_as_postgres_names() {
+        let columns = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| c.columns);
+        assert_eq!(columns("COPY t (Id, NAME, \"Mixed\") FROM STDIN"), Some(vec!["id".into(), "name".into(), "Mixed".into()]));
     }
 
     /// A dictionary is typed as its values, as Arrow's answer sends it (`pg_type`): a Hive partition's column is TEXT, and a

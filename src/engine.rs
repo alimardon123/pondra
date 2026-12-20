@@ -358,6 +358,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::constraints::ChangeLock>();
             states.add::<crate::locks::Tables>();
             states.add::<crate::serve::PointPlans>();
+            states.add::<crate::serve::PointForms>();
             states.add::<crate::pg_types::Shapes>();
             states.add::<crate::serve::TailKeys>();
         }
@@ -463,6 +464,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::quantile_sketch::register(&ctx); // approx_percentile_cont and approx_median (over DataFusion's), approx_percentile_accumulate, approx_percentile_combine, approx_percentile_estimate: Pondra's own sketch (before dialect_fns, as hll's)
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
+    ctx.register_udf(crate::pg_regex::substring()); // pondra_substring(x, p): substring(x FROM p), planned in Substrings below
     crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
     crate::dialect_fns::register(&ctx); // safe_divide(a, b): BigQuery's, typed by its arguments
     crate::finish::register(&ctx); // pondra_moments(x): what a view kept for a variance (made before format 7)
@@ -573,8 +575,7 @@ impl ExprPlanner for Substrings {
                 if let Ok(n) = p.trim().parse::<i64>() {
                     return Ok(PlannerResult::Planned(substr().call(vec![x.clone(), lit(n)])));
                 }
-                let found = datafusion::functions::regex::regexp_match().call(vec![x.clone(), pattern.clone()]);
-                return Ok(PlannerResult::Planned(datafusion::functions_nested::extract::array_element_udf().call(vec![found, lit(1i64)])));
+                return Ok(PlannerResult::Planned(crate::pg_regex::substring().call(vec![x.clone(), pattern.clone()])));
             }
         }
         Ok(PlannerResult::Planned(substr().call(args)))
@@ -833,7 +834,41 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
         rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
+    let moving = moving_in(&plan); // (read before the optimizer folds `now()` into the moment it planned at)
+    if !moving.is_empty() {
+        crate::query::moving(moving);
+    }
     Ok(plan)
+}
+
+/// The functions `plan` calls whose answers move with nothing in the lake changing: a Volatile one (`random()`, `pg_sleep`,
+/// `uuidv7()`), or the clock's (`now()`, `current_date`, `current_time`: DataFusion's Stable functions, which the optimizer
+/// folds into the moment it plans at)? Its subqueries' plans too. A Stable function of the catalog's (pg_catalog's
+/// `format_type`, the privilege checks) answers alike while the catalog does, which a kept answer's version says. One rule
+/// from the plan for the results cache (`App::remembered`), where the text's words missed a spelling the dialect rewrites
+/// (`statement_timestamp()` is planned as `now()`; 12-20 audit M2). By name: a user's Python function is planned as
+/// Volatile whatever it says, and its own word is its routine's (`App::remembered`).
+pub(crate) fn moving_in(plan: &LogicalPlan) -> std::collections::BTreeSet<String> {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::functions::datetime::{current_date::CurrentDateFunc, current_time::CurrentTimeFunc, now::NowFunc};
+    let moving = |f: &ScalarUDF| {
+        let inner = f.inner();
+        f.signature().volatility == Volatility::Volatile || inner.is::<NowFunc>() || inner.is::<CurrentDateFunc>() || inner.is::<CurrentTimeFunc>()
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let _ = plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|e| {
+            e.apply(|e| {
+                if let Expr::ScalarFunction(f) = e {
+                    if moving(&f.func) {
+                        names.insert(f.func.name().to_string());
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    });
+    names
 }
 
 /// Where DataFusion's planner says `e` stood in the text it planned: the line and column (both from 1, the column in

@@ -444,10 +444,11 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
 /// The derived table carries the outer select's own WHERE terms over its table (`over_outer`), so its distinct values
 /// are those of the rows the outer query keeps, and a term that fails on a row the outer query drops (`6 / (t.n - 1)`
 /// over `t.n = 1`) is never evaluated there. Why that is the same set of values: a row the outer select keeps passes its
-/// WHERE, so its table's columns pass each such term; with only inner and cross joins in that select, no ON reads the
-/// subquery for a row the WHERE drops. An item is rewritten only where every join after it keeps the item's rows with
-/// their NULLs (inner, cross or left): a RIGHT or FULL join keeps rows the item's `=` would drop, and then the item is
-/// left as written, which DataFusion refuses.
+/// WHERE, so its table's columns pass each such term; and where an ON of its FROM item reads a query, only a table no
+/// outer join pads carries them (`plain_tables`), so a row that ON matched differently for want of a value is one the
+/// WHERE drops anyway. An item is rewritten only where every join after it keeps the item's rows with their NULLs (inner,
+/// cross or left): a RIGHT or FULL join keeps rows the item's `=` would drop, and then the item is left as written,
+/// which DataFusion refuses.
 fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(String, ast::ObjectName, Vec<ast::Expr>)>], hidden: &mut usize) -> anyhow::Result<bool> {
     let star = |i: &ast::SelectItem| matches!(i, ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..));
     if enclosing.is_empty() || s.projection.iter().any(star) {
@@ -635,7 +636,9 @@ fn over_outer(f: &ast::TableFactor, here: &[String], enclosing: &[Vec<String>], 
     let ast::TableFactor::Derived { alias: Some(alias), .. } = &rows else { return Ok(None) };
     let k = alias.name.clone();
     let a = cols.len();
-    let text = |c: &str| format!("coalesce(CAST({c} AS VARCHAR) || '.', '')"); // (a NULL is '', a value its text and a dot)
+    // (a NULL is '', a value its text and a dot: two values of one type print apart, nested ones too, as
+    // `pondra_nested_text` quotes a string inside a list or struct where it must: `['a, b']`, `[a, b]`, `['NULL']`, `[NULL]`)
+    let text = |c: &str| format!("coalesce(CAST({c} AS VARCHAR) || '.', '')");
     let mut values: Vec<String> = cols.iter().enumerate().map(|(j, (_, c))| format!("{q}.{c} AS {}", hid(j))).collect();
     let mut beside: Vec<String> = (0..a).map(|j| format!("{d}.{}", hid(j))).collect();
     let mut matched: Vec<String> = cols.iter().enumerate().map(|(j, (_, c))| format!("{k}.{} = {q}.{c}", hid(j))).collect();
@@ -684,25 +687,52 @@ fn kept_after(joins: &[ast::Join]) -> bool {
     joins.iter().all(|j| inner(&j.join_operator) || matches!(j.join_operator, ast::JoinOperator::Left(_) | ast::JoinOperator::LeftOuter(_)))
 }
 
+/// For each item of a FROM's join chain (its first item, then each joined one), whether no outer join pads it with NULLs:
+/// a LEFT join pads its right side, a RIGHT one every item before it, a FULL one both, and a join of another kind (semi,
+/// anti, APPLY, ASOF) is taken to pad them all.
+fn unpadded(t: &ast::TableWithJoins) -> Vec<bool> {
+    use ast::JoinOperator as J;
+    let mut own = vec![true; t.joins.len() + 1];
+    for (i, j) in t.joins.iter().enumerate() {
+        match &j.join_operator {
+            o if inner(o) => {}
+            J::Left(_) | J::LeftOuter(_) => own[i + 1] = false,
+            J::Right(_) | J::RightOuter(_) => own[..=i].fill(false),
+            _ => own.fill(false),
+        }
+    }
+    own
+}
+
 /// The names a select's FROM gives its items, the joins' too: the qualifiers its columns may be read by.
 fn from_names(s: &ast::Select) -> Vec<String> {
     s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).flat_map(names).collect()
 }
 
 /// The plain tables of a select's FROM, by the names they give their columns (`names`), with the terms of its WHERE each
-/// carries (`carriable`): where `correlated` reads an outer column's values again. No terms at all when a join isn't
-/// inner: an outer join's ON may hold the subquery, and what the WHERE drops then decides what is padded and kept.
+/// carries (`carriable`): where `correlated` reads an outer column's values again. Each table carries them, unless an ON
+/// of its FROM item holds a query, an inner join's too: what that query answers for a value the terms left out may then
+/// decide which rows a join makes, so what an outer join pads (a RIGHT one after it, by whether any of them matched), and
+/// a padded row's NULLs can pass a term (`IS NULL`) that the row it stood for failed. Then only a table no outer join
+/// pads (`unpadded`) carries them: every row it is in has its own values, so a row the WHERE drops for them is dropped
+/// whatever an ON beside it matched. With no query in an ON, the rows the joins make don't hang on the terms, and a
+/// padded row's NULLs match no distinct value (`=`), as the function's rows over NULLs are none. Another FROM item is a
+/// cross product: it pads nothing of this one.
 fn plain_tables(s: &ast::Select) -> Vec<(String, ast::ObjectName, Vec<ast::Expr>)> {
     let mut terms = vec![];
-    if s.from.iter().all(|t| t.joins.iter().all(|j| inner(&j.join_operator))) {
-        if let Some(w) = &s.selection {
-            crate::lateral_join::conjuncts(w, &mut terms);
-        }
+    if let Some(w) = &s.selection {
+        crate::lateral_join::conjuncts(w, &mut terms);
     }
-    s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(|f| match f {
+    let query = |e: &ast::Expr| matches!(e, ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. });
+    // (whether an ON of the item holds a query: then only its unpadded tables carry terms)
+    let decides = |t: &ast::TableWithJoins| t.joins.iter().any(|j| crate::walk::visit_expressions(&j.join_operator, |e| if query(e) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break());
+    s.from.iter().flat_map(|t| {
+        let all = !decides(t);
+        std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)).zip(unpadded(t).into_iter().map(move |own| own || all))
+    }).filter_map(|(f, own)| match f {
         ast::TableFactor::Table { name, alias, args: None, version: None, .. } => {
             let n = names(f).pop()?;
-            let carried = terms.iter().filter(|t| carriable(t, &n)).cloned().collect();
+            let carried = terms.iter().filter(|t| own && carriable(t, &n)).cloned().collect();
             Some((n, name.clone(), carried)).filter(|_| alias.as_ref().is_none_or(|a| a.columns.is_empty()))
         }
         _ => None,
@@ -1177,8 +1207,45 @@ mod tests {
             ("SELECT t.id, (SELECT count(*) FROM generate_series(1, t.n) AS g(v) LEFT JOIN t AS u ON u.id = g.v + 1) FROM t", &["1,2", "2,1", "3,3"]),
             ("SELECT t.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t WHERE t.n <> 1", &["1,6", "3,3"]),
             ("SELECT t.id, (SELECT max(t.id * 10 + k) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t WHERE t.id IN (1, 3) AND NOT t.n = 1", &["1,16", "3,33"]),
+            // (an outer join beside it with no query in its ON: the terms are carried whether the table is padded or not,
+            // the preserved side, the padded one and a RIGHT join's preserved right side alike: 12-19 audit M5)
+            ("SELECT t.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t LEFT JOIN t AS u ON u.id = t.id + 10 WHERE t.n <> 1", &["1,6", "3,3"]),
+            ("SELECT u.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t AS u LEFT JOIN t ON t.id = u.id WHERE t.n <> 1", &["1,6", "3,3"]),
+            ("SELECT t.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t AS u RIGHT JOIN t ON u.id = t.id WHERE t.n <> 1", &["1,6", "3,3"]),
+            ("SELECT u.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t AS u LEFT JOIN t ON t.id = u.id + 10 WHERE t.n <> 1 OR t.n IS NULL", &["1,0", "2,0", "3,0"]),
         ] {
             assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
+        }
+    }
+
+    /// Where an ON of a FROM item holds a query, only a table no outer join pads carries the WHERE's terms (`plain_tables`):
+    /// that query's answer for a value the terms left out could decide what is padded.
+    #[test]
+    fn an_ons_query_leaves_a_padded_table_without_terms() {
+        let carried = |sql: &str| {
+            let Some(Statement::Query(q)) = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").pop() else { panic!("{sql}") };
+            let ast::SetExpr::Select(s) = *q.body else { panic!("{sql}") };
+            plain_tables(&s).into_iter().map(|(n, _, terms)| format!("{n}:{}", terms.len())).collect::<Vec<_>>()
+        };
+        let on = "(SELECT count(*) FROM generate_series(1, t.n)) > 0";
+        assert_eq!(carried(&format!("SELECT 1 FROM t LEFT JOIN u ON {on} WHERE t.n <> 1 AND u.m <> 1")), ["t:1", "u:0"]);
+        assert_eq!(carried(&format!("SELECT 1 FROM t RIGHT JOIN u ON {on} WHERE t.n <> 1 AND u.m <> 1")), ["t:0", "u:1"]);
+        assert_eq!(carried(&format!("SELECT 1 FROM t FULL JOIN u ON {on} WHERE t.n <> 1 AND u.m <> 1")), ["t:0", "u:0"]);
+        assert_eq!(carried(&format!("SELECT 1 FROM t JOIN u ON {on}, v LEFT JOIN w ON true WHERE t.n <> 1 AND u.m <> 1 AND w.k <> 1")), ["t:1", "u:1", "v:0", "w:1"]);
+        // (an inner join's ON decides too: which rows it makes decides what a RIGHT join after it pads: L3's review)
+        assert_eq!(carried(&format!("SELECT 1 FROM t JOIN u ON {on} RIGHT JOIN w ON true WHERE t.n <> 1 AND u.m <> 1 AND w.k <> 1")), ["t:0", "u:0", "w:1"]);
+        assert_eq!(carried("SELECT 1 FROM t FULL JOIN u ON t.n = u.m WHERE t.n <> 1 AND u.m <> 1"), ["t:1", "u:1"]);
+    }
+
+    /// A query in an inner join's ON decides which rows it makes, and so what a RIGHT join after it pads: the padded table
+    /// carries no terms, so the ON's count over each `t.n` is its own, the join makes none, and every `w` row is padded and
+    /// kept (Postgres's three rows; L3's review of #1902). Planned or refused, never fewer rows.
+    #[tokio::test]
+    async fn a_query_in_an_inner_on_before_a_right_join_leaves_the_padded_rows() {
+        let ctx = session().await.expect("a session");
+        let sql = "SELECT w.id FROM t JOIN t AS u ON (SELECT count(*) FROM generate_series(1, t.n) AS k) = 0 RIGHT JOIN t AS w ON true WHERE t.n IS NULL OR t.n <> 2";
+        if let Ok(got) = run(&ctx, sql).await {
+            assert_eq!(got, rows(&["1", "2", "3"]), "{sql}");
         }
     }
 
