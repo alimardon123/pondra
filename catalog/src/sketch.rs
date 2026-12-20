@@ -122,15 +122,16 @@ pub fn span(lo: &ScalarValue, hi: &ScalarValue) -> Option<u64> {
 /// How many different values a column holds, as the planner may take it: the smallest of its sketch's count and what its
 /// range could hold (`span`), no more than the rows and at least one. None when neither is known.
 ///
-/// A sketch's count within its error of that bound (`CLOSE`) is the bound. A key's values all differ, but its count can
+/// A sketch's count within its error of that bound (`close`) is the bound. A key's values all differ, but its count can
 /// land a little under its rows. A join onto the key then seems to multiply the rows it meets, and a plan that turns on it
 /// changes. On 12-20, TPC-H q18's 150,000 customers counted 137,550. Its orders' join then expected 1.64 million rows of
-/// 1.5 million, so its build was hashed apart rather than shared, and q18 ran 12% slower.
+/// 1.5 million, so its build was hashed apart rather than shared, and q18 ran 12% slower. A column that isn't a key but
+/// is mostly distinct is taken as all distinct on purpose: that is at most a quarter over, and leans toward shared builds.
 pub fn distinct(sketched: Option<u64>, range: Option<(&ScalarValue, &ScalarValue)>, rows: u64) -> Option<usize> {
     let spanned = range.and_then(|(lo, hi)| span(lo, hi));
     let bound = spanned.map_or(rows, |n| n.min(rows));
     let n = match sketched {
-        Some(n) if n as f64 >= bound as f64 * (1.0 - CLOSE) => bound,
+        Some(n) if n as f64 >= bound as f64 * (1.0 - close()) => bound,
         Some(n) => n.min(bound),
         None => spanned?.min(rows),
     };
@@ -140,7 +141,9 @@ pub fn distinct(sketched: Option<u64>, range: Option<(&ScalarValue, &ScalarValue
 /// How far under its true count a sketch's count may land, as a share of it: three standard errors of HyperLogLog's
 /// estimate over M registers (1.04/√M each), about a fifth at 256. A key's count falls further than this about once in
 /// a thousand sketches.
-const CLOSE: f64 = 3.0 * 1.04 / 16.0; // (√M, M = 256)
+fn close() -> f64 {
+    3.0 * 1.04 / (M as f64).sqrt()
+}
 
 /// The least and greatest value in `cols` (None if they can't be ordered).
 pub fn min_max(cols: &[ArrayRef]) -> Option<(ScalarValue, ScalarValue)> {
