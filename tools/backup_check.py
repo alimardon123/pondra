@@ -83,9 +83,15 @@ def environment():
     return {**os.environ, "PONDRA_SECRET_KEY": SECRET_KEY, "PONDRA_ADMIN_TOKEN": TOKEN}
 
 
-def pondra(bin, *args):
-    """`pondra …` with no node running: (exit code, standard output, standard error)."""
-    r = subprocess.run([bin, *args], capture_output=True, text=True, timeout=1200, env=environment())
+def pondra(bin, *args, timeout=1200):
+    """`pondra …` with no node running: (exit code, standard output, standard error). One still running after
+    `timeout` seconds is stopped, and answers exit code -1 with what it had said by then: the check that ran it
+    fails with those words, and the checks after it run."""
+    try:
+        r = subprocess.run([bin, *args], capture_output=True, text=True, timeout=timeout, env=environment())
+    except subprocess.TimeoutExpired as e:
+        said = lambda b: (b or b"").decode(errors="replace") if isinstance(b, bytes) else (b or "")  # (bytes, whatever `text` says)
+        return -1, said(e.stdout), said(e.stderr) + f"\n(still running after {timeout} s: stopped)"
     return r.returncode, r.stdout, r.stderr
 
 
@@ -459,12 +465,14 @@ def backup_while_serving(bin, work, port):
     try:
         n.q("CREATE TABLE t (a INT)")
         n.q("INSERT INTO t VALUES (1), (2), (3)")
-        rc, out, err = pondra(bin, "backup", lake, bk)
+        rc, out, err = pondra(bin, "backup", lake, bk, timeout=120)  # (a second here: #1921's CI run once waited its whole 1,200 s)
     finally:
         n.stop()
     b = printed(out) if rc == 0 else {}
     rows = cli_rows(bin, bk, "SELECT count(*) AS n FROM t") if rc == 0 else []
-    return {"ok": rc == 0 and b.get("runs") == 1 and rows == [("3",)], "backup": b, "backup_said": (err + out)[-300:], "rows_in_the_backup": rows}
+    ok = rc == 0 and b.get("runs") == 1 and rows == [("3",)]
+    # (the node's log in the check's own answer when it fails: the job keeps backup.json, not the lakes' folder)
+    return {"ok": ok, "backup": b, "backup_said": (err + out)[-1500:], "rows_in_the_backup": rows, **({} if ok else {"node_said": open(n.log).read()[-3000:]})}
 
 
 def places_refused(bin, work):
