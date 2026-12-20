@@ -4032,7 +4032,8 @@ def finals_on_three():
     once, every row in one; and the members ran some of the views' runs (`views::placed`). A
     node's count of those is its process's, from 0 again once it is killed or rejoins under a new
     leader (`run::exec_again`), so it is read as the rows go in: at the end alone, the members'
-    counts held only the runs after the second kill, none on some runs (#1103's CI, 12-01)."""
+    counts held only the runs after the second kill, none on some runs (#1103's CI, 12-01); and
+    after the checks, as rows come one at a time (`_taken_steady`)."""
     import datetime
     lake, at = new_lake(), A.port + 1
     nodes = [Node(lake, at + i, tier_secs=1).start() for i in range(3)]
@@ -4073,7 +4074,7 @@ def finals_on_three():
     every = {"s": 480, "d": 480, "n": 600}  # (120 appends, a session for each of 4 visitors in each; 600 rows)
     seen = lambda i: q(f"SELECT count(*) AS s, count(DISTINCT (visitor, session_start)) AS d, sum(n) AS n FROM visits WHERE session_start < '{iso(base + 1200)}'", i)[0]
     sessions = [until(lambda i=i: seen(i), every, 60) for i in range(3)]
-    taken = max(taken, _taken(at + i for i in range(3)))
+    taken = max(taken, _taken_steady(lambda i: append([{"visitor": "v0", "ts": iso(base + 3660 + 60 * i), "amount": 0}], i), [at + i for i in range(3)]))
     for n in nodes:
         n.kill()
     ok = killed == 2 and len(want) == 80 and groups["g"] == groups["d"] == 80 and all(g == want for g in got) and all(s == every for s in sessions) and taken > 0
@@ -4450,7 +4451,7 @@ def bykey_on_three():
     retry("DELETE FROM orders WHERE region = 'north' AND customer = 'c2'", A.port + 2)
     # (read through `retry` too: a follower that finds a new leader restarts to rejoin, and its port is closed meanwhile)
     ok = all(_bykey_same(lambda s: retry(s, port), name, query, by) for name, (query, by) in BYKEY_VIEWS.items() for port in (A.port, A.port + 1, A.port + 2))
-    taken = max(taken, _taken(A.port + i for i in range(3)))
+    taken = max(taken, _taken_steady(lambda i: retry("INSERT INTO orders " + ORDER_ROWS.format(2000 + i * 10, 2009 + i * 10), A.port + 1 + i % 2), [A.port + i for i in range(3)]))
     for n in nodes:
         n.kill()
     if not taken:
@@ -4470,6 +4471,19 @@ def _taken(ports):
         except Exception:
             pass
     return n
+
+
+def _taken_steady(write, ports, n=6):
+    """`_taken`, read as the cluster takes writes one at a time (`write(i)`, half a second apart), after a test's checks
+    (so it changes none of them): a burst of writes makes a few runs, and a count from 0 again at each restart may hold
+    none of them (finals_on_three: 1 locally on main every run, 0 on CI 12-19), while one write at a time makes a run
+    each, which the leader hands to its members in turn (`views::placed`)."""
+    taken = 0
+    for i in range(n):
+        write(i)
+        time.sleep(0.5)
+        taken = max(taken, _taken(ports))
+    return taken
 
 
 FULL_VIEWS = {
@@ -4517,7 +4531,7 @@ def full_on_three():
             nodes[0].kill(); nodes[0].start()  # (the leader, between runs)
     # (read through `retry` too: a follower that finds a new leader restarts to rejoin, and its port is closed meanwhile)
     ok = all(_bykey_same(lambda s: retry(s, port), name, query, by, secs=60) for name, (query, by) in FULL_VIEWS.items() for port in (A.port, A.port + 1, A.port + 2))
-    taken = max(taken, _taken(A.port + i for i in range(3)))
+    taken = max(taken, _taken_steady(lambda i: retry("INSERT INTO orders " + ORDER_ROWS.format(2000 + i * 10, 2009 + i * 10), A.port + 1 + i % 2), [A.port + i for i in range(3)]))
     # REFRESH on a follower: the leader runs the view now, past its hour's lag, and the follower answers once it has (M17)
     retry("CREATE MATERIALIZED VIEW hourly SCHEDULE '1 hour' AS SELECT count(*) AS n FROM orders WHERE customer = 'now'", A.port + 1)
     retry("INSERT INTO orders VALUES ('east', 'now', NULL, 1.0, TIMESTAMP '2026-10-06 00:00:00')", A.port + 2)
