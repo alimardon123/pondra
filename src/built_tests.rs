@@ -911,7 +911,7 @@ mod log {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None }), placed: None, rules: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -924,6 +924,23 @@ mod log {
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(f, reply)], &self.ms, slot).await.expect("a commit");
             answer.await.expect("its answer")
+        }
+
+        /// One commit of `fs`, all in one batch (in order), at the clock as it is: their answers, in the same order.
+        async fn commit_all(&mut self, fs: Vec<Flush>) -> Vec<Outcome> {
+            let (mut batch, mut answers) = (vec![], vec![]);
+            for f in fs {
+                let (reply, answer) = oneshot::channel();
+                batch.push((f, reply));
+                answers.push(answer);
+            }
+            let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
+            commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, batch, &self.ms, slot).await.expect("a commit");
+            let mut out = vec![];
+            for answer in answers {
+                out.push(answer.await.expect("its answer"));
+            }
+            out
         }
 
         /// The marks' upkeep at `now`, as the sequencer runs it between commits (`tend`), and the records it wrote.
@@ -947,7 +964,7 @@ mod log {
     /// An append of one row of column `a` into `table`, from `producer`, checked against `rules` (`Part::rules`).
     fn one_row(table: &str, producer: &str, rules: Option<Vec<String>>) -> Append {
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
-        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
+        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
 
     #[test]
@@ -1022,6 +1039,86 @@ mod log {
         done(lake, dir).await
     }
 
+    /// The segment `n` as the catalog has it, and the segment an `Outcome`'s first ack names.
+    async fn segment(lake: &Lake, n: u64) -> Result<Segment> { Ok(lake.cat.get::<Segment>(&seg_key(n)).await?.expect("a segment")) }
+
+    fn acked(o: &Outcome) -> u64 {
+        match o {
+            Outcome::Acks(a) => a[0].seg,
+            _ => panic!("an ack"),
+        }
+    }
+
+    /// W1 (`Src::by`, `Segment::authors`, `by` and `Filed::by`): a segment names who made each of its parts' rows, each
+    /// author once, in the order first named; a part with no author, or no rows, names none; an inline segment's flushes
+    /// share one list; an object segment has its own; a file commit names who made its files; and a segment where no one
+    /// said keeps no field at all, as before.
+    #[tokio::test]
+    async fn a_segment_names_who_made_its_rows() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        for t in ["t", "u"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        let who = |user: &str, door: &str| By { user: user.into(), door: door.into(), statement: None };
+        let (a, b, c) = (who("ann", "pg"), who("bo", "http"), who("cy", "flight"));
+        let by = |table: &str, producer: &str, by: Option<&By>| {
+            let mut x = one_row(table, producer, None);
+            x.src.by = by.cloned();
+            x
+        };
+        let mut s = Seq::start(&lake, 0).await?;
+
+        // Two inline flushes, and an object flush with a file of its own, in one commit. The first inline flush has a
+        // part with no rows from C: it must name no one (its place is not counted).
+        let mut empty = by("t", "c", Some(&c));
+        empty.batch = empty.batch.slice(0, 0);
+        let inline_1 = pack(&lake, &[by("t", "p1", Some(&a)), by("t", "p2", None), empty]).await?;
+        let inline_2 = pack(&lake, &[by("u", "p3", Some(&b))]).await?;
+        let mut object = pack(&lake, &[by("t", "p4", Some(&a)), by("u", "p5", None)]).await?;
+        object.path = "log/w1-test.seg".into();
+        lake.put(&object.path, std::mem::take(&mut object.data)).await?;
+        let outs = s.commit_all(vec![inline_1, inline_2, object]).await;
+        let (inline, object) = (segment(&lake, acked(&outs[0])).await?, segment(&lake, acked(&outs[2])).await?);
+        assert_eq!(acked(&outs[1]), acked(&outs[0]), "the two inline flushes share one segment");
+
+        assert_eq!(inline.authors, [a.clone(), b.clone()], "each author once, in the order first named");
+        assert_eq!(inline.by["t"], [Some(0), None], "t's parts: A, then none");
+        assert_eq!(inline.by["u"], [Some(1)], "u's part: B");
+        assert!(inline.author("t", 1).is_none());
+        assert_eq!(inline.author("u", 0), Some(&b));
+        assert_eq!(inline.author("t", 0), Some(&a));
+        assert!(!inline.by.values().flatten().any(|at| *at == Some(2)), "C's zero-row part names no one");
+
+        assert_eq!(object.authors, [a.clone()], "the object segment's own list");
+        assert_eq!(object.by["t"], [Some(0)]);
+        assert!(!object.by.contains_key("u"), "u's part with no author is left out");
+        assert!(object.author("u", 0).is_none());
+        for seg in [&inline, &object] {
+            assert!(seg.by.iter().all(|(t, v)| v.len() == seg.parts[t].len()), "a table's places are as long as its parts");
+        }
+
+        // A segment where no part said: no field in its JSON (its bytes are as before).
+        let plain = acked(&s.commit(pack(&lake, &[by("u", "p6", None)]).await?).await);
+        let json_of = lake.cat.get::<serde_json::Value>(&seg_key(plain)).await?.expect("a segment");
+        assert!(!json_of.as_object().expect("an object").keys().any(|k| k == "authors" || k == "by"));
+        // A segment from before the fields: it parses, with them empty.
+        let old: Segment = serde_json::from_str(r#"{"path":"","parts":{},"ts_ms":1}"#)?;
+        assert!(old.authors.is_empty() && old.by.is_empty() && old.author("t", 0).is_none());
+
+        // A file commit names who made its files, by its place in the segment's authors.
+        let meta = (*lake.cat.meta(&table_key("t")).await?.expect("t's entry")).clone();
+        let filing = Filing { table: "t".into(), meta, added: vec![DataFile { path: "x.parquet".into(), rows: 1, ..Default::default() }], removed: vec![], deleted: vec![], also: vec![], gone: vec![], by: Some(a.clone()) };
+        // (a file commit has no parts, so no acks name its segment: its number is the sequencer's `next`, as it stands)
+        let file_seg = s.next;
+        assert!(matches!(s.commit(Flush { filed: vec![filing], ..Default::default() }).await, Outcome::Acks(a) if a.is_empty()));
+        let files = segment(&lake, file_seg).await?;
+        assert_eq!(files.authors, [a.clone()]);
+        assert_eq!(files.files["t"].by, Some(0));
+        assert_eq!(files.filed_by("t"), Some(&a));
+        assert!(files.by.is_empty(), "no part said: no per-table list");
+        done(lake, dir).await
+    }
+
     /// Step 9 Q1: an append's derived rows (`Append::also`) are packed after every append's part, so part i is still append
     /// i (`send` takes a retried append out by its part's index); a flush whose first append is a duplicate goes back naming
     /// that index alone, and its derived rows leave the flush with it.
@@ -1031,7 +1128,7 @@ mod log {
         lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         let counts = "pondra$expectations"; // (`views::EXPECTED`)
-        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
+        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
         let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
         let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
         assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
@@ -1094,7 +1191,7 @@ mod log {
             a.src = src;
             a
         };
-        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from) };
+        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from), by: None };
         assert!(matches!(s.commit(pack(&lake, &[batch(src(1, None, Some("one")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for t's table: committed");
         assert_eq!(mark(&lake, "task:x").await, Some(1));
         lake.cat.commit(vec![made("two")], &[]).await?; // (a new table under the name: the old one was renamed away)

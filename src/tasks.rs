@@ -210,7 +210,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
                 }
             };
             kept.shard_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let src = Src { producer, seq: hwm, prev: Some(done), door: false, for_table: meta.marks.clone() }; // output + progress, if progress is still `done`, into the target it read
+            let src = Src { producer, seq: hwm, prev: Some(done), door: false, for_table: meta.marks.clone(), by: None }; // output + progress, if progress is still `done`, into the target it read
             let target = task.target.clone();
             let rows_out = batch.num_rows() as u64;
             runs.push(async move {
