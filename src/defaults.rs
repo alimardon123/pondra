@@ -106,7 +106,7 @@ impl crate::rules::Host for Node<'_> {
         }
         let ctx = copy();
         if calls {
-            self.scope.onto(&ctx); // (whom its `nextval` moves for: `seq::may_move` reads it from the session's options)
+            self.scope.onto(&ctx); // (whom its `nextval` moves for: `seq::register` hands the session's scope to its functions, `Asking`)
             crate::seq::register(&ctx, self.lake.arc()); // (an identity's `nextval('t_id_seq')`)
         }
         let batches = ctx.sql(&format!("SELECT {expr} AS v FROM range({n})")).await?.collect().await?;

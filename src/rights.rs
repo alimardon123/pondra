@@ -430,30 +430,32 @@ struct Asker {
     operator: bool,     // (whoever runs the nodes: `Principal::operator`, `Scope::operator`)
 }
 
-/// Who asks, carried in a planning session's options (`Scope::onto`), so a UDF sees it when it is called: a plan's functions
-/// get the task context's options, which every task clones from the session's config (`ScalarFunctionArgs::config_options`).
-/// The same pattern as `telemetry::Carried`. A plan's functions compare equal when their options do (`ScalarFunctionExpr`'s
-/// equality reads its entries), and nothing keys a cache on the options, so no plan or answer changes with the scope it was
-/// made under.
-#[derive(Clone)]
-struct Asked(Scope);
+/// Who asks, for a function its statement's session registers before the session is told (`seq::register`: a statement's
+/// set, added as the session is made, before `Scope::onto`): one slot per session, which the function holds and reads when
+/// it is called, and `onto` fills. A UDF can't read the session's extensions when it is called, only its options, and a
+/// scope in the options would copy them every statement (1.3 µs: `options_mut`); the slot costs an `Arc` (#1921, L1's M2).
+#[derive(Default)]
+pub struct Asking(std::sync::RwLock<Option<Scope>>);
 
-impl std::fmt::Debug for Asked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("pondra_asked") }
+impl std::fmt::Debug for Asking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Asking") }
 }
 
-impl datafusion::common::config::ExtensionOptions for Asked {
-    fn as_any(&self) -> &dyn std::any::Any { self }
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
-    fn cloned(&self) -> Box<dyn datafusion::common::config::ExtensionOptions> { Box::new(self.clone()) }
-    fn set(&mut self, _: &str, _: &str) -> datafusion::common::Result<()> {
-        Err(crate::codes::for_datafusion(crate::codes::coded("42501", "who is asking is set by the door, not by SET")))
+impl Asking {
+    /// `ctx`'s slot, made the first time one of its functions asks: with the session's scope when it has one already.
+    pub fn of(ctx: &datafusion::prelude::SessionContext) -> std::sync::Arc<Asking> {
+        let state = ctx.state_ref();
+        let mut state = state.write();
+        if let Some(a) = state.config().get_extension::<Asking>() {
+            return a;
+        }
+        let a = std::sync::Arc::new(Asking(std::sync::RwLock::new(state.config().get_extension::<Scope>().map(|s| (*s).clone()))));
+        state.config_mut().set_extension(a.clone());
+        a
     }
-    fn entries(&self) -> Vec<datafusion::common::config::ConfigEntry> { vec![] } // (so `SHOW ALL` lists nothing)
-}
 
-impl datafusion::common::config::ConfigExtension for Asked {
-    const PREFIX: &'static str = "pondra_asked";
+    /// Whom it asks for: the session's scope, or nothing before it has one (M8: never whole).
+    pub fn scope(&self) -> Scope { self.0.read().unwrap().clone().unwrap_or_else(Scope::nothing) }
 }
 
 /// The scope of the request being served: its principal's (`Principal::scope`), or the node's own work's (`auth::as_node`:
@@ -483,21 +485,21 @@ impl Scope {
     pub fn granted(access: std::sync::Arc<crate::users::Access>) -> Scope { Scope { access: Some(access), asker: None, key: None, writing: None } }
 
     /// The scope a planning session was made for (`query::session_for`): the session carries it to everything planned in it
-    /// (its options' extension `pondra_asked`, `Asked`), so no planning reads the task's caller. A session made without one sees nothing: it
+    /// (a `SessionConfig` extension), so no planning reads the task's caller. A session made without one sees nothing: it
     /// never falls back to whole (M8 piece 3).
-    pub fn of_session(config: &datafusion::prelude::SessionConfig) -> Scope { Scope::of_options(config.options()) }
-
-    /// The scope carried in a plan's options (a UDF's `config_options`, which a task context gives it: `of_session`'s own).
-    /// Nothing when none was carried, as `of_session`: it never falls back to whole (M8 piece 3).
-    pub fn of_options(options: &datafusion::common::config::ConfigOptions) -> Scope {
-        options.extensions.get::<Asked>().map_or_else(Scope::nothing, |a| a.0.clone())
+    pub fn of_session(config: &datafusion::prelude::SessionConfig) -> Scope {
+        config.get_extension::<Scope>().map_or_else(Scope::nothing, |s| (*s).clone())
     }
 
-    /// Give `ctx` this scope, for everything planned in it to read (`of_session`). `options_mut` copies the session's options
-    /// once, so each statement pays it (`telemetry::carry` avoids it for a statement with no span; a measure in
-    /// `what_a_scope_costs` says what it is).
+    /// Give `ctx` this scope, for everything planned in it to read (`of_session`), and for the functions it registered
+    /// before (`Asking`).
     pub fn onto(&self, ctx: &datafusion::prelude::SessionContext) {
-        ctx.state_ref().write().config_mut().options_mut().extensions.insert(Asked(self.clone()));
+        let state = ctx.state_ref();
+        let mut state = state.write();
+        if let Some(a) = state.config().get_extension::<Asking>() {
+            *a.0.write().unwrap() = Some(self.clone());
+        }
+        state.config_mut().set_extension(std::sync::Arc::new(self.clone()));
     }
 
     /// A user's own quota (`users::quota`); None: whole, which has none.
@@ -1177,55 +1179,20 @@ mod tests {
         assert_eq!(asks(&Stmt::Ddl(vec![])), (String::new(), vec![Action::Define]));
     }
 
-    /// The scope a planning session carries reaches an async UDF at its call (`config_options`), and says whether whom it is for
-    /// may write: a writer's says yes, a reader's no.
-    #[tokio::test]
-    async fn a_udf_sees_the_session_scope() -> anyhow::Result<()> {
-        use datafusion::arrow::array::AsArray;
-        use datafusion::arrow::datatypes::DataType;
-        use datafusion::common::ScalarValue;
-        use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
-        #[derive(Debug, PartialEq, Eq, Hash)]
-        struct Probe(Signature);
-        impl ScalarUDFImpl for Probe {
-            fn name(&self) -> &str { "pondra_probe_writer" }
-            fn signature(&self) -> &Signature { &self.0 }
-            fn return_type(&self, _: &[DataType]) -> datafusion::error::Result<DataType> { Ok(DataType::Boolean) }
-            fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> {
-                Err(datafusion::error::DataFusionError::Internal("the probe is asynchronous".into()))
-            }
-        }
-        #[async_trait::async_trait]
-        impl AsyncScalarUDFImpl for Probe {
-            async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> {
-                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(Scope::of_options(&args.config_options).writer()))))
-            }
-        }
-        for (role, writes) in [(Role::Write, true), (Role::Read, false)] {
-            let ctx = datafusion::prelude::SessionContext::new();
-            Principal::of(role).scope.onto(&ctx);
-            ctx.register_udf(AsyncScalarUDF::new(Arc::new(Probe(Signature::nullary(Volatility::Volatile)))).into_scalar_udf());
-            let got = ctx.sql("SELECT pondra_probe_writer()").await?.collect().await?;
-            assert_eq!(got[0].column(0).as_boolean().value(0), writes, "{role:?}");
-        }
-        Ok(())
-    }
-
-    /// The asker is set by the door, not by SET, and SHOW ALL lists none of it.
-    #[tokio::test]
-    async fn the_asker_is_not_set_and_not_listed() -> anyhow::Result<()> {
-        let mut options = datafusion::common::config::ConfigOptions::new();
-        options.extensions.insert(Asked(Principal::of(Role::Write).scope));
-        let err = options.set("pondra_asked.x", "1").err().expect("SET refused");
-        assert!(matches!(&err, datafusion::error::DataFusionError::External(x) if x.downcast_ref::<crate::codes::Coded>().is_some_and(|c| c.0 == "42501")), "{err}");
-        let ctx = datafusion::prelude::SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_information_schema(true)); // (SHOW ALL reads information_schema)
+    /// A session's functions read whom it asks for through its slot (`Asking`): one made before `onto` is told by it, one
+    /// made after reads the session's scope at once, and before any it is nothing, never whole. Each session has its own.
+    #[test]
+    fn a_sessions_slot_says_whom_it_asks_for() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let before = Asking::of(&ctx);
+        assert!(before.scope().asker().is_none() && !before.scope().whole(), "no scope yet: nothing");
         Principal::of(Role::Write).scope.onto(&ctx);
-        assert!(Scope::of_session(ctx.state().config()).writer(), "the session carries the scope");
-        let shown = ctx.sql("SHOW ALL").await?.collect().await?;
-        let text = datafusion::arrow::util::pretty::pretty_format_batches(&shown)?.to_string();
-        assert!(!text.contains("pondra_asked"), "{text}");
-        assert!(Scope::of_options(&datafusion::common::config::ConfigOptions::new()).asker().is_none(), "none carried: nothing, never whole");
-        Ok(())
+        assert!(before.scope().writer(), "told by onto");
+        assert!(std::sync::Arc::ptr_eq(&before, &Asking::of(&ctx)), "one slot a session");
+        let other = datafusion::prelude::SessionContext::new();
+        Principal::of(Role::Read).scope.onto(&other);
+        assert!(!Asking::of(&other).scope().writer() && before.scope().writer(), "made after onto: its session's; another session's apart");
+        assert!(Scope::of_session(ctx.state().config()).writer(), "and planning reads the session's");
     }
 
     /// A reading door's principal marks its scope, as it marks the caller (`auth::reading`).
@@ -1256,24 +1223,23 @@ mod tests {
         assert_eq!(said(may_scoped(&Scope::nothing(), Action::Select, Object::Table("t"))), "permission denied: no one asks");
     }
 
-    /// What a scope costs a statement: `onto` copies the session's options once (`options_mut`), which each statement pays. A
-    /// measure run by hand, never a check: `cargo test --release --lib what_a_scope_costs -- --ignored --nocapture`.
+    /// What a scope costs a statement: `onto`, and its functions' slot (`Asking::of`). A measure run by hand, never a check:
+    /// `cargo test --release --lib what_a_scope_costs -- --ignored --nocapture`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn what_a_scope_costs() -> anyhow::Result<()> {
         crate::auth::as_node(async move {
             let dir = std::env::temp_dir().join(format!("pondra-scope-costs-{}", uuid::Uuid::new_v4()));
             let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-            let base = lake.session().state().config().clone();
             const N: u32 = 4000;
-            // (each copy shares the base's options, so each `options_mut` copies them, as a statement's session does)
-            let mut configs: Vec<datafusion::prelude::SessionConfig> = (0..N).map(|_| base.clone()).collect();
+            let sessions: Vec<_> = (0..N).map(|_| lake.session()).collect(); // (each a statement's: its sequences' slot made)
+            let scope = Principal::of(Role::Write).scope;
             let t = std::time::Instant::now();
-            for c in configs.iter_mut() {
-                let _ = c.options_mut();
+            for ctx in &sessions {
+                scope.onto(ctx);
             }
             let ns = t.elapsed().as_nanos() as f64 / N as f64;
-            println!("options_mut copy of a lake.session()'s config: {ns:.0} ns each ({} entries)", base.options().entries().len());
+            println!("onto, a lake.session()'s sequences told: {ns:.0} ns each");
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
         })

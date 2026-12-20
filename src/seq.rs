@@ -507,9 +507,10 @@ impl crate::lake_state::LakeState for Takers {
 /// value its `nextval` gave.
 pub fn register(ctx: &SessionContext, lake: Arc<Lake>) {
     let session = crate::temp::here();
-    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake: lake.clone(), setval: false, session: session.clone(), signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
+    let asking = crate::rights::Asking::of(ctx); // (whom they move for: the session's scope, told as the statement's session gets it)
+    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake: lake.clone(), setval: false, session: session.clone(), asking: asking.clone(), signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(Current { lake: lake.clone(), session: session.clone(), signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
-    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake, setval: true, session: session.clone(), signature: Signature::variadic_any(Volatility::Volatile) })).into_scalar_udf());
+    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake, setval: true, session: session.clone(), asking, signature: Signature::variadic_any(Volatility::Volatile) })).into_scalar_udf());
 }
 
 /// `currval(name)`: the session's last `nextval` of the sequence. Asynchronous, so a sequence whose
@@ -564,6 +565,7 @@ struct Counter {
     lake: Arc<Lake>,
     setval: bool,
     session: Option<crate::temp::Named>,
+    asking: Arc<crate::rights::Asking>, // (its session's: `seq::may_move` asks its scope)
     signature: Signature,
 }
 
@@ -585,7 +587,7 @@ impl ScalarUDFImpl for Counter {
 #[async_trait::async_trait]
 impl AsyncScalarUDFImpl for Counter {
     async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        let scope = crate::rights::Scope::of_options(&args.config_options); // (who asks: the planning session's, carried in its options)
+        let scope = self.asking.scope(); // (who asks: the planning session's)
         let rows = args.number_rows;
         let arrays: Vec<_> = args.args.iter().map(|a| a.to_array(rows)).collect::<DfResult<_>>()?;
         let text = |i: usize| datafusion::arrow::compute::cast(&arrays[i], &DataType::Utf8);
@@ -680,14 +682,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pondra-reads-{}", uuid::Uuid::new_v4()));
         let lake = lake_with_s(&dir).await?;
         for (scope, words) in [(Principal::of(Role::Admin).reading().scope, "read-only transaction"), (Principal::token(Role::Read).scope, "this token reads only")] {
-            let ctx = SessionContext::new();
-            scope.onto(&ctx);
-            super::register(&ctx, lake.clone());
-            for sql in ["SELECT nextval('s')", "SELECT setval('s', 5)"] {
-                let e = ctx.sql(sql).await?.collect().await.expect_err(sql);
-                assert!(format!("{e:#}").contains(words), "{sql}: {e:#}");
+            for registered_first in [true, false] {
+                // (a statement's session registers them as it is made and is told its scope after: `query::session_reading`;
+                // a DEFAULT's, after: `defaults::Node`)
+                let ctx = SessionContext::new();
+                if registered_first {
+                    super::register(&ctx, lake.clone());
+                    scope.onto(&ctx);
+                } else {
+                    scope.onto(&ctx);
+                    super::register(&ctx, lake.clone());
+                }
+                for sql in ["SELECT nextval('s')", "SELECT setval('s', 5)"] {
+                    let e = ctx.sql(sql).await?.collect().await.expect_err(sql);
+                    assert!(format!("{e:#}").contains(words), "{sql} (registered first: {registered_first}): {e:#}");
+                }
             }
         }
+        let ctx = SessionContext::new();
+        super::register(&ctx, lake.clone());
+        Principal::token(Role::Write).scope.onto(&ctx);
+        ctx.sql("SELECT nextval('s')").await?.collect().await?; // (a writer's moves it, told after its functions were registered)
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
