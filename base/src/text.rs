@@ -650,8 +650,12 @@ pub struct Head {
 
 impl Head {
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+        std::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
+
+    /// Its letters (`head` keeps ASCII letters alone): what its comparisons read, with no UTF-8 check each time.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes[..usize::from(self.len)] }
 }
 
 impl std::ops::Deref for Head {
@@ -660,19 +664,23 @@ impl std::ops::Deref for Head {
 }
 
 impl PartialEq<&str> for Head {
-    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+    #[inline]
+    fn eq(&self, other: &&str) -> bool { self.as_bytes() == other.as_bytes() }
 }
 
 impl PartialEq<str> for Head {
-    fn eq(&self, other: &str) -> bool { self.as_str() == other }
+    #[inline]
+    fn eq(&self, other: &str) -> bool { self.as_bytes() == other.as_bytes() }
 }
 
 impl PartialEq<String> for Head {
-    fn eq(&self, other: &String) -> bool { self.as_str() == other.as_str() }
+    #[inline]
+    fn eq(&self, other: &String) -> bool { self.as_bytes() == other.as_bytes() }
 }
 
 impl PartialEq<Head> for &str {
-    fn eq(&self, other: &Head) -> bool { *self == other.as_str() }
+    #[inline]
+    fn eq(&self, other: &Head) -> bool { self.as_bytes() == other.as_bytes() }
 }
 
 impl std::fmt::Debug for Head {
@@ -1488,6 +1496,9 @@ mod tests {
         assert_eq!(head("  /* c */ SELECT 1").to_string(), "select");
         assert!(head("SHOW x") == *"show");
         assert_eq!(head("SELECT 1"), head("select 2"), "one word, whatever follows it");
+        // (each comparison reads its bytes: a word, a String and a word on the left, and a prefix or a longer word is no match)
+        assert!("select" == head("SELECT 1") && head("SELECT 1") == "select".to_string() && head("Select") == "select");
+        assert!(head("SELECT 1") != "sel" && head("SEL 1") != "select" && head("") == "" && "" == head("1"));
     }
 
     /// A text's shape takes each string literal's content out, its prefix and its quotes kept, and leaves the rest as it is
