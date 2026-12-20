@@ -280,3 +280,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
    `cargo test --lib undrop::`
+
+498. **A change in the feed names the user whose statement made it (`_changed_by`), or NULL where its writer said none; never
+   another user's** (`query::tail_by`, `change::feed`, ADR-080). The test that fails without it is
+   `the_change_feed_names_who_made_each_change` (`cargo test --lib the_change_feed_names`).

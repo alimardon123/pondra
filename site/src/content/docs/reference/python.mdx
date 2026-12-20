@@ -485,7 +485,7 @@ True True
 
 | Method | Meaning |
 |---|---|
-| `db.watch(table, after=None, changes=False)` | a generator of a table's new rows as they commit, one dict each. For a keyed table, every upsert and delete. `after` replays from that position first. `changes=True` also yields UPDATE's and DELETE's rows, each with `_change_type`, `_row_id` and `_version` |
+| `db.watch(table, after=None, changes=False)` | a generator of a table's new rows as they commit, one dict each. For a keyed table, every upsert and delete. `after` replays from that position first. `changes=True` also yields UPDATE's and DELETE's rows, each with `_change_type`, `_changed_by` (a row leaves the key out where none is said: `row.get("_changed_by")`), `_row_id` and `_version` |
 | `db.live(query, every_ms=None, **params)` | a generator of a query's answer now, and again each time a commit changes it: a list of dicts each time. A busy table is queried at most every `every_ms` (default 100) |
 
 After a row or an answer, `db.position` is where to resume. Both run until you stop them: `break`

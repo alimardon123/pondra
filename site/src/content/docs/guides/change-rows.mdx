@@ -283,7 +283,7 @@ The second answer is `duplicate`, and the quantity went up by 100 once.
 ## Follow the changes
 
 `GET /watch/orders?changes=true` streams every change to a table as it commits, as JSON lines. Each row
-comes with its system columns and a `_change_type`:
+comes with its system columns, a `_change_type` and `_changed_by` (who made the change). A line leaves out `_changed_by` where none is said, so read it with `row.get("_changed_by")`:
 
 | `_change_type` | When |
 |---|---|

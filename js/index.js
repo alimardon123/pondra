@@ -580,7 +580,7 @@ export class Pondra {
   /** New rows of a table as they commit (a keyed table: every upsert and delete); with `after`, a replay
    * from there first, as far back as the node keeps its change feed. Without `after` (or with null), only
    * the rows committed from now on. With `changes`, every change:
-   * UPDATE's and DELETE's too, each row with `_change_type`, `_row_id` and `_version`. After each batch the
+   * UPDATE's and DELETE's too, each row with `_change_type`, `_changed_by` (who made it; absent where none is said), `_row_id` and `_version`. After each batch the
    * node sends where it has got to (a line of its own, not yielded): `this.position` is that commit, the
    * place to resume from. `watch(table, { after: db.position })` then yields what came after it. */
   async *watch(table, { after, changes } = {}) {

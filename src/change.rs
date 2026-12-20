@@ -1737,12 +1737,12 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
     use std::collections::HashSet;
     let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
     let after = after.max(meta.begins()); // (what came before it was made is another table's changes: one it replaced)
-    let rows = crate::query::tail_of(lake, table, after, upto, false, true, true).await?;
+    let rows = crate::query::tail_by(lake, table, after, upto, true).await?;
     let mut gone = match meta.changed {
-        true => crate::query::tail_of(lake, &sys::deleted(table), after, upto, false, true, false).await?,
+        true => crate::query::tail_by(lake, &sys::deleted(table), after, upto, false).await?,
         false => vec![],
     };
-    gone.extend(taken_out(lake, table, after, upto).await?);
+    gone.extend(taken_out_by(lake, table, after, upto).await?);
     let key = |b: &RecordBatch, i: usize| {
         let col = |c: &str| b.column_by_name(c).expect("a system column").as_primitive::<Int64Type>().value(i);
         (col(ROW_ID), col(crate::text::VERSION))
@@ -1750,12 +1750,15 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
     let keys = |bs: &[RecordBatch]| bs.iter().flat_map(|b| (0..b.num_rows()).map(move |i| key(b, i))).collect::<HashSet<_>>();
     let (new, old) = (keys(&rows), keys(&gone));
     let out = sys::with_sys(&meta).schema()?;
-    let mut fields = out.fields().to_vec();
-    fields.push(Arc::new(Field::new("_change_type", DataType::Utf8, false)));
-    let s = Arc::new(Schema::new(fields));
+    let s = feed_schema(&meta)?;
+    let with_by = {
+        let mut fields = out.fields().to_vec();
+        fields.push(Arc::new(crate::query::changed_by_field()));
+        Arc::new(Schema::new(fields))
+    };
     let label = |b: &RecordBatch, kind: &dyn Fn(usize) -> &'static str| -> Result<(i64, RecordBatch)> {
-        let mut cols = crate::query::conform(b, &out)?.columns().to_vec();
-        cols.push(Arc::new(StringArray::from_iter_values((0..b.num_rows()).map(kind))));
+        let mut cols = crate::query::conform(b, &with_by)?.columns().to_vec();
+        cols.insert(out.fields().len(), Arc::new(StringArray::from_iter_values((0..b.num_rows()).map(kind))));
         Ok((key(b, 0).1, RecordBatch::try_new(s.clone(), cols)?))
     };
     let deleted = |b: &RecordBatch, i: usize| b.column_by_name("_deleted").is_some_and(|c| c.as_boolean_opt().is_some_and(|c| c.is_valid(i) && c.value(i)));
@@ -1776,17 +1779,33 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
     all.into_iter().map(|((_, b), _)| meta.to_logical(&b)).collect() // (under the names SQL knows)
 }
 
+/// The change feed's columns, under their stored names: the table's, its system columns, `_change_type` (not null) and
+/// `_changed_by` (who made the change). `feed` and `change_feed::shape` both read it.
+pub(crate) fn feed_schema(meta: &TableMeta) -> Result<SchemaRef> {
+    let out = sys::with_sys(meta).schema()?;
+    let mut fields = out.fields().to_vec();
+    fields.push(Arc::new(Field::new("_change_type", DataType::Utf8, false)));
+    fields.push(Arc::new(crate::query::changed_by_field()));
+    Ok(Arc::new(Schema::new(fields)))
+}
+
 /// The rows file commits took out of `table` in (after, upto] — the rows of the files they took
 /// out (another engine's copy-on-write `DELETE`, `UPDATE`, `MERGE`, overwrite: ADR-029 §7) and the
 /// rows they deleted by position (its merge-on-read ones: §4) — as those commits' old versions:
 /// `_version` and `_updated_at` the commit's.
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
 pub fn taken_out<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u64>) -> futures::future::BoxFuture<'a, Result<Vec<RecordBatch>>> {
-    Box::pin(taken_out_body(lake, table, after, upto))
+    Box::pin(taken_out_body(lake, table, after, upto, false))
+}
+
+/// `taken_out` with who made each change (`_changed_by`: the file commit's `Filed::by`), for the change feed.
+/// (Boxed where it is made, as `taken_out` is.)
+pub(crate) fn taken_out_by<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u64>) -> futures::future::BoxFuture<'a, Result<Vec<RecordBatch>>> {
+    Box::pin(taken_out_body(lake, table, after, upto, true))
 }
 
 /// `taken_out`'s body, as its box polls it.
-async fn taken_out_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Result<Vec<RecordBatch>> {
+async fn taken_out_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>, by: bool) -> Result<Vec<RecordBatch>> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1));
     let mut out = vec![];
     for (key, seg) in lake.cat.segments_naming(table, after, &end).await? {
@@ -1795,7 +1814,12 @@ async fn taken_out_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>)
             let mut rows = crate::query::filed_rows(lake, &seg, table, true, 0, u64::MAX).await?;
             rows.extend(crate::query::deleted_rows(lake, &seg, table).await?);
             for b in rows {
-                out.push(sys::at_commit(&b, n, seg.ts_ms)?);
+                let b = sys::at_commit(&b, n, seg.ts_ms)?;
+                let users = std::iter::repeat(seg.filed_by(table).map(|a| a.user.as_str())).take(b.num_rows());
+                out.push(match by {
+                    true => crate::query::with_changed_by(&b, users)?,
+                    false => b,
+                });
             }
         }
     }

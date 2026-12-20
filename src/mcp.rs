@@ -264,7 +264,7 @@ fn tools() -> Value {
         {"name": "changes", "annotations": {"readOnlyHint": true},
          "inputSchema": args(json!({"table": {"type": "string"}, "after": {"type": "integer", "description": "a position from an earlier call; 0 for as far back as kept; none for from now"}}), &["table"]),
          "description": format!("What was committed to a table after a position — every insert, update and delete, each row with its \
-             `_change_type` (insert, update_preimage, update_postimage, delete; upsert on a keyed table), `_row_id` and `_version` — \
+             `_change_type` (insert, update_preimage, update_postimage, delete; upsert on a keyed table), `_row_id`, `_version` and `_changed_by` (who made the change: the user's name, or none) — \
              about {ROWS} rows at a time, written as query's answer is (columns once, rows as arrays), and `position`, to ask from next.")},
     ])
 }

@@ -1822,6 +1822,16 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     info["tier rounds with nodes of both releases"] = rounds
     checks[f"a tier round with nodes of both releases: every job done, Pondra {old_v}'s and this build's entries each read by the other"] = bool(rounds) and all(r["every job done"] for r in rounds)
     raised = until(lambda: all(y.get("/stats", timeout=5)["format"] == AUTHORS for y in live), 60)
+    # who made each change (W1 P4, `_changed_by`): once the lake is at AUTHORS, an UPDATE on a follower names its user in the
+    # feed, and the rows from before it read NULL (`mid` is an append table, so the UPDATE names its user: see ADR-080)
+    follower = next(y for y in live if role(y) != "leader")
+    me = follower.q("SELECT current_user AS u")[0]["u"]
+    mark = follower.q("SELECT coalesce(max(_version), 0) AS v FROM changes(mid)")[0]["v"]
+    follower.q("UPDATE mid SET a = 2")
+    after = [r.get("_changed_by") for r in follower.q(f"SELECT DISTINCT _changed_by FROM changes(mid) WHERE _version > {mark}")]
+    before = [r.get("_changed_by") for r in follower.q(f"SELECT DISTINCT _changed_by FROM changes(mid) WHERE _version <= {mark}")]
+    checks[f"at format {AUTHORS}, an UPDATE on a follower names its user in the change feed (_changed_by); the rows from before read NULL"] = after == [me] and before == [None]
+    follower.q("UPDATE mid SET a = 1")  # (put back: the checks below read `mid` as it was)
     # The next upgrade, from this build: each node drained and its leader stepping down.
     restarting, timeline = time.time(), []  # (timeline: each step's moments, in seconds from `restarting`)
     at = lambda what: timeline.append([round(time.time() - restarting, 2), what])
