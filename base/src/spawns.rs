@@ -60,6 +60,8 @@ fn queries_here(off: bool) -> Option<tokio::runtime::Handle> {
 /// for a request that hopped. A runtime of one thread (a test's, the sim's members', a page's) keeps its work: its time
 /// may be paused. A light plan's run ([`light`]) keeps its tasks where they are spawned: its polls are all short, and
 /// the hop woke a parked thread of the queries' runtime on the statement's way, about 0.25 ms of a 4 ms grouped query.
+/// A heavy plan's run starts with the queries' runtime entered ([`starts_on_queries`]), so the tasks its start spawns are
+/// that runtime's own and never come here; what its root spawns later, polled where its request runs, still does.
 pub fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
     if is_light() {
         return f;
@@ -80,6 +82,20 @@ pub fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) ->
         }
     }
     .boxed()
+}
+
+/// `start`, a plan's run starting (`query::gather`), with the queries' runtime entered where [`off_node`] would send its
+/// partition tasks there. DataFusion spawns them where it runs, so started with it entered they are that runtime's tasks
+/// at once, each without a wait for it on the node's runtime: such a wait was a task there whose end woke a parked thread
+/// of the node's runtime, and with a few dozen of them a hot TPC-H query at SF1 (12 to 135 ms) parked threads 30 to 210
+/// times more than with no hop (12-20, 4 cores: the same program with the hop off was 2.8% faster over the 9 slowest
+/// queries, q20 14%). Entered, they run level with no hop. Its root is still polled where its request runs, with all of
+/// the request's own state: only its start (`ExecutionPlan::execute`, which spawns) is entered, never across an await.
+/// Where `off_node` keeps a task where it is spawned (a light plan, a runtime of one thread, a page), nothing is entered.
+pub fn starts_on_queries<T>(start: impl FnOnce() -> T) -> T {
+    let queries = queries_here(true).filter(|_| !is_light());
+    let _entered = queries.as_ref().map(|q| q.enter());
+    start()
 }
 
 tokio::task_local! {
