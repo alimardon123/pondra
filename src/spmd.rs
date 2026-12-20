@@ -3065,7 +3065,7 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
     config.optimizer.enable_join_dynamic_filter_pushdown = state.config().get_extension::<StepFilters>().is_some_and(|f| f.0);
     let top = crate::keys_below::KeysBelow::in_step().optimize(top, &config)?;
     let top = match job.probes.get(&sh.step) {
-        None => datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(top, &config)?,
+        None => crate::same_names::Unmixed::post().optimize(top, &config)?,
         Some(filter) => {
             let mut wait = None;
             match sh.filters.iter().find(|(k, _)| *k == sh.step) {

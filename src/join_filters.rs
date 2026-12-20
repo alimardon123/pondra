@@ -74,7 +74,7 @@ pub(crate) struct OfferExec {
 pub(crate) fn offered(top: Arc<dyn ExecutionPlan>, filter: Arc<DynamicFilterPhysicalExpr>, wait: Option<std::time::Duration>, config: &datafusion::common::config::ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let offer: Arc<dyn ExecutionPlan> = Arc::new(OfferExec { input: top, filter, wait });
-    Ok(datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new_post_optimization().optimize(offer, config)?)
+    Ok(crate::same_names::Unmixed::post().optimize(offer, config)?)
 }
 
 impl DisplayAs for OfferExec {

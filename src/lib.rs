@@ -168,6 +168,7 @@ mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patte
 mod wrap_order;
 mod held;
 mod keys_below;
+mod same_names;
 mod late_rows;
 mod eager;
 mod morsels;
