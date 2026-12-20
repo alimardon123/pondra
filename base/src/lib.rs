@@ -31,6 +31,8 @@ pub mod type_names;
 pub mod text;
 // The hashes the same on every build and machine that kept data depends on: `mix`, `xxh64`, every Arrow value (`value_hashes`).
 pub mod hashes;
+// HyperLogLog's register rule and estimator, any p: hll.rs's p = 14 and a file's p = 8.
+pub mod hll_registers;
 // A statement's words as its reader takes them (`words.rs`).
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its readers are the lake's)
 pub mod words;
