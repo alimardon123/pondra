@@ -740,6 +740,15 @@ impl Backend {
             return Ok(done(&whole.status, sql));
         }
         let crate::answer::Whole { schema, rows: batches, status } = whole;
+        // (a plain EXPLAIN in Postgres's text shape, this door's format entry, its width from its query's columns:
+        // `explain::in_postgres_shape`)
+        let batches = match crate::explain::plain(sql, None) {
+            Some(query) => {
+                let columns = Box::pin(self.planned_columns(&query, values, user)).await?;
+                crate::explain::in_postgres_shape(batches, &columns).map_err(self.err())?
+            }
+            None => batches,
+        };
         let schema = match batches.first() {
             Some(b) => b.schema(),
             None if schema.fields().is_empty() && status.kind.is_none() => Box::pin(self.planned_columns(sql, values, user)).await?, // (rare, and planning's future is big: boxed)
@@ -2811,6 +2820,11 @@ impl Backend {
                     }
                 }
             }
+        };
+        // (a plain EXPLAIN answers Postgres's one text column here (`response`): planned above, so a wrong one is refused)
+        let schema = match crate::explain::plain(sql, None).is_some() {
+            true => crate::explain::postgres_columns(),
+            false => schema,
         };
         let marks = crate::pg_types::columns_kept(&self.app.lake, &written, &self.scope()).await; // (its uuids, from the statement as written, as `run` has them)
         let schema = crate::pg_types::typed(&schema, &marks);
