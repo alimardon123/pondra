@@ -344,7 +344,9 @@ a token, as it does for [HTTP](/pondra/reference/http/#roles), or a
 - a header `authorization: Bearer <token>` on every call (a token, a user's token or session), or
 - a handshake with basic authentication: a user's name and password (the answer is a session for
   it), or any name and a token as the password. The server answers with the header to send on the
-  calls that follow.
+  calls that follow. A user's token or a session sent as the password comes back as itself, so it
+  still ends when it would have: at its own end, at `DROP TOKEN`, or when its identity provider is
+  dropped.
 
 A call with no token fails as unauthenticated (`sign in: …`), and one with too few rights as
 unauthorized (`this needs more rights than this token's or user's`). A handshake with a name and

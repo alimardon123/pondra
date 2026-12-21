@@ -1107,6 +1107,28 @@ mod tests {
         .await
     }
 
+    /// Flight's handshake hands a session (`ps_`) back as itself, as it does a user's token, so every call checks it again: a
+    /// session made from it would end later each time, and one an identity provider's sign-in made would outlive the
+    /// provider's DROP (12-21 audit M2). A password's sign-in gets a session of its own.
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn flights_handshake_hands_a_session_back_as_itself() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let stmt = crate::write::parse("CREATE USER ann PASSWORD 'ann-password-1'").expect("a statement");
+            crate::write::on_node(&app, stmt, None, &crate::auth::Principal::node()).await.unwrap();
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            let (session, _) = crate::users::session(&app.lake, "ann").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await; // (a session made now would end 5 ms later)
+            assert_eq!(crate::flight::handed_back(&app, session.clone(), &ann).await.unwrap(), session, "a session, as itself");
+            let made = crate::flight::handed_back(&app, "ann-password-1".into(), &ann).await.unwrap();
+            assert!(made.starts_with("ps_") && made != session, "a password's sign-in: a session of its own");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A view's runs and a statement's spread go only to the members that offer what its functions need (`spmd::offering`,
     /// `Over::of`): a member without Python is passed by, a statement calling a Python function is refused where this member
     /// lacks it, and a statement that calls none spreads over every live member.
