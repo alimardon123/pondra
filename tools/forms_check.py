@@ -14,7 +14,8 @@ each file on a lake (or a page) of its own:
   relative name (designs/l2-p5-files.md): `PUT /files/<path>` for a client over the network (server, cluster, page),
   and the working folder for the program that started the node (inprocess, memory: a fresh folder for each file);
 - `put <path> from <repo path>`: that file's bytes, or each file under that folder at its place under <path> (binary
-  files too: an Iceberg table's Avro manifests and Parquet data).
+  files too: an Iceberg table's Avro manifests and Parquet data). A repo path with no file there, or lines under the
+  record, fail it: the file would otherwise go missing without a word and fail later as a table not found.
 
 Every form is reached through the one request contract, request(method, path, headers, body):
 - server: a node over HTTP; cluster: three nodes on one lake, each query spread over them (`?spread=1`);
@@ -164,20 +165,29 @@ def wanted(header):
 
 def given(header, text):
     """A put record's files, (path, bytes): `put <path>` gives its lines; `put <path> from <repo path>` that file, or each
-    file under that folder at its place under <path>."""
+    file under that folder at its place under <path>. ValueError where a `from` record has lines, or no file is there."""
     if header[1:2] != ["from"]:
         return [(header[0], text.encode())]
+    if len(header) != 3 or text.strip():
+        raise ValueError(f"put {' '.join(header)}: a `from` record names one repo path and has no lines of its own")
     src = os.path.join(REPO, header[2])
     if os.path.isfile(src):
         return [(header[0], open(src, "rb").read())]
-    return [(f"{header[0]}/{os.path.relpath(os.path.join(d, f), src)}", open(os.path.join(d, f), "rb").read())
-            for d, _, files in sorted(os.walk(src)) for f in sorted(files)]
+    files = [(f"{header[0]}/{os.path.relpath(os.path.join(d, f), src)}", open(os.path.join(d, f), "rb").read())
+             for d, _, names in sorted(os.walk(src)) for f in sorted(names)]
+    if not files:
+        raise ValueError(f"put {' '.join(header)}: no file is there")
+    return files
 
 
 def outcome(form, session, kind, header, text, expected):
     """None when the record passes on the form, else (why, the refusal's SQLSTATE or None, its words)."""
     if kind == "put":
-        return next(filter(None, (form.put(path, data, session) for path, data in given(header, text))), None)
+        try:
+            files = given(header, text)
+        except ValueError as e:
+            return str(e), None, ""
+        return next(filter(None, (form.put(path, data, session) for path, data in files)), None)
     path = "/sql?format=arrow" + ("&spread=1" if kind == "query" and form.spread else "")
     status, head, body = form.request("POST", path, session, text.encode())
     refusal = header[:1] == ["error"]
