@@ -23,25 +23,15 @@ const WANT: &str = "ALTER VIEW … ADD | DROP CONSTRAINT: a view takes PRIMARY K
 
 /// A name as SQL writes it: parts bare or in double quotes, joined by dots (one group).
 const NAME: &str = r#"((?:"(?:[^"]|"")*"|\w+)(?:\s*\.\s*(?:"(?:[^"]|"")*"|\w+))*)"#;
-static CREATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?is)^\s*CREATE\s+(OR\s+REPLACE\s+)?(TEMP\s+|TEMPORARY\s+)?(MATERIALIZED\s+)?VIEW\s+(IF\s+NOT\s+EXISTS\s+)?{NAME}\s*\("#)).expect("a regex"));
 static ALTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?is)^\s*ALTER\s+(MATERIALIZED\s+)?VIEW\s+(IF\s+EXISTS\s+)?{NAME}\s+((?:ADD|DROP)\b.*)$"#)).expect("a regex"));
-// A list item that is a fact: its kind is group 2 (a CHECK is a fact of a stored view only).
-static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)^\s*(CONSTRAINT\s+(?:"(?:[^"]|"")*"|\w+)\s+)?(PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK)\b"#).expect("a regex"));
 static ADD_IF_NOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^ADD\s+CONSTRAINT\s+IF\s+NOT\s+EXISTS\s+").expect("a regex"));
 
-/// The statements that make or change a view's facts, or None for any other (which costs one
-/// regex on its first words): `CREATE … VIEW v (items)` with fact items in its list, and
-/// `ALTER [MATERIALIZED] VIEW v ADD | DROP CONSTRAINT`, which the parser doesn't take.
+/// `ALTER [MATERIALIZED] VIEW v ADD | DROP CONSTRAINT`, which changes a view's facts and the parser doesn't take: None for any
+/// other statement (which costs a look at its first words). Those its CREATE's list gives are `view_clauses.rs`'s.
 pub fn parse(sql: &str) -> Option<Stmt> {
     let s = first_word(sql);
     let head: String = s.chars().take(64).collect::<String>().to_ascii_uppercase();
-    if !(head.starts_with("ALTER") || head.starts_with("CREATE")) || !head.contains("VIEW") {
-        return None;
-    }
-    match head.starts_with("ALTER") {
-        true => alter(s),
-        false => create(s),
-    }
+    if head.starts_with("ALTER") && head.contains("VIEW") { alter(s) } else { None }
 }
 
 /// `ALTER [MATERIALIZED] VIEW v ADD [CONSTRAINT [IF NOT EXISTS] n] … | DROP CONSTRAINT [IF EXISTS] n`.
@@ -64,64 +54,8 @@ fn alter(s: &str) -> Option<Stmt> {
     })
 }
 
-/// `CREATE [OR REPLACE] [MATERIALIZED] VIEW [IF NOT EXISTS] v (items) …`: the fact items are taken
-/// out of the list, the statement is read as it is without them, and the facts go into its definition.
-fn create(s: &str) -> Option<Stmt> {
-    let c = CREATE.captures(s)?;
-    let open = c.get(0)?.end(); // (just past the list's `(`)
-    let (items, close) = list(s, open)?;
-    let materialized = c.get(3).is_some();
-    // A materialized view's CHECK items are its expectations (`views::constraints`), not facts.
-    // (and its PRIMARY KEY, unless said NOT ENFORCED, is the key it keeps its rows by, with its SCD type: M10)
-    let kept_key = |item: &str, k: &regex::Captures| materialized && k[2].to_ascii_uppercase().starts_with("PRIMARY") && !item.to_ascii_uppercase().contains("NOT ENFORCED");
-    let is_fact = |item: &str| ITEM.captures(item).is_some_and(|k| (!k[2].eq_ignore_ascii_case("CHECK") || !materialized) && !kept_key(item, &k));
-    let (facts, rest): (Vec<&str>, Vec<&str>) = items.into_iter().partition(|i| is_fact(*i));
-    if facts.is_empty() {
-        return None;
-    }
-    if c.get(2).is_some() {
-        return Some(Stmt::Invalid("a temporary view keeps no facts: make it a view (CREATE VIEW …)".into()));
-    }
-    let keys = match facts.iter().map(|f| item(&c[5], f)).collect::<Result<Vec<_>>>() {
-        Ok(keys) => keys,
-        Err(e) => return Some(Stmt::Invalid(format!("{e:#}"))),
-    };
-    let (head, tail) = (&s[..open - 1], &s[close + 1..]);
-    let text = match rest.is_empty() {
-        true => format!("{head}{tail}"),
-        false => format!("{head}({}){tail}", rest.join(", ")),
-    };
-    Some(kept_in(crate::write::parse(&text), &keys))
-}
-
-/// The items of the list whose `(` ends just before `from`, split at its top-level commas (a comma
-/// inside brackets or quotes belongs to its item), and the byte of its `)`. None if it never closes.
-fn list(s: &str, from: usize) -> Option<(Vec<&str>, usize)> {
-    let (mut items, mut depth, mut quote, mut start) = (vec![], 0i32, None::<char>, from);
-    for (i, ch) in s[from..].char_indices() {
-        let at = from + i;
-        match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, '(') => depth += 1,
-            (None, ',') if depth == 0 => {
-                items.push(s[start..at].trim());
-                start = at + 1;
-            }
-            (None, ')') if depth == 0 => {
-                items.push(s[start..at].trim());
-                return Some((items.into_iter().filter(|i| !i.is_empty()).collect(), at));
-            }
-            (None, ')') => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
 /// One fact item of view `name` as `ALTER TABLE name ADD item` would make it.
-fn item(name: &str, text: &str) -> Result<Constraint> {
+pub(crate) fn item(name: &str, text: &str) -> Result<Constraint> {
     let not = || anyhow!("{text}: a view's key is PRIMARY KEY, UNIQUE or FOREIGN KEY, said NOT ENFORCED");
     let (view, ops) = alter_table(&format!("{name} ADD {text}")).ok_or_else(not)?;
     match &ops[..] {
@@ -153,20 +87,6 @@ fn fact(k: &TableConstraint, view: &str) -> Result<Constraint> {
     let short = view.rsplit('.').next().unwrap_or(view); // (default names: `{view}_pkey`, …)
     crate::constraints::of(k, short, None)?.ok_or_else(|| anyhow!("{k}: a view takes PRIMARY KEY, UNIQUE and FOREIGN KEY, said NOT ENFORCED"))
 }
-
-/// The statement the rest of the list made, with the facts in its view's definition.
-fn kept_in(stmt: Option<Stmt>, facts: &[Constraint]) -> Stmt {
-    match stmt {
-        Some(Stmt::Ddl(mut d)) => match d.len() == 1 && keep(&mut d[0], facts) {
-            true => Stmt::Ddl(d),
-            false => Stmt::Invalid(format!("a view's facts go in its own statement: {WANT_CREATE}")),
-        },
-        Some(Stmt::Invalid(e)) => Stmt::Invalid(e),
-        Some(Stmt::Refused(c, e)) => Stmt::Refused(c, e),
-        _ => Stmt::Invalid(format!("a view's facts go in its own statement: {WANT_CREATE}")),
-    }
-}
-const WANT_CREATE: &str = "CREATE VIEW v (PRIMARY KEY (id) NOT ENFORCED) AS SELECT …";
 
 /// Puts the facts in a `CREATE VIEW` or `CREATE MATERIALIZED VIEW` (through its IF NOT EXISTS and OR
 /// REPLACE). A materialized view's go in its options as JSON, for `taken`.
@@ -411,7 +331,7 @@ pub fn taken(options: &mut BTreeMap<String, String>) -> Result<Vec<Constraint>> 
 }
 
 /// The list SHOW CREATE and export write after a view's name: `""` for none, else its facts as
-/// `CONSTRAINT n …` items, which `parse` reads back.
+/// `CONSTRAINT n …` items, which `view_clauses.rs` reads back.
 pub fn in_list(facts: &[Constraint]) -> String {
     if facts.is_empty() {
         return String::new();
@@ -518,7 +438,6 @@ mod tests {
 
     #[test]
     fn a_materialized_view_keeps_its_facts_beside_its_expectations() {
-        // (not OR REPLACE: `write::parse` attaches the expectations only to a bare CREATE, a pre-existing gap)
         let sql = "CREATE MATERIALIZED VIEW m (PRIMARY KEY (region) NOT ENFORCED, CONSTRAINT m_big CHECK (total > 0) ON VIOLATION DROP ROW) AS SELECT region, sum(x) AS total FROM t GROUP BY region";
         let Ddl::CreateMaterialized { mut options, .. } = ddl(sql) else { panic!("a materialized view") };
         assert!(options.contains_key("expect"));

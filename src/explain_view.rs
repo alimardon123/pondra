@@ -21,7 +21,9 @@ const SHAPE: &str = "EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW v AS SELECT …"
 pub async fn answer(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option<String>> {
     static ASKED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^EXPLAIN\s+(ANALYZE\s+)?(CREATE\s+(?:OR\s+REPLACE\s+)?MATERIALIZED\s+VIEW\b.*?)[\s;]*$").expect("a regex"));
     let Some(c) = ASKED.captures(crate::text::first_word(sql)) else { return Ok(None) };
-    let rows = Box::pin(explained(lake, &c[2], c.get(1).is_some(), scope)).await?;
+    // (its query as the CREATE's is read: macros, `AT` and FROM first)
+    let stmt = crate::front::expand(&crate::host::Asking::of(lake, scope), &c[2], &std::collections::HashMap::new()).await?;
+    let rows = Box::pin(explained(lake, &stmt, c.get(1).is_some(), scope)).await?;
     Ok(Some(said(&rows)))
 }
 

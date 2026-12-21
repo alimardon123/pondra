@@ -12,7 +12,6 @@
 //! with the clock once no row has come for that long, so a quiet source's last group is kept too.
 //! Rows later than that are counted (`pondra.flows`' `late_rows`) and stay in their table.
 use crate::codes::coded;
-use crate::ddl::Ddl;
 use crate::store::*;
 use crate::views::{Once, Options, Sessions, View};
 use anyhow::{bail, ensure, Context, Result};
@@ -41,15 +40,6 @@ pub fn emit_final(sql: &str) -> Option<String> {
 pub fn final_query(sql: &str) -> Option<String> {
     static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^(.*?)\s+EMIT\s+FINAL\s*;?\s*$").expect("a regex"));
     END.captures(sql).map(|c| c[1].to_string())
-}
-
-/// The view `d` makes keeps each group once (`emit = 'final'`); false if `d` makes none.
-pub fn mark(d: &mut Ddl) -> bool {
-    match d {
-        Ddl::CreateMaterialized { options, .. } => options.insert("emit".into(), "final".into()).is_none(),
-        Ddl::Replacing { then, .. } | Ddl::Unless { then, .. } => mark(then),
-        _ => false,
-    }
 }
 
 /// EMIT FINAL's options, checked once for a view of groups (`create`) and of matches (`matches::create`): it keeps

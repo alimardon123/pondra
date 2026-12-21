@@ -440,7 +440,7 @@ pub struct Options {
     pub keep: Option<Once>,
     /// `lag = '1 minute'`: a view that runs its query again runs at most once a lag.
     pub lag_secs: Option<u64>,
-    /// `SCHEDULE 'cron …'` or `AFTER task, …` (M17, `view_when.rs`): when it moves (`SCHEDULE '1 minute'` is a lag).
+    /// `SCHEDULE 'cron …'` or `AFTER task, …` (M17, `view_clauses.rs`): when it moves (`SCHEDULE '1 minute'` is a lag).
     pub moves: crate::rerun::Moves,
     /// The plain views (`CREATE VIEW`) its query reads, written in (`create` finds them): what the view keeps as `View::from`.
     pub from: Vec<String>,
@@ -613,7 +613,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     })).transpose()?;
     ensure!(history.is_some() || newest.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with a key: CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …");
     let mut lag_secs = time("lag")?.filter(|&s| s > 0); // (retired, `retired`: a view's DDL from another node may still say it, as it may say refresh, which is read past: the way is chosen, M17)
-    // (`SCHEDULE '…'` and `AFTER …`, read before AS: `view_when.rs`)
+    // (`SCHEDULE '…'` and `AFTER …`, read before AS: `view_clauses.rs`)
     let mut moves = crate::rerun::Moves { cron: None, after: kv.get("after").map(|a| a.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default() };
     if let Some(text) = kv.get("schedule") {
         ensure!(lag_secs.is_none(), "SCHEDULE and lag say the same: give SCHEDULE '…' alone");
@@ -698,129 +698,6 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
         }
     }
     plans(n.query(sql, &columns, None)).await.with_context(|| format!("{}: the query that keeps each key's newest row doesn't plan", said()))
-}
-
-/// `CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…) [ON VIOLATION DROP ROW | FAIL], …) AS …`:
-/// the statement without its expectations, and them (`EXPECT (…)` too, Databricks' word; a column
-/// named in the list stays). None: no such list.
-pub fn constraints(sql: &str) -> Result<Option<(String, Vec<Expect>, Option<Vec<String>>)>> {
-    use datafusion::sql::sqlparser::tokenizer::Token;
-    let head = sql.trim_start().chars().take(64).collect::<String>().to_uppercase();
-    if !head.starts_with("CREATE") || !head.contains("MATERIALIZED") {
-        return Ok(None); // (every other statement, as fast as before)
-    }
-    let Some(t) = crate::text::tokens(sql) else { return Ok(None) };
-    let tokens = &t.toks;
-    let solid: Vec<usize> = (0..tokens.len()).filter(|&i| !matches!(tokens[i], Token::Whitespace(_))).collect();
-    let word = |i: usize| match solid.get(i).map(|&j| &tokens[j]) {
-        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_uppercase(),
-        _ => String::new(),
-    };
-    let is = |i: usize, t: Token| solid.get(i).is_some_and(|&j| tokens[j] == t);
-    let mut i = 0;
-    for w in ["CREATE", "OR", "REPLACE", "MATERIALIZED", "VIEW", "IF", "NOT", "EXISTS"] {
-        match (w, word(i) == w) {
-            (_, true) => i += 1,
-            ("OR" | "REPLACE" | "IF" | "NOT" | "EXISTS", false) => {}
-            _ => return Ok(None),
-        }
-    }
-    i += 1; // (the name, in parts)
-    while is(i, Token::Period) {
-        i += 2;
-    }
-    if !is(i, Token::LParen) {
-        return Ok(None);
-    }
-    // (its own name, the last part: what a check given no name is named after, `check_name`)
-    let view = match solid.get(i - 1).map(|&j| &tokens[j]) {
-        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_lowercase(),
-        Some(Token::Word(w)) => w.value.clone(),
-        _ => String::new(),
-    };
-    let (open, mut items, mut item, mut depth) = (i, vec![], vec![], 0);
-    let close = loop {
-        i += 1;
-        let Some(&j) = solid.get(i) else { return Ok(None) };
-        match &tokens[j] {
-            Token::LParen => depth += 1,
-            Token::RParen if depth == 0 => break i,
-            Token::RParen => depth -= 1,
-            Token::Comma if depth == 0 => {
-                items.push(std::mem::take(&mut item));
-                continue;
-            }
-            _ => {}
-        }
-        item.push(i);
-    };
-    items.push(item);
-    // (each part as written, from its bytes: a token's own Display drops a string's doubled quote, `'it''s'`)
-    let text = |a: usize, b: usize| sql[t.start[solid[a]]..t.end[solid[b]]].to_string();
-    let (mut columns, mut expect, mut key) = (vec![], vec![], None::<Vec<String>>);
-    for it in items.into_iter().filter(|it| !it.is_empty()) {
-        let (mut k, mut name) = (it[0], None);
-        if word(k) == "CONSTRAINT" {
-            name = Some(match solid.get(k + 1).map(|&j| &tokens[j]) {
-                Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_lowercase(),
-                Some(Token::Word(w)) => w.value.clone(),
-                _ => bail!("CONSTRAINT <name> CHECK (…)"),
-            });
-            k += 2;
-        }
-        // (`PRIMARY KEY (id)`: the key it keeps its rows by, its SCD type in WITH (scd = …): M10. Said NOT ENFORCED, it is a
-        // fact about its rows instead, which `facts::parse` took)
-        if word(k) == "PRIMARY" && word(k + 1) == "KEY" {
-            let last = *it.last().unwrap_or(&k);
-            ensure!(is(k + 2, Token::LParen) && is(last, Token::RParen) && last > k + 3, "PRIMARY KEY (…): the key's columns in parentheses");
-            ensure!(key.is_none(), "a materialized view has one PRIMARY KEY");
-            let cols = text(k + 3, last - 1);
-            key = Some(cols.split(',').map(|c| crate::text::object_of(c.trim())).filter(|c| !c.is_empty()).collect());
-            continue;
-        }
-        let on = match word(k).as_str() {
-            "CHECK" => OnViolation::Fail,
-            "EXPECT" => OnViolation::Keep,
-            _ if name.is_none() => {
-                columns.push(text(it[0], *it.last().unwrap_or(&it[0])));
-                continue;
-            }
-            _ => bail!("CONSTRAINT {}: CHECK (…) or EXPECT (…), then ON VIOLATION DROP ROW or FAIL if you like", name.unwrap_or_default()),
-        };
-        ensure!(is(k + 1, Token::LParen), "{} (…): the condition in parentheses", word(k));
-        let (start, mut end, mut d) = (k + 1, k + 1, 0);
-        while end <= *it.last().unwrap_or(&end) {
-            match &tokens[solid[end]] {
-                Token::LParen => d += 1,
-                Token::RParen if d == 1 => break,
-                Token::RParen => d -= 1,
-                _ => {}
-            }
-            end += 1;
-        }
-        ensure!(end > start + 1 && is(end, Token::RParen), "{} (…): a condition", word(k));
-        let rest: Vec<String> = (end + 1..=*it.last().unwrap_or(&end)).map(word).collect();
-        // (EXPECT should hold: its row is kept and counted, nothing else. Leaving the row out or failing the write is
-        // CHECK's, which must hold: M19, his yes 12-02)
-        if !rest.is_empty() && on == OnViolation::Keep {
-            return Err(coded("42601", "EXPECT (…) should hold: a row that breaks it is kept and counted, and takes no ON VIOLATION. CHECK (…) must hold: write CHECK (…) ON VIOLATION DROP ROW to leave such a row out, or CHECK (…) to fail its write"));
-        }
-        let on = match rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            [] => on,
-            ["ON", "VIOLATION", "DROP", "ROW"] => OnViolation::Drop,
-            ["ON", "VIOLATION", "FAIL"] | ["ON", "VIOLATION", "FAIL", "UPDATE"] => OnViolation::Fail,
-            _ => bail!("after {} (…): ON VIOLATION DROP ROW, or ON VIOLATION FAIL", word(k)),
-        };
-        let check = crate::grouping::expression(&text(start + 1, end - 1)).into_owned(); // (grouped once, here: every write runs it)
-        let name = name.unwrap_or_else(|| crate::rules::check_name(&view, &check, on, &|n| expect.iter().any(|e: &Expect| e.name == n)));
-        expect.push(Expect { name, check, on, id: String::new() });
-    }
-    if expect.is_empty() && key.is_none() {
-        return Ok(None);
-    }
-    let list = if columns.is_empty() { String::new() } else { format!(" ({})", columns.join(", ")) };
-    let rest = &sql[t.end[solid[close]]..];
-    Ok(Some((format!("{}{list}{rest}", text(0, open - 1)), expect, key)))
 }
 
 /// A session view's bound (by its id, `job_id`): no session still open starts before this (µs).
@@ -4133,19 +4010,6 @@ mod tests {
         Ok(())
     }
 
-    /// M1: a check given no name is named as Postgres names one, from the view and its condition's first column, with a
-    /// number after it when taken; M19: EXPECT takes no ON VIOLATION, which names the CHECK form.
-    #[test]
-    fn checks_are_named_from_their_condition_and_expect_takes_no_on_violation() {
-        let (_, got, _) = constraints("CREATE MATERIALIZED VIEW sales.silver (CHECK (amount > 0) ON VIOLATION DROP ROW, EXPECT (o.buyer IS NOT NULL), CHECK (amount < 1000), CONSTRAINT mine CHECK (1 = 1)) AS SELECT * FROM t").unwrap().unwrap();
-        let named: Vec<(&str, OnViolation)> = got.iter().map(|e| (e.name.as_str(), e.on)).collect();
-        assert_eq!(named, [("silver_amount_check", OnViolation::Drop), ("silver_buyer_expect", OnViolation::Keep), ("silver_amount_check1", OnViolation::Fail), ("mine", OnViolation::Fail)]);
-        let (_, got, _) = constraints("CREATE MATERIALIZED VIEW v (CHECK (1 = 1)) AS SELECT 1").unwrap().unwrap();
-        assert_eq!(got[0].name, "v_check", "a condition with no column");
-        let e = constraints("CREATE MATERIALIZED VIEW v (CONSTRAINT c EXPECT (x > 0) ON VIOLATION DROP ROW) AS SELECT 1 AS x").unwrap_err().to_string();
-        assert!(e.contains("CHECK (…) ON VIOLATION DROP ROW"), "{e}");
-    }
-
     /// The older options a user writes are refused, each naming the form that took its place (M16, M17); a view made with them
     /// before is still read from them (`options`), as a sliding window still is.
     #[test]
@@ -4180,15 +4044,10 @@ mod tests {
         assert_eq!(options(&kv(&[("after", "load, nightly.prep")])).unwrap().moves.after, ["load", "nightly.prep"]);
     }
 
-    /// M10: a view's PRIMARY KEY comes out of its list beside its checks, and with scd = 2 and sequence_by keeps every version
-    /// of each key, as `history = 'id'` did (still read from a view made with it); what step 11 brings is refused by code,
+    /// M10: a view's PRIMARY KEY with scd = 2 and sequence_by keeps every version of each key, as `history = 'id'` did (still read from a view made with it); what step 11 brings is refused by code,
     /// and the older option names the new form.
     #[test]
     fn a_views_key_with_scd_2_keeps_every_version() {
-        let (rest, expect, key) = constraints("CREATE MATERIALIZED VIEW c (PRIMARY KEY (id, \"Region\"), CHECK (s <> 'it''s')) WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT 'a''b'").unwrap().unwrap();
-        assert_eq!((key, expect.len(), expect[0].check.as_str()), (Some(vec!["id".to_string(), "Region".to_string()]), 1, "s <> 'it''s'"));
-        assert_eq!(rest, "CREATE MATERIALIZED VIEW c WITH (scd = 2, sequence_by = at, delete_when = 'op = ''D''') AS SELECT 'a''b'", "a string's doubled quote kept");
-        assert!(constraints("CREATE MATERIALIZED VIEW c (PRIMARY KEY (a), PRIMARY KEY (b)) AS SELECT 1").is_err(), "one key");
         let kv = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>();
         let h = options(&kv(&[(KEY, "id, region"), ("scd", "2"), ("sequence_by", "at"), ("delete_when", "op = 'D'")])).unwrap().history.unwrap();
         assert_eq!((h.key, h.sequence_by.as_str(), h.deletes), (vec!["id".to_string(), "region".to_string()], "at", true));

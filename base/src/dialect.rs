@@ -162,7 +162,7 @@ impl<'p, 'd> Rest<'p, 'd> {
     /// The tokens `from..to` as the text has them, with what stands between them.
     pub fn text(&self, from: usize, to: usize) -> String {
         match (self.solid.get(from), to.checked_sub(1).and_then(|last| self.solid.get(last))) {
-            (Some(&a), Some(&b)) if from < to => (a..=b).map(|at| self.p.token_at(at).token.to_string()).collect(),
+            (Some(&a), Some(&b)) if from < to => (a..=b).map(|at| written(&self.p.token_at(at).token)).collect(),
             _ => String::new(),
         }
     }
@@ -175,6 +175,16 @@ impl<'p, 'd> Rest<'p, 'd> {
             Piece::Same(a, b) => Part::Same(place(a)..place(b)),
         });
         Splice { from: place(from), to: place(to), with: with.collect(), end: self.end }
+    }
+}
+
+/// A token as the text has it: sqlparser prints a string's and a quoted name's own quotes once, where the text doubles them.
+fn written(t: &Token) -> String {
+    match t {
+        Token::SingleQuotedString(s) => format!("'{}'", s.replace('\'', "''")),
+        Token::EscapedStringLiteral(s) => crate::text::literal(s),
+        Token::Word(w) if w.quote_style == Some('"') => crate::text::quoted(&w.value),
+        t => t.to_string(),
     }
 }
 

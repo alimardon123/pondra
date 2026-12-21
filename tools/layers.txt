@@ -280,7 +280,7 @@ users engine
 vars engine
 versions engine
 views engine
-view_when engine
+view_clauses engine
 with_writes engine
 wrap_order engine
 write engine

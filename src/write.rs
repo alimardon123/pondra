@@ -736,20 +736,6 @@ impl Stmt {
     }
 }
 
-/// Puts what a materialized view's list gave (its checks as JSON, its key) in its options, through OR REPLACE's and IF NOT
-/// EXISTS's wrappers; false for a statement that isn't a materialized view's.
-fn expect_in(d: &mut crate::ddl::Ddl, key: &str, value: &str) -> bool {
-    use crate::ddl::Ddl;
-    match d {
-        Ddl::CreateMaterialized { options, .. } => {
-            options.insert(key.into(), value.into());
-            true
-        }
-        Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => expect_in(then, key, value),
-        _ => false,
-    }
-}
-
 /// A view's query with its column list (`CREATE VIEW v (a, b) AS …`, TPC-H q15's form) given to
 /// its outputs: the select list's items renamed, so a materialized view keeps the shape `views.rs`
 /// reads; a query whose outputs can't be renamed one by one (`*`, `VALUES`) is put in a subquery
@@ -882,70 +868,10 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     if let Some(sql) = matches!(head.as_str(), "create" | "alter").then(|| crate::seq::in_order(sql)).flatten() {
         return parse(&sql); // (an identity's options as the parser takes them)
     }
-    // CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL: each group once, when it's over.
-    if let Some(rest) = crate::once::emit_final(sql) {
-        let matched = crate::views::Matchings::get().and_then(|m| (m.under_emit_final)(&rest));
-        let wrong = || match matched {
-            Some(_) => Stmt::Invalid("EMIT FINAL over a MATCH_RECOGNIZE of a subquery or a join isn't supported: the view reads a lake table by its name, CREATE MATERIALIZED VIEW v AS SELECT … FROM t MATCH_RECOGNIZE (…) EMIT FINAL".into()),
-            None => Stmt::Invalid("EMIT FINAL ends a materialized view's query: CREATE MATERIALIZED VIEW v AS SELECT … GROUP BY … EMIT FINAL".into()),
-        };
-        if matched == Some(true) {
-            return Some(wrong()); // (a subquery before MATCH_RECOGNIZE, which the fallback dialect reads as a CTE: the view's words)
-        }
-        return Some(match parse(&rest) {
-            Some(Stmt::Ddl(mut d)) if d.len() == 1 => match crate::once::mark(&mut d[0]) {
-                true => Stmt::Ddl(d),
-                false => wrong(),
-            },
-            Some(Stmt::Invalid(e)) => Stmt::Invalid(e),
-            Some(Stmt::Refused(c, e)) => Stmt::Refused(c, e),
-            _ => wrong(),
-        });
-    }
-    // A view's key facts in its list, and ALTER VIEW … ADD | DROP CONSTRAINT (ADR-065 §2), which the parser doesn't take.
+    // ALTER VIEW … ADD | DROP CONSTRAINT (ADR-065 §2), which the parser doesn't take. (A view's clauses that it doesn't take
+    // either, its list's facts and checks, SCHEDULE or AFTER, and EMIT FINAL, are a hook's: `view_clauses.rs`)
     if let Some(s) = crate::facts::parse(sql) {
         return Some(s);
-    }
-    // CREATE MATERIALIZED VIEW v … SCHEDULE '…' | AFTER task, … AS: when it moves (M17), which the parser doesn't take.
-    const MOVES: &str = "CREATE MATERIALIZED VIEW v SCHEDULE '1 minute' | AFTER task AS SELECT …";
-    match crate::view_when::strip(sql) {
-        Ok(Some((rest, when))) => {
-            return Some(match parse(&rest) {
-                Some(Stmt::Ddl(mut d)) if d.len() == 1 => match when.iter().all(|(k, v)| expect_in(&mut d[0], k, v)) { // (`view_when::strip`'s options)
-                    true => Stmt::Ddl(d),
-                    false => Stmt::Invalid(MOVES.into()),
-                },
-                Some(Stmt::Ddl(_)) | None => Stmt::Invalid(MOVES.into()),
-                Some(other) => other,
-            });
-        }
-        Ok(None) => {}
-        Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
-    }
-    // CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…) ON VIOLATION DROP ROW, …): its
-    // expectations (ADR-036 §2), which the parser doesn't take.
-    match crate::views::constraints(sql) {
-        Ok(Some((rest, expect, key))) => {
-            let mut given = vec![];
-            if !expect.is_empty() {
-                given.push(("expect", serde_json::to_string(&expect).unwrap_or_default()));
-            }
-            if let Some(key) = key {
-                given.push((crate::views::KEY, key.join(", "))); // (its PRIMARY KEY, M10: with WITH (scd = …), `views::options`)
-            }
-            return Some(match parse(&rest) {
-                Some(Stmt::Ddl(mut d)) if d.len() == 1 => match given.iter().all(|(k, v)| expect_in(&mut d[0], k, v)) {
-                    true => Stmt::Ddl(d),
-                    false => Stmt::Invalid("CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS SELECT …".into()),
-                },
-                other => other.unwrap_or_else(|| Stmt::Invalid("CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS SELECT …".into())),
-            });
-        }
-        Ok(None) => {}
-        Err(e) => return Some(match e.chain().find_map(|c| c.downcast_ref::<crate::codes::Coded>()) {
-            Some(c) => Stmt::Refused(c.0, format!("{e:#}")), // (its SQLSTATE kept: EXPECT … ON VIOLATION is 42601)
-            None => Stmt::Invalid(format!("{e:#}")),
-        }),
     }
     // CREATE TABLE t (…, EXPECT (…), CHECK (…) ON VIOLATION DROP ROW) and ALTER TABLE t ADD …: a table's checks that keep or
     // leave out a row (step 9 Q1a), which the parser doesn't take: carried on the parsed statement (`rules::create::carry`)
@@ -1016,7 +942,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     let parsed = crate::parsed::read(sql).or_else(|e| crate::set::dialect().map_or(Err(e), |d| Parser::parse_sql(d.as_ref(), sql).map(crate::parsed::signed_all))); // (as the front reads it, parsed once for its looks, `parsed.rs`; DuckDB's STRUCT(a INT), …: the session's dialect)
     let parsed = match parsed {
         Ok(mut s) => s.pop()?,
-        Err(_) => return None,
+        Err(_) => return crate::view_clauses::refused(sql).map(|e| Stmt::of_error(&e, format!("{e:#}"))),
     };
     // Postgres's UPDATE … FROM and DELETE … USING read one more relation: a table or a subquery.
     let one = |f: &[ast::TableWithJoins], what: &str| match f {
@@ -1191,6 +1117,10 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             _ => None,
         }).collect::<Option<Vec<_>>>()?),
         Statement::CreateView(mut v) if v.materialized => {
+            let clauses = match crate::view_clauses::taken(&mut v) { // (its key and checks, SCHEDULE or AFTER, EMIT FINAL)
+                Ok(clauses) => clauses,
+                Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
+            };
             let mut options: std::collections::BTreeMap<String, String> = match &v.options {
                 ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) => o.iter().filter_map(|o| match o {
                     ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
@@ -1201,6 +1131,10 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             if let Err(e) = crate::views::retired(&options) {
                 return Some(Stmt::of_error(&e, format!("{e:#}"))); // (an older option, with the form that took its place: M16)
             }
+            if let Some(k) = clauses.keys().find(|k| options.contains_key(*k)) {
+                return Some(Stmt::Refused("42601", format!("{k}: said in WITH (…) and by the view's own words: once")));
+            }
+            options.extend(clauses);
             match crate::about::inline_materialized(&object(&v.name), &mut v.query) { // (what its outputs say inline, V5)
                 Ok(said) if said.is_empty() => {}
                 Ok(said) => _ = options.insert(crate::about::OPTION.into(), serde_json::to_string(&said).unwrap_or_default()),
@@ -1220,13 +1154,17 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::CreateView(v) if v.temporary => Stmt::TempView(object(&v.name), view_sql(&v), v.or_replace, v.if_not_exists), // (the session's: `temp.rs`)
         Statement::CreateView(mut v) => {
             let name = object(&v.name);
+            let facts = match crate::view_clauses::taken(&mut v).and_then(|mut c| Ok(c.contains_key("facts").then(|| crate::facts::taken(&mut c)).transpose()?)) {
+                Ok(facts) => facts,
+                Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
+            };
             let about = match crate::about::inline(&name, &mut v.query) { // (what its outputs say inline, `x AS name WITH (…)`)
                 Ok(about) => about,
                 Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
             };
             let sql = view_sql(&v);
             let text = crate::authored::candidate(&name, false, &sql); // (its query as written: `authored.rs`)
-            Stmt::Ddl(vec![unless(v.if_not_exists, &name, "relation", Ddl::CreateView { name: name.clone(), sql, replace: v.or_replace, facts: None, text, about })])
+            Stmt::Ddl(vec![unless(v.if_not_exists, &name, "relation", Ddl::CreateView { name: name.clone(), sql, replace: v.or_replace, facts, text, about })])
         }
         Statement::CreateDatabase { db_name, if_not_exists, location, clone, .. } => {
             let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None, agent: None });
