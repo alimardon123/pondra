@@ -1811,9 +1811,6 @@ fn idle_limit() -> Duration {
 /// The session's setting that bounds its idle transactions as Postgres's does (`set::SESSION`).
 const IDLE_SETTING: &str = "idle_in_transaction_session_timeout";
 
-/// What an `Idle` names when its node's stop, not its idle time, ended the transaction (`stop`).
-const STOPPING: &str = "its node's stop";
-
 /// The error for a session whose transaction its node's stop rolled back (57P01, as the door refuses its statements):
 /// its next statement, COMMIT or suspended portal is told so, never let read on.
 fn stopped() -> anyhow::Error {
@@ -1828,43 +1825,49 @@ fn stopped() -> anyhow::Error {
 #[derive(Clone, Copy, PartialEq)]
 struct Idle {
     after: Duration,
-    by: &'static str,
+    by: Ends,
+}
+
+/// What ends an idle transaction: a setting's time, or its node's stop, which doesn't wait for one (`Idle::stop`).
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    Setting(&'static str),
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (a page's node has no stop to end one)
+    Stop,
 }
 
 impl Idle {
     /// Session `s`'s limit, in `at`: read before the book is locked, so the sessions' lock and the book's are never held together.
     fn of(at: &crate::temp::Sessions, s: &str) -> Idle {
-        let node = Idle { after: idle_limit(), by: "PONDRA_TXN_IDLE_SECS" };
+        let node = Idle { after: idle_limit(), by: Ends::Setting("PONDRA_TXN_IDLE_SECS") };
         match crate::set::shown_by(at, s, IDLE_SETTING).as_deref().and_then(crate::settings::limit) {
-            Some(after) if after < node.after => Idle { after, by: IDLE_SETTING },
+            Some(after) if after < node.after => Idle { after, by: Ends::Setting(IDLE_SETTING) },
             _ => node,
         }
     }
 
     /// This limit, as its node's stop names it: the stop ended the transaction, not its idle time (`stop`).
     #[cfg(feature = "doors")]
-    fn stop(self) -> Idle { Idle { by: STOPPING, ..self } }
+    fn stop(self) -> Idle { Idle { by: Ends::Stop, ..self } }
 
     /// The error for a session whose transaction the idle timeout ended (25P03): its writes were dropped, so its statements
     /// are refused until a transaction word, never autocommitted. One its node's stop ended is told so (57P01, `stopped`).
     fn ended(self) -> anyhow::Error {
-        if self.by == STOPPING {
-            return stopped();
+        match self.by {
+            Ends::Setting(name) => crate::codes::coded("25P03", format!("its transaction ended while idle ({name}): its writes were dropped and its row locks let go; ROLLBACK to go on")),
+            Ends::Stop => stopped(),
         }
-        crate::codes::coded("25P03", format!("its transaction ended while idle ({}): its writes were dropped and its row locks let go; ROLLBACK to go on", self.by))
     }
 
     /// A COMMIT after the idle timeout ended the transaction: nothing was committed, and the answer says so (25P03). Never a
     /// success, which would tell the client its writes landed.
     fn commit(self) -> anyhow::Error {
-        if self.by == STOPPING {
-            return stopped();
-        }
+        let Ends::Setting(name) = self.by else { return stopped() };
         let after = match self.after.subsec_nanos() {
             0 => format!("{} s", self.after.as_secs()),
             _ => format!("{} ms", self.after.as_millis()),
         };
-        crate::codes::coded("25P03", format!("the transaction was ended after {after} idle ({}) and rolled back: nothing was committed", self.by))
+        crate::codes::coded("25P03", format!("the transaction was ended after {after} idle ({name}) and rolled back: nothing was committed"))
     }
 }
 
