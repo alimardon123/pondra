@@ -337,6 +337,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::zeros_in::ZeroSorts), // (after type coercion: a float sort key's -0.0 is 0.0)
         Arc::new(Runnable), // (after type coercion: a function's simplifier reads its arguments' types)
         Arc::new(FoldedCasts), // (after type coercion, whose casts it folds)
+        Arc::new(crate::struct_nulls::StructNulls), // (after type coercion and the casts it folds: a struct's NULLs pushed into its fields before one is read)
     ];
     let after: Vec<Arc<dyn Looks>> = added.into_iter().chain(rest).collect();
     rules.insert(at, Arc::new(Looked::new("pondra_rules_before_coercion", before, check)));
@@ -793,6 +794,25 @@ pub(crate) fn rewrite_typed(plan: LogicalPlan, looks: fn(&Expr) -> bool, rewrite
         if let Expr::GroupingSet(_) = &e { e.map_children(&mut rewrite_one) } else { rewrite_one(e) } // (a set's aliasing stays: its children are named)
     })?;
     if t.transformed { t.map_data(|p| p.recompute_schema()) } else { Ok(t) }
+}
+
+/// `p` with its schema taken again from its expressions and inputs (`LogicalPlan::recompute_schema`; a UNION's and a
+/// VALUES' too, which that keeps as they were): a column that may now be NULL says so.
+pub(crate) fn reschema(p: LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion::logical_expr::{ExprSchemable, Union, Values};
+    Ok(match p {
+        LogicalPlan::Union(u) => LogicalPlan::Union(Union::try_new(u.inputs)?),
+        LogicalPlan::Values(Values { schema, values }) => {
+            let empty = datafusion::common::DFSchema::empty();
+            let fields = schema.iter().enumerate().map(|(i, (q, f))| {
+                let nullable = f.is_nullable() || values.iter().any(|row| row.get(i).is_none_or(|e| e.nullable(&empty).unwrap_or(true)));
+                (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(nullable)))
+            });
+            let schema = datafusion::common::DFSchema::new_with_metadata(fields.collect(), schema.metadata().clone())?;
+            LogicalPlan::Values(Values { schema: Arc::new(schema), values })
+        }
+        p => p.recompute_schema()?,
+    })
 }
 
 /// A sum or difference with a DECIMAL literal on one side: the only expressions `ScaledLiterals` looks at.

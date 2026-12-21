@@ -16434,6 +16434,38 @@ mod tests {
         .await
     }
 
+    /// A field of a NULL struct reads NULL, in a foreign Parquet file and an Iceberg table alike, however it is read: the
+    /// struct's NULLs are pushed into its fields (`struct_nulls`). The reference table's `location` is a NULL-able struct
+    /// of REQUIRED lat and lon, NULL in ids 2 and 4.
+    #[tokio::test]
+    async fn a_field_of_a_null_struct_is_null() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/iceberg-verification/reference-tables/v2/nested-types-parquet-data");
+            let sources = [format!("read_parquet('{dir}/data/a.parquet')"), format!("iceberg_scan('{dir}', allow_moved_paths => true)")];
+            let (app, node) = (&app, &node);
+            crate::ext::scope(true, async move {
+                for from in &sources {
+                    let nulls = run_sql(app, node, &format!("SELECT id, location['lat'] IS NULL, location.lon IS NULL FROM {from} ORDER BY id")).await.unwrap();
+                    assert_eq!(nulls, "1 false false\n2 true true\n3 false false\n4 true true", "{from}");
+                    let filtered = run_sql(app, node, &format!("SELECT id FROM {from} WHERE location['lat'] > 40 ORDER BY id")).await.unwrap();
+                    assert_eq!(filtered, "1\n3", "{from}: a filter");
+                    let dotted = run_sql(app, node, &format!("SELECT id, lat IS NULL FROM (SELECT id, location.* FROM {from}) q ORDER BY id")).await.unwrap();
+                    assert_eq!(dotted, "1 false\n2 true\n3 false\n4 true", "{from}: location.*");
+                    let unnested = run_sql(app, node, &format!("SELECT id, lat IS NULL FROM (SELECT id, unnest(location) FROM {from}) AS q(id, lat, lon) ORDER BY id")).await.unwrap();
+                    assert_eq!(unnested, "1 false\n2 true\n3 false\n4 true", "{from}: unnest");
+                    let cased = run_sql(app, node, &format!("SELECT id, lat IS NULL FROM (SELECT id, unnest(CASE WHEN id > 0 THEN location END) FROM {from}) AS q(id, lat, lon) ORDER BY id")).await.unwrap();
+                    assert_eq!(cased, "1 false\n2 true\n3 false\n4 true", "{from}: unnest of a CASE");
+                }
+            })
+            .await;
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A folder read of an own table answers its commits, not a metadata file a lost move left numbered above them: the hint names
     /// the current one, and `read_iceberg::metadata` reads the hint's file before it picks the highest-numbered one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
