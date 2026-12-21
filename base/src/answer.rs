@@ -759,7 +759,7 @@ impl arrow_json::writer::EncoderFactory for MapEntries {
         options: &'a arrow_json::writer::EncoderOptions,
     ) -> std::result::Result<Option<arrow_json::writer::NullableEncoder<'a>>, datafusion::arrow::error::ArrowError> {
         use datafusion::arrow::array::{Array, AsArray};
-        let Some(map) = array.as_map_opt().filter(|m| m.keys().null_count() == 0) else { return Ok(None) }; // (a NULL key: arrow-json's refusal)
+        let Some(map) = array.as_map_opt().filter(|m| m.keys().null_count() == 0 && m.entries().null_count() == 0) else { return Ok(None) }; // (a NULL key or entry: arrow-json's refusal)
         let (keys, values) = (arrow_json::writer::make_encoder(field, map.keys().as_ref(), options)?, arrow_json::writer::make_encoder(field, map.values().as_ref(), options)?);
         Ok(Some(arrow_json::writer::NullableEncoder::new(Box::new(Entries { offsets: map.offsets().clone(), keys, values, key: vec![] }), map.nulls().cloned())))
     }
