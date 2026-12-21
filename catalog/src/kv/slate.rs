@@ -793,7 +793,10 @@ impl slatedb::db_cache::DbCache for Blocks {
     async fn get_index(&self, key: &slatedb::db_cache::CachedKey) -> Result<Option<slatedb::db_cache::CachedEntry>, slatedb::Error> { Ok(self.0.get(key).await) }
     async fn get_filter(&self, key: &slatedb::db_cache::CachedKey) -> Result<Option<slatedb::db_cache::CachedEntry>, slatedb::Error> { Ok(self.0.get(key).await) }
     async fn get_stats(&self, key: &slatedb::db_cache::CachedKey) -> Result<Option<slatedb::db_cache::CachedEntry>, slatedb::Error> { Ok(self.0.get(key).await) }
-    async fn insert(&self, key: slatedb::db_cache::CachedKey, value: slatedb::db_cache::CachedEntry) { self.0.insert(key, value).await }
+    /// Keeps a copy just as long as what it is charged. SlateDB copies what it puts here itself, but not what a read of one
+    /// block, an index or a filter that missed brings in (`fetch_block` and the like come here straight): a slice of what the
+    /// client read, whose buffer would stay whole with it.
+    async fn insert(&self, key: slatedb::db_cache::CachedKey, value: slatedb::db_cache::CachedEntry) { self.0.insert(key, value.clamp_allocated_size()).await }
     async fn remove(&self, key: &slatedb::db_cache::CachedKey) { self.0.remove(key).await; }
     fn entry_count(&self) -> u64 { self.0.entry_count() }
 }
@@ -941,6 +944,45 @@ mod tests {
             assert!(!e.closed() && e.to_string().contains("stopped without being closed"), "{e}");
             drop(w);
         });
+    }
+
+    /// The block caches hold what they are charged, not the buffers the client read a block, an index and a filter into: once
+    /// the reader is gone, the caches alone are left, and none of the buffers is.
+    #[tokio::test]
+    async fn the_block_caches_hold_what_they_are_charged() -> anyhow::Result<()> {
+        use futures::TryStreamExt;
+        use object_store::{ObjectStore, ObjectStoreExt};
+        struct Buffer(Bytes, #[allow(dead_code)] Arc<()>); // (the client's: its `Arc` says whether anything still holds it)
+        impl AsRef<[u8]> for Buffer {
+            fn as_ref(&self) -> &[u8] { &self.0 }
+        }
+        let bucket: Store = Arc::new(object_store::memory::InMemory::new());
+        let db = Db::builder("catalog", bucket.clone()).with_settings(Settings { compactor_options: None, garbage_collector_options: None, ..Default::default() }).build().await?;
+        for i in 0..2_000 {
+            db.put(format!("k{i:05}"), vec![7; 100]).await?;
+        }
+        db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable }).await?;
+        db.close().await?;
+        let held = Arc::new(());
+        let files: Vec<_> = bucket.list(None).try_collect().await?;
+        for f in &files {
+            let bytes = bucket.get(&f.location).await?.bytes().await?;
+            bucket.put(&f.location, Bytes::from_owner(Buffer(bytes, held.clone())).into()).await?; // (a range of it is a slice of it)
+        }
+        let (cache, blocks) = caches();
+        let reader = DbReader::builder("catalog", bucket.clone()).with_reader_mode(DbReaderMode::FollowLatest).with_db_cache(cache).build().await?;
+        assert_eq!(reader.get("k01000").await?.as_deref(), Some(&[7; 100][..]));
+        reader.close().await?;
+        drop(reader);
+        for f in &files {
+            bucket.delete(&f.location).await?;
+        }
+        for b in &blocks {
+            b.0.run_pending_tasks().await;
+            assert!(b.weighted_size() > 0, "a block, and its index or filter, are kept");
+        }
+        assert_eq!(Arc::strong_count(&held), 1, "the buffers are let go of");
+        Ok(())
     }
 
     /// Two compactors starting together on a new lake both find no compactions file, and both create one: SlateDB's
