@@ -5,7 +5,7 @@
 //! on a NULL in a required field. Foreign Parquet and Iceberg files have such structs; Pondra's own tables make every
 //! field NULL-able, and so do the structs Pondra builds (CASE, LEFT JOIN, named_struct), which carry NULL children.
 //!
-//! `pondra_base::nulls::pushed` pushes each struct's NULLs into its fields, at every depth, and keeps the type as it was. The
+//! `pondra_base::nested::nulls_pushed` pushes each struct's NULLs into its fields, at every depth, and keeps the type as it was. The
 //! analyzer rule `StructNulls` calls it where a value can hide there: under a `get_field` that reads a field of a
 //! struct which can be NULL and has a field that can't, under a cast to a struct of such a value, and under an Unnest
 //! of such a column, whose input it opens (each field nullable) so the NULLs fit. `get_field` itself stays
@@ -236,7 +236,7 @@ impl AnalyzerRule for StructNulls {
 
 static NULLS_PUSHED: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(NullsPushed(Signature::any(1, Volatility::Immutable)))));
 
-/// `pondra_nulls_pushed(s)`: `pondra_base::nulls::pushed` of a struct, for `StructNulls`; no session knows it by name.
+/// `pondra_nulls_pushed(s)`: `pondra_base::nested::nulls_pushed` of a struct, for `StructNulls`; no session knows it by name.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NullsPushed(Signature);
 
@@ -247,9 +247,9 @@ impl ScalarUDFImpl for NullsPushed {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { Ok(args.arg_fields[0].clone()) } // (its argument's field exactly)
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         Ok(match &args.args[0] {
-            ColumnarValue::Array(a) => ColumnarValue::Array(pondra_base::nulls::pushed(a)?),
+            ColumnarValue::Array(a) => ColumnarValue::Array(pondra_base::nested::nulls_pushed(a)?),
             ColumnarValue::Scalar(v) => {
-                let a = pondra_base::nulls::pushed(&v.to_array_of_size(1)?)?;
+                let a = pondra_base::nested::nulls_pushed(&v.to_array_of_size(1)?)?;
                 ColumnarValue::Scalar(ScalarValue::try_from_array(&a, 0)?)
             }
         })
