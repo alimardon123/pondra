@@ -298,8 +298,8 @@ fn unscaled(v: i128) -> Vec<u8> {
     b[i..].to_vec()
 }
 
-/// MurmurHash3, x86 32-bit, seed 0.
-fn murmur3(data: &[u8]) -> u32 {
+/// MurmurHash3, x86 32-bit, seed 0: Iceberg's bucket hash, for a bucket read (`Bucket`) and one written (`write_iceberg`).
+pub fn murmur3(data: &[u8]) -> u32 {
     let (c1, c2) = (0xcc9e_2d51u32, 0x1b87_3593u32);
     let mut h = 0u32;
     let chunks = data.chunks_exact(4);
