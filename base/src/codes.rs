@@ -671,6 +671,7 @@ const KINDS: &[(&str, Kind)] = &[
     ("54000", Kind::TooBig), // program_limit_exceeded (a page's rows past PONDRA_WEB_SEND_MB: too big to send)
     ("57014", Kind::Timeout),
     ("58030", Kind::Unavailable), // io_error: the bucket or another node didn't answer
+    ("40003", Kind::Internal), // statement_completion_unknown: a write's answer lost, which may have landed; not to send blindly again (`log::Refusal::told`): 500, Flight's Internal, Iceberg's CommitStateUnknownException
     ("40", Kind::Retry),
     ("55", Kind::State),
     ("2B", Kind::State),
@@ -974,6 +975,7 @@ mod tests {
         assert_eq!(h("42P07"), 409); // duplicate_table
         assert_eq!(h("23505"), 409); // unique_violation
         assert_eq!(h("40001"), 409); // serialization_failure (retry)
+        assert_eq!(h("40003"), 500); // statement_completion_unknown: may have landed, not one to try again
         assert_eq!(h("55000"), 409); // object_not_in_prerequisite_state
         assert_eq!(h("2BP01"), 409); // dependent_objects_still_exist
         assert_eq!(h("21000"), 400); // cardinality_violation (a row changed twice in one statement)
