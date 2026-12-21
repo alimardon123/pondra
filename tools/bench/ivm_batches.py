@@ -33,8 +33,8 @@ at most the rows of the whole one. `--view` picks the query (`VIEWS`): q5 (TPC-H
 orders by order key, with a median), dims (orders by a keyed customer's segment, customers changed in every batch),
 order (lineitem, orders and a keyed customer with a long past, after a CHECKPOINT), or fraud (a payment's card's
 spending over the last 1, 7 and 30 days, joined to the card). `--keys K` cuts each batch after the first to K order
-keys' orders and lines (a small commit; with `kept`, its time from commit to answer): `--keys 1` is a few rows, and
-`--keys 250` a trickle of about 1,000 lines.
+keys' orders and lines (a small commit; with `kept`, its time from commit to answer): `--keys 250` is about 1,000
+lines. fraud's payments come by their dates: all but the newest in batch 1, then K a batch (1,000 by default).
 
   ivm_batches.py [--sf 10] [--batches 10] [--engines pondra,feldera,duckdb] [--modes kept,rerun,load,tick] [--data DIR]
                  [--first K] [--view q5|keys|dims|order|fraud] [--rounds N] [--keys K] [--history N]
@@ -71,8 +71,9 @@ VIEWS = {
     "order": (["customer", "orders", "lineitem"], "SELECT c_custkey, o_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, count(*) AS lines "
               "FROM lineitem, orders, customer WHERE l_orderkey = o_orderkey AND o_custkey = c_custkey GROUP BY c_custkey, o_orderkey", ("customer",),
               "SELECT count(*), sum(lines), sum(revenue), sum(CAST(o_orderkey AS DOUBLE) * lines), sum(CAST(c_custkey AS DOUBLE) * revenue) FROM {src}"),
-    # Features a fraud model reads: each payment with its card's spending over the last 1, 7 and 30 days. The cards are
-    # TPC-H's suppliers (600 payments each over seven years), so a run that read a touched card's whole past would show it.
+    # Features a fraud model reads: each payment with its card's spending over the last 1, 7 and 30 days, the amounts
+    # DECIMAL. The cards are TPC-H's suppliers (600 payments each over seven years, so a run that reads a touched card's
+    # whole past shows it) and the payments its lines, in the order they were made (`payments`).
     "fraud": (["supplier", "lineitem"], "SELECT l_orderkey, l_linenumber, l_suppkey, s_nationkey, l_shipdate, l_extendedprice, "
               + ", ".join(f"{f} OVER (PARTITION BY l_suppkey ORDER BY l_shipdate RANGE BETWEEN INTERVAL '{d} days' PRECEDING AND CURRENT ROW) AS {n}_{d}d"
                           for d in (1, 7, 30) for f, n in (("sum(l_extendedprice)", "spent"), ("count(*)", "payments"), ("avg(l_extendedprice)", "mean")))
@@ -84,6 +85,7 @@ TEXT = VIEW = Q5
 ANSWER = "SELECT n_name, revenue FROM q5"
 ANSWER_OF = VIEWS["q5"][3]
 FIRST = 1  # (the parts batch 1 takes: --first)
+BATCHES = 0  # (the batches, batch 1 among them)
 KEYS = 0  # (order keys a later batch keeps: --keys; 0 keeps the part whole)
 CHANGED = 1000  # (customers a later batch changes, a keyed customer's)
 HISTORY = 0  # (rounds of changes to a tenth of the customers after batch 1, its past before the ticks: --history)
@@ -104,9 +106,10 @@ def generate(sf, b, data):
 
 
 def cast_schema(s):
-    """Decimals as float64 and strings as large_string (singlenode.py's prepare casts decimals; Feldera wants large_string)."""
+    """Decimals as float64 (but `fraud`'s, whose windows sum money) and strings as large_string (singlenode.py's prepare
+    casts decimals; Feldera wants large_string)."""
     def to(t):
-        if pa.types.is_decimal(t):
+        if pa.types.is_decimal(t) and NAME != "fraud":
             return pa.float64()
         if pa.types.is_string(t) or pa.types.is_string_view(t):
             return pa.large_string()
@@ -126,6 +129,8 @@ def ddl(t, data, materialized=False):
 def batch(data, i):
     """Batch i's tables in insert order, read and cast: [(table, rows, Arrow table)]. Batch 1 is parts 1..FIRST,
     batch i after it part FIRST + i - 1."""
+    if NAME == "fraud":
+        return payments(data, i)
     out = []
     parts = range(1, FIRST + 1) if i == 1 else [FIRST + i - 1]
     for t in TABLES:
@@ -146,7 +151,22 @@ def batch(data, i):
     return out
 
 
-FIRSTS = {}  # (batch 1's customers, by data folder)
+FIRSTS = {}  # (batch 1's customers, by data folder; `fraud`'s payments)
+
+
+def payments(data, i):
+    """`fraud`'s batch i: its payments (TPC-H's lines) in the order they were made, as a card's arrive. Batch 1 is the cards
+    and every payment but the newest; each later batch the next `KEYS` of those (1,000 by default)."""
+    whole = lambda t: pa.concat_tables([pq.read_table(part_path(data, t, j)) for j in range(1, FIRST + BATCHES)])
+    if data not in FIRSTS:
+        lines = whole("lineitem")
+        FIRSTS[data] = lines.cast(cast_schema(lines.schema)).sort_by("l_shipdate")
+    lines, k = FIRSTS[data], KEYS or 1000
+    first = lines.num_rows - (BATCHES - 1) * k
+    if i > 1:
+        return [("lineitem", k, lines.slice(first + (i - 2) * k, k))]
+    cards = whole("supplier")
+    return [("supplier", cards.num_rows, cards.cast(cast_schema(cards.schema))), ("lineitem", first, lines.slice(0, first))]
 
 
 def changed(data, i, n, at=0):
@@ -465,8 +485,9 @@ def main():
     ap.add_argument("--feldera-api", default="http://127.0.0.1:8080")
     ap.add_argument("--feldera-workers", type=int, default=os.cpu_count())
     a = ap.parse_args()
-    global FIRST, KEYS, HISTORY, NAME, TABLES, VIEW, KEYED, ANSWER_OF, TEXT, ANSWER
+    global FIRST, BATCHES, KEYS, HISTORY, NAME, TABLES, VIEW, KEYED, ANSWER_OF, TEXT, ANSWER
     FIRST, n = a.first, a.batches - a.first + 1  # (n batches)
+    BATCHES = n
     KEYS, HISTORY, NAME = a.keys, a.history, a.view
     TABLES, VIEW, KEYED, ANSWER_OF = VIEWS[a.view]
     if a.view != "q5":

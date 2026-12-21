@@ -97,9 +97,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    them (`joined`: each table has a column of the key's type equal to each key, through the joins' conditions and the
    filters over them), columns every window partitions by (a stack's shared ones), each selected as it is (`traced`). A
    run then reads only the touched keys' rows under the windows (a semi join below the lowest one, or below each joined
-   table: `cut`), so every partition it works out holds all its rows (RANGE frames of offsets, over a table or a join on its keys: only the
-   rows within the span they reach from the changed rows, the view's rows outside left as they are: `rerun::Frame`, `Span`, G1e); a
-   key column is first kept to the touched keys' least and greatest (a GROUP BY's too), only where none of them is NULL
+   table: `cut`), so every partition it works out holds all its rows (RANGE frames of offsets, over a table or a join on
+   its keys: only the rows within the span they reach from the changed rows, the view's rows outside left as they are:
+   `rerun::Frame`, `Span`, G1e); a key column is first kept to the touched keys' least and greatest (a GROUP BY's too), only where none of them is NULL
    and its type isn't a float (`Touched::ranges`), so the scans below skip files and batches outside it and the join
    loses nothing. A join's keys come from every joined table's changes, found over the tables as they are (a table
    replaced by its changes is a query of its own, which `joined` doesn't take), and the view follows each of them
