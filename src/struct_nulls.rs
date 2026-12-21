@@ -168,6 +168,7 @@ fn unnest_arm(u: Unnest) -> Result<Transformed<LogicalPlan>> {
 /// `plan` with the rule's arms run in each step, bottom-up: its inputs and subqueries first. Returns whether the step's
 /// schema came out other than it went in, which the steps above take again (`reschema`).
 fn walk(plan: LogicalPlan, config: &ConfigOptions) -> Result<(Transformed<LogicalPlan>, bool)> {
+    let before = plan.schema().clone(); // (before its inputs change: a Filter, a Sort or a Limit says its input's schema)
     let mut below = false;
     let t = plan.map_children(|c| {
         let (t, retyped) = walk(c, config)?;
@@ -187,7 +188,6 @@ fn walk(plan: LogicalPlan, config: &ConfigOptions) -> Result<(Transformed<Logica
             q => Ok(Transformed::no(q)),
         })
     })?;
-    let before = t.data.schema().clone();
     let t = match wants(&StructNulls, &t.data, config) {
         true => t
             .transform_data(|p| match p {
@@ -361,11 +361,21 @@ mod tests {
 
         let max = "SELECT max(x) FROM (SELECT unnest(CASE WHEN id > 0 THEN s END) FROM t) AS u(x, y)";
         assert_eq!(cells(&ctx, max).await.1, ["51.5074"], "{max}");
+        // (a Filter, or a Sort and a Limit, above the Unnest: they say their input's schema, and the steps above them take it
+        // again too, L2's probes on #1961)
+        let filtered = "SELECT x IS NULL FROM (SELECT id, x FROM (SELECT id, unnest(CASE WHEN id > 0 THEN s END) FROM t) AS u(id, x, y) WHERE id > 0) AS q ORDER BY id";
+        assert_eq!(cells(&ctx, filtered).await.1, ["false", "true", "false", "true"], "{filtered}");
+        let limited = "SELECT x IS NULL FROM (SELECT x FROM (SELECT unnest(CASE WHEN id > 0 THEN s END) FROM t) AS u(x, y) ORDER BY x LIMIT 10) AS q";
+        let mut got = cells(&ctx, limited).await.1;
+        got.sort();
+        assert_eq!(got, ["false", "false", "true", "true"], "{limited}");
+        for sql in [max, filtered, limited] {
+            analyzed(&ctx, sql).await.apply(|p| {
+                assert_eq!(crate::optimize::reschema(p.clone())?.schema(), p.schema(), "{sql}: every step's schema is its own");
+                Ok(TreeNodeRecursion::Continue)
+            }).unwrap();
+        }
         let plan = analyzed(&ctx, max).await;
-        plan.apply(|p| {
-            assert_eq!(crate::optimize::reschema(p.clone())?.schema(), p.schema(), "every step's schema is its own");
-            Ok(TreeNodeRecursion::Continue)
-        }).unwrap();
         let mut x_nullable = None;
         plan.apply(|p| {
             if let LogicalPlan::SubqueryAlias(a) = p {
