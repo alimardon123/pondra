@@ -67,10 +67,10 @@ pub fn door_for(store: Store, serving: bool) -> Router {
     Router::new().fallback(|| async { refused("this node doesn't serve its lake's store: start it with --serve-store") })
 }
 
-/// Passes a request only from whoever runs the nodes (`auth::operator`: their admin token, or the
+/// Passes a request only from whoever runs the nodes (`Principal::operator`: their admin token, or the
 /// program that started the node). The guard has let the request in as a sign-in, and says who it was.
 async fn operator_only(req: extract::Request, next: middleware::Next) -> Response {
-    if crate::auth::operator() {
+    if req.extensions().get::<crate::auth::Principal>().is_some_and(|p| p.operator) {
         return next.run(req).await;
     }
     refused("the store of a lake is opened by the nodes that run it, with the admin token they share; a user's token (a superuser's too) can't open it")

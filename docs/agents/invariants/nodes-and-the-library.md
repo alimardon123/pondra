@@ -119,9 +119,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `pondra://` node with no admin token; a holder that didn't win the term stops. A `pondra://` node waits for
    the holder to answer and to lead (`served::wait_up`, `join`), its `follow` only heartbeats, and it starts
    again when its holder answers after the lease (a lake in memory started again is another lake of the same
-   term). A holder is never cut off (invariant 214: nobody else could lead). The door answers only
-   `auth::operator()` (the nodes' admin token, or the program that started the node; never a user's, a
-   superuser's included). Two departures from ADR-072 §8: the flag is `--serve-store` (Delta Sharing has
+   term). A holder is never cut off (invariant 214: nobody else could lead). The door answers only a sign-in
+   of whoever runs the nodes (the request's `Principal::operator`: the nodes' admin token, or the program that
+   started the node; never a user's, a superuser's included). Two departures from ADR-072 §8: the flag is `--serve-store` (Delta Sharing has
    "share"), and the nodes open the store with the admin token, not the nodes' key, which a follower can't read
    until it opens the store. `harness.py served`: "a follower that loses its holder for 10 s claims no term",
    "a follower whose holder stops waits, and answers again once it is back", "a lake in memory started again:

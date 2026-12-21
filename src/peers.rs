@@ -299,7 +299,7 @@ async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Pr
 /// the nodes (`nodes_own`) gets each change's readable keys only (`for_caller`). Its sign-in revoked or expired, the
 /// stream ends with the commit that does it (`rights::follow_until`).
 async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap, axum::extract::RawQuery(query): axum::extract::RawQuery) -> Response {
-    let operator = nodes_own(&app).await; // (read now: the stream is polled after this request's scope has ended)
+    let operator = nodes_own(&app, who.as_deref()).await;
     let header = headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
     let need = crate::auth::Auth::needed("/cluster/log", "GET"); // (a superuser's own sign-in, as `guard` lets it follow the stream)
     let revoked = crate::rights::follow_until(app.clone(), who.map(|w| w.0), operator, header, move |p| p.role >= need && p.scope.whole());
@@ -347,10 +347,10 @@ async fn records(State(app): State<App>, headers: axum::http::HeaderMap, who: Op
     StatusCode::OK.into_response()
 }
 
-/// Is the request being served one of the nodes' own: their tokens, their key, the program that started this node
-/// (`auth::operator`), or anyone at an open node, as `guard` lets the cluster's routes through. A node that follows its
-/// leader on an open lake sends no token, and must get every key.
-async fn nodes_own(app: &App) -> bool { crate::auth::operator() || app.open().await }
+/// Is the request `who` signed (the guard's sign-in) one of the nodes' own: their tokens, their key, the program that started
+/// this node (`Principal::operator`), or anyone at an open node, as `guard` lets the cluster's routes through. A node that
+/// follows its leader on an open lake sends no token, and must get every key.
+async fn nodes_own(app: &App, who: Option<&crate::auth::Principal>) -> bool { who.is_some_and(|p| p.operator) || app.open().await }
 
 /// What a caller sees of one frame: a change with only the keys it may hold (`objects::readable`). The frame stays, so
 /// the ids run on without a gap.
@@ -385,9 +385,9 @@ const KV_BYTES: usize = 8 << 20;
 /// page was read as of. A range's later pages ask `since=` the first page's `at` and `start=` the range's own start, and
 /// `moved` says a key the caller may see from that start to `to` changed after that commit (then the range starts over). A caller that isn't one of the nodes
 /// (`nodes_own`) is answered only for the keys `objects::readable` allows.
-async fn kv(State(app): State<App>, Query(p): Query<KvParams>) -> Result<Json<Value>, Response> {
+async fn kv(State(app): State<App>, Query(p): Query<KvParams>, who: Option<axum::Extension<crate::auth::Principal>>) -> Result<Json<Value>, Response> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-    let operator = nodes_own(&app).await;
+    let operator = nodes_own(&app, who.as_deref()).await;
     let may = |k: &str| operator || crate::objects::readable(k);
     let cat = &app.lake.cat;
     let failed = |e: anyhow::Error| E(e).into_response();

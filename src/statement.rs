@@ -88,11 +88,12 @@ async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Take
     // Postgres door reads its own, `pg::Backend::language`); what follows reads Pondra's SQL)
     let read = match how.read {
         Some(changed) => changed,
-        None => in_its_language(crate::set::language(), &mut req)?,
+        None => in_its_language(spoken(&who.scope), &mut req)?,
     };
     if !read {
         crate::set::written_as_read(&req.sql)?; // (a write the session's own dialect reads otherwise, refused by name: 12-21 audit M1)
     }
+    let scope = who.scope.clone(); // (whose a script's answer kept for its later pages is: `pages::keep`)
     Ok(match ran(app, req, how, who, takes, !read).await? {
         Ran::Plain(answer) => answer,
         // (a script's last answer as it said it, its status whole (kind, transaction), for a taker of rows; a door that
@@ -101,7 +102,7 @@ async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Take
             Takes::Rows | Takes::KeptRows => whole.answer(),
             _ => match whole.status.said {
                 Some(v) => crate::answer::Answer::done(v),
-                None => written(whole.rows, takes, &app.lake)?.1, // (a script's last rows, as its door takes a query's)
+                None => written(whole.rows, takes, &app.lake, &scope)?.1, // (a script's last rows, as its door takes a query's)
             },
         }),
     })
@@ -334,7 +335,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         // (a `dyn` future, as `routines::one_boxed` is: its locking read's and plan's drop glue made once, here)
         let read: futures::future::BoxFuture<'_, Result<Option<crate::answer::Answer>>> = Box::pin(async {
             match crate::txn::locked_read(app, &one.text, &who).await? {
-                Some(rows) => Ok(Some(written(crate::app::cut(rows, who.scope.max_rows())?.0, takes, &app.lake)?.1)), // (`MAX_ROWS`: a door's answer, cut as a query's is)
+                Some(rows) => Ok(Some(written(crate::app::cut(rows, who.scope.max_rows())?.0, takes, &app.lake, &who.scope)?.1)), // (`MAX_ROWS`: a door's answer, cut as a query's is)
                 None => query(app, &one, how, who.files, &who.scope, takes).await,
             }
         });
@@ -377,10 +378,11 @@ fn spanned(sql: &str, text: &str, places: crate::codes::Places, e: anyhow::Error
     }
 }
 
-/// A request as Pondra's SQL: its text and each of its frames read in `language` (the session's as it arrives:
-/// `set::language`), so a frame answers as the same query sent alone does. Each door that runs a request reads it here.
+/// A request as Pondra's SQL: its text and each of its frames read in `language` (`spoken`: the session's as it arrives),
+/// so a frame answers as the same query sent alone does. Each door that runs a request reads it here. None: as written.
 /// Whether its text changed: a place in the text read is then no place in the caller's (E1).
-pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request) -> Result<bool> {
+pub(crate) fn in_its_language(language: Option<&str>, req: &mut crate::routines::Request) -> Result<bool> {
+    let Some(language) = language else { return Ok(false) };
     let read = in_language(language, &req.sql)?;
     let changed = read.as_ref().is_some_and(|sql| *sql != req.sql);
     if let Some(sql) = read {
@@ -394,12 +396,18 @@ pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request
     Ok(changed)
 }
 
+/// The language a request from `scope` is read in: the session's (`set::language`), or none (as written) for whoever runs
+/// the nodes (`Scope::operator`): the cluster's own call is Pondra's SQL, as the node that sent it read it.
+fn spoken(scope: &crate::rights::Scope) -> Option<&'static str> {
+    (!scope.operator()).then(crate::set::language)
+}
+
 /// A request's text in a language (`languages.rs`, the session's as it arrives: `set::language`) as Pondra's SQL: each
 /// statement read by the language's parse and printed (`text::text_kept`, so the front takes its tree and doesn't parse
 /// the print). A statement that sets the session's language (`set::language_change`) has the statements after it read
 /// in that one, as each would be sent on its own; one that lets the session's own go, in the node's (`set::node_language`).
 /// A text the language's grammar refuses is refused in its words (42601). Pondra's own statements are read as written in
-/// every language (`pondra_s_own`). None: Pondra's SQL throughout, or the cluster's own call (`auth::operator`), which is.
+/// every language (`pondra_s_own`). None: Pondra's SQL throughout.
 /// A routine's or a task's body is read too (`carried`), and stored as Pondra's SQL: one body of several statements is refused.
 pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
     in_language_at(name, sql, &[])
@@ -411,7 +419,7 @@ pub(crate) fn in_language_at(name: &str, sql: &str, settings: &[Option<&str>]) -
     let languages = crate::languages::get();
     let other = |name: &str| languages.named(name).filter(|l| !std::ptr::eq(*l, &crate::parsed::LANGUAGE));
     let mut language = other(name);
-    if (language.is_none() && !sql.contains(';')) || crate::auth::operator() {
+    if language.is_none() && !sql.contains(';') {
         return Ok(None); // (one statement in Pondra's SQL: as written)
     }
     let mut read = false;
@@ -554,10 +562,11 @@ fn read_carried(l: &crate::languages::Language, text: &str, settings: &[Option<&
     Ok(item.unwrap_or_else(|| text.to_string()))
 }
 
-/// `sql` in the session's language (`set::language`) as Pondra's SQL (`in_language`): what `run` takes, and what a door's
+/// `sql` from `scope` in its language (`spoken`) as Pondra's SQL (`in_language`): what `run` takes, and what a door's
 /// look before the run reads (Flight plans a query's schema from it).
-pub(crate) fn as_pondra(sql: &str) -> Result<Cow<'_, str>> {
-    Ok(in_language(crate::set::language(), sql)?.map_or(Cow::Borrowed(sql), Cow::Owned))
+pub(crate) fn as_pondra<'a>(sql: &'a str, scope: &crate::rights::Scope) -> Result<Cow<'a, str>> {
+    let read = spoken(scope).map_or(Ok(None), |language| in_language(language, sql))?;
+    Ok(read.map_or(Cow::Borrowed(sql), Cow::Owned))
 }
 
 /// Pondra's own statements, read as written whatever language a session's SQL is in: a session's (SET, SHOW, RESET,
@@ -821,7 +830,7 @@ pub async fn describe(app: &App, sql: &str, given: Option<&HashMap<String, serde
 }
 
 async fn describe_in(app: &App, sql: &str, given: Option<&HashMap<String, serde_json::Value>>, scope: &crate::rights::Scope) -> Result<Described> {
-    let read = as_pondra(sql)?;
+    let read = as_pondra(sql, scope)?;
     let read = match given {
         None => read,
         Some(given) => Cow::Owned(routines::bind(&read, &crate::vars::values(given))?),
@@ -1019,7 +1028,7 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
     let (keep, answer) = match takes {
         // (rows, kept as HTTP's Arrow answer's bytes, which the two share; none past what the cache keeps: `big`)
         Takes::KeptRows => ((!big(&batches)).then(|| crate::answer::render(&batches, Some("arrow"), &|_| None)).transpose()?, crate::answer::Answer::rows(batches)),
-        takes => written(batches, takes, &app.lake)?,
+        takes => written(batches, takes, &app.lake, scope)?,
     };
     crate::query::mark("answer rendered");
     Ok((keep, Some(answer)))
@@ -1066,11 +1075,12 @@ impl crate::registry::Section for Stamps {
 /// typed page, Flight's Arrow): a typed answer's first page as many rows as `?rows=` says; past what the results cache
 /// keeps (`big`), in pieces for a format that streams (`query::hand_out`), each written as its
 /// client reads it, so its first bytes go before the last are written; else written whole (`render`), with the bytes
-/// the results cache keeps. A door that takes rows (`Takes::Rows`) gets them as they are.
-fn written(batches: Vec<RecordBatch>, takes: Takes<'_>, lake: &crate::store::Lake) -> Result<(Option<Bytes>, crate::answer::Answer)> {
+/// the results cache keeps. A door that takes rows (`Takes::Rows`) gets them as they are. A typed answer's rows are kept
+/// for `scope`'s later pages.
+fn written(batches: Vec<RecordBatch>, takes: Takes<'_>, lake: &crate::store::Lake, scope: &crate::rights::Scope) -> Result<(Option<Bytes>, crate::answer::Answer)> {
     let Takes::Format { format, rows } = takes else { return Ok((None, crate::answer::Answer::rows(batches))) };
     let schema = batches.first().map(|b| b.schema()).unwrap_or_else(empty);
-    let keep = |b: &[RecordBatch]| crate::pages::keep(lake, b); // (a typed answer's rows, kept by its lake for their later pages)
+    let keep = |b: &[RecordBatch]| crate::pages::keep(lake, scope, b); // (a typed answer's rows, kept by its lake for their later pages)
     let body: Bytes = match (format, rows) {
         (Some("typed"), Some(n)) => crate::answer::typed(&batches, n.clamp(1, crate::answer::MOST), &keep)?.into(),
         (format, _) if crate::answer::streams(format) && big(&batches) => return Ok((None, crate::query::hand_out(batches, format, crate::query::take_held(), &lake.node)?)),
@@ -1655,7 +1665,7 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 /// bound and its macros expanded (`routines::prepare`); refused unless it is one query that writes nothing, and reads the
 /// lake rather than rows sent with it, which would never change.
 pub(crate) async fn one_read(app: &App, mut req: Request, scope: &crate::rights::Scope) -> Result<String> {
-    in_its_language(crate::set::language(), &mut req)?; // (the session's, as `run`)
+    in_its_language(spoken(scope), &mut req)?; // (the session's, as `run`)
     anyhow::ensure!(req.tables.is_empty(), "a live query reads the lake: rows sent with it would never change");
     let sql = routines::prepare(&app.lake, &req.sql, &req.params, &req.views, scope).await?;
     anyhow::ensure!(routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), "a live query is one query");
@@ -1672,7 +1682,7 @@ pub(crate) async fn shared_json(app: &App, sql: &str, scope: &crate::rights::Sco
     let run = || async {
         let batches = crate::app::answering(app.query(sql, None, scope)).await?;
         let cut = batches.first().and_then(|b| crate::answer::cut_at(b.schema_ref())).map_or(String::new(), |n| format!(",\"cut\":{n}"));
-        let rows = crate::answer::render(&batches, None, &|rows| crate::pages::keep(&app.lake, rows))?;
+        let rows = crate::answer::render(&batches, None, &|rows| crate::pages::keep(&app.lake, scope, rows))?;
         let keep = (cut.is_empty() && !big(&batches)).then(|| rows.clone());
         anyhow::Ok((keep, (rows, cut)))
     };
@@ -1696,7 +1706,7 @@ pub(crate) fn big(batches: &[RecordBatch]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_its_language, in_language, spanned};
+    use super::{in_its_language, in_language, spanned, spoken};
     use crate::codes::Places::{Lost, Sent, Tree};
 
     /// A remembered answer's key holds its values exactly (`bound_key`): by name in any order, each with its type, a string
@@ -1864,8 +1874,14 @@ mod tests {
         assert_eq!(in_language("pondra", r#"SET search_path = s; SELECT "x""#).unwrap(), None, "another setting: as written");
         // (a client's frames too: a frame answers as the same query sent alone, 11-14 audit H1)
         let mut req = crate::routines::Request { sql: "SELECT h FROM f".into(), views: [("f".to_string(), r#"SELECT 7 / 2 AS h, "x" AS s"#.to_string())].into(), ..Default::default() };
-        in_its_language("spark", &mut req).unwrap();
+        in_its_language(Some("spark"), &mut req).unwrap();
         assert_eq!((req.sql.as_str(), req.views["f"].as_str()), ("SELECT h FROM f", "SELECT spark_divide(7, 2) AS h, 'x' AS s"));
+        // (the cluster's own call is read as written, by who sent it (`spoken`), not by the task's caller: a text read for
+        // whoever asks, `spark_sql_text`'s, is read under the nodes' own token too)
+        use crate::auth::{Principal, Role};
+        assert!(spoken(&Principal::token(Role::Admin).scope).is_none() && spoken(&Principal::of(Role::Read).scope).is_some());
+        let theirs = crate::auth::WHO.sync_scope(Principal::token(Role::Admin), || read(r#"SELECT "x""#));
+        assert_eq!(theirs.as_deref(), Some(r#"SELECT 'x' AS "x""#));
         for own in ["SHOW language", "RESET language", "BEGIN", "COMMIT", "CHECKPOINT", "$n = 1", "CREATE SEQUENCE s", "COPY t TO 'x.csv'", "DISCARD ALL", "DECLARE c CURSOR WITH HOLD FOR SELECT x FROM t", "FETCH 1 FROM c", "CLOSE ALL"] {
             assert_eq!(read(own), None, "{own}: Pondra's own, as written");
         }

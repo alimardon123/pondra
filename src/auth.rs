@@ -176,10 +176,6 @@ pub fn current() -> Option<Principal> { WHO.try_with(|p| p.clone()).ok() }
 /// process's own work), as the Postgres port says it.
 pub fn name() -> String { current().map(|p| p.name).filter(|n| !n.is_empty()).unwrap_or_else(|| "pondra".into()) }
 
-/// Who the request being served is, as one string: an answer kept for it is read back only by the
-/// same (`pages.rs`). No principal is this process's own work, which keeps and reads its own.
-pub fn holder() -> String { current().map_or_else(|| "node".to_string(), |p| format!("{}|{:?}|{}", p.name, p.role, p.operator)) }
-
 /// `f` as the request that makes it, for work it starts and doesn't wait for (`pondra.start`): the
 /// same user (its grants) and session. A spawned task keeps no task-local, and with no principal a
 /// started procedure ran with its role's every right, past the user's grants.
@@ -242,10 +238,6 @@ pub async fn reading<F: std::future::Future>(f: F) -> F::Output {
         None => f.await, // (no caller: nothing moves a sequence anyway, `seq::may_move`, but the node's own work, which no door asks)
     }
 }
-
-/// Is the request being served from whoever runs the nodes (`Principal::token`)? (None: work no
-/// door started, a task's included, is not: whoever made the task may be anyone.)
-pub fn operator() -> bool { current().is_some_and(|p| p.operator) }
 
 /// Does node `node` take tokens? (Then nothing it serves is open, attached lakes included.)
 pub fn tokens_on(node: &crate::node_state::NodeState) -> bool { node.tokens.load(std::sync::atomic::Ordering::Relaxed) }
