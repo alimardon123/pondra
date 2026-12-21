@@ -59,10 +59,10 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
     Ok(tail_segments(lake, table, after, upto, ord, sys, filed, false).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
 }
 
-/// `tail_of`, with who made each row (`_changed_by`, the change feed's): a log row's is its segment's author of its part,
-/// a file commit's row is its `Filed::by`; the system columns come with them, as the feed reads them.
-pub(crate) async fn tail_by(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: bool) -> Result<Vec<RecordBatch>> {
-    Ok(tail_segments(lake, table, after, upto, false, true, filed, true).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
+/// `tail_of` with the system columns, as the change feed reads them, and with `by` who made each row (`_changed_by`): a
+/// log row's is its segment's author of its part, a file commit's row is its `Filed::by`.
+pub(crate) async fn tail_by(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: bool, by: bool) -> Result<Vec<RecordBatch>> {
+    Ok(tail_segments(lake, table, after, upto, false, true, filed, by).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
 }
 
 /// `b` with one more column at its end: `c`, one value a row.

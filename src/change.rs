@@ -1737,12 +1737,13 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
     use std::collections::HashSet;
     let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
     let after = after.max(meta.begins()); // (what came before it was made is another table's changes: one it replaced)
-    let rows = crate::query::tail_by(lake, table, after, upto, true).await?;
+    let (kinds, by) = feeds_own(&meta);
+    let rows = crate::query::tail_by(lake, table, after, upto, true, by).await?;
     let mut gone = match meta.changed {
-        true => crate::query::tail_by(lake, &sys::deleted(table), after, upto, false).await?,
+        true => crate::query::tail_by(lake, &sys::deleted(table), after, upto, false, by).await?,
         false => vec![],
     };
-    gone.extend(taken_out_by(lake, table, after, upto).await?);
+    gone.extend(taken_out_by(lake, table, after, upto, by).await?);
     let key = |b: &RecordBatch, i: usize| {
         let col = |c: &str| b.column_by_name(c).expect("a system column").as_primitive::<Int64Type>().value(i);
         (col(ROW_ID), col(crate::text::VERSION))
@@ -1753,12 +1754,16 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
     let s = feed_schema(&meta)?;
     let with_by = {
         let mut fields = out.fields().to_vec();
-        fields.push(Arc::new(crate::query::changed_by_field()));
+        if by {
+            fields.push(Arc::new(crate::query::changed_by_field()));
+        }
         Arc::new(Schema::new(fields))
     };
-    let label = |b: &RecordBatch, kind: &dyn Fn(usize) -> &'static str| -> Result<(i64, RecordBatch)> {
+    let label = |b: &RecordBatch, says: &dyn Fn(usize) -> &'static str| -> Result<(i64, RecordBatch)> {
         let mut cols = crate::query::conform(b, &with_by)?.columns().to_vec();
-        cols.insert(out.fields().len(), Arc::new(StringArray::from_iter_values((0..b.num_rows()).map(kind))));
+        if kinds {
+            cols.insert(out.fields().len(), Arc::new(StringArray::from_iter_values((0..b.num_rows()).map(says))));
+        }
         Ok((key(b, 0).1, RecordBatch::try_new(s.clone(), cols)?))
     };
     let deleted = |b: &RecordBatch, i: usize| b.column_by_name("_deleted").is_some_and(|c| c.as_boolean_opt().is_some_and(|c| c.is_valid(i) && c.value(i)));
@@ -1780,14 +1785,28 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
 }
 
 /// The change feed's columns, under their stored names: the table's, its system columns, `_change_type` (not null) and
-/// `_changed_by` (who made the change). `feed` and `change_feed::shape` both read it.
+/// `_changed_by` (who made the change), each of those two only where the table has no column of that name (`feeds_own`).
+/// `feed` and `change_feed::shape` both read it.
 pub(crate) fn feed_schema(meta: &TableMeta) -> Result<SchemaRef> {
     let out = sys::with_sys(meta).schema()?;
+    let (kind, by) = feeds_own(meta);
     let mut fields = out.fields().to_vec();
-    fields.push(Arc::new(Field::new("_change_type", DataType::Utf8, false)));
-    fields.push(Arc::new(crate::query::changed_by_field()));
+    if kind {
+        fields.push(Arc::new(Field::new(CHANGE_TYPE, DataType::Utf8, false)));
+    }
+    if by {
+        fields.push(Arc::new(crate::query::changed_by_field()));
+    }
     Ok(Arc::new(Schema::new(fields)))
 }
+
+/// The feed's change type column's name.
+const CHANGE_TYPE: &str = "_change_type";
+
+/// Which of the feed's own two columns, `_change_type` and `_changed_by`, it adds to `meta`'s: a table's own column of
+/// that name shadows the feed's, as ADR-080 says (two of one name is a schema DataFusion refuses, and a reader can't
+/// tell apart).
+fn feeds_own(meta: &TableMeta) -> (bool, bool) { (meta.stored(CHANGE_TYPE).is_none(), meta.stored(crate::text::CHANGED_BY).is_none()) }
 
 /// The rows file commits took out of `table` in (after, upto] — the rows of the files they took
 /// out (another engine's copy-on-write `DELETE`, `UPDATE`, `MERGE`, overwrite: ADR-029 §7) and the
@@ -1798,10 +1817,10 @@ pub fn taken_out<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u6
     Box::pin(taken_out_body(lake, table, after, upto, false))
 }
 
-/// `taken_out` with who made each change (`_changed_by`: the file commit's `Filed::by`), for the change feed.
+/// `taken_out` for the change feed: with who made each change (`_changed_by`: the file commit's `Filed::by`) when `by`.
 /// (Boxed where it is made, as `taken_out` is.)
-pub(crate) fn taken_out_by<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u64>) -> futures::future::BoxFuture<'a, Result<Vec<RecordBatch>>> {
-    Box::pin(taken_out_body(lake, table, after, upto, true))
+pub(crate) fn taken_out_by<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u64>, by: bool) -> futures::future::BoxFuture<'a, Result<Vec<RecordBatch>>> {
+    Box::pin(taken_out_body(lake, table, after, upto, by))
 }
 
 /// `taken_out`'s body, as its box polls it.
