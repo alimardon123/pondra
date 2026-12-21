@@ -1,7 +1,7 @@
 //! EXPLAIN's answer, the same on a node and a page: each operator's expected rows in place of DataFusion's statistics,
 //! and each table of files named as SQL named it (`ext_names::readable`).
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
@@ -22,11 +22,12 @@ pub fn analyzed(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<Stri
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 pub fn plain(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<String> { explained_query(sql, tree, false) }
 
-/// The query of an `EXPLAIN` (`analyze`: of an `EXPLAIN ANALYZE`) with no options, from `tree` or from its text.
+/// The query of an `EXPLAIN` (`analyze`: of an `EXPLAIN ANALYZE`) with no options, from `tree` or from its text. Its first
+/// word is looked at first, with nothing made: a door asks of every statement (the Postgres door's `response`).
 fn explained_query(sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool) -> Option<String> {
     use datafusion::sql::sqlparser::ast::{DescribeAlias, Statement};
     let words: &[&str] = if analyze { &["EXPLAIN", "ANALYZE"] } else { &["EXPLAIN"] };
-    if !crate::text::begins(&crate::text::first_words(sql, words.len()), words) {
+    if !asked(sql) || !crate::text::begins(&crate::text::first_words(sql, words.len()), words) {
         return None;
     }
     let read;
@@ -116,6 +117,71 @@ pub fn answered(batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
         }).collect();
         Ok(RecordBatch::try_new(schema.clone(), columns)?)
     }).collect()
+}
+
+/// The one column of Postgres's text EXPLAIN, which a plain EXPLAIN answers in on the Postgres door (`in_postgres_shape`).
+#[cfg_attr(not(feature = "doors"), allow(dead_code))]
+pub fn postgres_columns() -> SchemaRef { Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false)])) }
+
+/// A plain EXPLAIN's answer (DataFusion's two text columns, made readable: `answered`) as Postgres's text EXPLAIN is, the
+/// Postgres door's format entry: one `QUERY PLAN` column, a row a line, the physical plan first, its top operator's line
+/// ending in `(cost=0.00..R rows=R width=W)`, the shape tools read (postgres_fdw's remote estimates read that line). R is
+/// the rows that operator expects (`expected`), 1000 where nothing is known (Postgres's guess for a function's rows), and
+/// the cost is R too: we have no costs. W is the bytes of a row of `columns`, the query's (`width`). Every other row
+/// follows, its first line said as `kind: text` (the logical plan; where a cluster would run it, `with_rows`), as Postgres
+/// says its own lines after its plan. HTTP, Flight and MCP keep DataFusion's shape. Any other shape is returned as it was.
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the Postgres door's: a page has none)
+pub fn in_postgres_shape(batches: Vec<RecordBatch>, columns: &Schema) -> anyhow::Result<Vec<RecordBatch>> {
+    let Some(schema) = batches.first().map(|b| b.schema()) else { return Ok(batches) };
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    if names != ["plan_type", "plan"] || !schema.fields().iter().all(|f| f.data_type() == &DataType::Utf8) {
+        return Ok(batches);
+    }
+    let mut rows: Vec<(&str, &str)> = batches.iter().flat_map(|b| {
+        let (kinds, plans) = (b.column(0).as_string::<i32>(), b.column(1).as_string::<i32>());
+        (0..b.num_rows()).map(move |i| (kinds.value(i), plans.value(i)))
+    }).collect();
+    // (the physical plan first, else the first row: a plain EXPLAIN always has one, but no answer is left without a top line)
+    if let Some(at) = rows.iter().position(|r| r.0 == "physical_plan") {
+        let plan = rows.remove(at);
+        rows.insert(0, plan);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for (i, (kind, text)) in rows.into_iter().enumerate() {
+        let mut each = text.lines().filter(|l| !l.trim().is_empty());
+        let first = each.next().unwrap_or_default();
+        lines.push(match i {
+            0 => {
+                let (op, rows) = rows_apart(first);
+                let rows = rows.unwrap_or(1000);
+                format!("{op}  (cost=0.00..{rows}.00 rows={rows} width={})", width(columns))
+            }
+            _ => format!("{kind}: {first}"),
+        });
+        lines.extend(each.map(str::to_string));
+    }
+    let column = Arc::new(StringArray::from(lines)) as ArrayRef;
+    Ok(vec![RecordBatch::try_new(postgres_columns(), vec![column])?])
+}
+
+/// A plan line's operator and the rows it expects, apart: `expected` wrote them `, expected_rows=n` (or `: expected_rows=n`
+/// where the operator says nothing else), which leaves the line.
+fn rows_apart(line: &str) -> (String, Option<u64>) {
+    const SAID: &str = "expected_rows=";
+    let Some(at) = line.rfind(SAID) else { return (line.to_string(), None) };
+    let digits = line[at + SAID.len()..].bytes().take_while(u8::is_ascii_digit).count();
+    let Ok(rows) = line[at + SAID.len()..][..digits].parse() else { return (line.to_string(), None) };
+    let head = line[..at].trim_end_matches([' ', ',', ':']);
+    (format!("{head}{}", &line[at + SAID.len() + digits..]), Some(rows))
+}
+
+/// The bytes Postgres says a row of `schema` takes (its EXPLAIN's `width`): each fixed-width type's own, and 32 for a value of
+/// any other, Postgres's guess for one of unknown length (`get_typavgwidth`).
+fn width(schema: &Schema) -> usize {
+    schema.fields().iter().map(|f| match f.data_type() {
+        DataType::Boolean => 1,
+        t => t.primitive_width().unwrap_or(32),
+    }).sum()
 }
 
 /// An `EXPLAIN ANALYZE`'s answer with two more rows: `Bucket requests`, the requests the query made of the lake's bucket
@@ -216,6 +282,43 @@ mod tests {
         assert_eq!(out[1].column(1).as_string::<i32>().value(0), "here: not learned yet");
         let json = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false)])), vec![Arc::new(StringArray::from(vec!["[]"]))])?;
         assert_eq!(with_rows(vec![json], &rows)?.len(), 1);
+        Ok(())
+    }
+
+    /// On the Postgres door a plain EXPLAIN answers as Postgres's text does: one `QUERY PLAN` column, a row a line, the
+    /// physical plan's top line ending in the costs postgres_fdw reads (its `sscanf` from the line's last `(`), and the
+    /// other rows after it; an answer of another shape is as it was.
+    #[test]
+    fn a_plain_explain_in_postgres_shape() -> anyhow::Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("plan_type", DataType::Utf8, false), Field::new("plan", DataType::Utf8, false)]));
+        let text = |v: Vec<&str>| Arc::new(StringArray::from(v)) as ArrayRef;
+        let answer = |physical: &str| -> anyhow::Result<Vec<RecordBatch>> {
+            let plans = RecordBatch::try_new(schema.clone(), vec![text(vec!["logical_plan", "physical_plan"]), text(vec!["Projection: t.region\n  TableScan: t", physical])])?;
+            let told = RecordBatch::try_new(schema.clone(), vec![text(vec!["where"]), text(vec!["here: not learned yet"])])?;
+            Ok(vec![plans, told])
+        };
+        let columns = Schema::new(vec![Field::new("region", DataType::Utf8, true), Field::new("n", DataType::Int64, false), Field::new("ok", DataType::Boolean, true)]);
+        let lines = |out: &[RecordBatch]| -> Vec<String> { out.iter().flat_map(|b| b.column(0).as_string::<i32>().iter().map(|l| l.unwrap().to_string()).collect::<Vec<_>>()).collect() };
+        let physical = "ProjectionExec: expr=[region@0 as region], expected_rows=200\n  DataSourceExec: partitions=1, expected_rows=1000\n";
+        let out = in_postgres_shape(answer(physical)?, &columns)?;
+        assert_eq!(out[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["QUERY PLAN"]);
+        assert_eq!(out[0].schema(), postgres_columns(), "the columns Describe says");
+        assert_eq!(lines(&out), [
+            "ProjectionExec: expr=[region@0 as region]  (cost=0.00..200.00 rows=200 width=41)", // (32 a text, 8 a BIGINT, 1 a boolean)
+            "  DataSourceExec: partitions=1, expected_rows=1000",
+            "logical_plan: Projection: t.region",
+            "  TableScan: t",
+            "where: here: not learned yet",
+        ]);
+        // (as postgres_fdw's get_remote_estimate reads it: from the first line's last `(`)
+        let first = &lines(&out)[0];
+        assert_eq!(&first[first.rfind('(').unwrap()..], "(cost=0.00..200.00 rows=200 width=41)");
+        // (an operator that says nothing else, and one nothing is known about: Postgres's guess)
+        assert_eq!(lines(&in_postgres_shape(answer("CoalescePartitionsExec: expected_rows=3\n")?, &columns)?)[0], "CoalescePartitionsExec  (cost=0.00..3.00 rows=3 width=41)");
+        assert_eq!(lines(&in_postgres_shape(answer("CoalescePartitionsExec\n")?, &columns)?)[0], "CoalescePartitionsExec  (cost=0.00..1000.00 rows=1000 width=41)");
+        let json = RecordBatch::try_new(postgres_columns(), vec![text(vec!["[]"])])?;
+        assert_eq!(lines(&in_postgres_shape(vec![json], &columns)?), ["[]"], "another shape: as it was");
+        assert!(in_postgres_shape(vec![], &columns)?.is_empty());
         Ok(())
     }
 
