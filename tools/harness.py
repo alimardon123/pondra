@@ -18987,6 +18987,19 @@ def sso_flow():
         except Exception as e:
             return str(e).strip()
 
+    def handed(user, password):
+        """The token Flight's handshake (pyarrow's Basic one) hands back to sign in with from then on, or the error's text."""
+        import pyarrow.flight as fl
+        client = fl.FlightClient(f"grpc://127.0.0.1:{FLIGHT}")
+        try:
+            _, value = client.authenticate_basic_token(user, password)
+            value = value.decode() if isinstance(value, bytes) else value
+            return value.removeprefix("Bearer ")
+        except Exception as e:
+            return str(e).strip()
+        finally:
+            client.close()
+
     def pkce():
         """(a PKCE verifier, its S256 challenge), as RFC 7636 makes them."""
         verifier = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode()
@@ -19095,6 +19108,11 @@ def sso_flow():
         checks["ana's session (ps_) is the password at Postgres and in Flight's handshake, and reads t; a tampered one is refused at both"] = (
             doors["postgres"] == [(1,)] and doors["flight"] == [(1,)] and "authentication failed" in str(doors["postgres tampered"]).lower()
             and "UNAUTHENTICATED" in str(doors["flight tampered"]))
+        # (a session is handed back as itself, which every call checks again: one made from it would end 12 hours on each
+        # time, and never with its provider's DROP, 12-21 audit M2)
+        ana_handed = handed(ana, session)
+        info["Flight's handshake with ana's session hands back (its first 24)"] = ana_handed[:24]
+        checks["Flight's handshake with ana's session hands that session back as itself, not a new one"] = ana_handed == session
 
         # 6. Refused at the callback, from the browser's side: no cookie, a tampered one, another flow's state.
         no_cookie = get(f"http://127.0.0.1:{P}/sso/callback?code=x&state=y")
@@ -19154,6 +19172,9 @@ def sso_flow():
         info["Flight as cy (the rows, or the refusal)"] = flown if isinstance(flown, str) else [list(r) for r in flown]
         checks["Flight: cy's provider token in the handshake (Basic cy@acme.com:<token>) gives a session that reads t"] = flown == [(1,)]
 
+        cy_handed = handed(cy, cy_session)  # (refused after DROP IDENTITY PROVIDER staff below, at Flight and Postgres)
+        checks["Flight: cy's session (USERS 'any') in the handshake is handed back as itself"] = cy_handed == cy_session
+
         # 12. Two providers: `pondra login` without --provider is refused, naming both; with --provider it signs in.
         home, project = tempfile.mkdtemp(prefix="pondra-home-"), tempfile.mkdtemp(prefix="pondra-project-")
         url = f"http://127.0.0.1:{P}"
@@ -19169,6 +19190,10 @@ def sso_flow():
         after_read, after_who = read_as(cy_session), who_as(cy_session)
         info["cy's session after DROP staff"] = [after_read[0], after_who[0]]
         checks["after DROP IDENTITY PROVIDER staff, cy's session is 401 (reading t and /whoami alike)"] = after_read[0] == 401 and after_who[0] == 401
+        handed_after = {"flight": flight_as(cy, cy_handed), "postgres": pg_as(cy, cy_handed)}
+        info["the session Flight handed cy, after DROP staff"] = handed_after
+        checks["after DROP IDENTITY PROVIDER staff, the session Flight's handshake handed cy is refused at Flight and Postgres"] = (
+            "UNAUTHENTICATED" in str(handed_after["flight"]) and "authentication failed" in str(handed_after["postgres"]).lower())
 
         # 8. A client secret: the provider names a secret that holds it; the stand-in asks for it.
         reply(P, "POST", "/sql", b"CREATE SECRET s (TYPE generic, CLIENT_SECRET 's3cret-flow')", headers=bearer(token))

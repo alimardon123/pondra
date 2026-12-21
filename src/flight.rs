@@ -938,6 +938,31 @@ fn info(w: Worded, schema: &Schema, ticket: Vec<u8>, descriptor: FlightDescripto
     Ok(Response::new(info))
 }
 
+/// The token Flight's handshake hands back to sign in with from then on, for a sign-in with `password` (`Gate` signed `who`
+/// in with it): the password itself where it is a token every call checks again (a node's; a user's `pt_` or a session's
+/// `ps_` that signs in now, `signin::own_token`), or where nothing here locks; else a session for whom it signed in.
+pub(crate) async fn handed_back(app: &App, password: String, who: &crate::auth::Principal) -> Result<String, Status> {
+    let open = app.open().await;
+    // (a password set before #864 in a token's form is its user's, not a token: it gets a session, as any password does,
+    // never itself back, which no later call would sign in with; 11-28 audit M1)
+    let itself = crate::signin::own_token(app, &password).await;
+    Ok(match app.auth.token_role(&password) {
+        // (a user's token or a session is handed back as itself, which every call checks again: a session made from a token
+        // would outlive a DROP TOKEN and the token's own end by the session's hours, 11-06 audit H2; one made from a session,
+        // again and again, would never end, nor end with its identity provider's DROP, 12-21 audit M2)
+        Role::None if !open && itself => match who.role > Role::None {
+            true => password,
+            false => return Err(refused("28P01", "wrong user name or password")),
+        },
+        // (a provider's token's sign-in gets a session naming the provider, ADR-074 §5; anyone else's, their user's)
+        Role::None if !open => match who.role > Role::None {
+            true => crate::signin::session_for(&app.lake, who).await.map_err(Worded::of(&who.scope).err())?.0,
+            false => return Err(refused("28P01", "wrong user name or password")),
+        },
+        _ => password,
+    })
+}
+
 /// The Flight SQL service.
 struct Sql(App);
 
@@ -950,24 +975,7 @@ impl FlightSqlService for Sql {
         // `pt_` token included, or anything on a node nothing locks; a session when a user signed in)
         let credential = crate::auth::Credential::of_header(req.metadata().get("authorization").and_then(|v| v.to_str().ok()));
         let crate::auth::Credential::Password { password, .. } = credential else { return Err(refused("28P01", "wrong user name or password")) };
-        let open = self.0.open().await;
-        // (a password set before #864 in a token's form is its user's, not a token: it gets a session, as any password does,
-        // never itself back, which no later call would sign in with; 11-28 audit M1)
-        let a_token = crate::signin::user_token(&self.0, &password).await;
-        let token = match self.0.auth.token_role(&password) {
-            // (a user's token is handed back as itself, which every call checks again: a session made from it
-            // would outlive a DROP TOKEN and the token's own end by the session's hours, 11-06 audit H2)
-            Role::None if !open && a_token => match caller(&req) {
-                who if who.role > Role::None => password,
-                _ => return Err(refused("28P01", "wrong user name or password")),
-            },
-            Role::None if !open => match caller(&req) {
-                // (a provider's token's sign-in gets a session naming the provider, ADR-074 §5; anyone else's, their user's)
-                who if who.role > Role::None => crate::signin::session_for(&self.0.lake, &who).await.map_err(Worded::of(&who.scope).err())?.0,
-                _ => return Err(refused("28P01", "wrong user name or password")),
-            },
-            _ => password,
-        };
+        let token = handed_back(&self.0, password, &caller(&req)).await?;
         let mut res: Response<Out<HandshakeResponse>> = Response::new(Box::pin(futures::stream::iter([Ok(HandshakeResponse { protocol_version: 0, payload: token.clone().into_bytes().into() })])));
         if let Ok(v) = format!("Bearer {token}").parse() {
             res.metadata_mut().insert("authorization", v);
