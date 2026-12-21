@@ -2628,11 +2628,11 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     let metas = futures::future::join_all(names.iter().map(|n| crate::ext::meta(lake, n, scope))).await; // (listed at once)
     let (past, feed) = (crate::past_names::names(&text), crate::change_feed::names(&text));
     // (Iceberg v3's row lineage named: a v3 read's columns for it. `_row_id` alone names it only where no own table is read
-    // beside it, nor its past or its change feed: there it is theirs, as it was before an Iceberg read had one;
+    // beside it, nor its past, its change feed or a temporary table: there it is theirs, as it was before an Iceberg read had one;
     // `_last_updated_sequence_number` names it. Where it isn't there, the refusal says why: `read_iceberg::lineage_said`)
     let lineage = ext_read && match crate::mentioned::lineage(&text) {
         (_, true) => true,
-        (row, false) => row && read.is_empty() && past.is_empty() && feed.is_empty(),
+        (row, false) => row && read.is_empty() && past.is_empty() && feed.is_empty() && !crate::temp::mentioned(&text),
     };
     for (name, meta) in names.into_iter().zip(metas) {
         let meta = match meta {

@@ -766,16 +766,18 @@ pub(crate) fn snapshot(meta: &Value, options: &BTreeMap<String, String>) -> Resu
 }
 
 /// A plan error for a column of Iceberg's row lineage (`text::LINEAGE`) that isn't there, in a statement that reads an Iceberg
-/// table, said with why (42703): only a v3 table has its rows' lineage, and `_row_id` alone, beside a Pondra table, its past
-/// or its change feed, is theirs (`query::session_reading`); naming `_last_updated_sequence_number` too reads the Iceberg
-/// table's. Any other error is left alone (None): `engine::Rewords`.
+/// table, said with why (42703): only a v3 table has its rows' lineage, and `_row_id` alone, beside a Pondra table, its past,
+/// its change feed or a temporary table, is theirs (`query::session_reading`); naming `_last_updated_sequence_number` too
+/// reads the Iceberg table's (said only where `_row_id` is the one missing). Any other error is left alone (None):
+/// `engine::Rewords`.
 pub fn lineage_said(err: &datafusion::error::DataFusionError, sql: &str) -> Option<anyhow::Error> {
     use datafusion::common::SchemaError;
     let datafusion::error::DataFusionError::SchemaError(e, _) = err.find_root() else { return None };
     let SchemaError::FieldNotFound { field, .. } = e.as_ref() else { return None };
     let name = crate::text::LINEAGE.iter().find(|n| **n == field.name)?;
     let iceberg = crate::ext_names::names(sql).iter().any(|n| crate::ext_names::spec(n).is_some_and(|s| s.format == "iceberg"));
-    iceberg.then(|| crate::codes::coded("42703", format!("column {name} does not exist here: an Iceberg table's row lineage (_row_id, _last_updated_sequence_number) is a format v3 table's, and a v2 table has none; beside a Pondra table, its past or its change feed, _row_id alone is theirs, so name _last_updated_sequence_number too to read the Iceberg table's")))
+    let beside = if *name == crate::text::ROW_ID { "; beside a Pondra table, its past, its change feed or a temporary table, _row_id alone is theirs, so name _last_updated_sequence_number too to read the Iceberg table's" } else { "" };
+    iceberg.then(|| crate::codes::coded("42703", format!("column {name} does not exist here: an Iceberg table's row lineage (_row_id, _last_updated_sequence_number) is a format v3 table's, and a v2 table has none{beside}")))
 }
 
 /// A schema's top-level columns: (name, field id, type).

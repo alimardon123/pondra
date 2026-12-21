@@ -16355,6 +16355,8 @@ mod tests {
             let said = crate::codes::said(&e);
             assert!(said.contains("column _row_id does not exist here") && said.contains("a v2 table has none"), "said why (L6's Low 3): {e:#}");
             assert_eq!(crate::codes::of(&e), "42703", "{e:#}");
+            let e = run(at("v2/simple-append-parquet-data", "_last_updated_sequence_number")).await.expect_err("nor its other name");
+            assert!(crate::codes::said(&e).contains("a v2 table has none") && !crate::codes::said(&e).contains("name _last_updated_sequence_number too"), "the hint is `_row_id`'s only (L6's Low on #1956): {e:#}");
             // An own table read beside it keeps `_row_id` its own, as before an Iceberg read had one (L6 on the lineage seams);
             // the lineage's other name gives the read its lineage there too.
             crate::ext::scope(true, async {
@@ -16373,6 +16375,11 @@ mod tests {
                 assert_eq!(run_sql(app, node, &format!("SELECT id, _row_id, _last_updated_sequence_number {lone}")).await.unwrap(), "1 0 1\n7 9 3", "named with its other name");
                 let fed = format!("SELECT count(*) FROM changes(own_k) c JOIN iceberg_scan('{root}/v3/row-lineage-parquet-data', allow_moved_paths => true) i ON c.k = i.id WHERE _row_id >= 0");
                 assert_eq!(run_sql(app, node, &fed).await.unwrap(), "2", "a change feed beside it keeps `_row_id` its own, unqualified");
+                // (a temporary table beside it, as a change feed: its own `_row_id`, L6's Medium on #1956)
+                in_session(app, "lw", "CREATE TEMP TABLE tmp_k (k BIGINT)").await.unwrap();
+                in_session(app, "lw", "INSERT INTO tmp_k VALUES (1), (7)").await.unwrap();
+                let temp = format!("SELECT count(*) FROM tmp_k t JOIN iceberg_scan('{root}/v3/row-lineage-parquet-data', allow_moved_paths => true) i ON t.k = i.id WHERE _row_id >= 0");
+                assert_eq!(in_session_rows(app, "lw", &temp).await.unwrap(), "2", "a temporary table beside it keeps `_row_id` its own, unqualified");
             })
             .await;
             marks.abort();
