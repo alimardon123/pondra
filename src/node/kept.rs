@@ -84,7 +84,7 @@ async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, m
                 set(State::Closed); // (its term went with the stop that unwound: `Held`)
                 return Ended::Closed;
             }
-            (Ok(_), Ending::Failing(why)) => return failed_until_closed(&set, why, &mut told.events, first.take(), options.host.as_ref().is_some_and(|h| h.ends())).await,
+            (Ok(_), Ending::Failing(why)) => return failed_until_closed(&set, why, &mut told.events, first.take(), program_host(&options).is_some()).await,
             (Ok(r), Ending::No) => r.0,
             (Err(p), _) => {
                 let why = crate::spawns::said(&*p);
@@ -103,6 +103,9 @@ async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, m
         }
     }
 }
+
+/// The program's host, if `options` are its (`Host::ends`): a failure ends the program, where a library's host stays.
+fn program_host(options: &Options) -> Option<Host> { options.host.as_ref().filter(|h| h.ends()).cloned() }
 
 /// What a stop that unwound out of `supervising` was ending when a restart unwound it (`Restarting`): a close
 /// (`closing`), a failure (its state says so, set before the failure's stop), or nothing, and the restart is one in place.
@@ -127,7 +130,7 @@ impl Ending {
 
 async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Slot, told: &mut super::Told, first: &mut Option<std::sync::mpsc::Sender<Result<(), String>>>, closing: &mut bool) -> Ended {
     let super::Told { events, moves } = told; // (its nodes': their failures, restarts and the close; their lakes' moves)
-    let program = options.host.as_ref().filter(|h| h.ends()).cloned(); // (the program's host: a failure ends the program)
+    let program = program_host(&options); // (the program's host: a failure ends the program)
     // (a final stop lets its host's ports go first, `let_go`, before its slow steps: a connection is refused once the running
     // node's accept loops end at its door's close, instead of waiting in the backlog of a node that won't start again; a
     // restart and a move keep them for the next start)
