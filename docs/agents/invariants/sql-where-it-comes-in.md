@@ -142,7 +142,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    opens a string (BigQuery). So such a value is refused (0A000) wherever a value is written into a text
    (`routines::into_text`: `bind_as`, `written_in`, the Postgres door's `pg::bound` too; bound typed in the plan it is safe), and no caller reads the refusal as a bind that failed (`routines::refused`). Pondra's printed text
    is planned in the generic dialect whatever the session's for a write's queries, an INSERT's rows and VACUUM's probe
-   (`query::for_printed`), and a row write the session's own dialect reads as another statement than Pondra's reader is
+   (`query::for_printed`), and a row write the session's dialect (its own, or the node's) reads as another statement than Pondra's reader is
    refused (0A000, `set::written_as_read`: MySQL's `"a"`, its `'a\\b'`), so a write's condition picks the rows a query's
    does; rollups print nothing for such a session, and `row_filter` and `once.rs` plan in their own dialect. Other
    planners of a text Pondra writes plan it in the session's dialect still (`Host::ask`, `measure_query`, `connect`,

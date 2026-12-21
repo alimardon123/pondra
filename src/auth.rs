@@ -85,7 +85,7 @@ impl Principal {
     /// work and the program's (door "node") are "pondra", as `current_user` says it, so a task's rows don't read as a person
     /// named admin.
     pub fn author(&self) -> crate::log::By {
-        let user = if self.door == "node" || self.name.is_empty() { "pondra".to_string() } else { self.name.clone() };
+        let user = user_named(&self.name, self.door);
         crate::log::By { user, door: self.door.to_string(), statement: crate::history::statement_id() }
     }
 
@@ -163,6 +163,11 @@ pub fn as_node<F: std::future::Future>(f: F) -> impl std::future::Future<Output 
 
 /// Is this the node's own work (`as_node`)?
 pub fn node_work() -> bool { crate::spawns::node_work() }
+
+/// Who `name`, come in by `door`, is as `current_user` says it and a write's author is stamped (`Principal::author`,
+/// `Scope::user`): the name, or `pondra` for the node's own work and the program's (door "node") and for no one, so a
+/// task's rows and its `current_user` don't read as a person named admin.
+pub fn user_named(name: &str, door: &str) -> String { if door == "node" || name.is_empty() { "pondra".into() } else { name.into() } }
 
 /// The principal of the request being served (None: no door set one: this process's own work).
 pub fn current() -> Option<Principal> { WHO.try_with(|p| p.clone()).ok() }

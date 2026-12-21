@@ -723,28 +723,33 @@ fn node_dialect() -> Option<String> {
 /// (DuckDB's `STRUCT(a INT)`, …). A dialect that names a language (`spark`) is the language's, read as the statement
 /// arrives (`language`), and none here.
 pub fn dialect() -> Option<Box<dyn datafusion::sql::sqlparser::dialect::Dialect>> {
-    let session = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned()));
-    let d = session.or_else(node_dialect).filter(|d| crate::languages::get().named(d).is_none())?;
-    datafusion::sql::sqlparser::dialect::dialect_from_str(d)
+    datafusion::sql::sqlparser::dialect::dialect_from_str(dialect_name()?)
 }
 
-/// A row write sent in a session that set its own SQL dialect (`SET datafusion.sql_parser.dialect`), refused (0A000) where
-/// that dialect reads its text as another statement than Pondra's reader does: MySQL's `"bob"` a string where Pondra's is a
-/// column, its `'a\\b'` the value `a\b` where Pondra's is `a\\b`. The session's queries plan in its dialect and a write's
+/// The name of `dialect`'s: the session's setting, else the node's, unless it names a language.
+fn dialect_name() -> Option<String> {
+    let session = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned()));
+    session.or_else(node_dialect).filter(|d| crate::languages::get().named(d).is_none())
+}
+
+/// A row write sent in a session whose queries plan in another SQL dialect (its `SET datafusion.sql_parser.dialect`, or the
+/// node's `PONDRA_SQL_OPTIONS`: `dialect`), refused (0A000) where that dialect reads its text as another statement than
+/// Pondra's reader does: MySQL's `"bob"` a string where Pondra's is a column, its `'a\\b'` the value `a\b` where Pondra's
+/// is `a\\b`. The session's queries plan in its dialect and a write's
 /// rows are picked by Pondra's reading (`write::parse`, `query::for_printed`), so the one condition would pick other rows
 /// in a write than in a query (12-21 audit M1). Asked once, of the text a door sent (`statement::run`): the texts Pondra
-/// writes and runs are its own SQL, and the node's dialect (`PONDRA_SQL_OPTIONS`) is not the session's.
+/// writes and runs are its own SQL (`statement::run_rows`), and none of them is asked.
 pub fn written_as_read(sql: &str) -> Result<()> {
     use datafusion::sql::sqlparser::dialect::dialect_from_str;
-    let Some(name) = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned())) else { return Ok(()) };
-    let Some(theirs) = dialect_from_str(&name).filter(|_| !name.eq_ignore_ascii_case("generic") && crate::languages::get().named(&name).is_none()) else { return Ok(()) };
+    let Some(name) = dialect_name().filter(|n| !n.eq_ignore_ascii_case("generic")) else { return Ok(()) };
+    let Some(theirs) = dialect_from_str(&name) else { return Ok(()) };
     let Ok(ours) = crate::parsed::read(sql) else { return Ok(()) }; // (Pondra's reader refuses it: the write path reads it in the session's dialect)
     let rows = |s: &Statement| matches!(s, Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_));
     if !ours.iter().any(rows) {
         return Ok(());
     }
     match Parser::parse_sql(theirs.as_ref(), sql).map(crate::parsed::signed_all) {
-        Ok(read) if read != ours => Err(crate::codes::coded("0A000", format!("this write reads otherwise in the session's SQL dialect ({name}) than Pondra reads a write, so it could change other rows than the same condition picks in a query: write each string in single quotes without backslash escapes, each name in backticks or bare, or RESET datafusion.sql_parser.dialect"))),
+        Ok(read) if read != ours => Err(crate::codes::coded("0A000", format!("this write reads otherwise in the session's SQL dialect ({name}) than Pondra reads a write, so it could change other rows than the same condition picks in a query: write each string in single quotes without backslash escapes, each name in backticks or bare, or SET datafusion.sql_parser.dialect = 'generic'"))),
         _ => Ok(()),
     }
 }
