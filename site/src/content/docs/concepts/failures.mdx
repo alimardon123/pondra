@@ -65,7 +65,7 @@ same answers once the fault was gone.
 - **Postgres** (psycopg, a connection string naming every node): it reconnects to a live node at
   once, but a statement running on the node that died, or sent in the seconds while the next leader
   takes over, fails (SQLSTATE `58030` or `57P03`), as on any database. Run it again: an `INSERT` that
-  failed may have been applied if its answer was lost (it then fails with `08007`), so give such writes a key,
+  failed may have been applied if its answer was lost (it then fails with `40003`), so give such writes a key,
   or send them through a client that adds a job, whose resend is applied once (`08006`). Three writers had 20,782 INSERTs acknowledged, each there once, and 3,267 refused while a leader was being replaced, in quick retries.
 - **Kafka** (an idempotent producer given every node): every record delivered once, in order,
   through a leader and a follower killed. A producer that gives up on a batch (its

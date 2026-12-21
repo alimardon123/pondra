@@ -378,15 +378,16 @@ impl Refusal {
     /// is the producer's (`lands_once`). Sent again under its own producer and sequence, or a job its client named, it lands
     /// once (the sequencer's duplicate): 08006 (connection_failure), as a node that went mid-request is, which the clients
     /// send again. A producer with no name asked for at least once: 08006 too, and it may land twice. A job or transaction
-    /// made here, for a statement, transaction or COPY its client sent with none: the resend is another, so it is 08007
-    /// (transaction_resolution_unknown), which no client sends again, in words that promise nothing (audit 12-21 H1). Its
-    /// own words come first; the code's follow.
+    /// made here, for a statement, transaction or COPY its client sent with none: the resend is another, so it is 40003
+    /// (statement_completion_unknown, as CockroachDB answers an ambiguous result), in words that promise nothing (audit
+    /// 12-21 H1). Not 08007: Npgsql's `IsTransient` takes it as one to send again, and so EF Core's retries do (L3's review of
+    /// #1944); neither it nor our clients send 40003 again. Its own words come first; the code's follow.
     pub fn told(self, producer: &str) -> anyhow::Error {
         let words = match (self.lost, lands_once(producer)) {
             (false, _) => return self.into(),
             (true, Some(true)) => ("08006", "it may still commit: sent again, it lands once"),
             (true, None) => ("08006", "it may still commit: sent again, it may land twice, as a producer with no name asks (at least once)"),
-            (true, Some(false)) => ("08007", "it may have committed: look before sending it again. A write sent with a job of its own (`?job=`, the clients' `job=`) lands once however often it is sent"),
+            (true, Some(false)) => ("40003", "it may have committed: look before sending it again. A write sent with a job of its own (`?job=`, the clients' `job=`) lands once however often it is sent"),
         };
         crate::codes::coded(words.0, words.1).context(self)
     }
@@ -1109,11 +1110,14 @@ pub fn own_mark(producer: &str, now: u64) -> Vec<(String, Vec<u8>)> {
 /// A job id for a write that names none: `auto-` and 32 hex digits, kept for the retry window (`store::kept_ms`).
 pub fn auto_job() -> String { format!("auto-{}", uuid::Uuid::new_v4().simple()) }
 
-/// Whether `job` is one `auto_job` made. The clients' own `auto-` ids have more after the prefix than 32 hex digits
-/// (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a client that names its job as this does is answered as one made
-/// here, which only means it isn't told a resend is safe (`lands_once`).
+/// Whether `job` is one `auto_job` made, or one made from it (a files INSERT tried again as `{job}-again`, write.rs). The
+/// clients' own `auto-` ids don't start with 32 hex digits (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a
+/// client that names its job as this does is answered as one made here, which only means it isn't told a resend is safe
+/// (`lands_once`).
 fn made_here(job: &str) -> bool {
-    job.strip_prefix("auto-").is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    let Some(rest) = job.strip_prefix("auto-") else { return false };
+    let (hex, after) = rest.split_at(rest.len().min(32));
+    hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && (after.is_empty() || after.starts_with('-'))
 }
 
 /// Where the old marks' pass is (`OLD_MARKS`): `Cursor` at the last `p/` key it swept ("p/" before the
@@ -1879,8 +1883,8 @@ mod tests {
 
     /// An answer lost on the way (the flush went, nothing came back) is 08006, which the clients send again, as when the node
     /// went mid-request, where the resend lands once: a job its client named, a door's or Kafka's producer and sequence. Where
-    /// the resend would be another write (a statement's job made here, a transaction's own id, a COPY's) it is 08007, which no
-    /// client sends again, with no promise (audit 12-21 H1); a producer with no name asked for at least once, and is told so.
+    /// the resend would be another write (a statement's job made here, a transaction's own id, a COPY's) it is 40003, which our
+    /// clients don't send again, with no promise (audit 12-21 H1); a producer with no name asked for at least once, and is told so.
     /// Still `unanswered` either way, so its locks wait for their lease. A refusal keeps its own.
     #[test]
     fn a_lost_answer_is_sent_again_only_where_it_lands_once() {
@@ -1894,9 +1898,10 @@ mod tests {
             ("kafka:7:t", "08006", once),
             ("orders-feed", "08006", once), // (`/append`'s and Flight's DoPut producers, named by their clients)
             ("", "08006", twice),
-            (&*format!("sql:{}", auto_job()), "08007", unknown),
-            ("txn:fl-0a1b2c:t", "08007", unknown),
-            ("copy:0f6c4c1e-2f5d-4b0a-9c55-0d3c2e8b1a77", "08007", unknown),
+            (&*format!("sql:{}", auto_job()), "40003", unknown),
+            (&*format!("sql:{}-again", auto_job()), "40003", unknown), // (a files INSERT tried again, write.rs)
+            ("txn:fl-0a1b2c:t", "40003", unknown),
+            ("copy:0f6c4c1e-2f5d-4b0a-9c55-0d3c2e8b1a77", "40003", unknown),
         ] {
             let e = lost(producer);
             assert_eq!((crate::codes::of(&e), unanswered(&e)), (code, true), "{producer}: {e:#}");
