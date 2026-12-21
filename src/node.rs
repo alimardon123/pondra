@@ -16419,14 +16419,34 @@ mod tests {
 
     /// A field of a NULL struct reads NULL, in a foreign Parquet file and an Iceberg table alike, however it is read: the
     /// struct's NULLs are pushed into its fields (`struct_nulls`). The reference table's `location` is a NULL-able struct
-    /// of REQUIRED lat and lon, NULL in ids 2 and 4.
+    /// of REQUIRED lat and lon, NULL in ids 2 and 4. Read too as a table that has since made lat and lon optional, as
+    /// Iceberg lets it: its type no longer says a value can hide there, so its scan pushes them (`scan::ById`).
     #[tokio::test]
     async fn a_field_of_a_null_struct_is_null() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/iceberg-verification/reference-tables/v2/nested-types-parquet-data");
-            let sources = [format!("read_parquet('{dir}/data/a.parquet')"), format!("iceberg_scan('{dir}', allow_moved_paths => true)")];
+            let loose = std::env::temp_dir().join(format!("pondra-loosened-{}", uuid::Uuid::new_v4().simple()));
+            for sub in ["data", "metadata"] {
+                std::fs::create_dir_all(loose.join(sub)).unwrap();
+                for f in std::fs::read_dir(format!("{dir}/{sub}")).unwrap() {
+                    let f = f.unwrap();
+                    std::fs::copy(f.path(), loose.join(sub).join(f.file_name())).unwrap();
+                }
+            }
+            let at = loose.join("metadata/v2.metadata.json");
+            let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+            let current = meta["current-schema-id"].clone();
+            let schema = meta["schemas"].as_array_mut().unwrap().iter_mut().find(|s| s["schema-id"] == current).unwrap();
+            let location = schema["fields"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "location").unwrap();
+            location["type"]["fields"].as_array_mut().unwrap().iter_mut().for_each(|f| f["required"] = false.into());
+            std::fs::write(&at, serde_json::to_vec(&meta).unwrap()).unwrap();
+            let sources = [
+                format!("read_parquet('{dir}/data/a.parquet')"),
+                format!("iceberg_scan('{dir}', allow_moved_paths => true)"),
+                format!("iceberg_scan('{}', allow_moved_paths => true)", loose.display()),
+            ];
             let (app, node) = (&app, &node);
             crate::ext::scope(true, async move {
                 for from in &sources {
@@ -16445,6 +16465,7 @@ mod tests {
             .await;
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
+            let _ = std::fs::remove_dir_all(&loose);
         })
         .await
     }

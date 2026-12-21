@@ -5,7 +5,7 @@
 //! on a NULL in a required field. Foreign Parquet and Iceberg files have such structs; Pondra's own tables make every
 //! field NULL-able, and so do the structs Pondra builds (CASE, LEFT JOIN, named_struct), which carry NULL children.
 //!
-//! `nulls_pushed` pushes each struct's NULLs into its fields, at every depth, and keeps the type as it was. The
+//! `pondra_base::nulls::pushed` pushes each struct's NULLs into its fields, at every depth, and keeps the type as it was. The
 //! analyzer rule `StructNulls` calls it where a value can hide there: under a `get_field` that reads a field of a
 //! struct which can be NULL and has a field that can't, under a cast to a struct of such a value, and under an Unnest
 //! of such a column, whose input it opens (each field nullable) so the NULLs fit. `get_field` itself stays
@@ -13,15 +13,16 @@
 //! the call is added, the scan reads every leaf of that struct, and each batch makes one pass over the struct's NULLs
 //! per field. A second run finds nothing to change.
 //!
-//! Not covered: a list of such structs CAST as a whole (the cast arm reads struct casts only); a file whose field is
-//! required where the table's is optional (the scan's own cast); Arrow handed in with values under NULL structs in
-//! NULL-able fields; expressions planned outside a plan (`zeros_in::alone`'s callers); a flattened `get_field(m, 'k',
+//! A file whose field is required where the table's is optional is the Iceberg scan's to clear (`scan::ById`): the
+//! table's type no longer says a value can hide there.
+//!
+//! Not covered: a list of such structs CAST as a whole (the cast arm reads struct casts only); another table whose
+//! declared type makes a file's required field optional; Arrow handed in with values under NULL structs in NULL-able
+//! fields; expressions planned outside a plan (`zeros_in::alone`'s callers); a flattened `get_field(m, 'k',
 //! 'f')` through a map (SQL's nested form is covered: the map lookup becomes the base); a required RunEndEncoded or
 //! Union field (`under` leaves it as it is).
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StructArray};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion::arrow::buffer::NullBuffer;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, Result, ScalarValue};
@@ -233,39 +234,9 @@ impl AnalyzerRule for StructNulls {
     }
 }
 
-/// `a` with each struct's NULLs pushed into its fields, at every depth: wherever a struct is NULL, each of its fields is
-/// NULL too. Its type is exactly `a`'s: a required field may hold NULLs where its struct is NULL, so nothing above sees a
-/// new type or nullability.
-pub(crate) fn nulls_pushed(a: &ArrayRef) -> Result<ArrayRef> {
-    match a.data_type() {
-        DataType::Struct(_) => {
-            let s = a.as_struct();
-            let nulls = s.nulls().filter(|n| n.null_count() > 0);
-            let columns = s.columns().iter().map(|c| {
-                let c = match nulls { Some(n) => under(c, n)?, None => c.clone() };
-                nulls_pushed(&c) // (a struct field passes its NULLs, now its struct's too, to its own fields)
-            }).collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(StructArray::try_new(s.fields().clone(), columns, s.nulls().cloned())?))
-        }
-        DataType::Dictionary(_, v) if matches!(v.as_ref(), DataType::Struct(_)) => {
-            let d = a.as_any_dictionary();
-            Ok(d.with_values(nulls_pushed(d.values())?)) // (the keys' NULLs are get_field's own)
-        }
-        _ => Ok(a.clone()),
-    }
-}
-
-/// `c` NULL wherever `n` (its struct's NULLs) is; as it is when it already is, or has no NULLs of its own to hold them.
-fn under(c: &ArrayRef, n: &NullBuffer) -> Result<ArrayRef> {
-    if matches!(c.data_type(), DataType::Null | DataType::RunEndEncoded(..) | DataType::Union(..)) || c.nulls().is_some_and(|m| m.contains(n)) {
-        return Ok(c.clone());
-    }
-    Ok(datafusion::arrow::compute::nullif(c.as_ref(), &BooleanArray::new(!n.inner(), None))?)
-}
-
 static NULLS_PUSHED: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(NullsPushed(Signature::any(1, Volatility::Immutable)))));
 
-/// `pondra_nulls_pushed(s)`: `nulls_pushed` of a struct, for `StructNulls`; no session knows it by name.
+/// `pondra_nulls_pushed(s)`: `pondra_base::nulls::pushed` of a struct, for `StructNulls`; no session knows it by name.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NullsPushed(Signature);
 
@@ -276,9 +247,9 @@ impl ScalarUDFImpl for NullsPushed {
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { Ok(args.arg_fields[0].clone()) } // (its argument's field exactly)
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         Ok(match &args.args[0] {
-            ColumnarValue::Array(a) => ColumnarValue::Array(nulls_pushed(a)?),
+            ColumnarValue::Array(a) => ColumnarValue::Array(pondra_base::nulls::pushed(a)?),
             ColumnarValue::Scalar(v) => {
-                let a = nulls_pushed(&v.to_array_of_size(1)?)?;
+                let a = pondra_base::nulls::pushed(&v.to_array_of_size(1)?)?;
                 ColumnarValue::Scalar(ScalarValue::try_from_array(&a, 0)?)
             }
         })
@@ -288,8 +259,9 @@ impl ScalarUDFImpl for NullsPushed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{DictionaryArray, Float64Array, Int32Array, Int64Array, RecordBatch};
-    use datafusion::arrow::datatypes::{Field, Fields, Float64Type, Int32Type, Schema};
+    use datafusion::arrow::array::{Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StructArray};
+    use datafusion::arrow::buffer::NullBuffer;
+    use datafusion::arrow::datatypes::{Field, Fields, Schema};
     use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::functions::expr_fn::get_field;
@@ -351,35 +323,8 @@ mod tests {
     }
 
     #[test]
-    fn nulls_pushed_pushes_the_structs_nulls_into_its_fields() {
+    fn the_call_pushes_a_scalars_nulls_too() { // (an array's: `pondra_base::nulls`' tests)
         let s = structs();
-        let lat = |a: &ArrayRef| a.as_struct().column(0).as_primitive::<Float64Type>().iter().collect::<Vec<_>>();
-        let p = nulls_pushed(&s).unwrap();
-        assert_eq!(p.data_type(), s.data_type(), "its type as it was: the fields stay required");
-        assert_eq!(p.as_struct().nulls(), s.as_struct().nulls(), "its own NULLs as they were");
-        assert_eq!(lat(&p), vec![Some(40.7128), None, Some(51.5074), None]);
-        assert_eq!(lat(&nulls_pushed(&s.slice(1, 2)).unwrap()), vec![None, Some(51.5074)], "a slice");
-
-        let flat = Arc::new(StructArray::try_new(s.as_struct().fields().clone(), s.as_struct().columns().to_vec(), None).unwrap()) as ArrayRef;
-        assert_eq!(lat(&nulls_pushed(&flat).unwrap()), vec![Some(40.7128), Some(99.0), Some(51.5074), Some(0.0)], "no NULLs: as they were");
-
-        let x = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0])) as ArrayRef;
-        let cf = Fields::from(vec![Field::new("x", DataType::Float64, false)]);
-        let c = Arc::new(StructArray::try_new(cf.clone(), vec![x], None).unwrap()) as ArrayRef;
-        let outer = Arc::new(StructArray::try_new(Fields::from(vec![Field::new("c", DataType::Struct(cf), false)]), vec![c], Some(NullBuffer::from(vec![true, false, true, false]))).unwrap()) as ArrayRef;
-        let p = nulls_pushed(&outer).unwrap();
-        let c = p.as_struct().column(0);
-        assert_eq!((c.is_null(0), c.is_null(1), c.is_null(2), c.is_null(3)), (false, true, false, true), "c NULL where s is");
-        let x = c.as_struct().column(0).as_primitive::<Float64Type>().iter().collect::<Vec<_>>();
-        assert_eq!(x, vec![Some(1.0), None, Some(3.0), None], "x NULL where s is");
-
-        let values = StructArray::try_new(Fields::from(vec![Field::new("lat", DataType::Float64, false)]), vec![Arc::new(Float64Array::from(vec![1.0, 2.0])) as ArrayRef], Some(NullBuffer::from(vec![true, false]))).unwrap();
-        let dict = Arc::new(DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0, 1, 1]), Arc::new(values)).unwrap()) as ArrayRef;
-        let p = nulls_pushed(&dict).unwrap();
-        assert_eq!(p.data_type(), dict.data_type());
-        let lat = p.as_dictionary::<Int32Type>().values().as_struct().column(0).as_primitive::<Float64Type>().iter().collect::<Vec<_>>();
-        assert_eq!(lat, vec![Some(1.0), None], "a dictionary's values pushed; its keys as they were");
-
         let v = ScalarValue::try_from_array(&s, 1).unwrap(); // (a NULL struct)
         let field = Arc::new(Field::new("s", s.data_type().clone(), true));
         let args = ScalarFunctionArgs { args: vec![ColumnarValue::Scalar(v)], arg_fields: vec![field.clone()], number_rows: 1, return_field: field, config_options: Arc::new(ConfigOptions::default()) };
