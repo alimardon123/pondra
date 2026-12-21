@@ -1,22 +1,23 @@
-//! A field of a NULL struct reads NULL. Arrow lets a struct's child hold any value where the struct is NULL, and arrow-rs's
-//! Parquet reader leaves a REQUIRED child under a nullable struct with arbitrary values there (a nullable child is clean:
-//! its NULLs come from the definition levels). DataFusion's `get_field` and its struct `unnest` read the child as it is,
-//! so `s['lat']` and `s.lat` gave 40.7128 where `s` was NULL, and an Unnest's batch failed on a NULL in a required field.
-//! Foreign Parquet and Iceberg files have such structs; Pondra's own tables make every field NULL-able, and so do the
-//! structs Pondra builds (CASE, LEFT JOIN, named_struct), which carry NULL children.
+//! A field of a NULL struct reads NULL. Arrow lets a struct's child hold any value where the struct is NULL, and
+//! arrow-rs's Parquet reader leaves a REQUIRED child under a nullable struct with arbitrary values there (a nullable
+//! child is clean: its NULLs come from the definition levels). DataFusion's `get_field` and its struct `unnest` read
+//! the child as it is, so `s['lat']` and `s.lat` gave 51.5074 or 0.0 where `s` was NULL, and an Unnest's batch failed
+//! on a NULL in a required field. Foreign Parquet and Iceberg files have such structs; Pondra's own tables make every
+//! field NULL-able, and so do the structs Pondra builds (CASE, LEFT JOIN, named_struct), which carry NULL children.
 //!
-//! `nulls_pushed` pushes each struct's NULLs into its fields, at every depth, and keeps the type as it was. The analyzer
-//! rule `StructNulls` calls it where a value can hide there: under a `get_field` that reads a field of a struct which can
-//! be NULL and has a field that can't, under a cast to a struct of such a value, and under an Unnest of such a column,
-//! whose input it opens (each field nullable) so the NULLs fit. `get_field` itself stays DataFusion's, so the Parquet
-//! leaf pruning and the scan's rewrites still see it. Cost: where the call is added, the scan reads every leaf of that
-//! struct, and each batch makes one pass over the struct's NULLs per field. A second run finds nothing to change.
+//! `nulls_pushed` pushes each struct's NULLs into its fields, at every depth, and keeps the type as it was. The
+//! analyzer rule `StructNulls` calls it where a value can hide there: under a `get_field` that reads a field of a
+//! struct which can be NULL and has a field that can't, under a cast to a struct of such a value, and under an Unnest
+//! of such a column, whose input it opens (each field nullable) so the NULLs fit. `get_field` itself stays
+//! DataFusion's, so a struct the rule leaves alone keeps its Parquet leaf pruning and the scan's rewrites. Cost: where
+//! the call is added, the scan reads every leaf of that struct, and each batch makes one pass over the struct's NULLs
+//! per field. A second run finds nothing to change.
 //!
-//! Not covered: a struct CAST as a whole where it isn't read by a `get_field` or an Unnest (the cast arm reads struct
-//! casts only); a file whose field is required where the table's is optional (the scan's own cast); Arrow handed in
-//! with values under NULL structs in NULL-able fields; expressions planned outside a plan (`zeros_in::alone`'s callers);
-//! a flattened `get_field(m, 'k', 'f')` through a map (SQL's nested form is covered: the map lookup becomes the base); a
-//! required RunEndEncoded or Union field (`under` leaves it as it is).
+//! Not covered: a list of such structs CAST as a whole (the cast arm reads struct casts only); a file whose field is
+//! required where the table's is optional (the scan's own cast); Arrow handed in with values under NULL structs in
+//! NULL-able fields; expressions planned outside a plan (`zeros_in::alone`'s callers); a flattened `get_field(m, 'k',
+//! 'f')` through a map (SQL's nested form is covered: the map lookup becomes the base); a required RunEndEncoded or
+//! Union field (`under` leaves it as it is).
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StructArray};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
