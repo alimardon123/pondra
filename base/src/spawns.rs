@@ -352,6 +352,11 @@ pub async fn caught<T>(f: impl Future<Output = T>) -> Result<T, String> {
     }
 }
 
+/// `f`, a panic in it an error of its own ([`caught`]), so whoever waits for it hears why it ended.
+pub async fn erring<T>(f: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    caught(f).await.unwrap_or_else(|p| Err(anyhow::anyhow!(p)))
+}
+
 tokio::task_local! {
     /// Set around the node's own work, which no request asked for ([`as_node`]: a loop of the node's, a task's tick).
     static NODE: ();

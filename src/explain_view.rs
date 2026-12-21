@@ -101,7 +101,9 @@ async fn aside(name: &str, scratch: &str, made: impl std::future::Future<Output 
 
 /// What `EXPLAIN [ANALYZE] <stmt>` says of the view `stmt` makes.
 async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Result<Vec<(String, String)>> {
-    let made = match crate::write::parse(stmt) {
+    // (read as the CREATE's own is: its query's macros, `AT` and FROM first)
+    let stmt = crate::front::expand(&crate::host::Asking::of(lake, scope), stmt, &std::collections::HashMap::new()).await?;
+    let made = match crate::write::parse(&stmt) {
         Some(Stmt::Ddl(d)) if d.len() == 1 => d.into_iter().next().expect("one"),
         Some(Stmt::Refused(code, said)) => return Err(coded(code, said)),
         Some(Stmt::Invalid(said)) => return Err(coded("42601", said)),
@@ -321,7 +323,7 @@ mod tests {
         let lake = Lake::open(&format!("memory://explain-view-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         let scope = Scope::everything();
         crate::write::create_table(&lake, "orders", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]]}"#).await?;
-        let said = |sql: &'static str, analyze: bool| { let (lake, scope) = (lake.clone(), scope.clone()); async move { Box::pin(explained(&lake, sql, analyze, &scope)).await } };
+        let said = |sql: &str, analyze: bool| { let (lake, scope, sql) = (lake.clone(), scope.clone(), sql.to_string()); async move { crate::context::scope(Box::pin(explained(&lake, &sql, analyze, &scope))).await } };
         let get = |rows: &[(String, String)], k: &str| rows.iter().filter(|(r, _)| r == k).map(|(_, v)| v.clone()).collect::<Vec<_>>();
         let sums = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(coalesce(amount, 0)) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
         assert!(get(&sums, "kept")[0].starts_with("from each change") && get(&sums, "key")[0].starts_with("region: one row each") && get(&sums, "refuses").is_empty() && get(&sums, "changes").is_empty(), "{sums:?}");
@@ -340,6 +342,24 @@ mod tests {
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;
         assert!(get(&median, "kept")[0].starts_with("by key: ") && get(&median, "key")[0].starts_with("region"), "{median:?}");
         assert!(get(&median, "node").contains(&"aggregate: by key, median() needs every row of a group; per changed row, its key's rows read again".to_string()), "{median:?}");
+        // (a table's changes, or its past, by itself or beside a table's rows: no write's rows say what that gives next. A
+        // moment that stands still beside them does nothing to that)
+        for (query, read) in [
+            ("SELECT id, amount FROM changes(orders)", "changes(orders)"),
+            ("SELECT p.id, c.amount FROM paid p JOIN changes(orders) AS c ON c.id = p.id", "changes(orders)"),
+            ("SELECT p.region, sum(c.amount) AS total FROM paid p JOIN changes(orders) AS c ON c.id = p.id GROUP BY p.region", "changes(orders)"),
+            ("SELECT id, amount FROM orders AT (VERSION => 3)", "orders AT (VERSION => 3)"),
+            ("SELECT p.id, c.amount FROM paid p JOIN orders AT (OFFSET => 0) AS c ON c.id = p.id", "orders AT (OFFSET => 0)"),
+            // (a query read at a moment, whose alias is no table: the tables are its own)
+            ("SELECT id FROM (SELECT id FROM orders) AT (VERSION => 3) AS paid", "(SELECT id FROM orders) AT (VERSION => 3)"),
+        ] {
+            let feed = said(&format!("CREATE MATERIALIZED VIEW feed AS {query}"), false).await?;
+            let runs = &get(&feed, "runs")[0]; // (a commit to any table it reads)
+            assert!(runs.starts_with("after a commit to ") && runs.contains("orders") && runs.contains("paid") == query.contains("paid p"), "{query}: {feed:?}");
+            assert_eq!(get(&feed, "kept"), [format!("run whole: it reads {read}, not a table's rows as they come: the whole query is run again")], "{query}: {feed:?}");
+        }
+        let then = said("CREATE MATERIALIZED VIEW feed AS SELECT p.id, c.amount FROM paid p JOIN orders AT (VERSION => 3) AS c ON c.id = p.id", false).await?;
+        assert!(get(&then, "kept")[0].starts_with("from each change"), "{then:?}");
         // (M17: the way is chosen; asking for one is refused by name)
         let asked = said("CREATE MATERIALIZED VIEW mid WITH (refresh = 'by key') AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await.expect_err("refresh is retired");
         assert!(crate::codes::of(&asked) == "0A000" && format!("{asked:#}").contains("refresh is retired:"), "{asked:#}");
