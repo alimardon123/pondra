@@ -811,7 +811,7 @@ pub(crate) fn refused(e: &anyhow::Error) -> bool { crate::codes::of(e) == REFUSE
 fn into_text(to: &Expr) -> Result<()> {
     let refused = crate::walk::visit_expressions(to, |x| match x {
         Expr::Value(v) => match v.value.clone().into_string() {
-            Some(s) if crate::set::reads_otherwise(&s) => ControlFlow::Break(crate::codes::coded(REFUSED, "a value that would end its string in the session's SQL dialect (a backslash where it reads escapes, a leading quote where three open a string) can't be written into a statement there (datafusion.sql_parser.dialect): RESET datafusion.sql_parser.dialect for it, or write the value into the statement's text yourself")),
+            Some(s) if crate::set::reads_otherwise(&s) => ControlFlow::Break(crate::codes::coded(REFUSED, "a value that would end its string in the session's SQL dialect (a backslash where it reads escapes, a leading quote where three open a string) can't be written into a statement there (datafusion.sql_parser.dialect): RESET datafusion.sql_parser.dialect to send it")),
             _ => ControlFlow::Continue(()),
         },
         _ => ControlFlow::Continue(()),
@@ -2093,7 +2093,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
         "do" => "DO LANGUAGE python (a console's Python cell)".to_string(),
         _ => format!("the Python procedure {name}"),
     })?;
-    let lease = crate::auth::lend(&app.lake, who.role, who.files); // (ends when this does)
+    let lease = crate::auth::lend(&app.lake, who.by.as_ref(), who.role, who.files); // (ends when this does)
     let url = format!("http://{}", app.members.me().replace("0.0.0.0", "127.0.0.1"));
     let json: Vec<bool> = r.params.iter().map(|p| crate::text::is_json_type(p.ty.as_deref())).collect();
     let head = j!({"op": "call", "name": name, "body": r.body, "entry": r.with.entry, "params": names(r), "json": json, "url": url, "token": lease.0, "depth": who.depth, "job": job});

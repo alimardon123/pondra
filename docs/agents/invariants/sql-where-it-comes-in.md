@@ -140,8 +140,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    another dialect, which can read a printed value otherwise and then read what follows it as SQL (12-20 audit H1): a
    `\` where it reads backslash escapes (MySQL, BigQuery, Snowflake, ClickHouse, Redshift), a leading `'` where `'''`
    opens a string (BigQuery). So such a value is refused (0A000) wherever a value is written into a text
-   (`routines::into_text`: `bind_as`, `written_in`, the Postgres door's `pg::bound` too; bound typed in the plan it is safe), and no caller reads the refusal as a bind that failed (`routines::refused`), and Pondra's own printed text is
-   planned in the generic dialect whatever the session's (a write's queries and an INSERT's rows: `query::for_printed`);
-   rollups print nothing for such a session, and `row_filter` and `once.rs` plan in their own dialect. Quoted names go the same way (`own_ident`): in expressions, select and table aliases, CTE
+   (`routines::into_text`: `bind_as`, `written_in`, the Postgres door's `pg::bound` too; bound typed in the plan it is safe), and no caller reads the refusal as a bind that failed (`routines::refused`). Pondra's printed text
+   is planned in the generic dialect whatever the session's for a write's queries, an INSERT's rows and VACUUM's probe
+   (`query::for_printed`), and a row write the session's dialect (its own, or the node's) reads as another statement than Pondra's reader is
+   refused (0A000, `set::written_as_read`: MySQL's `"a"`, its `'a\\b'`), so a write's condition picks the rows a query's
+   does; rollups print nothing for such a session, and `row_filter` and `once.rs` plan in their own dialect. Other
+   planners of a text Pondra writes plan it in the session's dialect still (`Host::ask`, `measure_query`, `connect`,
+   `objects`, `learned`, `diff`'s column names: 12-21 audit L2). Quoted names go the same way (`own_ident`): in expressions, select and table aliases, CTE
    names, and a CTE or a name printed alone (`print_cte`, `print_name`); `print`'s doc lists the names it doesn't
-   reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`, `pg::tests::a_binds_value_the_sessions_dialect_reads_otherwise_is_refused`
+   reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`, `node::tests::a_write_its_sessions_dialect_reads_otherwise_is_refused`, `pg::tests::a_binds_value_the_sessions_dialect_reads_otherwise_is_refused`
