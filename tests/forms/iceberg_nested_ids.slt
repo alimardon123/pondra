@@ -1,0 +1,21 @@
+# An Iceberg table's nested fields matched by their ids on every form (#1954): a struct's field renamed since its file
+# was written reads under its new name, one dropped and added again under its old name reads NULL, and a struct's
+# fields in a list and in a map are matched too, in a filter as in what is read. The table and how it was made:
+# tests/fixtures/iceberg-nested-ids.
+put t from tests/fixtures/iceberg-nested-ids
+
+query IRRTTTR
+SELECT id, loc['latitude'], loc['lon'], pts[1]['name'], pts[2]['name'], byname['k']['name'], byname['j']['x'] FROM iceberg_scan('t', allow_moved_paths => true) ORDER BY id
+----
+1 40.5 NULL a b m NULL
+2 NULL NULL c NULL NULL 7
+
+query I
+SELECT id FROM iceberg_scan('t', allow_moved_paths => true) WHERE pts[1]['name'] = 'c'
+----
+2
+
+query I
+SELECT count(*) FROM iceberg_scan('t', allow_moved_paths => true) WHERE loc['latitude'] > 40 AND loc['lon'] IS NULL
+----
+1

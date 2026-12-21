@@ -12,7 +12,10 @@ each file on a lake (or a page) of its own:
   holds (a regular expression, as in slt_check.py);
 - `put <path>` and its lines up to a blank line: a file every form reads by that name, given where its caller reads a
   relative name (designs/l2-p5-files.md): `PUT /files/<path>` for a client over the network (server, cluster, page),
-  and the working folder for the program that started the node (inprocess, memory: a fresh folder for each file).
+  and the working folder for the program that started the node (inprocess, memory: a fresh folder for each file);
+- `put <path> from <repo path>`: that file's bytes, or each file under that folder at its place under <path> (binary
+  files too: an Iceberg table's Avro manifests and Parquet data). A repo path with no file there, or lines under the
+  record, fail it: the file would otherwise go missing without a word and fail later as a table not found.
 
 Every form is reached through the one request contract, request(method, path, headers, body):
 - server: a node over HTTP; cluster: three nodes on one lake, each query spread over them (`?spread=1`);
@@ -62,9 +65,9 @@ class Nodes:
         r = c.getresponse()
         return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
 
-    def put(self, path, text, session):
+    def put(self, path, data, session):
         """A file a client over the network gives: `PUT /files/<path>`, read from the lake's files/."""
-        status, head, body = self.request("PUT", "/files/" + path, session, text.encode())
+        status, head, body = self.request("PUT", "/files/" + path, session, data)
         said = body.decode(errors="replace")
         return None if status < 300 else (f"PUT /files/{path}: {status} {said[:300]}", head.get("x-pondra-sqlstate"), said)
 
@@ -109,12 +112,12 @@ class InProcess:
         except client._Refused as e:  # (a refusal, as the node in this process answers one: `Pondra._call` reads it so)
             return e.code, {k.lower(): v for k, v in e.headers.items()}, e.body
 
-    def put(self, path, text, session):
+    def put(self, path, data, session):
         """A file the program that started the node gives: written into its working folder."""
         full = os.path.join(self.folder, path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "w") as f:
-            f.write(text)
+        with open(full, "wb") as f:
+            f.write(data)
 
     def said(self):
         return ""
@@ -160,10 +163,31 @@ def wanted(header):
     return state, " ".join(rest[1:] if state else rest)
 
 
+def given(header, text):
+    """A put record's files, (path, bytes): `put <path>` gives its lines; `put <path> from <repo path>` that file, or each
+    file under that folder at its place under <path>. ValueError where a `from` record has lines, or no file is there."""
+    if header[1:2] != ["from"]:
+        return [(header[0], text.encode())]
+    if len(header) != 3 or text.strip():
+        raise ValueError(f"put {' '.join(header)}: a `from` record names one repo path and has no lines of its own")
+    src = os.path.join(REPO, header[2])
+    if os.path.isfile(src):
+        return [(header[0], open(src, "rb").read())]
+    files = [(f"{header[0]}/{os.path.relpath(os.path.join(d, f), src)}", open(os.path.join(d, f), "rb").read())
+             for d, _, names in sorted(os.walk(src)) for f in sorted(names)]
+    if not files:
+        raise ValueError(f"put {' '.join(header)}: no file is there")
+    return files
+
+
 def outcome(form, session, kind, header, text, expected):
     """None when the record passes on the form, else (why, the refusal's SQLSTATE or None, its words)."""
     if kind == "put":
-        return form.put(header[0], text, session)
+        try:
+            files = given(header, text)
+        except ValueError as e:
+            return str(e), None, ""
+        return next(filter(None, (form.put(path, data, session) for path, data in files)), None)
     path = "/sql?format=arrow" + ("&spread=1" if kind == "query" and form.spread else "")
     status, head, body = form.request("POST", path, session, text.encode())
     refusal = header[:1] == ["error"]

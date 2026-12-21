@@ -288,9 +288,12 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
     // local file's URL: Iceberg Java's location is `file:///…`, its files `file:/…` (`scan::one_spelling`).
     let location = crate::scan::one_spelling(meta["location"].as_str().unwrap_or_default()).trim_end_matches('/').to_string();
     let moved = options.get("allow_moved_paths").is_some_and(|v| v == "true");
-    let place = |p: &str| match crate::scan::one_spelling(p) {
-        at if moved && !location.is_empty() && at.starts_with(&location) => format!("{url}{}", &at[location.len()..]),
-        _ => p.to_string(),
+    let place = |p: &str| {
+        let at = crate::scan::one_spelling(p);
+        match under(&location, &at).filter(|_| moved && !location.is_empty()) {
+            Some(rest) => format!("{url}{rest}"),
+            None => p.to_string(),
+        }
     };
     let mut out = TableMeta::with_columns(columns.iter().map(|(n, _, t)| (n.clone(), crate::answer::type_name(t))).collect());
     let lineage = format >= 3; // (its rows' `_row_id` and last update's sequence number, Iceberg v3's row lineage: `scan::with_lineage`)
@@ -765,6 +768,21 @@ pub(crate) fn snapshot(meta: &Value, options: &BTreeMap<String, String>) -> Resu
     Ok(snaps.into_iter().find(|s| s["snapshot-id"].as_i64() == Some(id)))
 }
 
+/// A plan error for a column of Iceberg's row lineage (`text::LINEAGE`) that isn't there, in a statement that reads an Iceberg
+/// table, said with why (42703): only a v3 table has its rows' lineage, and `_row_id` alone, beside a Pondra table, its past,
+/// its change feed or a temporary table, is theirs (`query::session_reading`); naming `_last_updated_sequence_number` too
+/// reads the Iceberg table's (said only where `_row_id` is the one missing). Any other error is left alone (None):
+/// `engine::Rewords`.
+pub fn lineage_said(err: &datafusion::error::DataFusionError, sql: &str) -> Option<anyhow::Error> {
+    use datafusion::common::SchemaError;
+    let datafusion::error::DataFusionError::SchemaError(e, _) = err.find_root() else { return None };
+    let SchemaError::FieldNotFound { field, .. } = e.as_ref() else { return None };
+    let name = crate::text::LINEAGE.iter().find(|n| **n == field.name)?;
+    let iceberg = crate::ext_names::names(sql).iter().any(|n| crate::ext_names::spec(n).is_some_and(|s| s.format == "iceberg"));
+    let beside = if *name == crate::text::ROW_ID { "; beside a Pondra table, its past, its change feed or a temporary table, _row_id alone is theirs, so name _last_updated_sequence_number too to read the Iceberg table's" } else { "" };
+    iceberg.then(|| crate::codes::coded("42703", format!("column {name} does not exist here: an Iceberg table's row lineage (_row_id, _last_updated_sequence_number) is a format v3 table's, and a v2 table has none{beside}")))
+}
+
 /// A schema's top-level columns: (name, field id, type).
 fn fields(schema: &Value) -> Result<Vec<(String, i64, DataType)>> {
     schema["fields"].as_array().into_iter().flatten().map(|f| {
@@ -773,6 +791,10 @@ fn fields(schema: &Value) -> Result<Vec<(String, i64, DataType)>> {
         Ok((name.clone(), f["id"].as_i64().context("a field without its id")?, arrow_type(&f["type"]).with_context(|| format!("column {name}"))?))
     }).collect()
 }
+
+/// `at`'s path past `location` (a folder's URL, no `/` at its end), where it is under it: `file:///t/x`'s files, never
+/// `file:///t/x2`'s.
+fn under<'a>(location: &str, at: &'a str) -> Option<&'a str> { at.strip_prefix(location).filter(|rest| rest.is_empty() || rest.starts_with('/')) }
 
 /// An Iceberg type as Arrow's (nested fields carry their ids as Parquet does).
 pub(crate) fn arrow_type(t: &Value) -> Result<DataType> {
@@ -856,7 +878,16 @@ fn in_bounds(delete: &Value, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::hinted_file;
+    use super::{hinted_file, under};
+
+    /// A moved table's files are those under its location, as a folder holds them: not another's whose name it begins.
+    #[test]
+    fn a_moved_tables_files_are_the_ones_under_its_location() {
+        assert_eq!(under("file:///t/x", "file:///t/x/data/a.parquet"), Some("/data/a.parquet"));
+        assert_eq!(under("file:///t/x", "file:///t/x"), Some(""));
+        assert_eq!(under("file:///t/x", "file:///t/x2/data/a.parquet"), None, "another table's folder");
+        assert_eq!(under("s3://b/t", "s3://b/u/t/a.parquet"), None);
+    }
 
     #[test]
     fn a_hint_holding_a_stem_reads_that_metadata_file() {

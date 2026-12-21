@@ -786,7 +786,7 @@ fn transform(a: &ArrayRef, t: &str) -> Result<Vec<Value>> {
                     DataType::Utf8 => a.as_string::<i32>().value(i).as_bytes().to_vec(),
                     other => bail!("bucket partitions of {other} columns aren't written yet"),
                 };
-                Ok(json!(((murmur3(&bytes) & i32::MAX as u32) as i64) % buckets))
+                Ok(json!(((crate::partition::murmur3(&bytes) & i32::MAX as u32) as i64) % buckets))
             })
         }
         t if t.starts_with("truncate[") => {
@@ -800,31 +800,6 @@ fn transform(a: &ArrayRef, t: &str) -> Result<Vec<Value>> {
         }
         t => bail!("partitions by {t} aren't written yet"),
     }
-}
-
-/// MurmurHash3 (x86, 32-bit, seed 0): Iceberg's bucket hash.
-fn murmur3(data: &[u8]) -> u32 {
-    let (c1, c2) = (0xcc9e2d51u32, 0x1b873593u32);
-    let mut h = 0u32;
-    let chunks = data.chunks_exact(4);
-    let tail = chunks.remainder();
-    for c in chunks {
-        let k = u32::from_le_bytes(c.try_into().expect("four bytes")).wrapping_mul(c1).rotate_left(15).wrapping_mul(c2);
-        h = (h ^ k).rotate_left(13).wrapping_mul(5).wrapping_add(0xe6546b64);
-    }
-    if !tail.is_empty() {
-        let mut k = 0u32;
-        for (i, b) in tail.iter().enumerate() {
-            k |= (*b as u32) << (8 * i);
-        }
-        h ^= k.wrapping_mul(c1).rotate_left(15).wrapping_mul(c2);
-    }
-    h ^= data.len() as u32;
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85ebca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2ae35);
-    h ^ (h >> 16)
 }
 
 /// A bound in Iceberg's single-value form (`bounds::encode`; hex, as `avro.rs` writes bytes), or None: the types whose

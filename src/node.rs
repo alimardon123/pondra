@@ -16353,7 +16353,11 @@ mod tests {
             assert_eq!(names(&run(at("v3/row-lineage-parquet-data", "*")).await.unwrap().rows), ["id", "data"], "* leaves the lineage out");
             assert_eq!(names(&run(at("v3/row-lineage-parquet-data", "*, _last_updated_sequence_number")).await.unwrap().rows), ["id", "data", "_last_updated_sequence_number"], "and gives it once named");
             let e = run(at("v2/simple-append-parquet-data", "_row_id")).await.expect_err("a v2 table has no row lineage");
-            assert!(format!("{e:#}").contains("_row_id"), "{e:#}");
+            let said = crate::codes::said(&e);
+            assert!(said.contains("column _row_id does not exist here") && said.contains("a v2 table has none"), "said why (L6's Low 3): {e:#}");
+            assert_eq!(crate::codes::of(&e), "42703", "{e:#}");
+            let e = run(at("v2/simple-append-parquet-data", "_last_updated_sequence_number")).await.expect_err("nor its other name");
+            assert!(crate::codes::said(&e).contains("a v2 table has none") && !crate::codes::said(&e).contains("name _last_updated_sequence_number too"), "the hint is `_row_id`'s only (L6's Low on #1956): {e:#}");
             // An own table read beside it keeps `_row_id` its own, as before an Iceberg read had one (L6 on the lineage seams);
             // the lineage's other name gives the read its lineage there too.
             crate::ext::scope(true, async {
@@ -16364,6 +16368,19 @@ mod tests {
                 assert_eq!(run_sql(app, node, &joined("_row_id")).await.unwrap(), own, "the own table's");
                 assert_eq!(run_sql(app, node, &joined("count(*) OVER ()")).await.unwrap(), "2\n2", "the premise: both rows join");
                 assert_eq!(run_sql(app, node, &joined("i._row_id, i._last_updated_sequence_number")).await.unwrap(), "0 1\n9 3", "the read's, its other name named");
+                // (an own table read in a subquery only, and a change feed beside: `_row_id` alone is refused saying so, and
+                // the lineage's other name reads the Iceberg table's)
+                let lone = format!("FROM iceberg_scan('{root}/v3/row-lineage-parquet-data', allow_moved_paths => true) i WHERE id IN (SELECT k FROM own_k) ORDER BY id");
+                let e = run_sql(app, node, &format!("SELECT id, _row_id {lone}")).await.expect_err("an own table read beside it");
+                assert!(crate::codes::said(&e).contains("name _last_updated_sequence_number too"), "{e:#}");
+                assert_eq!(run_sql(app, node, &format!("SELECT id, _row_id, _last_updated_sequence_number {lone}")).await.unwrap(), "1 0 1\n7 9 3", "named with its other name");
+                let fed = format!("SELECT count(*) FROM changes(own_k) c JOIN iceberg_scan('{root}/v3/row-lineage-parquet-data', allow_moved_paths => true) i ON c.k = i.id WHERE _row_id >= 0");
+                assert_eq!(run_sql(app, node, &fed).await.unwrap(), "2", "a change feed beside it keeps `_row_id` its own, unqualified");
+                // (a temporary table beside it, as a change feed: its own `_row_id`, L6's Medium on #1956)
+                in_session(app, "lw", "CREATE TEMP TABLE tmp_k (k BIGINT)").await.unwrap();
+                in_session(app, "lw", "INSERT INTO tmp_k VALUES (1), (7)").await.unwrap();
+                let temp = format!("SELECT count(*) FROM tmp_k t JOIN iceberg_scan('{root}/v3/row-lineage-parquet-data', allow_moved_paths => true) i ON t.k = i.id WHERE _row_id >= 0");
+                assert_eq!(in_session_rows(app, "lw", &temp).await.unwrap(), "2", "a temporary table beside it keeps `_row_id` its own, unqualified");
             })
             .await;
             marks.abort();
