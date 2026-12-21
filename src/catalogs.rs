@@ -36,6 +36,7 @@ pub static ICEBERG: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::lake_state::Registered>().add::<crate::iceberg::Written>(); // (the lists and metadata its loads wrote: `PONDRA_ICEBERG_FILES=asked`)
         r.section_mut::<crate::lake_state::Registered>().add::<crate::iceberg::Served>(); // (the tables its door served from their records, and their manifests: step 14d-4)
         r.section_mut::<crate::lake_state::Registered>().add::<crate::catalogs::Stores>();
+        r.section_mut::<crate::engine::Rewords>().0.push(crate::read_iceberg::lineage_said); // (row lineage named where a read has none: why)
     },
 };
 

@@ -437,7 +437,7 @@ pub(crate) async fn to_leader(State(app): State<App>, req: Request, next: Next) 
     if app.members.reader() {
         return E(anyhow::anyhow!("read-only node")).into_response();
     }
-    let operator = crate::auth::operator(); // (read now, while the request's scope holds: `auth::WHO`)
+    let operator = req.extensions().get::<crate::auth::Principal>().is_some_and(|p| p.operator); // (the guard's sign-in, on every request it lets in)
     // (a caller's own sign-in goes on as it came, at an open node too, whose open leader takes it as it takes none: a node
     // never puts its own credential behind a caller's. One that took itself for open, its catalog not yet holding its
     // leader's users, did, and a branch's key made a user's token at the leader: CI run 41359432087, attempt 2)
@@ -476,12 +476,6 @@ async fn proxy(http: &reqwest::Client, addr: &str, req: Request, as_caller: Opti
         resp.headers_mut().append(k, v);
     }
     Ok(resp)
-}
-
-/// The caller of a request, as `rights::follow_until` checks it again: whether it is one of the nodes' own (`auth::operator`, read
-/// while the request's scope holds), and its `Authorization`.
-fn caller(headers: &HeaderMap) -> (bool, Option<String>) {
-    (crate::auth::operator(), headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from))
 }
 
 // ---------------------------------------------------------------- the API
@@ -746,22 +740,24 @@ fn pieces(answer: crate::answer::Answer, node: &crate::node_state::NodeState) ->
 /// (`pages.rs`), as `typed` has them; with `&format=csv|tsv|ndjson|parquet|xlsx`, every row of it as
 /// a file to download (`render`), not run again; with `&format=agent&from=k`, an agent's cut answer from its `next`, k.
 /// 410 once it is no longer kept (run it again).
-async fn page(State(app): State<App>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
+async fn page(State(app): State<App>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap) -> Response {
+    let who = signed_of(who); // (its asker's answer only, and its session: `pages::page`, `temp::of`)
+    let (lake, scope) = (&app.lake, &who.scope);
     let num = |k: &str, or: usize| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(or);
     let (from, rows, format) = (num("from", 0), num("rows", crate::answer::SHOWN).clamp(1, crate::answer::MOST), q.get("format").map(String::as_str).filter(|f| *f != "typed"));
     let got = match format {
         // (an agent's next page, from its `next`: within the budget, `next` again while rows are left; `answer::agent_page`)
         // (in the budget of the session it names, `agent_answer_bytes`, as its first page was)
         Some("agent") => {
-            let session = match crate::statement::Session::of_headers(&app, &headers, &crate::auth::name()) {
+            let session = match crate::statement::Session::of_headers(&app, &headers, &who.name) {
                 Ok(s) => s,
                 Err(e) => return E(e).into_response(),
             };
             let budget = crate::statement::in_session_now(session, crate::answer::agent_budget);
-            crate::pages::page(&app.lake, &id, 0, usize::MAX).map(|b| crate::answer::agent_page(&b, from, &id, budget).map(bytes::Bytes::from))
+            crate::pages::page(lake, scope, &id, 0, usize::MAX).map(|b| crate::answer::agent_page(&b, from, &id, budget).map(bytes::Bytes::from))
         }
-        Some(f) => crate::pages::page(&app.lake, &id, 0, usize::MAX).map(|b| crate::answer::render(&b, Some(f), &|rows| crate::pages::keep(&app.lake, rows))),
-        None => crate::pages::page(&app.lake, &id, from, rows).map(|b| crate::answer::typed(&b, rows, &|rows| crate::pages::keep(&app.lake, rows)).map(bytes::Bytes::from)),
+        Some(f) => crate::pages::page(lake, scope, &id, 0, usize::MAX).map(|b| crate::answer::render(&b, Some(f), &|rows| crate::pages::keep(lake, scope, rows))),
+        None => crate::pages::page(lake, scope, &id, from, rows).map(|b| crate::answer::typed(&b, rows, &|rows| crate::pages::keep(lake, scope, rows)).map(bytes::Bytes::from)),
     };
     match got {
         Some(Ok(body)) => ([("content-type", crate::answer::content_type(format))], body).into_response(),
@@ -787,7 +783,8 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
     if let Err(e) = may {
         return (StatusCode::FORBIDDEN, crate::codes::said(&e)).into_response(); // (a user's: the whole rows)
     }
-    let (operator, header) = caller(&headers);
+    // (as `rights::follow_until` checks the caller again: one of the nodes' own, and its `Authorization`)
+    let (operator, header) = (who.as_ref().is_some_and(|w| w.operator), headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from));
     let revoked = crate::follow::until(app.clone(), who, operator, header, &name);
     let after = p.after.unwrap_or_else(|| app.lake.visible());
     let kind = if p.changes { crate::follow::Kind::Changes } else { crate::follow::Kind::Rows };

@@ -552,6 +552,10 @@ impl Scope {
     /// made without a principal (`auth::user_named`, as a write's author is stamped).
     pub fn user(&self) -> String { self.asker.as_ref().map_or_else(|| "pondra".into(), |a| crate::auth::user_named(&a.name, a.door)) }
 
+    /// Whom it is for, as one string: an answer kept for it is read back only by a scope for the same (`pages.rs`), its
+    /// principal's name, role and whether it runs the nodes; `node` for a scope made without a principal (the node's own work's).
+    pub fn holder(&self) -> String { self.asker.as_ref().map_or_else(|| "node".into(), |a| format!("{}|{:?}|{}", a.name, a.role, a.operator)) }
+
     /// Did whom it is for ask at a door that reads only (`auth::reading`: MCP's query tool, a Flight ticket), so nothing it runs
     /// moves a sequence. False without an asker.
     pub fn reads_only_door(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.reads) }
