@@ -596,27 +596,8 @@ fn read_in(plan: LogicalPlan, zone: Option<&str>) -> Result<datafusion::common::
     })
     // (a node whose casts or inputs changed takes its schema again: `spark_timestamp` may be NULL where the cast wasn't)
     .and_then(|t| match t.transformed {
-        true => t.map_data(reschema),
+        true => t.map_data(crate::optimize::reschema),
         false => Ok(t),
-    })
-}
-
-/// `p` with its schema taken again from its expressions and inputs (`LogicalPlan::recompute_schema`; a UNION's and a
-/// VALUES' too, which that keeps as they were): a column that may now be NULL says so.
-fn reschema(p: LogicalPlan) -> Result<LogicalPlan> {
-    use datafusion::logical_expr::{ExprSchemable, Union, Values};
-    Ok(match p {
-        LogicalPlan::Union(u) => LogicalPlan::Union(Union::try_new(u.inputs)?),
-        LogicalPlan::Values(Values { schema, values }) => {
-            let empty = datafusion::common::DFSchema::empty();
-            let fields = schema.iter().enumerate().map(|(i, (q, f))| {
-                let nullable = f.is_nullable() || values.iter().any(|row| row.get(i).is_none_or(|e| e.nullable(&empty).unwrap_or(true)));
-                (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(nullable)))
-            });
-            let schema = datafusion::common::DFSchema::new_with_metadata(fields.collect(), schema.metadata().clone())?;
-            LogicalPlan::Values(Values { schema: Arc::new(schema), values })
-        }
-        p => p.recompute_schema()?,
     })
 }
 

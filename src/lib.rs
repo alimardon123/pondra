@@ -161,6 +161,7 @@ mod optimize;
 mod or_ranges;
 mod in_turn;
 mod few_groups;
+mod struct_nulls;
 mod zeros_in;
 mod zones;
 mod similar_to;

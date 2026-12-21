@@ -121,6 +121,7 @@ PROCESS = {
     "intervals.rs:SCALE": "a function's definition",
     "intervals.rs:SPAN": "a function's definition (pondra_interval_span, an interval's span for comparisons), the same for every lake",
     "zeros_in.rs:ZERO_KEY": "a function's definition (pondra_zero_key, a float sort key's -0.0 as 0.0), the same for every lake",
+    "struct_nulls.rs:NULLS_PUSHED": "a function's definition (pondra_nulls_pushed, a struct's NULLs pushed into its fields), the same for every lake",
     "live.rs:OPEN": GAUGE,
     "log.rs:GIVEN": SETTING + " (PONDRA_INLINE_KB)",
     "main.rs:ALLOC": "the allocator: one a process, the program's (ADR-061 §1)",
