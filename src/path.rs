@@ -331,7 +331,7 @@ impl VisitorMut for Currents<'_> {
             return ControlFlow::Continue(());
         }
         if let Some(w) = current_word(e, self.scope) {
-            *e = current_value(self.path, &w);
+            *e = current_value(self.path, &w, self.scope);
             self.changed = true;
         }
         ControlFlow::Continue(())
@@ -784,7 +784,7 @@ impl<'a> Walk<'a> {
         if self.world.is_none() || self.view {
             return;
         }
-        *e = current_value(self.path, word);
+        *e = current_value(self.path, word, self.scope);
         self.changed = true;
     }
 
@@ -1030,11 +1030,11 @@ fn current_word(e: &Expr, scope: &Scope) -> Option<String> {
 }
 
 /// What a `current_*` word is in `path`: the schema for `current_schema`, who is asking for `current_user` and its
-/// kind (`auth::name`), else the database, as text.
-fn current_value(path: &Path, word: &str) -> Expr {
+/// kind (the scope's asker, `Scope::user`: never the task's caller, 12-21 audit M4), else the database, as text.
+fn current_value(path: &Path, word: &str, scope: &Scope) -> Expr {
     let value = match word {
         "current_schema" => path.schema().to_string(),
-        "current_user" | "session_user" | "current_role" => crate::auth::name(),
+        "current_user" | "session_user" | "current_role" => scope.user(),
         _ => path.database().to_string(),
     };
     Expr::Value(Value::SingleQuotedString(value).into())
@@ -1251,7 +1251,8 @@ mod tests {
         let node = crate::auth::Principal::of(crate::auth::Role::Admin).asking().scope;
         assert!(port.on_postgres() && !node.on_postgres());
         assert_eq!(rewrite_as(&crm, &none, "SELECT current_user", &port), "SELECT current_user", "the port's own");
-        assert_eq!(rewrite_as(&crm, &none, "SELECT current_user", &node), format!("SELECT '{}' AS current_user", crate::auth::name()), "another door's");
+        assert_eq!(rewrite_as(&crm, &none, "SELECT current_user", &node), "SELECT 'admin' AS current_user", "another door's: the scope's asker");
+        assert_eq!(rewrite_as(&crm, &none, "SELECT current_user", &crate::rights::Scope::everything()), "SELECT 'pondra' AS current_user", "no one's: pondra");
         assert_eq!(rewrite_as(&crm, &none, "SELECT current_schema()", &port), "SELECT 'crm' AS current_schema", "the schema is the path's on every door");
     }
 

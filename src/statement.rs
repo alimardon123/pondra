@@ -90,6 +90,9 @@ async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Take
         Some(changed) => changed,
         None => in_its_language(crate::set::language(), &mut req)?,
     };
+    if !read {
+        crate::set::written_as_read(&req.sql)?; // (a write the session's own dialect reads otherwise, refused by name: 12-21 audit M1)
+    }
     Ok(match ran(app, req, how, who, takes, !read).await? {
         Ran::Plain(answer) => answer,
         // (a script's last answer as it said it, its status whole (kind, transaction), for a taker of rows; a door that

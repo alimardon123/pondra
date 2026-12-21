@@ -92,6 +92,10 @@ impl Principal {
     /// An admin token's rights, or a superuser's: an admin whose scope is whole.
     pub fn superuser(&self) -> bool { self.role == Role::Admin && self.scope.whole() }
 
+    /// The user whose rights its work has where it goes on elsewhere (a change sent to the leader, `calls::AS_USER`):
+    /// its name, unless its scope is whole (the node's own, a token's), which needs none.
+    pub fn as_user(&self) -> Option<String> { (!self.scope.whole()).then(|| self.name.clone()) }
+
     /// Must a session that holds it make it again before its next statement? Who may do what changed since it was made
     /// (a REVOKE, a DROP USER, a new password, a token revoked: `Catalog::rights_version`), or its credential ended.
     /// Never an operator's (a token of the node's own, or the program that started it): the catalog's rights don't move
@@ -243,8 +247,6 @@ pub fn tokens_on(node: &crate::node_state::NodeState) -> bool { node.tokens.load
 
 pub use crate::calls::AS_USER;
 
-/// The user the request being served is for, when its work goes on elsewhere (None: not a user's).
-pub fn as_user() -> Option<String> { current().filter(|p| !p.scope.whole()).map(|p| p.name) }
 
 /// Whether a request a node with no sign-in would answer as anyone may be answered. Programs send no
 /// `Origin` or `Sec-Fetch-Site`, and the node's own console sends its own origin; a browser sends
@@ -514,9 +516,10 @@ pub fn catalog_name(t: &str) -> String {
 
 /// Lends a token to a procedure's code, at `home`'s node (its sessions' leases: `temp::Sessions::leases`). Nothing is lent
 /// where there are no sessions: the Lease's token is then good nowhere.
-pub fn lend(home: &crate::store::Lake, role: Role, files: bool) -> Lease {
+pub fn lend(home: &crate::store::Lake, by: Option<&Principal>, role: Role, files: bool) -> Lease {
     let token = format!("lease-{}", uuid::Uuid::new_v4().simple());
-    let who = current().filter(|p| p.role >= role).unwrap_or_else(|| Principal::of(role));
+    // (`by`: the call's sign-in, as its caller hands it, never the task's: 12-21 audit M4)
+    let who = by.filter(|p| p.role >= role).cloned().unwrap_or_else(|| Principal::of(role));
     let applying = crate::protect::applying(); // (an apply's migration calling it: its calls back may change a project's objects, until the call ends)
     let at = crate::temp::sessions(home);
     if let Some(at) = &at {
@@ -991,7 +994,7 @@ mod tests {
             lakes.push((lake, dir));
         }
         let (a, b) = (&lakes[0].0, &lakes[1].0);
-        let lease = lend(a, Role::Read, false);
+        let lease = lend(a, None, Role::Read, false);
         let token = lease.0.clone();
         assert!(lent(a, Some(token.as_str())).is_some(), "lent at a");
         assert!(lent(b, Some(token.as_str())).is_none(), "a token is good at its node alone");

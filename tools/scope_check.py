@@ -14,6 +14,9 @@ passes the asker's scope to planning as an argument, so each of these places is 
          own, `spawns::Tasks`), or that plans or lists as the node's own, `Principal::node()` (a view's run, the lake's
          own definitions a column's move rewrites, a count over every row), outside auth.rs and spawns.rs, which define
          them. The baseline names each file's, so a new one shows in review.
+  helper  a call of auth.rs's that answers from the task's caller, so its read hides from `reads`: `auth::name(` (its
+         name, as `current_user` says it), `auth::holder(` (whose kept answer), `auth::operator(` (whoever runs the nodes),
+         outside auth.rs; the asker's `Scope::user`, or the principal a caller holds, says the same (12-21 audit M4)
   whole  a whole scope made by name: `Scope::everything()` outside rights.rs
   unscoped  a planning session made for the task's caller: a call of `query::session` or `query::session_at`, which
          read it, where `query::session_for` is given the scope (M8 piece 3b retires them)
@@ -35,6 +38,7 @@ BASELINE = os.path.join(ROOT, "tools", "scope-baseline.txt")
 KINDS = {
     "reads": (re.compile(r"\b(?:rights::scope|auth::current|rights::said)\b|\b(?:may_here|may_as|may_run|as_role)\(|\bfollow::may\(None\b"), {"auth.rs", "rights.rs"}),  # (a call, or the function passed as a value; `follow::may(None, …)` is `may_here`'s)
     "node": (re.compile(r"\b(?:as_node|spawn_node)\(|\bspawns::Node\b|\bPrincipal::node\(\)"), {"auth.rs", "spawns.rs"}),
+    "helper": (re.compile(r"\bauth::(?:name|holder|operator)\("), {"auth.rs"}),
     "whole": (re.compile(r"\bScope::everything\(\)"), {"rights.rs"}),
 }
 WRAPPERS = ("session", "session_at")  # (query.rs's, which plan for the task's caller: `unscoped`)

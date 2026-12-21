@@ -11217,6 +11217,57 @@ mod tests {
         .await
     }
 
+    /// A write sent in a session with its own SQL dialect, refused by name where that dialect reads its text as another
+    /// statement than Pondra's reader does (12-21 audit M1): MySQL's `"a"` a string where Pondra's is a column, its `'a\\b'`
+    /// the value `a\b`, so the condition would pick other rows in the write than in a query. A write both read alike runs,
+    /// a query and a setting run as before, and a session without a dialect is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_its_sessions_dialect_reads_otherwise_is_refused() {
+        // (one text as a door sends it, `statement::run`: its rows, one per line)
+        async fn sent(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<Vec<String>> {
+            if let Some(at) = crate::temp::sessions(&app.lake) {
+                at.with(session, false, |_| Ok(()))?;
+            }
+            let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+            let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
+            let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::whole(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await?.rows)) };
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await
+        }
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (name VARCHAR)", r"INSERT INTO t VALUES ('a'), ('a\\b'), ('b')"] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let all = "SELECT name FROM t ORDER BY name";
+            sent(&app, "my", "SET datafusion.sql_parser.dialect = 'mysql'").await.unwrap();
+            // (MySQL's query reads `"a"` as a string, and `'a\\b'` as `a\b`, which no row holds)
+            assert_eq!(sent(&app, "my", r#"SELECT name FROM t WHERE name = "a""#).await.unwrap(), ["a"]);
+            assert!(sent(&app, "my", r"SELECT name FROM t WHERE name = 'a\\b'").await.unwrap().is_empty());
+            for sql in [r#"DELETE FROM t WHERE name = "a""#, r"UPDATE t SET name = 'c' WHERE name = 'a\\b'", r#"INSERT INTO t VALUES ("d")"#, r"SELECT 1; DELETE FROM t WHERE name = 'a\\b'"] {
+                let e = sent(&app, "my", sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+            }
+            assert_eq!(sent(&app, "my", all).await.unwrap(), ["a", r"a\\b", "b"], "nothing was written");
+            // (VACUUM's probe of the name it was given is Pondra's print, read as Pondra's SQL: 12-21 audit L3)
+            let e = sent(&app, "my", r#"VACUUM "missing""#).await.expect_err("no table missing");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            // (a write both read alike runs in the session)
+            sent(&app, "my", "UPDATE t SET name = 'c' WHERE name = 'b'").await.unwrap();
+            sent(&app, "my", "INSERT INTO t VALUES ('d')").await.unwrap();
+            assert_eq!(sent(&app, "my", all).await.unwrap(), ["a", r"a\\b", "c", "d"]);
+            // (the session's dialect let go, the write reads as Pondra's: `"a"` a column t has not)
+            sent(&app, "my", "RESET datafusion.sql_parser.dialect").await.unwrap();
+            let e = sent(&app, "my", r#"DELETE FROM t WHERE name = "a""#).await.expect_err("no column a");
+            assert_ne!(crate::codes::of(&e), "0A000", "{e:#}");
+            sent(&app, "gen", r"DELETE FROM t WHERE name = 'a\\b'").await.unwrap();
+            assert_eq!(sent(&app, "gen", all).await.unwrap(), ["a", "c", "d"], "a session with no dialect: as before");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A lone statement whose values no plan binds typed (an expression value, a placeholder in a select list, a write's
     /// values) answers as the statement with them written in does, and a repeat is remembered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

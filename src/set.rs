@@ -70,7 +70,8 @@ enum Upkeep {
 async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::Scope) -> Result<()> {
     for name in tables {
         let probe = format!("SELECT 1 FROM {} WHERE false", crate::text::print(name));
-        let planned = async { crate::query::session_for(lake, &probe, "", None, scope).await?.state().create_logical_plan(&probe).await.map_err(anyhow::Error::from) };
+        // (the probe is Pondra's print of the name, read as Pondra's SQL whatever the session's dialect: `query::for_printed`)
+        let planned = async { crate::query::for_printed(crate::query::session_for(lake, &probe, "", None, scope).await?).state().create_logical_plan(&probe).await.map_err(anyhow::Error::from) };
         if let Err(e) = planned.await {
             if crate::codes::of(&e) == "42P01" {
                 return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
@@ -725,6 +726,27 @@ pub fn dialect() -> Option<Box<dyn datafusion::sql::sqlparser::dialect::Dialect>
     let session = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned()));
     let d = session.or_else(node_dialect).filter(|d| crate::languages::get().named(d).is_none())?;
     datafusion::sql::sqlparser::dialect::dialect_from_str(d)
+}
+
+/// A row write sent in a session that set its own SQL dialect (`SET datafusion.sql_parser.dialect`), refused (0A000) where
+/// that dialect reads its text as another statement than Pondra's reader does: MySQL's `"bob"` a string where Pondra's is a
+/// column, its `'a\\b'` the value `a\b` where Pondra's is `a\\b`. The session's queries plan in its dialect and a write's
+/// rows are picked by Pondra's reading (`write::parse`, `query::for_printed`), so the one condition would pick other rows
+/// in a write than in a query (12-21 audit M1). Asked once, of the text a door sent (`statement::run`): the texts Pondra
+/// writes and runs are its own SQL, and the node's dialect (`PONDRA_SQL_OPTIONS`) is not the session's.
+pub fn written_as_read(sql: &str) -> Result<()> {
+    use datafusion::sql::sqlparser::dialect::dialect_from_str;
+    let Some(name) = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned())) else { return Ok(()) };
+    let Some(theirs) = dialect_from_str(&name).filter(|_| !name.eq_ignore_ascii_case("generic") && crate::languages::get().named(&name).is_none()) else { return Ok(()) };
+    let Ok(ours) = crate::parsed::read(sql) else { return Ok(()) }; // (Pondra's reader refuses it: the write path reads it in the session's dialect)
+    let rows = |s: &Statement| matches!(s, Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_));
+    if !ours.iter().any(rows) {
+        return Ok(());
+    }
+    match Parser::parse_sql(theirs.as_ref(), sql).map(crate::parsed::signed_all) {
+        Ok(read) if read != ours => Err(crate::codes::coded("0A000", format!("this write reads otherwise in the session's SQL dialect ({name}) than Pondra reads a write, so it could change other rows than the same condition picks in a query: write each string in single quotes without backslash escapes, each name in backticks or bare, or RESET datafusion.sql_parser.dialect"))),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the session's dialect (`dialect`) would read the string value `s`, written into a text as Pondra's own SQL

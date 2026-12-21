@@ -548,6 +548,10 @@ impl Scope {
     /// The name of whom it is for (its principal's: "" for nobody's), or None for a scope made without a principal.
     pub fn asker(&self) -> Option<&str> { self.asker.as_ref().map(|a| a.name.as_str()) }
 
+    /// Who asks, as `current_user` says it: its principal's name, or `pondra` where no one signed in (an open node, the
+    /// process's own work, a scope made without a principal), as the Postgres port says it.
+    pub fn user(&self) -> String { self.asker().filter(|n| !n.is_empty()).unwrap_or("pondra").to_string() }
+
     /// Did whom it is for ask at a door that reads only (`auth::reading`: MCP's query tool, a Flight ticket), so nothing it runs
     /// moves a sequence. False without an asker.
     pub fn reads_only_door(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.reads) }
