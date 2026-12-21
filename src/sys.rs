@@ -35,15 +35,15 @@ enum Rewrite {
 /// `sql`'s own (`parsed::shared`). Nothing asked, or a text the parser doesn't take, is `None`; one asked but
 /// unchanged gives its parse back.
 fn rewritten(sql: &str, tree: Option<&crate::context::Parsed>, hide: bool) -> anyhow::Result<Rewrite> {
-    let (system, deleted) = crate::mentioned::columns(sql);
-    let (asof, hide) = (crate::asof::asked(sql), hide && (system || deleted));
+    let named = Named::of(sql);
+    let (asof, hide) = (crate::asof::asked(sql), hide && named.any());
     if !asof && !hide {
         return Ok(Rewrite::None);
     }
     // (a parse nobody else holds is rewritten in place, as `parsed::generic` takes it; the caller's tree, or one the
     // statement's context keeps, is copied)
     let rewrite = |stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>| -> anyhow::Result<bool> {
-        Ok((asof && crate::asof::as_of_tree(stmts)?) | (hide && hide_tree(stmts, system, deleted)))
+        Ok((asof && crate::asof::as_of_tree(stmts)?) | (hide && hide_tree(stmts, named)))
     };
     let parse = match tree {
         Some(tree) => tree.clone(),
@@ -70,51 +70,93 @@ fn rewritten(sql: &str, tree: Option<&crate::context::Parsed>, hide: bool) -> an
 /// `SELECT *, _row_id FROM t` shows the table's columns and `_row_id` once. Only a SELECT from one
 /// table is rewritten; over a join, `*` shows each table's system columns too.
 /// A keyed table's `_deleted` too, which reads leave out unless a query names it
-/// (`query::named`): `SELECT *, _deleted FROM t` shows it once.
+/// (`query::named`): `SELECT *, _deleted FROM t` shows it once. An Iceberg table's read of files,
+/// its v3 row lineage (`text::LINEAGE`) in place of Pondra's system columns.
 pub fn hide(sql: &str) -> Cow<'_, str> {
-    let (system, deleted) = crate::mentioned::columns(sql); // (as the session gives the tables theirs: `query::session_reading`)
-    if !system && !deleted {
+    let named = Named::of(sql); // (as the session gives the tables theirs: `query::session_reading`)
+    if !named.any() {
         return Cow::Borrowed(sql);
     }
     let Ok(mut stmts) = crate::parsed::generic(sql) else { return Cow::Borrowed(sql) }; // (the front's, or a look's: `parsed.rs`)
-    match hide_tree(&mut stmts, system, deleted) {
+    match hide_tree(&mut stmts, named) {
         true => Cow::Owned(crate::text::text_kept(stmts)), // (kept as its parse: the engine plans from it, `parsed::keep`)
         false => Cow::Borrowed(sql),
     }
 }
 
-/// `hide` over a parse whose text names a system column (`system`) or `_deleted` (`mentioned::columns`): whether it
-/// changed it.
-fn hide_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>, system: bool, deleted: bool) -> bool {
+/// What a text names that a `*` leaves out (`hide`): a system column, `_deleted` (`mentioned::columns`), Iceberg v3's
+/// row lineage (`mentioned::lineage`).
+#[derive(Clone, Copy)]
+struct Named {
+    system: bool,
+    deleted: bool,
+    lineage: bool,
+}
+
+impl Named {
+    fn of(sql: &str) -> Named {
+        let [system, deleted, lineage] = crate::mentioned::words(sql, [&NAMES[..], &["_deleted"], &crate::text::LINEAGE[..]]); // (one tokenize)
+        Named { system, deleted, lineage }
+    }
+
+    fn any(self) -> bool { self.system || self.deleted || self.lineage }
+
+    /// The names a `*` over `table` leaves out: an Iceberg table's lineage, another's system columns, and `_deleted`.
+    fn hidden(self, table: &datafusion::sql::sqlparser::ast::TableFactor) -> Vec<&'static str> {
+        let (lineage, system) = match self.lineage && iceberg(table) {
+            true => (true, false),
+            false => (false, self.system),
+        };
+        let names = NAMES.iter().filter(|_| system).chain(crate::text::LINEAGE.iter().filter(|_| lineage));
+        names.copied().chain(self.deleted.then_some("_deleted")).collect()
+    }
+}
+
+/// Whether `t` reads an Iceberg table's files: `iceberg_scan(…)`, or its `ext:` name once expanded (`ext_names`).
+fn iceberg(t: &datafusion::sql::sqlparser::ast::TableFactor) -> bool {
+    use datafusion::sql::sqlparser::ast::TableFactor;
+    let named = match (crate::ext_names::table(t, &[]), t) {
+        (Ok(Some(n)), _) => Some(n),
+        (_, TableFactor::Table { name, args: None, .. }) if name.0.len() == 1 => name.0[0].as_ident().map(|i| i.value.clone()),
+        _ => None,
+    };
+    named.and_then(|n| crate::ext_names::spec(&n)).is_some_and(|s| s.format == "iceberg")
+}
+
+/// `hide` over a parse whose text names what a `*` leaves out (`named`): whether it changed it.
+fn hide_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>, named: Named) -> bool {
     use datafusion::sql::sqlparser::ast::*;
     use std::ops::ControlFlow;
     struct Hide {
         ctes: Vec<String>,
         changed: bool,
-        names: Vec<&'static str>,
+        named: Named,
     }
     impl VisitorMut for Hide {
         type Break = ();
         fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
             self.ctes.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.to_lowercase()));
             let SetExpr::Select(s) = q.body.as_mut() else { return ControlFlow::Continue(()) };
-            let [TableWithJoins { relation: TableFactor::Table { name, .. }, joins }] = &s.from[..] else { return ControlFlow::Continue(()) };
+            let [TableWithJoins { relation: relation @ TableFactor::Table { name, .. }, joins }] = &s.from[..] else { return ControlFlow::Continue(()) };
             let cte = name.0.len() == 1 && name.0[0].as_ident().is_some_and(|i| self.ctes.contains(&i.value.to_lowercase()));
             if !joins.is_empty() || cte {
                 return ControlFlow::Continue(());
             }
+            let names = self.named.hidden(relation);
+            if names.is_empty() {
+                return ControlFlow::Continue(()); // (only another table's lineage named)
+            }
             for item in &mut s.projection {
                 let (SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o)) = item else { continue };
                 if o.opt_exclude.is_none() && o.opt_except.is_none() {
-                    o.opt_exclude = Some(ExcludeSelectItem::Multiple(self.names.iter().map(|n| ObjectName::from(vec![Ident::new(*n)])).collect()));
+                    o.opt_exclude = Some(ExcludeSelectItem::Multiple(names.iter().map(|n| ObjectName::from(vec![Ident::new(*n)])).collect()));
                     self.changed = true;
                 }
             }
             ControlFlow::Continue(())
         }
     }
-    let names = NAMES.iter().copied().filter(|_| system).chain(deleted.then_some("_deleted")).collect();
-    let mut v = Hide { ctes: vec![], changed: false, names };
+    let mut v = Hide { ctes: vec![], changed: false, named };
     let _ = crate::walk::visit_mut(stmts, &mut v);
     v.changed
 }
@@ -235,6 +277,23 @@ mod tests {
             assert_eq!(stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join(";\n"), out, "kept as what it prints");
         });
         assert!(matches!(planned("SELECT * FROM t").unwrap(), Cow::Borrowed(_)), "nothing to do: as written");
+    }
+
+    /// An Iceberg table's read leaves its v3 row lineage out of `*` where a query names it, in place of Pondra's system
+    /// columns, which it has none of; an own table's `*` leaves its system columns out, and only another's lineage named,
+    /// nothing.
+    #[test]
+    fn an_iceberg_reads_star_leaves_its_lineage_out() {
+        let ext = crate::ext_names::name(&crate::ext_names::Spec { urls: vec!["s3://b/t".into()], format: "iceberg".into(), options: Default::default() });
+        let excluded = |sql: &str| crate::context::sync_scope(|| hide(sql).into_owned());
+        for from in ["iceberg_scan('s3://b/t')", &format!("\"{ext}\"")] {
+            for named in ["_row_id", "_last_updated_sequence_number"] {
+                let out = excluded(&format!("SELECT *, {named} FROM {from}"));
+                assert!(out.contains("EXCLUDE (_row_id, _last_updated_sequence_number)"), "{from}, {named}: {out}");
+            }
+        }
+        assert!(excluded("SELECT *, _row_id FROM t").contains("EXCLUDE (_row_id, _version, _created_at, _updated_at)"));
+        assert_eq!(excluded("SELECT *, _last_updated_sequence_number FROM t"), "SELECT *, _last_updated_sequence_number FROM t", "no lineage of its own");
     }
 
     /// `planned` makes both rewrites, `*` without the system columns and an ASOF JOIN as its LEFT JOIN, in one

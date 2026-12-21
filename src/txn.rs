@@ -1811,6 +1811,15 @@ fn idle_limit() -> Duration {
 /// The session's setting that bounds its idle transactions as Postgres's does (`set::SESSION`).
 const IDLE_SETTING: &str = "idle_in_transaction_session_timeout";
 
+/// What an `Idle` names when its node's stop, not its idle time, ended the transaction (`stop`).
+const STOPPING: &str = "its node's stop";
+
+/// The error for a session whose transaction its node's stop rolled back (57P01, as the door refuses its statements):
+/// its next statement, COMMIT or suspended portal is told so, never let read on.
+fn stopped() -> anyhow::Error {
+    crate::codes::coded("57P01", "this node is stopping: its transaction was rolled back and its row locks let go; connect to another node")
+}
+
 /// How long a transaction may sit idle, and what says so: the node's `PONDRA_TXN_IDLE_SECS`, or its session's
 /// `idle_in_transaction_session_timeout` where that is shorter (0, unset or `DEFAULT`: the node's). Read as a transaction
 /// begins and as each of its statements ends (`Busy`), so a SET in it or a startup option (`set::at_start`) holds from
@@ -1832,15 +1841,25 @@ impl Idle {
         }
     }
 
+    /// This limit, as its node's stop names it: the stop ended the transaction, not its idle time (`stop`).
+    #[cfg(feature = "doors")]
+    fn stop(self) -> Idle { Idle { by: STOPPING, ..self } }
+
     /// The error for a session whose transaction the idle timeout ended (25P03): its writes were dropped, so its statements
-    /// are refused until a transaction word, never autocommitted.
+    /// are refused until a transaction word, never autocommitted. One its node's stop ended is told so (57P01, `stopped`).
     fn ended(self) -> anyhow::Error {
+        if self.by == STOPPING {
+            return stopped();
+        }
         crate::codes::coded("25P03", format!("its transaction ended while idle ({}): its writes were dropped and its row locks let go; ROLLBACK to go on", self.by))
     }
 
     /// A COMMIT after the idle timeout ended the transaction: nothing was committed, and the answer says so (25P03). Never a
     /// success, which would tell the client its writes landed.
     fn commit(self) -> anyhow::Error {
+        if self.by == STOPPING {
+            return stopped();
+        }
         let after = match self.after.subsec_nanos() {
             0 => format!("{} s", self.after.as_secs()),
             _ => format!("{} ms", self.after.as_millis()),
@@ -2067,20 +2086,23 @@ const WORKING: Duration = Duration::from_secs(1);
 /// ones at work. `drain::drain` asks it at each look while it waits.
 #[cfg(feature = "doors")]
 pub fn finishing(at: &crate::temp::Sessions) -> usize {
-    let mut gone = vec![];
-    let count = {
+    let (gone, count) = {
         let mut guard = at.book.lock().unwrap();
         let book = &mut *guard;
-        let idle: Vec<String> = book.txns.iter().filter(|(s, t)| t.state == State::Open && !at_work(t, book.talking.contains_key(*s))).map(|(s, _)| s.clone()).collect();
-        for s in idle {
-            gone.extend(book.txns.remove(&s));
-        }
-        book.txns.iter().filter(|(s, t)| at_work(t, book.talking.contains_key(*s))).count()
+        let (txns, talking) = (&mut book.txns, &book.talking);
+        let gone: Vec<Place> = txns.iter_mut().filter(|(s, t)| t.state == State::Open && !at_work(t, talking.contains_key(*s))).filter_map(|(_, t)| stop(t)).collect();
+        (gone, txns.iter().filter(|(s, t)| at_work(t, talking.contains_key(*s))).count())
     };
-    for t in &gone {
-        release_txn(t); // (after the book's lock: `end`'s order)
-    }
+    gone.into_iter().for_each(crate::locks::release_place); // (after the book's lock: `end`'s order)
     count
+}
+
+/// Ends open transaction `t` for its node's stop (`finishing`, `taken_in_stop`): kept as ended (`ended_now`), so its
+/// session's next statement and its suspended portal hear that the stop rolled it back (57P01, `stopped`).
+#[cfg(feature = "doors")]
+fn stop(t: &mut Txn) -> Option<Place> {
+    t.idle = t.idle.stop();
+    ended_now(t)
 }
 
 /// Is any transaction in `at`'s book at work (ADR-079)? A pure look: nothing is removed (`finishing` removes the rest).
@@ -2104,7 +2126,8 @@ pub fn taken_in_stop(drain: &crate::node_state::Drain, at: &crate::temp::Session
     if drain.waits(crate::env::secs("PONDRA_DRAIN_SECS")) && works(at, s) {
         return Some(drain.carried());
     }
-    end(at, s);
+    let gone = at.book.lock().unwrap().txns.get_mut(s).filter(|t| t.state == State::Open).and_then(stop);
+    gone.into_iter().for_each(crate::locks::release_place); // (after the book's lock: `end`'s order)
     None
 }
 
@@ -2212,6 +2235,15 @@ fn is_setting(sql: &str) -> bool {
 
 fn place(t: &Txn) -> Place { (t.lake.clone(), t.leader.clone(), t.id.clone()) }
 
+/// Ends open transaction `t` where it stands (its idle time ran out, `upkeep`, or its node stops, `stop`): its writes are
+/// dropped and it is kept as ended (`ENDED_FOR`), so its session is told why (`Idle::ended`), not given a new one. The
+/// place of its row locks, if it held any: let go of once the book's lock is.
+fn ended_now(t: &mut Txn) -> Option<Place> {
+    let held = std::mem::take(&mut t.locked).then(|| place(t));
+    (t.state, t.tables, t.by_key, t.reads, t.marks, t.kept, t.staged) = (State::Ended(Instant::now()), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), vec![], Kept::default(), vec![]);
+    held
+}
+
 /// A transaction's row locks go (on commit, rollback, or the end of its session).
 fn release_txn(t: &Txn) {
     if t.locked {
@@ -2258,11 +2290,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
             let (txns, talking) = (&mut book.txns, &book.talking);
             let mut gone = vec![];
             for t in txns.iter_mut().filter(|(s, t)| t.state == State::Open && quiet_for(t, talking.contains_key(*s)).is_some_and(|q| q >= t.idle.after)).map(|(_, t)| t) {
-                if t.locked {
-                    gone.push(place(t));
-                    t.locked = false;
-                }
-                (t.state, t.tables, t.by_key, t.reads, t.marks, t.kept, t.staged) = (State::Ended(Instant::now()), BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), vec![], Kept::default(), vec![]);
+                gone.extend(ended_now(t));
             }
             book.txns.retain(|_, t| !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
             let holding: Vec<Place> = book.txns.values().filter(|t| t.locked && t.state == State::Open).map(place).collect();
@@ -4930,7 +4958,9 @@ mod tests {
         assert_eq!((any_at_work(&a), works(&a, "ann~t")), (false, false), "ended");
     }
 
-    /// A stop rolls back the open transactions not at work (`finishing`, ADR-079): the ones at work stay, and count.
+    /// A stop rolls back the open transactions not at work (`finishing`, ADR-079): the ones at work stay, and count. One
+    /// rolled back is kept as ended, so its session's next statement and its suspended portal are told the stop ended it
+    /// (57P01, ADR-082), never let read on.
     #[cfg(feature = "doors")]
     #[tokio::test(start_paused = true)]
     async fn a_stop_rolls_back_the_open_transactions_not_at_work() {
@@ -4949,14 +4979,13 @@ mod tests {
         a.book.lock().unwrap().txns.insert("ann~a".into(), txn(State::Open, Instant::now(), 0));
         a.book.lock().unwrap().txns.insert("ann~c".into(), txn(State::Ended(Instant::now()), Instant::now(), 0));
         assert_eq!(finishing(&a), 3, "a, d and e are at work");
-        {
-            let book = a.book.lock().unwrap();
-            let mut left: Vec<&String> = book.txns.keys().collect();
-            left.sort();
-            assert_eq!(left, vec!["ann~a", "ann~c", "ann~d", "ann~e"], "b, quiet and open, is rolled back");
-        }
+        let ended = |s: &str| a.book.lock().unwrap().txns.get(s).is_some_and(|t| t.state != State::Open);
+        assert_eq!(["ann~a", "ann~b", "ann~c", "ann~d", "ann~e"].map(ended), [false, true, true, false, false], "b, quiet and open, is rolled back, and kept as ended");
+        let said = |s: &str| ended_in(&a, s).map(|i| [i.ended(), i.commit()].map(|e| (crate::codes::of(&e), e.to_string())));
+        assert!(said("ann~b").is_some_and(|both| both.iter().all(|(code, w)| *code == "57P01" && w.contains("its transaction was rolled back"))), "b's session is told its node's stop ended it: {:?}", said("ann~b"));
+        assert!(said("ann~c").is_some_and(|both| both.iter().all(|(code, _)| *code == "25P03")), "c, ended by its idle time, keeps its own words");
         assert_eq!(finishing(&a), 3, "a second look counts the same");
-        assert_eq!(a.book.lock().unwrap().txns.len(), 4, "and removes nothing more");
+        assert_eq!(a.book.lock().unwrap().txns.len(), 5, "and removes nothing");
     }
 
     #[test]

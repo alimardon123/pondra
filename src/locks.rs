@@ -400,8 +400,8 @@ async fn enter(node: &NodeState, t: &Arc<Mutex<Table>>, owner: &str, table: &str
             }
             t.renew(owner, now);
         }
-        if node.drain.draining() {
-            return Err(coded("57P01", "this node is stopping: its lock waits end, and its transaction with them"));
+        if ends_waits(node) {
+            return Err(coded("57P01", STOPPED));
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(coded("55P03", format!("canceling statement due to lock timeout: {table} is being written")));
@@ -437,6 +437,18 @@ impl Drop for Queued {
     }
 }
 
+/// Does `node`'s drain end its lock waits now? A stop lets them go on while it waits for the transactions at work
+/// (`Drain::waits`: within `PONDRA_DRAIN_SECS`, before a second signal), as a statement waiting for a row lock is one
+/// (ADR-082): the stop's sweep rolls back an idle holder here (`txn::finishing`), and a holder at work ends by itself, so
+/// the waiter is granted and its transaction finishes. Past the bound, and at a restart to rejoin or follow (ADR-079
+/// rule 5), they end at once, and the client asks another node.
+fn ends_waits(node: &NodeState) -> bool {
+    node.drain.draining() && !(node.drain.stopping() && node.drain.waits(crate::env::secs("PONDRA_DRAIN_SECS")))
+}
+
+/// What a lock wait a drain ends answers (57P01).
+const STOPPED: &str = "this node is stopping: its lock waits end, and its transaction with them";
+
 async fn wait_for(node: &NodeState, t: &Arc<Mutex<Table>>, owner: &str, key: &str, mut rx: oneshot::Receiver<()>, token: u64, wait: Option<Duration>) -> Result<()> {
     let mut place = Queued { t: t.clone(), key: key.to_string(), token, done: false };
     let deadline = wait.map(|w| Instant::now() + w);
@@ -456,11 +468,10 @@ async fn wait_for(node: &NodeState, t: &Arc<Mutex<Table>>, owner: &str, key: &st
             place.done = true;
             return Ok(());
         }
-        // (a stopping node's waits end at once: its transaction is refused, and the client asks another node)
-        if node.drain.draining() {
+        if ends_waits(node) {
             table.cancel(key, token, now);
             place.done = true;
-            return Err(coded("57P01", "this node is stopping: its lock waits end, and its transaction with them"));
+            return Err(coded("57P01", STOPPED));
         }
         if deadline.is_some_and(|d| now >= d) {
             table.cancel(key, token, now);
@@ -543,8 +554,8 @@ const ANSWERS: [&str; 4] = ["40P01", "55P03", "40001", "57P01"];
 /// granted at. A refusal keeps the leader's SQLSTATE. A lock wait is bounded: the leader answers within
 /// the wait the request names (what is left of the `lock_timeout`); a leader that doesn't answer in time
 /// (a lost request, a partition) is asked again, and the place it may have left is replaced, not doubled
-/// (`Table::ask`). `node` calls the leader. A take ends its waits at once when its node stops (57P01); a release or a
-/// renewal (`tell`) is asked once, whatever its node's drain says: a stopping node's releases end the others' waits.
+/// (`Table::ask`). `node` calls the leader. A take's waits end when its node's drain says (`ends_waits`, 57P01); a release
+/// or a renewal (`tell`) is asked once, whatever its node's drain says: a stopping node's releases end the others' waits.
 pub async fn ask(node: &NodeState, addr: &str, r: &Req) -> Result<u64> {
     if r.release || r.renew {
         // (asked once: a release or a renewal that doesn't land is the lease's to end, and the next renewal says it again)
@@ -582,8 +593,8 @@ async fn post_within(node: &NodeState, addr: &str, req: &Req, limit: Duration, s
                 Err(_) => None,
             }),
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                if stops && node.drain.draining() {
-                    return Err(coded("57P01", "this node is stopping: its lock waits end, and its transaction with them"));
+                if stops && ends_waits(node) {
+                    return Err(coded("57P01", STOPPED));
                 }
             }
         }
@@ -1164,6 +1175,37 @@ mod tests {
         assert_eq!(crate::codes::of(&err), "55P03", "and fails its transaction: `txn::failed`");
         release(&lake, "A");
         newer.await.expect("joined").expect("the newer one gets k");
+        release(&lake, "B");
+    }
+
+    /// A stop lets a lock wait go on while it waits for the transactions at work (ADR-082): the waiter is granted once
+    /// the holder lets go, as the stop's sweep makes an idle holder do. A restart, and a stop past its bound (a second
+    /// signal), end a wait at once with 57P01.
+    #[tokio::test]
+    async fn a_stop_lets_a_lock_wait_go_on_within_its_bound() {
+        let lake = Lake::open(&format!("memory://test-locks-{}", uuid::Uuid::new_v4()), true, false, NodeState::unhosted()).await.expect("a lake");
+        let k = || vec!["k".to_string()];
+        let stopping = crate::node_state::NodeState::unhosted();
+        take(&stopping, &lake, "A", &k(), None, None).await.expect("A takes k");
+        stopping.drain.stop_begins();
+        stopping.drain.begin();
+        let waiter = tokio::spawn({
+            let (lake, node) = (lake.clone(), stopping.clone());
+            async move { take(&node, &lake, "B", &["k".to_string()], None, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiter.is_finished(), "B still waits: the stop waits for its transaction");
+        release(&lake, "A");
+        waiter.await.expect("joined").expect("B gets k once A lets go");
+        // (a restart to rejoin or follow drains with no stop begun: its waits end at once)
+        let restarting = crate::node_state::NodeState::unhosted();
+        restarting.drain.begin();
+        let err = take(&restarting, &lake, "C", &k(), None, None).await.expect_err("a restart's wait ends");
+        assert_eq!(crate::codes::of(&err), "57P01");
+        // (past the stop's bound: a second signal hurries it)
+        stopping.drain.hurried.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = take(&stopping, &lake, "D", &k(), None, None).await.expect_err("past the bound, the wait ends");
+        assert_eq!(crate::codes::of(&err), "57P01");
         release(&lake, "B");
     }
 

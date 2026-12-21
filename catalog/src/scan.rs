@@ -33,6 +33,9 @@ pub struct Outside {
     /// Its data sequence number (Iceberg's: equality deletes apply to files older than them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
+    /// Its first row's `_row_id` (Iceberg v3's `first_row_id`): a row that stores none has this plus its place in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_row: Option<i64>,
     /// Its rows are a guess from its size (its table's log doesn't count them): an estimate for the planner, never an answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guessed: bool,
@@ -45,6 +48,29 @@ pub struct Table {
     pub field_ids: std::collections::BTreeMap<String, i64>, // column -> its field id
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_mapping: Option<String>, // files written without ids: which names are which ids (JSON)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lineage: bool, // its rows have Iceberg v3's row lineage (`LINEAGE_IDS`), which a query that names it reads
+}
+
+/// The field ids of Iceberg v3's row lineage columns (`text::LINEAGE`'s, in its order), which the spec reserves: a column
+/// a table's `field_ids` give one of is read as the spec says (`read`).
+pub const LINEAGE_IDS: [i64; 2] = [2147483540, 2147483539];
+
+/// `meta` with Iceberg v3's row lineage columns (`text::LINEAGE`, by the field ids the spec reserves for them), for a
+/// statement that names one (`mentioned::lineage`): a v3 table's rows read with theirs (`read`), its `*` without them
+/// (`sys::hide`). A table of an older version (`Table::lineage`, from its metadata: `read_iceberg::resolve_metadata`), or
+/// a column of its own by that name, as it is.
+#[cfg(feature = "lake")]
+pub fn with_lineage(meta: Arc<crate::store::TableMeta>) -> Arc<crate::store::TableMeta> {
+    let Some(t) = meta.outside.as_ref().filter(|t| t.lineage) else { return meta };
+    let added: Vec<(&str, i64)> = crate::text::LINEAGE.into_iter().zip(LINEAGE_IDS).filter(|(n, _)| !t.field_ids.contains_key(*n)).collect();
+    if added.is_empty() {
+        return meta;
+    }
+    let mut m = (*meta).clone();
+    m.append_columns(added.iter().map(|(n, _)| (n.to_string(), "Int64".to_string())));
+    m.outside.as_mut().expect("its table").field_ids.extend(added.iter().map(|(n, id)| (n.to_string(), *id)));
+    Arc::new(m)
 }
 
 /// Rows deleted from a file, by position or (Iceberg's equality deletes) by value.
@@ -136,7 +162,7 @@ pub fn read<'a>(ctx: &'a datafusion::prelude::SessionContext, files: &'a [&'a cr
 
 /// `read`'s body, as its box polls it.
 async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::data_file::DataFile], schema: &SchemaRef, table: Option<&Table>) -> Result<datafusion::prelude::DataFrame> {
-    use datafusion::prelude::{cast, ident};
+    use datafusion::prelude::{cast, coalesce, ident};
     let first = files.first().context("no files")?;
     let url = url_of(&first.path)?;
     let store = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;
@@ -150,8 +176,15 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     let file_schema = Arc::new(Schema::new(schema.fields().iter().filter(|f| !partition.contains(f.name())).map(with_id).collect::<Vec<_>>()));
     let mut partition_fields = partition.iter().map(|p| field(p)).collect::<Result<Vec<_>>>()?;
     let equality = files.iter().any(|f| f.outside.iter().flat_map(|o| o.deletes.iter()).any(|d| matches!(d, Delete::Equality { .. })));
-    if equality {
-        partition_fields.push(crate::scan::field(SEQ, datafusion::arrow::datatypes::DataType::Int64)); // (each file's data sequence number)
+    // Iceberg v3's row lineage, where `schema` has its columns (`LINEAGE_IDS`): a row's `_row_id` as stored, or where it
+    // stores none its file's first id plus its place there; its last update's sequence number as stored, or its file's.
+    let lineage = |f: &FieldRef| ids.get(f.name()).and_then(|id| LINEAGE_IDS.iter().position(|l| l == id));
+    let lineaged = schema.fields().iter().any(|f| lineage(f).is_some());
+    if equality || lineaged {
+        partition_fields.push(crate::scan::field(SEQ, DataType::Int64)); // (each file's data sequence number)
+    }
+    if lineaged {
+        partition_fields.push(crate::scan::field(FIRST, DataType::Int64));
     }
     let lists: Vec<Vec<Delete>> = files.iter().map(|f| f.outside.as_ref().map(|o| o.deletes.clone()).unwrap_or_default()).collect();
     let gone = gone(ctx, &lists).await?;
@@ -161,8 +194,11 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
         let key = key_of(&f.path, &url)?;
         let values = f.outside.as_ref().map(|o| o.values.clone()).unwrap_or_default();
         let mut partition = values.iter().zip(&partition_fields).map(|((_, v), p)| Ok(ScalarValue::Utf8(v.clone()).cast_to(p.data_type())?)).collect::<Result<Vec<_>>>()?;
-        if equality {
+        if equality || lineaged {
             partition.push(ScalarValue::Int64(Some(f.outside.as_ref().and_then(|o| o.seq).unwrap_or(0))));
+        }
+        if lineaged {
+            partition.push(ScalarValue::Int64(f.outside.as_ref().and_then(|o| o.first_row)));
         }
         let (rows, counted) = match (&gone, f.outside.as_ref().and_then(|o| o.rows)) {
             (Some(_), None) => (footer_rows(ctx, &store, &key, f.bytes).await?, true),
@@ -181,12 +217,23 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
         c.read.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let adapter = (!ids.is_empty()).then(|| Arc::new(ById { ids: ids.clone(), mapping: table.and_then(|t| t.name_mapping.as_deref()).map(name_mapping).unwrap_or_default() }) as _);
-    let df = ctx.read_table(Arc::new(Files { store, file_schema, partition: partition_fields, files: out, adapter, row: None }))?;
+    let row = lineaged.then(|| crate::file_formats::place(ROW));
+    let df = ctx.read_table(Arc::new(Files { store, file_schema, partition: partition_fields, files: out, adapter, row }))?;
     let df = if equality { without_equal(ctx, df, files).await? } else { df };
-    Ok(df.select(schema.fields().iter().map(|f| cast(ident(f.name()), f.data_type().clone()).alias(f.name())).collect::<Vec<_>>())?)
+    Ok(df.select(schema.fields().iter().map(|f| {
+        let read = match lineage(f) {
+            Some(0) => coalesce(vec![ident(f.name()), ident(FIRST) + ident(ROW)]),
+            Some(_) => coalesce(vec![ident(f.name()), ident(SEQ)]),
+            None => ident(f.name()),
+        };
+        cast(read, f.data_type().clone()).alias(f.name())
+    }).collect::<Vec<_>>())?)
 }
 
 const SEQ: &str = "__pondra_seq";
+// (Iceberg v3's row lineage: each file's first row id, each row's place in its file)
+const FIRST: &str = "__pondra_first_row";
+const ROW: &str = "__pondra_row";
 
 /// `files` as `own` lists them from `of` (in its order), each file `cuts` names read by its byte ranges there instead of
 /// whole (a spread query's share of a big file of the lake's own: `spmd::deal`), each range with its share of the file's

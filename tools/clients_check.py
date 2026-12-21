@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pondra as dbt and BI tools use it (ADR-030): its Postgres port, with Postgres's catalog.
 
-  clients_check.py [dbt,psql,sqlalchemy,psycopg,jdbc,odbc,adbc,npgsql,params,types] [--port 8870] [--pg16 PORT]
+  clients_check.py [dbt,psql,sqlalchemy,psycopg,jdbc,odbc,adbc,npgsql,params,types,fdw] [--port 8870] [--pg16 PORT]
 
-  (params, sqlalchemy and types compare with a Postgres 16 running on PORT with --pg16, else start one under the work folder.)
+  (params, sqlalchemy, types and fdw use a Postgres 16 running on PORT with --pg16, else start one under the work folder.)
 
 - dbt: a project with seeds, a view, a table, incremental models (delete+insert, merge,
   append), a snapshot and data tests, run twice — the second time with changed seeds, so views
@@ -12,7 +12,8 @@
 - psql: `\\dt`, `\\d`, `\\dv`, `\\dn`, `\\df`, `\\l`, `\\du` show the lake's tables, columns (types,
   NOT NULL, defaults, keys), views, schemas, functions and databases; `\\dT+` lists an enum type
   with its labels in order, and `\\d` shows a column of it by the type's name; a cursor in a
-  transaction; Ctrl-C (SIGINT) on a running statement cancels it.
+  transaction; Ctrl-C (SIGINT) on a running statement cancels it; a plain `EXPLAIN` answers in Postgres's text
+  shape (one `QUERY PLAN` column, its first line ending `(cost=… rows=… width=…)`), EXPLAIN VERBOSE in ours.
 - sqlalchemy: the inspector (schemas, tables, views, columns, primary keys, a view's definition,
   an enum type's labels), with psycopg 2 and 3; pandas' `to_sql` and `read_sql`; and the inspector's
   reading of one table (named UNIQUE and CHECK constraints, defaults, identity, a sequence, indexes,
@@ -42,10 +43,14 @@
   psycopg 3 (text, binary, EnumInfo), asyncpg (its own introspection of the enum's oid), pgjdbc and
   Npgsql 4.0 and 8 read them: the same as from Postgres 16, the enum's oid compared as pg_type's.
 
+- fdw: a Postgres 16's own postgres_fdw pointed at the node: IMPORT FOREIGN SCHEMA (Postgres's types), an aggregate
+  pushed down whole, a join with a table of its own, a prepared `$1` sent as a parameter, INSERT, UPDATE and DELETE,
+  ANALYZE, and `use_remote_estimate` (our EXPLAIN's first line read as Postgres's): each answer the node's own.
+
 Needs: dbt-postgres (`PONDRA_DBT`, else `dbt` on PATH), Postgres 16's binaries
 (`PONDRA_PG_BIN`, else /usr/lib/postgresql/16/bin), java and javac with pgjdbc's jar
 (`PGJDBC_JAR`, else fetched once), psqlODBC with pyodbc, the .NET SDK (`dotnet`, with NuGet),
-psycopg 3 (`params` is skipped by name without it), asyncpg.
+psycopg 3 (`params` is skipped by name without it), asyncpg, Postgres 16's contrib (postgres_fdw).
 """
 import argparse, contextlib, datetime as dt, decimal, json, math, os, pwd, re, shutil, subprocess, sys, tempfile, time, uuid
 
@@ -195,7 +200,13 @@ def psql_check(pg):
     stop = subprocess.run(["timeout", "-s", "INT", "1", "psql", "-h", "127.0.0.1", "-p", str(pg), "-U", "u", "-d", "lake", "-X", "-c",
                            "SELECT count(*) FROM range(1, 40000) a CROSS JOIN range(1, 40000) b WHERE a.value * b.value % 1000003 = 7"],
                           capture_output=True, text=True, env={**os.environ, "PGPASSWORD": PASSWORD}, timeout=120)
+    explained = out["EXPLAIN"] = psql(pg, "EXPLAIN SELECT id, name FROM users WHERE id < 5")
+    verbose = out["EXPLAIN VERBOSE"] = psql(pg, "EXPLAIN VERBOSE SELECT id FROM users")
     checks = {
+        "psql: a plain EXPLAIN in Postgres's text shape: one QUERY PLAN column, its first line ending in the costs tools read":
+            explained.splitlines()[0] == "QUERY PLAN" and re.search(r"  \(cost=0\.00\.\.(\d+)\.00 rows=\1 width=40\)$", explained.splitlines()[1]) is not None
+            and "logical_plan: " in explained and "|" not in explained.splitlines()[1],
+        "psql: EXPLAIN VERBOSE keeps our two columns (plan_type, plan)": verbose.splitlines()[0] == "plan_type|plan",
         "psql: a cursor in a transaction (DECLARE, FETCH, COMMIT)": "DECLARE CURSOR" in cursor and "ann" in cursor and "(1 row)" in cursor,
         "psql: Ctrl-C cancels a running statement: 57014 in Postgres's words": "canceling statement due to user request" in stop.stderr,
         "\\dt lists the tables on the search path (public), \\dt sales.* another schema's": all(x in out["\\dt"] for x in ("public|events|table", "public|users|table"))
@@ -265,6 +276,13 @@ def psycopg_check(pg):
         catalog_type = c.execute("SELECT a.atttypid FROM pg_attribute a JOIN pg_class k ON k.oid = a.attrelid "
                                  "WHERE k.relname = 'events' AND a.attname = 'tags'").fetchone()[0]
         checks["psycopg: a list of strings is text[] (1009) in the result and in pg_attribute"] = result_type == 1009 and catalog_type == 1009
+        # A plain EXPLAIN by the extended protocol (a parameter; a statement prepared by name): its Describe says
+        # Postgres's one QUERY PLAN column, the columns its rows come in.
+        for prepare in (False, True):
+            cur = c.execute("EXPLAIN SELECT id FROM users WHERE id = %s", (1,), prepare=prepare)
+            first = cur.fetchone()[0]
+            checks[f"psycopg: a plain EXPLAIN with a parameter{', prepared,' if prepare else ''} is described and answered as one QUERY PLAN column"] = \
+                [d.name for d in cur.description] == ["QUERY PLAN"] and re.search(r"  \(cost=0\.00\.\.\d+\.00 rows=\d+ width=8\)$", first) is not None
         c.execute("CREATE TABLE ten_k (id BIGINT)")
         c.execute("INSERT INTO ten_k SELECT value FROM range(1, 10001)")
     with psycopg.connect(url) as c:
@@ -352,6 +370,75 @@ REFLECT = ["CREATE SCHEMA refl",
            "CREATE INDEX items_qty_idx ON refl.items (qty)",
            "CREATE SEQUENCE refl.steps START 10 INCREMENT 2",
            "CREATE VIEW refl.items_v AS SELECT id, code FROM refl.items"]
+
+
+# ---------------------------------------------------------------- postgres_fdw
+
+def pg16_psql(port, *commands):
+    """psql on the Postgres 16 (its superuser, its own database), the commands in one session; tuples only."""
+    args = ["psql", "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", "-d", "postgres", "-X", "-A", "-t", "-F", "|"]
+    for c in commands:
+        args += ["-c", c]
+    r = subprocess.run(args, capture_output=True, text=True, timeout=120)
+    return r.stdout + r.stderr
+
+
+def fdw_check(pg, port, work, pg16=None):
+    """A Postgres 16's own postgres_fdw reaching the node, the shape of "keep Postgres, add the lake": IMPORT FOREIGN
+    SCHEMA with the right types, an aggregate pushed down whole (EXPLAIN VERBOSE's `Relations: Aggregate on`), a join
+    with a table of the Postgres's own, a prepared `$1` sent as a parameter (a generic plan), INSERT, UPDATE and DELETE,
+    ANALYZE, and `use_remote_estimate`, which reads our EXPLAIN's first line in Postgres's text shape (E1). Each answer
+    is the one the node gives itself."""
+    if pg16:
+        return _fdw(pg, port, pg16)
+    with postgres16(work, pg + 2):
+        return _fdw(pg, port, pg + 2)
+
+
+def _fdw(pg, port, ref):
+    sql(port, "CREATE TABLE hits (id BIGINT PRIMARY KEY, region VARCHAR, amount DOUBLE, day DATE)")
+    sql(port, "INSERT INTO hits SELECT value, 'r' || CAST(value % 7 AS VARCHAR), value * 0.5, DATE '2026-06-01' + CAST(value % 30 AS INT) FROM range(0, 1000)")
+    here = lambda q: [tuple(str(v) for v in r.values()) for r in sql(port, q)]  # (the node's own answer, over HTTP)
+    said = {"setup": pg16_psql(ref, "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
+                               f"CREATE SERVER pondra FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '127.0.0.1', port '{pg}', dbname 'lake')",
+                               f"CREATE USER MAPPING FOR CURRENT_USER SERVER pondra OPTIONS (user 'u', password '{PASSWORD}')",
+                               "CREATE SCHEMA p", "IMPORT FOREIGN SCHEMA public LIMIT TO (hits, users) FROM SERVER pondra INTO p",
+                               "CREATE TABLE regions (region text PRIMARY KEY, manager text)",
+                               "INSERT INTO regions SELECT 'r' || i, 'm' || (i % 3) FROM generate_series(0, 6) i")}
+    rows = lambda out: [tuple(line.split("|")) for line in out.strip().splitlines()]
+    grouped = "SELECT region, count(*), sum(amount) FROM {} WHERE day >= DATE '2026-06-10' GROUP BY region ORDER BY region"
+    said["types"] = pg16_psql(ref, "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = 'p' ORDER BY table_name, ordinal_position")
+    said["pushed"] = pg16_psql(ref, "EXPLAIN (VERBOSE, COSTS OFF) " + grouped.format("p.hits"))
+    said["grouped"] = pg16_psql(ref, grouped.format("p.hits"))
+    joined = "SELECT r.manager, sum(h.amount) FROM p.hits h JOIN regions r USING (region) GROUP BY r.manager ORDER BY 1"
+    said["joined"] = pg16_psql(ref, joined)
+    managers = {}
+    for region, total in here("SELECT region, sum(amount) AS total FROM hits GROUP BY region"):
+        managers[f"m{int(region[1:]) % 3}"] = managers.get(f"m{int(region[1:]) % 3}", 0) + float(total)
+    said["prepared"] = pg16_psql(ref, "SET plan_cache_mode = force_generic_plan", "PREPARE q(bigint) AS SELECT id, region, amount FROM p.hits WHERE id = $1",
+                                 "EXPLAIN (VERBOSE, COSTS OFF) EXECUTE q(43)", "EXECUTE q(43)", "EXECUTE q(44)")
+    said["writes"] = pg16_psql(ref, "INSERT INTO p.hits VALUES (9000001, 'r9', 1.0, DATE '2026-12-20')", "SELECT amount FROM p.hits WHERE id = 9000001",
+                               "UPDATE p.hits SET amount = 2 WHERE id = 9000001", "SELECT amount FROM p.hits WHERE id = 9000001")
+    seen = here("SELECT amount FROM hits WHERE id = 9000001")  # (the node's own reading of the Postgres's writes)
+    said["deleted"] = pg16_psql(ref, "DELETE FROM p.hits WHERE id = 9000001", "SELECT count(*) FROM p.hits")
+    said["analyze"] = pg16_psql(ref, "ANALYZE p.hits", "SELECT reltuples FROM pg_class WHERE oid = 'p.hits'::regclass")
+    estimated = "SELECT region, count(*) FROM p.hits WHERE id < 100 GROUP BY region ORDER BY region"
+    said["estimates"] = pg16_psql(ref, "ALTER SERVER pondra OPTIONS (ADD use_remote_estimate 'true')", "EXPLAIN " + estimated, estimated, joined)
+    checks = {
+        "fdw: IMPORT FOREIGN SCHEMA makes the foreign tables with Postgres's types": all(x in said["types"] for x in
+            ("hits|id|bigint", "hits|region|text", "hits|amount|double precision", "hits|day|date", "users|joined|timestamp with time zone")),
+        "fdw: an aggregate with a filter and ORDER BY is pushed down whole, and answers as the node does": "Relations: Aggregate on (p.hits)" in said["pushed"]
+            and rows(said["grouped"]) == [(r, n, str(float(s)).removesuffix(".0")) for r, n, s in here(grouped.format("hits"))],
+        "fdw: a join with the Postgres's own table answers as the node's rows say": [(m, float(s)) for m, s in rows(said["joined"])] == sorted(managers.items()),
+        "fdw: a prepared $1 goes as a parameter (a generic plan) and finds its row": "id = $1" in said["prepared"] and "43|r1|21.5" in said["prepared"] and "44|r2|22" in said["prepared"],
+        "fdw: INSERT and UPDATE through the foreign table, which the node sees": said["writes"].split() == ["INSERT", "0", "1", "1", "UPDATE", "1", "2"] and seen == [("2.0",)],
+        "fdw: DELETE through it, the table as it was": said["deleted"].split() == ["DELETE", "1", "1000"],
+        "fdw: ANALYZE reads the table's rows": said["analyze"].split() == ["ANALYZE", "1000"],
+        "fdw: use_remote_estimate plans from our EXPLAIN (its first line, Postgres's shape) and answers the same": "could not interpret" not in said["estimates"]
+            and "Foreign Scan" in said["estimates"] and "ERROR" not in said["estimates"]
+            and [r for r in rows(said["estimates"]) if len(r) == 2 and r[0].startswith("r")] == [(r, n) for r, n in here(estimated.replace("p.hits", "hits"))],
+    }
+    return checks, {k: v[:1500] for k, v in said.items() if "ERROR" in v or not v.strip()}
 
 
 def as_owner(args):
@@ -897,7 +984,7 @@ def params_part(pg, work, pg16):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("parts", nargs="?", default="dbt,psql,sqlalchemy,psycopg,jdbc,odbc,adbc,npgsql,params,types")
+    ap.add_argument("parts", nargs="?", default="dbt,psql,sqlalchemy,psycopg,jdbc,odbc,adbc,npgsql,params,types,fdw")
     ap.add_argument("--port", type=int, default=8870)
     ap.add_argument("--pg16", type=int, default=None, help="a Postgres 16 already running on this port, for params (else one is started)")
     A = harness.A = ap.parse_args()
@@ -915,7 +1002,7 @@ def main():
             try:
                 checks, info = {"dbt": lambda: dbt_check(pg, work), "psql": lambda: psql_check(pg), "sqlalchemy": lambda: sqlalchemy_check(pg, A.port, work, A.pg16), "psycopg": lambda: psycopg_check(pg),
                                 "jdbc": lambda: jdbc_check(pg, work), "odbc": lambda: odbc_check(pg), "adbc": lambda: adbc_check(pg), "npgsql": lambda: npgsql_check(pg, work),
-                                "params": lambda: params_part(pg, work, A.pg16), "types": lambda: types_check(pg, work, A.pg16)}[part]()
+                                "params": lambda: params_part(pg, work, A.pg16), "types": lambda: types_check(pg, work, A.pg16), "fdw": lambda: fdw_check(pg, A.port, work, A.pg16)}[part]()
             except Exception as e:  # noqa: BLE001 (a part that couldn't run fails)
                 checks, info = {f"{part}: ran": False}, {"error": f"{type(e).__name__}: {str(e)[:1500]}"}
             results.update(checks)

@@ -6092,13 +6092,26 @@ def described():
                     said = f"{type(e).__name__}: {e}"[:300]
                 if said is not True:
                     bad[f"{name} ({door})"] = said
+        # A plain EXPLAIN over Postgres answers in Postgres's text shape, described as it's sent, by the simple protocol
+        # and the extended one (a parameter; a statement prepared by name): one QUERY PLAN column, its first line ending
+        # in the costs postgres_fdw's remote estimates read (32 bytes a text, 8 a count). Flight keeps our two columns.
+        ex = "EXPLAIN SELECT l_returnflag, count(*) FROM lineitem WHERE l_orderkey > %s GROUP BY l_returnflag"
+        explained = {}
+        for way, cur, prepare in (("simple", psycopg.ClientCursor(pg), None), ("extended", pg.cursor(), False), ("prepared", pg.cursor(), True)):
+            cur.execute(ex, (0,), prepare=prepare)
+            explained[way] = ([d.name for d in cur.description], cur.fetchall()[0][0])
+        shaped = all(names == ["QUERY PLAN"] and re.search(r"  \(cost=0\.00\.\.(\d+)\.00 rows=\1 width=40\)$", first) for names, first in explained.values())
+        flight_columns = client.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": ex % 0}))).schema.names
+        if not shaped or flight_columns != ["plan_type", "plan"]:
+            bad["a plain EXPLAIN"] = {"postgres": explained, "flight": flight_columns}
         conn.close()
         pg.close()
     finally:
         node.kill()
     if bad:
         print("described otherwise than sent:", json.dumps(bad, indent=1, default=str), file=sys.stderr)
-    checks = {f"a query is described as it's sent: TPC-H's {len(queries) - 4} and four decimal shapes, over Flight, ADBC and Postgres": not bad}
+    checks = {f"a query is described as it's sent: TPC-H's {len(queries) - 4} and four decimal shapes, over Flight, ADBC and Postgres, "
+              "and a plain EXPLAIN over Postgres in Postgres's text shape (Flight's in ours)": not bad}
     print(json.dumps({"described": checks}))
     return all(checks.values())
 
@@ -23047,16 +23060,23 @@ def waits():
     checks["a follower's ROLLBACK lets its locks go on the leader: the waiter there gets the row within 1 s"] = \
         grant.get("r") == "ok" and grant.get("at", t_roll + 99) - t_roll < 1.0 and lr_end == "ok"
 
-    # A follower told to stop ends its lock waits at once (57P01), not at lock_timeout; its exit follows.
+    # A follower told to stop lets its lock wait go on within the stop's bound (ADR-082): the holder's COMMIT on the
+    # leader grants it, the waiter's transaction is taken to its COMMIT, and the follower's exit follows. (The holder
+    # commits well inside the idle end's 2 s, so it is its COMMIT that lets go.)
     dr_h, dr_w = pl(), pf()
     dr_h.execute("BEGIN"); dr_h.execute("UPDATE dl SET v = v + 1 WHERE id = 8")
     dr_w.execute("BEGIN")
     th_dr, got_dr = in_thread(dr_w, "UPDATE dl SET v = v + 1 WHERE id = 8")
     time.sleep(0.5)
     rf.p.send_signal(signal.SIGTERM)
-    th_dr.join(60)
+    time.sleep(0.6)  # (past the stop's first ticks, which ended the wait before ADR-082)
+    waited = th_dr.is_alive()
     dr_end = code(dr_h, "COMMIT")
-    checks["a follower told to stop ends its lock waits at once (57P01), not at lock_timeout"] = got_dr["code"] == "57P01" and got_dr["secs"] < 10 and dr_end == "ok"
+    th_dr.join(60)
+    w_end = code(dr_w, "COMMIT")
+    info["stopping follower's lock wait"] = {"waited": waited, "got": got_dr, "holder": dr_end, "waiter's commit": w_end}
+    checks["a follower told to stop lets its lock wait go on (ADR-082): the holder's COMMIT grants it, and the waiter's COMMIT lands"] = \
+        waited and got_dr.get("code") == "ok" and dr_end == "ok" and w_end == "ok"
     try:
         rf.p.wait(timeout=60)
     except Exception:
@@ -31041,10 +31061,12 @@ def rollups():
         tmp.execute("INSERT INTO t VALUES (1, 'temp', DATE '2026-12-01', 5, 1.00, 0), (2, 'temp', DATE '2026-12-02', 7, 2.00, 0)")
         tv.execute("CREATE TEMP VIEW t AS SELECT CAST(1 AS BIGINT) AS id, 'view' AS region, DATE '2026-12-01' AS day, CAST(3 AS BIGINT) AS qty, "
                    "CAST(1.50 AS DECIMAL(10, 2)) AS price, CAST(0 AS BIGINT) AS batch")
-        info["temp"] = {"table": answer(tmp, q), "view": answer(tv, q), "explain table": explained(tmp, q)[:300], "explain view": explained(tv, q)[:300]}
+        # (each EXPLAIN looked at whole, and kept cut: over Postgres its physical plan comes first, its logical plan after)
+        temp_plans = explained(tmp, q) + explained(tv, q)
+        info["temp"] = {"table": answer(tmp, q), "view": answer(tv, q), "explain": temp_plans[:300]}
         checks["a session's TEMP TABLE t and TEMP VIEW t are read in the lake's t's place, never by_day"] = \
             info["temp"]["table"][1:] == ([("temp", "12", "2", "5", "7")],) and info["temp"]["view"][1:] == ([("view", "3", "1", "3", "3")],) \
-            and "by_day" not in info["temp"]["explain table"] + info["temp"]["explain view"]
+            and "by_day" not in temp_plans
         tmp.close()
         tv.close()
         # rows a request sends with it are bound by name: they shadow the lake's t, so by_day must not answer for them (H3)
@@ -31060,9 +31082,10 @@ def rollups():
             sent_got = call(A.port, "POST", "/sql", body, headers={"content-type": "application/vnd.pondra.request"})
         except Exception as e:
             sent_got = f"{type(e).__name__}: {e}"[:300]
-        info["sent"] = {"answer": sent_got, "explain": explained(on, sent_sql)[:300]}
+        sent_plan = explained(on, sent_sql)
+        info["sent"] = {"answer": sent_got, "explain": sent_plan[:300]}
         checks["rows sent with a request (a table t of two rows) answer their own GROUP BY, never by_day"] = \
-            sent_got == [{"region": "sent", "n": 2, "q": 12}] and "by_day" in info["sent"]["explain"]
+            sent_got == [{"region": "sent", "n": 2, "q": 12}] and "by_day" in sent_plan
         # a REPEATABLE READ transaction reads as of its snapshot: the view's newer rows raise no false 40001 (M1)
         rr = connect(False)
         rr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
@@ -31082,17 +31105,20 @@ def rollups():
         v = answer(off, "SELECT max(_version) FROM t")[1][0][0]
         on.execute(f"INSERT INTO t VALUES {values(rows(3100, 20, 8))}")
         s = f"SELECT * FROM pv AT (VERSION => {v}) ORDER BY region"
-        info["stored"] = {"on": answer(on, s), "off": answer(off, s), "explain": explained(on, s)[:300]}
+        stored_plan = explained(on, s)
+        info["stored"] = {"on": answer(on, s), "off": answer(off, s), "explain": stored_plan[:300]}
         checks["a stored view's query over a GROUP BY reads its table: AT (VERSION) answers as with rollups off, never by_day"] = \
-            info["stored"]["on"] == info["stored"]["off"] and info["stored"]["on"][0] != "error" and "by_day" not in info["stored"]["explain"]
+            info["stored"]["on"] == info["stored"]["off"] and info["stored"]["on"][0] != "error" and "by_day" not in stored_plan
         checks["after that INSERT (stored SQL), every query answers alike"] = alike("stored")
         on.execute("DROP VIEW pv")
         # another dialect plans the rewritten text again, where "region" is a string: no rewrite in it (M3)
         my = connect(False)
         my.execute("SET datafusion.sql_parser.dialect = 'mysql'")
-        info["dialect"] = {name: {"on": answer(my, qq), "off": answer(off, qq), "explain": explained(my, qq)[:300]} for name, qq in QUERIES.items()}
+        info["dialect"] = {name: {"on": answer(my, qq), "off": answer(off, qq), "explain": explained(my, qq)} for name, qq in QUERIES.items()}
         checks["in a session that parses MySQL, every query answers as with rollups off, never by_day"] = all(
             d["on"] == d["off"] and d["on"][0] != "error" and "by_day" not in d["explain"] for d in info["dialect"].values())
+        for d in info["dialect"].values():
+            d["explain"] = d["explain"][:300]
         my.close()
         changes = [
             ("an INSERT", [f"INSERT INTO t VALUES {values(rows(600, 40, 3))}"]),

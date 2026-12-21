@@ -78,14 +78,28 @@ impl Mentioned {
 /// Whether `sql` names a system column, and whether it names `_deleted`: as a word of the SQL (a name, quoted or not),
 /// not of a string or a comment. The text's tokens are read only where its bytes hold one of those words.
 pub fn columns(sql: &str) -> (bool, bool) {
-    let has = |w: &str| crate::text::contains_ci(sql, w);
-    let (system, deleted) = (crate::text::NAMES.iter().any(|n| has(n)), has("_deleted"));
-    if !system && !deleted {
-        return (false, false);
+    let [system, deleted] = words(sql, [&crate::text::NAMES[..], &["_deleted"]]);
+    (system, deleted)
+}
+
+/// Whether `sql` names Iceberg v3's row lineage (`text::LINEAGE`), as `columns` finds a system column: `_row_id` (`.0`,
+/// Pondra's own system column's name too) and `_last_updated_sequence_number` (`.1`). An Iceberg v3 table it reads then
+/// has them (`query::session_reading`, `scan::with_lineage`), and `*` over one leaves them out (`sys::hide`).
+pub fn lineage(sql: &str) -> (bool, bool) {
+    let [row, seq] = words(sql, [&[crate::text::ROW_ID][..], &[crate::text::LAST_UPDATED_SEQUENCE]]);
+    (row, seq)
+}
+
+/// For each of `sets`, whether `sql` has one of its names as a word of the SQL (a name, quoted or not), not of a string or
+/// a comment. The text's tokens are read once, and only where its bytes hold one of the names.
+pub fn words<const N: usize>(sql: &str, sets: [&[&str]; N]) -> [bool; N] {
+    let held = sets.map(|names| names.iter().any(|n| crate::text::contains_ci(sql, n)));
+    if !held.contains(&true) {
+        return held;
     }
-    let Some(tokens) = crate::text::tokens(sql) else { return (system, deleted) }; // (a text the tokenizer refuses: its words)
+    let Some(tokens) = crate::text::tokens(sql) else { return held }; // (a text the tokenizer refuses: its words)
     let word = |names: &[&str]| tokens.toks.iter().any(|t| matches!(t, Token::Word(w) if names.iter().any(|n| w.value.eq_ignore_ascii_case(n))));
-    (system && word(&crate::text::NAMES), deleted && word(&["_deleted"]))
+    std::array::from_fn(|i| held[i] && word(sets[i]))
 }
 
 /// The parts of a statement the walk reads names in: a query's, a COPY's query, what an EXPLAIN explains.
@@ -220,6 +234,16 @@ mod tests {
         assert_eq!(flags("SELECT * FROM t WHERE note = '_row_id' OR note = '_deleted' -- _version"), (false, false));
         assert_eq!(flags("SELECT _row_ids FROM t"), (false, false), "a word, not a part of one");
         assert_eq!(columns("SELECT _row_id FROM t WHERE s = 'it''s"), (true, false), "a text the tokenizer refuses: its words");
+    }
+
+    #[test]
+    fn iceberg_lineage_is_named_as_a_name_not_in_a_string() {
+        assert_eq!(lineage("SELECT _row_id FROM t"), (true, false));
+        assert_eq!(lineage("SELECT * FROM t ORDER BY \"_LAST_UPDATED_SEQUENCE_NUMBER\""), (false, true));
+        assert_eq!(lineage("SELECT * FROM t WHERE note = '_last_updated_sequence_number' -- _row_id"), (false, false));
+        assert_eq!(lineage("SELECT _version FROM t"), (false, false), "Pondra's own system columns are no lineage");
+        assert_eq!(words("SELECT _row_id, _deleted FROM t", [&["_version"][..], &["_deleted"], &["_row_id"]]), [false, true, true], "each set, one tokenize");
+        assert_eq!(columns("SELECT _last_updated_sequence_number FROM t"), (false, false), "nor is lineage a system column of Pondra's");
     }
 
     /// Only a query reads only: anything else may plan what its text doesn't show (`engine::Calls::every`).
