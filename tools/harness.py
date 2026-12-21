@@ -23060,16 +23060,23 @@ def waits():
     checks["a follower's ROLLBACK lets its locks go on the leader: the waiter there gets the row within 1 s"] = \
         grant.get("r") == "ok" and grant.get("at", t_roll + 99) - t_roll < 1.0 and lr_end == "ok"
 
-    # A follower told to stop ends its lock waits at once (57P01), not at lock_timeout; its exit follows.
+    # A follower told to stop lets its lock wait go on within the stop's bound (ADR-082): the holder's COMMIT on the
+    # leader grants it, the waiter's transaction is taken to its COMMIT, and the follower's exit follows. (The holder
+    # commits well inside the idle end's 2 s, so it is its COMMIT that lets go.)
     dr_h, dr_w = pl(), pf()
     dr_h.execute("BEGIN"); dr_h.execute("UPDATE dl SET v = v + 1 WHERE id = 8")
     dr_w.execute("BEGIN")
     th_dr, got_dr = in_thread(dr_w, "UPDATE dl SET v = v + 1 WHERE id = 8")
     time.sleep(0.5)
     rf.p.send_signal(signal.SIGTERM)
-    th_dr.join(60)
+    time.sleep(0.6)  # (past the stop's first ticks, which ended the wait before ADR-082)
+    waited = th_dr.is_alive()
     dr_end = code(dr_h, "COMMIT")
-    checks["a follower told to stop ends its lock waits at once (57P01), not at lock_timeout"] = got_dr["code"] == "57P01" and got_dr["secs"] < 10 and dr_end == "ok"
+    th_dr.join(60)
+    w_end = code(dr_w, "COMMIT")
+    info["stopping follower's lock wait"] = {"waited": waited, "got": got_dr, "holder": dr_end, "waiter's commit": w_end}
+    checks["a follower told to stop lets its lock wait go on (ADR-082): the holder's COMMIT grants it, and the waiter's COMMIT lands"] = \
+        waited and got_dr.get("code") == "ok" and dr_end == "ok" and w_end == "ok"
     try:
         rf.p.wait(timeout=60)
     except Exception:
