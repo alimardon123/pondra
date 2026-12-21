@@ -128,7 +128,8 @@ impl Fold {
 
     fn push(&mut self, b: RecordBatch) -> Result<usize> {
         let b = crate::query::cast_as(&b, &self.schema)?;
-        let rows = [0, 1, 2].map(|j| self.converters[j].convert_columns(&self.picks[j].iter().map(|&i| b.column(i).clone()).collect::<Vec<_>>()));
+        // (a float's -0.0 as 0.0, as `=` has them: one key, and no new version for a zero's sign, `zeros_in::zeroed`)
+        let rows = [0, 1, 2].map(|j| self.converters[j].convert_columns(&self.picks[j].iter().map(|&i| crate::zeros_in::zeroed(b.column(i))).collect::<Vec<_>>()));
         let [k, t, a] = rows;
         self.rows.push([k?, t?, a?]);
         self.batches.push(b);
@@ -139,7 +140,7 @@ impl Fold {
     pub(crate) fn keys_of(&self, keys: &[RecordBatch]) -> Result<Vec<OwnedRow>> {
         let mut out = vec![];
         for b in keys {
-            let cols = b.columns().iter().zip(&self.key).map(|(c, &i)| datafusion::arrow::compute::cast(c, self.schema.field(i).data_type())).collect::<Result<Vec<_>, _>>()?;
+            let cols = b.columns().iter().zip(&self.key).map(|(c, &i)| datafusion::arrow::compute::cast(c, self.schema.field(i).data_type()).map(|c| crate::zeros_in::zeroed(&c))).collect::<Result<Vec<_>, _>>()?;
             let rows = self.converters[0].convert_columns(&cols)?;
             out.extend(rows.iter().map(|r| r.owned()));
         }

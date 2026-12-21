@@ -457,9 +457,10 @@ impl std::fmt::Debug for Lookup {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Lookup({} rows)", self.rows.num_rows()) }
 }
 
-/// The key columns' values, and which rows can match (no NULL in them, unless NULLs match).
+/// The key columns' values, and which rows can match (no NULL in them, unless NULLs match). A float key's -0.0 is 0.0, as
+/// `=` and a plain join make them (`zeros_in::zeroed`): the keys are matched by their row bytes (audit 12-21 L4).
 fn keys_of(exprs: &[Expr], b: &RecordBatch, nulls_match: bool) -> Result<(Vec<ArrayRef>, Vec<bool>)> {
-    let cols = exprs.iter().map(|e| e.evaluate(b)?.into_array(b.num_rows())).collect::<Result<Vec<_>>>()?;
+    let cols = exprs.iter().map(|e| Ok(crate::zeros_in::zeroed(&e.evaluate(b)?.into_array(b.num_rows())?))).collect::<Result<Vec<_>>>()?;
     let ok = (0..b.num_rows()).map(|i| nulls_match || cols.iter().all(|c| c.is_valid(i))).collect();
     Ok((cols, ok))
 }

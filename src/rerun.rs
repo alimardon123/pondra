@@ -3855,7 +3855,7 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     // (one converter per pair, so the rows of old and new compare)
     let pair = |cols: &[usize], new: &RecordBatch| -> Result<(datafusion::arrow::row::Rows, datafusion::arrow::row::Rows)> {
         let c = RowConverter::new(cols.iter().map(|&i| SortField::new(s.field(i).data_type().clone())).collect())?;
-        let get = |b: &RecordBatch| cols.iter().map(|&i| b.column(i).clone()).collect::<Vec<ArrayRef>>();
+        let get = |b: &RecordBatch| cols.iter().map(|&i| crate::zeros_in::zeroed(b.column(i))).collect::<Vec<ArrayRef>>(); // (-0.0 is 0.0, as `=` has it)
         Ok((c.convert_columns(&get(&old))?, c.convert_columns(&get(new))?))
     };
     let (old_key, new_key) = pair(&at, &new)?;
@@ -4287,7 +4287,7 @@ fn same(l: Expr, r: Expr) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Array, AsArray, Int64Array, StringArray, TimestampMicrosecondArray};
+    use datafusion::arrow::array::{Array, AsArray, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray};
     use datafusion::arrow::datatypes::{Int64Type, TimeUnit, TimestampMicrosecondType};
 
     /// A view's run that ran out of memory runs once more frugally, as a query does (`rows_at`, `query::frugally`): a plan the
@@ -4435,6 +4435,26 @@ mod tests {
         assert_eq!(text(&gone), ["2,b,20,200,1", "3,c,30,300,1", "5,p,50,500,1", "NULL,n,60,600,1"]);
         assert_eq!(names(&put), ["k", "v", ROW_ID, CREATED]);
         assert_eq!(text(&put), ["4,d,NULL,NULL", "2,x,NULL,NULL", "5,r,NULL,NULL", "5,r,NULL,NULL", "NULL,m,NULL,NULL"]);
+    }
+
+    /// A run's -0.0 is its view's 0.0, by key and whole, as `=` has them: the row stays as it is (audit 12-21 L4: by their
+    /// bytes, the view's row went and the run's came in its place, a change for nothing).
+    #[test]
+    fn diff_takes_the_two_zeros_as_one() {
+        let meta = TableMeta::with_columns(vec![("k".into(), "Float64".into()), ("v".into(), "Float64".into())]);
+        let old = RecordBatch::try_from_iter([
+            ("k", Arc::new(Float64Array::from(vec![0.0, 1.0])) as ArrayRef),
+            ("v", Arc::new(Float64Array::from(vec![2.0, 0.0])) as ArrayRef),
+            (ROW_ID, Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef),
+            (CREATED, Arc::new(TimestampMicrosecondArray::from(vec![100, 200]).with_timezone("UTC")) as ArrayRef),
+            (VERSION, Arc::new(Int64Array::from(vec![1_i64; 2])) as ArrayRef),
+        ])
+        .unwrap();
+        let new = RecordBatch::try_from_iter([("k", Arc::new(Float64Array::from(vec![-0.0, 1.0])) as ArrayRef), ("v", Arc::new(Float64Array::from(vec![2.0, -0.0])) as ArrayRef)]).unwrap();
+        for keys in [vec!["k".to_string()], vec![]] {
+            let (gone, put) = diff(&meta, &keys, &[old.clone()], &[new.clone()]).unwrap();
+            assert_eq!((gone.num_rows(), put.num_rows()), (0, 0), "keys {keys:?}: {:?} {:?}", text(&gone), text(&put));
+        }
     }
 
     /// Step i of a change reads the tables before it as they are now, its own as its change, the ones after it as they
