@@ -3543,17 +3543,23 @@ mod tests {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
-            for sql in ["CREATE TABLE t (id BIGINT, _changed_by TEXT)", "INSERT INTO t VALUES (1, 'mine')", "CREATE TABLE u (id BIGINT, _change_type TEXT)", "INSERT INTO u VALUES (2, 'kept')"] {
+            // (v's column renamed keeps its stored name, and w's dropped one stays in its list: both still hold the name)
+            for sql in ["CREATE TABLE t (id BIGINT, _changed_by TEXT)", "INSERT INTO t VALUES (1, 'mine')", "CREATE TABLE u (id BIGINT, _change_type TEXT)", "INSERT INTO u VALUES (2, 'kept')",
+                        "CREATE TABLE v (id BIGINT, _changed_by TEXT)", "ALTER TABLE v RENAME COLUMN _changed_by TO who", "INSERT INTO v VALUES (3, 'w')",
+                        "CREATE TABLE w (id BIGINT, _change_type TEXT, _changed_by TEXT)", "ALTER TABLE w DROP COLUMN _change_type", "ALTER TABLE w DROP COLUMN _changed_by", "INSERT INTO w VALUES (4)"] {
                 Box::pin(in_session(&app, "s", sql)).await.unwrap();
             }
             assert_eq!(run_sql(&app, &node, "SELECT id, _changed_by, _change_type FROM changes(t)").await.unwrap(), "1 mine insert");
             assert_eq!(run_sql(&app, &node, "SELECT id, _change_type FROM changes(u)").await.unwrap(), "2 kept");
-            for t in ["t", "u"] {
+            assert_eq!(run_sql(&app, &node, "SELECT id, who, _change_type FROM changes(v)").await.unwrap(), "3 w insert");
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM changes(w)").await.unwrap(), "4");
+            for t in ["t", "u", "v", "w"] {
                 let rows = crate::change::feed(&lake, t, 0, None).await.unwrap();
-                let names: Vec<String> = rows[0].schema().fields().iter().map(|f| f.name().to_string()).collect();
-                for name in ["_changed_by", "_change_type"] {
-                    assert_eq!(names.iter().filter(|n| *n == name).count(), 1, "{t}'s feed: {names:?}");
-                }
+                let mut names: Vec<String> = rows[0].schema().fields().iter().map(|f| f.name().to_string()).collect();
+                let n = names.len();
+                names.sort();
+                names.dedup();
+                assert_eq!(names.len(), n, "{t}'s feed has one column of each name: {names:?}");
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);

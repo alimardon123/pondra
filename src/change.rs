@@ -1805,8 +1805,12 @@ const CHANGE_TYPE: &str = "_change_type";
 
 /// Which of the feed's own two columns, `_change_type` and `_changed_by`, it adds to `meta`'s: a table's own column of
 /// that name shadows the feed's, as ADR-080 says (two of one name is a schema DataFusion refuses, and a reader can't
-/// tell apart).
-fn feeds_own(meta: &TableMeta) -> (bool, bool) { (meta.stored(CHANGE_TYPE).is_none(), meta.stored(crate::text::CHANGED_BY).is_none()) }
+/// tell apart). A column holds the name as SQL knows it, or as it is stored, a dropped one's too: the feed is read under
+/// stored names, and `to_logical` renames and drops by them (a renamed column keeps its stored name).
+fn feeds_own(meta: &TableMeta) -> (bool, bool) {
+    let free = |name: &str| meta.stored(name).is_none() && meta.columns().all(|(stored, _)| stored != name);
+    (free(CHANGE_TYPE), free(crate::text::CHANGED_BY))
+}
 
 /// The rows file commits took out of `table` in (after, upto] — the rows of the files they took
 /// out (another engine's copy-on-write `DELETE`, `UPDATE`, `MERGE`, overwrite: ADR-029 §7) and the
