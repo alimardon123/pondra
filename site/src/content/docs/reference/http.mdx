@@ -113,7 +113,8 @@ query) and `tables` are for clients that send frames and data along; the clients
 | `rows` | `typed` only: how many rows the first page holds (1 to 100,000; 10,000 if left out) |
 
 A query answers a JSON array of rows, one object each. A column that is null in a row is left out
-of its object. A statement that isn't a query answers a JSON object, such as `{"rows": 2}` or
+of its object; a map keeps its every entry, one whose value is null as `null`, and a key that isn't
+text is written as its text (`{"1": "x"}`). A statement that isn't a query answers a JSON object, such as `{"rows": 2}` or
 `{"table": "t", "publish": []}`. Several statements in one request run in order. An answer of 1 MB
 or more (`PONDRA_STREAM_MB`) comes in pieces as it is written (`Transfer-Encoding: chunked`), as
 JSON, CSV, TSV, NDJSON or Arrow; one bigger than the node's memory for queries is refused with
