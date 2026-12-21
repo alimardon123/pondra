@@ -73,7 +73,7 @@ pub enum Partial {
     /// A state a split writes, merged as itself under its own name: no query names it.
     State,
     /// A sketch: its column is the call renamed `partial` (same argument and FILTER), merged as `merge`, and its answer
-    /// `finish` of that column. It can't be taken back, so a change works the groups it touched out again
+    /// `finish` of that column (and of the percentile asked for: `finish::percentile`). It can't be taken back, so a change works the groups it touched out again
     /// (`views::subtracts`), as for a min or a max.
     Sketch { partial: &'static str, merge: &'static str, finish: &'static str },
 }
@@ -128,15 +128,30 @@ impl ChangeRules {
     /// Aggregate `name`'s entry (by any of its names, in lower case), if it adds up.
     pub fn aggregate(&self, name: &str) -> Option<&'static AggregateRule> { self.aggregates.iter().copied().find(|a| a.names.contains(&name)) }
 
-    /// Whether `plan` aggregates into a distinct count's sketch (`Partial::Sketch`, or one merged by `hll_combine`): a view of
-    /// it keeps sketches, which a node needs `format::SKETCHES` to plan.
-    pub fn sketched(&self, plan: &LogicalPlan) -> bool {
-        use datafusion::common::tree_node::TreeNode;
-        let sketch = |e: &Expr| {
-            e.exists(|x| Ok(matches!(x, Expr::AggregateFunction(f) if self.aggregate(f.func.name()).is_some_and(|a| matches!(a.kept, Partial::Sketch { .. } | Partial::Merged("hll_combine"))))))
-                .unwrap_or(false)
+    /// The lake format a node needs to plan a view of `plan`, where it aggregates into sketches (`Partial::Sketch`, or one merged
+    /// as those are): `format::SKETCHES` for a distinct count's, `format::QUANTILES` for a percentile's. None: it keeps none.
+    pub fn sketched(&self, plan: &LogicalPlan) -> Option<u32> {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        let mut needs = None;
+        let mut of = |x: &Expr| {
+            if let Expr::AggregateFunction(f) = x {
+                needs = needs.max(match self.aggregate(f.func.name()).map(|a| a.kept) {
+                    Some(Partial::Sketch { merge: "hll_combine", .. } | Partial::Merged("hll_combine")) => Some(crate::format::SKETCHES),
+                    Some(Partial::Sketch { .. } | Partial::Merged("approx_percentile_combine")) => Some(crate::format::QUANTILES),
+                    _ => None,
+                });
+            }
+            Ok(TreeNodeRecursion::Continue)
         };
-        plan.exists(|p| Ok(matches!(p, LogicalPlan::Aggregate(a) if a.aggr_expr.iter().any(sketch)))).unwrap_or(false)
+        let _ = plan.apply(|p| {
+            if let LogicalPlan::Aggregate(a) = p {
+                for e in &a.aggr_expr {
+                    e.apply(&mut of)?;
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        needs
     }
 
     /// The aggregates a view keeps as rows arrive, by their first names, as a message lists them: "count, sum, … and bool_or".
@@ -219,6 +234,10 @@ static AGGREGATES: &[AggregateRule] = &[
     AggregateRule { names: &["approx_distinct"], kept: Partial::Sketch { partial: "hll_accumulate", merge: "hll_combine", finish: "hll_estimate" }, extension: "engine" },
     AggregateRule { names: &["hll_accumulate"], kept: Partial::Merged("hll_combine"), extension: "engine" },
     AggregateRule { names: &["hll_combine"], kept: Partial::Merged("hll_combine"), extension: "engine" },
+    // (a percentile's sketch, `quantile_sketch.rs`: a function of the values alone, so states merge exactly too)
+    AggregateRule { names: &["approx_percentile_cont", "approx_median"], kept: Partial::Sketch { partial: "approx_percentile_accumulate", merge: "approx_percentile_combine", finish: "approx_percentile_estimate" }, extension: "engine" },
+    AggregateRule { names: &["approx_percentile_accumulate"], kept: Partial::Merged("approx_percentile_combine"), extension: "engine" },
+    AggregateRule { names: &["approx_percentile_combine"], kept: Partial::Merged("approx_percentile_combine"), extension: "engine" },
     AggregateRule { names: &[crate::finish::MOMENTS], kept: Partial::State, extension: "engine" },
     AggregateRule { names: &[crate::fvar::MEAN_PARTS], kept: Partial::State, extension: "engine" },
     AggregateRule { names: &[crate::fvar::VAR_PARTS], kept: Partial::State, extension: "engine" },
@@ -1028,7 +1047,7 @@ mod tests {
             }
         }
         let rules = ChangeRules::get();
-        assert_eq!(rules.kept(), "count, sum, avg, min, max, stddev, stddev_pop, variance, var_pop, bool_and, bool_or, approx_distinct, hll_accumulate and hll_combine");
+        assert_eq!(rules.kept(), "count, sum, avg, min, max, stddev, stddev_pop, variance, var_pop, bool_and, bool_or, approx_distinct, hll_accumulate, hll_combine, approx_percentile_cont, approx_percentile_accumulate and approx_percentile_combine");
         assert_eq!(rules.totals(), "count, sum, avg, min, max, bool_and and bool_or");
         assert!(rules.aggregate("var_samp").is_some() && rules.aggregate("median").is_none());
     }

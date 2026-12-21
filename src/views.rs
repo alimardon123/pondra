@@ -1181,17 +1181,22 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     // key when it can be (`median`, …), else whole (`ORDER BY … LIMIT`, a window, `now()`, …).
     let plain = emit.is_none() && keep.is_none() && history.is_none() && expect.is_empty();
     let rerun = |rule: Rule, why: Option<String>, how: Vec<String>| crate::rerun::create(lake, name, written, &source, &src, upstream.as_ref(), &plan, rule, why.unwrap_or_default(), how, lag_secs, moves.clone(), from.clone(), query_written.clone(), newest.clone(), versions.clone(), defined.clone(), scope); // (`way` says why whenever it runs the query again)
-    // (a view that keeps a distinct count's sketch needs every node to know format::SKETCHES: one from before can't plan
-    // hll_*. Until then it is made as before, its query run again, and CREATE says so; as JOINED_KEYS, 12-13 audit L11)
-    let unsketched = crate::rules_of_change::ChangeRules::get().sketched(&plan)
-        && !crate::format::reached(lake, crate::format::SKETCHES).await.map_err(|e| coded("0A000", format!("{e:#}")))?;
-    if unsketched {
-        crate::routines::heard(crate::answer::Notice::notice(format!("{name} keeps a distinct count's sketch (approx_distinct, hll_accumulate, hll_combine) once every node runs a release that knows the lake's format {}; until then its query runs again as changes come. Make it again then to keep its sketches", crate::format::SKETCHES)));
+    // (a view that keeps a distinct count's or a percentile's sketch needs every node to know format::SKETCHES or
+    // format::QUANTILES: one from before can't plan its functions. Until then it is made as before, its query run again, and CREATE says so; as JOINED_KEYS, 12-13 audit L11)
+    let unsketched = match crate::rules_of_change::ChangeRules::get().sketched(&plan) {
+        Some(needs) if !crate::format::reached(lake, needs).await.map_err(|e| coded("0A000", format!("{e:#}")))? => Some(needs),
+        _ => None,
+    };
+    if let Some(needs) = unsketched {
+        crate::routines::heard(crate::answer::Notice::notice(format!("{name} keeps {} once every node runs a release that knows the lake's format {needs}; until then its query runs again as changes come. Make it again then to keep its sketches", match needs {
+            crate::format::SKETCHES => "a distinct count's sketch (approx_distinct, hll_accumulate, hll_combine)",
+            _ => "a percentile's sketch (approx_percentile_cont, approx_median, approx_percentile_accumulate, approx_percentile_combine)",
+        })));
     }
     // A GROUP BY whose answers need a last step (avg, HAVING, …): its table keeps the partial
     // query's rows, and reads finish them (`finish.rs`).
     let kept = async {
-        ensure!(!unsketched, "{name} keeps sketches once every node knows the lake's format {}", crate::format::SKETCHES);
+        ensure!(unsketched.is_none(), "{name} keeps sketches once every node knows the lake's format {}", unsketched.unwrap_or_default());
         let (sql, planned, plan, finish) = match finished(lake, &ctx, sql, &plan, scope).await? {
             Some((partial_sql, partial_plan, f, ordered)) => {
                 ensure!(!partial, "{source} is a GROUP BY view, whose table keeps partial rows: a view of it adds up its sums and counts (a rollup), or make {name} from {source}'s own source");
@@ -1382,9 +1387,9 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         ensure!(meta.key.contains(&o.column), "EMIT FINAL: {} is the view's window, so it is one of its GROUP BY columns", o.column);
         if o.hop.is_some() {
             // (each window added up from its panes, `once::windows`)
-            let adds = |c: &str| meta.key.iter().any(|k| k == c) || matches!(meta.merge.get(c).map(String::as_str), Some("count" | "sum" | "min" | "max" | "hll_combine"));
+            let adds = |c: &str| meta.key.iter().any(|k| k == c) || matches!(meta.merge.get(c).map(String::as_str), Some("count" | "sum" | "min" | "max" | "hll_combine" | "approx_percentile_combine"));
             if !(finish.is_none() && meta.columns().all(|(c, _)| c == "_deleted" || adds(c))) {
-                return Err(coded("0A000", "HOP adds each window up from its panes: count, sum, min, max and hll_accumulate (an average: its sum and count, divided as you read it; approx_distinct: hll_estimate of its hll_accumulate)"));
+                return Err(coded("0A000", "HOP adds each window up from its panes: count, sum, min, max, hll_accumulate and approx_percentile_accumulate (an average: its sum and count, divided as you read it; approx_distinct: hll_estimate of its hll_accumulate; a percentile: approx_percentile_estimate of its approx_percentile_accumulate)"));
             }
         }
         let columns: Vec<(String, String)> = shown.iter().filter(|(c, _)| c != "_deleted").cloned().collect(); // (finished, if it is)
@@ -3574,7 +3579,7 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
     let (mut key, mut merge) = (vec![], BTreeMap::new());
     // (`up`: a GROUP BY view this one follows, whose partial rows only a rollup combines right)
     let rollup = |source: &str, m: &TableMeta| {
-        format!("{source} is a GROUP BY view: its table keeps partial rows, a few per key, combined as they are read. A view of it must combine them the same way: GROUP BY some of its keys ({}), a WHERE on those only, and sum() of its sums and counts, min() of its mins, max() of its maxes, hll_combine() of its sketches. Or read it as it is: CREATE VIEW … AS SELECT … FROM {source}", m.key.join(", "))
+        format!("{source} is a GROUP BY view: its table keeps partial rows, a few per key, combined as they are read. A view of it must combine them the same way: GROUP BY some of its keys ({}), a WHERE on those only, and sum() of its sums and counts, min() of its mins, max() of its maxes, hll_combine() or approx_percentile_combine() of its sketches. Or read it as it is: CREATE VIEW … AS SELECT … FROM {source}", m.key.join(", "))
     };
     let Some(LogicalPlan::Aggregate(agg)) = top_aggregate(plan) else {
         if let Some((source, m)) = up {
@@ -3645,6 +3650,7 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
                 ("min", Some("min")) => "min",
                 ("max", Some("max")) => "max",
                 ("hll_combine", Some("hll_combine")) if a.func.name() == "hll_combine" => "hll_combine", // (sketches union; hll_accumulate would hash the states)
+                ("approx_percentile_combine", Some("approx_percentile_combine")) if a.func.name() == "approx_percentile_combine" => "approx_percentile_combine",
                 _ => bail!(rollup(source, up)),
             };
         }

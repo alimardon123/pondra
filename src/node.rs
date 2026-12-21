@@ -2591,6 +2591,68 @@ mod tests {
         .await
     }
 
+    /// S2-4: a GROUP BY view keeps a percentile as its values' sketch (approx_percentile_accumulate's state, merged by
+    /// approx_percentile_combine) and reads every percentile of the column from that one. The sketch is a function of the values
+    /// alone, so after each change and tiering round the view equals its query to the last digit, past the 1,024 values a
+    /// sketch keeps whole too, and so does a view of the sketches by fewer keys. While a node knows only the format before
+    /// `format::QUANTILES`, such a view is made as before, and CREATE says so.
+    #[tokio::test]
+    async fn a_view_keeps_a_percentiles_sketch() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE q (id BIGINT, k VARCHAR, g BIGINT, x DECIMAL(10, 2), r REAL)".into()).await.unwrap();
+            let spread = "SELECT k, g, approx_percentile_cont(x, 0.9) AS p90, approx_percentile_cont(0.1) WITHIN GROUP (ORDER BY x) AS p10, approx_median(r) AS m, approx_median(x) FILTER (WHERE id > 2) AS f, count(*) AS c FROM q GROUP BY k, g";
+            crate::format::as_if_a_node_knew(&lake, crate::format::QUANTILES - 1);
+            let (made, heard) = crate::routines::with_notices(run(format!("CREATE MATERIALIZED VIEW qv AS {spread}"))).await;
+            made.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(heard.iter().any(|n| n.text.contains(&format!("a percentile's sketch (approx_percentile_cont, approx_median, approx_percentile_accumulate, approx_percentile_combine) once every node runs a release that knows the lake's format {}", crate::format::QUANTILES))), "{heard:?}");
+            let v: crate::views::View = lake.cat.get(&crate::views::view_key("qv")).await.unwrap().unwrap();
+            assert!(v.rerun.is_some(), "qv runs its query again");
+            run("DROP MATERIALIZED VIEW qv".into()).await.unwrap();
+            crate::format::as_if_a_node_knew(&lake, crate::format::QUANTILES);
+            run(format!("CREATE MATERIALIZED VIEW qv AS {spread}")).await.unwrap();
+            run("CREATE MATERIALIZED VIEW qs AS SELECT k, g, approx_percentile_accumulate(x) AS s FROM q GROUP BY k, g".into()).await.unwrap();
+            let kept = run("CREATE MATERIALIZED VIEW qs_k AS SELECT k, approx_percentile_combine(s) AS s FROM qs GROUP BY k".into()).await.unwrap().to_string();
+            assert!(!kept.contains("run whole"), "qs_k merges qs's sketches as they come: {kept}");
+            let qv = lake.cat.meta(&crate::store::table_key("qv")).await.unwrap().unwrap();
+            assert_eq!(qv.merge.values().filter(|m| *m == "approx_percentile_combine").count(), 3, "x's, r's and the FILTER's: {:?}", qv.merge);
+            assert!(!crate::views::subtracts(&qv));
+            assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::QUANTILES, "every node knows it: sketches kept");
+            for sql in ["INSERT INTO q VALUES (1, 'a', 1, 1.25, 0.1), (2, 'a', 2, -3, 2.5), (3, 'b', 1, 7.5, NULL), (4, 'a', 1, NULL, 1e9), (5, NULL, 1, 2, -0.5)",
+                "INSERT INTO q SELECT 100 + i, 'a', 1, i % 700 / 4.0, i / 3.0 FROM generate_series(1, 3000) AS s(i)", "tier",
+                "UPDATE q SET x = 99999.99 WHERE id = 1", "DELETE FROM q WHERE id BETWEEN 300 AND 2900", "tier",
+                "UPDATE q SET k = 'c' WHERE k = 'b'", "UPDATE q SET x = NULL WHERE k IS NULL", "tier", "DELETE FROM q WHERE k = 'c'", "tier"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => _ = run(sql.into()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")),
+                }
+                assert_eq!(rows("SELECT k, g, p90, p10, m, f, c FROM qv ORDER BY k, g".into()).await, rows(format!("{spread} ORDER BY k, g")).await, "after {sql}");
+                assert_eq!(rows("SELECT k, approx_percentile_estimate(s, 0.75) AS p FROM qs_k ORDER BY k".into()).await,
+                    rows("SELECT k, approx_percentile_cont(x, 0.75) AS p FROM q GROUP BY k ORDER BY k".into()).await, "the view of the sketches, after {sql}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// M18a: a change under a GROUP BY view that can't subtract (a max, a min, a sum with no count) goes through, and works
     /// the groups it touches out again in its own commit, behind markers in the view's table. After each INSERT, UPDATE,
     /// DELETE, MERGE and tiering round (which folds the view's table, keeping its newest markers, or compacts it), the view
