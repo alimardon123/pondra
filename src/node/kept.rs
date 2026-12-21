@@ -78,23 +78,15 @@ async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, m
             Err(p) => p,
         };
         running.lock().unwrap_or_else(PoisonError::into_inner).take(); // (no request reaches a node that stopped)
-        let failed = match &*state.lock().unwrap_or_else(PoisonError::into_inner) {
-            State::Failed(why) => Some(why.clone()),
-            _ => None,
-        };
-        let why = match p.downcast::<Restarting>() {
-            Ok(_) if closing => {
+        let ending = Ending::of(closing, &state.lock().unwrap_or_else(PoisonError::into_inner));
+        let why = match (p.downcast::<Restarting>(), ending) {
+            (Ok(_), Ending::Closing) => {
                 set(State::Closed); // (its term went with the stop that unwound: `Held`)
                 return Ended::Closed;
             }
-            // (a failure's stop that unwound as a restart: the failure stands. Its ports were let go before that stop
-            // (`let_go`), so a restart in place came back with no Postgres, Kafka or Flight door, and said nothing: audit
-            // 12-21 L7)
-            Ok(r) => match failed {
-                Some(why) => return failed_until_closed(&set, why, &mut told.events, first.take(), options.host.as_ref().is_some_and(|h| h.ends())).await,
-                None => r.0,
-            },
-            Err(p) => {
+            (Ok(_), Ending::Failing(why)) => return failed_until_closed(&set, why, &mut told.events, first.take(), options.host.as_ref().is_some_and(|h| h.ends())).await,
+            (Ok(r), Ending::No) => r.0,
+            (Err(p), _) => {
                 let why = crate::spawns::said(&*p);
                 set(State::Failed(why.clone()));
                 return Ended::Failed(why);
@@ -108,6 +100,27 @@ async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, m
                 set(State::Closed);
                 return Ended::Closed;
             },
+        }
+    }
+}
+
+/// What a stop that unwound out of `supervising` was ending when a restart unwound it (`Restarting`): a close
+/// (`closing`), a failure (its state says so, set before the failure's stop), or nothing, and the restart is one in place.
+/// A failure's stands: its ports were let go before that stop (`let_go`), so a restart in place came back with no Postgres,
+/// Kafka or Flight door, and said nothing (audit 12-21 L7).
+#[derive(Debug, PartialEq)]
+enum Ending {
+    Closing,
+    Failing(String),
+    No,
+}
+
+impl Ending {
+    fn of(closing: bool, state: &State) -> Ending {
+        match state {
+            _ if closing => Ending::Closing,
+            State::Failed(why) => Ending::Failing(why.clone()),
+            _ => Ending::No,
         }
     }
 }
@@ -396,4 +409,21 @@ async fn failed_until_closed(set: &impl Fn(State), why: String, events: &mut mps
     }
     set(State::Closed);
     Ended::Closed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A restart that unwinds a failure's stop is that failure, and one that unwinds a close's is the close: only a restart
+    /// asked while the node ran starts it again in place (audit 12-21 L7: a failure came back with its ports let go).
+    #[test]
+    fn a_restart_unwinding_a_failures_stop_is_the_failure() {
+        assert_eq!(Ending::of(false, &State::Failed("the compactor failed".into())), Ending::Failing("the compactor failed".into()));
+        assert_eq!(Ending::of(true, &State::Failed("x".into())), Ending::Closing);
+        assert_eq!(Ending::of(true, &State::Running), Ending::Closing);
+        for s in [State::Running, State::Starting, State::Restarting("again".into())] {
+            assert_eq!(Ending::of(false, &s), Ending::No, "{s:?}");
+        }
+    }
 }
