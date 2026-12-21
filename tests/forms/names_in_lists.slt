@@ -1,0 +1,33 @@
+# A column whose name holds a comma, a quote or a parenthesis is named in every list of columns: where a table's rows go
+# (CLUSTER BY, PARTITION BY, each as an option too), a view's key, and COPY's folders (12-21: each cut the name in two).
+statement ok
+CREATE TABLE nl ("Id, x" INT, "Order Date" DATE, "a""b" INT, "Reg,ion (EU)" TEXT, v INT) PARTITION BY ("Reg,ion (EU)", bucket(2, "Id, x")) CLUSTER BY ("Order Date", "a""b")
+
+statement ok
+INSERT INTO nl VALUES (1, '2024-01-01', 1, 'eu', 5), (1, '2024-01-02', 2, 'us', 6), (2, '2024-01-01', 3, 'eu', 7)
+
+statement ok
+CREATE TABLE nl_options ("Id, x" INT, "a""b" INT, v INT) WITH (partition_by = '"Id, x"', cluster_by = '"a""b", v')
+
+statement ok
+ALTER TABLE nl_options CLUSTER BY ("Id, x")
+
+statement ok
+ALTER TABLE nl_options SET (cluster_by = 'v, "Id, x"')
+
+statement ok
+CREATE MATERIALIZED VIEW nl_newest (PRIMARY KEY ("Id, x")) AS SELECT "Id, x", "a""b", "Reg,ion (EU)", v FROM nl
+
+query IITI rowsort
+SELECT * FROM nl_newest
+----
+1 2 us 6
+2 3 eu 7
+
+statement ok
+CREATE MATERIALIZED VIEW nl_versions (PRIMARY KEY ("Id, x", "a""b")) WITH (scd = 2, sequence_by = "Order Date") AS SELECT "Id, x", "a""b", "Order Date", v FROM nl
+
+query I
+SELECT count(*) FROM nl_versions
+----
+3

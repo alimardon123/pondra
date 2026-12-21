@@ -240,7 +240,7 @@ fn listed(r: &Rest, v: &Head, close: usize, clauses: &mut BTreeMap<String, Strin
         clauses.insert("expect".into(), serde_json::to_string(&expect)?);
     }
     if let Some(key) = key {
-        clauses.insert(crate::views::KEY.into(), key.join(", "));
+        clauses.insert(crate::views::KEY.into(), crate::text::list_of(&key));
     }
     Ok(columns)
 }

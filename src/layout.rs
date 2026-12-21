@@ -86,7 +86,7 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
                 let Some(Token::Word(c)) = solid.get(start).map(|t| &t.token) else { continue };
                 let Some(Token::Word(f)) = solid.get(k + 1).map(|t| &t.token) else { continue };
                 let c = if c.quote_style.is_some() { c.value.clone() } else { c.value.to_lowercase() };
-                merge.push(format!("{c}:{}", f.value.to_lowercase()));
+                merge.push(format!("{}:{}", crate::text::listed(&c), f.value.to_lowercase()));
                 cut.push((solid[k - 1].end, solid[k + 1].end)); // (` MERGE sum`)
             }
         }
@@ -135,7 +135,7 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
                 let fields = fields.strip_prefix('(').and_then(|f| f.strip_suffix(')')).filter(|f| exprs(f).is_ok()).unwrap_or(fields);
                 add("partition_by", exprs(fields)?.iter().map(partition_text).collect::<Vec<_>>().join(", "))?;
             }
-            "CLUSTER" => add("cluster_by", exprs(body(2))?.iter().flat_map(cluster_names).collect::<Vec<_>>().join(", "))?,
+            "CLUSTER" => add("cluster_by", crate::text::list_of(&exprs(body(2))?.iter().flat_map(cluster_names).collect::<Vec<_>>()))?,
             "SEQUENCE" => add("order_by", column(&expr(body(2))?, "SEQUENCE BY")?)?,
             "TTL" => add("ttl", ttl(&expr(body(1))?)?)?,
             "USING" => add("table_format", format_word(body(1), "CREATE TABLE … USING")?)?, // (the format the table is kept in, I9c: `USING iceberg`, Spark's words; kept.rs refused the formats not made here)
