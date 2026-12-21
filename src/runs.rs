@@ -1177,7 +1177,7 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
         let n = app.lake.node.clone();
         n.tasks.spawn_node(crate::spawns::Vital::Own, async move {
             // (as the task's owner, an asked run only when the owner asked: `Tick::as_owner`; the node's own work, which
-            // no request asked for: `auth::as_node`)
+            // no request asked for)
             crate::ext::scope(as_owner, run_tick(&app, &name, &task, tick, parent)).await;
             drop(ran);
         });

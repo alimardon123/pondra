@@ -421,7 +421,7 @@ impl Page {
     async fn member(&self) -> anyhow::Result<&crate::node::Paged> {
         anyhow::ensure!(self.holds_claim, "this page is closed");
         self.member
-            .get_or_try_init(|| crate::auth::as_node(async { // (a member's start is the node's own work, whichever request asks first)
+            .get_or_try_init(|| async { // (a member's start is the node's own work, whichever request asks first)
                 match &self.joined {
                     Some(j) => {
                         let auth = format!("Bearer {}", j.session);
@@ -429,7 +429,7 @@ impl Page {
                     }
                     None => crate::node::open_page(self.store.clone(), crate::node::PageLife::new(self.say)).await,
                 }
-            }))
+            })
             .await
     }
 
@@ -499,7 +499,7 @@ impl Page {
         }
     }
 
-    /// `POST /sql` on the page's member (`open_lake`): the statement is `statement::sql`'s, run as the owner (`WHO` for an
+    /// `POST /sql` on the page's member (`open_lake`): the statement is `statement::sql`'s, run as the owner (for an
     /// admin principal of this process, as the HTTP door's `guard` gives an owner's request), and its answer is the HTTP
     /// door's: the same body, status and content type, with `x-pondra-session` and `x-pondra-notices` as HTTP adds them.
     /// A plain-SQL statement that names a table the lake can't answer for its session is the node's: that is decided before the
@@ -630,11 +630,10 @@ impl Page {
         };
         let p = crate::statement::SqlParams { format: text("format"), job: text("job"), spread: text("spread"), catalog: text("catalog"), after, stale_ms, rows };
         let map = header_map(headers);
-        let who = lake_principal();
         let format = p.format.clone();
         let asked = map.clone(); // (a stop fails the session the statement ran in: the headers name it, `failed_for_memory`)
-        let by = who.clone();
-        let said = match crate::panics::work(&paged.app.lake.node, true, crate::auth::WHO.scope(who, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body)))).await {
+        let by = lake_principal();
+        let said = match crate::panics::work(&paged.app.lake.node, true, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body))).await {
             Ok(said) => said,
             Err(words) => {
                 if words == crate::oom::OOM || words == crate::oom::PAGE_OOM {
@@ -675,14 +674,14 @@ impl Page {
         let q: std::collections::HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
         let if_match = request_header(headers, "if-match");
         let lake = &paged.app.lake;
-        let done = crate::auth::WHO.scope(lake_principal(), Box::pin(async move {
+        let done = Box::pin(async move {
             match method {
                 "PUT" => crate::files::put(lake, name, if_match, body, &lake_principal()).await,
                 "GET" => crate::files::get(lake, name, &q).await,
                 "POST" => crate::files::restore(lake, name, &q, &lake_principal()).await,
                 _ => crate::files::remove(lake, name, &lake_principal().name).await, // (DELETE)
             }
-        })).await;
+        }).await;
         match done {
             Ok(f) => filed_answer(f),
             Err(e) => failed(e),
@@ -694,7 +693,7 @@ impl Page {
     async fn lake_objects(&self) -> Answer {
         let Some(paged) = self.member.get() else { return failed(anyhow::anyhow!("the page's member on the core's lake is not open")) };
         let who = lake_principal();
-        let listed = crate::auth::WHO.scope(who.clone(), Box::pin(crate::objects::listed(&paged.app.lake, &who.scope))).await;
+        let listed = Box::pin(crate::objects::listed(&paged.app.lake, &who.scope)).await;
         match listed {
             Ok(v) => match serde_json::to_vec(&v) {
                 Ok(b) => Answer::ok(JSON, b),
@@ -1413,7 +1412,7 @@ mod tests {
         // (planning needs more than a test thread's stack, as `tests/page_lake.rs`'s does)
         std::thread::Builder::new()
             .stack_size(32 << 20)
-            .spawn(|| tokio::runtime::Builder::new_multi_thread().thread_stack_size(32 << 20).enable_all().build().unwrap().block_on(crate::auth::as_node(joined_steps())).unwrap()) // (the page member's own work: `auth::as_node`)
+            .spawn(|| tokio::runtime::Builder::new_multi_thread().thread_stack_size(32 << 20).enable_all().build().unwrap().block_on(joined_steps()).unwrap())
             .unwrap()
             .join()
             .unwrap();

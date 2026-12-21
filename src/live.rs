@@ -171,9 +171,9 @@ fn lines(w: Watch) -> impl futures::Stream<Item = Vec<bytes::Bytes>> + Send {
                 },
                 false => w.who.clone(),
             };
-            let scope = who.scope.clone();
+            let scope = who.scope;
             let asked = crate::statement::shared_json(&w.app, &w.sql, &scope);
-            let answered = crate::statement::in_session(w.session.clone(), crate::auth::WHO.scope(who, crate::context::carried(w.context.clone(), asked))).await;
+            let answered = crate::statement::in_session(w.session.clone(), crate::context::carried(w.context.clone(), asked)).await;
             let (rows, cut) = match answered {
                 Ok(r) => r,
                 Err(e) => return Some((vec![error(e, &w.tag, scope.shows_code())], None)),

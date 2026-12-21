@@ -1972,7 +1972,7 @@ fn aside(lake: &Arc<Lake>, turn: Turn, run: impl std::future::Future<Output = Re
     // (on the heap at once: a view's run is a future of 100s of KB, which each frame of a spawn held a copy of, past a
     // page's 1 MB stack: M8c's fill crashed one, `memory access out of bounds`)
     let run = Box::pin(run);
-    // (a view's run is the node's own work, as its refresh is, whoever reads it after: `auth::as_node`)
+    // (a view's run is the node's own work, as its refresh is, whoever reads it after)
     lake.node.tasks.aside(crate::spawns::Node, async move {
         turn.ended(&run.await);
     });
@@ -2207,7 +2207,7 @@ pub async fn taken(app: &crate::app::App, a: Away) -> Result<Ran> {
         return Err(busy("this node is behind the leader"));
     }
     crate::metrics::add(&app.lake.node.metrics.view_runs_taken, 1);
-    crate::auth::as_node(run_here(app, &a)).await // (the node's own work, as on the leader: `aside`)
+    run_here(app, &a).await // (the node's own work, as on the leader: `aside`)
 }
 
 /// `a`'s run here: its view read again (dropped or made again since: nothing), its rows appended through the app's log.

@@ -446,7 +446,7 @@ pub fn charge<F: Future>(used: Arc<AtomicI64>, f: F) -> impl Future<Output = F::
 }
 
 /// DataFusion's tracer (`datafusion::common::runtime`): a task or a blocking closure it spawns while a
-/// request runs is charged to that request, wherever it runs, and a task runs as its caller (`auth::carried`), on the
+/// request runs is charged to that request, wherever it runs, and a task runs in its session (`auth::carried`), on the
 /// queries' runtime (`spawns::off_node`).
 struct Tracer;
 
@@ -458,8 +458,7 @@ impl datafusion::common::runtime::JoinSetTracer for Tracer {
         fut: futures::future::BoxFuture<'static, Box<dyn std::any::Any + Send>>,
     ) -> futures::future::BoxFuture<'static, Box<dyn std::any::Any + Send>> {
         use futures::FutureExt;
-        // (and its caller, as a task it spawns would lose it: a function that asks back mid-query, and an error's words, read
-        // what the query's caller may, `rights::scope`; the node's own query stays the node's: `auth::carried`)
+        // (and its session, as a task it spawns would lose it: a function that asks back mid-query: `auth::carried`)
         let fut = crate::auth::carried(fut).boxed();
         // (and the counter of its statement's bucket requests: a scan's reads in a task it spawns are the statement's, `requests.rs`)
         let fut = match crate::requests::current() {
@@ -594,19 +593,20 @@ mod tests {
         list.into_iter().collect()
     }
 
-    /// A task DataFusion spawns runs as its query's caller (a function that asks back, an error's words: `rights::scope`),
-    /// where a task spawned with nothing lost it; and the node's own query stays the node's.
+    /// A task DataFusion spawns runs in its query's session, where a task spawned with nothing lost it (a function that asks
+    /// back mid-query reads the session's temporary tables).
     #[tokio::test]
-    async fn a_task_datafusion_spawns_keeps_its_caller() {
+    async fn a_task_datafusion_spawns_keeps_its_session() {
         use datafusion::common::runtime::JoinSetTracer;
         use futures::FutureExt;
-        let whole = || async { Box::new(crate::rights::scope().whole()) as Box<dyn std::any::Any + Send> }.boxed();
-        let ran = |traced: futures::future::BoxFuture<'static, Box<dyn std::any::Any + Send>>| async { *tokio::spawn(traced).await.unwrap().downcast::<bool>().unwrap() };
-        let token = crate::auth::Principal::token(crate::auth::Role::Read);
-        assert!(!ran(crate::auth::WHO.scope(token.clone(), async { whole() }).await).await, "spawned as is: no caller, nothing");
-        assert!(ran(crate::auth::WHO.scope(token, async { TRACER.trace_future(whole()) }).await).await, "traced: its caller's");
-        assert!(ran(crate::auth::as_node(async { TRACER.trace_future(whole()) }).await).await, "the node's own");
-        assert!(!ran(TRACER.trace_future(whole())).await, "no caller: none");
+        let url = format!("memory://oom-{}", uuid::Uuid::new_v4().simple());
+        let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let session = || async { Box::new(crate::temp::current()) as Box<dyn std::any::Any + Send> }.boxed();
+        let ran = |traced: futures::future::BoxFuture<'static, Box<dyn std::any::Any + Send>>| async { *tokio::spawn(traced).await.unwrap().downcast::<Option<String>>().unwrap() };
+        let mine = || crate::temp::named(&lake, Some("mine".into()));
+        assert_eq!(ran(crate::temp::SESSION.scope(mine(), async { session() }).await).await, None, "spawned as is: none");
+        assert_eq!(ran(crate::temp::SESSION.scope(mine(), async { TRACER.trace_future(session()) }).await).await.as_deref(), Some("mine"), "traced: its query's");
+        assert_eq!(ran(TRACER.trace_future(session())).await, None, "no session: none");
         // (and its statement's bucket requests: a read in the task it spawns counts to it)
         let mine = crate::requests::Requests::within_current();
         let read = || async { crate::requests::add(None, crate::requests::Kind::Read, 1); Box::new(()) as Box<dyn std::any::Any + Send> }.boxed();

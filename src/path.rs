@@ -1030,7 +1030,7 @@ fn current_word(e: &Expr, scope: &Scope) -> Option<String> {
 }
 
 /// What a `current_*` word is in `path`: the schema for `current_schema`, who is asking for `current_user` and its
-/// kind (the scope's asker, `Scope::user`: never the task's caller, 12-21 audit M4), else the database, as text.
+/// kind (the scope's asker, `Scope::user`: 12-21 audit M4), else the database, as text.
 fn current_value(path: &Path, word: &str, scope: &Scope) -> Expr {
     let value = match word {
         "current_schema" => path.schema().to_string(),
@@ -1227,10 +1227,9 @@ mod tests {
         let none = world(&[], &[]);
         // (nobody signed in: `pondra`, as the Postgres port says it; a column on its own is named by its word)
         assert_eq!(rewrite(&crm, &none, "SELECT current_user, session_user AS s, current_role"), "SELECT 'pondra' AS current_user, 'pondra' AS s, 'pondra' AS current_role");
-        // (who asks is the scope's asker, never the task's caller: 12-21 audit M4)
+        // (who asks is the scope's asker: 12-21 audit M4)
         let ann = crate::auth::Principal { name: "ann".into(), door: "http", ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
-        let mine = crate::auth::WHO.sync_scope(crate::auth::Principal::node(), || rewrite_as(&crm, &none, "SELECT a FROM t WHERE owner = current_user", &ann.scope));
-        assert_eq!(mine, "SELECT a FROM crm.t WHERE owner = 'ann'", "the scope's, whoever the task's caller is");
+        assert_eq!(rewrite_as(&crm, &none, "SELECT a FROM t WHERE owner = current_user", &ann.scope), "SELECT a FROM crm.t WHERE owner = 'ann'");
         assert_eq!(rewrite(&crm, &none, "SELECT current_schema(), current_database()"), "SELECT 'crm' AS current_schema, 'lake' AS current_database");
         // (a view's is its reader's, as its current_schema() is; a bare `user` is a column's name)
         let v = rewrite(&crm, &none, "CREATE VIEW mine AS SELECT a FROM t WHERE owner = current_user");
