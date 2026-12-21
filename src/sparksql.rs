@@ -162,6 +162,7 @@ pub fn statements_set(text: &str, settings: &[Option<&str>]) -> Result<Vec<ast::
 
 fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Statement>> {
     let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&Spark, &raw_strings(text)).context("Spark SQL")?);
+    crate::grouping::spark(&mut stmts);
     if let Some(ast::Statement::Delete(d)) = stmts.iter().find(|s| matches!(s, ast::Statement::Delete(d) if !d.tables.is_empty())) {
         // (Spark's DELETE takes one table; `DELETE t FROM t JOIN …` is MySQL's, which Pondra's SQL refuses too: `dialect_stmts`)
         bail!(crate::codes::coded("42601", format!("DELETE {} FROM … is MySQL's and SQL Server's: Spark's DELETE is DELETE FROM t WHERE …", d.tables[0])));
@@ -174,6 +175,7 @@ fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Sta
         // (what a write gives a TIMESTAMP column, read in the zone too, UTC's where none is given: 12-05 audit H3, 12-09 H2)
         zones::written(s, zone.unwrap_or("UTC"))?;
     }
+    crate::grouping::spelled(&mut stmts);
     Ok(stmts)
 }
 
@@ -735,11 +737,10 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
         // (Spark's `/` is always fractional, and two DECIMALs have Spark's places: `spark_divide`, `divide.rs`)
         Expr::BinaryOp { left, op: BinaryOperator::Divide, right } => Some(expr(&format!("{}({}, {})", crate::divide::SPARK_NAME, crate::text::print(&**left), crate::text::print(&**right)))?),
         Expr::BinaryOp { left, op: BinaryOperator::Spaceship, right } => Some(expr(&format!("({}) IS NOT DISTINCT FROM ({})", crate::text::print(&**left), crate::text::print(&**right)))?),
-        // (Spark's `^` is a bitwise XOR, Pondra's a power as in Postgres and DuckDB: the XOR as | and &, exactly, the two
-        // never overflowing apart)
+        // (Spark's `^` is a bitwise XOR, Pondra's a power as in Postgres and DuckDB: the XOR generic reads as a word)
         Expr::BinaryOp { left, op: BinaryOperator::BitwiseXor, right } => {
             let (l, r) = (crate::text::print(&**left), crate::text::print(&**right));
-            Some(expr(&format!("((({l}) | ({r})) - (({l}) & ({r})))"))?)
+            Some(expr(&format!("(({l}) XOR ({r}))"))?)
         }
         Expr::RLike { negated, expr: x, pattern, .. } => {
             Some(expr(&format!("{}regexp_like({}, {})", if *negated { "NOT " } else { "" }, crate::text::print(&**x), crate::text::print(&**pattern)))?)
@@ -1592,7 +1593,7 @@ mod tests {
     fn spark_becomes_pondra() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT "a", `b c` FROM t WHERE !x AND y <=> 1"#), r#"SELECT 'a' AS "a", `b c` FROM t WHERE NOT x AND (y) IS NOT DISTINCT FROM (1)"#);
-        assert_eq!(q("SELECT 5 ^ 3 AS x"), "SELECT (((5) | (3)) - ((5) & (3))) AS x"); // (Spark's XOR, not Pondra's power, D1)
+        assert_eq!(q("SELECT 5 ^ 3 AS x"), "SELECT ((5) XOR (3)) AS x"); // (Spark's XOR, not Pondra's power, D1)
         // (a select's generator: the marker its columns are written out from, by the source's type, `generate::MARKER`)
         assert_eq!(q("SELECT explode(xs) FROM t"), "SELECT spark_generator('explode', make_array(), xs) FROM t");
         assert_eq!(q("SELECT explode(m) AS (k, v), inline_outer(s) AS x FROM t"), "SELECT spark_generator('explode', make_array('k', 'v'), m), spark_generator('inline_outer', make_array('x'), s) FROM t");
@@ -1680,7 +1681,7 @@ mod tests {
         assert!(shifted.contains("shiftleft(2, 1) AS a") && shifted.contains("shiftright(4, 1) AS b") && shifted.contains("shiftrightunsigned(4, 1) AS c"), "{shifted}");
         assert!(q("SELECT 1 + 2 << 1 AS d FROM t").contains("shiftleft(spark_add(1, 2), 1) AS d"), "{}", q("SELECT 1 + 2 << 1 AS d FROM t"));
         assert!(q("SELECT 1 << 2 = 4 AS e FROM t").contains("shiftleft(1, 2) = 4 AS e"), "{}", q("SELECT 1 << 2 = 4 AS e FROM t"));
-        assert!(q("SELECT 1 << 2 & 3 AS f FROM t").contains("shiftleft(1, 2) & 3 AS f"), "{}", q("SELECT 1 << 2 & 3 AS f FROM t"));
+        assert!(q("SELECT 1 << 2 & 3 AS f FROM t").contains("(shiftleft(1, 2)) & 3 AS f"), "{}", q("SELECT 1 << 2 & 3 AS f FROM t"));
     }
 
     /// Spark's `X '1010'`, with a space, is the hex literal `X'1010'` (bytes), where the text is hex digits; `x` alone and a
