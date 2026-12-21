@@ -102,4 +102,4 @@ CREATE MATERIALIZED VIEW ch_now AS SELECT n.name, c.v FROM ch_names n JOIN ch AT
 query TTT
 SELECT name, refresh, reason FROM pondra.flows WHERE name = 'ch_now'
 ----
-ch_now full it reads ch AT (OFFSET => 0), not ch's rows as they come: the whole query is run again
+ch_now full it reads ch AT (OFFSET => 0), not a table's rows as they come: the whole query is run again

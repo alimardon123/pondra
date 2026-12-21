@@ -350,9 +350,13 @@ mod tests {
             ("SELECT p.region, sum(c.amount) AS total FROM paid p JOIN changes(orders) AS c ON c.id = p.id GROUP BY p.region", "changes(orders)"),
             ("SELECT id, amount FROM orders AT (VERSION => 3)", "orders AT (VERSION => 3)"),
             ("SELECT p.id, c.amount FROM paid p JOIN orders AT (OFFSET => 0) AS c ON c.id = p.id", "orders AT (OFFSET => 0)"),
+            // (a query read at a moment, whose alias is no table: the tables are its own)
+            ("SELECT id FROM (SELECT id FROM orders) AT (VERSION => 3) AS paid", "(SELECT id FROM orders) AT (VERSION => 3)"),
         ] {
             let feed = said(&format!("CREATE MATERIALIZED VIEW feed AS {query}"), false).await?;
-            assert_eq!(get(&feed, "kept"), [format!("run whole: it reads {read}, not orders's rows as they come: the whole query is run again")], "{query}: {feed:?}");
+            let runs = &get(&feed, "runs")[0]; // (a commit to any table it reads)
+            assert!(runs.starts_with("after a commit to ") && runs.contains("orders") && runs.contains("paid") == query.contains("paid p"), "{query}: {feed:?}");
+            assert_eq!(get(&feed, "kept"), [format!("run whole: it reads {read}, not a table's rows as they come: the whole query is run again")], "{query}: {feed:?}");
         }
         let then = said("CREATE MATERIALIZED VIEW feed AS SELECT p.id, c.amount FROM paid p JOIN orders AT (VERSION => 3) AS c ON c.id = p.id", false).await?;
         assert!(get(&then, "kept")[0].starts_with("from each change"), "{then:?}");

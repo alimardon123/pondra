@@ -1330,9 +1330,11 @@ pub(crate) struct ReadThrough {
 pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadThrough>> {
     let Some(mut names) = crate::spmd::tables(sql) else { return Ok(None) };
     let (mut objects, mut unread, mut views, mut seen) = (vec![], false, false, std::collections::BTreeSet::new());
-    while let Some(mut n) = names.pop() {
+    while let Some(n) = names.pop() {
         if let Some(a) = crate::views::apart(&n) {
-            (n, unread) = (a.table, true); // (its changes, or its rows as they were: read, and not as its rows are)
+            names.extend(a.tables); // (a table's changes, or its rows as they were: read, and not as its rows are)
+            unread = true;
+            continue;
         }
         let Ok((other, inner)) = crate::ddl::resolve(lake, &n).await else {
             unread = true;

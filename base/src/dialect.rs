@@ -182,8 +182,10 @@ impl<'p, 'd> Rest<'p, 'd> {
 fn written(t: &Token) -> String {
     match t {
         Token::SingleQuotedString(s) => format!("'{}'", s.replace('\'', "''")),
+        Token::NationalStringLiteral(s) => format!("N'{}'", s.replace('\'', "''")),
         Token::EscapedStringLiteral(s) => crate::text::literal(s),
         Token::Word(w) if w.quote_style == Some('"') => crate::text::quoted(&w.value),
+        Token::Word(w) if w.quote_style == Some('`') => format!("`{}`", w.value.replace('`', "``")),
         t => t.to_string(),
     }
 }
