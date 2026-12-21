@@ -82,3 +82,56 @@ DROP MATERIALIZED VIEW ztn
 
 statement ok
 DROP TABLE zt
+
+# An as-of join's keys match the two zeros, as `=` and a plain join do (audit 12-21 L4: by their bytes, none matched)
+statement ok
+CREATE TABLE zp (k DOUBLE, ts INT, p INT)
+
+statement ok
+INSERT INTO zp VALUES (0.0, 1, 10), (7.0, 1, 70)
+
+statement ok
+CREATE TABLE zr (k DOUBLE, ts INT, n INT)
+
+statement ok
+INSERT INTO zr VALUES (CAST(-0.5 AS DOUBLE) * 0.0, 5, 1), (7.0, 5, 2)
+
+query II rowsort
+SELECT n, p FROM zr ASOF JOIN zp USING (k, ts)
+----
+1 10
+2 70
+
+statement ok
+DROP TABLE zr
+
+statement ok
+DROP TABLE zp
+
+# A view's versions take a key's two zeros as one key, and a value's as one value: no second open version, and none
+# opened for a zero's sign (audit 12-21 L4)
+statement ok
+CREATE TABLE zh (g DOUBLE, v DOUBLE)
+
+statement ok
+INSERT INTO zh VALUES (0.0, 0.0), (7.0, 1.0)
+
+statement ok
+CREATE MATERIALIZED VIEW zhv (PRIMARY KEY (g)) WITH (scd = 2) AS SELECT g, v FROM zh
+
+statement ok
+UPDATE zh SET g = CAST(-0.5 AS DOUBLE) * 0.0, v = CAST(-0.5 AS DOUBLE) * 0.0 WHERE g = 0.0
+
+statement ok
+REFRESH MATERIALIZED VIEW zhv
+
+query II
+SELECT count(*), count(*) FILTER (WHERE __end_at IS NULL) FROM zhv
+----
+2 2
+
+statement ok
+DROP MATERIALIZED VIEW zhv
+
+statement ok
+DROP TABLE zh
