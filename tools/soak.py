@@ -141,6 +141,13 @@ def gauges(x):
         return {}
 
 
+def caches_mb(got):
+    """What each cache of a node is charged, MB, by name, largest first: those of 1 MB and more (`cache_mb` is their sum with
+    the rest). Beside the heap, it says which one holds more than its charge."""
+    each = {k.split('"')[1]: round(v / 2**20) for k, v in got.items() if k.startswith("pondra_cache_bytes{")}
+    return dict(sorted(((k, v) for k, v in each.items() if v), key=lambda x: -x[1]))
+
+
 def allocator_mb(g):
     """jemalloc's own count from a node's `gauges` (allocated, active, resident), in MB: only a build with jemalloc's
     statistics reports it (`binary: heap`). Beside `anon_mb` it says whether the heap grew or pages were held."""
@@ -267,7 +274,7 @@ def main():
         ticks = now_ticks
         if not A.s3 or time.time() - last_list > 1800:
             listed, last_list = objects(lake), time.time()
-        line = {"t": round(was["elapsed"] + time.time() - start), "at": time.time(), "object_writes_per_s": round(made / max(span, 1), 1), "requests_per_s": rates, "rss_mb": {x.port: rss_mb(x) for x in live}, "anon_mb": {x.port: rss_mb(x, "RssAnon") for x in live}, "maps_mb": {x.port: maps_mb(x) for x in live}, "threads": {x.port: status_of(x, "Threads") for x in live}, "jemalloc_mb": {p: allocator_mb(g) for p, g in got.items()}, "hot_mb": {p: round(g.get("pondra_hot_bytes", 0) / 2**20) for p, g in got.items()}, "cache_mb": {p: round(sum(v for k, v in g.items() if k.startswith("pondra_cache_bytes")) / 2**20) for p, g in got.items()}, "queries": {p: [int(g.get(f"pondra_queries_{k}", 0)) for k in ("running", "waiting", "total")] + [int(g.get("pondra_query_errors_total", 0))] for p, g in got.items()}, "query_s": {p: round(g.get("pondra_query_seconds_total", 0), 1) for p, g in got.items()}, "spread": {p: int(g.get("pondra_spread_queries_total", 0)) for p, g in got.items()}, "query_mb": {p: round(g.get("pondra_memory_reserved_bytes", 0) / 2**20) for p, g in got.items()}, "reads": load.reads[0], "hwm": {x.port: hwm_of(x) for x in live}, "pids": {x.port: x.p.pid for x in live}, "images": {x.port: images(x) for x in live},
+        line = {"t": round(was["elapsed"] + time.time() - start), "at": time.time(), "object_writes_per_s": round(made / max(span, 1), 1), "requests_per_s": rates, "rss_mb": {x.port: rss_mb(x) for x in live}, "anon_mb": {x.port: rss_mb(x, "RssAnon") for x in live}, "maps_mb": {x.port: maps_mb(x) for x in live}, "threads": {x.port: status_of(x, "Threads") for x in live}, "jemalloc_mb": {p: allocator_mb(g) for p, g in got.items()}, "hot_mb": {p: round(g.get("pondra_hot_bytes", 0) / 2**20) for p, g in got.items()}, "cache_mb": {p: round(sum(v for k, v in g.items() if k.startswith("pondra_cache_bytes")) / 2**20) for p, g in got.items()}, "caches_mb": {p: caches_mb(g) for p, g in got.items()}, "queries": {p: [int(g.get(f"pondra_queries_{k}", 0)) for k in ("running", "waiting", "total")] + [int(g.get("pondra_query_errors_total", 0))] for p, g in got.items()}, "query_s": {p: round(g.get("pondra_query_seconds_total", 0), 1) for p, g in got.items()}, "spread": {p: int(g.get("pondra_spread_queries_total", 0)) for p, g in got.items()}, "query_mb": {p: round(g.get("pondra_memory_reserved_bytes", 0) / 2**20) for p, g in got.items()}, "reads": load.reads[0], "hwm": {x.port: hwm_of(x) for x in live}, "pids": {x.port: x.p.pid for x in live}, "images": {x.port: images(x) for x in live},
                 "untiered_rows": stats.get("untiered_rows"), "commit_ms_p95": stats.get("commit_ms_p95"),
                 "longest_ack_s": load.longest(mark), "acked": sum(load.acked.values()),
                 "torn": len(load.torn), **({"objects": listed} if listed else {}),

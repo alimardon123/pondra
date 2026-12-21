@@ -3486,7 +3486,7 @@ impl Lake {
 /// cache, so the least recently used go first.
 struct Parsed<T> {
     by_key: crate::ledger::ByteLru<String, (Bytes, Arc<T>)>, // (at most `count` entries and `most` bytes charged)
-    charge: fn(usize) -> usize,                              // an entry's bytes, raw and parsed, by its raw length
+    charge: fn(&T, usize) -> usize,                          // an entry's bytes, raw and parsed, by its parse and its raw length
 }
 
 const PARSED_COUNT: usize = 256;
@@ -3495,16 +3495,35 @@ const PARSED_BYTES: usize = 16 << 20;
 /// commits a second (`tier_secs`, 10 s). Past it a pass over every untiered segment parses each again,
 /// as it did before this cache.
 const SEGMENTS_COUNT: usize = 65_536;
-/// The most bytes they are charged, ~1 KB each for the common entry (`segment_charge`).
+/// The most bytes they are charged, ~2 KB each for the common entry (`segment_charge`).
 const SEGMENTS_BYTES: usize = 64 << 20;
 
-/// A segment entry's bytes, raw and parsed, by its raw length: parsed, an entry of one table's part is
-/// ~750 bytes for ~80 raw (a map's node is 544), of ten tables ~1,700 for ~400 (measured with a counting
-/// allocator, 11-03). This charges a little more than either.
-fn segment_charge(raw: usize) -> usize { 640 + 4 * raw }
+/// A segment entry's bytes, raw and parsed, as it holds them: ~2 KB for one table's part and its author, ~130 raw, as a map
+/// of up to 11 entries is a node of 544 bytes and a list grows by four at once. (By the raw length alone it was charged for
+/// what a segment held before it named its authors, and the cache held 1.6 to 1.8 times its charge: 12-21, a soak's nodes
+/// by jemalloc's heap profile.) Every field is named, so a new one doesn't compile until it is counted here.
+fn segment_charge(s: &Segment, raw: usize) -> usize {
+    let Segment { path, parts, ts_ms: _, files, authors, by } = s;
+    // (the parse with its two counts, the raw bytes' own copy, the entry's key, and its place in the cache)
+    let entry = size_of::<Segment>() + 16 + raw + size_of::<Bytes>() + 24 + 96;
+    let parts = map_bytes(parts) + parts.iter().map(|(t, p)| t.capacity() + list_bytes(p)).sum::<usize>();
+    let by = map_bytes(by) + by.iter().map(|(t, b)| t.capacity() + list_bytes(b)).sum::<usize>();
+    let authors = list_bytes(authors) + authors.iter().map(|a| a.user.capacity() + a.door.capacity() + a.statement.as_ref().map_or(0, String::capacity)).sum::<usize>();
+    let files = if files.is_empty() { 0 } else { map_bytes(files) + 4 * raw }; // (their paths and statistics: an estimate)
+    entry + path.capacity() + parts + by + authors + files
+}
+
+/// A `BTreeMap`'s nodes, bytes: 11 entries' room each, its parent and two counts. Filled in key order, as a parse fills it,
+/// a full node leaves 6 behind and sends 1 up.
+fn map_bytes<K, V>(m: &BTreeMap<K, V>) -> usize {
+    let nodes = match m.len() { 0 => 0, 1..=11 => 1, n => n.div_ceil(7) + 1 };
+    nodes * (11 * (size_of::<K>() + size_of::<V>()) + 16)
+}
+
+fn list_bytes<T>(v: &Vec<T>) -> usize { v.capacity() * size_of::<T>() }
 
 impl<T> Parsed<T> {
-    fn new(count: usize, most: usize, charge: fn(usize) -> usize) -> Self {
+    fn new(count: usize, most: usize, charge: fn(&T, usize) -> usize) -> Self {
         Parsed { by_key: crate::ledger::ByteLru::new(most).with_count(count), charge }
     }
 
@@ -3519,7 +3538,7 @@ impl<T> Parsed<T> {
     /// store read), and a kept slice holds that whole buffer for as long as the entry lives, far past its charge. Its
     /// followers' memory grew ~1.7 MB a minute on the 11-07 soak days, by ~17 KB of frame buffer per segment entry kept.
     fn put(&mut self, key: &str, raw: &Bytes, m: &Arc<T>) {
-        let _ = self.by_key.put(key.to_string(), (Bytes::copy_from_slice(raw), m.clone()), (self.charge)(raw.len()));
+        let _ = self.by_key.put(key.to_string(), (Bytes::copy_from_slice(raw), m.clone()), (self.charge)(m, raw.len()));
     }
 }
 
@@ -4304,7 +4323,7 @@ impl Catalog {
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
         let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -4428,6 +4447,7 @@ impl Catalog {
     }
 
     pub fn apply(&self, d: &Delta) {
+        self.forget_segments(d);
         let segs = segments_in(d.puts.iter().map(|(k, v)| (k, v))); // (before the overlay's lock: a segment's names are read, which no reader waits on)
         let tables = tables_changed(d, segs.as_deref());
         let mut o = self.overlay.lock().unwrap();
@@ -4482,6 +4502,17 @@ impl Catalog {
             self.rights_held.fetch_max(d.id, Relaxed);
         }
         self.release_rights(); // (with the commit's keys in place: a stream woken by it signs in again on what it wrote)
+    }
+
+    /// Lets go of the parses of the log segments `d` deletes: the tier drops a segment once every table has its rows, and no
+    /// read asks for it again. Kept, a node's cache filled to its bound with them, a few hours into a steady load. (One a
+    /// reader parses again just now, or whose delete never arrived here, `apply`'s gap, goes by the cache's bounds.)
+    fn forget_segments(&self, d: &Delta) {
+        let mut gone = d.deletes.iter().filter(|k| k.starts_with("s/")).peekable();
+        if gone.peek().is_some() {
+            let mut segs = self.segs.lock().unwrap();
+            gone.for_each(|k| drop(segs.by_key.pop(k)));
+        }
     }
 
     /// Moves the rights to the last commit that moved them once that commit is readable here: at once, but after a gap
@@ -5851,7 +5882,7 @@ pub(crate) mod tests {
     fn a_parsed_entry_keeps_a_copy_not_the_buffer_it_came_in() {
         let frame = Bytes::from(vec![7u8; 1 << 20]);
         let raw = frame.slice(10..90);
-        let mut parsed = Parsed::<u32>::new(4, 1 << 20, |raw| raw);
+        let mut parsed = Parsed::<u32>::new(4, 1 << 20, |_, raw| raw);
         parsed.put("k", &raw, &Arc::new(1));
         let (held, _) = parsed.by_key.get("k").expect("kept");
         assert_eq!(held, &raw);
@@ -6382,7 +6413,7 @@ pub(crate) mod tests {
         assert!(cat.segments_of([(seg_key(7), Bytes::from_static(b"not a segment"))].into_iter().collect()).is_err(), "bytes that aren't a segment are an error");
         {
             let held = cat.segs.lock().unwrap();
-            assert_eq!(held.by_key.bytes(), held.by_key.iter().map(|(_, (raw, _))| segment_charge(raw.len())).sum::<usize>(), "each entry charged raw and parsed");
+            assert_eq!(held.by_key.bytes(), held.by_key.iter().map(|(_, (raw, s))| segment_charge(s, raw.len())).sum::<usize>(), "each entry charged raw and parsed");
             assert!(held.by_key.len() <= SEGMENTS_COUNT && held.by_key.bytes() <= SEGMENTS_BYTES, "the bounds hold");
         }
         // A sweep of more entries than the cache keeps parses the ones it hasn't without keeping them: the tail's stay.
@@ -6394,6 +6425,30 @@ pub(crate) mod tests {
         assert_eq!(held.by_key.len(), 5000, "nothing of the sweep's own kept");
         assert!(held.by_key.peek(&seg_key(1)).is_some() && held.by_key.peek(&seg_key(60_000)).is_none());
         drop(held);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A log segment's parse goes with the segment: a commit that deletes segments takes theirs out of the cache and leaves
+    /// the others', also where this node's own view had the commit before the stream brought it (`apply` returns early).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleted_segments_parse_is_let_go() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-segments-gone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let store: Store = Arc::new(Local(LocalFileSystem::new_with_prefix(&dir)?));
+        let cat = { let node = NodeState::unhosted(); Catalog::writer(kv::writer(store, "memory://t", None, true, node.clone()).await?, Instant::now(), &node).await? };
+        let seg = |n: u64| Bytes::from(json(&Segment { parts: BTreeMap::from([("ev".to_string(), vec![(0, 300, 2)])]), ts_ms: n, ..Default::default() }));
+        let parsed = cat.segments_of((1..=10).map(|n| (seg_key(n), seg(n))).collect())?;
+        let kept = || { let held = cat.segs.lock().unwrap(); ((1..=10).filter(|&n| held.by_key.peek(&seg_key(n)).is_some()).collect::<Vec<u64>>(), held.by_key.bytes()) };
+        assert_eq!(kept().0.len(), 10);
+        let gone = |id: u64, segs: std::ops::RangeInclusive<u64>| Delta { id, puts: vec![], deletes: segs.map(seg_key).chain(["t/ev".to_string()]).collect() };
+        cat.apply(&gone(1, 1..=4));
+        let charged = (5..=10).map(|n| segment_charge(&parsed[n as usize - 1].1, seg(n).len())).sum();
+        assert_eq!(kept(), ((5..=10).collect(), charged), "the deleted ones' are gone, and their charge");
+        cat.pruned.store(9, Relaxed); // (our view has these commits already)
+        cat.apply(&gone(9, 5..=7));
+        assert_eq!(kept().0, vec![8, 9, 10], "a commit the view had first");
+        cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
