@@ -16298,6 +16298,51 @@ mod tests {
         .await
     }
 
+    /// A field nested in an Iceberg table's column is matched by its id, as a column is (12-21 audit L9): renamed since its
+    /// file was written, it reads its values under its new name (it read NULL); dropped and added again under its old name,
+    /// it reads NULL (it read the old one's values). The reference table of nested types, with its struct's fields renamed.
+    #[tokio::test]
+    async fn an_iceberg_tables_nested_fields_are_matched_by_their_ids() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let from = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/iceberg-verification/reference-tables/v2/nested-types-parquet-data");
+            let to = std::env::temp_dir().join(format!("pondra-nested-ids-{}", uuid::Uuid::new_v4().simple()));
+            for sub in ["data", "metadata"] {
+                std::fs::create_dir_all(to.join(sub)).unwrap();
+                for f in std::fs::read_dir(format!("{from}/{sub}")).unwrap() {
+                    let f = f.unwrap();
+                    std::fs::copy(f.path(), to.join(sub).join(f.file_name())).unwrap();
+                }
+            }
+            // (location's lat (id 5) renamed latitude, its lon (6) lng, and a new lon added (11))
+            let at = to.join("metadata/v2.metadata.json");
+            let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+            let current = meta["current-schema-id"].clone();
+            let schema = meta["schemas"].as_array_mut().unwrap().iter_mut().find(|s| s["schema-id"] == current).unwrap();
+            let location = schema["fields"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "location").unwrap();
+            location["type"]["fields"] = serde_json::json!([{"id": 5, "name": "latitude", "required": true, "type": "double"},
+                {"id": 6, "name": "lng", "required": true, "type": "double"}, {"id": 11, "name": "lon", "required": false, "type": "double"}]);
+            meta["last-column-id"] = serde_json::json!(11);
+            std::fs::write(&at, serde_json::to_vec(&meta).unwrap()).unwrap();
+            let (app, node, renamed) = (&app, &node, to.display().to_string());
+            crate::ext::scope(true, async move {
+                let scan = |at: &str, what: &str| format!("SELECT id, {what} FROM iceberg_scan('{at}', allow_moved_paths => true) ORDER BY id");
+                let before = run_sql(app, node, &scan(from, "location['lat'], location['lon']")).await.unwrap();
+                assert!(before.contains("40.7128") && before.contains("-0.1278"), "the premise: {before}");
+                assert_eq!(run_sql(app, node, &scan(&renamed, "location['latitude'], location['lng']")).await.unwrap(), before, "renamed: read by id");
+                let again = run_sql(app, node, &scan(&renamed, "location['lon'] IS NULL")).await.unwrap();
+                assert_eq!(again, "1 true\n2 true\n3 true\n4 true", "added again under an old name: none of the old one's values");
+                assert_eq!(run_sql(app, node, &scan(&renamed, "location['latitude']")).await.unwrap().lines().count(), 4, "a field read alone");
+            })
+            .await;
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+            let _ = std::fs::remove_dir_all(&to);
+        })
+        .await
+    }
+
     /// A folder read of an own table answers its commits, not a metadata file a lost move left numbered above them: the hint names
     /// the current one, and `read_iceberg::metadata` reads the hint's file before it picks the highest-numbered one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
