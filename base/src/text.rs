@@ -864,6 +864,10 @@ pub const UPDATED: &str = "_updated_at";
 /// The change feed's column for who made a change (W1 P4). Not a system column: `NAMES` leaves it out.
 pub const CHANGED_BY: &str = "_changed_by";
 pub const NAMES: [&str; 4] = [ROW_ID, VERSION, CREATED, UPDATED];
+/// Iceberg v3's row lineage: a row's `_row_id` (as Pondra's own is named) and the sequence number of the commit that last
+/// changed it. An Iceberg v3 table's read has them where a query names one (`scan::with_lineage`); `*` leaves them out.
+pub const LAST_UPDATED_SEQUENCE: &str = "_last_updated_sequence_number";
+pub const LINEAGE: [&str; 2] = [ROW_ID, LAST_UPDATED_SEQUENCE];
 
 /// VARIANT (JSON) values go to Python as what they hold, and come back as JSON.
 pub fn is_json_type(sql_type: Option<&str>) -> bool { sql_type.is_some_and(|t| ["VARIANT", "JSON"].contains(&t.trim().to_uppercase().as_str())) }

@@ -16176,9 +16176,9 @@ mod tests {
 
     /// apache/iceberg-verification's reference tables (`tests/fixtures/iceberg-verification/`, pinned at its commit
     /// 1ef6b84; Iceberg Java wrote them under /tmp/iceberg-verification, its files named `file:/…`), read where they are now
-    /// (`allow_moved_paths`): each snapshot's rows, by field id, are its expected/scan.json's. A v3 table's default for older
-    /// rows is refused by name, its one snapshot; the row-lineage table's own columns are compared (its `_row_id` and
-    /// `_last_updated_sequence_number` aren't read yet).
+    /// (`allow_moved_paths`): each snapshot's rows, by field id, are its expected/scan.json's, a v3 table's row lineage
+    /// (`_row_id`, `_last_updated_sequence_number`) too where they give it. A v3 table's default for older rows is refused
+    /// by name, its one snapshot. `*` leaves the lineage out; a v2 table has none; an own table read beside it keeps `_row_id`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_iceberg_reference_tables_read_as_their_expected_rows() {
         use serde_json::Value;
@@ -16188,18 +16188,27 @@ mod tests {
             let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/iceberg-verification/reference-tables");
             let json = |p: String| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
             let index = json(format!("{root}/index.json"));
-            let (mut read, mut refused) = (0, vec![]);
+            let (app, node) = (&app, &node);
+            let run = |sql: String| {
+                let req = crate::routines::Request { sql, ..Default::default() };
+                let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                crate::ext::scope(true, async move { crate::statement::whole(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await })
+            };
+            let lineage = serde_json::json!([{"id": 2147483540, "name": "_row_id", "type": "long"}, {"id": 2147483539, "name": "_last_updated_sequence_number", "type": "long"}]);
+            let (mut read, mut refused, mut lineaged) = (0, vec![], 0);
             for t in index["tables"].as_array().unwrap() {
                 let name = t["name"].as_str().unwrap();
                 let meta = json(format!("{root}/{}", t["metadata"].as_str().unwrap()));
                 let schema = meta["schemas"].as_array().unwrap().iter().find(|s| s["schema-id"] == meta["current-schema-id"]).unwrap();
-                let fields = schema["fields"].as_array().unwrap();
+                let v3 = t["format-version"] == 3;
                 for snap in json(format!("{root}/{name}/expected/scan.json"))["snapshots"].as_array().unwrap() {
                     let id = &snap["snapshot-id"];
-                    let sql = format!("SELECT * FROM iceberg_scan('{root}/{name}', allow_moved_paths => true, snapshot_from_id => {id})");
-                    let req = crate::routines::Request { sql, ..Default::default() };
-                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
-                    let ran = crate::ext::scope(true, async { crate::statement::whole(crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await }).await;
+                    // (a v3 table's lineage named, compared where its expected rows give it)
+                    let named = if v3 { ", _row_id, _last_updated_sequence_number" } else { "" };
+                    let given = snap["rows"].as_array().unwrap().iter().any(|r| r.get("2147483540").is_some());
+                    let fields: Vec<&Value> = schema["fields"].as_array().unwrap().iter().chain(lineage.as_array().unwrap().iter().filter(|_| given)).collect();
+                    lineaged += given as usize;
+                    let ran = run(format!("SELECT *{named} FROM iceberg_scan('{root}/{name}', allow_moved_paths => true, snapshot_from_id => {id})")).await;
                     let batches = match ran {
                         Err(e) if name == "v3/initial-default-parquet-data" => {
                             assert!(crate::ext::said(&e).contains("has a default for older rows (a v3 feature not read yet)"), "{name}: {e:#}");
@@ -16227,6 +16236,25 @@ mod tests {
                 }
             }
             assert_eq!((read, refused), (13, vec!["v3/initial-default-parquet-data"]), "14 snapshots of 7 tables: 13 read, one refused by name");
+            assert_eq!(lineaged, 4, "the row-lineage table's 4 snapshots compared with their lineage");
+            let names = |b: &[datafusion::arrow::record_batch::RecordBatch]| b[0].schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+            let at = |t: &str, what: &str| format!("SELECT {what} FROM iceberg_scan('{root}/{t}', allow_moved_paths => true)");
+            assert_eq!(names(&run(at("v3/row-lineage-parquet-data", "*")).await.unwrap().rows), ["id", "data"], "* leaves the lineage out");
+            assert_eq!(names(&run(at("v3/row-lineage-parquet-data", "*, _last_updated_sequence_number")).await.unwrap().rows), ["id", "data", "_last_updated_sequence_number"], "and gives it once named");
+            let e = run(at("v2/simple-append-parquet-data", "_row_id")).await.expect_err("a v2 table has no row lineage");
+            assert!(format!("{e:#}").contains("_row_id"), "{e:#}");
+            // An own table read beside it keeps `_row_id` its own, as before an Iceberg read had one (L6 on the lineage seams);
+            // the lineage's other name gives the read its lineage there too.
+            crate::ext::scope(true, async {
+                run_sql(app, node, "CREATE TABLE own_k (k BIGINT)").await.unwrap();
+                run_sql(app, node, "INSERT INTO own_k VALUES (1), (7)").await.unwrap();
+                let joined = |what: &str| format!("SELECT {what} FROM own_k o JOIN iceberg_scan('{root}/v3/row-lineage-parquet-data', allow_moved_paths => true) i ON o.k = i.id ORDER BY o.k");
+                let own = run_sql(app, node, "SELECT _row_id FROM own_k ORDER BY k").await.unwrap();
+                assert_eq!(run_sql(app, node, &joined("_row_id")).await.unwrap(), own, "the own table's");
+                assert_eq!(run_sql(app, node, &joined("count(*) OVER ()")).await.unwrap(), "2\n2", "the premise: both rows join");
+                assert_eq!(run_sql(app, node, &joined("i._row_id, i._last_updated_sequence_number")).await.unwrap(), "0 1\n9 3", "the read's, its other name named");
+            })
+            .await;
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })

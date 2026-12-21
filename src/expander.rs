@@ -495,8 +495,8 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
                 let name = match (cast(e).is_some(), column(e)) {
                     (true, _) if star || !stars.is_empty() || (0..names.len()).any(again) || sorted.contains(&n) => e.to_string(),
                     (true, _) => n.clone(),
-                    // (a `*` leaves out the system columns, and a keyed table's `_deleted`: `sys::hide`)
-                    (false, Some((q, _))) if ((star || q.as_ref().is_some_and(|q| stars.contains(q))) && !crate::text::NAMES.contains(&n.as_str()) && n != "_deleted") || (0..k).any(again) => {
+                    // (a `*` leaves out the system columns, an Iceberg v3 table's lineage, and a keyed table's `_deleted`: `sys::hide`)
+                    (false, Some((q, _))) if ((star || q.as_ref().is_some_and(|q| stars.contains(q))) && !crate::text::NAMES.contains(&n.as_str()) && !crate::text::LINEAGE.contains(&n.as_str()) && n != "_deleted") || (0..k).any(again) => {
                         (1..).map(|i| format!("{n}_{i}")).find(|m| !names.iter().any(|x| x.as_deref() == Some(m.as_str()))).expect("a free name")
                     }
                     _ => continue,
