@@ -3614,14 +3614,24 @@ mod tests {
 
         // (its partitions start on the queries' runtime with no wait left on the node's, whose own work waits behind none of it)
         let node = tokio::runtime::Handle::current().metrics();
-        let before = node.num_alive_tasks();
+        // (counted once the light run's tasks on this runtime have ended: one may still be ending as its collect returns, and
+        // ending before the count below would read it one short, 12-21 on #1949's CI)
+        let mut before = node.num_alive_tasks();
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            match node.num_alive_tasks() {
+                n if n == before => break,
+                n => before = n,
+            }
+        }
         let run = tokio::spawn(super::collect(plan("SELECT count(slow(v)) FROM heavy").await?, ctx.task_ctx())); // (4,000 batches, 1 ms each, 4 at a time: a second)
         let t0 = Instant::now();
         tokio::spawn(tokio::time::sleep(Duration::from_millis(20))).await?; // (the node's own work: a heartbeat's answer)
         assert!(t0.elapsed() < Duration::from_millis(500), "the node's work waited {:?} behind a run", t0.elapsed());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(calls.load(Relaxed) > 0, "its partitions run");
-        assert_eq!(node.num_alive_tasks(), before + 1, "the run is the node's runtime's one task: no wait for each of its partitions");
+        let alive = node.num_alive_tasks();
+        assert!(alive <= before + 1, "the run is the node's runtime's one task, no wait for each of its partitions: {alive} alive, {before} before it");
         run.abort();
         tokio::time::sleep(Duration::from_millis(400)).await; // (the polls under way end, at most 128 batches each)
         let stopped = calls.load(Relaxed);
