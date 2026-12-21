@@ -2619,7 +2619,7 @@ mod tests {
         assert!(refused("CREATE MATERIALIZED VIEW v AS SELECT * FROM t MATCH_RECOGNIZE (PARTITION BY s ORDER BY ts PATTERN (a b+) DEFINE b AS true) m").is_ok());
         assert!(refused(&format!("CREATE MATERIALIZED VIEW v AS {SUBQUERY} EMIT FINAL")).is_ok(), "write refuses it, in its own words");
         for sql in [format!("CREATE MATERIALIZED VIEW v AS {SUBQUERY} EMIT FINAL"), format!("CREATE MATERIALIZED VIEW v AS {} EMIT FINAL", SUBQUERY.replacen(") t MATCH_RECOGNIZE", ") MATCH_RECOGNIZE", 1))] {
-            let Some(crate::write::Stmt::Invalid(e)) = crate::write::parse(&sql) else { panic!("{sql}: refused") };
+            let Some(crate::write::Stmt::Refused("0A000", e)) = crate::write::parse(&sql) else { panic!("{sql}: refused") };
             assert!(e.contains("the view reads a lake table by its name") && e.contains("FROM t MATCH_RECOGNIZE"), "{sql}: {e}");
         }
         // (wherever `hoist` reads one, a `)` right before the clause or a comment after it, so does the refusal: one detector)

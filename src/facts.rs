@@ -45,7 +45,7 @@ fn alter(s: &str) -> Option<Stmt> {
     Some(match &ops[..] {
         [AlterTableOperation::AddConstraint { constraint, .. }] => match fact(constraint, &view) {
             Ok(f) => Stmt::Ddl(vec![Ddl::ViewFacts { view, if_exists, change: Change::Add(f, if_not_exists) }]),
-            Err(e) => Stmt::Invalid(format!("{e:#}")),
+            Err(e) => Stmt::of_error(&e, format!("{e:#}")),
         },
         [AlterTableOperation::DropConstraint { if_exists: constraint_if_exists, name, .. }] => {
             Stmt::Ddl(vec![Ddl::ViewFacts { view, if_exists, change: Change::Drop { name: crate::text::ident(name), if_exists: *constraint_if_exists } }])
@@ -76,14 +76,16 @@ fn alter_table(text: &str) -> Option<(String, Vec<AlterTableOperation>)> {
 /// A table constraint as a view keeps it: NOT ENFORCED, or refused by name with the one to write.
 fn fact(k: &TableConstraint, view: &str) -> Result<Constraint> {
     if let TableConstraint::Check(_) = k {
-        bail!("a view's CHECK: a materialized view's checks are written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)");
+        return Err(coded("0A000", "a view's CHECK: a materialized view's checks are written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)"));
     }
     let informal = match k {
         TableConstraint::PrimaryKey(p) => informational(&p.characteristics),
         TableConstraint::Unique(u) => informational(&u.characteristics),
         _ => true, // (a FOREIGN KEY: `constraints::of` says what it lacks)
     };
-    ensure!(informal, "{k} on a view: its rows are its sources', so nothing can check them: write {k} NOT ENFORCED");
+    if !informal {
+        return Err(coded("0A000", format!("{k} on a view: its rows are its sources', so nothing can check them: write {k} NOT ENFORCED")));
+    }
     let short = view.rsplit('.').next().unwrap_or(view); // (default names: `{view}_pkey`, …)
     crate::constraints::of(k, short, None)?.ok_or_else(|| anyhow!("{k}: a view takes PRIMARY KEY, UNIQUE and FOREIGN KEY, said NOT ENFORCED"))
 }

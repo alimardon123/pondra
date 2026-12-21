@@ -92,6 +92,19 @@ SELECT id FROM vc.vc_keyed
 3
 4
 
+# EMIT FINAL over a MATCH_RECOGNIZE keeps the clause its own: its LAST is the pattern's, not DuckDB's last(x), and a macro
+# in it is read as anywhere
+statement ok
+CREATE TABLE vc.vc_ticks (symbol TEXT, day INT, price INT, ts TIMESTAMP)
+
+statement ok
+CREATE MATERIALIZED VIEW vc_dips WITH (lateness = '0 seconds') AS SELECT symbol, start_day, bottom_day, end_day FROM vc.vc_ticks MATCH_RECOGNIZE (PARTITION BY symbol ORDER BY ts MEASURES strt.day AS start_day, LAST(down.day) AS bottom_day, LAST(up.day) AS end_day ONE ROW PER MATCH PATTERN (strt down+ up+) WITHIN INTERVAL '4' HOUR DEFINE down AS vc_twice(down.price) < vc_twice(PREV(down.price)), up AS up.price > PREV(up.price)) EMIT FINAL
+
+query I
+SELECT count(*) FROM vc_dips
+----
+0
+
 # EXPLAIN CREATE reads the statement as CREATE does
 statement ok
 EXPLAIN CREATE MATERIALIZED VIEW vc_asked SCHEDULE '1 hour' AS SELECT id, vc_twice(amount) AS doubled FROM vc.vc_orders

@@ -51,12 +51,13 @@ fn read(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError
     spliced(d, p, edits)
 }
 
-/// Why `sql`, which no dialect reads, is no view's statement as its clauses have it: None when they aren't why.
+/// Why `sql`, which no dialect reads, is no view's statement as its clauses have it: None when they aren't why. A clause that
+/// can't be read is a syntax error (42601), unless its refusal says otherwise.
 pub(crate) fn refused(sql: &str) -> Option<anyhow::Error> {
     let generic = GenericDialect {};
     let p = Parser::new(&generic).try_with_sql(sql).ok()?;
-    let refused = carried(&Rest::of(&p)).err();
-    refused
+    let e = carried(&Rest::of(&p)).err()?;
+    Some(if e.chain().any(|c| c.is::<crate::codes::Coded>()) { e } else { coded("42601", format!("{e:#}")) })
 }
 
 /// The clauses `v` carries, taken out of its options: none for a view with none.
@@ -181,7 +182,7 @@ fn carried(r: &Rest) -> Result<Vec<Splice>> {
         if end > v.query && r.named(end, "emit") && r.is(end + 1, Keyword::FINAL) {
             // (a subquery before MATCH_RECOGNIZE, which a hook would read as a CTE: refused in the view's words)
             if crate::views::Matchings::get().and_then(|m| (m.under_emit_final)(&r.text(0, end))) == Some(true) {
-                bail!("EMIT FINAL over a MATCH_RECOGNIZE of a subquery or a join isn't supported: the view reads a lake table by its name, CREATE MATERIALIZED VIEW v AS SELECT … FROM t MATCH_RECOGNIZE (…) EMIT FINAL");
+                return Err(coded("0A000", "EMIT FINAL over a MATCH_RECOGNIZE of a subquery or a join isn't supported: the view reads a lake table by its name: write CREATE MATERIALIZED VIEW v AS SELECT … FROM t MATCH_RECOGNIZE (…) EMIT FINAL"));
             }
             clauses.insert("emit".into(), "final".into());
             edits.push(r.splice(end, end + 2, vec![]));
@@ -221,7 +222,9 @@ fn listed(r: &Rest, v: &Head, close: usize, clauses: &mut BTreeMap<String, Strin
         // (a CHECK is a materialized view's check of its rows; a stored view's is refused as a fact)
         let fact = is_key || r.is(k, Keyword::UNIQUE) || (r.is(k, Keyword::FOREIGN) && r.is(k + 1, Keyword::KEY)) || (r.is(k, Keyword::CHECK) && !v.materialized);
         if fact && to > k + 1 {
-            ensure!(!v.temporary, "a temporary view keeps no facts: make it a view (CREATE VIEW …)");
+            if v.temporary {
+                return Err(coded("0A000", "a temporary view keeps no facts: make it a view (CREATE VIEW …)"));
+            }
             facts.push(crate::facts::item(&named, &r.text(from, to))?);
             continue;
         }
@@ -369,8 +372,11 @@ mod tests {
             assert_eq!((n.as_str(), o.get("schedule").map(String::as_str), o.contains_key("after")), (name, schedule, false), "{sql}");
         }
         assert_eq!(made("CREATE MATERIALIZED VIEW after AFTER t AS SELECT 1 AS a").2["after"], "t");
-        for sql in ["CREATE MATERIALIZED VIEW v SCHEDULE 1 minute AS SELECT 1", "CREATE MATERIALIZED VIEW v SCHEDULE '1 minute' AFTER t AS SELECT 1", "CREATE MATERIALIZED VIEW v AFTER AS SELECT 1", "CREATE MATERIALIZED VIEW v AFTER a b AS SELECT 1", "CREATE MATERIALIZED VIEW v WITH (schedule = '1 hour') SCHEDULE '1 minute' AS SELECT 1 AS a"] {
+        for sql in ["CREATE MATERIALIZED VIEW v SCHEDULE 1 minute AS SELECT 1", "CREATE MATERIALIZED VIEW v SCHEDULE '1 minute' AFTER t AS SELECT 1", "CREATE MATERIALIZED VIEW v AFTER AS SELECT 1", "CREATE MATERIALIZED VIEW v (PRIMARY KEY id) AS SELECT 1 AS id", "CREATE MATERIALIZED VIEW v (CHECK a > 0) AS SELECT 1 AS a", "CREATE MATERIALIZED VIEW v AFTER a b AS SELECT 1", "CREATE MATERIALIZED VIEW v WITH (schedule = '1 hour') SCHEDULE '1 minute' AS SELECT 1 AS a"] {
             assert_eq!(refusal(sql).0, "42601", "{sql}");
+        }
+        for sql in ["CREATE VIEW v (PRIMARY KEY (a)) AS SELECT 1 AS a", "CREATE TEMP VIEW v (PRIMARY KEY (a) NOT ENFORCED) AS SELECT 1 AS a"] {
+            assert_eq!(refusal(sql).0, "0A000", "{sql}");
         }
     }
 
