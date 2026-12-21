@@ -46,6 +46,7 @@
 - fdw: a Postgres 16's own postgres_fdw pointed at the node: IMPORT FOREIGN SCHEMA (Postgres's types), an aggregate
   pushed down whole, a join with a table of its own, a prepared `$1` sent as a parameter, INSERT, UPDATE and DELETE,
   ANALYZE, and `use_remote_estimate` (our EXPLAIN's first line read as Postgres's): each answer the node's own.
+  CI runs it too, as `harness.py fdw` (the suite's Postgres 16).
 
 Needs: dbt-postgres (`PONDRA_DBT`, else `dbt` on PATH), Postgres 16's binaries
 (`PONDRA_PG_BIN`, else /usr/lib/postgresql/16/bin), java and javac with pgjdbc's jar
