@@ -1,0 +1,51 @@
+# A field of a NULL struct reads NULL on every form (#1961). The Iceberg project's reference table of nested types has
+# `location`, a NULL-able struct of REQUIRED lat and lon, NULL in ids 2 and 4, where a Parquet reader leaves any value in
+# a required field. It is read as a file and as an Iceberg table: by name, by dot, in a filter, as `location.*`, and
+# through an unnest of the column and of an expression.
+put n from tests/fixtures/iceberg-verification/reference-tables/v2/nested-types-parquet-data
+
+query IRR
+SELECT id, location['lat'], location.lon FROM read_parquet('n/data/a.parquet') ORDER BY id
+----
+1 40.7128 -74.006
+2 NULL NULL
+3 51.5074 -0.1278
+4 NULL NULL
+
+query IRR
+SELECT id, location['lat'], location.lon FROM iceberg_scan('n', allow_moved_paths => true) ORDER BY id
+----
+1 40.7128 -74.006
+2 NULL NULL
+3 51.5074 -0.1278
+4 NULL NULL
+
+query I
+SELECT id FROM iceberg_scan('n', allow_moved_paths => true) WHERE location['lat'] > 40 ORDER BY id
+----
+1
+3
+
+query IRR
+SELECT id, location.* FROM read_parquet('n/data/a.parquet') ORDER BY id
+----
+1 40.7128 -74.006
+2 NULL NULL
+3 51.5074 -0.1278
+4 NULL NULL
+
+query IRR
+SELECT id, unnest(location) FROM iceberg_scan('n', allow_moved_paths => true) ORDER BY id
+----
+1 40.7128 -74.006
+2 NULL NULL
+3 51.5074 -0.1278
+4 NULL NULL
+
+query IB
+SELECT id, lat IS NULL FROM (SELECT id, unnest(CASE WHEN id > 0 THEN location END) FROM read_parquet('n/data/a.parquet')) AS q(id, lat, lon) WHERE id > 0 ORDER BY id
+----
+1 false
+2 true
+3 false
+4 true
