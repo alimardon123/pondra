@@ -75,12 +75,13 @@ pub async fn again(app: &App, credential: &Credential) -> Result<Principal, Stri
     }
 }
 
-/// Is `token` a user's own token (`pt_`) that signs its user in now (`users::who_at`: not counted, paused or audited)? A
-/// door that hands back a token to sign in with (Flight's handshake) hands such a one back as itself, which every call
-/// checks again: a session made from it would outlive a DROP TOKEN and the token's own end (11-06 audit H2).
+/// Is `token` a user's own token (`pt_`) or a session (`ps_`) that signs in now (`users::who_at`: not counted, paused or
+/// audited)? A door that hands back a token to sign in with (Flight's handshake) hands such a one back as itself, which
+/// every call checks again: a session made from a token would outlive a DROP TOKEN and the token's own end (11-06 audit
+/// H2); one made from a session, its session's end and its identity provider's DROP (12-21 audit M2).
 #[cfg(feature = "doors")]
-pub async fn user_token(app: &App, token: &str) -> bool {
-    token.starts_with("pt_") && crate::users::who_at(&app.lake, &app.auth, &Credential::Token(token.to_string()), false).await.is_some()
+pub async fn own_token(app: &App, token: &str) -> bool {
+    (token.starts_with("pt_") || token.starts_with("ps_")) && crate::users::who_at(&app.lake, &app.auth, &Credential::Token(token.to_string()), false).await.is_some()
 }
 
 /// Signed in: a principal under WRITES TO BRANCH has its branch here before its first statement (`agent::ready`, step 6
