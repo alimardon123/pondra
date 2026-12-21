@@ -78,12 +78,22 @@ async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, m
             Err(p) => p,
         };
         running.lock().unwrap_or_else(PoisonError::into_inner).take(); // (no request reaches a node that stopped)
+        let failed = match &*state.lock().unwrap_or_else(PoisonError::into_inner) {
+            State::Failed(why) => Some(why.clone()),
+            _ => None,
+        };
         let why = match p.downcast::<Restarting>() {
             Ok(_) if closing => {
                 set(State::Closed); // (its term went with the stop that unwound: `Held`)
                 return Ended::Closed;
             }
-            Ok(r) => r.0,
+            // (a failure's stop that unwound as a restart: the failure stands. Its ports were let go before that stop
+            // (`let_go`), so a restart in place came back with no Postgres, Kafka or Flight door, and said nothing: audit
+            // 12-21 L7)
+            Ok(r) => match failed {
+                Some(why) => return failed_until_closed(&set, why, &mut told.events, first.take(), options.host.as_ref().is_some_and(|h| h.ends())).await,
+                None => r.0,
+            },
             Err(p) => {
                 let why = crate::spawns::said(&*p);
                 set(State::Failed(why.clone()));
@@ -207,7 +217,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             }
                             Some(Event::Failed(why)) => {
                                 let_go(&mut options);
-                                set(State::Failed(why.clone())); // (said at once: the stop may wait on the bucket)
+                                set(State::Failed(why.clone())); // (said at once: the stop may wait on the bucket; a restart it asks is this failure, `supervised`)
                                 drop(retiring.take());
                                 failed_stop(&held, node.stop()).await;
                                 return failed_until_closed(&set, why, events, first.take(), program.is_some()).await;
@@ -281,6 +291,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                     }
                     Some(Event::Failed(why)) => {
                         let_go(&mut options);
+                        set(State::Failed(why.clone())); // (said at once, and a restart its stop asks is this failure: `supervised`)
                         failed_stop(&held, held.stop()).await;
                         return failed_until_closed(&set, why, events, first.take(), program.is_some()).await;
                     }
