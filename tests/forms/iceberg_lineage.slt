@@ -1,0 +1,25 @@
+# An Iceberg v3 table's row lineage on every form (#1941): its rows' `_row_id` and last update's sequence number once
+# named, `*` leaving them out; a v2 table has none, refused saying why (42703). The tables are the Iceberg project's
+# reference tables (tests/fixtures/iceberg-verification), given whole: their Avro manifests and Parquet files as they are.
+put v3 from tests/fixtures/iceberg-verification/reference-tables/v3/row-lineage-parquet-data
+
+put v2 from tests/fixtures/iceberg-verification/reference-tables/v2/simple-append-parquet-data
+
+query ITII
+SELECT id, data, _row_id, _last_updated_sequence_number FROM iceberg_scan('v3', allow_moved_paths => true) ORDER BY id
+----
+1 alpha 0 1
+2 bravo-updated 1 3
+3 charlie 2 1
+4 delta 3 2
+5 echo 4 2
+6 foxtrot 5 2
+7 golf 9 3
+
+query IT
+SELECT * FROM iceberg_scan('v3', allow_moved_paths => true) ORDER BY id LIMIT 1
+----
+1 alpha
+
+statement error 42703 a v2 table has none
+SELECT _row_id FROM iceberg_scan('v2', allow_moved_paths => true)
