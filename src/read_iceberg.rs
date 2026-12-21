@@ -288,9 +288,12 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
     // local file's URL: Iceberg Java's location is `file:///…`, its files `file:/…` (`scan::one_spelling`).
     let location = crate::scan::one_spelling(meta["location"].as_str().unwrap_or_default()).trim_end_matches('/').to_string();
     let moved = options.get("allow_moved_paths").is_some_and(|v| v == "true");
-    let place = |p: &str| match crate::scan::one_spelling(p) {
-        at if moved && !location.is_empty() && at.starts_with(&location) => format!("{url}{}", &at[location.len()..]),
-        _ => p.to_string(),
+    let place = |p: &str| {
+        let at = crate::scan::one_spelling(p);
+        match under(&location, &at).filter(|_| moved && !location.is_empty()) {
+            Some(rest) => format!("{url}{rest}"),
+            None => p.to_string(),
+        }
     };
     let mut out = TableMeta::with_columns(columns.iter().map(|(n, _, t)| (n.clone(), crate::answer::type_name(t))).collect());
     let lineage = format >= 3; // (its rows' `_row_id` and last update's sequence number, Iceberg v3's row lineage: `scan::with_lineage`)
@@ -789,6 +792,10 @@ fn fields(schema: &Value) -> Result<Vec<(String, i64, DataType)>> {
     }).collect()
 }
 
+/// `at`'s path past `location` (a folder's URL, no `/` at its end), where it is under it: `file:///t/x`'s files, never
+/// `file:///t/x2`'s.
+fn under<'a>(location: &str, at: &'a str) -> Option<&'a str> { at.strip_prefix(location).filter(|rest| rest.is_empty() || rest.starts_with('/')) }
+
 /// An Iceberg type as Arrow's (nested fields carry their ids as Parquet does).
 pub(crate) fn arrow_type(t: &Value) -> Result<DataType> {
     let field = |name: &str, id: &Value, t: &Value, required: bool| -> Result<Arc<Field>> {
@@ -871,7 +878,16 @@ fn in_bounds(delete: &Value, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::hinted_file;
+    use super::{hinted_file, under};
+
+    /// A moved table's files are those under its location, as a folder holds them: not another's whose name it begins.
+    #[test]
+    fn a_moved_tables_files_are_the_ones_under_its_location() {
+        assert_eq!(under("file:///t/x", "file:///t/x/data/a.parquet"), Some("/data/a.parquet"));
+        assert_eq!(under("file:///t/x", "file:///t/x"), Some(""));
+        assert_eq!(under("file:///t/x", "file:///t/x2/data/a.parquet"), None, "another table's folder");
+        assert_eq!(under("s3://b/t", "s3://b/u/t/a.parquet"), None);
+    }
 
     #[test]
     fn a_hint_holding_a_stem_reads_that_metadata_file() {

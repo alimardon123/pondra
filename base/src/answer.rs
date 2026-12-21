@@ -740,9 +740,67 @@ fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBat
     Ok(Cow::Owned(RecordBatch::try_new_with_options(schema, columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?))
 }
 
+/// arrow-json's writer as every answer's JSON is written: a NULL as `null` (`nulls`) or left out, and a map's every entry
+/// (`Entries`).
+fn json_writer(nulls: bool) -> arrow_json::WriterBuilder {
+    arrow_json::WriterBuilder::new().with_explicit_nulls(nulls).with_encoder_factory(Arc::new(MapEntries))
+}
+
+/// A map written as a JSON object of its every entry (`Entries`); arrow-json's own leaves out an entry whose value is
+/// NULL, and refuses a map whose keys aren't text.
+#[derive(Debug)]
+struct MapEntries;
+
+impl arrow_json::writer::EncoderFactory for MapEntries {
+    fn make_default_encoder<'a>(
+        &self,
+        field: &'a datafusion::arrow::datatypes::FieldRef,
+        array: &'a dyn datafusion::arrow::array::Array,
+        options: &'a arrow_json::writer::EncoderOptions,
+    ) -> std::result::Result<Option<arrow_json::writer::NullableEncoder<'a>>, datafusion::arrow::error::ArrowError> {
+        use datafusion::arrow::array::{Array, AsArray};
+        let Some(map) = array.as_map_opt().filter(|m| m.keys().null_count() == 0) else { return Ok(None) }; // (a NULL key: arrow-json's refusal)
+        let (keys, values) = (arrow_json::writer::make_encoder(field, map.keys().as_ref(), options)?, arrow_json::writer::make_encoder(field, map.values().as_ref(), options)?);
+        Ok(Some(arrow_json::writer::NullableEncoder::new(Box::new(Entries { offsets: map.offsets().clone(), keys, values, key: vec![] }), map.nulls().cloned())))
+    }
+}
+
+/// A map's entries as a JSON object: each key, one whose JSON isn't a string as that JSON's text (`1` as `"1"`, as DuckDB
+/// writes it), and its value, a NULL as `null`: a key that is there with a NULL value isn't one that's missing.
+struct Entries<'a> {
+    offsets: datafusion::arrow::buffer::OffsetBuffer<i32>,
+    keys: arrow_json::writer::NullableEncoder<'a>,
+    values: arrow_json::writer::NullableEncoder<'a>,
+    key: Vec<u8>,
+}
+
+impl arrow_json::writer::Encoder for Entries<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        let (start, end) = (self.offsets[idx] as usize, self.offsets[idx + 1] as usize);
+        out.push(b'{');
+        for i in start..end {
+            if i > start {
+                out.push(b',');
+            }
+            self.key.clear();
+            self.keys.encode(i, &mut self.key);
+            match self.key.first() {
+                Some(b'"') => out.extend_from_slice(&self.key),
+                _ => serde_json::to_writer(&mut *out, &String::from_utf8_lossy(&self.key)).expect("a string written to a Vec"),
+            }
+            out.push(b':');
+            match self.values.is_null(i) {
+                true => out.extend_from_slice(b"null"),
+                false => self.values.encode(i, out),
+            }
+        }
+        out.push(b'}');
+    }
+}
+
 /// Rows as a JSON array of objects, a NULL as `null` (`nulls`) or left out.
 fn json_array<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, nulls: bool) -> Result<Vec<u8>> {
-    let mut w = arrow_json::WriterBuilder::new().with_explicit_nulls(nulls).build::<_, arrow_json::writer::JsonArray>(Vec::new());
+    let mut w = json_writer(nulls).build::<_, arrow_json::writer::JsonArray>(Vec::new());
     for b in batches {
         w.write(as_text(b, true)?.as_ref())?;
     }
@@ -752,7 +810,7 @@ fn json_array<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, nulls: boo
 
 /// Rows as newline-delimited JSON, one object a line.
 pub fn json_lines<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Vec<u8>> {
-    let mut w = arrow_json::LineDelimitedWriter::new(Vec::new());
+    let mut w = json_writer(false).build::<_, arrow_json::writer::LineDelimited>(Vec::new());
     for b in batches {
         w.write(as_text(b, true)?.as_ref())?;
     }
@@ -1469,6 +1527,29 @@ mod tests {
     use datafusion::arrow::datatypes::{Field, Fields};
     use datafusion::arrow::ipc::reader::StreamReader;
     use std::io::Cursor;
+
+    /// A map's JSON has its every entry, one whose value is NULL as `null` (arrow-json's own left it out, from `json` and
+    /// `json_lines` alike), in a list too; a map whose keys aren't text has each key's JSON as text (arrow-json refused it).
+    #[test]
+    fn a_maps_json_keeps_an_entry_whose_value_is_null() {
+        use datafusion::arrow::array::{Int64Builder, ListArray, MapBuilder, StringBuilder};
+        use datafusion::arrow::buffer::OffsetBuffer;
+        let mut m = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        (m.keys().append_value("a"), m.values().append_null(), m.keys().append_value("b"), m.values().append_value(1));
+        m.append(true).unwrap();
+        m.append(false).unwrap();
+        let maps = Arc::new(m.finish()) as ArrayRef;
+        let list = ListArray::new(Arc::new(Field::new_list_field(maps.data_type().clone(), true)), OffsetBuffer::from_lengths([2, 0]), maps.clone(), None);
+        let b = RecordBatch::try_from_iter([("m", maps), ("l", Arc::new(list) as ArrayRef)]).unwrap();
+        let text = |v: Vec<u8>| String::from_utf8(v).unwrap();
+        assert_eq!(text(json_lines([&b]).unwrap()), "{\"m\":{\"a\":null,\"b\":1},\"l\":[{\"a\":null,\"b\":1},null]}\n{\"l\":[]}\n");
+        assert_eq!(text(json([&b]).unwrap()), "[{\"m\":{\"a\":null,\"b\":1},\"l\":[{\"a\":null,\"b\":1},null]},{\"l\":[]}]");
+        let mut m = MapBuilder::new(None, Int64Builder::new(), StringBuilder::new());
+        (m.keys().append_value(1), m.values().append_value("x\"y"), m.keys().append_value(-2), m.values().append_null());
+        m.append(true).unwrap();
+        let b = RecordBatch::try_from_iter([("m", Arc::new(m.finish()) as ArrayRef)]).unwrap();
+        assert_eq!(text(json_lines([&b]).unwrap()), "{\"m\":{\"1\":\"x\\\"y\",\"-2\":null}}\n");
+    }
 
     /// An answer's parts come back whole as they went in: rows with their schema and no `said`, or a statement's `said`
     /// with no rows; and taken whole, then made an answer again, it is the same.
