@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn the_call_pushes_a_scalars_nulls_too() { // (an array's: `pondra_base::nulls`' tests)
+    fn the_call_pushes_a_scalars_nulls_too() { // (an array's: `pondra_base::nested`' tests)
         let s = structs();
         let v = ScalarValue::try_from_array(&s, 1).unwrap(); // (a NULL struct)
         let field = Arc::new(Field::new("s", s.data_type().clone(), true));
