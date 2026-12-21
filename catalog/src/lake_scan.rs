@@ -63,7 +63,7 @@ async fn adopted_in(lake: &crate::store::Lake, ctx: &datafusion::prelude::Sessio
         let (range, only) = pick.of();
         out.push(File { key: key_of(&lake.full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: values, deleted, range, only, bytes: None, stats, modified: None, format: crate::file_formats::of(f)? });
     }
-    let adapter = Some(Arc::new(ById { ids, mapping }) as _);
+    let adapter = Some(Arc::new(ById { ids, mapping, nested: Default::default() }) as _);
     let row = crate::file_formats::place("__row");
     let df = ctx.read_table(Arc::new(Files { store, file_schema, partition, files: out, adapter, row: Some(row) }))?;
     Ok(df.select(schema.fields().iter().map(|f| match f.name().as_str() {

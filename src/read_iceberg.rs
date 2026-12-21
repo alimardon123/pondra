@@ -294,7 +294,14 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
     };
     let mut out = TableMeta::with_columns(columns.iter().map(|(n, _, t)| (n.clone(), crate::answer::type_name(t))).collect());
     let lineage = format >= 3; // (its rows' `_row_id` and last update's sequence number, Iceberg v3's row lineage: `scan::with_lineage`)
-    out.outside = Some(crate::scan::Table { field_ids: columns.iter().map(|(n, id, _)| (n.clone(), *id)).collect(), name_mapping: meta["properties"]["schema.name-mapping.default"].as_str().map(str::to_string), lineage });
+    // (a nested column's fields' ids too, which its type's text can't hold: its files' nested fields are matched by them)
+    let nested_ids = columns.iter().filter_map(|(n, _, t)| {
+        let mut nested = vec![];
+        crate::scan::nested_fields(t, &mut nested);
+        let ids: Option<Vec<i64>> = nested.iter().map(|f| crate::scan::field_id(f)).collect();
+        ids.filter(|ids| !ids.is_empty()).map(|ids| (n.clone(), ids))
+    }).collect();
+    out.outside = Some(crate::scan::Table { field_ids: columns.iter().map(|(n, id, _)| (n.clone(), *id)).collect(), name_mapping: meta["properties"]["schema.name-mapping.default"].as_str().map(str::to_string), lineage, nested_ids });
     let Some(snapshot) = snapshot(meta, options)? else { return Ok(out) }; // (no snapshot yet: no rows)
     // (the manifest list and the manifests are named by the table's metadata, wherever it likes: each is the caller's to
     // read, as the table's files are, before the node reads it with its own credentials)
