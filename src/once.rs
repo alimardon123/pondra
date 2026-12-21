@@ -75,7 +75,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
     } else {
         ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none() && lake.cat.get::<View>(&crate::views::view_key(name)).await?.is_none(), "table {name} already exists");
     }
-    let source = crate::views::followed(lake, &crate::query::first_table(sql)?).await?;
+    let source = crate::views::source(lake, sql).await?;
     let src: TableMeta = lake.cat.get::<TableMeta>(&table_key(&source)).await?.with_context(|| format!("no table {source}"))?.logical();
     if let Some((panes, hop)) = hop(&select, &stmt, sql)? {
         if !src.columns().any(|(n, t)| *n == hop.time && t.starts_with("Timestamp")) {

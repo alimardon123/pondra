@@ -859,6 +859,38 @@ pub(crate) async fn followed(lake: &Lake, table: &str) -> Result<String> {
     Ok(source)
 }
 
+/// The table a view's query follows: its first (`first_table`), or the table whose changes or whose past that reads.
+pub(crate) async fn source(lake: &Lake, sql: &str) -> Result<String> {
+    let first = first_table(sql)?;
+    followed(lake, &apart(&first).map_or(first, |a| a.table)).await
+}
+
+/// What a name of a view's query reads that isn't a table's rows as they come (`apart`).
+pub(crate) struct Apart {
+    pub table: String,
+    said: String,
+    /// Whether what it gives may change with no row of the table the view follows.
+    moves: bool,
+}
+
+/// `name` as the front names `changes(t)` and `t AT (…)`: None for a table read as it is.
+pub(crate) fn apart(name: &str) -> Option<Apart> {
+    if let Some(t) = name.strip_prefix(crate::change_feed::PREFIX) {
+        return Some(Apart { table: t.into(), said: format!("changes({t})"), moves: true });
+    }
+    let spec = crate::past_names::Spec::of(name.starts_with("at:").then_some(name)?).ok()?;
+    let said = crate::past_names::spelled(&format!("\"{name}\""));
+    Some(Apart { table: spec.table, moves: crate::app::moves(&said), said })
+}
+
+/// Why no write's rows say what the query `sql` gives next: it follows a table's changes, or a table as it was, not its
+/// rows as they come, or reads such beside them whose rows move (a join of `changes(t)`, of `t AT (OFFSET => …)`).
+fn reads_apart(sql: &str) -> Option<String> {
+    let first = first_table(sql).ok()?;
+    let read = crate::spmd::tables(sql)?.into_iter().filter_map(|n| apart(&n).filter(|a| a.moves || n == first)).next()?;
+    Some(format!("it reads {}, not {}'s rows as they come", read.said, read.table))
+}
+
 /// A view's feed (ADR-026): the record a materialized view over another Kafka cluster's topic keeps beside its table
 /// (`fd/{view}`). The statements keep it with its view (made, replaced, dropped, detached: `ddl`); the kafka extension
 /// makes it (`Feeder`) and runs it (`feeds.rs`).
@@ -1021,7 +1053,10 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     }
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), "table {name} already exists");
     crate::ddl::unclaimed(lake, name).await?;
-    let source = followed(lake, &first_table(sql)?).await?;
+    let (source, apart) = (source(lake, sql).await?, reads_apart(sql));
+    if let Some(what) = apart.as_ref().filter(|_| sessions.is_some() || join.is_some()) {
+        return Err(coded("0A000", format!("{what}: a view that cuts sessions or joins streams takes a table's rows as they come")));
+    }
     let src: TableMeta = lake.cat.get::<TableMeta>(&table_key(&source)).await?.with_context(|| format!("no table {source}"))?.logical(); // (SQL's names: ADR-022)
     // A view of a view: a flow (ADR-036 §1's pipeline). Its rows are derived from the other's in the
     // same flush, so in the same commit (`derive`). A GROUP BY view's table keeps partial rows,
@@ -1052,6 +1087,9 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     // (a table's columns are the types the query runs with, not the planner's: it types `1e15` as a negative scale)
     let typed = |p: &LogicalPlan| -> Result<Vec<(String, String)>> { Ok(crate::query::run_schema(&ctx, p)?.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect()) };
     let shown = typed(&plan)?; // (the view's columns, as it is read)
+    if shown.is_empty() {
+        return Err(coded("42P16", format!("materialized view {name} must have at least one column: its query gives none"))); // (`SELECT FROM t`)
+    }
     crate::friendly::planned_twice(shown.iter().map(|(n, _)| n.as_str()))?; // (one of each name, 42701)
     let written = sql;
     // Its query run again (ADR-056, ADR-059) when the rows alone can't keep it, or when it moves at ticks: by
@@ -1087,6 +1125,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         name: source.clone(), meta: src.clone(), upstream: upstream.clone(), replaced_by: replaced_by.clone(),
         joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.map(|_| ()).map_err(|e| format!("{e:#}")),
         ticks: moves.words(lag_secs).is_some(),
+        apart,
         kept: kept.as_ref().map(|(_, _, p, _, _, m)| (p.clone(), m.clone())).map_err(|e| e.to_string()),
     };
     // (a GROUP BY over joins kept by key at its ticks needs every node to know format::JOINED_KEYS (`rerun::create`): until
@@ -1803,13 +1842,14 @@ fn slots(lake: &Lake) -> std::sync::Arc<tokio::sync::Semaphore> {
 }
 
 /// A background view run, stopped as a statement is once it has run `PONDRA_VIEW_RUN_SECS` (3600; 0: none): its future
-/// dropped, its stop flag set (`audit::stoppable`), so a MATCH_RECOGNIZE search still running ends too; 57014.
+/// dropped, its stop flag set (`audit::stoppable`), so a MATCH_RECOGNIZE search still running ends too; 57014. A panic in it
+/// is its error (`spawns::erring`): the view shows why it stands still, and a CREATE or a REFRESH says it instead of waiting.
 pub(crate) async fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     bounded_by(crate::env::secs("PONDRA_VIEW_RUN_SECS"), f).await
 }
 
 async fn bounded_by<T>(most: std::time::Duration, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (flag, f) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), crate::spawns::erring(f));
     if most.is_zero() {
         return crate::audit::stoppable(flag, f).await;
     }
@@ -3081,14 +3121,14 @@ async fn fill_pass(app: &crate::app::App) -> Result<()> {
         let Some(turn) = turn(lake, name, identity(&v), "filling materialized view") else { continue };
         let run = crate::runs::Run::job(app, "fill", name, &producer, serde_json::json!({"upto": upto}),
             crate::runs::Started { by: Some(format!("commit {upto}")), ..crate::runs::Started::of("view.fill") });
-        match Box::pin(fill_one(lake, log, name, &v, upto, producer)).await { // (boxed: every commit wakes `fill_all`; only a view still filling gets here)
+        match crate::spawns::erring(Box::pin(fill_one(lake, log, name, &v, upto, producer))).await { // (boxed: every commit wakes `fill_all`; only a view still filling gets here)
             // (a long one: the leader's loop goes on, and tiering, DDL and writes take the lock meanwhile. One at a time
             // per view (its turn), in a view run's slot, with no time limit: a filling takes as long as its source)
             Ok(Filling::Streams(filling)) => {
                 let (app, lake) = (app.clone(), app.lake.clone());
                 aside(&lake, turn, async move {
                     let (seq, log) = (app.seq.as_ref().expect("the leader's"), app.log.as_ref().expect("the leader's"));
-                    let out = filling.run(&app, seq, log).await;
+                    let out = crate::spawns::erring(filling.run(&app, seq, log)).await; // (a panic is its error, as a run's: `bounded`)
                     let ended = out.as_ref().map(|_| ()).map_err(|e| anyhow::anyhow!("{e:#}"));
                     run.finish(&app, out.map(|f| f.map_or_else(|| vec!["nothing recorded: its view was dropped, made again or filled meanwhile".into()], |f| f.said())));
                     ended
@@ -4255,6 +4295,10 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "stopped at its deadline, not when it would end");
         assert!(flag.lock().unwrap().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)));
         assert!(bounded_by(std::time::Duration::ZERO, async { Ok(()) }).await.is_ok(), "0: no limit");
+        for most in [0, 60] {
+            let err = bounded_by::<()>(std::time::Duration::from_secs(most), async { panic!("boom") }).await.expect_err("a panic is its error");
+            assert!(err.to_string().contains("boom"), "{err}");
+        }
     }
 
     /// A view not filled yet says why: no pass of the leader's has begun or ended here, and no run of `v` is here yet.

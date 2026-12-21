@@ -49,3 +49,57 @@ CREATE VIEW ch_v AS SELECT * FROM ch
 
 statement error 0A000
 SELECT * FROM changes(ch_v)
+
+# A materialized view may read a table's changes, by themselves or beside a table's rows: no write's rows say what that
+# gives next, so its query is run again (12-21: beside a table it was kept from each write's rows, and later changes never
+# reached it; by itself it was refused with a name nobody wrote).
+statement ok
+CREATE TABLE ch_names (id INT, name TEXT)
+
+statement ok
+INSERT INTO ch_names VALUES (1, 'one'), (2, 'two')
+
+statement ok
+CREATE MATERIALIZED VIEW ch_log AS SELECT id, v, _change_type AS what FROM changes(ch)
+
+statement ok
+CREATE MATERIALIZED VIEW ch_named AS SELECT n.name, c.v, c._change_type AS what FROM ch_names n JOIN changes(ch) AS c ON c.id = n.id
+
+statement ok
+INSERT INTO ch VALUES (1, 11)
+
+statement ok
+REFRESH MATERIALIZED VIEW ch_log
+
+statement ok
+REFRESH MATERIALIZED VIEW ch_named
+
+query TI
+SELECT what, count(*) FROM ch_log GROUP BY what ORDER BY what
+----
+delete 1
+insert 3
+update_postimage 1
+update_preimage 1
+
+query TI rowsort
+SELECT name, v FROM ch_named WHERE what = 'insert'
+----
+one 10
+one 11
+two 20
+
+query TT rowsort
+SELECT name, refresh FROM pondra.flows WHERE name IN ('ch_log', 'ch_named')
+----
+ch_log full
+ch_named full
+
+# A table as it was, too: a moment that moves runs the view again, one that stands still beside a table's rows doesn't
+statement ok
+CREATE MATERIALIZED VIEW ch_now AS SELECT n.name, c.v FROM ch_names n JOIN ch AT (OFFSET => 0) AS c ON c.id = n.id
+
+query TTT
+SELECT name, refresh, reason FROM pondra.flows WHERE name = 'ch_now'
+----
+ch_now full it reads ch AT (OFFSET => 0), not ch's rows as they come: the whole query is run again

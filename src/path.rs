@@ -1125,9 +1125,9 @@ mod tests {
             Some(crate::write::Stmt::Ddl(mut d)) if d.len() == 1 => d.remove(0),
             _ => panic!("{sql}: not one DDL statement"),
         };
-        for clauses in ["", " SCHEDULE '1 hour'", " (PRIMARY KEY (id))", " (CHECK (id > 0) ON VIOLATION DROP ROW)", " (PRIMARY KEY (id) NOT ENFORCED)", " (id, PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)"] {
-            let ddl::Ddl::CreateMaterialized { name, sql, .. } = made(&format!("CREATE MATERIALIZED VIEW v{clauses} AS SELECT id FROM t")) else { panic!("{clauses}") };
-            assert_eq!((name.as_str(), sql.as_str()), ("crm.v", "SELECT id FROM crm.t"), "{clauses}");
+        for (clauses, said) in [("", 0), (" SCHEDULE '1 hour'", 1), (" (PRIMARY KEY (id))", 1), (" (CHECK (id > 0) ON VIOLATION DROP ROW) SCHEDULE '1 hour'", 2), (" (PRIMARY KEY (id) NOT ENFORCED)", 1), (" (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)", 3)] {
+            let ddl::Ddl::CreateMaterialized { name, sql, options, .. } = made(&format!("CREATE MATERIALIZED VIEW v{clauses} AS SELECT id FROM t")) else { panic!("{clauses}") };
+            assert_eq!((name.as_str(), sql.as_str(), options.len()), ("crm.v", "SELECT id FROM crm.t", said), "{clauses}: {options:?}");
         }
         let ddl::Ddl::CreateMaterialized { name, sql, options, .. } = made("CREATE MATERIALIZED VIEW v AFTER load, etl.prep AS SELECT m, count(*) AS n FROM t GROUP BY m EMIT FINAL") else { panic!("a view") };
         assert_eq!((name.as_str(), sql.as_str()), ("crm.v", "SELECT m, count(*) AS n FROM crm.t GROUP BY m"));

@@ -211,12 +211,12 @@ enum Part {
 /// The statement at `p`'s place read with `d` from its tokens with `edits` made, so its other hooks read in it too; None
 /// when there are none, and `p` is left where it was. The tokens kept keep their places in the text, and those put in
 /// take the place of what they replace, so an error or a span still points into the text. `p` is then past the
-/// statement. (Edits inside one made already are left out.)
+/// statement. (Words put in where another edit starts stand before it; edits inside one made already are left out.)
 pub fn spliced(d: &dyn Dialect, p: &mut Parser, mut edits: Vec<Splice>) -> Option<Result<Statement, ParserError>> {
     if edits.is_empty() {
         return None;
     }
-    edits.sort_by_key(|e| e.from);
+    edits.sort_by_key(|e| (e.from, e.to > e.from));
     let (mut toks, mut at) = (Vec::new(), p.index());
     for e in &edits {
         if e.from < at {

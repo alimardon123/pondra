@@ -1,0 +1,108 @@
+# A view's clauses (SCHEDULE, a key, checks, EMIT FINAL) change when and how it is kept, never how its query is read: the
+# session's search_path, macros, FROM first and AT (…) read as in a view with none (12-21: they were not, and such a view
+# was made in public, over public's table of the name).
+statement ok
+CREATE SCHEMA vc
+
+statement ok
+CREATE TABLE public.vc_orders (id BIGINT, region TEXT, amount BIGINT)
+
+statement ok
+INSERT INTO public.vc_orders VALUES (9, 'elsewhere', 900)
+
+statement ok
+CREATE TABLE vc.vc_orders (id BIGINT, region TEXT, amount BIGINT)
+
+statement ok
+INSERT INTO vc.vc_orders VALUES (1, 'eu', 10), (2, 'eu', 5), (3, 'us', -7)
+
+statement ok
+CREATE MACRO vc_twice(x) AS x * 2
+
+statement ok
+SET search_path = vc
+
+statement ok
+CREATE MATERIALIZED VIEW vc_hourly SCHEDULE '1 hour' AS SELECT id, vc_twice(amount) AS doubled FROM vc_orders
+
+statement ok
+CREATE MATERIALIZED VIEW vc_keyed (PRIMARY KEY (id)) AS FROM vc_orders
+
+statement ok
+CREATE MATERIALIZED VIEW vc_checked (CHECK (amount > 0) ON VIOLATION DROP ROW) AS SELECT id, vc_twice(amount) AS doubled, amount FROM vc_orders
+
+statement ok
+CREATE VIEW vc_plain (PRIMARY KEY (id) NOT ENFORCED) AS FROM vc_orders
+
+statement ok
+RESET search_path
+
+query II rowsort
+SELECT id, doubled FROM vc.vc_hourly
+----
+1 20
+2 10
+3 -14
+
+query ITI rowsort
+SELECT id, region, amount FROM vc.vc_keyed
+----
+1 eu 10
+2 eu 5
+3 us -7
+
+query II rowsort
+SELECT id, doubled FROM vc.vc_checked
+----
+1 20
+2 10
+
+query I
+SELECT sum(amount) FROM vc.vc_plain
+----
+8
+
+query I
+SELECT count(*) FROM pondra.tables WHERE schema = 'public' AND name IN ('vc_hourly', 'vc_keyed', 'vc_checked', 'vc_plain')
+----
+0
+
+# A view as a table was, whatever its clauses: a moment that stands still
+statement ok
+SET VARIABLE then = (SELECT max(_version) FROM vc.vc_orders)
+
+statement ok
+INSERT INTO vc.vc_orders VALUES (4, 'us', 1)
+
+statement ok
+CREATE MATERIALIZED VIEW vc_then SCHEDULE '1 hour' AS SELECT id FROM vc.vc_orders AT (VERSION => $then)
+
+query I rowsort
+SELECT id FROM vc_then
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM vc.vc_keyed
+----
+1
+2
+3
+4
+
+# EXPLAIN CREATE reads the statement as CREATE does
+statement ok
+EXPLAIN CREATE MATERIALIZED VIEW vc_asked SCHEDULE '1 hour' AS SELECT id, vc_twice(amount) AS doubled FROM vc.vc_orders
+
+# A query that gives no column is refused, as a view's is in Postgres
+statement error 42P16
+CREATE MATERIALIZED VIEW vc_none SCHEDULE '1 hour' AS SELECT FROM vc.vc_orders
+
+# A clause that can't be read is refused in its own words
+statement error 42601
+CREATE MATERIALIZED VIEW vc_odd (PRIMARY KEY id) AS FROM vc.vc_orders
+
+statement error 42601
+CREATE MATERIALIZED VIEW vc_odd SCHEDULE hourly AS FROM vc.vc_orders

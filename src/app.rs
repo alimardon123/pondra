@@ -231,7 +231,7 @@ const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transac
 /// now) or a file's `ext:` name? A word counts only where a word starts (`pondra_uuid(x)` reads its argument, `uuid()` makes one),
 /// and every occurrence of every word is seen (`find_overlapping_iter`), so one rejected doesn't hide another. ASCII case only:
 /// a non-ASCII letter whose lower case is ASCII (the Kelvin sign) no longer matches its ASCII word here, as `to_lowercase` let it.
-fn moves(text: &str) -> bool {
+pub(crate) fn moves(text: &str) -> bool {
     // (AT (OFFSET => -n) is n seconds before now: a moment that moves. Expanded, a table as it was is named `"at:…"`, which holds
     // its AT (…) as written: `past_names::spelled`)
     static OFFSET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*OFFSET\s*=>").expect("a regex"));

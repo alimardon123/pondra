@@ -242,10 +242,10 @@ fn listed(r: &Rest, v: &Head, close: usize, clauses: &mut BTreeMap<String, Strin
     Ok(columns)
 }
 
-/// The items of the list that opens at `open` and closes at `close`, by their tokens' places.
+/// The items between `open` and `close` (a list's brackets, or AFTER and AS), by their tokens' places.
 fn items(r: &Rest, open: usize, close: usize) -> Vec<(usize, usize)> {
     let (mut all, mut from) = (vec![], open + 1);
-    for k in r.level(open + 1).filter(|&k| matches!(r.token(k), Token::Comma)).chain([close]) {
+    for k in r.level(open + 1).take_while(|&k| k < close).filter(|&k| matches!(r.token(k), Token::Comma)).chain([close]) {
         if from < k {
             all.push((from, k));
         }
@@ -388,7 +388,7 @@ mod tests {
             ("CREATE MATERIALIZED VIEW v (CHECK x > 0) AS SELECT 1 AS x", "the condition in parentheses"),
             ("CREATE MATERIALIZED VIEW v (CHECK ()) AS SELECT 1 AS x", "CHECK (…): a condition"),
             ("CREATE MATERIALIZED VIEW v (CHECK (x > 0) ON VIOLATION SKIP) AS SELECT 1 AS x", "ON VIOLATION DROP ROW, or ON VIOLATION FAIL"),
-            ("CREATE MATERIALIZED VIEW v (CONSTRAINT c UNIQUE (x)) AS SELECT 1 AS x", "write UNIQUE (x) NOT ENFORCED"),
+            ("CREATE MATERIALIZED VIEW v (CONSTRAINT c UNIQUE (x)) AS SELECT 1 AS x", "write CONSTRAINT c UNIQUE (x) NOT ENFORCED"),
         ] {
             assert!(refusal(sql).1.contains(words), "{sql}: {}", refusal(sql).1);
         }
@@ -428,8 +428,8 @@ mod tests {
             assert_eq!(made(&front(view("FROM t")).await?).1, "SELECT * FROM t", "{clauses}{tail}: FROM first");
             assert!(made(&front(view("SELECT * FROM t AT (VERSION => 1)")).await?).1.contains("\"at:"), "{clauses}{tail}: a table as it was");
             // (a typo in the query is said where it stands, whatever stands before it)
-            let e = format!("{:#}", front(view("SELECT id FROM t WHERE id >")).await.err().map_or_else(|| anyhow::anyhow!("no error"), |e| e));
-            assert!(tail.is_empty() == e.contains("EOF") || !tail.is_empty(), "{clauses}: {e}");
+            let e = crate::parsed::read(&view("SELECT id FROM t WHERE id > )")).expect_err("a typo");
+            assert!(e.to_string().contains("found: )"), "{clauses}{tail}: {e}");
         }
         Ok(())
     }
