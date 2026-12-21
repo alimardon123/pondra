@@ -7,6 +7,7 @@
 
 # base: the shared words
 answer base
+nulls base
 codes base
 needs base
 column base

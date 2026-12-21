@@ -226,6 +226,26 @@ impl Disk {
 
 type Entry = (Bytes, ObjectMeta, Range<u64>);
 
+/// What a kept range is charged: its bytes, and beside them its key, its object's names and version, and its place in the
+/// cache. (A HEAD's entry holds those alone; a small file's footer about as many of them as bytes.)
+fn charge(key: &str, (bytes, meta, _): &Entry) -> usize {
+    const PLACE: usize = std::mem::size_of::<(String, (Entry, usize))>() + 48; // (the LRU's node, its links and its slot in the table)
+    let said = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    bytes.len() + key.len() + meta.location.as_ref().len() + said(&meta.e_tag) + said(&meta.version) + PLACE
+}
+
+/// A body of `range`'s bytes, in an allocation of its own: what a cache keeps holds what it is charged. A client's `bytes()`
+/// gives a body that came in one piece as it came, a slice of its connection's read buffer, and the buffer stays whole for as
+/// long as the slice does: kept 2 KB ranges held 4 times that, and 5 KB ones 48 times on a connection that had read 1 MB ones.
+async fn own<E>(range: &Range<u64>, body: impl futures::Stream<Item = Result<Bytes, E>>) -> Result<Bytes, E> {
+    let room = bytes::BytesMut::with_capacity((range.end - range.start) as usize);
+    let whole = body.try_fold(room, |mut whole, piece| async move {
+        whole.extend_from_slice(&piece);
+        Ok(whole)
+    });
+    Ok(whole.await?.freeze())
+}
+
 /// Byte ranges of objects outside the lakes, in memory, shared by every store
 /// (`PONDRA_FILES_CACHE_MB`, 512): each kept under the version its statement listed — the e-tag
 /// (or the time) and size a listing or HEAD gave just before — and fetched as that version
@@ -267,7 +287,7 @@ fn files_cache_bytes() -> usize { crate::env::value::<usize>("PONDRA_FILES_CACHE
 
 /// Keeps a range (or a block) of a file outside the lakes, the least recently used going past `files_cache_bytes`.
 fn keep_outside(key: String, entry: Entry) {
-    let bytes = entry.0.len();
+    let bytes = charge(&key, &entry);
     let mut o = OUTSIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut left = o.ranges.set_most(files_cache_bytes());
     left.extend(o.ranges.put(key, entry, bytes));
@@ -354,7 +374,7 @@ impl CachedStore {
         }
         let r = bridge.get_opts(location, options).await?;
         let (meta, range) = (r.meta.clone(), r.range.clone());
-        let entry = (r.bytes().await?, meta, range);
+        let entry = (own(&range, r.into_stream()).await?, meta, range);
         if version(&entry.1) == listed {
             // (a store without e-tags whose file changed meanwhile: read, not kept)
             keep_outside(key, entry.clone());
@@ -433,7 +453,7 @@ impl CachedStore {
                     let _turn = self.blocks.acquire().await.map_err(|e| Error::Generic { store: "bucket", source: Box::new(e) })?;
                     let got = bridge.get_opts(location, o).await?;
                     let (meta, range) = (got.meta.clone(), got.range.clone());
-                    Ok::<_, Error>((got.bytes().await?, meta, range))
+                    Ok::<_, Error>((own(&range, got.into_stream()).await?, meta, range))
                 }
             })
             .buffered(BLOCKS_A_RANGE)
@@ -524,7 +544,7 @@ impl CachedStore {
     }
 
     fn keep(&self, key: String, entry: Entry) {
-        let bytes = entry.0.len();
+        let bytes = charge(&key, &entry);
         let left = self.cache.lock().unwrap().put(key, entry, bytes);
         drop(left); // (let go of outside the lock)
     }
@@ -566,7 +586,7 @@ impl CachedStore {
         let m = &res.meta;
         let meta = ObjectMeta { location: location.clone(), last_modified: m.last_modified, size: m.size, e_tag: m.e_tag.clone(), version: m.version.clone() };
         let range = res.range.clone();
-        let bytes = if head { Bytes::new() } else { res.bytes().await.map_err(generic)? };
+        let bytes = if head { Bytes::new() } else { own(&range, res.into_stream()).await.map_err(generic)? };
         Ok((bytes, meta, range))
     }
 }
@@ -814,6 +834,41 @@ mod tests {
         inner.delete(&b).await.unwrap();
         assert_eq!(store.get_range(&path, footer.clone()).await?, want(&footer), "kept as it was read");
         assert!(store.get_range(&path, size - 9..size).await.is_err(), "no block of b was fetched");
+        Ok(())
+    }
+
+    /// A kept range holds its own bytes alone, not the buffer the client gave it out of, and is charged them, its key and
+    /// its object's names: a lake's file read by a range and by a HEAD, and a file outside read by a small range and by a block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_range_holds_what_it_is_charged() -> Result<()> {
+        use object_store::ObjectStoreExt as _;
+        use object_store_df::ObjectStoreExt as _;
+        struct Buffer(Vec<u8>, #[allow(dead_code)] Arc<()>); // (the client's: its `Arc` says whether anything still holds it)
+        impl AsRef<[u8]> for Buffer {
+            fn as_ref(&self) -> &[u8] { &self.0 }
+        }
+        let size = 2 * BLOCK as usize;
+        for (name, range, head) in [("lk/data/t/a.parquet", 5..25, false), ("lk/data/t/a.parquet", 0..0, true), ("files/a.parquet", 5..25, false), ("files/a.parquet", 7..BLOCK - 7, false)] {
+            let (inner, held) = (Arc::new(object_store::memory::InMemory::new()), Arc::new(()));
+            let at = object_store::path::Path::from(name);
+            inner.put(&at, Bytes::from_owner(Buffer(vec![7; size], held.clone())).into()).await.unwrap(); // (a range of it is a slice of it)
+            let (store, path) = (CachedStore::new(inner.clone(), 64 << 20, None, "lk"), Path::from(name));
+            let _: Vec<_> = store.list(None).collect().await; // (a file outside is kept under the version its listing said)
+            let before = outside().held();
+            match head {
+                true => drop(store.head(&path).await?),
+                false => assert_eq!(store.get_range(&path, range.clone()).await?, vec![7; (range.end - range.start) as usize]),
+            }
+            inner.delete(&at).await.unwrap();
+            assert_eq!(Arc::strong_count(&held), 1, "{name} {range:?}: the buffer is let go of");
+            if name.starts_with("lk/") {
+                assert!(store.held() > (range.end - range.start) as usize + 2 * name.len(), "{name} {range:?}: charged {}", store.held());
+                assert_eq!(store.cache.lock().unwrap().len(), 1, "{name} {range:?}: and kept");
+            } else {
+                assert_eq!(store.get_range(&path, range.clone()).await?.len() as u64, range.end - range.start, "{name} {range:?}: kept, with the file gone");
+                assert!(outside().held() > before, "{name} {range:?}: and charged");
+            }
+        }
         Ok(())
     }
 
