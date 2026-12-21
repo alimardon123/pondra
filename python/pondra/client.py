@@ -833,7 +833,8 @@ class Pondra:
         """New rows of a table as they commit (for keyed tables, every upsert and delete). With
         `after`, a replay from that point first (as far back as the node keeps its change feed).
         With `changes`, every change: UPDATE's and DELETE's too, each row with its `_change_type`
-        (insert, update_preimage, update_postimage, delete), `_row_id` and `_version`.
+        (insert, update_preimage, update_postimage, delete), `_changed_by` (who made it: left out of a row where
+        none is said), `_row_id` and `_version`.
         Each yielded row is a dict; `self.position` is where to resume."""
         path = f"/watch/{table}?marks=true" + (f"&after={after}" if after is not None else "") + ("&changes=true" if changes else "")
         r = self._call("GET", path, stream=True)

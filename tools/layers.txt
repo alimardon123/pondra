@@ -187,6 +187,7 @@ intervals engine
 interval_text engine
 json_rows engine
 keys_below engine
+same_names engine
 kept engine
 refusals engine
 lateral engine

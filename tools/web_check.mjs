@@ -1394,6 +1394,10 @@ const CASES = [
   ['join of a grouped subquery', 'POST', '/sql?format=csv',
     'SELECT n.id, g.total FROM names n JOIN (SELECT id, sum(qty) AS total FROM orders GROUP BY id) g ON n.id = g.id ORDER BY n.id',
     200, null, 'id,total\n1,5\n3,9\n'],
+  // A query's profile (the console's): DataFusion's AnalyzeExec starts each partition of its input on a task, which a
+  // page has no runtime for, so its input runs in the page's task (`engine::analyzed`). The checks after it are on the
+  // same page: it is still there.
+  ['EXPLAIN ANALYZE of a join', 'POST', '/sql', 'EXPLAIN ANALYZE SELECT o.id, n.label FROM orders o JOIN names n ON o.id = n.id', 200, null, undefined],
   ['window', 'POST', '/sql?format=csv', 'SELECT id, sum(qty) OVER (ORDER BY id) AS run FROM orders', 200, null,
     'id,run\n1,5\n2,12\n3,21\n'],
   ['syntax error', 'POST', '/sql', 'SELEC 1', 400, '42601', undefined],

@@ -126,6 +126,12 @@ pub fn distinct(sketched: Option<u64>, range: Option<(&ScalarValue, &ScalarValue
     [sketched, spanned].into_iter().flatten().min().map(|n| (n as usize).min(rows as usize).max(1))
 }
 
+/// How far a sketch's count may land from the true count, as a share of it: one standard error of HyperLogLog's
+/// estimate over M registers (1.04/√M), about 6.5% at 256.
+pub fn error() -> f64 {
+    1.04 / (M as f64).sqrt()
+}
+
 /// The least and greatest value in `cols` (None if they can't be ordered).
 pub fn min_max(cols: &[ArrayRef]) -> Option<(ScalarValue, ScalarValue)> {
     let (mut lo, mut hi) = (MinAccumulator::try_new(cols.first()?.data_type()).ok()?, MaxAccumulator::try_new(cols[0].data_type()).ok()?);

@@ -18,7 +18,9 @@ engines mean the same by: no functions whose names or edges differ. Two places w
 differ are held to Pondra's (Postgres's) answer, and `render` writes DuckDB's text for them: `a / b` of two whole
 numbers (INT, BIGINT) truncates toward zero (DuckDB's `/` gives 3.5, so its text says `//`; `%` is the same in both),
 and ORDER BY without NULLS FIRST/LAST puts NULLs last for ASC and first for DESC (DuckDB's text writes out
-NULLS LAST after an ASC key, NULLS FIRST after a DESC key). Some queries order by all their output columns by
+NULLS LAST after an ASC key, NULLS FIRST after a DESC key). An `abs` of a bare NULL is written with the NULL's type:
+Postgres takes `abs(NULL)` as a DOUBLE (its numeric kind's preferred type, as Pondra does) and DuckDB as a BIGINT, so a
+whole division over one meant 0.40 to one and 0 to the other (12-20's closing run). Some queries order by all their output columns by
 position with a LIMIT, so their first rows are one bag whatever the ties. One query in six is a set operation of two
 (UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
 it has no ORDER BY. A disagreement is kept with its query and both answers.
@@ -85,7 +87,8 @@ class Gen:
             return r.choice(here) if here and r.random() < 0.7 else self.literal(kind)
         if kind in ("i", "b", "d", "f"):
             a, b = self.expr(cols, kind, depth + 1), self.expr(cols, kind, depth + 1)
-            pick = r.choice([f"({a} + {b})", f"({a} - {b})", f"({a} * {b})" if kind in ("d", "f") else f"({a} + {b})", f"abs({a})", f"COALESCE({a}, {b})",
+            typed = f"CAST(NULL AS {TYPES[kind]})" if a == "NULL" else a  # (abs(NULL) is a DOUBLE in Postgres, a BIGINT in DuckDB)
+            pick = r.choice([f"({a} + {b})", f"({a} - {b})", f"({a} * {b})" if kind in ("d", "f") else f"({a} + {b})", f"abs({typed})", f"COALESCE({a}, {b})",
                              f"CASE WHEN {self.pred(cols, depth + 1)} THEN {a} ELSE {b} END", f"(- {a})"])
             if kind in ("i", "b") and self.x.random() < 0.15:  # (a whole division or a modulo, the divisor NULL when 0: refused by both at 0)
                 pick = f"({a} {self.x.choice([DIV, '%'])} NULLIF({b}, 0))"

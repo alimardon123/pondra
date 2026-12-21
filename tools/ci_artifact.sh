@@ -10,17 +10,26 @@
 # never taken for what ships. Needs `gh` with GH_TOKEN (actions: read) and GITHUB_REPOSITORY.
 set -euo pipefail
 platform=$1 sha=${2:-$GITHUB_SHA} repo=$GITHUB_REPOSITORY
-artifact() { gh api "repos/$repo/actions/runs/$1/artifacts" --jq ".artifacts[] | select(.name == \"pondra-$platform\" and (.expired | not)) | .id" 2>/dev/null | head -1; }
+artifact() { gh api "repos/$repo/actions/runs/$1/artifacts" --jq ".artifacts[] | select(.name == \"${2:-pondra-$platform}\" and (.expired | not)) | .id" 2>/dev/null | head -1; }
 # (once a minute: every wait polls the API, and the repository's allowance is 1,000 calls an hour)
 gone=0
 for _ in $(seq ${WAIT_MINUTES:-75}); do
   # (the newest run that builds: one stopped by a newer push, or skipped for a label, has nothing; and how many were stopped)
   # (security pass 3: a fork's run never supplies what ships, so only runs whose head repository is this one)
-  read -r run status stopped < <(gh api "repos/$repo/actions/workflows/build.yml/runs?head_sha=$sha&per_page=10" --jq "[.workflow_runs[] | select(.head_repository.full_name == \"$repo\")] | ([.[] | select(.conclusion != \"cancelled\" and .conclusion != \"skipped\")][0]) as \$r | \"\(\$r.id) \(\$r.status) \([.[] | select(.conclusion == \"cancelled\")] | length)\"" 2>/dev/null || true) || true
-  [ -n "${run:-}" ] && [ "$run" != null ] || { run=$(bash "$(dirname "$0")/ci_build.sh" "$sha" "pondra-$platform"); status=completed; }
+  read -r run status stopped branch < <(gh api "repos/$repo/actions/workflows/build.yml/runs?head_sha=$sha&per_page=10" --jq "[.workflow_runs[] | select(.head_repository.full_name == \"$repo\")] | ([.[] | select(.conclusion != \"cancelled\" and .conclusion != \"skipped\")][0]) as \$r | \"\(\$r.id) \(\$r.status) \([.[] | select(.conclusion == \"cancelled\")] | length) \(\$r.head_branch)\"" 2>/dev/null || true) || true
+  [ -n "${run:-}" ] && [ "$run" != null ] || { run=$(bash "$(dirname "$0")/ci_build.sh" "$sha" "pondra-$platform"); status=completed; branch=; }
   id=$([ -n "$run" ] && artifact "$run" || true)
+  car=$run
   if [ -z "$id" ] && [ "$status" = completed ]; then # (a push to main that built nothing, reusing a pull request's run: that run's)
     reused=$(bash "$(dirname "$0")/ci_build.sh" "$sha" "pondra-$platform"); [ -z "$reused" ] || { run=$reused; id=$(artifact "$run" || true); }
+  fi
+  # (a scheduled test or bench of a commit whose own main build a newer merge stopped, as main builds only its newest
+  # commit: the train's car built this very commit, and its packages, `pr-…` in the release profile, are what every pull
+  # request's tests take. Only a schedule takes them, since nothing that ships runs on one. 12-20's nightly cluster-bench
+  # found none twice: the car's run was the only one left)
+  if [ -z "$id" ] && [ "$status" = completed ] && [ "${GITHUB_EVENT_NAME:-}" = schedule ] && [ "${branch:-}" = train ]; then
+    id=$(artifact "$car" "pr-$platform" || true)
+    if [ -n "$id" ]; then run=$car; echo "::notice::main's build of $sha was stopped by a newer merge: the train's build of it stands in (pr-$platform, the release profile)"; fi
   fi
   if [ -n "$id" ]; then
     mkdir -p dist

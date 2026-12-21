@@ -72,7 +72,7 @@ mod node {
     use crate::codes::coded;
     use crate::store::{table_key, Lake, TableMeta};
     use anyhow::Result;
-    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::arrow::datatypes::SchemaRef;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::catalog::{Session, TableProvider};
     use datafusion::common::tree_node::TreeNodeRecursion;
@@ -110,12 +110,9 @@ mod node {
         Ok(Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)? }))
     }
 
-    /// The feed's columns: the table's, its system columns, and `_change_type`, under the names SQL knows (`change::feed`).
+    /// The feed's columns: the table's, its system columns, `_change_type` and `_changed_by`, under the names SQL knows (`change::feed`).
     fn shape(meta: &TableMeta) -> Result<SchemaRef> {
-        let out = crate::sys::with_sys(meta).schema()?;
-        let mut fields = out.fields().to_vec();
-        fields.push(Arc::new(Field::new("_change_type", DataType::Utf8, false)));
-        Ok(meta.to_logical(&RecordBatch::new_empty(Arc::new(Schema::new(fields))))?.schema())
+        Ok(meta.to_logical(&RecordBatch::new_empty(crate::change::feed_schema(meta)?))?.schema())
     }
 
     /// A table's changes, read when the query runs. It holds its lake weakly: a plan kept for later holds no lake.
@@ -239,6 +236,17 @@ mod node {
             assert_eq!(bounds(&[v().eq(lit(7i64))]), (6, Some(7)));
             assert_eq!(bounds(&[lit(41i64).lt(v())]), (41, None), "41 < _version");
             assert_eq!(bounds(&[col("id").gt(lit(41i64)), v().gt(lit(-3i64))]), (0, None));
+        }
+
+        /// The feed's last two columns: `_change_type` (never null), then `_changed_by`, who made the change (W1 P4: nullable).
+        #[test]
+        fn the_feed_ends_with_its_change_type_and_who_made_it() {
+            use datafusion::arrow::datatypes::DataType;
+            let s = shape(&TableMeta::with_columns(vec![("id".into(), "Int64".into())])).unwrap();
+            let n = s.fields().len();
+            let (kind, by) = (s.field(n - 2), s.field(n - 1));
+            assert_eq!((kind.name().as_str(), kind.is_nullable()), ("_change_type", false));
+            assert_eq!((by.name().as_str(), by.data_type(), by.is_nullable()), ("_changed_by", &DataType::Utf8, true));
         }
     }
 }

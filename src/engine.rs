@@ -8,7 +8,7 @@ use datafusion::common::format::{ExplainFormat, MetricCategory, MetricType};
 use crate::clock::Instant;
 use datafusion::common::{internal_err, DFSchema, Result};
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawFieldAccessExpr};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -989,25 +989,27 @@ pub fn kept(rows: Vec<RecordBatch>, plan: &Arc<dyn ExecutionPlan>) -> Vec<Record
 
 /// A frame's rows, as `kept` gives them. An `EXPLAIN ANALYZE` runs its plan in this task (`analyzed`).
 pub async fn collect(df: datafusion::dataframe::DataFrame) -> anyhow::Result<Vec<RecordBatch>> {
-    if let LogicalPlan::Analyze(a) = df.logical_plan() {
-        let level = a.analyze_level;
-        return analyzed(df, level).await;
-    }
+    let level = match df.logical_plan() {
+        LogicalPlan::Analyze(a) => Some(a.analyze_level),
+        _ => None,
+    };
     let task = Arc::new(df.task_ctx());
     let plan = df.create_physical_plan().await?;
-    Ok(kept(datafusion::physical_plan::collect(plan.clone(), task).await?, &plan))
+    match level {
+        Some(level) => analyzed(&plan, task, level).await,
+        None => Ok(kept(datafusion::physical_plan::collect(plan.clone(), task).await?, &plan)),
+    }
 }
 
 /// `EXPLAIN ANALYZE` run in this task. DataFusion's `AnalyzeExec` runs each input partition on a tokio task, and a
 /// page has no tokio runtime to spawn one on: it panics there and takes every table of the page with it. So the
 /// input's partitions run here, all at once (`in_task::stream`: a hash join's probe partitions wait for each other),
 /// and the answer is built as DataFusion builds it. Its names and estimates are made readable by `explain::answered`,
-/// on a node and a page alike.
-async fn analyzed(df: datafusion::dataframe::DataFrame, level: Option<MetricType>) -> anyhow::Result<Vec<RecordBatch>> {
-    let task = Arc::new(df.task_ctx());
-    let plan = df.create_physical_plan().await?;
+/// on a node and a page alike. `plan` is the statement's, planned from its `LogicalPlan::Analyze`, whose `level` (the
+/// statement's own, if it says one) this takes: `collect`'s, and a door's query on a page (`App::run_query`).
+pub(crate) async fn analyzed(plan: &Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, level: Option<MetricType>) -> anyhow::Result<Vec<RecordBatch>> {
     let Some(exec) = plan.downcast_ref::<AnalyzeExec>() else {
-        return Ok(kept(datafusion::physical_plan::collect(plan.clone(), task).await?, &plan));
+        return Ok(kept(datafusion::physical_plan::collect(plan.clone(), task).await?, plan));
     };
     let input = exec.input().clone();
     let start = Instant::now();

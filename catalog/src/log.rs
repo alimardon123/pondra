@@ -373,6 +373,18 @@ pub struct Refusal {
     pub lost: bool,
 }
 
+impl Refusal {
+    /// The error its producer hears. A lost answer is 08006 (connection_failure), as a node that went mid-request is, which
+    /// the clients send again: a statement's job and a producer's sequence make the write land once whichever copy lands
+    /// (the sequencer's duplicate). Its words come first; the code's, after them, say why sending it again is safe.
+    pub fn told(self) -> anyhow::Error {
+        match self.lost {
+            true => crate::codes::coded("08006", "it may still commit: sent again, it lands once").context(self),
+            false => self.into(),
+        }
+    }
+}
+
 impl From<String> for Refusal {
     fn from(why: String) -> Refusal {
         Refusal { why, lost: false }
@@ -579,9 +591,10 @@ impl Log {
         self.tx.send(Append { table, src, batch, ack, placed, rules: Some(rules), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
         Ok(Either::Left(async move {
             match rx.await {
-                Ok(answer) => Ok(answer?),
-                // (the batcher ended before it answered: the append may have gone to the sequencer)
-                Err(_) => Err(Refusal { why: "the answer to the append was lost".into(), lost: true }.into()),
+                Ok(answer) => answer.map_err(Refusal::told),
+                // (the batcher ended before it answered: the append may have gone to the sequencer. A follower that restarts in
+                // place as its leader comes back at its own address ends its flushes so: L3, #1929's resilience run, 12-20)
+                Err(_) => Err(Refusal { why: "the answer to the append was lost".into(), lost: true }.told()),
             }
         }))
     }
@@ -1833,6 +1846,17 @@ mod tests {
         let refused = anyhow::Error::new(Refusal { why: format!("{e:#}"), lost: false }); // (as `send` gives it to each writer)
         assert_eq!((crate::codes::of(&e), crate::codes::of(&refused), unanswered(&refused)), ("57P03", "57P03", false), "{e:#}");
         assert!(led("127.0.0.1:8712", reply(200)).is_ok());
+    }
+
+    /// An answer lost on the way (the flush went, nothing came back) is 08006, which the clients send again, as when the node
+    /// went mid-request: the write lands once. Still `unanswered`, so its locks wait for their lease. A refusal keeps its own.
+    #[test]
+    fn a_lost_answer_is_one_a_client_sends_again() {
+        let lost = Refusal { why: "the answer to the append was lost".into(), lost: true }.told();
+        assert_eq!((crate::codes::of(&lost), unanswered(&lost)), ("08006", true));
+        assert_eq!(format!("{lost}"), "the answer to the append was lost");
+        let refused = Refusal::from("no table t".to_string()).told();
+        assert_eq!((crate::codes::of(&refused) == "08006", unanswered(&refused), format!("{refused}")), (false, false, "no table t".into()));
     }
 
     #[test]

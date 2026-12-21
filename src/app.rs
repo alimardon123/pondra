@@ -484,7 +484,15 @@ impl App {
                 crate::query::mark("physical plan");
                 crate::chosen::planned(&plan);
                 let task = crate::query::task_with_peak(&state, peak, &plan)?;
-                let out = if top && cap.is_none() { crate::query::collect_or_send(plan.clone(), task).await? } else { crate::query::collect(plan.clone(), task).await? };
+                let out = match &logical {
+                    // (where no tokio runtime runs the plan, a page, DataFusion's `AnalyzeExec` would start each partition of
+                    // its input on a task and panic, taking the page with it: its input runs in this task, `engine::analyzed`)
+                    datafusion::logical_expr::LogicalPlan::Analyze(a) if tokio::runtime::Handle::try_current().is_err() => {
+                        crate::engine::analyzed(&plan, task, a.analyze_level).await?
+                    }
+                    _ if top && cap.is_none() => crate::query::collect_or_send(plan.clone(), task).await?,
+                    _ => crate::query::collect(plan.clone(), task).await?,
+                };
                 crate::query::mark("run to the end");
                 crate::history::planned(&logical, &plan, peak.peak_reserved()); // (its shape; a slow statement's plan, with what each operator did; what it learned; its cost)
                 // (no rows: still its columns, with the types its batches have, which the physical plan gives: not the planner's)

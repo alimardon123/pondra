@@ -861,6 +861,8 @@ pub const ROW_ID: &str = "_row_id";
 pub const VERSION: &str = "_version";
 pub const CREATED: &str = "_created_at";
 pub const UPDATED: &str = "_updated_at";
+/// The change feed's column for who made a change (W1 P4). Not a system column: `NAMES` leaves it out.
+pub const CHANGED_BY: &str = "_changed_by";
 pub const NAMES: [&str; 4] = [ROW_ID, VERSION, CREATED, UPDATED];
 /// Iceberg v3's row lineage: a row's `_row_id` (as Pondra's own is named) and the sequence number of the commit that last
 /// changed it. An Iceberg v3 table's read has them where a query names one (`scan::with_lineage`); `*` leaves them out.
