@@ -221,8 +221,10 @@ export class Failure extends Error { constructor(message, status) { super(messag
 export const failed = (e, stopped = 'Stopped waiting. (A statement already on its way may still finish on the node.)') => ({ kind: 'error', message: e.name === 'AbortError' ? stopped : e.message, notices: [] });
 export const ask = { token() {} }; // (the sign-in dialog of the shell)
 
+const held = new Set(); // (the sessions a node said it holds, by base and session: those requests say so, `x-pondra-held`)
 export async function call(path, { method = 'GET', body, headers = {}, signal, root = false, session = SESSION } = {}) {
-  const hd = { 'x-pondra-session': session, ...T.headers(), ...headers };
+  const key = base() + ' ' + session, says = !root && held.has(key);
+  const hd = { 'x-pondra-session': session, ...(says && { 'x-pondra-held': '1' }), ...T.headers(), ...headers };
   const token = T.token();
   if (token) hd.authorization = 'Bearer ' + token;
   let r;
@@ -231,6 +233,10 @@ export async function call(path, { method = 'GET', body, headers = {}, signal, r
   } catch (e) {
     if (e.name === 'AbortError') throw e;
     throw new Failure(`The node did not answer (${e.message}). Is it still running?`, 0);
+  }
+  if (!root && path.split('?')[0] === '/sql') { // (a node that no longer holds the session refuses 08006 without saying so: the key goes)
+    if (r.headers.get('x-pondra-session') === 'held') held.add(key);
+    else if (r.ok || r.headers.get('x-pondra-sqlstate') === '08006') held.delete(key);
   }
   if (r.ok) return r;
   const text = (await r.text()).trim() || `${r.status} ${r.statusText}`;
