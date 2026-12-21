@@ -3530,6 +3530,43 @@ mod tests {
         .await
     }
 
+    /// A table's own `_changed_by` or `_change_type` shadows the feed's column of that name (ADR-080): its changes read,
+    /// through `changes()` and as `/watch` and MCP's `changes` take them (`change::feed`), with one column of each name,
+    /// holding the table's values. (Two of one name was a scan schema DataFusion refuses.)
+    #[test]
+    fn a_tables_own_column_shadows_the_feeds_of_that_name() {
+        on_big_stack(own_feed_names_steps);
+    }
+
+    async fn own_feed_names_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            // (v's column renamed keeps its stored name, and w's dropped one stays in its list: both still hold the name)
+            for sql in ["CREATE TABLE t (id BIGINT, _changed_by TEXT)", "INSERT INTO t VALUES (1, 'mine')", "CREATE TABLE u (id BIGINT, _change_type TEXT)", "INSERT INTO u VALUES (2, 'kept')",
+                        "CREATE TABLE v (id BIGINT, _changed_by TEXT)", "ALTER TABLE v RENAME COLUMN _changed_by TO who", "INSERT INTO v VALUES (3, 'w')",
+                        "CREATE TABLE w (id BIGINT, _change_type TEXT, _changed_by TEXT)", "ALTER TABLE w DROP COLUMN _change_type", "ALTER TABLE w DROP COLUMN _changed_by", "INSERT INTO w VALUES (4)"] {
+                Box::pin(in_session(&app, "s", sql)).await.unwrap();
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT id, _changed_by, _change_type FROM changes(t)").await.unwrap(), "1 mine insert");
+            assert_eq!(run_sql(&app, &node, "SELECT id, _change_type FROM changes(u)").await.unwrap(), "2 kept");
+            assert_eq!(run_sql(&app, &node, "SELECT id, who, _change_type FROM changes(v)").await.unwrap(), "3 w insert");
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM changes(w)").await.unwrap(), "4");
+            for t in ["t", "u", "v", "w"] {
+                let rows = crate::change::feed(&lake, t, 0, None).await.unwrap();
+                let mut names: Vec<String> = rows[0].schema().fields().iter().map(|f| f.name().to_string()).collect();
+                let n = names.len();
+                names.sort();
+                names.dedup();
+                assert_eq!(names.len(), n, "{t}'s feed has one column of each name: {names:?}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     #[test]
     fn a_file_commits_rows_name_who_made_them() {
         on_big_stack(file_commit_steps);
