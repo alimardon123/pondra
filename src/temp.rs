@@ -15,8 +15,9 @@
 //! cache.
 //!
 //! A session is a Postgres connection, or a client's `x-pondra-session` header (the Python and
-//! JavaScript clients send one, and end it on `close()`); a procedure has its caller's. An idle one
-//! ends after `PONDRA_SESSION_IDLE_SECS` (3600).
+//! JavaScript clients send one, and end it on `close()`); a procedure has its caller's. An idle one a
+//! client names ends after `PONDRA_SESSION_IDLE_SECS` (3600); a Postgres connection's lasts as long as its
+//! connection, and a script's as the script does (`idles`).
 use crate::ddl::Ddl;
 use crate::text::mentions;
 use crate::app::App;
@@ -53,7 +54,13 @@ pub fn of(home: &crate::store::Lake, headers: &http::HeaderMap, user: &str) -> a
         None => None,
         Some(v) => Some(name(v)?),
     };
-    Ok(crate::auth::lent_session(home, crate::auth::Credential::of_headers(headers).token()).or(named.map(|n| id(user, &n)))) // (a procedure's own client names one: its caller's wins)
+    let session = crate::auth::lent_session(home, crate::auth::Credential::of_headers(headers).token()).or(named.map(|n| id(user, &n))); // (a procedure's own client names one: its caller's wins)
+    // (a client told `held` keeps to this node: one that no longer keeps its session refuses the request, never runs it without)
+    let kept = session.as_deref().is_some_and(|s| sessions(home).is_some_and(|at| at.kept(s)));
+    if headers.contains_key(crate::statement::WAS_HELD) && !kept {
+        return Err(crate::codes::coded("08006", crate::statement::SESSION_GONE));
+    }
+    Ok(session)
 }
 
 /// A session name `x-pondra-session` carries (see `of`): the name, or the reason it is refused (22023).
@@ -74,10 +81,29 @@ fn name(v: &http::HeaderValue) -> anyhow::Result<String> {
 /// The session a client's id names: its user's, `user` (another who names the same id has a session of its own).
 pub fn id(user: &str, id: &str) -> String { format!("{user}~{id}") }
 
+/// Does a session of this name go idle? One a client names by an id (`id`) does: nobody tells the node that its client is
+/// gone. A Postgres connection's (`pg-…`) ends with its connection, and a script's own as it is dropped (`Script`).
+/// (By the last mark: a user's name may hold either, what follows it neither.)
+pub(crate) fn idles(session: &str) -> bool { session.rfind(['~', '#']).is_some_and(|at| session[at..].starts_with('~')) }
+
 pub fn current() -> Option<String> { SESSION.try_with(|s| s.as_ref().map(|n| n.name.clone())).ok().flatten() }
 
 /// A session for one script `user` sent without one (`#`: no client names it so).
-pub fn of_script(user: &str) -> String { format!("{user}#script-{}", uuid::Uuid::new_v4()) }
+fn of_script(user: &str) -> String { format!("{user}#script-{}", uuid::Uuid::new_v4()) }
+
+/// The session of one script `user` sent without one (`#`: no client names it so). It ends as this is dropped, however
+/// the script did, its caller gone included.
+pub struct Script(Named);
+
+impl Script {
+    /// None only in a build that keeps no sessions (`sessions`).
+    pub fn new(home: &crate::store::Lake, user: &str) -> Option<Script> { named(home, Some(of_script(user))).map(Script) }
+    pub fn named(&self) -> Named { self.0.clone() }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) { self.0.at.end(&self.0.name); }
+}
 
 /// The current session's temporary tables (name, definition) and views (name, SQL), as Postgres's
 /// catalog lists them (`pg_catalog.rs`).
@@ -139,7 +165,7 @@ pub struct Sessions {
     /// (by a fast hash: a statement looks its session up some ten times)
     all: Mutex<datafusion::common::HashMap<String, Session>>,
     changes: tokio::sync::watch::Sender<u64>,
-    /// Its sessions' transactions (`txn::Book`).
+    /// Its sessions' transactions (`txn::Book`; its lock is taken inside `all`'s, never the other way round).
     pub(crate) book: Mutex<crate::txn::Book>,
     /// Its sessions' cursors, by session and name (`cursors.rs`): their answers are held within one budget, the node's.
     pub(crate) cursors: Mutex<HashMap<String, HashMap<String, crate::cursors::Cursor>>>,
@@ -232,11 +258,17 @@ impl Sessions {
     /// Does this node hold the session: made, used within the idle time, and not ended? One that has
     /// gone idle ends here, as `reap` would end it (its transaction rolled back).
     pub fn live(&self, session: &str) -> bool {
-        let fresh = self.all.lock().unwrap().get(session).is_some_and(|x| x.used.is_some_and(|u| u.elapsed() < idle()));
+        let fresh = self.all.lock().unwrap().get(session).is_some_and(|x| !self.stale(session, x));
         if !fresh {
             self.end(session);
         }
         fresh
+    }
+
+    /// Is the session past its idle time? Never one that doesn't go idle (`idles`), nor one answering its client now: a
+    /// statement may run longer than that. (Asked under `all`'s lock, and takes the book's: never the other way round.)
+    fn stale(&self, session: &str, x: &Session) -> bool {
+        idles(session) && !x.used.is_some_and(|u| u.elapsed() < idle()) && !crate::txn::answering(self, session)
     }
 
     /// The session was used just now: its idle time starts again.
@@ -256,16 +288,55 @@ impl Sessions {
         kept || crate::txn::held(self, session) || self.keepers().iter().any(|k| k.holds(session))
     }
 
-    /// End a session: its temporary tables and views are gone, and its Python (`python::ask_session`).
+    /// `holds`, for the answer that tells its client so (`statement::Said::held`): the session is kept from now (`kept`)
+    /// until it ends or goes idle, one that holds only a transaction too.
+    pub fn hold(self: &Arc<Self>, session: &str) -> bool {
+        let holds = self.holds(session);
+        if holds {
+            let _ = self.with(session, false, |_| Ok(()));
+        }
+        holds
+    }
+
+    /// Is the session kept here: opened, and not ended since? (A client told `held` asks: `statement::WAS_HELD`.)
+    pub fn kept(&self, session: &str) -> bool { self.all.lock().unwrap().contains_key(session) }
+
+    /// End a session: its temporary tables and views are gone, and all else kept under its name (`let_go`).
     pub fn end(&self, session: &str) -> bool {
-        crate::txn::end(self, session); // (its transaction, if open: rolled back)
-        crate::cursors::end(self, session); // (its cursors go with it: `cursors.rs`)
-        let kept = self.keepers().iter().fold(false, |any, k| k.end(session) || any); // (what an extension kept of it: its Python's variables)
+        let kept = self.let_go(session);
         let gone = self.all.lock().unwrap().remove(session).is_some() || kept;
         if gone {
             self.changes.send_modify(|v| *v += 1);
         }
         gone
+    }
+
+    /// What is kept under a session's name beside its entry goes: its transaction (rolled back), its cursors (`cursors.rs`),
+    /// and what an extension kept of it (its Python's variables: `python::ask_session`). True if an extension kept something.
+    fn let_go(&self, session: &str) -> bool {
+        crate::txn::end(self, session); // (its transaction, if open: rolled back)
+        crate::cursors::end(self, session); // (its cursors go with it: `cursors.rs`)
+        self.keepers().iter().fold(false, |any, k| k.end(session) || any) // (what an extension kept of it: its Python's variables)
+    }
+
+    /// Ends the sessions past their idle time (`stale`); true once none is left. Each leaves `all` under the lock that found
+    /// it idle, so a request that comes meanwhile marked it answering first, and it stays, or finds it gone (`kept`).
+    fn end_idle(&self) -> bool {
+        let (stale, none_left) = {
+            let mut all = self.all.lock().unwrap();
+            let stale: Vec<String> = all.iter().filter(|(s, x)| self.stale(s, x)).map(|(s, _)| s.clone()).collect();
+            stale.iter().for_each(|s| {
+                all.remove(s);
+            });
+            (stale, all.is_empty())
+        };
+        stale.iter().for_each(|s| {
+            self.let_go(s);
+        });
+        if !stale.is_empty() {
+            self.changes.send_modify(|v| *v += 1);
+        }
+        none_left
     }
 
     /// Any of its sessions' temporary tables or views changed (`live.rs` waits on it).
@@ -278,23 +349,20 @@ impl Sessions {
     fn keepers(&self) -> Vec<Arc<dyn Keeps>> { self.keepers.lock().unwrap().iter().filter_map(std::sync::Weak::upgrade).collect() }
 }
 
-/// How long a session may sit unused (`PONDRA_SESSION_IDLE_SECS`, 3600).
+/// How long a session a client names may sit unused (`PONDRA_SESSION_IDLE_SECS`, 3600). A Postgres connection's or a
+/// script's doesn't go idle (`idles`): it ends with its connection or its script.
 fn idle() -> Duration {
     crate::env::secs("PONDRA_SESSION_IDLE_SECS")
 }
 
-/// Sessions idle for `PONDRA_SESSION_IDLE_SECS` end, as `end` ends them (a transaction rolled back,
+/// Sessions a client names that sit idle for `PONDRA_SESSION_IDLE_SECS` end, as `end` ends them (a transaction rolled back,
 /// its Python and temporary tables gone); once there are none, this stops. It holds the node's sessions by a weak
 /// handle: once the lake's are gone (it stopped), this stops too.
 async fn reap(at: std::sync::Weak<Sessions>) {
     loop {
         tokio::time::sleep(idle().min(Duration::from_secs(60))).await;
         let Some(at) = at.upgrade() else { return };
-        let stale: Vec<String> = at.all.lock().unwrap().iter().filter(|(_, x)| !x.used.is_some_and(|u| u.elapsed() < idle())).map(|(s, _)| s.clone()).collect();
-        for session in &stale {
-            at.end(session);
-        }
-        if at.all.lock().unwrap().is_empty() {
+        if at.end_idle() {
             return;
         }
     }
@@ -847,6 +915,46 @@ mod tests {
         let kept: usize = at.all.lock().unwrap()[s].tables["tt"].rows.iter().map(|b| b.num_rows()).sum();
         assert_eq!(kept, 0, "nothing is kept");
         at.all.lock().unwrap().remove(s);
+    }
+
+    /// The sessions `at` holds, by name, sorted.
+    fn held_names(at: &Arc<Sessions>) -> Vec<String> {
+        let mut names: Vec<String> = at.all.lock().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Only a session a client names goes idle: a Postgres connection's and a script's last as they do, and one answering its
+    /// client isn't idle, its idle time starting as its answer ends (`txn::Talking`). (The default idle time: the environment is
+    /// the process's, never set here.)
+    #[cfg(feature = "doors")]
+    #[tokio::test(start_paused = true)]
+    async fn only_a_session_a_client_names_goes_idle() {
+        let at = Arc::new(Sessions::default());
+        let used_now = || Session { used: Some(Instant::now()), ..Default::default() };
+        for s in ["pg-1", "ann#script-1", "a~b#script-1", "a#b~quiet", "ann~busy"] {
+            at.all.lock().unwrap().insert(s.to_string(), used_now());
+        }
+        let mark = crate::txn::talking(Some(Named { name: "ann~busy".into(), at: at.clone() }));
+        tokio::time::advance(idle() + Duration::from_secs(1)).await;
+        at.all.lock().unwrap().insert("ann~fresh".into(), used_now());
+        assert!(!at.end_idle(), "the others stay");
+        assert_eq!(held_names(&at), ["a~b#script-1", "ann#script-1", "ann~busy", "ann~fresh", "pg-1"], "only the idle one a client names went");
+        drop(mark);
+        assert!(!at.end_idle(), "still some");
+        assert_eq!(held_names(&at), ["a~b#script-1", "ann#script-1", "ann~busy", "ann~fresh", "pg-1"], "its idle time starts as its answer ends");
+    }
+
+    /// A script's own session is the script's: a setting it made is gone as the script is dropped, its caller gone included.
+    #[tokio::test]
+    async fn a_scripts_session_ends_with_it() {
+        let at = Arc::new(Sessions::default());
+        let script = Script(Named { name: of_script("ann"), at: at.clone() });
+        let s = script.named().name;
+        at.with(&s, true, |x| Ok(x.settings.insert("search_path".into(), "s".into()))).unwrap();
+        assert!(at.kept(&s), "made, with its setting");
+        drop(script);
+        assert!(!at.kept(&s), "ended with the script");
     }
 }
 
