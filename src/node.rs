@@ -5484,9 +5484,10 @@ mod tests {
         let url = format!("memory://guest-pages-{}", uuid::Uuid::new_v4().simple());
         let rows = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("x", std::sync::Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef)]).unwrap();
         let guest = crate::store::Lake::open(&url, true, false, super::native(true)).await.unwrap();
-        assert!(crate::pages::keep(&guest, &[rows.clone()]).is_none(), "a guest ends with its statement");
+        let me = crate::rights::Scope::everything();
+        assert!(crate::pages::keep(&guest, &me, &[rows.clone()]).is_none(), "a guest ends with its statement");
         let lives = crate::store::Lake::open(&format!("{url}-node"), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        assert!(crate::pages::keep(&lives, &[rows]).is_some(), "a node that goes on keeps it");
+        assert!(crate::pages::keep(&lives, &me, &[rows]).is_some(), "a node that goes on keeps it");
     }
 
     /// A stream that goes on ends with the commit that takes its caller's sign-in, with no time passing (`rights::follow_until`,

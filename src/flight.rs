@@ -418,7 +418,7 @@ async fn rows_of(got: Option<crate::answer::Answer>) -> anyhow::Result<Vec<Recor
 /// is held. The info's schema is the answer's.
 async fn kept(app: &App, sql: &str, params: Given, who: crate::statement::Who, txn: Option<Session>, descriptor: FlightDescriptor, trace: Option<String>) -> Result<Response<FlightInfo>, Status> {
     let pool = app.lake.rt.memory_pool.clone();
-    let (app, sql, w) = (app.clone(), sql.to_string(), Worded::of(&who.scope));
+    let (app, sql, w, scope) = (app.clone(), sql.to_string(), Worded::of(&who.scope), who.scope.clone()); // (`scope`: whose the held answer is)
     let lake = app.lake.clone(); // (the answer is kept in this lake: its ticket is read at this lake's doors)
     let batches = worked(w, lake.clone(), txn, Box::pin(async move {
         let req = crate::statement::Request { sql, params, ..Default::default() };
@@ -427,7 +427,7 @@ async fn kept(app: &App, sql: &str, params: Given, who: crate::statement::Who, t
     }))
     .await?;
     let schema = first_announced(&batches);
-    let id = crate::pages::hold(&lake, batches, &pool).map_err(w.err())?;
+    let id = crate::pages::hold(&lake, &scope, batches, &pool).map_err(w.err())?;
     let ticket = TicketStatementQuery { statement_handle: format!("kept:{id}").into_bytes().into() };
     info(w, &schema, ticket.as_any().encode_to_vec(), descriptor)
 }
@@ -450,7 +450,7 @@ async fn answer(app: &App, sql: &str, who: crate::statement::Who, trace: Option<
     if let Some(id) = sql.strip_prefix("kept:") {
         // (its memory goes as it is taken: the batches stream out from here, as a query's answer does once it is returned)
         // (another lake's answers are not this lake's, nor another asker's: a ticket read there finds none)
-        let Some(batches) = crate::pages::take(&app.lake, id) else { return Err(crate::codes::coded("34000", "that answer was read already, or is gone")) };
+        let Some(batches) = crate::pages::take(&app.lake, &who.scope, id) else { return Err(crate::codes::coded("34000", "that answer was read already, or is gone")) };
         return Ok(rows_answer(Arc::new(first_announced(&batches)), batches));
     }
     if let Some(n) = sql.strip_prefix("rows:").and_then(|n| n.parse::<i64>().ok()) {
@@ -1373,7 +1373,8 @@ impl FlightService for Door {
                     let name = crate::auth::catalog_name(&table);
                     crate::follow::may(&signed, &name).map_err(|e| w.denied(e))?; // (a stream of rows: every column, as `/watch` needs)
                     let header = req.metadata().get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
-                    let revoked = crate::follow::until(app.clone(), Some(signed), crate::auth::operator(), header, &name);
+                    let operator = signed.operator; // (whoever runs the nodes: their streams end with nothing)
+                    let revoked = crate::follow::until(app.clone(), Some(signed), operator, header, &name);
                     Ok(Response::new(log_stream(w, app.clone(), table, json.after, json.columns, json.follow, revoked).await?))
                 }
                 _ => Err(refused("22023", "{\"sql\": …} or {\"table\": …}")),

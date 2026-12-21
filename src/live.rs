@@ -86,7 +86,7 @@ impl Drop for Open {
 pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap, body: bytes::Bytes) -> Response {
     let every = Duration::from_millis(p.every_ms.unwrap_or(100).max(10));
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0); // (its door's sign-in: the guard puts one on every request)
-    let follows = !(crate::auth::operator() || who.operator);
+    let follows = !who.operator;
     let (revoked, current) = crate::follow::followed(app.clone(), Some(who.clone()), !follows, header(&headers), |p| p.role >= crate::auth::Role::Read);
     let signed = (&current, follows);
     let kind = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();

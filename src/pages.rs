@@ -15,6 +15,7 @@
 //! since nothing could make it again for the ticket. Only whoever asked for it reads it, as a page: another's ticket
 //! finds it gone and leaves it be.
 use crate::ledger::ByteLru;
+use crate::rights::Scope;
 use crate::store::Lake;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
@@ -24,7 +25,7 @@ use crate::clock::Instant;
 use std::time::Duration;
 
 struct Kept {
-    holder: String, // (who asked: `auth::holder`)
+    holder: String, // (who asked: `Scope::holder`)
     batches: Vec<RecordBatch>,
     used: Instant,
 }
@@ -71,13 +72,13 @@ fn budget() -> usize { crate::env::value::<usize>("PONDRA_PAGES_MB") << 20 }
 
 /// Keep an answer of `lake`'s: its id, or none when it alone is bigger than the budget, or its node ends with its
 /// statement (`pondra sql`'s guest: nobody could come back to it for a page, so an `agent` answer names no `pages`).
-pub fn keep(lake: &Lake, batches: &[RecordBatch]) -> Option<String> {
+pub fn keep(lake: &Lake, scope: &Scope, batches: &[RecordBatch]) -> Option<String> {
     let (bytes, budget) = (batches.iter().map(|b| b.get_array_memory_size()).sum::<usize>(), budget());
     if bytes > budget || lake.node.life.one_off() {
         return None;
     }
     let id = uuid::Uuid::new_v4().simple().to_string(); // (random: an id is known only to whoever was sent the answer)
-    let holder = crate::auth::holder();
+    let holder = scope.holder();
     let pages = lake.state::<Pages>().ok()?;
     let mut kept = pages.0.lock().unwrap();
     let mut left = kept.retain(|_, k| k.used.elapsed() < IDLE);
@@ -88,9 +89,9 @@ pub fn keep(lake: &Lake, batches: &[RecordBatch]) -> Option<String> {
 }
 
 /// Rows `from..from + n` of an answer `lake` kept (read now, so it is kept the longest), or none if it's gone,
-/// or was asked for by someone else.
-pub fn page(lake: &Lake, id: &str, from: usize, n: usize) -> Option<Vec<RecordBatch>> {
-    let who = crate::auth::holder();
+/// or was asked for by someone other than `scope` is for.
+pub fn page(lake: &Lake, scope: &Scope, id: &str, from: usize, n: usize) -> Option<Vec<RecordBatch>> {
+    let who = scope.holder();
     let pages = lake.state::<Pages>().ok()?;
     let mut kept = pages.0.lock().unwrap();
     if !kept.peek(id).is_some_and(|k| k.holder == who && k.used.elapsed() < IDLE) {
@@ -117,23 +118,23 @@ pub fn page(lake: &Lake, id: &str, from: usize, n: usize) -> Option<Vec<RecordBa
 
 /// Hold `batches`, a statement's whole answer, for one read by a Flight ticket (`take`): its id, or the error a query too
 /// big for the memory left gets. The rows count in `pool` until they are read or expire.
-pub fn hold(lake: &Lake, batches: Vec<RecordBatch>, pool: &Arc<dyn MemoryPool>) -> anyhow::Result<String> {
+pub fn hold(lake: &Lake, scope: &Scope, batches: Vec<RecordBatch>, pool: &Arc<dyn MemoryPool>) -> anyhow::Result<String> {
     let pages = lake.state::<Pages>()?;
     sweep(&pages);
     // (a read token's script could hold answers that no ticket reads: counted here, they are bounded by the query memory)
     let memory = crate::query::kept_memory(pool, &batches).ok_or_else(|| crate::query::too_big(pool))?;
     let id = uuid::Uuid::new_v4().simple().to_string(); // (random: an id is known only to whoever was sent the ticket)
-    let ticket = Ticket { holder: crate::auth::holder(), batches, at: Instant::now(), _memory: memory };
+    let ticket = Ticket { holder: scope.holder(), batches, at: Instant::now(), _memory: memory };
     pages.1.lock().unwrap().insert(id.clone(), ticket);
     Ok(id)
 }
 
 /// The answer `hold` held under `id`, taken: read once, its memory let go as it is. None if it is gone, expired, or was
 /// asked for by someone else (whose answer is left as it is).
-pub fn take(lake: &Lake, id: &str) -> Option<Vec<RecordBatch>> {
+pub fn take(lake: &Lake, scope: &Scope, id: &str) -> Option<Vec<RecordBatch>> {
     let pages = lake.state::<Pages>().ok()?;
     let mut held = pages.1.lock().unwrap();
-    if !held.get(id).is_some_and(|k| k.holder == crate::auth::holder() && k.at.elapsed() < TICKET_FOR) {
+    if !held.get(id).is_some_and(|k| k.holder == scope.holder() && k.at.elapsed() < TICKET_FOR) {
         return None;
     }
     held.remove(id).map(|k| k.batches)
@@ -171,26 +172,29 @@ mod tests {
 
     #[tokio::test]
     async fn pages_across_batches() {
-        let lake = lake().await;
-        let id = keep(&lake, &[batch(0, 5), batch(5, 5), batch(10, 3)]).unwrap();
-        assert_eq!(xs(&page(&lake, &id, 0, 4).unwrap()), vec![0, 1, 2, 3]);
-        assert_eq!(xs(&page(&lake, &id, 4, 4).unwrap()), vec![4, 5, 6, 7]);
-        assert_eq!(xs(&page(&lake, &id, 12, 4).unwrap()), vec![12]);
-        let past = page(&lake, &id, 20, 4).unwrap();
+        let (lake, me) = (lake().await, Scope::everything());
+        let id = keep(&lake, &me, &[batch(0, 5), batch(5, 5), batch(10, 3)]).unwrap();
+        assert_eq!(xs(&page(&lake, &me, &id, 0, 4).unwrap()), vec![0, 1, 2, 3]);
+        assert_eq!(xs(&page(&lake, &me, &id, 4, 4).unwrap()), vec![4, 5, 6, 7]);
+        assert_eq!(xs(&page(&lake, &me, &id, 12, 4).unwrap()), vec![12]);
+        let past = page(&lake, &me, &id, 20, 4).unwrap();
         assert_eq!((past[0].num_columns(), xs(&past).len()), (1, 0)); // (its columns, no rows)
-        assert!(page(&lake, "gone", 0, 4).is_none());
+        assert!(page(&lake, &me, "gone", 0, 4).is_none());
         let other = super::tests::lake().await;
-        assert!(page(&other, &id, 0, 4).is_none(), "another lake's answer is none of this one's");
+        assert!(page(&other, &me, &id, 0, 4).is_none(), "another lake's answer is none of this one's");
     }
 
     #[tokio::test]
     async fn only_whoever_asked_reads_pages() {
         use crate::auth::{Principal, Role, WHO};
-        let lake = lake().await;
-        let id = WHO.sync_scope(Principal::of(Role::Read), || keep(&lake, &[batch(0, 3)])).unwrap();
-        assert!(WHO.sync_scope(Principal::of(Role::Read), || page(&lake, &id, 0, 3)).is_some()); // (the same asker)
-        assert!(WHO.sync_scope(Principal::of(Role::Admin), || page(&lake, &id, 0, 3)).is_none()); // (another's: as if gone)
-        assert!(page(&lake, &id, 0, 3).is_none()); // (the node's own work is no asker of it)
+        let (lake, reader, ann) = (lake().await, Principal::of(Role::Read).scope, Principal { name: "ann".into(), door: "http", ..Principal::of(Role::Read) }.asking().scope);
+        let id = keep(&lake, &reader, &[batch(0, 3)]).unwrap();
+        assert!(page(&lake, &Principal::of(Role::Read).reading().scope, &id, 0, 3).is_some()); // (the same asker, at a door that reads only too)
+        assert!(page(&lake, &Principal::of(Role::Admin).scope, &id, 0, 3).is_none()); // (another's: as if gone)
+        assert!(page(&lake, &ann, &id, 0, 3).is_none() && page(&lake, &Principal::token(Role::Read).scope, &id, 0, 3).is_none()); // (another name; whoever runs the nodes)
+        assert!(page(&lake, &Scope::everything(), &id, 0, 3).is_none()); // (the node's own work is no asker of it)
+        // (whose it is comes from the scope given, not the task's caller: a door's answer kept as it runs work under another)
+        assert!(WHO.sync_scope(Principal::of(Role::Admin), || page(&lake, &reader, &id, 0, 3)).is_some());
     }
 
     /// A ticket's answer is read once, only by whoever asked for it, and holds its memory in the pool until then.
@@ -200,13 +204,14 @@ mod tests {
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         let lake = lake().await;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let id = WHO.sync_scope(Principal::of(Role::Read), || hold(&lake, vec![batch(0, 3)], &pool)).unwrap();
+        let (reader, admin) = (Principal::of(Role::Read).scope, Principal::of(Role::Admin).scope);
+        let id = WHO.sync_scope(Principal::of(Role::Admin), || hold(&lake, &reader, vec![batch(0, 3)], &pool)).unwrap(); // (the scope's, not the task's caller's)
         assert!(pool.reserved() > 0, "held in the query memory");
-        assert!(WHO.sync_scope(Principal::of(Role::Admin), || take(&lake, &id)).is_none(), "another's ticket finds it gone");
-        assert_eq!(xs(&WHO.sync_scope(Principal::of(Role::Read), || take(&lake, &id)).unwrap()), vec![0, 1, 2]);
+        assert!(take(&lake, &admin, &id).is_none(), "another's ticket finds it gone");
+        assert_eq!(xs(&take(&lake, &reader, &id).unwrap()), vec![0, 1, 2]);
         assert_eq!(pool.reserved(), 0, "its memory goes as it is read");
-        assert!(WHO.sync_scope(Principal::of(Role::Read), || take(&lake, &id)).is_none(), "read once");
-        assert!(hold(&lake, vec![batch(0, 1 << 20)], &pool).is_err(), "an answer past the query memory isn't held");
-        assert!(page(&lake, &id, 0, 3).is_none() && take(&lake, "gone").is_none());
+        assert!(take(&lake, &reader, &id).is_none(), "read once");
+        assert!(hold(&lake, &reader, vec![batch(0, 1 << 20)], &pool).is_err(), "an answer past the query memory isn't held");
+        assert!(page(&lake, &reader, &id, 0, 3).is_none() && take(&lake, &reader, "gone").is_none());
     }
 }

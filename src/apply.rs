@@ -1100,7 +1100,7 @@ pub(crate) fn applier(scope: &crate::rights::Scope) -> bool { scope.applies() }
 pub(crate) async fn authorize(app: &App, who: Who, applier: bool) -> Result<()> {
     let db = crate::ddl::lake_name(&app.lake);
     match crate::protect::protected(&app.lake).await? {
-        true => ensure!(applier || crate::auth::operator() || app.open().await, "permission denied: {db} is protected: an apply needs APPLY (GRANT APPLY ON DATABASE {db} TO …), or an admin lifts the protection first (ALTER DATABASE {db} SET (protected = false))"),
+        true => ensure!(applier || who.scope.operator() || app.open().await, "permission denied: {db} is protected: an apply needs APPLY (GRANT APPLY ON DATABASE {db} TO …), or an admin lifts the protection first (ALTER DATABASE {db} SET (protected = false))"),
         false if !(who.role >= crate::auth::Role::Admin || applier) =>
             return Err(crate::codes::coded("42501", "permission denied: an apply changes what the database is, so it needs an admin token or APPLY (a plan or a test runs as you are)")),
         false => {}

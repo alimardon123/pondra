@@ -279,14 +279,14 @@ async fn call(app: &App, who: &crate::auth::Principal, params: &Value) -> Result
         "list_tables" => list(app, &who.scope).await.map(|v| v.to_string()),
         "query" => query(app, who, arg("sql"), &params["arguments"]["params"], trace).await,
         "write" => write(app, who, arg("sql"), params["arguments"]["job"].as_str(), trace).await,
-        "page" => page(app, arg("pages"), params["arguments"]["from"].as_u64().unwrap_or(0) as usize),
+        "page" => page(app, &who.scope, arg("pages"), params["arguments"]["from"].as_u64().unwrap_or(0) as usize),
         "changes" => changes(app, who, arg("table"), params["arguments"]["after"].as_u64()).await,
         // (a tool another part of the node adds, `statement::Tools`: the catalog's, `find.rs`)
         name if crate::statement::is_tool(name) => match crate::statement::ask_tool(app, &who.scope, name, &params["arguments"]).await {
             // (a query, run as the query tool runs one; `shown`: the query in its answer too, as `measures` and `rows_behind` give it)
             Ok(crate::statement::Asked::Query { sql, shown }) => query_shown(app, who, &sql, &Value::Null, shown, trace).await,
             // (rows it read itself, answered as a query's rows are: the questions tool's)
-            Ok(crate::statement::Asked::Rows(rows)) => crate::answer::agent_answer(&[rows], &|b| crate::pages::keep(&app.lake, b), &[]),
+            Ok(crate::statement::Asked::Rows(rows)) => crate::answer::agent_answer(&[rows], &|b| crate::pages::keep(&app.lake, &who.scope, b), &[]),
             Err(e) => Err(e),
         },
         other => {
@@ -442,6 +442,7 @@ async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, params:
     }
     let req = crate::statement::Request { sql: sql.to_string(), params: params.as_object().map(|o| o.clone().into_iter().collect()).unwrap_or_default(), ..Default::default() };
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: true, trace };
+    let scope = &who.scope; // (whose its kept answer is: `pages::keep`)
     let who = crate::statement::Who::signed(who.clone().reading(), who.role, false);
     // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once
     // what it printed is known)
@@ -454,14 +455,14 @@ async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, params:
     let whole = out?;
     match whole.status.said {
         Some(v) => Ok(done(v, with).to_string()),
-        None => crate::answer::agent_answer(&whole.rows, &|b| crate::pages::keep(&app.lake, b), &with),
+        None => crate::answer::agent_answer(&whole.rows, &|b| crate::pages::keep(&app.lake, scope, b), &with),
     }
 }
 
 /// More rows of a cut answer, from what was kept of it (`answer::agent_page`); none once it is no longer kept, or for an
-/// answer another asked for (`pages::page`).
-fn page(app: &App, id: &str, from: usize) -> Result<String> {
-    match crate::pages::page(&app.lake, id, 0, usize::MAX) {
+/// answer another than `scope` is for asked for (`pages::page`).
+fn page(app: &App, scope: &crate::auth::Scope, id: &str, from: usize) -> Result<String> {
+    match crate::pages::page(&app.lake, scope, id, 0, usize::MAX) {
         Some(batches) => Ok(String::from_utf8(crate::answer::agent_page(&batches, from, id, crate::answer::agent_budget())?)?),
         None => Err(crate::codes::coded("55000", format!("no answer is kept under {id:?}: it went 20 minutes after it was last read, or it was another's; run the query again"))),
     }
@@ -487,7 +488,7 @@ fn done(mut v: Value, with: Vec<(&str, Value)>) -> Value {
 /// transaction's BEGIN … COMMIT in its session, and `job`, so a retry is applied once.
 async fn write(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>, trace: Option<&str>) -> Result<String> {
     let (out, heard) = crate::statement::with_notices(run(app, who, sql, job.map(String::from), trace)).await;
-    answer(app, out, heard)
+    answer(app, &who.scope, out, heard)
 }
 
 /// `sql` as POST /sql runs it (`statement::run`), as `role`: each statement audited once, by the
@@ -510,15 +511,16 @@ async fn run(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<Str
 async fn called(app: &App, who: &crate::auth::Principal, sql: &str, job: Option<&str>, trace: Option<&str>) -> Result<String> {
     let req = crate::statement::Request { sql: sql.to_string(), ..Default::default() };
     let how = crate::statement::How { job, spread: None, after: None, stale: None, read: None, placed: false, types: true, trace };
+    let scope = &who.scope; // (whose its kept answer is: `pages::keep`)
     let who = crate::statement::Who::signed(who.clone(), who.role, false);
     let (out, heard) = crate::statement::with_notices(crate::statement::run_rows(app, req, how, who)).await;
-    answer(app, out, heard)
+    answer(app, scope, out, heard)
 }
 
-/// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`).
-fn answer(app: &App, whole: Result<crate::answer::Whole>, heard: Vec<crate::answer::Notice>) -> Result<String> {
+/// A statement's answer as a tool's: its rows or outcome, and what it printed (`notices`); its rows kept for `scope`.
+fn answer(app: &App, scope: &crate::auth::Scope, whole: Result<crate::answer::Whole>, heard: Vec<crate::answer::Notice>) -> Result<String> {
     match whole.map(|w| (w.status.said, w.rows)) {
-        Ok((None, batches)) => crate::answer::agent_answer(&batches, &|b| crate::pages::keep(&app.lake, b), &said(&heard)),
+        Ok((None, batches)) => crate::answer::agent_answer(&batches, &|b| crate::pages::keep(&app.lake, scope, b), &said(&heard)),
         Ok((Some(v), _)) => Ok(done(v, said(&heard)).to_string()),
         Err(e) if !heard.is_empty() => Err(e.context(format!("it printed:\n{}", heard.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")))),
         Err(e) => Err(e),
