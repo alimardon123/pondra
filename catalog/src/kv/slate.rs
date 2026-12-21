@@ -845,7 +845,7 @@ fn upkeep(store: Store, lake: &str, compactor: CompactorOptions, gc: GarbageColl
         }
         // (`try_join`, not `join`: the collector never ends, so `join` waited for it and never saw the compactor stop.
         // The first failure of either one ends the wait here, and it takes the failure path below)
-        if let Err(e) = tokio::try_join!(c.run(), g.run()) {
+        if let Err(e) = tokio::try_join!(run_compactor(&c), g.run()) {
             // (a compactor fenced by a newer leader's is this node's step down, not a failure: it restarts and rejoins
             // as a follower, as a fenced write does. Stopping there left a stale leader that woke gone: harness `fence`)
             let e = crate::store::fatal(e.into(), &*life);
@@ -858,6 +858,21 @@ fn upkeep(store: Store, lake: &str, compactor: CompactorOptions, gc: GarbageColl
     });
     Upkeep(Mutex::new(Some((started, stop))), once)
 }
+
+/// The compactor's run, its start made once more when another's start created a new lake's compactions file first:
+/// SlateDB's first start creates that file with no retry on a conflict (`StoredCompactions::create`), where every later
+/// write of it refreshes and retries. So the slower of two leaders' compactors starting together on a new lake failed
+/// "version already exists" and stopped its node (12-20, a train car's first-hour: terms 1 to 3 in its first 1.6 s). Its
+/// second start finds the file and claims the next epoch, which fences the other, as any start does.
+async fn run_compactor(c: &slatedb::compactor::Compactor) -> Result<(), slatedb::Error> {
+    match c.run().await {
+        Err(e) if e.to_string().contains(CREATED_FIRST) => c.run().await,
+        ran => ran,
+    }
+}
+
+/// SlateDB's words when a numbered file (a manifest, a compactions file) it writes only if absent was written first.
+const CREATED_FIRST: &str = "version already exists";
 
 /// The garbage collector run once (`Kv::collect`), kept as a function since SlateDB doesn't export its type.
 type Once = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
@@ -926,6 +941,65 @@ mod tests {
             assert!(!e.closed() && e.to_string().contains("stopped without being closed"), "{e}");
             drop(w);
         });
+    }
+
+    /// Two compactors starting together on a new lake both find no compactions file, and both create one: SlateDB's
+    /// plain run fails the second "version already exists" (which stopped a leader on 12-20). `run_compactor` starts it
+    /// again, and that start fences the other, as a later start always does. A store holds the first two listings of the
+    /// compactions folder until both are made.
+    #[tokio::test]
+    async fn two_compactors_starting_together_on_a_new_lake_both_start() -> anyhow::Result<()> {
+        async fn pair() -> anyhow::Result<(slatedb::compactor::Compactor, slatedb::compactor::Compactor)> {
+            let store: Store = Arc::new(Together(Default::default(), Default::default(), Arc::new(tokio::sync::Barrier::new(2))));
+            let settings = Settings { compactor_options: None, garbage_collector_options: None, ..Default::default() };
+            Db::builder("catalog", store.clone()).with_settings(settings).build().await?.close().await?;
+            let built = || slatedb::CompactorBuilder::new("catalog", store.clone()).build();
+            Ok((built(), built()))
+        }
+        let (a, b) = pair().await?;
+        let plain = tokio::time::timeout(Duration::from_secs(10), futures::future::select(Box::pin(a.run()), Box::pin(b.run()))).await;
+        let failed = match plain {
+            Ok(futures::future::Either::Left((ran, _)) | futures::future::Either::Right((ran, _))) => ran.err().map(|e| e.to_string()),
+            Err(_) => None,
+        };
+        assert!(failed.as_ref().is_some_and(|e| e.contains(CREATED_FIRST)), "the race made: {failed:?}");
+        let _ = tokio::join!(a.stop(), b.stop());
+        let (a, b) = pair().await?;
+        let again = tokio::time::timeout(Duration::from_secs(3), futures::future::try_join(run_compactor(&a), run_compactor(&b))).await;
+        if let Ok(Err(e)) = &again {
+            // (the second start claims the next epoch, which fences the other: a fenced compactor's node steps down, `upkeep`)
+            assert!(matches!(e.kind(), ErrorKind::Closed(slatedb::CloseReason::Fenced)), "{e}");
+        }
+        let _ = tokio::join!(a.stop(), b.stop());
+        Ok(())
+    }
+
+    /// An in-memory bucket whose first two listings of a compactions folder, each read as it is asked for, wait for each
+    /// other: two compactors' starts both find the folder empty.
+    #[derive(Debug)]
+    struct Together(object_store::memory::InMemory, std::sync::atomic::AtomicUsize, Arc<tokio::sync::Barrier>);
+
+    impl std::fmt::Display for Together {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for Together {
+        async fn put_opts(&self, at: &object_store::path::Path, put: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> { self.0.put_opts(at, put, opts).await }
+        async fn put_multipart_opts(&self, at: &object_store::path::Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> { self.0.put_multipart_opts(at, opts).await }
+        async fn get_opts(&self, at: &object_store::path::Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> { self.0.get_opts(at, opts).await }
+        fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> { self.0.delete_stream(at) }
+        fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            use futures::StreamExt;
+            let listed = self.0.list(prefix);
+            if !prefix.is_some_and(|p| p.as_ref().ends_with("compactions")) || self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 {
+                return listed;
+            }
+            let both = self.2.clone();
+            futures::stream::once(async move { both.wait().await; listed }).flatten().boxed()
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> { self.0.list_with_delimiter(prefix).await }
+        async fn copy_opts(&self, from: &object_store::path::Path, to: &object_store::path::Path, opts: object_store::CopyOptions) -> object_store::Result<()> { self.0.copy_opts(from, to, opts).await }
     }
 
     /// A leader answers SlateDB's idle polls from what it wrote and last read (`Own`): the file after the newest manifest or
