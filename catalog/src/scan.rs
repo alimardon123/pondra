@@ -119,14 +119,8 @@ fn as_file(table: &DataType, ids: &mut std::slice::Iter<'_, i64>, file: &DataTyp
 
 /// `a` as `to`, a type of the same shape whose nested fields have other names (`as_file`'s, back to the table's): its
 /// values as they are, under the table's names.
-fn renamed_to(a: datafusion::arrow::array::ArrayData, to: &DataType) -> std::result::Result<datafusion::arrow::array::ArrayData, datafusion::arrow::error::ArrowError> {
-    let types: Vec<&DataType> = match to {
-        DataType::Struct(fs) => fs.iter().map(|f| f.data_type()).collect(),
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::Map(f, _) => vec![f.data_type()],
-        _ => return Ok(a), // (not nested: its type is the table's)
-    };
-    let children = a.child_data().iter().zip(types).map(|(c, t)| renamed_to(c.clone(), t)).collect::<std::result::Result<Vec<_>, _>>()?;
-    a.into_builder().data_type(to.clone()).child_data(children).build()
+fn renamed_to(a: &ArrayRef, to: &DataType) -> datafusion::error::Result<ArrayRef> {
+    pondra_base::nested::rebuilt(a, to, &renamed_to)
 }
 
 /// The field ids of Iceberg v3's row lineage columns (`text::LINEAGE`'s, in its order), which the spec reserves: a column
@@ -545,12 +539,10 @@ impl datafusion::physical_plan::PhysicalExpr for Renested {
     fn nullable(&self, schema: &Schema) -> datafusion::error::Result<bool> { self.of.nullable(schema) }
     fn return_field(&self, schema: &Schema) -> datafusion::error::Result<FieldRef> { Ok(Arc::new(self.to.as_ref().clone().with_nullable(self.of.nullable(schema)?))) }
     fn evaluate(&self, batch: &datafusion::arrow::array::RecordBatch) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
-        use datafusion::arrow::array::Array;
         use datafusion::logical_expr::ColumnarValue;
-        let as_table = |a: ArrayRef| -> datafusion::error::Result<ArrayRef> { Ok(datafusion::arrow::array::make_array(renamed_to(a.to_data(), self.to.data_type())?)) };
         Ok(match self.of.evaluate(batch)? {
-            ColumnarValue::Array(a) => ColumnarValue::Array(as_table(a)?),
-            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(ScalarValue::try_from_array(as_table(s.to_array()?)?.as_ref(), 0)?),
+            ColumnarValue::Array(a) => ColumnarValue::Array(renamed_to(&a, self.to.data_type())?),
+            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(ScalarValue::try_from_array(renamed_to(&s.to_array()?, self.to.data_type())?.as_ref(), 0)?),
         })
     }
     fn children(&self) -> Vec<&Arc<dyn datafusion::physical_plan::PhysicalExpr>> { vec![&self.of] }
@@ -561,7 +553,7 @@ impl datafusion::physical_plan::PhysicalExpr for Renested {
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.of.fmt_sql(f) }
 }
 
-/// A column whose structs' NULLs are pushed into their fields (`pondra_base::nulls::pushed`): its type and values as they
+/// A column whose structs' NULLs are pushed into their fields (`pondra_base::nested::nulls_pushed`): its type and values as they
 /// are, but NULL under a NULL struct (`loosened`).
 #[derive(Debug, Eq)]
 struct Pushed {
@@ -587,8 +579,8 @@ impl datafusion::physical_plan::PhysicalExpr for Pushed {
     fn evaluate(&self, batch: &datafusion::arrow::array::RecordBatch) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
         use datafusion::logical_expr::ColumnarValue;
         Ok(match self.of.evaluate(batch)? {
-            ColumnarValue::Array(a) => ColumnarValue::Array(pondra_base::nulls::pushed(&a)?),
-            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(ScalarValue::try_from_array(pondra_base::nulls::pushed(&s.to_array()?)?.as_ref(), 0)?),
+            ColumnarValue::Array(a) => ColumnarValue::Array(pondra_base::nested::nulls_pushed(&a)?),
+            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(ScalarValue::try_from_array(pondra_base::nested::nulls_pushed(&s.to_array()?)?.as_ref(), 0)?),
         })
     }
     fn children(&self) -> Vec<&Arc<dyn datafusion::physical_plan::PhysicalExpr>> { vec![&self.of] }
