@@ -4452,9 +4452,9 @@ mod tests {
         .await
     }
 
-    /// G1e: views of windows over RANGE frames (ascending, descending wholly FOLLOWING, over a timestamp; each with a count)
-    /// equal their queries after seeded random writes at and across their spans' edges, rows with no ORDER BY value among
-    /// them, and tiering; most runs go by their span.
+    /// G1e: views of windows over RANGE frames (ascending, descending wholly FOLLOWING, over a timestamp; each with a count;
+    /// several frames and a DECIMAL's avg; over a join) equal their queries after seeded random writes at and across their
+    /// spans' edges, rows with no ORDER BY value among them, to the table joined, and tiering; most runs go by their span.
     #[tokio::test]
     async fn a_frames_span_equals_a_whole_run() {
         fn next(x: &mut u64) -> u64 {
@@ -4505,7 +4505,11 @@ mod tests {
             let ks = ["a", "b", "c"];
             let seed: Vec<String> = (1..=40u64).map(|i| format!("({i}, '{}', {}, {}, {})", ks[(i % 3) as usize], i % 20, ts_of(i % 20), i % 7)).collect();
             run(format!("INSERT INTO ev VALUES {}", seed.join(", "))).await;
+            run("CREATE TABLE who (k VARCHAR, w BIGINT)".into()).await;
+            run("INSERT INTO who VALUES ('a', 1), ('b', 2), ('c', 3)".into()).await;
             let w = "OVER (PARTITION BY k ORDER BY t RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING)";
+            let w6 = "OVER (PARTITION BY k ORDER BY t RANGE BETWEEN 6 PRECEDING AND CURRENT ROW)";
+            let we = |frame: &str| format!("OVER (PARTITION BY e.k ORDER BY e.t RANGE BETWEEN {frame})");
             let wd = "OVER (PARTITION BY k ORDER BY t DESC RANGE BETWEEN 1 FOLLOWING AND 4 FOLLOWING)";
             let wt = "OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN INTERVAL '5 seconds' PRECEDING AND CURRENT ROW)";
             // (name, the columns compared, the query: each count moves with every row into or out of a frame)
@@ -4513,6 +4517,8 @@ mod tests {
                 ("sp", "id, k, t, x, s, n", format!("SELECT id, k, t, x, sum(x) {w} AS s, count(*) {w} AS n FROM ev")),
                 ("sd", "id, k, t, hi, n", format!("SELECT id, k, t, max(x) {wd} AS hi, count(*) {wd} AS n FROM ev")),
                 ("st", "id, k, ts, lo, n", format!("SELECT id, k, ts, min(x) {wt} AS lo, count(*) {wt} AS n FROM ev")),
+                ("sm", "id, k, t, s, m, n", format!("SELECT id, k, t, sum(x) {w} AS s, avg(CAST(x AS DECIMAL(10, 2))) {w6} AS m, count(*) {w6} AS n FROM ev")),
+                ("sj", "id, k, t, w, s, n", format!("SELECT e.id, e.k, e.t, o.w, sum(e.x) {} AS s, count(*) {} AS n FROM ev AS e JOIN who AS o ON e.k = o.k", we("3 PRECEDING AND 2 FOLLOWING"), we("1 PRECEDING AND CURRENT ROW"))),
             ];
             for (name, _, query) in &views {
                 run(format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
@@ -4543,7 +4549,7 @@ mod tests {
             let mut counter: u64 = 41; // (the next unused id)
             let mut tally = std::collections::BTreeMap::<String, usize>::new();
             for i in 0..120 {
-                let (op, t, id, k, val) = (next(&mut x) % 7, next(&mut x) % 24, 1 + next(&mut x) % (counter - 1), ks[next(&mut x) as usize % 3], next(&mut x) % 10);
+                let (op, t, id, k, val) = (next(&mut x) % 8, next(&mut x) % 24, 1 + next(&mut x) % (counter - 1), ks[next(&mut x) as usize % 3], next(&mut x) % 10);
                 let sql = match op {
                     0 => {
                         let n = 1 + next(&mut x) % 3;
@@ -4564,6 +4570,7 @@ mod tests {
                     3 => format!("UPDATE ev SET k = '{k}' WHERE id = {id}"),
                     4 => format!("DELETE FROM ev WHERE id = {id}"),
                     5 => format!("UPDATE ev SET t = t + 3, ts = ts + INTERVAL '3 seconds' WHERE id = {id}"),
+                    6 => format!("UPDATE who SET w = {val} WHERE k = '{k}'"),
                     _ => format!("DELETE FROM ev WHERE k = '{k}' AND t = {t}"),
                 };
                 run(sql.clone()).await;

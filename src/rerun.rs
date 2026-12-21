@@ -3150,45 +3150,54 @@ pub(crate) async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Resul
     Ok(touched_in(lake, v, &ctx, &plan, done, now, false).await?.0)
 }
 
-/// `touched`, and with `spanned` the span its window's frame reaches from the changed rows (`Frame`, G1e), from the same
+/// `touched`, and with `spanned` the span its windows' frames reach from the changed rows (`Frame`, G1e), from the same
 /// read: a GROUP BY of the keys with their values' least and greatest. None when the view has no such frame, a changed
-/// row has no ORDER BY value (a NULL's frame is its NULL peers), or a bound passes the type's range.
+/// row has no ORDER BY value (a NULL's frame is its NULL peers; and a row of a table joined to the one the value is read
+/// from changes every row of its key), or a bound passes the type's range.
 /// `ctx` and `plan`: the run's session (`run_session`) and the view's query planned there.
 async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalPlan, done: u64, now: u64, spanned: bool) -> Result<(Vec<RecordBatch>, Option<Span>)> {
+    use datafusion::logical_expr::ExprSchemable;
+    const AT: &str = "__at"; // (the frames' ORDER BY value)
     let joins = v.rerun.as_ref().map_or(&[][..], |r| &r.joins);
+    let f = spanned.then(|| Frame::of(plan)).flatten();
+    // (the changed rows' keys, `__k0`…, and with a frame their ORDER BY value; and the session that reads them)
     // (the join rule's case on the keys, `Rerun::joins`: each joined table's changed rows give the keys, no other table read; a GROUP BY or row view of a join reads the others, `after_writes`)
-    if !joins.is_empty() {
+    let (ctx, changed, n) = if !joins.is_empty() {
         // (windows over a join: each table's changed rows' columns equal to the keys, as the keys' types)
         let (by, input) = window(plan).and_then(partitioned).context("a view kept by key over a join is windows within keys")?;
         let tables = joined(input, &by).context("its windows' join is no longer on the columns they partition by: make it again")?;
-        let mut keys: Option<DataFrame> = None;
+        let mut all: Option<DataFrame> = None;
         for (t, cols) in tables {
             let name = scanned(&t).and_then(|t| named(t, joins)).context("its windows join a table the view doesn't follow")?;
             let k = cols.iter().zip(&by).enumerate().map(|(i, (c, k))| Ok(cast(ident(&c.name), input.schema().qualified_field_from_column(k)?.1.data_type().clone()).alias(format!("__k{i}"))));
-            let k = crate::jobs::changed(lake, &crate::jobs::Input::commits(name, done, now)).await?.select(k.collect::<Result<Vec<_>>>()?)?;
-            keys = Some(match keys {
+            // (the value a column of this table, or NULL where another's: see above)
+            let at = f.as_ref().map(|f| Ok(cast(f.read_from(&t).map_or(lit(ScalarValue::Null), |c| ident(&c.name)), f.order.get_type(input.schema())?).alias(AT)));
+            let k = crate::jobs::changed(lake, &crate::jobs::Input::commits(name, done, now)).await?.select(k.chain(at).collect::<Result<Vec<_>>>()?)?;
+            all = Some(match all {
                 Some(all) => all.union(k)?,
                 None => k,
             });
         }
-        return Ok((frame_rows(&lake.node, keys.context("no table")?.distinct()?).await?, None));
-    }
-    // (the lowest key node's keys over the changed rows, through the nodes under it alone: a filter there,
-    // the view's WHERE under a GROUP BY, cuts the keys as it cuts the view's rows)
-    let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
-    let rows = crate::jobs::changed(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?.into_unoptimized_plan();
-    let low = cut_read(&k.low, &table_ref(&v.source), &|read: &LogicalPlan| in_place_of(read, &rows))?;
-    let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
-    let Some(f) = spanned.then(|| Frame::of(plan)).flatten() else {
-        let p = LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?;
-        return Ok((collected(&lake.node, ctx, p).await?, None));
+        let (state, rows) = all.context("no table")?.into_parts();
+        (SessionContext::new_with_state(state), rows, by.len())
+    } else {
+        // (the lowest key node's keys over the changed rows, through the nodes under it alone: a filter there,
+        // the view's WHERE under a GROUP BY, cuts the keys as it cuts the view's rows)
+        let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
+        let rows = crate::jobs::changed(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?.into_unoptimized_plan();
+        let low = cut_read(&k.low, &table_ref(&v.source), &|read: &LogicalPlan| in_place_of(read, &rows))?;
+        let keys = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}")));
+        let rows = LogicalPlanBuilder::from(low).project(keys.chain(f.as_ref().map(|f| f.order.clone().alias(AT))))?.build()?;
+        (ctx.clone(), rows, k.low_by.len())
+    };
+    let Some(f) = f else {
+        return Ok((collected(&lake.node, &ctx, LogicalPlanBuilder::from(changed).distinct()?.build()?).await?, None));
     };
     use datafusion::arrow::array::AsArray;
     use datafusion::functions_aggregate::expr_fn::{bool_or, max, min};
-    let n = keys.len();
-    let values = [min(f.order.clone()).alias("__lo"), max(f.order.clone()).alias("__hi"), bool_or(f.order.clone().is_null()).alias("__none")];
-    let p = LogicalPlanBuilder::from(low).aggregate(keys, values)?.build()?;
-    let got = collected(&lake.node, ctx, p).await?;
+    let values = [min(ident(AT)).alias("__lo"), max(ident(AT)).alias("__hi"), bool_or(ident(AT).is_null()).alias("__none")];
+    let p = LogicalPlanBuilder::from(changed).aggregate((0..n).map(|i| ident(format!("__k{i}"))), values)?.build()?;
+    let got = collected(&lake.node, &ctx, p).await?;
     let touched = got.iter().map(|b| b.project(&(0..n).collect::<Vec<_>>())).collect::<Result<Vec<_>, _>>()?;
     let column = |i: usize| got.iter().map(|b| b.column(i).clone()).collect::<Vec<ArrayRef>>();
     let none = got.iter().any(|b| b.column(n + 2).as_boolean().true_count() > 0);
@@ -3316,47 +3325,61 @@ impl Reach {
     }
 }
 
-/// A frame whose span alone a run reads (G1e): the view's one key node is a window (no GROUP BY, no window over it) whose
-/// functions are count, min, max or a sum of no float (the same whatever rows a sliding frame passed), all over one RANGE
-/// frame of offsets or CURRENT ROW, ordered by one table column the view selects: an integer, a date or a timestamp.
+/// The frames whose span alone a run reads (G1e): the view's one key node is a window (no GROUP BY, no window over it),
+/// over a table or over tables joined on its keys (`joined`), whose functions are count, min, max, or a sum or an avg that
+/// comes out the same whatever rows a sliding frame passed (a sum of no float, an avg of a DECIMAL), each over a RANGE frame
+/// of offsets or CURRENT ROW (the last day, week and month beside each other), all ordered by one table column the view
+/// selects: an integer, a date or a timestamp.
 struct Frame {
-    /// The ORDER BY column over the window's input, over the table's scan, and the view's column that selects it.
+    /// The ORDER BY column over the window's input, over its table's scan, and the view's column that selects it.
     order: Expr,
     at: Expr,
     name: String,
-    /// The frame of a row of value v, widened to hold v (a change adds or takes out its row): `low` from v to `high` from v.
-    low: Reach,
-    high: Reach,
+    /// Each function's frame of a row of value v, widened to hold v (a change adds or takes out its row): from how far
+    /// below v to how far above it.
+    reaches: Vec<(Reach, Reach)>,
 }
 
 impl Frame {
-    /// `plan`'s frame, when a run may read only its span; else None (its keys' rows read whole, as before).
+    /// `plan`'s frames, when a run may read only their span; else None (its keys' rows read whole, as before).
     fn of(plan: &LogicalPlan) -> Option<Frame> {
-        use datafusion::logical_expr::{ExprSchemable, SortExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition};
+        use datafusion::logical_expr::{ExprSchemable, SortExpr, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition};
         let top = peeled(plan);
         let mut nodes = vec![];
-        stacked(top, &mut nodes).ok()?;
-        let [LogicalPlan::Window(w)] = nodes.as_slice() else { return None };
+        let w = match joined_windows(top) {
+            Some(_) => window(top)?,
+            None => {
+                stacked(top, &mut nodes).ok()?;
+                let &[w] = nodes.as_slice() else { return None };
+                w
+            }
+        };
+        let LogicalPlan::Window(w) = w else { return None };
+        if matches!(&*w.input, LogicalPlan::Window(_)) {
+            return None; // (over a join, windows of two orders)
+        }
         let schema: &DFSchema = w.input.schema();
-        let mut one: Option<(SortExpr, WindowFrame)> = None;
+        let mut one: Option<SortExpr> = None;
+        let mut frames = vec![];
         for e in &w.window_expr {
             let Expr::WindowFunction(f) = e.clone().unalias_nested().data else { return None };
-            // (rank, lag, lead, nth_value count rows, not values; avg and the rest may round by the rows before)
+            // (rank, lag, lead, nth_value count rows, not values; a float's sum and the rest may round by the rows before)
             let WindowFunctionDefinition::AggregateUDF(a) = &f.fun else { return None };
-            let float = f.params.args.iter().any(|x| x.get_type(schema).map_or(true, |t| t.is_floating()));
-            if !["count", "min", "max", "sum"].contains(&a.name()) || (a.name() == "sum" && float) || f.params.order_by.len() != 1 {
-                return None;
+            let args: Vec<DataType> = f.params.args.iter().map(|x| x.get_type(schema)).collect::<Result<_, _>>().ok()?;
+            let same = match a.name() {
+                "count" | "min" | "max" => true,
+                "sum" => !args.iter().any(DataType::is_floating),
+                "avg" => args.iter().all(DataType::is_decimal),
+                _ => false,
+            };
+            let [order] = &f.params.order_by[..] else { return None };
+            if !same || one.as_ref().is_some_and(|o| o != order) || f.params.window_frame.units != WindowFrameUnits::Range {
+                return None; // (ROWS and GROUPS count rows: a row added or taken out moves every frame after it)
             }
-            let frame = (f.params.order_by[0].clone(), f.params.window_frame.clone());
-            if one.as_ref().is_some_and(|o| *o != frame) {
-                return None; // (frames or orders that differ)
-            }
-            one = Some(frame);
+            one = Some(order.clone());
+            frames.push(f.params.window_frame.clone());
         }
-        let (sort, frame) = one?;
-        if frame.units != WindowFrameUnits::Range {
-            return None; // (ROWS and GROUPS count rows: a row added or taken out moves every frame after it)
-        }
+        let sort = one?;
         let Expr::Column(c) = &sort.expr else { return None };
         let at = to_base(&w.input, &sort.expr).filter(|e| matches!(e, Expr::Column(_)))?;
         let i = schema.index_of_column(c).ok()?;
@@ -3371,21 +3394,26 @@ impl Frame {
             })
         };
         // (descending, PRECEDING is above a row's value and the frame ends below it)
-        let (low, high) = match sort.asc {
-            true => (reach(&frame.start_bound)?, reach(&frame.end_bound)?),
-            false => (reach(&frame.end_bound)?.back(), reach(&frame.start_bound)?.back()),
-        };
-        let low = match low { Reach::Up(_) => Reach::Still, r => r };
-        let high = match high { Reach::Down(_) => Reach::Still, r => r };
-        Some(Frame { order: sort.expr.clone(), at, name, low, high })
+        let reaches = frames.iter().map(|frame| {
+            let (low, high) = match sort.asc {
+                true => (reach(&frame.start_bound)?, reach(&frame.end_bound)?),
+                false => (reach(&frame.end_bound)?.back(), reach(&frame.start_bound)?.back()),
+            };
+            let low = match low { Reach::Up(_) => Reach::Still, r => r };
+            Some((low, match high { Reach::Down(_) => Reach::Still, r => r }))
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Frame { order: sort.expr.clone(), at, name, reaches })
     }
+
+    /// The column of `table`, one the windows' rows are joined from, that the frames are ordered by: None where another's.
+    fn read_from(&self, table: &LogicalPlan) -> Option<&Column> { self.at.try_as_col().filter(|c| table.schema().has_column(c)) }
 
     /// The span of a run whose changed rows' values go from `lo` to `hi`: a row of value o moves when low from o ≤ c ≤
     /// high from o for a changed c, so `out` is lo back by high to hi back by low; their frames `read` from out's first by
-    /// low to its last by high. None past the type's range.
+    /// low to its last by high. The widest of each frame's (`widest`). None past the type's range.
     fn span(&self, lo: &ScalarValue, hi: &ScalarValue) -> Option<Span> {
-        let out = (self.high.back().moved(lo)?, self.low.back().moved(hi)?);
-        let read = (self.low.moved(&out.0)?, self.high.moved(&out.1)?);
+        let out = widest(self.reaches.iter().map(|(low, high)| Some((high.back().moved(lo)?, low.back().moved(hi)?))))?;
+        let read = widest(self.reaches.iter().map(|(low, high)| Some((low.moved(&out.0)?, high.moved(&out.1)?))))?;
         Some(Span { at: self.at.clone(), name: self.name.clone(), out, read })
     }
 }
@@ -3433,7 +3461,7 @@ fn offset(v: &ScalarValue, ty: &DataType) -> Option<ScalarValue> {
 /// their changed rows' least value to their greatest. The view's rows outside stay: neither read nor compared.
 #[derive(Clone, Debug)]
 pub(crate) struct Span {
-    /// The ORDER BY column over the table's scan, and the view's column that selects it.
+    /// The ORDER BY column over its table's scan, and the view's column that selects it.
     at: Expr,
     name: String,
     /// The values of the rows a change may move: worked out and compared.
@@ -3567,7 +3595,7 @@ async fn frame_rows(node: &crate::node_state::NodeState, df: DataFrame) -> Resul
 pub(crate) struct Touched {
     plan: LogicalPlan,
     ranges: Vec<Option<(ScalarValue, ScalarValue)>>,
-    /// With a window's frame, the span of its keys' rows a run reads and works out (`Span`, G1e).
+    /// With its windows' frames, the span of its keys' rows a run reads and works out (`Span`, G1e).
     span: Option<Span>,
     /// A GROUP BY over joins: each table it joins' rows as its run's pick read them (`Work::Keys`), else read in `work_plan`.
     rows: Option<Vec<u64>>,
@@ -3669,8 +3697,14 @@ pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&
 /// keys' groups too.
 fn restrict(plan: &LogicalPlan, touched: &Touched, cuts: Option<&Cuts>) -> Result<LogicalPlan> {
     let plan = peeled(plan); // (rows are a set: the order is left out)
+    // (G1e: the keys' rows within the span read, a filter the scan prunes files by, and of the rows worked out only those
+    // within the span out, whose frames they hold whole)
+    let within_span = |cut: LogicalPlan| match &touched.span {
+        Some(s) => cut_to(&cut, &ident(&s.name), &s.out),
+        None => Ok(cut),
+    };
     if joined_windows(plan).is_some() {
-        return restrict_joined(plan, touched);
+        return within_span(restrict_joined(plan, touched)?);
     }
     let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
     if let Some(c) = cuts {
@@ -3678,11 +3712,16 @@ fn restrict(plan: &LogicalPlan, touched: &Touched, cuts: Option<&Cuts>) -> Resul
         return at_join(plan, &|join: &LogicalPlan| semi(&cut_leaves(join, &c.join, c, touched)?.0, &k.by, touched));
     }
     ensure!(join_under(&k.low).is_none(), "a GROUP BY over joins is cut only where its shape's cuts say");
-    let Some(s) = &touched.span else { return cut_scan(plan, &|scan: &LogicalPlan| semi(scan, &k.by, touched)) };
-    // (G1e: the keys' rows within the span read, a filter the scan prunes files by, and of the rows worked out only those
-    // within the span out, whose frames they hold whole)
-    let cut = cut_scan(plan, &|scan: &LogicalPlan| semi(&cut_to(scan, &s.at, &s.read)?, &k.by, touched))?;
-    cut_to(&cut, &ident(&s.name), &s.out)
+    within_span(cut_scan(plan, &|scan: &LogicalPlan| semi(&spanning(scan, touched)?, &k.by, touched))?)
+}
+
+/// `table` read where the run's span reads it (G1e): whole with no span, and where the span's column is another table's
+/// that it is joined to.
+fn spanning(table: &LogicalPlan, touched: &Touched) -> Result<LogicalPlan> {
+    match &touched.span {
+        Some(s) if s.at.try_as_col().is_some_and(|c| table.schema().has_column(c)) => cut_to(table, &s.at, &s.read),
+        _ => Ok(table.clone()),
+    }
 }
 
 /// `plan` with its first join under its single-input nodes replaced by `f` of it.
@@ -3747,7 +3786,7 @@ fn rows_under(c: &Cuts, p: &LogicalPlan) -> Option<u64> {
 }
 
 /// `restrict` for windows over tables joined on their keys: each table under the join cut to the
-/// touched keys (`within`).
+/// touched keys (`within`), and the one their frames are ordered by to the span (`spanning`).
 fn restrict_joined(plan: &LogicalPlan, touched: &Touched) -> Result<LogicalPlan> {
     Ok(match plan {
         LogicalPlan::Window(_) => {
@@ -3774,7 +3813,7 @@ fn within(plan: &LogicalPlan, by: &[Expr], touched: &Touched) -> Result<LogicalP
 /// `plan` with each of `tables` cut to its rows of the touched keys.
 fn cut(plan: &LogicalPlan, tables: &[(LogicalPlan, Vec<Column>)], touched: &Touched) -> Result<LogicalPlan> {
     if let Some((_, by)) = tables.iter().find(|(t, _)| t == plan) {
-        return semi(plan, &by.iter().cloned().map(Expr::Column).collect::<Vec<_>>(), touched);
+        return semi(&spanning(plan, touched)?, &by.iter().cloned().map(Expr::Column).collect::<Vec<_>>(), touched);
     }
     let inputs = plan.inputs().into_iter().map(|i| cut(i, tables, touched)).collect::<Result<Vec<_>>>()?;
     Ok(plan.with_new_exprs(plan.expressions(), inputs)?)
@@ -5160,6 +5199,9 @@ mod tests {
         let s = f.span(&int(10), &int(20)).unwrap();
         assert_eq!((s.out, s.read), ((int(10), int(24)), (int(6), int(24))), "descending: 4 to 1 below, widened to the row");
         assert!(f.span(&int(i64::MIN + 2), &int(0)).is_none(), "past BIGINT's range");
+        let two = "sum(price) OVER (PARTITION BY symbol ORDER BY day RANGE BETWEEN 7 PRECEDING AND CURRENT ROW) AS a, avg(CAST(price AS DECIMAL(10, 2))) OVER (PARTITION BY symbol ORDER BY day RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) AS b";
+        let s = frame(&t(two)).await.expect("a frame").span(&int(10), &int(20)).unwrap();
+        assert_eq!((s.out, s.read), ((int(8), int(27)), (int(1), int(29))), "two frames: the widest of each");
         let us = |minutes: i64| ScalarValue::TimestampMicrosecond(Some(minutes * 60_000_000), None);
         let s = frame(&over("ts", "INTERVAL '1 hour'")).await.expect("a frame").span(&us(120), &us(121)).unwrap();
         assert_eq!((s.out, s.read), ((us(120), us(181)), (us(60), us(181))), "an hour back");
@@ -5181,10 +5223,11 @@ mod tests {
             ("GROUPS", win("sum(price)", "day", "GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW")),
             ("a running total", win("sum(price)", "day", "")),
             ("UNBOUNDED FOLLOWING", win("sum(price)", "day", "RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING")),
-            ("two frames", t(&format!("sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS a, sum(price) OVER (PARTITION BY symbol ORDER BY day RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS b"))),
+            ("two orders", t(&format!("sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS a, sum(price) OVER (PARTITION BY symbol ORDER BY day DESC {r3}) AS b"))),
+            ("a frame and a running total", t(&format!("sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS a, sum(price) OVER (PARTITION BY symbol ORDER BY day) AS b"))),
             ("a rank", win("rank()", "day", "")),
             ("lag", win("lag(price)", "day", "")),
-            ("avg", win("avg(price)", "day", r3)),
+            ("an integer's avg", win("avg(price)", "day", r3)),
             ("an order worked out", win("sum(price)", "day + 1", r3)),
             ("its order not selected", format!("SELECT symbol, sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS s FROM ticker")),
             ("over a GROUP BY", "SELECT symbol, d, sum(n) OVER (PARTITION BY symbol ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM (SELECT symbol, day AS d, count(*) AS n FROM ticker GROUP BY symbol, day) AS g".into()),

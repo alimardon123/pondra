@@ -30,12 +30,14 @@ lines, `rerun::scans_read`) and the files it read, skipped and the objects it fe
 against DuckDB's. `--rounds N` runs it N times, each on a fresh node; the summary gives each view's median seconds over
 the batches after the first (whose run is a first run, whole), their ratio, and whether every batch's by-key run read
 at most the rows of the whole one. `--view` picks the query (`VIEWS`): q5 (TPC-H Q5, six tables), keys (lineitem and
-orders by order key, with a median), dims (orders by a keyed customer's segment, customers changed in every batch), or
-order (lineitem, orders and a keyed customer with a long past, after a CHECKPOINT). `--keys K` cuts each batch after
-the first to K order keys' orders and lines (a small commit; with `kept`, its time from commit to answer).
+orders by order key, with a median), dims (orders by a keyed customer's segment, customers changed in every batch),
+order (lineitem, orders and a keyed customer with a long past, after a CHECKPOINT), or fraud (a payment's card's
+spending over the last 1, 7 and 30 days, joined to the card). `--keys K` cuts each batch after the first to K order
+keys' orders and lines (a small commit; with `kept`, its time from commit to answer): `--keys 1` is a few rows, and
+`--keys 250` a trickle of about 1,000 lines.
 
   ivm_batches.py [--sf 10] [--batches 10] [--engines pondra,feldera,duckdb] [--modes kept,rerun,load,tick] [--data DIR]
-                 [--first K] [--view q5|keys|dims|order] [--rounds N] [--keys K] [--history N]
+                 [--first K] [--view q5|keys|dims|order|fraud] [--rounds N] [--keys K] [--history N]
                  [--feldera-api URL] [--feldera-workers N]    (PONDRA_BIN: the Pondra binary)
 
 Written by a Haiku worker, reviewed by the thread
@@ -69,6 +71,13 @@ VIEWS = {
     "order": (["customer", "orders", "lineitem"], "SELECT c_custkey, o_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, count(*) AS lines "
               "FROM lineitem, orders, customer WHERE l_orderkey = o_orderkey AND o_custkey = c_custkey GROUP BY c_custkey, o_orderkey", ("customer",),
               "SELECT count(*), sum(lines), sum(revenue), sum(CAST(o_orderkey AS DOUBLE) * lines), sum(CAST(c_custkey AS DOUBLE) * revenue) FROM {src}"),
+    # Features a fraud model reads: each payment with its card's spending over the last 1, 7 and 30 days. The cards are
+    # TPC-H's suppliers (600 payments each over seven years), so a run that read a touched card's whole past would show it.
+    "fraud": (["supplier", "lineitem"], "SELECT l_orderkey, l_linenumber, l_suppkey, s_nationkey, l_shipdate, l_extendedprice, "
+              + ", ".join(f"{f} OVER (PARTITION BY l_suppkey ORDER BY l_shipdate RANGE BETWEEN INTERVAL '{d} days' PRECEDING AND CURRENT ROW) AS {n}_{d}d"
+                          for d in (1, 7, 30) for f, n in (("sum(l_extendedprice)", "spent"), ("count(*)", "payments"), ("avg(l_extendedprice)", "mean")))
+              + " FROM lineitem JOIN supplier ON l_suppkey = s_suppkey", (),
+              "SELECT count(*), sum(spent_1d), sum(payments_7d), sum(mean_30d), sum(CAST(l_orderkey AS DOUBLE) * payments_30d), sum(CAST(l_suppkey AS DOUBLE) * spent_7d) FROM {src}"),
 }
 NAME, KEYED = "q5", ()  # (the view: --view)
 TEXT = VIEW = Q5
@@ -357,7 +366,7 @@ def refresh(node, name, want):
     last = f"SELECT id, why, peak_memory, CAST(ended AS BIGINT) - CAST(started AS BIGINT) AS us FROM pondra.runs WHERE routine = '{name}' ORDER BY started DESC LIMIT 1"
     before = (harness.sql(PORT, last) or [{}])[0].get("id")
     at, c0, t0 = os.path.getsize(node.log), counters(PORT), time.time()
-    harness.sql(PORT, f"REFRESH MATERIALIZED VIEW {name}")
+    harness.call(PORT, "POST", "/sql", f"REFRESH MATERIALIZED VIEW {name}".encode(), timeout=600)  # (a whole run over millions of rows)
     wall, c1 = time.time() - t0, counters(PORT)
     rows, own, work = traced(node.log, at, name)
     deadline, run = time.time() + 10, {}
