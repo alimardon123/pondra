@@ -5253,7 +5253,7 @@ mod tests {
         let clause = "t MATCH_RECOGNIZE(PARTITION BY k ORDER BY ts MEASURES FIRST(a.x) AS f, LAST(b.x) AS l PATTERN (a b+) DEFINE b AS b.x > PREV(b.x))";
         let mut stmts = crate::parsed::read(&format!("SELECT last(m.f), first(m.l) FROM {clause} AS m")).unwrap();
         assert!(crate::walk::visit_mut(&mut stmts[0], &mut f).is_continue());
-        assert_eq!(crate::text::print(&stmts[0]), format!("SELECT last_value(m.f), first_value(m.l) FROM {clause} AS m"));
+        assert_eq!(crate::text::print(&stmts[0]), format!("SELECT last_value(m.f) AS \"last(m.f)\", first_value(m.l) AS \"first(m.l)\" FROM {clause} AS m"));
     }
 
     /// A literal holding `''` keeps its value through a TABLESAMPLE, a USING SAMPLE over one relation, a dynamic PIVOT's
