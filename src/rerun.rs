@@ -3171,7 +3171,7 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
             let name = scanned(&t).and_then(|t| named(t, joins)).context("its windows join a table the view doesn't follow")?;
             let k = cols.iter().zip(&by).enumerate().map(|(i, (c, k))| Ok(cast(ident(&c.name), input.schema().qualified_field_from_column(k)?.1.data_type().clone()).alias(format!("__k{i}"))));
             // (the value a column of this table, or NULL where another's: see above)
-            let at = f.as_ref().map(|f| Ok(cast(f.read_from(&t).map_or(lit(ScalarValue::Null), |c| ident(&c.name)), f.order.get_type(input.schema())?).alias(AT)));
+            let at = f.as_ref().map(|f| Ok(cast(column_of(&f.at, &t).map_or(lit(ScalarValue::Null), |c| ident(&c.name)), f.order.get_type(input.schema())?).alias(AT)));
             let k = crate::jobs::changed(lake, &crate::jobs::Input::commits(name, done, now)).await?.select(k.chain(at).collect::<Result<Vec<_>>>()?)?;
             all = Some(match all {
                 Some(all) => all.union(k)?,
@@ -3381,7 +3381,8 @@ impl Frame {
         }
         let sort = one?;
         let Expr::Column(c) = &sort.expr else { return None };
-        let at = to_base(&w.input, &sort.expr).filter(|e| matches!(e, Expr::Column(_)))?;
+        // (a system column isn't one: a row taken out comes with the commit that took it out as its `_version`, not its own)
+        let at = to_base(&w.input, &sort.expr).filter(|e| e.try_as_col().is_some_and(|c| !crate::text::NAMES.contains(&c.name.as_str())))?;
         let i = schema.index_of_column(c).ok()?;
         let name = (0..top.schema().fields().len()).find(|&j| traced(top, j) == Some(i)).map(|j| top.schema().field(j).name().clone())?;
         let ty = schema.field(i).data_type();
@@ -3404,9 +3405,6 @@ impl Frame {
         }).collect::<Option<Vec<_>>>()?;
         Some(Frame { order: sort.expr.clone(), at, name, reaches })
     }
-
-    /// The column of `table`, one the windows' rows are joined from, that the frames are ordered by: None where another's.
-    fn read_from(&self, table: &LogicalPlan) -> Option<&Column> { self.at.try_as_col().filter(|c| table.schema().has_column(c)) }
 
     /// The span of a run whose changed rows' values go from `lo` to `hi`: a row of value o moves when low from o ≤ c ≤
     /// high from o for a changed c, so `out` is lo back by high to hi back by low; their frames `read` from out's first by
@@ -3719,10 +3717,13 @@ fn restrict(plan: &LogicalPlan, touched: &Touched, cuts: Option<&Cuts>) -> Resul
 /// that it is joined to.
 fn spanning(table: &LogicalPlan, touched: &Touched) -> Result<LogicalPlan> {
     match &touched.span {
-        Some(s) if s.at.try_as_col().is_some_and(|c| table.schema().has_column(c)) => cut_to(table, &s.at, &s.read),
+        Some(s) if column_of(&s.at, table).is_some() => cut_to(table, &s.at, &s.read),
         _ => Ok(table.clone()),
     }
 }
+
+/// The column `at` is, where it is `table`'s, one of those a window's rows are joined from (`Frame::at`, `Span::at`).
+fn column_of<'a>(at: &'a Expr, table: &LogicalPlan) -> Option<&'a Column> { at.try_as_col().filter(|c| table.schema().has_column(c)) }
 
 /// `plan` with its first join under its single-input nodes replaced by `f` of it.
 fn at_join(plan: &LogicalPlan, f: &dyn Fn(&LogicalPlan) -> Result<LogicalPlan>) -> Result<LogicalPlan> {
@@ -4523,7 +4524,7 @@ mod tests {
         let ctx = SessionContext::new();
         let ticker = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8, true), Field::new("day", DataType::Int64, true), Field::new("price", DataType::Int64, true)]));
         let other = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8, true)]));
-        let events = Arc::new(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true)]));
+        let events = Arc::new(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true), Field::new(VERSION, DataType::Int64, true)]));
         let trips = Arc::new(Schema::new(vec![
             Field::new("rider", DataType::Utf8, true),
             Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
@@ -5223,6 +5224,7 @@ mod tests {
             ("GROUPS", win("sum(price)", "day", "GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW")),
             ("a running total", win("sum(price)", "day", "")),
             ("UNBOUNDED FOLLOWING", win("sum(price)", "day", "RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING")),
+            ("a system column", "SELECT ts, _version AS v, count(*) OVER (PARTITION BY ts ORDER BY _version RANGE BETWEEN 3 PRECEDING AND CURRENT ROW) AS n FROM events".into()),
             ("two orders", t(&format!("sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS a, sum(price) OVER (PARTITION BY symbol ORDER BY day DESC {r3}) AS b"))),
             ("a frame and a running total", t(&format!("sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS a, sum(price) OVER (PARTITION BY symbol ORDER BY day) AS b"))),
             ("a rank", win("rank()", "day", "")),

@@ -4570,10 +4570,14 @@ mod tests {
                     3 => format!("UPDATE ev SET k = '{k}' WHERE id = {id}"),
                     4 => format!("DELETE FROM ev WHERE id = {id}"),
                     5 => format!("UPDATE ev SET t = t + 3, ts = ts + INTERVAL '3 seconds' WHERE id = {id}"),
-                    6 => format!("UPDATE who SET w = {val} WHERE k = '{k}'"),
+                    // (the table joined changed, and in the same run `ev`; a MERGE)
+                    6 if i % 2 == 0 => format!("UPDATE who SET w = {val} WHERE k = '{k}'; UPDATE ev SET x = {val} WHERE id = {id}"),
+                    6 => format!("MERGE INTO ev USING (SELECT {id} AS id, {t} AS t, {val} AS x) AS n ON ev.id = n.id WHEN MATCHED THEN UPDATE SET t = n.t, x = n.x"),
                     _ => format!("DELETE FROM ev WHERE k = '{k}' AND t = {t}"),
                 };
-                run(sql.clone()).await;
+                for one in sql.split("; ") {
+                    run(one.into()).await;
+                }
                 for (name, _, _) in &views {
                     *tally.entry(format!("{name} {}", way(&lake, name).await)).or_default() += 1;
                 }
