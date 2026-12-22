@@ -15938,6 +15938,31 @@ mod tests {
         .await
     }
 
+    /// A script's statements are read in the language its session has as each runs: a SET LOCAL's until its transaction or the
+    /// script ends, and past a COMMIT or a ROLLBACK the one it puts back, though another request began the transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_script_is_read_in_the_language_its_session_has() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (node, session) = (crate::auth::Principal::node(), crate::temp::named(&app.lake, Some("a".into())));
+            let ask = |sql: &'static str| crate::temp::SESSION.scope(session.clone(), run_sql(&app, &node, sql));
+            // (7 / 2 is 3 in Pondra's SQL, 3.5 in Spark SQL)
+            for (sql, said, then) in [
+                ("SET LOCAL language = 'spark'; SELECT 7 / 2 AS h", "3.5", "pondra"),
+                ("BEGIN; SET LOCAL language = 'spark'; COMMIT; SELECT 7 / 2 AS h", "3", "pondra"),
+                ("BEGIN; SET language = 'spark'; ROLLBACK; SELECT 7 / 2 AS h", "3", "pondra"),
+                ("BEGIN; SET LOCAL language = 'spark'; SELECT 7 / 2 AS h", "3.5", "spark"),
+                ("COMMIT; SELECT 7 / 2 AS h", "3", "pondra"),
+            ] {
+                assert_eq!(ask(sql).await.unwrap(), said, "{sql}");
+                assert_eq!(ask("SHOW language").await.unwrap(), then, "after {sql}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A session answering its client (`txn::talking`) isn't idle in its transaction, however long it answers: the idle time
     /// starts when its last message ends, and a session that waits for its client ends as it did (25P03).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

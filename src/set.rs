@@ -1111,29 +1111,38 @@ pub fn node_language() -> &'static str {
 
 /// What a statement does to the session's language, as `statement` does it: `Some(Some(name))` when it sets one (by
 /// `language`, or by DataFusion's dialect where that names one), `Some(None)` when it lets the session's own go (RESET
-/// language or ALL, DISCARD ALL, a dialect that names none), `None` when it doesn't touch it. A request's statements
-/// after it are read in the language it leaves (`statement::in_language`), as each would be sent on its own.
-pub(crate) fn language_change(one: &str) -> Option<Option<String>> {
+/// language or ALL, DISCARD ALL, a dialect that names none), `None` when it doesn't touch it; and whether it is a SET
+/// LOCAL's, over with its transaction. A request's statements after it are read in the language it leaves
+/// (`statement::Reading`), as each would be sent on its own.
+pub(crate) fn language_change(one: &str) -> Option<(Option<String>, bool)> {
     let head = crate::text::head(one);
     if !["set", "reset", "discard"].iter().any(|h| head.eq_ignore_ascii_case(h)) {
         return None;
     }
     let mut parsed = Parser::parse_sql(&GenericDialect {}, one).ok()?;
-    let assigned = |n: &str, value: String| match name(n).as_str() {
-        "language" => Some(Some(value)),
-        DIALECT => Some(crate::languages::get().named(&value).map(|l| l.name.to_string())),
-        _ => None,
+    let assigned = |n: &str, value: String, scope: &Option<ast::ContextModifier>| {
+        let to = match name(n).as_str() {
+            "language" => (!is_default(&value)).then_some(value),
+            DIALECT => crate::languages::get().named(&value).map(|l| l.name.to_string()),
+            _ => return None,
+        };
+        Some((to, is_local(scope)))
     };
     match (parsed.len(), parsed.pop()?) {
-        (1, Statement::Set(Set::SingleAssignment { variable, values, .. })) => assigned(&variable.to_string(), values.iter().map(text).collect::<Result<Vec<_>>>().ok()?.join(", ")),
-        (1, Statement::Set(Set::MultipleAssignments { assignments })) => assignments.iter().filter_map(|a| assigned(&a.name.to_string(), text(&a.value).ok()?)).last(),
+        (1, Statement::Set(Set::SingleAssignment { scope, variable, values, .. })) => assigned(&variable.to_string(), values.iter().map(text).collect::<Result<Vec<_>>>().ok()?.join(", "), &scope),
+        (1, Statement::Set(Set::MultipleAssignments { assignments })) => assignments.iter().filter_map(|a| assigned(&a.name.to_string(), text(&a.value).ok()?, &a.scope)).last(),
         (1, Statement::Reset(r)) => match r.reset {
-            Reset::ALL => Some(None),
-            Reset::ConfigurationParameter(n) => matches!(name(&n.to_string()).as_str(), "language" | DIALECT).then_some(None),
+            Reset::ALL => Some((None, false)),
+            Reset::ConfigurationParameter(n) => matches!(name(&n.to_string()).as_str(), "language" | DIALECT).then_some((None, false)),
         },
-        (1, Statement::Discard { object_type: ast::DiscardObject::ALL }) => Some(None),
+        (1, Statement::Discard { object_type: ast::DiscardObject::ALL }) => Some((None, false)),
         _ => None,
     }
+}
+
+/// The language a ROLLBACK and a COMMIT of the session's open transaction would leave it, where it SET anything (`txn::leaves`).
+pub(crate) fn language_ends() -> Option<(&'static str, &'static str)> {
+    crate::txn::leaves(|x| x.get("language").and_then(|l| crate::languages::get().named(l)).map_or_else(node_language, |l| l.name))
 }
 
 /// The language the session itself set (`SET language`, or the dialect's setting that names one), not the node's.

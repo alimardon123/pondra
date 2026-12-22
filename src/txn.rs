@@ -2113,6 +2113,13 @@ fn owing<R>(at: &crate::temp::Sessions, s: &str, f: impl FnOnce(&mut Owed) -> R)
     }
 }
 
+/// What `f` finds in the current session's settings as a ROLLBACK and as a COMMIT of its open transaction would leave them
+/// (`Sets`). None: neither would change any.
+pub fn leaves<T>(f: impl Fn(&Settings) -> T) -> Option<(T, T)> {
+    let here = crate::temp::here()?;
+    owing(&here.at, &here.name, |o| o.sets.as_ref().map(|s| (f(&s.began), f(&s.kept)))).flatten()
+}
+
 /// Keeps a change `f` of session `s`'s settings with its open transaction, or its implicit block (`Sets`), if it is in one
 /// (false: in neither): `local`, one its end undoes whatever it is (SET LOCAL's); else one its COMMIT keeps.
 pub fn sets(at: &crate::temp::Sessions, s: &str, local: bool, f: &dyn Fn(&mut Settings)) -> bool {

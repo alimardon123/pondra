@@ -786,7 +786,8 @@ one script's (statements sent together over HTTP).
   Another language is refused (`22023`), naming those there are. The node's default is
   [`PONDRA_LANGUAGE`](/pondra/reference/environment/).
   - A request's statements are read in turn, each in the language its session has when it comes to it: after a
-    `SET language` in the same request, the statements that follow are read in that language.
+    `SET language` in the same request, the statements that follow are read in that language, until a `ROLLBACK` undoes it
+    or, for a `SET LOCAL`, its transaction or the request ends. One set inside a `CALL`, a `DO` or a block counts from the next request.
   - Pondra's own statements read as written in any language: `SET`, `SHOW`, `RESET`, `PREPARE`, `DISCARD`, transactions, cursors,
     `CHECKPOINT`, and the statements of their own words (`COPY`, `ATTACH`, `CREATE SEQUENCE`, `CREATE USER`, …).
   - A text Spark's grammar refuses is refused in its words (`42601`), DuckDB's forms (`FROM t SELECT …`) among them.
