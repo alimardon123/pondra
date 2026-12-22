@@ -521,7 +521,7 @@ impl Backend {
             }
             let land = async {
                 let app = self.app.clone();
-                let land = crate::landing::carried(crate::temp::SESSION.scope(self.named(), Box::pin(async move { crate::txn::land(&app).await })));
+                let land = crate::temp::SESSION.scope(self.named(), Box::pin(async move { crate::txn::land(&app).await }));
                 let landed = crate::panics::work(&self.app.lake.node, true, land).await;
                 landed.unwrap_or_else(|panicked| Err(anyhow::anyhow!(panicked))).map(|_| ()).map_err(self.err())
             };

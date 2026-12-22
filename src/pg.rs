@@ -1121,7 +1121,7 @@ impl Backend {
         self.signed().await?; // (`caught` reads who it is: `who`)
         // (boxed where it is made: a statement's future is big, and the scopes around it would each move it; `query::told`
         // takes it boxed)
-        let statement = Box::pin(crate::landing::carried(crate::temp::SESSION.scope(me.named(), Box::pin(async move { me.caught(&u, &q, &values, &f).await }))));
+        let statement = Box::pin(crate::temp::SESSION.scope(me.named(), Box::pin(async move { me.caught(&u, &q, &values, &f).await })));
         let node = self.app.lake.node.clone();
         // (stoppable for memory, `oom.rs`, until its answer is handed over; then its rest is, aside: `query::told`)
         let told = crate::panics::work(&self.app.lake.node, true, async move { crate::query::told(&node, statement, streams, statement_end).await });

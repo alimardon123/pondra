@@ -54,22 +54,25 @@ async fn caught<T>(busy: crate::node_state::Busy, depth: usize, f: impl Future<O
 ///
 /// A `stoppable` request is one the node may stop for memory (`oom.rs`), where the node has a line to
 /// stop it at: then it answers [`crate::oom::OOM`] and its future is dropped, its memory let go, and its
-/// polls' allocations are counted to it (`oom::charge`), so the watch stops the one that grew the node. A page (wasm32) has no
+/// polls' allocations are counted to it (`oom::charge`), so the watch stops the one that grew the node. One whose commit is on
+/// its way, or in, answers what that does instead, as whoever stops a statement hears it (`landing::unless`). A page (wasm32) has no
 /// watch loop, so it watches each poll of one instead (`oom::polled`), and answers its own [`crate::oom::PAGE_OOM`].
 /// Any other request is not wrapped, and runs where it came in or on the queries' runtime, as the others do.
 pub fn work<T: Send + 'static>(node: &crate::node_state::NodeState, stoppable: bool, f: impl Future<Output = T> + Send + 'static) -> impl Future<Output = Result<T, String>> + Send + 'static {
     let (busy, depth) = counted(node); // (counted as it comes, as `door` counts it)
-    worked(busy, depth, node.metrics.clone(), stoppable, node.one_runtime, f)
+    let mark = crate::landing::Landing::inside(); // (as it comes too: its door's is around it, wherever it then runs)
+    worked(busy, depth, mark, node.metrics.clone(), stoppable, node.one_runtime, f)
 }
 
-/// `work`, with its place in its node's count of requests in flight already taken, and the places it holds (`HELD`).
-async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, metrics: std::sync::Arc<crate::metrics::Metrics>, stoppable: bool, one_runtime: bool, f: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
-    use futures::future::{Aborted, Either};
+/// `work`, with its place in its node's count of requests in flight already taken, the places it holds (`HELD`), and what its
+/// commits on their way are counted on.
+async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, mark: std::sync::Arc<crate::landing::Landing>, metrics: std::sync::Arc<crate::metrics::Metrics>, stoppable: bool, one_runtime: bool, f: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
+    use futures::future::Either;
     use std::sync::atomic::Ordering::Relaxed;
     // (one loop, a page's one thread, runs no watch loop beside a request, so each poll of a stoppable one is watched:
     // `Machine::one_loop`, `oom::polled`)
     if let Some(line) = (stoppable && crate::machine::process().one_loop()).then(crate::oom::line).flatten() {
-        return caught(busy, depth, crate::oom::polled(|| crate::machine::process().resident().unwrap_or(0), line, Box::pin(f))).await?.map_err(|()| crate::oom::PAGE_OOM.to_string());
+        return caught(busy, depth, crate::oom::polled(|| crate::machine::process().resident().unwrap_or(0), line, mark.clone(), Box::pin(crate::landing::within(mark, f)))).await?.map_err(|()| crate::oom::PAGE_OOM.to_string());
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     struct Stop(u64, Option<tokio::task::AbortHandle>);
@@ -98,15 +101,15 @@ async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, 
     let used = stoppable.then(|| std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)));
     let (f, handle) = match &used {
         Some(used) => {
-            let (f, handle) = futures::future::abortable(crate::oom::charge(used.clone(), f));
-            (Either::Left(f), Some(handle))
+            let (asked, handle) = futures::future::abortable(std::future::pending::<()>());
+            (Either::Left(crate::landing::unless(mark.clone(), crate::oom::charge(used.clone(), f), asked.map(|_| ()))), Some(handle))
         }
-        None => (Either::Right(f.map(Ok::<T, Aborted>)), None),
+        None => (Either::Right(crate::landing::within(mark.clone(), f).map(Some)), None),
     };
     let long = {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         let long = running.first_key_value().is_some_and(|(_, r)| r.since.elapsed() >= LONG);
-        running.insert(id, crate::oom::Running { since: Instant::now(), noted: crate::oom::seen(), stop: handle, stopped: false, resting: false, used, left: None, first_try: None, metrics });
+        running.insert(id, crate::oom::Running { since: Instant::now(), noted: crate::oom::seen(), stop: handle, mark, stopped: false, resting: false, used, left: None, first_try: None, metrics });
         long && !one_runtime // (the sim's member keeps it on its test's runtime: `Given::one_runtime`)
     };
     crate::oom::wake(); // (the watch looks now, once this request is in RUNNING: it may be one to stop)
@@ -117,8 +120,15 @@ async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, 
         apart(caught(busy, depth, f), &mut stop.1).await
     };
     match out? {
-        Ok(v) => Ok(v),
-        Err(_stopped) => Err(crate::oom::OOM.to_string()), // (the node stopped it for memory: `stop_one`)
+        Some(v) => Ok(v),
+        None => {
+            // (the node stopped it for memory: `stop_one`)
+            if let Some(r) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+                r.stopped = true; // (one that was asked while its commit was on its way too: what it spawned holds the next stop, `Stop`)
+                crate::metrics::add(&r.metrics.stopped_for_memory, 1); // (a query answered 53200, on its node: a first try's stop isn't one)
+            }
+            Err(crate::oom::OOM.to_string())
+        }
     }
 }
 
@@ -239,21 +249,23 @@ pub(crate) fn note(resident: usize) {
 }
 
 /// Stops the request the watch chose (`oom::pick`), if one qualifies: its first try, if it is in one ([`first_try`]),
-/// which it then runs again frugally; else the request, which is aborted, so its future is dropped and answers
-/// [`crate::oom::OOM`]. `None` if none qualified, else whether a first try was what stopped.
+/// which it then runs again frugally; else the request, which is asked to stop once: its future is dropped and answers
+/// [`crate::oom::OOM`], but for one with a commit on its way, which answers that. `None` if none qualified, else whether a first
+/// try was what stopped.
 pub(crate) fn stop_one(now: Instant, margin: usize) -> Option<bool> {
     let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     let id = crate::oom::pick(&running, now, crate::oom::seen(), margin)?;
     let r = running.get_mut(&id)?;
-    r.stopped = true; // (until the stopped future is gone: `first_try` or the request's end)
+    // (until the stopped future is gone: `first_try` or the request's end. A commit on its way may take its time: the next look
+    // may stop another request meanwhile, as this one's memory goes only with its answer)
+    r.stopped = r.first_try.is_some() || !r.mark.lands();
     if let Some(first) = r.first_try.take() {
         first.abort(); // (as below, at its next poll)
         return Some(true);
     }
-    if let Some(stop) = &r.stop {
-        stop.abort(); // (its next poll finds it aborted: the future is dropped there)
+    if let Some(stop) = r.stop.take() {
+        stop.abort(); // (heard at its next poll: the future is dropped there, `worked`)
     }
-    crate::metrics::add(&r.metrics.stopped_for_memory, 1); // (a query answered 53200, on its node: a first try's stop isn't one)
     Some(false)
 }
 
@@ -279,8 +291,8 @@ mod tests {
     // keeps the others'; the entries are this test's own, with no stop, so no other test can stop them)
     #[test]
     fn a_request_that_started_unread_takes_the_watchs_next_reading() {
-        let unread = crate::oom::Running { since: Instant::now(), noted: usize::MAX, stop: None, stopped: false, resting: false, used: None, left: None, first_try: None, metrics: Default::default() };
-        let read = crate::oom::Running { since: Instant::now(), noted: 5, stop: None, stopped: false, resting: false, used: None, left: None, first_try: None, metrics: Default::default() };
+        let unread = crate::oom::Running { since: Instant::now(), noted: usize::MAX, stop: None, mark: Default::default(), stopped: false, resting: false, used: None, left: None, first_try: None, metrics: Default::default() };
+        let read = crate::oom::Running { since: Instant::now(), noted: 5, stop: None, mark: Default::default(), stopped: false, resting: false, used: None, left: None, first_try: None, metrics: Default::default() };
         RUNNING.lock().unwrap().insert(u64::MAX - 1, unread);
         RUNNING.lock().unwrap().insert(u64::MAX, read);
         note(7 << 20);
@@ -351,6 +363,28 @@ mod tests {
             assert!(!stopping(), "its spawned work has ended: the grower has left");
             assert_eq!(stop_one(later(), 0), Some(false), "a stop now takes the cheap one, the one left");
             assert_eq!(cheap.await.expect("the task ends"), Err(crate::oom::OOM.to_string()));
+            // One with a commit on its way isn't told that it was stopped: it answers what the commit does, and holds no
+            // other's stop meanwhile. One that goes on to more after that commit is stopped there, once.
+            for goes_on in [false, true] {
+                let (put, landed) = tokio::sync::oneshot::channel::<()>();
+                let writer = tokio::spawn(work(&node, true, async move {
+                    let way = crate::landing::under_way().expect("not stopped yet");
+                    landed.await.expect("the log answers");
+                    way.landed();
+                    if goes_on {
+                        crate::landing::goes_on().await;
+                    }
+                    "written"
+                }));
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                assert_eq!(stop_one(later(), 0), Some(false), "the writer is asked to stop");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                assert!(!writer.is_finished() && !stopping(), "its commit is waited for, and holds no other's stop");
+                assert_eq!(stop_one(later(), 0), None, "asked once");
+                put.send(()).expect("the writer waits for it");
+                let answer = if goes_on { Err(crate::oom::OOM.to_string()) } else { Ok("written") };
+                assert_eq!(writer.await.expect("the task ends"), answer);
+            }
             // A request in a first try: the stop takes the try, the request goes on to its second, and a stop then
             // takes the request. A first try inside another isn't one of its own, and outside a request it just runs.
             let (tried, mut told) = tokio::sync::watch::channel(0);

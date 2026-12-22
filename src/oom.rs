@@ -144,15 +144,16 @@ pub(crate) fn line_on(device: Option<usize>) -> Option<usize> {
 /// A request watched at each of its polls, where no watch loop can run beside it (a page's one thread): before each poll,
 /// past `line` by `reading` and grown by its own polls by a tenth of the line (`pick`'s margin), it is stopped: its
 /// future dropped, its memory let go, and `Err(())` answered (the caller says why). Its one caller, `panics::work`, calls it on
-/// one loop alone (`Machine::one_loop`): a node has a watch loop.
+/// one loop alone (`Machine::one_loop`): a node has a watch loop. `mark`: `f`'s, whose commit on its way, or in, it answers for
+/// (`Landing::stops`).
 /// (`f` comes boxed, and its type erased: a node, which never calls this, builds it once for each answer's type alone.)
-pub(crate) async fn polled<T>(reading: fn() -> usize, line: usize, f: futures::future::BoxFuture<'static, T>) -> Result<T, ()> {
+pub(crate) async fn polled<T>(reading: fn() -> usize, line: usize, mark: Arc<crate::landing::Landing>, f: futures::future::BoxFuture<'static, T>) -> Result<T, ()> {
     let margin = line / 10; // (`pick`'s margin, a node's)
     let mut inner = Some(f);
     let mut grown = 0usize; // (what this query's polls grew the page by, less what they let go)
     std::future::poll_fn(move |cx| {
         let now = reading();
-        if now >= line && grown >= margin {
+        if now >= line && grown >= margin && mark.stops() {
             inner = None; // (the query's memory goes with its future, before anything else is read)
             return Poll::Ready(Err(()));
         }
@@ -500,8 +501,10 @@ pub struct Running {
     pub since: Instant,
     /// The resident memory the watch read when it started.
     pub noted: usize,
-    /// How to stop it, when it may be stopped (the node has a line: `panics::work`).
+    /// How to ask it to stop, when it may be stopped (the node has a line: `panics::work`) and wasn't asked yet.
     pub stop: Option<futures::future::AbortHandle>,
+    /// Its commits on their way, which a stop waits for.
+    pub mark: Arc<crate::landing::Landing>,
     /// Stopped by the watch, and its memory still its own until its stopped work has ended: no stop is made meanwhile.
     pub stopped: bool,
     /// Between its first try and its second, waiting for the first try's memory to go (`panics::first_try`): the watch
@@ -581,7 +584,7 @@ mod tests {
     }
 
     fn req(since: Instant, noted: usize) -> Running {
-        Running { since, noted, stop: Some(futures::future::AbortHandle::new_pair().0), stopped: false, resting: false, used: None, left: None, first_try: None, metrics: Default::default() }
+        Running { since, noted, stop: Some(futures::future::AbortHandle::new_pair().0), mark: Default::default(), stopped: false, resting: false, used: None, left: None, first_try: None, metrics: Default::default() }
     }
 
     // A request that has allocated `used` bytes so far (its meter's counter).
@@ -613,6 +616,18 @@ mod tests {
         tokio::spawn(crate::requests::counting(mine.clone(), async { TRACER.trace_future(read()) }).await).await.unwrap();
         tokio::spawn(crate::requests::counting(mine.clone(), async { read() }).await).await.unwrap();
         assert_eq!(mine.counts().reads, 1, "traced: its statement's; spawned as is: none");
+    }
+
+    /// A page's one thread stops what it polls past its line, but not a write whose commit is on its way: that answers what the
+    /// commit does.
+    #[tokio::test]
+    async fn a_page_stops_no_write_whose_commit_is_on_its_way() {
+        let mark = Arc::<crate::landing::Landing>::default();
+        let over = || polled(|| 1, 0, mark.clone(), Box::pin(async { 5 })); // (past its line, and grown by its margin, from its first poll)
+        let way = crate::landing::within(mark.clone(), async { crate::landing::under_way().expect("nobody stopped it") }).await;
+        assert_eq!(over().await, Ok(5));
+        drop(way);
+        assert_eq!(over().await, Err(()));
     }
 
     #[test]

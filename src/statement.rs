@@ -83,7 +83,7 @@ pub(crate) async fn durably(app: &App) -> Result<()> {
         let known = tokio::select! {
             biased; // (what is known by then is no longer asked)
             known = app.durable() => known,
-            () = crate::landing::asked() => Err(anyhow::anyhow!("the wait was stopped, by a cancel request or a timeout")),
+            () = crate::landing::asked() => Err(anyhow::anyhow!("the wait was stopped, by a cancel request, a timeout or the node's memory line")),
         };
         known.map_err(|e| crate::codes::coded("40003", format!("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable'): {e:#}")))?;
     }

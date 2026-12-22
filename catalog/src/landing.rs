@@ -107,6 +107,14 @@ impl Landing {
         all
     }
 
+    /// Is a commit of it on its way, or in and not gone on from: is it about to answer for one, whoever stops it?
+    pub fn lands(&self) -> bool { self.at.load(SeqCst) & (COUNT | LANDED | ENDED) != 0 }
+
+    /// Marks it stopped, as `may_stop` does, for who looks again soon and waits for nothing: false while it `lands`.
+    pub fn stops(&self) -> bool {
+        self.at.fetch_update(SeqCst, SeqCst, |at| (at & (COUNT | LANDED | ENDED) == 0).then_some(at | STOPPED)).is_ok()
+    }
+
     /// Ends once the statement may be stopped, and marks it stopped: with no commit on its way, and none in that it is about to
     /// answer for.
     async fn may_stop(&self) {
@@ -137,6 +145,9 @@ pub async fn unless<T>(mark: Arc<Landing>, run: impl Future<Output = T>, stop: i
         () = tokio::task::coop::unconstrained(stopped) => None, // (heard beside work that never waits, as tokio's `timeout` is)
     }
 }
+
+/// `run`, marked by `mark`, which whoever may stop it asks (`unless`, where nobody waits for that).
+pub fn within<F: Future>(mark: Arc<Landing>, run: F) -> impl Future<Output = F::Output> + use<F> { THIS.scope(mark, run) }
 
 /// `f` with the running statement's mark, wherever it is polled: work a statement waits for in a task of its own, which has
 /// none of its caller's scopes.

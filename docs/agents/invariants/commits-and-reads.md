@@ -257,12 +257,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
 506. **What stops a statement never says "canceled" of what was written** (`landing`). From a commit handed over (queued in the
    log or for the sequencer, in the catalog's order, posted to the leader, put as another engine's next file) until its answer
-   is in, a cancel request and a timeout wait, and the statement answers what the commit does, as in Postgres. Whatever hands a
+   is in, a cancel request, a timeout and the memory watch wait, and the statement answers what the commit does, as in Postgres. Whatever hands a
    commit over holds a `landing::UnderWay` (`landing::post` to a leader, `landing::commit` for one made in one call), a new way
    to stop a statement goes through `landing::unless`, a task a statement waits for is `landing::carried`, and a statement that
-   goes on to another commit says so first (`landing::goes_on`): there a stop that waited stops it. A leader stops a post its
+   goes on to another commit says so first (`landing::goes_on`): there a stop that waited stops it. A RETURNING's rows are
+   no more than its answer (`landing::ended`, `reads_on`). A leader stops a post its
    sender's statement was stopped in (`/cluster/stop/{name}`) by the same rule. A wait that comes after a commit hears the
    stop itself (`landing::asked`) and says what stands (40003, `statement::durably`). A COMMIT, or a landing, stopped before
    its commit is queued lets go of its row locks; one that is queued keeps them (`txn::CommitLocks`). A client that saw 57014 wrote
    its row again (H7). `cargo test --lib a_cancel_request_ends_a_landings_wait_and_lets_go_of_its_rows`, `cargo test -p pondra-catalog landing::`, `cargo test --lib a_write_its_timeout_stopped_was_never_written` (the sim's
-   leader and follower), `a_stop_while_a_commit_is_on_its_way_hears_what_it_answers` (the Postgres port's).
+   leader and follower), `a_stop_while_a_commit_is_on_its_way_hears_what_it_answers`, `a_returnings_rows_are_heard` (the Postgres
+   port's), `a_stop_takes_a_stoppable_request`, `a_page_stops_no_write` (the memory watch's).
