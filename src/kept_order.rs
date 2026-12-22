@@ -10,8 +10,8 @@
 //! aggregate, a window function or a DISTINCT ON that takes rows in turn, and says no order of its own, is given the
 //! subquery's (`carried`): each key is a column its rows have, one the subquery doesn't select under a name of its own
 //! (`HIDDEN`). So the order holds however the rows are split among threads and nodes.
-use crate::optimize::{any_step, expr_up};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use crate::optimize::{any_step, expr_down, expr_up, exprs_mapped, inputs_mapped};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Column, Result};
 use datafusion::logical_expr::expr::{AggregateFunction, WindowFunction};
 use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn, Filter, Limit, Projection, Sort, SubqueryAlias, Window};
@@ -59,7 +59,7 @@ impl Keeps {
     /// `plan` as the module says; `turn`: whether what reads its rows reads them in turn.
     fn read(&mut self, plan: LogicalPlan, turn: bool) -> Result<LogicalPlan> {
         use LogicalPlan as P;
-        let plan = plan.map_expressions(|e| expr_up(e, &mut |e| self.within(e))).data()?;
+        let plan = exprs_mapped(plan, &mut |e| expr_up(e, &mut |e| self.within(e))).data()?;
         let below = match &plan {
             P::Sort(_) if !turn => {
                 let P::Sort(Sort { input, .. }) = plan else { unreachable!() };
@@ -74,7 +74,7 @@ impl Keeps {
             P::Explain(_) | P::Analyze(_) | P::Statement(_) | P::Dml(_) | P::Ddl(_) | P::Copy(_) | P::Extension(_) | P::RecursiveQuery(_) => true,
             _ => false, // (a join, a union, a GROUP BY, a DISTINCT, a sort)
         };
-        plan.map_children(|p| self.read(p, below).map(Transformed::yes)).data()
+        inputs_mapped(plan, &mut |p| self.read(p, below).map(Transformed::yes)).data()
     }
 
     /// An expression's own subquery, whose rows `IN` and `EXISTS` read in no order.
@@ -247,7 +247,7 @@ pub(crate) fn unnamed(e: &Expr) -> &Expr {
 /// `e` with `f` told of its function, under the name it had, which the step above reads its column by.
 fn named(e: Expr, f: &mut dyn FnMut(Expr) -> Transformed<Expr>) -> Result<Expr> {
     let name = e.schema_name().to_string();
-    let e = e.transform_down(|e| Ok(f(e)))?;
+    let e = expr_down(e, &mut |e| Ok(f(e)))?;
     Ok(if e.transformed && !matches!(e.data, Expr::Alias(_)) { e.data.alias(name) } else { e.data })
 }
 
