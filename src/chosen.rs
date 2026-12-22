@@ -90,14 +90,13 @@ fn chose(p: &Arc<dyn ExecutionPlan>) -> Option<String> {
 /// table's, which say which table it is), and whether a filter was pushed into it: a dynamic one (a join's build keys, a top
 /// n's bound) or the query's.
 fn scan(p: &Arc<dyn ExecutionPlan>) -> String {
-    use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::physical_plan::FileScanConfig;
     use datafusion::datasource::source::DataSourceExec;
     let (kind, filter) = match p.downcast_ref::<DataSourceExec>().map(|s| s.data_source()) {
         Some(source) => match (crate::hot::filter(source.as_ref()), source.downcast_ref::<FileScanConfig>()) {
             (Some(filter), _) => ("hot".to_string(), filter),
             (None, Some(files)) => (files.file_source().file_type().to_string(), files.file_source().filter().map(|f| f.to_string())),
-            (None, None) if source.downcast_ref::<MemorySourceConfig>().is_some() => ("memory".into(), None),
+            (None, None) if crate::log_rows::in_memory(source.as_ref()).is_some() => ("memory".into(), None),
             (None, None) => (p.name().trim_end_matches("Exec").to_string(), None),
         },
         None => (p.name().trim_end_matches("Exec").to_string(), None),

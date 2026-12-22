@@ -49,6 +49,7 @@ pub use pondra_base::column;
 pub use pondra_base::memo;
 use pondra_base::walk;
 use pondra_base::grouping;
+use pondra_base::balanced;
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
@@ -156,12 +157,17 @@ pub mod pg_bytea;
 mod lifted;
 use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
+mod true_keys;
+mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
 mod set_all;
 mod checked;
 mod optimize;
 mod or_ranges;
+mod shown;
 mod in_turn;
 mod few_groups;
+mod one_report;
+mod true_orders;
 mod struct_nulls;
 mod zeros_in;
 mod zones;
@@ -259,6 +265,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod constraints;
 #[cfg(feature = "lake")] mod layout;
 #[cfg(feature = "lake")] mod learned;
+#[cfg(feature = "lake")] mod log_rows;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
 #[cfg(feature = "lake")] mod read_by; // (who read a column lately: Q4, a protected database's DROP or RENAME COLUMN waits for them, step 12)
 #[cfg(feature = "lake")] mod table_metrics; // (`pondra.table_metrics`: each table's versions as its files tell them, step 12)

@@ -1062,6 +1062,15 @@ pub struct Known {
     distinct: Option<usize>,
 }
 
+impl Known {
+    /// Says its distinct values in `c`, of a scan of `rows` rows: no more than those.
+    pub(crate) fn count(&self, c: &mut ColumnStatistics, rows: usize) {
+        if let Some(d) = self.distinct {
+            c.distinct_count = Precision::Inexact(d.min(rows).max(1));
+        }
+    }
+}
+
 /// A table's statistics as `Known`, by column name. Ranges only of numbers, dates and times: the
 /// estimates measure no other (a string's least and greatest value sized nothing, and each plan
 /// copied them at every step it asked for statistics).
@@ -1089,10 +1098,8 @@ fn told(plan: Arc<dyn ExecutionPlan>, known: &HashMap<String, Known>) -> datafus
         let mut s = stats.clone();
         let rows = s.num_rows.get_value().copied();
         for (c, name) in s.column_statistics.iter_mut().zip(&names) {
-            let Some(Known { distinct: Some(d), .. }) = known.get(name) else { continue };
-            let Some(rows) = rows else { continue };
-            if c.distinct_count == Precision::Absent {
-                c.distinct_count = Precision::Inexact((*d).min(rows).max(1));
+            if let (Some(k), Some(rows), Precision::Absent) = (known.get(name), rows, &c.distinct_count) {
+                k.count(c, rows);
             }
         }
         s
@@ -1384,8 +1391,8 @@ impl DataSource for HotSource {
             if let Some((lo, hi)) = &k.range {
                 (c.min_value, c.max_value) = (Precision::Inexact(lo.clone()), Precision::Inexact(hi.clone()));
             }
-            if let (Some(d), Some(&rows)) = (k.distinct, s.num_rows.get_value()) {
-                c.distinct_count = Precision::Inexact(d.min(rows).max(1));
+            if let Some(&rows) = s.num_rows.get_value() {
+                k.count(c, rows);
             }
         }
         Ok(slot.get_or_init(|| Arc::new(s)).clone())

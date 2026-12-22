@@ -159,7 +159,7 @@ impl Newest {
 /// newer) or names no table.
 pub fn with_changed(sql: &str) -> Option<(String, usize)> {
     use datafusion::sql::sqlparser::ast::{Expr as AstExpr, Ident, ObjectName, SelectItem, SetExpr, TableFactor};
-    let mut stmts = datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, sql).ok()?;
+    let mut stmts = crate::parsed::once(sql).ok()?;
     let [datafusion::sql::sqlparser::ast::Statement::Query(q)] = &mut stmts[..] else { return None };
     if q.with.is_some() || q.limit_clause.is_some() || q.fetch.is_some() {
         return None;

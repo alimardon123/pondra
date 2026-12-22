@@ -97,10 +97,11 @@ time while it takes writes. What follows is what you may have to change.
 - **The bit operators, `||` and `~` group as in Postgres and DuckDB**, left to right and after `+` and `-`: `8 >> 1 & 3` is
   `(8 >> 1) & 3`, 0, where 0.33 read `8 >> (1 & 3)`, 4. So does a grant's filter on rows and a view made before. A
   materialized view, a macro, a function, a `CHECK` or a `DEFAULT` made before keeps what it computed until you make it
-  again (`CREATE OR REPLACE`): look for those that mix `<<`, `>>`, `&`, `|` or `~` without parentheses.
-- **`IS DISTINCT FROM` ends before an `AND` or an `OR`**, as in Postgres: `a IS DISTINCT FROM b OR c` is
-  `(a IS DISTINCT FROM b) OR c`, where 0.33 read `a IS DISTINCT FROM (b OR c)`. A grant's filter written so can show more
-  rows than it did: read those again before you upgrade.
+  again: look for those that mix `<<`, `>>`, `&`, `|` or `~` without parentheses, and make them with `CREATE OR REPLACE`
+  (a plain `CREATE` says the name exists with other SQL).
+- **`IS DISTINCT FROM` ends before `AND` and `OR`**: `hidden IS DISTINCT FROM true OR owner = current_user` is two
+  conditions, where 0.33 compared `hidden` with all of `true OR owner = …`. In a grant's `WHERE`, that can show a reader
+  rows it did not see before, or hide some: read each such filter in `pondra.grants` before you upgrade.
 - **A materialized view that joins `changes(t)`, or a table at a moment that moves (`AT (OFFSET => …)`), runs again as those
   change.** One made before keeps the rows it had until you make it again with `CREATE OR REPLACE`, and so does one whose
   key or filter reads `_updated_at` or `_version`.
