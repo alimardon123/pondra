@@ -208,9 +208,14 @@ text or CSV into a table, one batch at a time, through the log. `psql`'s `\copy`
 
 | | `COPY … TO STDOUT` | `COPY … FROM STDIN` |
 |---|---|---|
-| source or target | a table, columns of it, or `(query)` | a table, with a column list if you like |
+| source or target | a table, columns of it, or `(query)` | a table, your session's temporary table too, with a column list if you like |
 | `FORMAT` | `text` (default), `csv`, `binary` | `text` (default), `csv` |
-| options | `HEADER`, `DELIMITER`, `NULL` | `HEADER`, `DELIMITER`, `NULL` |
+| options | `HEADER`, `DELIMITER`, `NULL` | `HEADER`, `HEADER MATCH`, `DELIMITER`, `NULL` |
+| CSV's own | `QUOTE`, `ESCAPE`, `FORCE_QUOTE` | `QUOTE`, `ESCAPE`, `FORCE_NOT_NULL`, `FORCE_NULL` |
+
+The options do what they do in Postgres 16, in either spelling (`WITH (FORMAT csv, HEADER)` or `CSV HEADER`).
+In CSV, an empty field is `NULL` and `""` is an empty string. Four things Postgres's `COPY … FROM STDIN` takes are
+refused by name (`0A000`): the binary format, `DEFAULT`, `WHERE`, and an `ENCODING` other than UTF-8.
 
 A `COPY … FROM STDIN` commits each 32 MB of its data as it arrives. One of up to 32 MB is written
 whole or not at all, as in Postgres. A longer one that is refused partway (a value that doesn't
@@ -218,7 +223,7 @@ fit, a row your grant doesn't let you write) keeps the rows before that chunk, a
 detail says how many.
 
 The default `NULL` is `\N` in text and empty in CSV. `COPY` into a lake you attached is refused:
-`INSERT INTO` it instead. A column you leave out is null. `COPY … TO 'url'` (with a quoted URL, not
+`INSERT INTO` it instead. A column you leave out takes its default. `COPY … TO 'url'` (with a quoted URL, not
 `STDOUT`) is not this: it is the [files statement](/pondra/sql/statements/#files-and-secrets).
 
 ```bash

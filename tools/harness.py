@@ -7051,7 +7051,8 @@ def copies():
     every result as `COPY (query) TO STDOUT (FORMAT binary)`, gets them as Arrow. `COPY FROM` reads
     the text format as Postgres 16 does (escapes, octal and hex, an escaped delimiter) and loads bytea
     in text and CSV; COPY TO piped back gives the rows; over HTTP the same COPYs are refused by name. The end marker `\\.` ends the data in any chunk, a blank CSV
-    line is a row, and a number out of its type's range is 22003. A row past 64 MB is refused (54000) as it comes, and the
+    line is a row, and a number out of its type's range is 22003. CSV's options, HEADER MATCH, a quoted name and the session's
+    temporary table are as Postgres has them, and an option not taken is refused by name. A row past 64 MB is refused (54000) as it comes, and the
     connection goes on; 40 MB of rows in 64 KB frames loads every row."""
     import io, psycopg, adbc_driver_postgresql.dbapi as adbc
     lake, pg = new_lake(), A.port + 10
@@ -7128,9 +7129,14 @@ def copies():
         kept_text = c.execute("SELECT count(*) FROM cx").fetchone()[0]
     text_ok = (text_rows == [(1, "01ff", "a|bAAq"), (3, "41", None), (7, "00", "x|y"), (8, "0a0b", "plain")]
                and piped == text_rows and text_refusals == ["22P02", "22021", "22P04", "0A000"] and kept_text == 4)
-    # The end marker, blank lines and out-of-range values, each case with Postgres 16's answer: its rows, or its SQLSTATE
-    # and no row written. Then 10 rows, the marker, and 34 MB more, sent after a 32 MB chunk has been loaded.
-    shapes = {"text": "COPY {t} FROM STDIN", "csv": "COPY {t} FROM STDIN WITH (FORMAT csv)", "csv header": "COPY {t} FROM STDIN WITH (FORMAT csv, HEADER true)"}
+    # The end marker, blank lines, out-of-range values and the options, each case with Postgres 16's answer: its rows, or its
+    # SQLSTATE and no row written. (What Postgres takes and Pondra doesn't, binary, DEFAULT, latin1 and WHERE, is refused by
+    # name.) Then 10 rows, the marker, and 34 MB more, sent after a 32 MB chunk has been loaded.
+    shapes = {"text": "COPY {t} FROM STDIN", "csv": "COPY {t} FROM STDIN WITH (FORMAT csv)", "csv header": "COPY {t} FROM STDIN WITH (FORMAT csv, HEADER true)",
+              "csv null": "COPY {t} FROM STDIN WITH (FORMAT csv, NULL 'x')", "csv force": "COPY {t} FROM STDIN WITH (FORMAT csv, FORCE_NOT_NULL (A))",
+              "csv match": "COPY {t} FROM STDIN WITH (FORMAT csv, HEADER match)", "csv old": "COPY {t} FROM STDIN CSV QUOTE '|' ESCAPE AS '\\' NULL 'x' FORCE NULL a",
+              **{o: "COPY {t} FROM STDIN WITH (FORMAT " + o + ")" for o in ("binary", "nope", "csv, DEFAULT 'd'", "csv, ENCODING 'latin1'", "csv, FORCE_NULL (z)", "text, QUOTE '|'")},
+              "where": "COPY {t} FROM STDIN CSV WHERE a = '1'"}
     cases = [("a text", "text", "\n\n", [("",), ("",)]), ("a text", "text", ".\n", [(".",)]), ("a text", "text", "\\.\n", []),
              ("a text", "text", "", []), ("a text", "text", "1\n\\.\n2\n", [("1",)]), ("a text", "text", "1\\.\n2\n", [("1",)]),
              ("a text", "text", "a\\\n\\.\nb\n", [("a\n",)]), ("a text", "text", "1\n\\\\.\n2\n", [("1",), ("\\.",), ("2",)]),
@@ -7141,7 +7147,12 @@ def copies():
              ("a text", "csv", '"a\n\\.\nb"\nc\n', [("a\n\\.\nb",), ("c",)]), ("a text", "csv header", "h\n\nx\n", [(None,), ("x",)]),
              ("a text, b text", "csv", "\n", "22P04"), ("a int", "text", "99999999999\n", "22003"), ("a int", "text", "abc\n", "22P02"),
              ("a smallint", "text", "40000\n", "22003"), ("a bigint", "csv", "99999999999999999999\n", "22003"),
-             ("a numeric(3,1)", "text", "12345\n", "22003")]
+             ("a numeric(3,1)", "text", "12345\n", "22003"), ("a text, b text", "csv", '"",\n', [("", None)]), ("a int", "csv", '""\n', "22P02"),
+             ("a text", "csv", '"a""b\n,c"\n', [('a"b\n,c',)]), ("a text", "csv", '"open\n', "22P04"), ("a text", "csv null", 'x\n"x"\n\n', [(None,), ("x",), ("",)]),
+             ("a text", "csv old", '|a\\|\nb|\n|x|\n"\n', [("a|\nb",), (None,), ('"',)]), ("a text", "csv force", "\nb\n", [("",), ("b",)]),
+             ("a text, b text", "csv match", "a,b\n1,2\n", [("1", "2")]), ("a text, b text", "csv match", "b,a\n1,2\n", "22P04"),
+             ("a text", "binary", "", "0A000"), ("a text", "nope", "", "22023"), ("a text", "csv, DEFAULT 'd'", "", "0A000"), ("a text", "csv, ENCODING 'latin1'", "", "0A000"),
+             ("a text", "csv, FORCE_NULL (z)", "", "42P10"), ("a text", "text, QUOTE '|'", "", "0A000"), ("a text", "where", "", "0A000")]
     mismatched, edge_ok = [], True
     with psycopg.connect(dsn, autocommit=True) as c:
         cur = c.cursor()
@@ -7167,6 +7178,41 @@ def copies():
                 cp.write(filler[i:i + (1 << 20)])
         big_rows = sorted(r[0] for r in c.execute("SELECT a FROM big").fetchall())
     big_ok = big_rows == sorted(f"row {i}" for i in range(10))
+    # A table's name as SQL writes one, this session's temporary table (over the lake's of its name, in a transaction too), a
+    # refused line's CONTEXT, and what COPY TO writes: each with Postgres 16's answer.
+    with psycopg.connect(dsn, autocommit=True) as c:
+        cur = c.cursor()
+
+        def sent(copy_sql, data, read):
+            with cur.copy(copy_sql) as cp:
+                cp.write(data)
+            return c.execute(read).fetchall()
+
+        def written(copy_sql):
+            with cur.copy(copy_sql) as cp:
+                return b"".join(cp)
+
+        for sql in ('CREATE TABLE "Vv" ("Id" INT, s TEXT)', "CREATE TABLE vv (id INT, s TEXT)", "CREATE TABLE co (a TEXT, b TEXT)", "INSERT INTO co VALUES ('', NULL), ('x,\"y', 'z')"):
+            c.execute(sql)
+        named = [(sent('COPY "Vv" ("Id", S) FROM STDIN', "1\ta\n", 'SELECT * FROM "Vv"'), [(1, "a")]),
+                 (sent('COPY "public"."vv" FROM STDIN', "2\tb\n", "SELECT * FROM vv"), [(2, "b")]),
+                 (sent("COPY VV (S, ID) FROM STDIN", "c\t3\n", "SELECT * FROM vv ORDER BY id"), [(2, "b"), (3, "c")])]
+        try:
+            context = sent("COPY vv FROM STDIN CSV", "4,d\n5\n", "SELECT 1")
+        except psycopg.Error as e:
+            context = (e.sqlstate, e.diag.context)
+        named.append((context, ("22P04", 'COPY vv, line 2: "5"')))
+        c.execute("CREATE TEMP TABLE vv (a INT, b TEXT DEFAULT 'd')")
+        named.append((sent("COPY vv (a) FROM STDIN", "1\n", "SELECT * FROM vv"), [(1, "d")]))
+        with c.transaction():
+            named.append((sent("COPY vv FROM STDIN CSV", '2,""\n', "SELECT * FROM vv ORDER BY a"), [(1, "d"), (2, "")]))
+        c.execute("DROP TABLE vv")
+        named += [(c.execute("SELECT count(*) FROM vv").fetchone()[0], 2),
+                  (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT WITH (FORMAT csv, HEADER)"), b'a,b\n"",\n"x,""y",z\n'),
+                  (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT CSV NULL 'z' FORCE QUOTE a"), b'"",z\n"x,""y","z"\n'),
+                  (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT WITH (HEADER)"), b'a\tb\n\t\\N\nx,"y\tz\n'),
+                  (written("COPY (SELECT a FROM co WHERE a = 'no') TO STDOUT WITH (FORMAT binary)"), b"PGCOPY\n\xff\r\n" + bytes(9) + b"\xff\xff")]
+    named_ok = all(got_ == want_ for got_, want_ in named)
     # A row past 64 MB is refused (54000) as the frame that passes it comes, and the connection goes on. Both cases are
     # sent in 64 KB frames: a text line of 70 MB with no newline, then CSV with a quote opened and never closed over 70 MB
     # of lines (no row ends inside the quotes). Then 40 MB of rows, every one of which must load.
@@ -7259,7 +7305,9 @@ def copies():
                   and gave_up["away"] == [7] * 6 and gave_up["failed"] == [("57014", "COPY from stdin failed: given up")] * 6)
     node.kill()
     checks = {"COPY FROM STDIN, text and CSV": (text_in, csv_in) == (1000, 1000),
-              "COPY FROM's end marker, blank lines and out-of-range values as Postgres 16 answers them (rows, or the SQLSTATE with nothing written)": edge_ok,
+              "COPY FROM's end marker, blank lines, out-of-range values and options as Postgres 16 answers them (rows, or the SQLSTATE with nothing written)": edge_ok,
+              "COPY by a quoted name, a name with its schema and one in capitals, and into the session's temporary table; a refused line's CONTEXT; "
+              "what COPY TO writes in CSV, text with a header and binary of no rows: as Postgres 16": named_ok,
               "COPY FROM over 32 MB: the 10 rows before \\. only, the rows after the marker in later chunks not read": big_ok,
               "COPY FROM a line of another width (22P04) or a value that isn't its type (22P02): refused, nothing written":
                   refused == {"one field too many": "22P04", "one field short": "22P04", "not a number": "22P02"} and kept == 2000,
@@ -7276,9 +7324,9 @@ def copies():
               "keeps none of their bytes (RSS within 100 MB of before), and the connection's next COPY loads": gave_up_ok,
               "over HTTP, COPY … TO STDOUT, FROM STDIN and FROM a server's file: refused by name with what to write there, 0A000": all(off_port.values())}
     out = {"passed": all(checks.values()), "checks": checks,
-           "info": {"compared": f"{len(cases)} COPY FROM cases (text, CSV, CSV HEADER; one or two columns; int, smallint, bigint, numeric(3,1)) "
+           "info": {"compared": f"{len(cases)} COPY FROM cases (text, CSV, its options; one or two columns; int, smallint, bigint, numeric(3,1)) "
                                 "with Postgres 16's rows or SQLSTATE, and 10 rows, a marker, then 34 MB after a 32 MB chunk, against the rows loaded",
-                    "loaded_in_big_copy": len(big_rows), "mismatched": mismatched, "past_64_mb": longs, "bulk_40_mb": bulk, "off_port": off_port,
+                    "loaded_in_big_copy": len(big_rows), "mismatched": mismatched, "named": [[repr(g), repr(w)] for g, w in named if g != w], "past_64_mb": longs, "bulk_40_mb": bulk, "off_port": off_port,
                     "given_up": gave_up}}
     print(json.dumps({"copies": out}))
     if not out["passed"]:

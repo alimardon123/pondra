@@ -1,77 +1,506 @@
-//! COPY FROM's rows as Postgres reads them: the text format's lines, fields and escapes (text_columns), and each
-//! field's text as its column's type (typed), a bytea's as Postgres reads one.
+//! COPY's rows as Postgres reads and writes them: a COPY's options, in either spelling (`options`), the lines, fields,
+//! escapes and quotes of its text and CSV formats (`columns`, `Lines::write`), where its whole rows and its data end
+//! (`RowEnds`, `data_end`), and each field's text as its column's type (`typed`), a bytea's as Postgres reads one.
 
 use crate::codes::coded;
 use crate::pg_bytea;
-use datafusion::arrow::array::{Array, ArrayRef, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::{Field, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use std::borrow::Cow;
-use std::ops::Range;
+use datafusion::sql::sqlparser::ast::Ident;
+use datafusion::sql::sqlparser::keywords::Keyword;
+use datafusion::sql::sqlparser::parser::{IsOptional, Parser};
+use datafusion::sql::sqlparser::tokenizer::Token;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The fields of `chunk`, in COPY's text format, as one text array per column (`names`, which says how many),
-/// read as Postgres reads them: a line a row (a `\r` before its `\n` dropped); fields split at `delimiter` except
-/// where a backslash escapes it; a field that is `null` as written is NULL;
-/// then `\b \f \n \r \t \v`, a backslash and one to three octal digits, `\x` and one or two hex digits (a byte
-/// each), and a backslash before anything else, a newline too, is that thing. `header` skips the first line.
-pub(crate) fn text_columns(chunk: &str, names: &[String], delimiter: u8, null: &str, header: bool) -> anyhow::Result<Vec<ArrayRef>> {
-    let bytes = chunk.as_bytes();
-    let mut columns: Vec<StringBuilder> = names.iter().map(|_| StringBuilder::new()).collect();
-    let (mut fields, mut read) = (Vec::new(), Vec::new());
-    let (mut at, mut first) = (0, true);
-    while at < bytes.len() {
-        at = split_line(bytes, at, delimiter, &mut fields);
-        if std::mem::replace(&mut first, false) && header {
-            continue;
-        }
-        if fields.len() != names.len() {
-            return Err(width(names, fields.len()));
-        }
-        for ((range, escaped), column) in fields.iter().zip(columns.iter_mut()) {
-            let raw = &bytes[range.clone()];
-            if raw == null.as_bytes() {
-                column.append_null();
-            } else if *escaped {
-                unescape(raw, &mut read);
-                column.append_value(pg_bytea::checked_utf8(&read).map_err(|b| coded(b.code, b.message))?);
-            } else {
-                column.append_value(chunk.get(range.clone()).ok_or_else(|| anyhow::anyhow!("a COPY field splits inside a character"))?);
-            }
-        }
-    }
-    Ok(columns.into_iter().map(|mut c| Arc::new(c.finish()) as ArrayRef).collect())
+/// How a COPY's lines are written: its options, each as Postgres has it where the COPY doesn't say.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Lines {
+    csv: bool,
+    pub(crate) header: Header,
+    delimiter: u8,
+    null: String,
+    /// CSV's alone, as the rest: the byte around a field, and the one before a quote (or itself) within quotes.
+    quote: u8,
+    escape: u8,
+    force_quote_all: bool, // (FORCE_QUOTE *)
+    force_quote: Vec<String>,
+    force_not_null: Vec<String>,
+    force_null: Vec<String>,
 }
 
-/// The line at `at` as its fields: each field's bytes as written (its range) and whether a backslash is among them.
-/// A backslash takes the byte after it, so `\<delimiter>` and `\<newline>` stay in the field; a `\r` just before the
-/// line's newline is not part of the field. Returns where the next line starts.
-fn split_line(bytes: &[u8], at: usize, delimiter: u8, fields: &mut Vec<(Range<usize>, bool)>) -> usize {
-    fields.clear();
-    let (mut start, mut escaped, mut cr, mut i) = (at, false, false, at);
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            escaped = true;
-            cr = false;
-            i += 2; // (a backslash that is the chunk's last byte is kept as it is: the loop ends here)
-            continue;
+/// A COPY's HEADER: none, a line of the columns' names, or one that must name the COPY's columns in order (HEADER MATCH).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Header {
+    No,
+    Yes,
+    Match,
+}
+
+/// What a COPY gives an option: nothing (`HEADER`), a word, a string or a number, `*`, or a list of columns.
+#[derive(Debug, PartialEq)]
+enum Given {
+    Alone,
+    Text(String),
+    All,
+    Columns(Vec<String>),
+}
+
+impl Given {
+    /// The boolean Postgres reads it as, if it is one: alone is true.
+    fn yes(&self) -> Option<bool> {
+        match self {
+            Given::Alone => Some(true),
+            Given::Text(t) if ["true", "on", "1"].iter().any(|y| t.eq_ignore_ascii_case(y)) => Some(true),
+            Given::Text(t) if ["false", "off", "0"].iter().any(|n| t.eq_ignore_ascii_case(n)) => Some(false),
+            _ => None,
         }
-        if b == b'\n' {
-            let end = if cr { i - 1 } else { i };
-            fields.push((start..end, escaped));
-            return i + 1;
-        }
-        if b == delimiter {
-            fields.push((start..i, escaped));
-            (start, escaped, cr) = (i + 1, false, false);
-        } else {
-            cr = b == b'\r';
-        }
-        i += 1;
     }
-    fields.push((start..bytes.len(), escaped));
-    bytes.len()
+}
+
+/// A COPY's options, from `p` to the statement's end: its format, and how its lines are written. Every option of Postgres
+/// 16's is done, or refused by name; what Postgres refuses is refused in its words and with its SQLSTATE.
+pub(crate) fn options(p: &mut Parser, to: bool) -> anyhow::Result<(String, Lines)> {
+    let mut given = given(p)?;
+    let mut text = |name: &str| match given.remove(name) {
+        None => Ok(None),
+        Some(Given::Text(t)) => Ok(Some(t)),
+        Some(_) => Err(coded("42601", format!("{name} requires a parameter"))),
+    };
+    let format = text("format")?.unwrap_or_else(|| "text".into());
+    let (delimiter, null, quote, escape, default, encoding) = (text("delimiter")?, text("null")?, text("quote")?, text("escape")?, text("default")?, text("encoding")?);
+    let force_quote_all = given.get("force_quote") == Some(&Given::All) && given.remove("force_quote").is_some();
+    let mut columns = |name: &str| match given.remove(name) {
+        None => Ok(vec![]),
+        Some(Given::Columns(c)) => Ok(c),
+        Some(_) => Err(coded("22023", format!("argument to option \"{name}\" must be a list of column names"))),
+    };
+    let (force_quote, force_not_null, force_null) = (columns("force_quote")?, columns("force_not_null")?, columns("force_null")?);
+    let header = match given.remove("header") {
+        None => Header::No,
+        Some(Given::Text(t)) if t.eq_ignore_ascii_case("match") => Header::Match,
+        Some(v) => match v.yes().ok_or_else(|| coded("42601", "header requires a Boolean value or \"match\""))? {
+            true => Header::Yes,
+            false => Header::No,
+        },
+    };
+    // (FREEZE is Postgres's heap's: read, and nothing to do here)
+    if given.remove("freeze").is_some_and(|v| v.yes().is_none()) {
+        return Err(coded("42601", "freeze requires a Boolean value"));
+    }
+    if let Some(name) = given.keys().next() {
+        return Err(coded("42601", format!("option \"{name}\" not recognized")));
+    }
+    let csv = format == "csv";
+    match format.as_str() {
+        "text" | "csv" => {}
+        "binary" => {
+            if let Some((name, _)) = [("DELIMITER", delimiter.is_some()), ("NULL", null.is_some()), ("DEFAULT", default.is_some())].iter().find(|(_, given)| *given) {
+                return Err(coded("42601", format!("cannot specify {name} in BINARY mode")));
+            }
+            if header != Header::No {
+                return Err(coded("0A000", "cannot specify HEADER in BINARY mode"));
+            }
+        }
+        _ => return Err(coded("22023", format!("COPY format \"{format}\" not recognized"))),
+    }
+    let quoting = !force_quote.is_empty() || force_quote_all;
+    let csv_only = [("quote", quote.is_some()), ("escape", escape.is_some()), ("force quote", quoting), ("force not null", !force_not_null.is_empty()), ("force null", !force_null.is_empty())];
+    if let Some((name, _)) = csv_only.iter().find(|(_, given)| *given && !csv) {
+        return Err(coded("0A000", format!("COPY {name} available only in CSV mode")));
+    }
+    let one = |name: &str, given: &Option<String>, or: u8| match given.as_deref().map(str::as_bytes) {
+        None => Ok(or),
+        Some([b]) => Ok(*b),
+        Some(_) => Err(coded("0A000", format!("COPY {name} must be a single one-byte character"))),
+    };
+    let delimiter = one("delimiter", &delimiter, if csv { b',' } else { b'\t' })?;
+    let quote = one("quote", &quote, b'"')?;
+    let escape = one("escape", &escape, quote)?;
+    let null = null.unwrap_or_else(|| if csv { "" } else { "\\N" }.into());
+    if format == "text" && b"\\.abcdefghijklmnopqrstuvwxyz0123456789".contains(&delimiter) {
+        return Err(coded("22023", format!("COPY delimiter cannot be \"{}\"", char::from(delimiter))));
+    }
+    let wrong = [
+        (b"\r\n".contains(&delimiter), "22023", "COPY delimiter cannot be newline or carriage return"),
+        (null.contains(['\r', '\n']), "22023", "COPY null representation cannot use newline or carriage return"),
+        (csv && delimiter == quote, "22023", "COPY delimiter and quote must be different"),
+        (quoting && !to, "0A000", "COPY force quote only available using COPY TO"),
+        (!force_not_null.is_empty() && to, "0A000", "COPY force not null only available using COPY FROM"),
+        (!force_null.is_empty() && to, "0A000", "COPY force null only available using COPY FROM"),
+        (null.as_bytes().contains(&delimiter), "0A000", "COPY delimiter must not appear in the NULL specification"),
+        (csv && null.as_bytes().contains(&quote), "0A000", "CSV quote character must not appear in the NULL specification"),
+        (header == Header::Match && to, "0A000", "cannot use \"match\" with HEADER in COPY TO"),
+        (default.is_some() && to, "0A000", "COPY DEFAULT only available using COPY FROM"),
+        (default.is_some(), "0A000", "COPY FROM's DEFAULT option isn't taken yet: a column left out of the COPY's column list takes its DEFAULT"),
+        (format == "binary" && !to, "0A000", "COPY FROM STDIN in binary format isn't taken yet: send the rows as text or CSV (FORMAT text, FORMAT csv)"),
+    ];
+    if let Some((_, code, words)) = wrong.into_iter().find(|(wrong, ..)| *wrong) {
+        return Err(coded(code, words));
+    }
+    let utf8 = |name: &str| ["utf8", "unicode", "sqlascii"].contains(&name.to_ascii_lowercase().replace(['-', '_', ' '], "").as_str());
+    if let Some(name) = encoding.filter(|name| !utf8(name)) {
+        return Err(coded("0A000", format!("COPY ENCODING '{name}' isn't taken: a COPY's data is UTF-8 here")));
+    }
+    Ok((format, Lines { csv, header, delimiter, null, quote, escape, force_quote_all, force_quote, force_not_null, force_null }))
+}
+
+/// The options at `p`, by name: `[WITH] (FORMAT csv, QUOTE '|')`, or Postgres's old spelling, `[WITH] CSV QUOTE AS '|'`.
+/// (Read here, not by sqlparser's own COPY, which knows no HEADER MATCH, DEFAULT, FORCE_QUOTE * nor FORCE NULL.)
+fn given(p: &mut Parser) -> anyhow::Result<BTreeMap<String, Given>> {
+    let near = |t: &Token| coded("42601", format!("syntax error at or near \"{t}\""));
+    let list = |names: Vec<Ident>| Given::Columns(names.iter().map(crate::text::ident).collect());
+    let mut given = BTreeMap::new();
+    let mut add = |name: String, value: Given| match given.insert(name, value) {
+        None => Ok(()),
+        Some(_) => Err(coded("42601", "conflicting or redundant options")),
+    };
+    let _ = p.parse_keyword(Keyword::WITH);
+    if p.consume_token(&Token::LParen) {
+        loop {
+            let name = crate::text::ident(&p.parse_identifier()?);
+            let value = match p.peek_token().token {
+                Token::Comma | Token::RParen => Given::Alone,
+                Token::LParen => list(p.parse_parenthesized_column_list(IsOptional::Mandatory, false)?),
+                _ => match p.next_token().token {
+                    Token::Mul => Given::All,
+                    Token::Word(w) if w.quote_style.is_none() && w.keyword != Keyword::NULL => Given::Text(w.value.to_lowercase()),
+                    Token::Word(w) if w.quote_style.is_some() => Given::Text(w.value),
+                    Token::SingleQuotedString(t) | Token::EscapedStringLiteral(t) | Token::Number(t, _) => Given::Text(t),
+                    t => return Err(near(&t)),
+                },
+            };
+            add(name, value)?;
+            if p.consume_token(&Token::RParen) {
+                break;
+            }
+            p.expect_token(&Token::Comma)?;
+        }
+    } else {
+        while let Token::Word(w) = p.peek_token().token {
+            let name = w.value.to_lowercase();
+            if name == "where" {
+                break;
+            }
+            p.next_token();
+            let (name, value) = match name.as_str() {
+                "binary" | "csv" => ("format", Given::Text(name.clone())),
+                "header" | "freeze" => (name.as_str(), Given::Alone),
+                "delimiter" | "null" | "quote" | "escape" | "encoding" => {
+                    let _ = p.parse_keyword(Keyword::AS);
+                    (name.as_str(), Given::Text(p.parse_literal_string()?))
+                }
+                "force" => {
+                    let name = match (p.parse_keyword(Keyword::QUOTE), p.parse_keyword(Keyword::NOT), p.parse_keyword(Keyword::NULL)) {
+                        (true, false, false) => "force_quote",
+                        (false, true, true) => "force_not_null",
+                        (false, false, true) => "force_null",
+                        _ => return Err(near(&p.peek_token().token)),
+                    };
+                    match p.consume_token(&Token::Mul) {
+                        true => (name, Given::All),
+                        false => (name, list(p.parse_comma_separated(Parser::parse_identifier)?)),
+                    }
+                }
+                _ => return Err(near(&Token::Word(w))),
+            };
+            add(name.to_string(), value)?;
+        }
+    }
+    let _ = p.consume_token(&Token::SemiColon);
+    match p.next_token().token {
+        Token::EOF => Ok(given),
+        Token::Word(w) if w.keyword == Keyword::WHERE => Err(coded("0A000", "COPY FROM's WHERE isn't taken: COPY into a temporary table, and INSERT the rows to keep from it")),
+        t => Err(near(&t)),
+    }
+}
+
+impl Lines {
+    /// Refuses a column that FORCE_QUOTE, FORCE_NOT_NULL or FORCE_NULL names and the COPY, of `columns`, doesn't (42P10).
+    pub(crate) fn names(&self, columns: &[String]) -> anyhow::Result<()> {
+        let named = [("FORCE_QUOTE", &self.force_quote), ("FORCE_NOT_NULL", &self.force_not_null), ("FORCE_NULL", &self.force_null)];
+        match named.iter().flat_map(|(option, names)| names.iter().map(move |n| (option, n))).find(|(_, n)| !columns.contains(n)) {
+            Some((option, name)) => Err(coded("42P10", format!("{option} column \"{name}\" not referenced by COPY"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Is the column `name` written in quotes whatever its value (FORCE_QUOTE)?
+    pub(crate) fn quotes(&self, name: &str) -> bool { self.force_quote_all || self.force_quote.iter().any(|n| n == name) }
+
+    /// Field `i` of the `n` of `line`, a value's text (None: NULL), as Postgres writes it: after a delimiter but for the first,
+    /// and the last with the line's end. CSV puts it in quotes where it is `quoted` whatever it is, and where it would
+    /// read back as another: the NULL text itself (so an empty string is `""`), one with a delimiter, a quote or a line's end
+    /// in it, and `\.` alone on its line, which would end the data.
+    pub(crate) fn write(&self, line: &mut bytes::BytesMut, (i, n): (usize, usize), value: Option<&[u8]>, quoted: bool) {
+        if i > 0 {
+            line.extend_from_slice(&[self.delimiter]);
+        }
+        match value {
+            None => line.extend_from_slice(self.null.as_bytes()),
+            Some(value) => self.value(line, value, quoted, n == 1),
+        }
+        if i + 1 == n {
+            line.extend_from_slice(b"\n");
+        }
+    }
+
+    fn value(&self, line: &mut bytes::BytesMut, mut value: &[u8], quoted: bool, alone: bool) {
+        let splits = |b: &u8| [self.delimiter, self.quote, b'\r', b'\n'].contains(b);
+        let quoted = self.csv && (quoted || value == self.null.as_bytes() || (alone && value == b"\\.") || value.iter().any(splits));
+        let quote: &[u8] = if quoted { &[self.quote] } else { b"" };
+        let control = 8..=13u8; // (what text format writes as \b, \t, \n, \v, \f and \r, in their order)
+        let special = |b: &u8| match self.csv {
+            true => quoted && (*b == self.quote || *b == self.escape),
+            false => control.contains(b) || *b == b'\\' || *b == self.delimiter,
+        };
+        line.extend_from_slice(quote);
+        while let Some(p) = value.iter().position(special) {
+            let b = value[p];
+            line.extend_from_slice(&value[..p]);
+            line.extend_from_slice(&match self.csv {
+                true => [self.escape, b],
+                false if control.contains(&b) => [b'\\', b"btnvfr"[usize::from(b - 8)]],
+                false => [b'\\', b],
+            });
+            value = &value[p + 1..];
+        }
+        line.extend_from_slice(value);
+        line.extend_from_slice(quote);
+    }
+}
+
+/// A line of a COPY's data that is refused: why, and where it starts in its chunk.
+pub(crate) struct Refused {
+    pub(crate) error: anyhow::Error,
+    line: usize, // (from 0)
+    text: String,
+}
+
+impl Refused {
+    /// Where it is, as Postgres says it in an error's CONTEXT, `before` lines of the data read before its chunk.
+    pub(crate) fn context(&self, table: &str, before: usize) -> String { format!("COPY {table}, line {}: \"{}\"", before + self.line + 1, self.text) }
+}
+
+/// How many lines `data` ends: at a `\n`, or at a `\r` in data that has no other.
+pub(crate) fn lines_in(data: &[u8]) -> usize {
+    let count = |end: u8| data.iter().filter(|b| **b == end).count();
+    match count(b'\n') {
+        0 => count(b'\r'),
+        n => n,
+    }
+}
+
+/// The rows of `chunk`, whole lines of a COPY's data written as `how` says, as one text array per column (`names`, which
+/// says how many), read as Postgres reads them: a line a row, and a field that is the NULL text as written is NULL. `first`:
+/// the data starts here, with its header line if it has one.
+pub(crate) fn columns(chunk: &str, names: &[String], how: &Lines, first: bool) -> Result<Vec<ArrayRef>, Refused> {
+    let mut columns: Vec<StringBuilder> = names.iter().map(|_| StringBuilder::new()).collect();
+    let mut r = Reader::new(chunk, how);
+    let refused = |start: usize, error: anyhow::Error| {
+        let line = chunk[start..].split(['\r', '\n']).next().unwrap_or_default();
+        let cut = (0..=100).rev().find(|i| line.is_char_boundary(*i)).filter(|i| *i < line.len()); // (as much of it as Postgres shows)
+        Refused { error, line: lines_in(&chunk.as_bytes()[..start]), text: cut.map_or(line.to_string(), |i| format!("{}...", &line[..i])) }
+    };
+    if first && how.header != Header::No {
+        r.header(names).map_err(|e| refused(0, e))?;
+    }
+    while r.at < chunk.len() {
+        let start = r.at;
+        let mut left = columns.iter_mut();
+        let read = r.line(|value| match left.next() {
+            Some(column) => Ok(column.append_option(value)),
+            None => Err(coded("22P04", "extra data after last expected column")),
+        });
+        let short = || names.get(names.len() - left.len()).map(|name| coded("22P04", format!("missing data for column \"{name}\"")));
+        if let Some(e) = read.err().or_else(short) {
+            return Err(refused(start, e));
+        }
+    }
+    Ok(columns.iter_mut().zip(names).map(|(column, name)| Arc::new(how.forced(column.finish(), name)) as ArrayRef).collect())
+}
+
+impl Lines {
+    /// The column `name` as read, under FORCE_NOT_NULL (its NULLs are the NULL text) and FORCE_NULL (that text is NULL in quotes too).
+    fn forced(&self, column: StringArray, name: &str) -> StringArray {
+        let among = |names: &[String]| names.iter().any(|n| n == name);
+        let (not_null, null) = (among(&self.force_not_null), among(&self.force_null));
+        if !not_null && !null {
+            return column;
+        }
+        column.iter().map(|v| match v {
+            None if not_null => Some(self.null.as_str()),
+            Some(v) if null && v == self.null => None,
+            v => v,
+        }).collect()
+    }
+}
+
+/// The lines of a chunk, one at a time.
+struct Reader<'a> {
+    chunk: &'a str,
+    how: &'a Lines,
+    /// Where the next line starts.
+    at: usize,
+    /// The bytes that end a piece of a field, by their number: a delimiter, a line's end, CSV's quote and text's backslash.
+    ends: [bool; 256],
+    /// CSV: does a line end at a `\r` alone, as the chunk's first one did?
+    cr: Option<bool>,
+    /// A CSV field without its quotes, while it is given.
+    unquoted: String,
+    /// A text field's bytes with its escapes read.
+    unescaped: Vec<u8>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(chunk: &'a str, how: &'a Lines) -> Reader<'a> {
+        let mut ends = [false; 256];
+        let stops = if how.csv { [how.delimiter, b'\n', b'\r', how.quote] } else { [how.delimiter, b'\n', b'\\', b'\\'] };
+        stops.iter().for_each(|b| ends[usize::from(*b)] = true);
+        Reader { chunk, how, at: 0, ends, cr: None, unquoted: String::new(), unescaped: vec![] }
+    }
+
+    /// The line at `at`, each of its fields given to `field` in turn (None: NULL), and `at` past it.
+    #[inline(always)]
+    fn line(&mut self, field: impl FnMut(Option<&str>) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        match self.how.csv {
+            true => self.csv_line(field),
+            false => self.text_line(field),
+        }
+    }
+
+    /// The header line, read past: under HEADER MATCH it must name `names`, the COPY's columns, in order.
+    fn header(&mut self, names: &[String]) -> anyhow::Result<()> {
+        let mut fields: Vec<Option<String>> = vec![];
+        self.line(|f| Ok(fields.push(f.map(str::to_string))))?;
+        if self.how.header != Header::Match {
+            return Ok(());
+        }
+        if fields.len() != names.len() {
+            return Err(coded("22P04", format!("wrong number of fields in header line: got {}, expected {}", fields.len(), names.len())));
+        }
+        let Some(i) = (0..names.len()).find(|i| fields[*i].as_ref() != Some(&names[*i])) else { return Ok(()) };
+        let got = fields[i].as_ref().map_or_else(|| format!("null value (\"{}\")", self.how.null), |f| format!("\"{f}\""));
+        Err(coded("22P04", format!("column name mismatch in header line field {}: got {got}, expected \"{}\"", i + 1, names[i])))
+    }
+
+    /// `line` in text format: fields split at the delimiter except where a backslash escapes it, then `\b \f \n \r \t \v`,
+    /// a backslash and one to three octal digits, `\x` and one or two hex digits (a byte each), and a backslash before
+    /// anything else, a newline too, is that thing. A `\r` right before the line's `\n` is no part of the field.
+    #[inline(always)]
+    fn text_line(&mut self, mut field: impl FnMut(Option<&str>) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let mut i = self.at;
+        loop {
+            let (start, mut from) = (i, i); // (the field's start, and that of its piece since its last escape)
+            i = self.piece(i);
+            let escaped = self.is(i, b'\\');
+            if escaped {
+                (from, i) = self.past_escapes(i);
+            }
+            let cr = i > from && self.is(i, b'\n') && self.is(i - 1, b'\r');
+            let raw = &self.chunk[start..if cr { i - 1 } else { i }];
+            field(match raw == self.how.null {
+                true => None,
+                false if escaped => {
+                    unescape(raw.as_bytes(), &mut self.unescaped);
+                    Some(pg_bytea::checked_utf8(&self.unescaped).map_err(|b| coded(b.code, b.message))?)
+                }
+                false => Some(raw),
+            })?;
+            if !self.is(i, self.how.delimiter) {
+                self.at = i + 1;
+                return Ok(());
+            }
+            i += 1;
+        }
+    }
+
+    /// Past the escapes from the backslash at `i`, each of which takes the byte after it (the chunk's last is itself): where
+    /// the last one ends, and the piece after it.
+    #[inline(never)] // (most fields have none: their loop is kept short)
+    fn past_escapes(&self, mut i: usize) -> (usize, usize) {
+        let mut from = i;
+        while self.is(i, b'\\') {
+            from = (i + 2).min(self.chunk.len());
+            i = self.piece(from);
+        }
+        (from, i)
+    }
+
+    /// `line` in CSV: fields split at the delimiter outside quotes, a field without a quote being NULL where it is the NULL
+    /// text (one in quotes never is: `""` is an empty string).
+    #[inline(always)]
+    fn csv_line(&mut self, mut field: impl FnMut(Option<&str>) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let mut i = self.at;
+        loop {
+            let start = i;
+            i = self.piece(i);
+            if self.is(i, self.how.quote) {
+                i = self.unquote(start, i)?;
+                field(Some(&self.unquoted))?;
+            } else {
+                field(Some(&self.chunk[start..i]).filter(|v| *v != self.how.null))?;
+            }
+            if !self.is(i, self.how.delimiter) {
+                return self.line_end(i);
+            }
+            i += 1;
+        }
+    }
+
+    fn is(&self, i: usize, b: u8) -> bool { self.chunk.as_bytes().get(i) == Some(&b) }
+
+    /// Where the piece at `i` ends (`ends`), or the chunk does.
+    #[inline(always)]
+    fn piece(&self, mut i: usize) -> usize {
+        let bytes = self.chunk.as_bytes();
+        while i < bytes.len() && !self.ends[usize::from(bytes[i])] {
+            i += 1;
+        }
+        i
+    }
+
+    /// The field at `start` whose first quote is at `i`, into `unquoted`; where it ends. A quote opens and closes anywhere in
+    /// a field (`a"b,c"d` is `ab,cd`); within quotes an escape before a quote or an escape is that byte, and before anything else itself.
+    fn unquote(&mut self, mut start: usize, mut i: usize) -> anyhow::Result<usize> {
+        let (chunk, quote, escape) = (self.chunk, self.how.quote, self.how.escape);
+        let bytes = chunk.as_bytes();
+        self.unquoted.clear();
+        while self.is(i, quote) {
+            self.unquoted.push_str(&chunk[start..i]);
+            (start, i) = (i + 1, i + 1);
+            loop {
+                i += bytes[i..].iter().position(|b| *b == quote || *b == escape).ok_or_else(|| coded("22P04", "unterminated CSV quoted field"))?;
+                if bytes[i] == escape && (self.is(i + 1, escape) || self.is(i + 1, quote)) {
+                    self.unquoted.push_str(&chunk[start..i]);
+                    (start, i) = (i + 1, i + 2); // (the byte after the escape starts the next piece, as itself)
+                } else if bytes[i] == quote {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            self.unquoted.push_str(&chunk[start..i]);
+            start = i + 1;
+            i = self.piece(start);
+        }
+        self.unquoted.push_str(&chunk[start..i]);
+        Ok(i)
+    }
+
+    /// `at` past the CSV line that ends at `i`: at a `\n` or a `\r\n`, or at a `\r` alone in a chunk whose first line ends at
+    /// one. The other of the two outside quotes is no line's end but a value that needed quotes, refused as Postgres refuses it.
+    #[inline(always)]
+    fn line_end(&mut self, i: usize) -> anyhow::Result<()> {
+        let two = self.is(i, b'\r') && self.is(i + 1, b'\n');
+        let cr = self.is(i, b'\r') && !two;
+        self.at = i + if two { 2 } else { 1 };
+        if i < self.chunk.len() && *self.cr.get_or_insert(cr) != cr {
+            return Err(coded("22P04", if cr { "unquoted carriage return found in data" } else { "unquoted newline found in data" }));
+        }
+        Ok(())
+    }
 }
 
 /// A field's bytes with its escapes read, as Postgres's text format reads them (`out` is cleared and filled).
@@ -133,11 +562,12 @@ fn unescape(raw: &[u8], out: &mut Vec<u8>) {
 fn unescaped(data: &[u8], at: usize) -> bool { data[..at].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 0 }
 
 /// Where the whole rows of a COPY's data end, found as the data comes: each byte is looked at once. A row ends after
-/// a newline that ends no row's data: in text format one that no backslash escapes, in CSV one outside quotes (an
-/// even number of `"` before it). `scanned` bytes of the data have been looked at, `end` is where the last whole row
-/// ends (0 when none), and `escaped` or `quoted` is the state at `scanned`.
-#[derive(Default)]
+/// a newline that ends no row's data: in text format one that no backslash escapes, in CSV one outside quotes (`quote`
+/// opens and closes them, but for one that `escape` escapes within them). `scanned` bytes of the data have been looked at,
+/// `end` is where the last whole row ends (0 when none), and `quoted` and `escaped` (the next byte is) the state at `scanned`.
 pub(crate) struct RowEnds {
+    quote: u8,
+    escape: u8,
     scanned: usize,
     end: usize,
     quoted: bool,
@@ -145,38 +575,35 @@ pub(crate) struct RowEnds {
 }
 
 impl RowEnds {
+    pub(crate) fn of(how: &Lines) -> RowEnds { RowEnds { quote: how.quote, escape: how.escape, scanned: 0, end: 0, quoted: false, escaped: false } }
+
     /// The end of the last whole row in `data` (0 when none), scanning only the bytes after the last call's.
     pub(crate) fn end(&mut self, data: &[u8], csv: bool) -> usize {
+        // (a quote that is its own escape needs no look at the next byte: a doubled one closes the quotes and opens them again)
+        let (quote, escape) = if csv { (self.quote, self.escape) } else { (b'\\', b'\\') };
+        let next = |rest: &[u8]| match quote == escape {
+            true => rest.iter().position(|&b| b == b'\n' || b == escape),
+            false => rest.iter().position(|&b| b == b'\n' || b == escape || b == quote),
+        };
         let mut at = self.scanned;
-        if csv {
-            while let Some(p) = data[at..].iter().position(|&b| b == b'"' || b == b'\n') {
-                let i = at + p;
-                if data[i] == b'"' {
-                    self.quoted = !self.quoted;
-                } else if !self.quoted {
-                    self.end = i + 1;
-                }
-                at = i + 1;
+        while let Some(p) = next(&data[at..]) {
+            let b = data[at + p];
+            at += p + 1;
+            if std::mem::take(&mut self.escaped) && p == 0 {
+                continue; // (the byte an escape was right before)
             }
-        } else {
-            while let Some(p) = data[at..].iter().position(|&b| b == b'\\' || b == b'\n') {
-                let i = at + p;
-                if i > at {
-                    self.escaped = false; // (the bytes between are neither, and each one clears an escape)
+            if csv && b == quote {
+                self.quoted = !self.quoted;
+            } else if b == b'\n' {
+                if !self.quoted {
+                    self.end = at;
                 }
-                if data[i] == b'\\' {
-                    self.escaped = !self.escaped;
-                } else {
-                    if !self.escaped {
-                        self.end = i + 1;
-                    }
-                    self.escaped = false;
-                }
-                at = i + 1;
+            } else if self.quoted || !csv {
+                self.escaped = true;
             }
-            if at < data.len() {
-                self.escaped = false; // (the bytes after the last of those are neither either)
-            }
+        }
+        if at < data.len() {
+            self.escaped = false; // (the bytes after the last of those are none of them, and the first was the escaped one)
         }
         self.scanned = data.len();
         self.end
@@ -202,20 +629,19 @@ fn next_dot(data: &[u8], mut from: usize) -> Option<usize> {
     None
 }
 
-/// Where COPY's end marker `\.` starts in `data`, or None: in text format an unescaped one followed by a newline or the
-/// data's end (other text after it is 22P04), in CSV one that is a line of its own outside quotes; any other `\.` is data.
-pub(crate) fn data_end(data: &[u8], csv: bool) -> anyhow::Result<Option<usize>> {
+/// Where COPY's end marker `\.` starts in `data`, whole rows written as `how` says, or None: in text format an unescaped one
+/// followed by a newline or the data's end (other text after it is 22P04), in CSV one that is a line of its own outside
+/// quotes; any other `\.` is data.
+pub(crate) fn data_end(data: &[u8], how: &Lines) -> anyhow::Result<Option<usize>> {
     if !data.contains(&b'\\') {
         return Ok(None); // (no backslash, no marker: a fast check first, since most COPY data has no escapes)
     }
-    let (mut at, mut quoted_to, mut quotes) = (0, 0, 0);
+    let (mut at, mut rows) = (0, RowEnds::of(how));
     while let Some(i) = next_dot(data, at) {
         let after = &data[i + 2..];
         let ends = after.is_empty() || after.starts_with(b"\n") || after.starts_with(b"\r\n");
-        if csv {
-            quotes += data[quoted_to..i].iter().filter(|&&b| b == b'"').count();
-            quoted_to = i;
-            if (i == 0 || (data[i - 1] == b'\n' && quotes % 2 == 0)) && ends {
+        if how.csv {
+            if ends && rows.end(&data[..i], true) == i {
                 return Ok(Some(i));
             }
         } else if unescaped(data, i) {
@@ -227,50 +653,6 @@ pub(crate) fn data_end(data: &[u8], csv: bool) -> anyhow::Result<Option<usize>> 
         at = i + 1;
     }
     Ok(None)
-}
-
-/// `text` (CSV, starting at a line's start outside quotes) with `""` written at each blank line outside quotes.
-/// Postgres reads a blank line as one empty unquoted field, which is NULL under the default NULL; Arrow's reader
-/// skips a blank line, but reads `""` as empty text, which its NULL test makes NULL the same way.
-pub(crate) fn csv_blank_lines(text: &str) -> Cow<'_, str> {
-    // (a blank line is a newline that starts a line, so it follows a newline or opens the text: look for those first)
-    if !(text.starts_with('\n') || text.starts_with("\r\n") || text.contains("\n\n") || text.contains("\n\r\n")) {
-        return Cow::Borrowed(text);
-    }
-    let bytes = text.as_bytes();
-    let (mut quoted, mut line, mut copied) = (false, 0, 0); // (`line`: where the current line starts, outside quotes)
-    let (mut out, mut written) = (String::new(), false);
-    let mut at = 0;
-    while let Some(p) = bytes[at..].iter().position(|&b| b == b'\n' || b == b'"') {
-        let i = at + p;
-        at = i + 1;
-        if bytes[i] == b'"' {
-            quoted = !quoted;
-            continue;
-        }
-        if !quoted {
-            if line == i || (line + 1 == i && bytes[line] == b'\r') {
-                out.push_str(&text[copied..line]);
-                out.push_str("\"\"");
-                (copied, written) = (line, true);
-            }
-            line = i + 1;
-        }
-    }
-    if !written {
-        return Cow::Borrowed(text);
-    }
-    out.push_str(&text[copied..]);
-    Cow::Owned(out)
-}
-
-/// Postgres's refusal for a COPY line with `got` fields where `names` has its columns (22P04): a line short of
-/// one names the column it lacks, a line with a field too many doesn't.
-pub(crate) fn width(names: &[String], got: usize) -> anyhow::Error {
-    match names.get(got) {
-        Some(name) => coded("22P04", format!("missing data for column \"{name}\"")),
-        None => coded("22P04", "extra data after last expected column"),
-    }
 }
 
 /// `columns`, text as a COPY's reader gave them, as `schema`'s columns: a column already of its type as it is, and
@@ -293,39 +675,37 @@ fn as_type(column: &ArrayRef, field: &Field) -> anyhow::Result<ArrayRef> {
     })
 }
 
-/// Postgres's refusal of a COPY option that must be one byte (DELIMITER, QUOTE, ESCAPE) and isn't, `'é'` or `''`:
-/// sqlparser takes one byte there and refuses the statement, so this names the option as Postgres does (0A000).
-pub(crate) fn not_one_byte(sql: &str) -> Option<anyhow::Error> {
-    static OPTION: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(delimiter|quote|escape)\s+(?:as\s+)?'((?:[^']|'')*)'").expect("a pattern"));
-    let c = OPTION.captures_iter(sql).find(|c| c[2].replace("''", "'").len() != 1)?;
-    Some(coded("0A000", format!("COPY {} must be a single one-byte character", c[1].to_lowercase())))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::AsArray;
-    use datafusion::arrow::datatypes::DataType;
-    use datafusion::arrow::array::{Int64Array, StringArray};
-    use datafusion::arrow::datatypes::Schema;
+    use datafusion::arrow::array::{AsArray, Int64Array};
+    use datafusion::arrow::datatypes::{DataType, Schema};
+    use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 
     fn names() -> [String; 2] { ["id".to_string(), "s".to_string()] }
 
+    /// The options `with` says after a COPY's STDIN or STDOUT.
+    fn options_of(with: &str, to: bool) -> anyhow::Result<(String, Lines)> { options(&mut Parser::new(&PostgreSqlDialect {}).try_with_sql(with)?, to) }
+
+    fn how(with: &str) -> Lines { options_of(with, false).expect("options").1 }
+
     /// The columns of `text` (delimited by `delimiter`), each as its values: None for a NULL.
-    fn columns(text: &str, delimiter: u8) -> Vec<Vec<Option<String>>> {
-        let given = text_columns(text, &names(), delimiter, r"\N", false).expect("columns");
-        given.iter().map(|c| c.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect()).collect()
+    fn columns(text: &str, delimiter: u8) -> Vec<Vec<Option<String>>> { read(&format!("(DELIMITER '{}')", char::from(delimiter)), text, &names()).expect("columns") }
+
+    /// `columns` of a COPY FROM's data under the options `with`, or its SQLSTATE and words.
+    fn read(with: &str, text: &str, names: &[String]) -> Result<Vec<Vec<Option<String>>>, (&'static str, String)> {
+        let given = super::columns(text, names, &how(with), true).map_err(|r| (crate::codes::of(&r.error), r.error.to_string()))?;
+        Ok(given.iter().map(|c| c.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect()).collect())
     }
+
+    /// `read` of one column's data, each value as it is written in a test.
+    fn csv(with: &str, text: &str) -> Vec<Option<String>> { read(&format!("CSV {with}"), text, &["s".to_string()]).expect("a column").remove(0) }
 
     /// Values as they are written in a test: `None` is NULL.
     fn sv(xs: &[Option<&str>]) -> Vec<Option<String>> { xs.iter().map(|x| x.map(str::to_string)).collect() }
 
     /// The SQLSTATE and message of a COPY text that is refused.
-    fn refused(text: &str, delimiter: u8) -> (&'static str, String) {
-        let Err(e) = text_columns(text, &names(), delimiter, r"\N", false) else { panic!("{text:?} answered") };
-        (crate::codes::of(&e), e.to_string())
-    }
+    fn refused(text: &str, delimiter: u8) -> (&'static str, String) { read(&format!("(DELIMITER '{}')", char::from(delimiter)), text, &names()).expect_err("refused") }
 
     fn one(name: &str, t: DataType) -> SchemaRef { Arc::new(Schema::new(vec![Field::new(name, t, true)])) }
 
@@ -372,12 +752,17 @@ b
     }
 
     /// Where the whole rows of `data` end, as one scan of all of it gives it.
-    fn scan(data: &[u8], csv: bool) -> usize { RowEnds::default().end(data, csv) }
+    fn scan(data: &[u8], csv: bool) -> usize { RowEnds::of(&form(csv)).end(data, csv) }
+
+    /// Text format or CSV, as a COPY that says no more has it.
+    fn form(csv: bool) -> Lines { how(if csv { "CSV" } else { "" }) }
+
+    fn data_end(data: &[u8], csv: bool) -> anyhow::Result<Option<usize>> { super::data_end(data, &form(csv)) }
 
     /// `data` loaded as frames of the given sizes (cycled), each as `load` cuts it: the cut is checked against one
     /// scan of what is kept, and the rows taken from the front are what comes back.
     fn load_in_frames(data: &[u8], csv: bool, sizes: &[usize]) -> Vec<u8> {
-        let (mut ends, mut kept, mut taken, mut at) = (RowEnds::default(), Vec::new(), Vec::new(), 0usize);
+        let (mut ends, mut kept, mut taken, mut at) = (RowEnds::of(&form(csv)), Vec::new(), Vec::new(), 0usize);
         for size in sizes.iter().cycle() {
             if at >= data.len() {
                 break;
@@ -467,16 +852,188 @@ b
         assert_eq!(data_end(b"1,x\n2,y\n", true).unwrap(), None);
     }
 
+    /// Each of these is Postgres 16's answer.
     #[test]
-    fn csv_blank_lines_get_an_empty_quoted_field() {
-        assert_eq!(&*csv_blank_lines("a\n\nb\n"), "a\n\"\"\nb\n");
-        assert_eq!(&*csv_blank_lines("\n\n"), "\"\"\n\"\"\n");
-        assert_eq!(&*csv_blank_lines("a\n\r\nb\n"), "a\n\"\"\r\nb\n");
-        assert_eq!(&*csv_blank_lines("\r\nx\n"), "\"\"\r\nx\n");
-        assert_eq!(&*csv_blank_lines(" \na\n"), " \na\n");
-        assert!(matches!(csv_blank_lines("\"a\n\nb\"\nc\n"), Cow::Borrowed(_)));
-        assert_eq!(&*csv_blank_lines("\"a\n\"\n\n"), "\"a\n\"\n\"\"\n");
-        assert_eq!(&*csv_blank_lines("é\n\nü\n"), "é\n\"\"\nü\n");
+    fn csv_is_read_as_postgres_reads_it() {
+        // (a field without a quote that is the NULL text is NULL; one in quotes never is)
+        assert_eq!(csv("", "a\n\n\"\"\n \n"), sv(&[Some("a"), None, Some(""), Some(" ")]));
+        assert_eq!(csv("NULL 'x'", "x\n\"x\"\nxx\n\n"), sv(&[None, Some("x"), Some("xx"), Some("")]));
+        assert_eq!(csv("NULL 'x' FORCE NULL s", "x\n\"x\"\ny\n"), sv(&[None, None, Some("y")]));
+        assert_eq!(csv("FORCE NOT NULL s", "\n\"\"\na\n"), sv(&[Some(""), Some(""), Some("a")]));
+        // (quotes hold a delimiter and a line's end, doubled are one, and open and close anywhere in a field)
+        assert_eq!(csv("", "\"a,b\"\n\"a\nb\"\n\"a\"\"b\"\n\"\"\"\"\na\"b,c\"d\n\"a\"b\"c\"\n"), sv(&[Some("a,b"), Some("a\nb"), Some("a\"b"), Some("\""), Some("ab,cd"), Some("abc")]));
+        // (an escape of its own is one before a quote or itself, within quotes)
+        assert_eq!(csv(r"ESCAPE '\'", "\"a\\\"b\"\n\"a\\\\\"\n\"a\\nb\"\na\\b\n"), sv(&[Some("a\"b"), Some("a\\"), Some("a\\nb"), Some("a\\b")]));
+        assert_eq!(csv("QUOTE ''''", "'a,b'\n'it''s'\n\"a\"\n"), sv(&[Some("a,b"), Some("it's"), Some("\"a\"")]));
+        assert_eq!(csv("DELIMITER ';'", "a,b\n\"a;b\"\né\"ü;\"\n"), sv(&[Some("a,b"), Some("a;b"), Some("éü;")]));
+        // (a line ends at any of the three, the last at the data's end too)
+        assert_eq!(csv("", "a\r\n\r\nb"), sv(&[Some("a"), None, Some("b")]));
+        assert_eq!(csv("", "a\r\"b\rc\"\r\r"), sv(&[Some("a"), Some("b\rc"), None]));
+        let two = read("CSV", "1,\n,\"\"\n", &names()).expect("two columns");
+        assert_eq!(two, [sv(&[Some("1"), None]), sv(&[None, Some("")])]);
+    }
+
+    #[test]
+    fn a_csv_line_that_is_none_is_22p04() {
+        let refusal = |text: &str| read("CSV", text, &names()).expect_err("refused");
+        for (text, words) in [
+            ("1\n", "missing data for column \"s\""),
+            ("\n", "missing data for column \"s\""),
+            ("1,2,\n", "extra data after last expected column"),
+            ("1,\"a\n2,b\n", "unterminated CSV quoted field"),
+            ("1,\"a\"\"\n", "unterminated CSV quoted field"),
+            ("1,a\n2,b\r3,c\n", "unquoted carriage return found in data"),
+            ("1,a\r2,b\n3,c\r", "unquoted newline found in data"),
+        ] {
+            assert_eq!(refusal(text), ("22P04", words.to_string()), "{text:?}");
+        }
+    }
+
+    /// A refused line is named by its number in all the data, and shown up to its end or its hundredth byte.
+    #[test]
+    fn a_refused_lines_context() {
+        let context = |with: &str, text: &str, before: usize| super::columns(text, &names(), &how(with), true).map(|_| ()).expect_err("refused").context("vv", before);
+        assert_eq!(context("CSV", "1,a\n2\n3,b\n", 0), "COPY vv, line 2: \"2\"");
+        assert_eq!(context("CSV HEADER", "id,s\n1,\"a\nb\"\n2\r\n", 10), "COPY vv, line 14: \"2\"");
+        assert_eq!(context("", "1\ta\n2\n", 0), "COPY vv, line 2: \"2\"");
+        assert_eq!(context("CSV", &"é".repeat(60), 0), format!("COPY vv, line 1: \"{}...\"", "é".repeat(50)));
+        assert_eq!((lines_in(b"a\nb\r\nc"), lines_in(b"a\rb\r"), lines_in(b"a")), (2, 2, 0));
+    }
+
+    #[test]
+    fn a_header_is_read_past_or_matched() {
+        let header = |with: &str, text: &str| read(with, text, &names()).map(|c| c[0].clone());
+        assert_eq!(header("CSV HEADER", "any,thing\n1,a\n"), Ok(sv(&[Some("1")])));
+        assert_eq!(header("(HEADER)", "any\tthing\n1\ta\n"), Ok(sv(&[Some("1")])));
+        assert_eq!(header("(FORMAT csv, HEADER match)", "id,\"s\"\n1,a\n"), Ok(sv(&[Some("1")])));
+        assert_eq!(header("(HEADER match)", "id\ts\n1\ta\n"), Ok(sv(&[Some("1")])));
+        let wrong = |text: &str| header("(FORMAT csv, HEADER match)", text).expect_err("refused");
+        assert_eq!(wrong("id\n"), ("22P04", "wrong number of fields in header line: got 1, expected 2".to_string()));
+        assert_eq!(wrong("id,S\n"), ("22P04", "column name mismatch in header line field 2: got \"S\", expected \"s\"".to_string()));
+        assert_eq!(wrong("id,\n"), ("22P04", "column name mismatch in header line field 2: got null value (\"\"), expected \"s\"".to_string()));
+        // (only the data's first line is one)
+        let later = super::columns("1,a\n", &names(), &how("CSV HEADER"), false).map_err(|r| r.error).expect("a later chunk");
+        assert_eq!(later[0].len(), 1);
+    }
+
+    /// Postgres's old spelling of the options says what the new one does.
+    #[test]
+    fn a_copys_options_in_either_spelling() {
+        for (new, old, to) in [
+            ("", "", false),
+            ("(FORMAT csv, HEADER, DELIMITER ';', NULL 'x', QUOTE '''', ESCAPE '\\')", "WITH CSV HEADER DELIMITER AS ';' NULL 'x' QUOTE '''' ESCAPE AS '\\'", false),
+            ("WITH (FORMAT 'csv', FORCE_NOT_NULL (A, \"B\"), FORCE_NULL (c))", "DELIMITER ',' CSV FORCE NOT NULL a, \"B\" FORCE NULL c;", false),
+            ("(FORMAT csv, FORCE_QUOTE *, HEADER 1)", "CSV HEADER FORCE QUOTE *", true),
+            ("(FORMAT csv, FORCE_QUOTE (a), HEADER ON, FREEZE off)", "FREEZE CSV HEADER FORCE QUOTE a", true),
+            ("(FORMAT binary)", "BINARY", true),
+            ("(ENCODING 'UTF-8', HEADER false, DELIMITER E'\\x01')", "ENCODING 'utf8' DELIMITER E'\\x01'", false),
+        ] {
+            assert_eq!(options_of(new, to).expect(new), options_of(old, to).expect(old), "{new}");
+        }
+        assert_eq!(how("(FORMAT CSV, FORCE_NOT_NULL (A, \"B\"))").force_not_null, ["a", "B"]);
+        let csv = how("CSV QUOTE '|'");
+        assert_eq!((csv.quote, csv.escape, csv.delimiter, csv.null.as_str()), (b'|', b'|', b',', ""));
+    }
+
+    /// No option is dropped in silence: each is done or refused, with Postgres 16's SQLSTATE where Postgres refuses it.
+    #[test]
+    fn a_copys_options_refused() {
+        for (with, to, code, words) in [
+            ("(FORMAT nope)", false, "22023", "COPY format \"nope\" not recognized"),
+            ("(FORMAT)", false, "42601", "format requires a parameter"),
+            ("(FORMAT csv, FORMAT csv)", false, "42601", "conflicting or redundant options"),
+            ("(NOPE 1)", false, "42601", "option \"nope\" not recognized"),
+            ("(HEADER maybe)", false, "42601", "header requires a Boolean value or \"match\""),
+            ("(FREEZE maybe)", false, "42601", "freeze requires a Boolean value"),
+            ("(FORMAT csv, FORCE_NULL 'a')", false, "22023", "argument to option \"force_null\" must be a list of column names"),
+            ("(DELIMITER 'é')", false, "0A000", "COPY delimiter must be a single one-byte character"),
+            ("CSV QUOTE 'ab'", false, "0A000", "COPY quote must be a single one-byte character"),
+            ("CSV ESCAPE ''", false, "0A000", "COPY escape must be a single one-byte character"),
+            ("(DELIMITER 'a')", false, "22023", "COPY delimiter cannot be \"a\""),
+            ("CSV DELIMITER E'\\n'", false, "22023", "COPY delimiter cannot be newline or carriage return"),
+            ("CSV DELIMITER '\"'", false, "22023", "COPY delimiter and quote must be different"),
+            ("NULL E'a\\n'", false, "22023", "COPY null representation cannot use newline or carriage return"),
+            ("CSV NULL 'a,b'", false, "0A000", "COPY delimiter must not appear in the NULL specification"),
+            ("CSV NULL '\"'", false, "0A000", "CSV quote character must not appear in the NULL specification"),
+            ("(QUOTE '|')", false, "0A000", "COPY quote available only in CSV mode"),
+            ("(ESCAPE '|')", false, "0A000", "COPY escape available only in CSV mode"),
+            ("(FORCE_QUOTE *)", true, "0A000", "COPY force quote available only in CSV mode"),
+            ("(FORCE_NULL (a))", false, "0A000", "COPY force null available only in CSV mode"),
+            ("CSV FORCE QUOTE *", false, "0A000", "COPY force quote only available using COPY TO"),
+            ("CSV FORCE NOT NULL a", true, "0A000", "COPY force not null only available using COPY FROM"),
+            ("CSV FORCE NULL a", true, "0A000", "COPY force null only available using COPY FROM"),
+            ("(HEADER match)", true, "0A000", "cannot use \"match\" with HEADER in COPY TO"),
+            ("BINARY DELIMITER ','", true, "42601", "cannot specify DELIMITER in BINARY mode"),
+            ("(FORMAT binary, HEADER)", true, "0A000", "cannot specify HEADER in BINARY mode"),
+            ("(DEFAULT 'd')", true, "0A000", "COPY DEFAULT only available using COPY FROM"),
+            ("CSV FORCE a", false, "42601", "syntax error at or near \"a\""),
+            ("CSV nope", false, "42601", "syntax error at or near \"nope\""),
+            ("(FORMAT csv) HEADER", false, "42601", "syntax error at or near \"HEADER\""),
+            // (what Postgres does and this doesn't, by its name)
+            ("(FORMAT binary)", false, "0A000", "in binary format isn't taken yet: send the rows as text or CSV"),
+            ("(DEFAULT 'd')", false, "0A000", "DEFAULT option isn't taken yet"),
+            ("(ENCODING 'latin1')", false, "0A000", "ENCODING 'latin1' isn't taken"),
+            ("CSV WHERE a > 1", false, "0A000", "WHERE isn't taken"),
+        ] {
+            let e = options_of(with, to).expect_err(with);
+            assert_eq!((crate::codes::of(&e), e.to_string().contains(words)), (code, true), "{with}: {e}");
+        }
+        let forced = how("CSV FORCE NULL b");
+        assert!(forced.names(&["a".into(), "b".into()]).is_ok());
+        let e = forced.names(&["a".into()]).expect_err("b isn't copied");
+        assert_eq!((crate::codes::of(&e), e.to_string()), ("42P10", "FORCE_NULL column \"b\" not referenced by COPY".to_string()));
+    }
+
+    /// A line as COPY TO writes it is Postgres 16's, and read back is what it was.
+    #[test]
+    fn a_line_written_as_postgres_writes_it() {
+        let line = |with: &str, values: &[Option<&str>]| {
+            let (how, mut line) = (options_of(with, true).expect(with).1, bytes::BytesMut::new());
+            for (i, v) in values.iter().enumerate() {
+                how.write(&mut line, (i, values.len()), v.map(str::as_bytes), how.quotes(&names()[i]));
+            }
+            String::from_utf8(line.to_vec()).expect("text")
+        };
+        for (with, values, want) in [
+            ("CSV", [Some(""), None], "\"\",\n"),
+            ("CSV", [Some("a,b"), Some("a\"b")], "\"a,b\",\"a\"\"b\"\n"),
+            ("CSV", [Some("a\nb"), Some("a\rb")], "\"a\nb\",\"a\rb\"\n"),
+            ("CSV", [Some("\\."), Some(" é")], "\\., é\n"),
+            ("CSV NULL 'NA'", [Some("NA"), None], "\"NA\",NA\n"),
+            ("CSV NULL 'NA'", [Some("BANANA"), Some("")], "BANANA,\n"),
+            ("CSV FORCE QUOTE *", [Some("a"), None], "\"a\",\n"),
+            ("CSV FORCE QUOTE s", [Some("a"), Some("b")], "a,\"b\"\n"),
+            ("CSV ESCAPE '\\'", [Some("a\"b"), Some("a\\,")], "\"a\\\"b\",\"a\\\\,\"\n"),
+            ("CSV QUOTE '''' DELIMITER ';'", [Some("a;b"), Some("it's")], "'a;b';'it''s'\n"),
+            ("", [Some("a\tb\nc\rd\\e"), None], "a\\tb\\nc\\rd\\\\e\t\\N\n"),
+            ("", [Some("\u{8}\u{b}\u{c}"), Some("")], "\\b\\v\\f\t\n"),
+            ("DELIMITER '|' NULL ''", [Some("a|b"), None], "a\\|b|\n"),
+        ] {
+            assert_eq!(line(with, &values), want, "{with}");
+            if !with.contains("QUOTE *") && !with.contains("QUOTE s") {
+                let back = read(with, want, &names()).expect(with);
+                assert_eq!(back, values.map(|v| sv(&[v])), "{with}: {want:?}");
+            }
+        }
+        assert_eq!(line("CSV", &[Some("\\.")]), "\"\\.\"\n"); // (alone on its line it would end the data)
+    }
+
+    /// The rows' ends follow the COPY's own quote and escape, however the data are cut into frames.
+    #[test]
+    fn csv_rows_end_by_the_copys_quote_and_escape() {
+        for (with, data, end) in [
+            ("CSV QUOTE ''''", "1,'a\nb'\n2,\"\n3,'x\n", 12),
+            (r"CSV ESCAPE '\'", "\"a\\\"\nb\"\nc\\\n\"d\\\\\"\n\"e\\\"\n", 17),
+            (r"CSV ESCAPE '\'", "\"a\\nb\"\n\"c", 7),
+        ] {
+            assert_eq!(RowEnds::of(&how(with)).end(data.as_bytes(), true), end, "{with} {data:?}");
+            for split in 1..data.len() {
+                let mut ends = RowEnds::of(&how(with));
+                ends.end(&data.as_bytes()[..split], true);
+                assert_eq!(ends.end(data.as_bytes(), true), end, "{with} split at {split}");
+            }
+        }
+        assert_eq!(super::data_end(b"'a\n\\.\n'\n\\.\n", &how("CSV QUOTE ''''")).expect("read"), Some(8));
     }
 
     #[test]
@@ -487,12 +1044,10 @@ b
     }
 
     #[test]
-    fn crlf_line_ends_and_the_header() {
+    fn crlf_line_ends_and_the_end_marker() {
         let got = columns("1\tx\r\n2\ty\r\n", b'\t');
         assert_eq!(got[0], sv(&[Some("1"), Some("2")]));
         assert_eq!(got[1], sv(&[Some("x"), Some("y")]));
-        let with_header = text_columns("id\ts\n1\ta\n", &names(), b'\t', r"\N", true).expect("header");
-        assert_eq!(with_header[0].as_string::<i32>().iter().collect::<Vec<_>>(), vec![Some("1")]);
         let data = b"1\ta\n\\.\n2\tb\n";
         let end = data_end(data, false).expect("marker").expect("found");
         assert_eq!(columns(std::str::from_utf8(&data[..end]).unwrap(), b'\t')[0], sv(&[Some("1")]));
@@ -563,14 +1118,5 @@ b
         let column: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
         let b = typed(vec![column.clone()], &one("n", DataType::Int64)).expect("kept");
         assert!(Arc::ptr_eq(b.column(0), &column));
-    }
-
-    #[test]
-    fn an_option_of_more_or_less_than_one_byte_is_refused_as_postgres_refuses_it() {
-        let refused = |sql: &str| super::not_one_byte(sql).map(|e| (crate::codes::of(&e), e.to_string()));
-        assert_eq!(refused("COPY t FROM STDIN WITH (DELIMITER 'é')"), Some(("0A000", "COPY delimiter must be a single one-byte character".into())));
-        assert_eq!(refused("COPY t FROM STDIN WITH (FORMAT csv, QUOTE '')").map(|r| r.1), Some("COPY quote must be a single one-byte character".into()));
-        assert_eq!(refused("copy t from stdin delimiter as '||'").map(|r| r.1), Some("COPY delimiter must be a single one-byte character".into()));
-        assert_eq!(refused("COPY t FROM STDIN WITH (FORMAT csv, ESCAPE '''', DELIMITER ';')"), None, "'''' is one quote");
     }
 }
