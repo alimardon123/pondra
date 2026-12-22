@@ -312,7 +312,7 @@ fn rows_of(m: &TableMeta) -> u64 { m.files.iter().map(|f| f.rows).sum::<u64>() +
 async fn ask_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<datafusion::prelude::DataFrame> {
     let sql = crate::routines::expand(lake, sql, scope).await?;
     let sql = crate::sys::planned(&sql)?.into_owned();
-    let ctx = crate::query::session_for(lake, &sql, "", None, scope).await?;
+    let ctx = crate::pg_catalog::session_for_ask(lake, &sql, scope).await?;
     crate::engine::sql(&ctx, &sql).await
 }
 

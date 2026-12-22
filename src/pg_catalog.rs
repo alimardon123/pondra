@@ -124,8 +124,20 @@ pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
 /// MERGE reads), `query::session_for`'s, with Postgres's catalog and its functions where the query reads them
 /// (`of_write`), as a SELECT's has them: `INSERT INTO t SELECT 's'::regclass::oid`, `UPDATE t SET o = 's'::regclass`.
 pub(crate) async fn session_for_write(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    session_with(lake, sql, upto, scope, of_write(sql)).await
+}
+
+/// `session_for_write`'s, for what the front asks of a query before it is planned (`host::ask_of`: its FROM's columns, where a
+/// WHERE names one of its list's aliases). A query over the catalog asks it as it is described too, where no door's word says
+/// that it speaks Postgres: its tables' names do (`names_catalog`). It was told that `pg_depend` isn't there.
+pub(crate) async fn session_for_ask(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    session_with(lake, sql, None, scope, of_write(sql) || names_catalog(sql)).await
+}
+
+/// `query::session_for`'s session for `sql`, with Postgres's catalog if `catalog`.
+async fn session_with(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope, catalog: bool) -> Result<SessionContext> {
     let ctx = crate::query::session_for(lake, sql, "", upto, scope).await?;
-    if of_write(sql) {
+    if catalog {
         let user = POSTGRES.try_with(|s| s.user.clone()).ok().flatten().map_or_else(|| scope.user(), |u| u.to_string());
         register(&ctx, lake, &user, sql).await?;
     }
