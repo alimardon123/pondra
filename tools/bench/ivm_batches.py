@@ -30,13 +30,15 @@ lines, `rerun::scans_read`) and the files it read, skipped and the objects it fe
 against DuckDB's. `--rounds N` runs it N times, each on a fresh node; the summary gives each view's median seconds over
 the batches after the first (whose run is a first run, whole), their ratio, and whether every batch's by-key run read
 at most the rows of the whole one. `--view` picks the query (`VIEWS`): q5 (TPC-H Q5, six tables), keys (lineitem and
-orders by order key, with a median), dims (orders by a keyed customer's segment, customers changed in every batch), or
-order (lineitem, orders and a keyed customer with a long past, after a CHECKPOINT). `--keys K` cuts each batch after
-the first to K order keys' orders and lines (a small commit; with `kept`, its time from commit to answer).
+orders by order key, with a median), dims (orders by a keyed customer's segment, customers changed in every batch),
+order (lineitem, orders and a keyed customer with a long past, after a CHECKPOINT), or fraud (a payment's card's
+spending over the last 1, 7 and 30 days, joined to the card). `--keys K` cuts each batch after the first to K order
+keys' orders and lines (a small commit; with `kept`, its time from commit to answer): `--keys 250` is about 1,000
+lines. fraud's payments come by their dates: all but the newest in batch 1, then K a batch (1,000 by default).
 
   ivm_batches.py [--sf 10] [--batches 10] [--engines pondra,feldera,duckdb] [--modes kept,rerun,load,tick] [--data DIR]
-                 [--first K] [--view q5|keys|dims|order] [--rounds N] [--keys K] [--history N]
-                 [--feldera-api URL] [--feldera-workers N]    (PONDRA_BIN: the Pondra binary)
+                 [--first K] [--view q5|keys|dims|order|fraud] [--rounds N] [--keys K] [--history N]
+                 [--feldera-api URL] [--feldera-workers N] [--feldera-rows N]    (PONDRA_BIN: the Pondra binary)
 
 Written by a Haiku worker, reviewed by the thread
 """
@@ -69,14 +71,24 @@ VIEWS = {
     "order": (["customer", "orders", "lineitem"], "SELECT c_custkey, o_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, count(*) AS lines "
               "FROM lineitem, orders, customer WHERE l_orderkey = o_orderkey AND o_custkey = c_custkey GROUP BY c_custkey, o_orderkey", ("customer",),
               "SELECT count(*), sum(lines), sum(revenue), sum(CAST(o_orderkey AS DOUBLE) * lines), sum(CAST(c_custkey AS DOUBLE) * revenue) FROM {src}"),
+    # Features a fraud model reads: each payment with its card's spending over the last 1, 7 and 30 days, the amounts
+    # DECIMAL. The cards are TPC-H's suppliers (600 payments each over seven years, so a run that reads a touched card's
+    # whole past shows it) and the payments its lines, in the order they were made (`payments`).
+    "fraud": (["supplier", "lineitem"], "SELECT l_orderkey, l_linenumber, l_suppkey, s_nationkey, l_shipdate, l_extendedprice, "
+              + ", ".join(f"{f} OVER (PARTITION BY l_suppkey ORDER BY l_shipdate RANGE BETWEEN INTERVAL '{d} days' PRECEDING AND CURRENT ROW) AS {n}_{d}d"
+                          for d in (1, 7, 30) for f, n in (("sum(l_extendedprice)", "spent"), ("count(*)", "payments"), ("avg(l_extendedprice)", "mean")))
+              + " FROM lineitem JOIN supplier ON l_suppkey = s_suppkey", (),
+              "SELECT count(*), sum(spent_1d), sum(payments_7d), sum(mean_30d), sum(CAST(l_orderkey AS DOUBLE) * payments_30d), sum(CAST(l_suppkey AS DOUBLE) * spent_7d) FROM {src}"),
 }
 NAME, KEYED = "q5", ()  # (the view: --view)
 TEXT = VIEW = Q5
 ANSWER = "SELECT n_name, revenue FROM q5"
 ANSWER_OF = VIEWS["q5"][3]
 FIRST = 1  # (the parts batch 1 takes: --first)
+BATCHES = 0  # (the batches, batch 1 among them)
 KEYS = 0  # (order keys a later batch keeps: --keys; 0 keeps the part whole)
 CHANGED = 1000  # (customers a later batch changes, a keyed customer's)
+FELDERA_ROWS = 1_000_000  # (rows a request to Feldera holds: --feldera-rows)
 HISTORY = 0  # (rounds of changes to a tenth of the customers after batch 1, its past before the ticks: --history)
 
 
@@ -95,9 +107,10 @@ def generate(sf, b, data):
 
 
 def cast_schema(s):
-    """Decimals as float64 and strings as large_string (singlenode.py's prepare casts decimals; Feldera wants large_string)."""
+    """Decimals as float64 (but `fraud`'s, whose windows sum money) and strings as large_string (singlenode.py's prepare
+    casts decimals; Feldera wants large_string)."""
     def to(t):
-        if pa.types.is_decimal(t):
+        if pa.types.is_decimal(t) and NAME != "fraud":
             return pa.float64()
         if pa.types.is_string(t) or pa.types.is_string_view(t):
             return pa.large_string()
@@ -105,10 +118,10 @@ def cast_schema(s):
     return pa.schema([pa.field(f.name, to(f.type)) for f in s])
 
 
-def ddl(t, data, materialized=False):
-    """CREATE TABLE for `t`, its columns from part 1's schema as tpc_lanes.sql_type spells them; a keyed one (`KEYED`)
-    with its first column for its key, as each engine's upsert takes it."""
-    cols = [f"{f.name} {tpc_lanes.sql_type(f.type)}" for f in cast_schema(pq.read_schema(part_path(data, t, 1)))]
+def ddl(t, data, materialized=False, named=None):
+    """CREATE TABLE for `t`, its columns from part 1's schema as tpc_lanes.sql_type spells them (`named`: these alone); a
+    keyed one (`KEYED`) with its first column for its key, as each engine's upsert takes it."""
+    cols = [f"{f.name} {tpc_lanes.sql_type(f.type)}" for f in cast_schema(pq.read_schema(part_path(data, t, 1))) if named is None or f.name in named]
     if t in KEYED:
         cols[0] += " PRIMARY KEY"
     return f"CREATE TABLE {t} ({', '.join(cols)})" + (" WITH ('materialized' = 'true')" if materialized else "")
@@ -117,6 +130,8 @@ def ddl(t, data, materialized=False):
 def batch(data, i):
     """Batch i's tables in insert order, read and cast: [(table, rows, Arrow table)]. Batch 1 is parts 1..FIRST,
     batch i after it part FIRST + i - 1."""
+    if NAME == "fraud":
+        return payments(data, i)
     out = []
     parts = range(1, FIRST + 1) if i == 1 else [FIRST + i - 1]
     for t in TABLES:
@@ -137,7 +152,22 @@ def batch(data, i):
     return out
 
 
-FIRSTS = {}  # (batch 1's customers, by data folder)
+FIRSTS = {}  # (batch 1's customers, by data folder; `fraud`'s payments)
+
+
+def payments(data, i):
+    """`fraud`'s batch i: its payments (TPC-H's lines) in the order they were made, as a card's arrive. Batch 1 is the cards
+    and every payment but the newest; each later batch the next `KEYS` of those (1,000 by default)."""
+    whole = lambda t: pa.concat_tables([pq.read_table(part_path(data, t, j)) for j in range(1, FIRST + BATCHES)])
+    if data not in FIRSTS:
+        lines = whole("lineitem")
+        FIRSTS[data] = lines.cast(cast_schema(lines.schema)).sort_by("l_shipdate")
+    lines, k = FIRSTS[data], KEYS or 1000
+    first = lines.num_rows - (BATCHES - 1) * k
+    if i > 1:
+        return [("lineitem", k, lines.slice(first + (i - 2) * k, k))]
+    cards = whole("supplier")
+    return [("supplier", cards.num_rows, cards.cast(cast_schema(cards.schema))), ("lineitem", first, lines.slice(0, first))]
 
 
 def changed(data, i, n, at=0):
@@ -161,10 +191,10 @@ def prep(data, i, encode):
     return [(t, n, encode(tab)) for t, n, tab in batch(data, i)]
 
 
-def chunked(encode):
-    """`encode` over a table's pieces of at most a million rows, one request each: Pondra takes a body of at most 1 GiB,
+def chunked(encode, rows=1_000_000):
+    """`encode` over a table's pieces of at most `rows` rows, one request each: Pondra takes a body of at most 1 GiB,
     and Feldera's manager gives up on an ingress request after 30 s (an SF10 lineitem part is 6 M rows)."""
-    return lambda tab: [encode(tab.slice(i, 1_000_000)) for i in range(0, max(tab.num_rows, 1), 1_000_000)]
+    return lambda tab: [encode(tab.slice(i, rows)) for i in range(0, max(tab.num_rows, 1), rows)]
 
 
 def ipc(tab):
@@ -253,17 +283,20 @@ def totals(batches):
     return {"batches": batches, "cpu_s": round(sum(b["cpu_s"] for b in batches), 3), "wall_s": round(sum(b["wall_s"] for b in batches), 3)}
 
 
-def run_duckdb(data, B):
+def run_duckdb(data, B, whole):
+    """The reference. Not `whole` (DuckDB isn't measured): its tables, held in memory, have only the columns the view reads,
+    so SF100's fit beside nothing else."""
     import duckdb
     con = duckdb.connect()
+    reads = {t: [c for c in pq.read_schema(part_path(data, t, 1)).names if whole or t in KEYED or re.search(rf"\b{c}\b", VIEW)] for t in TABLES}
     for t in TABLES:
-        con.execute(ddl(t, data))
+        con.execute(ddl(t, data, named=reads[t]))
     want = []
 
     def insert(parts):
         for t, _, tab in parts:
             con.register(f"arrow_{t}", tab)
-            con.execute(f"INSERT {'OR REPLACE ' if t in KEYED else ''}INTO {t} SELECT * FROM arrow_{t}")
+            con.execute(f"INSERT {'OR REPLACE ' if t in KEYED else ''}INTO {t} SELECT {', '.join(reads[t])} FROM arrow_{t}")
 
     def answer(i):
         want.append(con.execute(ANSWER_OF.format(src=f"({VIEW})")).fetchall())
@@ -313,7 +346,7 @@ def run_feldera(mode, data, want, api, workers, meta):
 
         answer = answer_fn(mode, want, lambda: p.query(ANSWER), lambda: p.query(TEXT))
         try:
-            res = drive(f"feldera {mode}", len(want), lambda i: prep(data, i, chunked(parquet)), insert, answer, lambda: p.stats()[0])
+            res = drive(f"feldera {mode}", len(want), lambda i: prep(data, i, chunked(parquet, FELDERA_ROWS)), insert, answer, lambda: p.stats()[0])
         finally:
             mb = peak.stop()
     finally:
@@ -357,7 +390,7 @@ def refresh(node, name, want):
     last = f"SELECT id, why, peak_memory, CAST(ended AS BIGINT) - CAST(started AS BIGINT) AS us FROM pondra.runs WHERE routine = '{name}' ORDER BY started DESC LIMIT 1"
     before = (harness.sql(PORT, last) or [{}])[0].get("id")
     at, c0, t0 = os.path.getsize(node.log), counters(PORT), time.time()
-    harness.sql(PORT, f"REFRESH MATERIALIZED VIEW {name}")
+    harness.call(PORT, "POST", "/sql", f"REFRESH MATERIALIZED VIEW {name}".encode(), timeout=600)  # (a whole run over millions of rows)
     wall, c1 = time.time() - t0, counters(PORT)
     rows, own, work = traced(node.log, at, name)
     deadline, run = time.time() + 10, {}
@@ -455,10 +488,12 @@ def main():
     ap.add_argument("--data", help="tpchgen's parts (default /tmp/ivm-tpch-sf{SF}-b{B}; made if missing)")
     ap.add_argument("--feldera-api", default="http://127.0.0.1:8080")
     ap.add_argument("--feldera-workers", type=int, default=os.cpu_count())
+    ap.add_argument("--feldera-rows", type=int, default=1_000_000, help="rows a request to Feldera holds (fewer where a big state makes one take 30 s)")
     a = ap.parse_args()
-    global FIRST, KEYS, HISTORY, NAME, TABLES, VIEW, KEYED, ANSWER_OF, TEXT, ANSWER
+    global FIRST, BATCHES, KEYS, HISTORY, NAME, TABLES, VIEW, KEYED, ANSWER_OF, TEXT, ANSWER, FELDERA_ROWS
     FIRST, n = a.first, a.batches - a.first + 1  # (n batches)
-    KEYS, HISTORY, NAME = a.keys, a.history, a.view
+    BATCHES = n
+    KEYS, HISTORY, NAME, FELDERA_ROWS = a.keys, a.history, a.view, a.feldera_rows
     TABLES, VIEW, KEYED, ANSWER_OF = VIEWS[a.view]
     if a.view != "q5":
         TEXT, ANSWER = ANSWER_OF.format(src=f"({VIEW})"), ANSWER_OF.format(src=NAME)
@@ -467,7 +502,7 @@ def main():
     generate(a.sf, a.batches, data)
     out = {"suite": f"tpch-{a.view}-batches", "sf": a.sf, "batches": n, "parts": a.batches, "first": a.first, "keys": a.keys, "history": a.history, "cores": os.cpu_count()}
     try:
-        dk, want = run_duckdb(data, n)  # (the reference, always)
+        dk, want = run_duckdb(data, n, "duckdb" in engines)  # (the reference, always)
     except Exception as e:
         dk, want = err(e), [None] * n
     if "duckdb" in engines:
