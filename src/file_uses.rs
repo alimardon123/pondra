@@ -224,7 +224,7 @@ async fn send(lake: &Lake, path: &str, uses: Vec<Used>, version: &str) -> Result
         return carry_out(lake, path, uses, version.to_string()).await.map(|_| ());
     }
     let d = crate::ddl::Ddl::Uses { path: path.to_string(), uses, version: version.to_string() };
-    Box::pin(crate::write::send(&lake.url, crate::write::Request::Ddl(d, None), &lake.node)).await.map(|_| ()) // (boxed: `send` leads back to `ddl`)
+    Box::pin(crate::write::send(&lake.url, crate::write::Request::Ddl(d, None, None), &lake.node)).await.map(|_| ()) // (boxed: `send` leads back to `ddl`)
 }
 
 /// `Ddl::Uses` as the leader carries it out, under the lake's lock: the entry written, or deleted (no uses), for the file as the

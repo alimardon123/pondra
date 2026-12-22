@@ -79,6 +79,7 @@ kv catalog
 lake_files catalog
 lake_scan catalog
 lake_lock catalog
+landing catalog
 log catalog
 manifest catalog
 members catalog
@@ -132,6 +133,7 @@ change_feed engine
 cluster engine
 follow engine
 constraints engine
+backends engine
 copy engine
 cursors engine
 ddl engine
@@ -308,6 +310,7 @@ txn engine
 types engine
 undrop engine
 unnest_deep engine
+untyped engine
 users engine
 vars engine
 versions engine
@@ -327,7 +330,7 @@ zones engine
 # engine: Postgres's SQL, which every session speaks, a page's too (lib.rs builds it without the doors): its functions, JSON,
 # casts and text forms, the column types it names at every door (`statement::Stamps`) and its catalog, the SQL door's
 # information_schema, all registered by the `postgres` built-in (`pg_functions::POSTGRES`). The Postgres door itself (its
-# listener and wire: pg, pg_values, pg_copy) stays on the extensions floor, as `postgres`.
+# listener and wire: pg, pg_params, pg_values, pg_copy) stays on the extensions floor, as `postgres`.
 duck_json engine
 pg_bytea engine
 pg_casts engine
@@ -388,6 +391,7 @@ publish extensions:semantic
 ossie extensions:semantic
 pg extensions:postgres
 pg_copy extensions:postgres
+pg_params extensions:postgres
 pg_values extensions:postgres
 pyfn extensions:python
 python extensions:python
@@ -421,5 +425,6 @@ service hosts
 shell hosts
 sync hosts
 served_tests hosts
+pg_tools_tests hosts
 built_tests hosts
 entry_templates hosts

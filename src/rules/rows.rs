@@ -11,10 +11,13 @@ use datafusion::sql::sqlparser::ast;
 pub fn is_word(text: &str) -> bool { text.trim().eq_ignore_ascii_case("default") }
 
 /// A column's default as SQL, for an INSERT that leaves the column out (its rows are cast to
-/// the table's types after).
+/// the table's types after). A time it writes for a TIMESTAMPTZ says it is in UTC, where a DEFAULT is worked out, since
+/// the statement it goes into is read in its session's zone (`zones::default_in`).
 #[cfg(feature = "lake")]
 pub(crate) fn default_sql(meta: &TableMeta, column: &str) -> Option<String> {
-    Some(format!("({})", meta.col(meta.stored(column)?)?.default.as_ref()?))
+    let c = meta.col(meta.stored(column)?)?;
+    let text = c.default.as_ref()?;
+    Some(format!("({})", crate::zones::default_in(text, &c.dtype, "+00:00").as_ref().unwrap_or(text)))
 }
 
 /// The SQL for a value written for `column`: the word DEFAULT is the column's default (NULL with none), as Postgres
@@ -124,7 +127,7 @@ fn is_default(e: &ast::Expr) -> bool { matches!(e, ast::Expr::Identifier(i) if i
 /// Does this `VALUES` item say DEFAULT within it, as a mark around it does (`spark_stored(DEFAULT, zone)`: a Spark session's
 /// write marks each of a column's values, its DEFAULTs too, 12-06 audit M3)? The word stands for the column's default
 /// wherever it is in the item (`rows_for`).
-fn holds_default(e: &ast::Expr) -> bool { crate::walk::visit_expressions(e, |x| if is_default(x) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break() }
+pub(crate) fn holds_default(e: &ast::Expr) -> bool { crate::walk::visit_expressions(e, |x| if is_default(x) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break() }
 
 /// `item` with each DEFAULT within it the column's default, `default` (its SQL), as a tree.
 fn with_default_tree(item: &ast::Expr, default: &str) -> Result<ast::Expr> {
@@ -178,6 +181,18 @@ impl Whole<'_> {
                 }
             }
             Whole::Sql(s) => s.clone(),
+        }
+    }
+
+    /// `values` in place of the rows' own of a `VALUES`, each by its row and its place among `names`, the columns the statement
+    /// gives (a call's number worked out: `seq::answered`).
+    #[cfg(feature = "lake")]
+    pub(crate) fn fill(&mut self, names: &[String], values: Vec<(usize, usize, ast::Expr)>) {
+        let Whole::Values(columns, rows) = self else { return };
+        for (row, i, value) in values {
+            if let Some(at) = columns.iter().position(|c| *c == names[i]) {
+                rows[row][at] = Cell::Filled(value);
+            }
         }
     }
 
@@ -236,15 +251,15 @@ pub(crate) fn rows_for_parsed(table: &str, columns: &[String], names: &[String],
     Ok(whole_unchecked(table, columns, names, query, parsed, default)?.sql())
 }
 
-/// The names of an INSERT's column list, as the table has them: 42703 for a column it hasn't, 42701 for one named twice.
-fn named(table: &str, columns: &[String], names: &[String], scope: &crate::rights::Scope) -> Result<()> {
+/// The names of an INSERT's column list, or a COPY's, as the table has them: 42703 for a column it hasn't, 42701 for one named twice.
+pub(crate) fn named(table: &str, columns: &[String], names: &[String], scope: &crate::rights::Scope) -> Result<()> {
     if let Some(n) = names.iter().find(|n| !columns.contains(n)) {
         // (its columns, unless the scope is a user's with grants: they may be ones it may not read, which no answer names)
         let listed = if scope.whole() { format!(" (its columns: {})", columns.join(", ")) } else { String::new() };
         return Err(crate::codes::coded("42703", format!("column \"{n}\" of relation \"{table}\" does not exist{listed}")));
     }
     if let Some((_, n)) = names.iter().enumerate().find(|(i, n)| names[..*i].contains(n)) {
-        return Err(crate::codes::coded("42701", format!("column \"{n}\" specified more than once (INSERT INTO {table})")));
+        return Err(crate::codes::coded("42701", format!("column \"{n}\" specified more than once")));
     }
     Ok(())
 }

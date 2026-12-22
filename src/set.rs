@@ -4,27 +4,35 @@
 //!
 //! - A `datafusion.*` name is one of DataFusion's options (`datafusion.execution.time_zone`,
 //!   `datafusion.execution.batch_size`, …), checked as it is set. The session's queries use it,
-//!   so they run on its node and aren't answered from the result cache. `datafusion.runtime.*` is
-//!   the node's (its memory), not a session's.
+//!   so they run on its node and aren't answered from the result cache (`pins`), and a change it sends the leader says
+//!   those that can change what it writes (`sent`). `datafusion.runtime.*` is the node's (its memory), not a session's.
+//! - The time zone is one of them that keeps neither to itself, since drivers send one on every connection: a query's
+//!   parts carry it to the other nodes (`spmd::Slice::zone`), and an answer is remembered under it (`zone`).
 //! - A session's own settings Pondra reads (`search_path`, `lock_timeout`, …: `SESSION`) and the node's a session may set
 //!   over it (`statement_timeout`, `default_table_format`: `settings::Setting::session`) are entries of the settings
 //!   table, checked as each is set: a value not of its kind, or one Pondra does another way, is refused, and so is a
 //!   node's own setting, by its name or another engine's (`memory_limit`), saying how a node is given it. `SHOW ALL` and
 //!   `pondra.settings` list them, with what each is now (`now`). `TIME ZONE` and `timezone` are DataFusion's
 //!   `datafusion.execution.time_zone`.
-//! - Any other name without a dot is Postgres's (`extra_float_digits`, `DateStyle`, …): kept and shown by `SHOW`,
-//!   whatever it is, as clients set many on connect.
+//! - Any other setting of Postgres 16's (`extra_float_digits`, `DateStyle`, …: `POSTGRES`) is kept and shown by `SHOW`, as
+//!   clients set many on connect; most do nothing here. A name neither has is refused (42704), and one with a dot is a
+//!   setting of the client's own (`my.tenant`), kept as given: `current_setting('my.tenant')` reads it, as '' once it is unset
+//!   (`placeholder`).
+//! - Each change comes in by `change`, which keeps it with the open transaction, or with the statements it was sent with
+//!   (a Query of several, a pipeline, a script: `txn::Block`): a ROLLBACK or an error undoes it, and `SET LOCAL` lasts until
+//!   they end (`txn::Sets`). RESET goes back to what the session began with (`Session::start`).
 //! - A prepared statement is kept as its text. `EXECUTE` puts its arguments where `$1`, `$2`, …
 //!   were (cast to the types `PREPARE` gave) and runs it as if it were sent: a query or a write.
 use crate::answer::Kind;
 use crate::settings::{session as own, Kind::{Bool, Int, List, Text, Time}, Scope, Setting, Topic, Unset::{Is, No}, Who};
 use crate::store::Lake;
+use crate::temp::{Session, Settings};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::logical_expr::{LogicalPlan, SetVariable, Statement as Plan};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, Reset, Set, Statement, Value, VisitorMut};
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
 use std::ops::ControlFlow;
 
 pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: a Postgres connection's, the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _), or a script's (send it with the statements that use it)";
@@ -32,7 +40,7 @@ pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: 
 /// Is this one of the statements kept here? (`USE`, too: the session's search path, `path.rs`.)
 pub fn is(sql: &str) -> bool {
     let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_uppercase();
-    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE")
+    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE" | "UNLISTEN" | "LOCK")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
 }
@@ -40,13 +48,14 @@ pub fn is(sql: &str) -> bool {
 /// What Postgres's tools send that has nothing to do here (dbt and BI tools send it, and `pgbench -i` its `v` step): `ANALYZE
 /// [t]`, since statistics are kept with every write; `VACUUM` in Postgres's forms (`vacuum`), since each table's upkeep
 /// (compaction, tiering) runs on its own, which a notice says, with CHECKPOINT to do it now for the whole lake. As in
-/// Postgres, VACUUM refuses a transaction block (25001), and then a table it names that isn't there (42P01: `there`).
+/// Postgres, VACUUM refuses a transaction block (25001), and then either refuses a table it names that isn't there (42P01:
+/// `there`). Another engine's ANALYZE (Spark's `ANALYZE TABLE t COMPUTE STATISTICS`) is taken as one that names none.
 /// (`REFRESH MATERIALIZED VIEW v` is the leader's: `rerun::refresh`.)
 fn upkeep(sql: &str) -> Result<Option<Upkeep>> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
     let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
     if word(&mut p, "analyze") || word(&mut p, "analyse") {
-        return Ok(Some(Upkeep::Analyze));
+        return Ok(Some(Upkeep::Analyze(analyzed(&mut p).unwrap_or_default())));
     }
     if !word(&mut p, "vacuum") {
         return Ok(None);
@@ -58,15 +67,15 @@ fn upkeep(sql: &str) -> Result<Option<Upkeep>> {
     Ok(Some(Upkeep::Vacuum(tables)))
 }
 
-/// What `upkeep` read: an ANALYZE, or a VACUUM and the tables it names (none: every table).
+/// What `upkeep` read: an ANALYZE or a VACUUM, and the tables it names (none: every table).
 enum Upkeep {
-    Analyze,
+    Analyze(Vec<ast::ObjectName>),
     Vacuum(Vec<ast::ObjectName>),
 }
 
-/// Each of a VACUUM's tables, as its asker would read it (its search path, its session's temporary tables, attached lakes,
-/// its rights: `query::session_for`, as PREPARE plans its statement): one that isn't there is refused as Postgres refuses
-/// it, by its name as written (42P01; 12-20 audit L9). A view or one whose plan fails otherwise is there.
+/// Each of a VACUUM's or an ANALYZE's tables, as its asker would read it (its search path, its session's temporary tables,
+/// attached lakes, its rights: `query::session_for`, as PREPARE plans its statement): one that isn't there is refused as
+/// Postgres refuses it, by its name as written (42P01; 12-20 audit L9). A view or one whose plan fails otherwise is there.
 async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::Scope) -> Result<()> {
     for name in tables {
         let probe = format!("SELECT 1 FROM {} WHERE false", crate::text::print(name));
@@ -81,6 +90,46 @@ async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::S
     Ok(())
 }
 
+/// `LOCK TABLE t [, …] IN … MODE` (pg_dump sends one for the tables it is about to read), checked as Postgres checks it: a
+/// transaction block (25P01), its tables (42P01) and what its asker holds on them (42501). The three weakest modes wait for
+/// nobody's rows and make nobody's wait, which holds here with no lock, so none is kept; what they also keep out in Postgres,
+/// another session's DROP, ALTER or TRUNCATE, nothing keeps out here (the site's change-rows page says what is read then). A
+/// stronger one would keep writes out too: refused by name.
+async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Result<()> {
+    use crate::codes::coded;
+    if crate::temp::here().is_none_or(|n| crate::txn::lone(&n)) {
+        return Err(crate::rules::txn::outside("LOCK TABLE"));
+    }
+    let mode = l.lock_mode.clone().unwrap_or(ast::LockTableMode::AccessExclusive); // (Postgres's, where none is written)
+    let reads = match mode {
+        ast::LockTableMode::AccessShare => true,
+        ast::LockTableMode::RowShare | ast::LockTableMode::RowExclusive => false,
+        _ => return Err(coded("0A000", format!("LOCK TABLE … IN {mode} MODE isn't built here, as nothing locks a whole table: SELECT … FOR UPDATE locks the rows it returns until the COMMIT, and BEGIN ISOLATION LEVEL REPEATABLE READ reads every table as of one moment"))),
+    };
+    for table in &l.tables {
+        let name = crate::text::object(&table.name);
+        if crate::pg_catalog::columns_of(&name).is_some() || crate::temp::made(&name).is_some() {
+            continue; // (Postgres's own, which anyone reads, and the session's)
+        }
+        there(lake, std::slice::from_ref(&table.name), scope).await?;
+        let (other, local) = crate::ddl::resolve(lake, &name).await?;
+        if other.is_none() {
+            let kind = match crate::ddl::relation_kind(lake, &local).await? {
+                Some("materialized view") => "materialized views",
+                None if lake.cat.get_raw(&crate::seq::key(&local)).await?.is_some() => "sequences",
+                _ => "",
+            };
+            ensure!(kind.is_empty(), coded("42809", format!("cannot lock relation \"{local}\": this operation is not supported for {kind}")));
+        }
+        // (as grants name it: another lake's by the name it is attached as)
+        let granted = if other.is_some() { format!("{}.{local}", name.split('.').next().unwrap_or_default()) } else { local.clone() };
+        // (SELECT is enough for ACCESS SHARE alone, any of the others for all three)
+        let holds = |p: &crate::rights::Privilege| (reads || *p != crate::rights::Privilege::Select) && scope.holds(p, &granted, other.is_some()) == Some(None);
+        ensure!(crate::rights::Privilege::TABLE.iter().any(holds), coded("42501", format!("permission denied for table {local}: LOCK TABLE … IN {mode} MODE needs {}INSERT, UPDATE or DELETE on it", if reads { "SELECT, " } else { "" })));
+    }
+    Ok(())
+}
+
 /// What a VACUUM says it did (`statement`).
 const VACUUMED: &str = "VACUUM: nothing to do here, as each table's upkeep (compaction, tiering) runs on its own; CHECKPOINT writes every table's log into Parquet now";
 
@@ -89,10 +138,8 @@ const VACUUM_OPTIONS: [&str; 14] = ["full", "freeze", "verbose", "analyze", "dis
 
 /// The rest of a VACUUM after its first word, in either of Postgres's forms: `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE]
 /// [t [(c, …)], …]` and `VACUUM (option [value], …) [t [(c, …)], …]`. An option Postgres doesn't know is refused, as
-/// Postgres refuses it (42601). Its tables, for `there` to look up (ANALYZE's aren't: statistics are every table's).
+/// Postgres refuses it (42601). Its tables, for `there` to look up.
 fn vacuum(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
-    use datafusion::sql::sqlparser::tokenizer::Token;
-    let end = |p: &Parser| matches!(p.peek_token().token, Token::SemiColon | Token::EOF);
     if p.consume_token(&Token::LParen) {
         loop {
             let option = p.parse_identifier()?.value.to_lowercase();
@@ -113,7 +160,22 @@ fn vacuum(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
         }
         let _ = crate::routines::word(p, "analyze") || crate::routines::word(p, "analyse");
     }
-    let tables = match end(p) {
+    listed(p)
+}
+
+/// The rest of an ANALYZE after its first word, in Postgres's form: `[VERBOSE | (option [value], …)] [t [(c, …)], …]`.
+fn analyzed(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
+    if p.consume_token(&Token::LParen) {
+        while !matches!(p.next_token().token, Token::RParen | Token::EOF) {}
+    } else {
+        crate::routines::word(p, "verbose");
+    }
+    listed(p)
+}
+
+/// The tables a VACUUM or an ANALYZE names, to its end: `[t [(c, …)], …]`.
+fn listed(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
+    let tables = match matches!(p.peek_token().token, Token::SemiColon | Token::EOF) {
         true => vec![],
         false => p.parse_comma_separated(|p| {
             let name = p.parse_object_name(false)?;
@@ -144,7 +206,10 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         return Ok(Done::Said(Kind::new(said.tag)));
     }
     match upkeep(sql)? {
-        Some(Upkeep::Analyze) => return Ok(Done::Said(Kind::new("ANALYZE"))),
+        Some(Upkeep::Analyze(tables)) => {
+            there(lake, &tables, scope).await?;
+            return Ok(Done::Said(Kind::new("ANALYZE")));
+        }
         Some(Upkeep::Vacuum(tables)) => {
             there(lake, &tables, scope).await?;
             crate::routines::heard(crate::answer::Notice::notice(VACUUMED));
@@ -158,29 +223,39 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     // they are taken here. The session is looked for first: a USE with none says so, by name.
     if crate::path::is_use(sql) {
         let session = session()?;
-        set(&session, "search_path", crate::path::use_of(lake, sql, scope).await?)?;
+        set(&session, "search_path", crate::path::use_of(lake, sql, scope).await?, false)?;
         return Ok(Done::Said(Kind::new("USE")));
     }
     if let Some(schema) = crate::path::set_schema(sql) {
-        set(&session()?, "search_path", schema)?;
+        set(&session()?, "search_path", schema, false)?;
         return Ok(Done::Said(Kind::new("SET")));
+    }
+    // `UNLISTEN *`, which a pool sends as it resets a connection (asyncpg): nobody listens here (LISTEN is refused:
+    // `kept.rs`), so it is done as Postgres does one that stops nothing. (Its own dialect reads it.)
+    if crate::text::head(sql) == "unlisten" {
+        Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql)?;
+        return Ok(Done::Said(Kind::new("UNLISTEN")));
+    }
+    // (sqlparser reads it as the PREPARE of a statement named so; what would end one, COMMIT PREPARED, is refused by name too)
+    if crate::text::head(sql) == "prepare" && matches!(&crate::text::first_words(sql, 3)[..], [_, transaction, id] if transaction == "TRANSACTION" && id.starts_with('\'')) {
+        return Err(crate::codes::coded("0A000", "PREPARE TRANSACTION, which keeps a transaction for a COMMIT PREPARED, isn't built here: write COMMIT in the session that began it"));
     }
     let mut parsed = crate::parsed::once(sql)?;
     ensure!(parsed.len() == 1, "one statement at a time");
     Ok(match parsed.remove(0) {
-        Statement::Set(Set::SingleAssignment { variable, values, .. }) => {
-            let value = values.iter().map(text).collect::<Result<Vec<_>>>()?.join(", ");
-            assign(lake, &session()?, &variable.to_string(), value).await?;
+        Statement::Set(Set::SingleAssignment { scope, variable, values, .. }) => {
+            let (n, value) = (crate::text::object(&variable), values.iter().map(text).collect::<Result<Vec<_>>>()?.join(", "));
+            assign(lake, &session()?, &n, value, is_local(&scope)).await.map_err(|e| or_a_variable(e, &n))?;
             Done::Said(Kind::new("SET"))
         }
-        Statement::Set(Set::SetTimeZone { value, .. }) => {
-            set(&session()?, "timezone", text(&value)?)?;
+        Statement::Set(Set::SetTimeZone { value, local }) => {
+            assign(lake, &session()?, "timezone", text(&value)?, local).await?;
             Done::Said(Kind::new("SET"))
         }
         Statement::Set(Set::MultipleAssignments { assignments }) => {
             let session = session()?;
             for a in assignments {
-                assign(lake, &session, &a.name.to_string(), text(&a.value)?).await?;
+                assign(lake, &session, &crate::text::object(&a.name), text(&a.value)?, is_local(&a.scope)).await?;
             }
             Done::Said(Kind::new("SET"))
         }
@@ -199,9 +274,10 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         }
         Statement::Set(Set::SetRole { role_name: None, .. }) => Done::Said(Kind::new("SET")), // (SET ROLE NONE: the sign-in's own rights, which a session always has)
         Statement::Set(Set::SetRole { role_name: Some(role), .. }) => return Err(crate::codes::coded("0A000", format!("SET ROLE {role}: {}", ROLE_IS_SIGN_INS.replacen("the role", &role.to_string(), 1)))), // (the role named: "GRANT analyst TO …")
+        Statement::Set(Set::SetSessionAuthorization(a)) if a.kind == ast::SetSessionAuthorizationParamKind::Default => Done::Said(Kind::new("SET")), // (its sign-in's, which it always is: a pool's reset sends it)
         Statement::Set(Set::SetSessionAuthorization(_)) => return Err(crate::codes::coded("0A000", format!("SET SESSION AUTHORIZATION: {AUTHORIZATION_IS_SIGN_INS}"))),
         Statement::Set(Set::SetNames { charset_name, .. }) => {
-            set(&session()?, "client_encoding", charset_name.value)?; // (Postgres's SET NAMES is client_encoding)
+            set(&session()?, "client_encoding", charset_name.value, false)?; // (Postgres's SET NAMES is client_encoding)
             Done::Said(Kind::new("SET"))
         }
         Statement::Set(Set::SetNamesDefault {}) => Done::Said(Kind::new("SET")),
@@ -212,15 +288,18 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         }
         Statement::Set(other) => return Err(crate::codes::coded("0A000", format!("{other}: not a setting here (SET name = value, or SHOW name)"))),
         Statement::Reset(r) => {
-            let name = match r.reset {
-                Reset::ALL => None,
-                Reset::ConfigurationParameter(n) => Some(name(&n.to_string())),
-            };
-            reset(&session()?, name.as_deref())?;
+            match r.reset {
+                Reset::ALL => {
+                    reset(&session()?, None, false)?;
+                }
+                Reset::ConfigurationParameter(n) => assign(lake, &session()?, &crate::text::object(&n), "DEFAULT".into(), false).await?, // (SET name TO DEFAULT, as Postgres says it)
+            }
             Done::Said(Kind::new("RESET"))
         }
         Statement::Prepare { name, data_types, statement } => {
-            if !matches!(*statement, Statement::Insert(_) | Statement::Update(..) | Statement::Delete(_) | Statement::Merge(..)) {
+            // (nor one over Postgres's catalog: its tables are in the session that answers it, `pg_catalog::answer`, which an EXECUTE makes)
+            let catalog = crate::pg_catalog::asked(&crate::text::sql(&statement));
+            if !catalog && !matches!(*statement, Statement::Insert(_) | Statement::Update(..) | Statement::Delete(_) | Statement::Merge(..)) {
                 // (planned as a statement of its own, so nothing runs: a `pondra.diff_steps` call the front left for each
                 // EXECUTE (`diff::rewrite`) is checked here as the front answers it, and the text kept still calls it)
                 crate::context::scope(async {
@@ -234,103 +313,177 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                         }
                     };
                     let ctx = crate::query::session_for(lake, &body, "", None, scope).await?;
-                    let state = ctx.state();
-                    ctx.execute_logical_plan(state.statement_to_plan(crate::engine::statement_of(&state, &checked)?).await?).await?; // (its parameters and their types agree; its tables are there)
+                    ctx.execute_logical_plan(crate::engine::planned(&ctx, &checked).await?).await?; // (its parameters and their types agree; its tables are there)
                     anyhow::Ok(())
                 })
                 .await?;
             }
-            let name = name.value.to_lowercase();
+            let name = crate::text::ident(&name);
             crate::temp::with(&session()?, false, |s| Ok(s.prepared.insert(name, sql.to_string())))?;
             Done::Said(Kind::new("PREPARE"))
         }
         Statement::Execute { name: Some(name), parameters, .. } if !name.to_string().starts_with('\'') => {
-            let name = name.to_string().to_lowercase();
+            let name = crate::text::object(&name);
             let kept = crate::temp::with(&session()?, false, |s| Ok(s.prepared.get(&name).cloned()))?;
             let kept = kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?;
-            let Some(Statement::Prepare { data_types, statement, .. }) = crate::parsed::once(&kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
-            let mut statement = *statement;
-            let mut args = Arguments { values: parameters, types: data_types, wrong: None };
-            let _ = crate::walk::visit_mut(&mut statement, &mut args);
-            if let Some(e) = args.wrong {
-                bail!(e);
-            }
-            let run = crate::text::sql(&statement); // (`text::sql`: a value's `''` and `\'` read back as written)
+            let run = filled(&name, &kept, parameters, false)?;
             written_as_read(&run)?; // (its PREPARE was asked in the dialect the session had then)
             Done::Run(run)
         }
         Statement::Execute { .. } => bail!("EXECUTE statement requires a name (EXECUTE name, or EXECUTE name(1, 'a') with its values)"),
         Statement::Deallocate { name, .. } => {
-            let name = name.value.to_lowercase();
-            crate::temp::with(&session()?, false, |s| match name.as_str() {
-                "all" => Ok(s.prepared.clear()),
-                _ => s.prepared.remove(&name).map(drop).ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist"))),
+            let all = name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all"); // (`"all"` is a name)
+            let name = crate::text::ident(&name);
+            crate::temp::with(&session()?, false, |s| match all {
+                true => Ok(s.prepared.clear()),
+                false => s.prepared.remove(&name).map(drop).ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist"))),
             })?;
-            Done::Said(Kind::new(if name == "all" { "DEALLOCATE ALL" } else { "DEALLOCATE" })) // (Postgres's tags: psycopg forgets its own prepared statements at DEALLOCATE ALL's)
+            Done::Said(Kind::new(if all { "DEALLOCATE ALL" } else { "DEALLOCATE" })) // (Postgres's tags: psycopg forgets its own prepared statements at DEALLOCATE ALL's)
         }
         Statement::Discard { object_type } => {
             discard(&session()?, object_type)?;
             Done::Said(Kind::new(format!("DISCARD {object_type}")))
         }
+        Statement::Lock(l) => {
+            lock(lake, &l, scope).await?;
+            Done::Said(Kind::new("LOCK TABLE"))
+        }
         _ => bail!("not a setting or a prepared statement (SET name = value or SHOW name for a setting, PREPARE name AS … for a statement)"),
     })
 }
 
+/// The refusal `e` of `SET n = …`, saying what makes a variable where no setting has the name: Snowflake's SET makes one.
+fn or_a_variable(e: anyhow::Error, n: &str) -> anyhow::Error {
+    match crate::codes::words(&e) {
+        words if words == format!("unrecognized configuration parameter \"{n}\"") => crate::codes::coded("42704", format!("{words} (a variable is ${n} = …)")),
+        _ => e,
+    }
+}
+
+/// Is a SET's scope LOCAL: until its transaction ends?
+fn is_local(scope: &Option<ast::ContextModifier>) -> bool { *scope == Some(ast::ContextModifier::Local) }
+
 /// `SET variable = value` in `session`: one of an installed extension's settings (`h3.resolution`, step 15-4) checked
 /// against its record (the extension host's `settings::Installed`), and `DEFAULT` unsetting it; any other as `set` takes it.
-async fn assign(lake: &Lake, session: &str, variable: &str, value: String) -> Result<()> {
+/// A `SET LOCAL` sent alone outside a transaction is checked, and over with its statement, with Postgres's warning.
+async fn assign(lake: &Lake, session: &str, variable: &str, value: String, local: bool) -> Result<()> {
     let n = variable.to_lowercase();
-    let check = crate::settings::Installed::check(crate::registry::get()).filter(|_| n.contains('.') && !n.starts_with("datafusion."));
-    if let Some(check) = check {
-        if let Some(taken) = check(lake, &n, &value).await {
-            if value.eq_ignore_ascii_case("default") {
-                return reset(session, Some(&n));
-            }
+    let check = crate::settings::Installed::check(crate::registry::get()).filter(|_| custom(&n));
+    let taken = match check {
+        Some(check) => check(lake, &n, &value).await,
+        None => None,
+    };
+    match taken {
+        Some(_) if is_default(&value) => reset(session, Some(&n), local)?,
+        Some(taken) => {
             let taken = taken?;
-            return crate::temp::with(session, false, |s| Ok(drop(s.settings.insert(n, taken))));
+            tuned(session)?;
+            change(session, local, |x| drop(x.insert(n.clone(), taken.clone())))?
         }
+        None => given(session, variable, value, local)?,
+    };
+    if local && crate::temp::here().is_some_and(|n| crate::txn::lone(&n)) {
+        crate::routines::heard(crate::answer::Notice { code: "25P01", ..crate::answer::Notice::warning("SET LOCAL can only be used in transaction blocks") });
     }
-    set(session, variable, value)
+    Ok(())
 }
+
+/// Is `n` (lower case) a name with a dot that is none of DataFusion's: an installed extension's setting, or a client's own?
+fn custom(n: &str) -> bool { n.contains('.') && !n.starts_with("datafusion.") }
+
+/// `set` of a name the client gave. One of its own (`my.tenant`) is its session's from here on, whatever takes its value away
+/// (RESET, DISCARD ALL, its transaction's end): unset, it reads as '' (`placeholder`), as Postgres's does.
+fn given(session: &str, variable: &str, value: String, local: bool) -> Result<bool> {
+    let kept = set(session, variable, value, local)?;
+    let n = name(variable);
+    if custom(&n) {
+        crate::temp::with(session, false, |x| {
+            x.placeholders.insert(n);
+            Ok(())
+        })?;
+    }
+    Ok(kept)
+}
+
+/// Is `n` a setting of the client's own that this session once named (`given`)? With no value it reads as '', which policies
+/// compare with; one never named is unrecognized (42704).
+pub fn placeholder(n: &str) -> bool {
+    crate::temp::current().is_some_and(|s| crate::temp::peek(&s, |x| x.placeholders.contains(&n.to_lowercase()).then_some(())).is_some())
+}
+
+/// Is `value` DEFAULT, which unsets its setting, as RESET does?
+fn is_default(value: &str) -> bool { value.trim().eq_ignore_ascii_case("default") }
+
+/// Changes `session`'s settings by `f`: the one way in of every SET, RESET and `set_config`, so that each is undone with its
+/// transaction, or the statements it was sent with (`txn::sets`), `local` ones whatever its end. A statement in neither is
+/// its own transaction, so a local one changes nothing: false.
+fn change(session: &str, local: bool, f: impl Fn(&mut Settings)) -> Result<bool> {
+    let here = crate::temp::here().context("no session here")?;
+    here.at.with(session, false, |_| Ok(()))?; // (the session, made by its first setting)
+    if !crate::txn::sets(&here, local, &f) && local {
+        return Ok(false);
+    }
+    here.at.set(session, |x| f(&mut x.settings));
+    Ok(true)
+}
+
+/// A setting the session is about to set may be an installed extension's, whose calls read it as a query is planned: the
+/// session's queries keep to its node from here (`pins`).
+fn tuned(session: &str) -> Result<()> { crate::temp::with(session, false, |x| Ok(x.tuned = true)) }
 
 /// The settings the current session set for the installed extension `of` (`SET of.name = …`), by their own names: what its
 /// calls read (`pondra:settings`, `ext_host::functions`).
 #[cfg(feature = "wasm-host")]
 pub fn of_extension(of: &str) -> Vec<(String, String)> {
-    let Some(s) = crate::temp::current() else { return vec![] };
+    let Some(s) = planning() else { return vec![] };
     let prefix = format!("{of}.");
     crate::temp::peek(&s, |x| Some(x.settings.iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect())).unwrap_or_default()
 }
 
-/// `RESET name` in `session`, or `RESET ALL` for None. `name` as kept (`name`).
-fn reset(session: &str, name: Option<&str>) -> Result<()> {
-    if let Some(n) = name.filter(|n| n.starts_with("datafusion.") && !n.starts_with("datafusion.runtime.")) {
-        datafusion::config::ConfigField::reset(&mut datafusion::config::ConfigOptions::new(), n)?; // (a name DataFusion has)
+/// `RESET name` in `session`, or `RESET ALL` for None, and `SET [LOCAL] name = DEFAULT`: what the session began with
+/// (`Session::start`), or unset. As `change` answers.
+fn reset(session: &str, variable: Option<&str>, local: bool) -> Result<bool> {
+    let start = crate::temp::peek(session, |x| Some(x.start.clone())).unwrap_or_default();
+    let Some(variable) = variable else { return change(session, local, |x| x.clone_from(&start)) };
+    let (n, _) = defaults_kept(name(variable), "default".into())?;
+    if let Some((code, why)) = refused(variable, "default") {
+        return Err(crate::codes::coded(code, why));
     }
-    crate::temp::with(session, false, |s| Ok(match name {
-        Some(DIALECT) => drop([DIALECT, "language"].map(|n| s.settings.remove(n))), // (the dialect's setting names the language too)
-        Some(n) => drop(s.settings.remove(n)),
-        None => s.settings.clear(),
-    }))
+    if n.starts_with("datafusion.") {
+        datafusion::config::ConfigField::reset(&mut datafusion::config::ConfigOptions::new(), &n)?; // (a name DataFusion has)
+    }
+    let names = if n == DIALECT { vec![DIALECT, "language"] } else { vec![n.as_str()] }; // (the dialect's setting names the language too)
+    change(session, local, |x| {
+        for n in &names {
+            match start.get(*n) {
+                Some(v) => drop(x.insert(n.to_string(), v.clone())),
+                None => drop(x.remove(*n)),
+            }
+        }
+    })
 }
 
 /// Postgres's `set_config(name, value, is_local)` in the current session: `SET name = value`, or `RESET name` for a NULL
-/// value (asyncpg turns `jit` off so while it reads the catalog, and back after). Its `is_local` is SET LOCAL's, which
-/// is SET's here. The caller answers with the value the setting then has (`current_setting`'s).
-pub fn config(n: &str, value: Option<String>) -> Result<()> {
+/// value (asyncpg turns `jit` off so while it reads the catalog, and back after); `local`, SET LOCAL's. The caller answers with
+/// the value the setting then has (`current_setting`'s); a local one sent alone outside a transaction is over with its
+/// statement (false: nothing kept). A name with a dot may be an installed extension's, which this can't ask the lake about: its calls
+/// check the value as they read it (`ext_host::functions`).
+pub fn config(n: &str, value: Option<String>, local: bool) -> Result<bool> {
     let session = crate::temp::current().context(NO_SESSION)?;
-    match value {
-        Some(v) => set(&session, n, v),
-        None => reset(&session, Some(&name(n))),
+    if custom(&n.to_lowercase()) {
+        tuned(&session)?;
     }
+    given(&session, n, value.unwrap_or_else(|| "DEFAULT".into()), local)
 }
 
 /// `DISCARD`, as Postgres's. `ALL` is what a pooler sends before it hands a connection to another client (PgBouncer's
 /// reset), and is Postgres's CLOSE ALL, SET SESSION AUTHORIZATION DEFAULT, RESET ALL, DEALLOCATE ALL, UNLISTEN *,
 /// pg_advisory_unlock_all(), DISCARD PLANS, TEMP and SEQUENCES. A session here has of those its cursors, settings (the
 /// language among them), prepared statements, temporary objects and sequences' currval, and its `$variables` beside:
-/// all go, as `Sessions::end` ends a session. It has no role but its sign-in's (SET ROLE and SET SESSION AUTHORIZATION are
-/// refused), no LISTEN and no advisory lock yet: each, once there is one, goes here too. The statements the protocol
+/// all go, as `Sessions::end` ends a session, but for the settings its client's startup gave, which it begins again with (an
+/// extension's among them: `tuned`), and the names of its own it set, which stay known (`placeholder`). It
+/// has no role but its sign-in's (SET ROLE and SET SESSION AUTHORIZATION are refused), no LISTEN and no advisory lock yet:
+/// each, once there is one, goes here too. The statements the protocol
 /// prepared (a Parse's) are pgwire's, and the Postgres port drops them after DISCARD ALL and DEALLOCATE (`pg::forgets`).
 fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
     let Some(at) = crate::temp::here().map(|n| n.at) else { bail!("no session here") };
@@ -338,9 +491,17 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
         ast::DiscardObject::ALL if crate::txn::held(&at, session) => {
             bail!(crate::codes::coded("25001", "DISCARD ALL cannot run inside a transaction block (COMMIT or ROLLBACK first)"))
         }
-        ast::DiscardObject::ALL => drop(at.end(session)),
+        ast::DiscardObject::ALL => {
+            let (start, tuned, names) = at.peek(session, |x| Some((x.start.clone(), x.tuned, x.placeholders.clone()))).unwrap_or_default();
+            at.end(session);
+            crate::txn::forgotten(); // (nothing set before it in its Query or pipeline comes back at their end)
+            if !(start.is_empty() && names.is_empty()) {
+                at.with(session, false, |_| Ok(()))?;
+            }
+            at.set(session, |x| (x.settings, x.start, x.tuned, x.placeholders) = (start.clone(), start, tuned, names)); // (told to its client even where it has none: `pg::Backend::report`)
+        }
         ast::DiscardObject::TEMP => crate::temp::discard_temporary(session)?,
-        ast::DiscardObject::SEQUENCES => crate::temp::with(session, false, |s| Ok(s.currval.clear()))?,
+        ast::DiscardObject::SEQUENCES => crate::temp::with(session, false, |s| Ok(s.moved.clear()))?,
         ast::DiscardObject::PLANS => {} // (a session keeps no plan: each statement is planned as it runs)
     }
     Ok(())
@@ -407,6 +568,8 @@ const SESSION: &[Setting] = &[
         .on(Topic::Session, r#"how long a statement waits for a lock before it is refused, as Postgres writes a time (`500ms`, `2s`, `1min`); 0 is none"#),     // (`locks::lock_wait`)
     own("idle_in_transaction_session_timeout", Time, Is("0"))
         .on(Topic::Session, r#"how long a session may sit idle in a transaction before it ends: the shorter of this and `PONDRA_TXN_IDLE_SECS`; 0 is the node's"#), // (`txn::Idle`: the shorter of it and PONDRA_TXN_IDLE_SECS; 0 is the node's)
+    own("idle_session_timeout", Time, Is("0"))
+        .on(Topic::Session, r#"how long a session may stay quiet out of a transaction before its Postgres connection ends, as Postgres writes a time; 0 is none"#), // (`pg::Backend::idle_limit`)
     own("default_transaction_read_only", Bool, Is("off"))
         .on(Topic::Session, r#"whether a new transaction is read-only (`on` or `off`), as `SET SESSION CHARACTERISTICS` sets it"#), // (`txn.rs`, as SET SESSION CHARACTERISTICS sets it)
     own("default_transaction_isolation", Text, Is("read committed")).only(LEVELS, "0A000", SERIALIZABLE)
@@ -425,8 +588,8 @@ const SESSION: &[Setting] = &[
         .on(Topic::Session, r#"how a query that likely counts wrong is told in this session: `notice`, `error` (refused before it runs, `42000`) or `off`"#),
     own("application_name", Text, No)
         .on(Topic::Session, r#"the client's name for the session, which Postgres clients set as they connect; kept and shown by `SHOW`"#), // (`pg_catalog.rs`, the sessions' list)
-    own("client_encoding", Text, Is("UTF8")).only(&["utf8", "utf-8", "unicode", "utf8mb4", "utf8mb3"], "22023", "text is UTF-8 here: SET client_encoding = 'UTF8'")
-        .on(Topic::Session, r#"the text encoding of the session: `UTF8`, the only one here, since text is UTF-8; any other is refused"#),
+    own("client_encoding", Text, Is("UTF8")).only(&["utf8", "sql_ascii"], "22023", "text is UTF-8 here: SET client_encoding = 'UTF8'")
+        .on(Topic::Session, r#"the text encoding of the session: `UTF8`, the only one here, since text is UTF-8 (`SQL_ASCII`, which asks for the bytes as they are, is taken); any other is refused"#), // (psql asks for SQL_ASCII in a C locale, a container's)
     own("standard_conforming_strings", Bool, Is("on")).only(ON, "22023", "a backslash in '…' is itself here, as Postgres has it by default; E'a\\nb' writes an escape")
         .on(Topic::Session, r#"Postgres's option for backslashes in string literals, checked as it is set"#),
     own("autocommit", Bool, Is("on")).only(ON, "22023", "each statement commits on its own here: BEGIN … COMMIT makes several one")
@@ -444,6 +607,48 @@ pub fn register(r: &mut crate::registry::Registry) {
     let settings = r.section_mut::<crate::settings::Settings>();
     settings.add(SESSION);
     settings.now_by(|s| now(&s.name()));
+    r.section_mut::<crate::lists::Mores>().tell(crate::lists::Told { list: "settings", tell: own_told });
+}
+
+/// A row of `pondra.settings` with what a setting no session sets is on `lake`'s node, where its reader may examine it
+/// (`on_node`; `process`: `node_metrics::sees_process`).
+fn own_told(lake: &dyn std::any::Any, process: bool, row: &mut serde_json::Value) {
+    let Some(lake) = lake.downcast_ref::<Lake>() else { return };
+    let Some(s) = row["variable"].as_str().and_then(crate::settings::find).filter(|s| !s.session) else { return };
+    row["value"] = on_node(&lake.node.settings, s, process).ok().flatten().into();
+}
+
+/// What `s`, a setting no session sets, is on a node whose own are `own`: what the node was given (its process, for one every
+/// node in it reads: `Scope::Process`), else its default. None for one with neither, for the command line's own, and for a
+/// secret, which nobody is told. As Postgres says its server's settings to anyone, but those that name a place on its machine
+/// or a command to its superusers alone, one that names a folder, a file, an address or a command is said only to whoever runs
+/// the node (`process`), and refused to anyone else in Postgres's words (42501).
+pub(crate) fn on_node(own: &crate::settings::Values, s: &Setting, process: bool) -> Result<Option<String>> {
+    use crate::settings::Kind::{Path, Paths, Secret, Url};
+    if s.kind == Secret || !matches!(s.who, Who::Node | Who::Starter | Who::Standard) {
+        return Ok(None);
+    }
+    // (a list's are the hosts, origins and proxies a node knows)
+    if !process && (matches!(s.kind, Path | Paths | Url | List) || s.var == "PONDRA_KMS_COMMAND") {
+        return Err(crate::codes::coded("42501", format!("permission denied to examine \"{}\"", s.name())));
+    }
+    let given = match s.scope {
+        Scope::Node => own.get(s.var).map(str::to_string),
+        Scope::Process => crate::env::get(s.var),
+        Scope::Session | Scope::Lake => None,
+    };
+    Ok(given.filter(|v| !v.is_empty()).or_else(|| s.default()))
+}
+
+/// Refuses a `SHOW name` of a setting of the node's own that `scope` may not examine (`on_node`): its row of `pondra.settings`
+/// holds no value for it, and `show`'s query would say its default.
+pub(crate) async fn may_show(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<()> {
+    let mut words = crate::text::first_word(sql).trim_end_matches(|c: char| c == ';' || c.is_whitespace()).split_whitespace().skip(1);
+    let (Some(name), None) = (words.next(), words.next()) else { return Ok(()) };
+    match crate::settings::named(name).filter(|s| !s.session) {
+        Some(s) => on_node(&lake.node.settings, s, crate::node_metrics::sees_process(lake, scope).await).map(|_| ()),
+        None => Ok(()),
+    }
 }
 
 /// Why a session takes no other role (`SET ROLE`, or the setting `role`): who it is is its sign-in's.
@@ -454,11 +659,146 @@ const AUTHORIZATION_IS_SIGN_INS: &str = "a session is its sign-in's: sign in as 
 
 pub use crate::rules::txn::SERIALIZABLE; // (one definition: rules::txn)
 
+/// Postgres 16's settings a session may set (`pg_settings`' contexts user, superuser and backend, and the few it leaves out:
+/// `seed`, `sort_mem`, …): each is taken, checked where Pondra has an entry for it (`SESSION`) and otherwise kept as given,
+/// since most of what they tune isn't here. In lower case, by name.
+const POSTGRES: &str = "allow_in_place_tablespaces allow_system_table_mods application_name array_nulls backend_flush_after backslash_quote \
+    backtrace_functions bytea_output check_function_bodies client_connection_check_interval client_encoding client_min_messages commit_delay \
+    commit_siblings compute_query_id constraint_exclusion cpu_index_tuple_cost cpu_operator_cost cpu_tuple_cost createrole_self_grant \
+    cursor_tuple_fraction datestyle deadlock_timeout debug_discard_caches debug_logical_replication_streaming debug_parallel_query \
+    debug_pretty_print debug_print_parse debug_print_plan debug_print_rewritten default_statistics_target default_table_access_method \
+    default_tablespace default_text_search_config default_toast_compression default_transaction_deferrable default_transaction_isolation \
+    default_transaction_read_only default_with_oids dynamic_library_path effective_cache_size effective_io_concurrency enable_async_append \
+    enable_bitmapscan enable_gathermerge enable_hashagg enable_hashjoin enable_incremental_sort enable_indexonlyscan enable_indexscan \
+    enable_material enable_memoize enable_mergejoin enable_nestloop enable_parallel_append enable_parallel_hash enable_partition_pruning \
+    enable_partitionwise_aggregate enable_partitionwise_join enable_presorted_aggregate enable_seqscan enable_sort enable_tidscan \
+    escape_string_warning exit_on_error extra_float_digits from_collapse_limit geqo geqo_effort geqo_generations geqo_pool_size geqo_seed \
+    geqo_selection_bias geqo_threshold gin_fuzzy_search_limit gin_pending_list_limit hash_mem_multiplier icu_validation_level \
+    idle_in_transaction_session_timeout idle_session_timeout ignore_checksum_failure ignore_system_indexes intervalstyle jit jit_above_cost \
+    jit_debugging_support jit_dump_bitcode jit_expressions jit_inline_above_cost jit_optimize_above_cost jit_profiling_support \
+    jit_tuple_deforming join_collapse_limit lc_messages lc_monetary lc_numeric lc_time lo_compat_privileges local_preload_libraries \
+    lock_timeout log_connections log_disconnections log_duration log_error_verbosity log_executor_stats log_lock_waits \
+    log_min_duration_sample log_min_duration_statement log_min_error_statement log_min_messages log_parameter_max_length \
+    log_parameter_max_length_on_error log_parser_stats log_planner_stats log_replication_commands log_statement log_statement_sample_rate \
+    log_statement_stats log_temp_files log_transaction_sample_rate logical_decoding_work_mem maintenance_io_concurrency \
+    maintenance_work_mem max_parallel_maintenance_workers max_parallel_workers max_parallel_workers_per_gather max_stack_depth \
+    min_parallel_index_scan_size min_parallel_table_scan_size output_plugin_libraries parallel_leader_participation parallel_setup_cost parallel_tuple_cost \
+    password_encryption plan_cache_mode post_auth_delay quote_all_identifiers random_page_cost recursive_worktable_factor \
+    restrict_nonsystem_relation_kind role row_security scram_iterations search_path seed seq_page_cost session_authorization \
+    session_preload_libraries session_replication_role sort_mem ssl_renegotiation_limit standard_conforming_strings statement_timeout \
+    stats_fetch_consistency synchronize_seqscans synchronous_commit tcp_keepalives_count tcp_keepalives_idle tcp_keepalives_interval \
+    tcp_user_timeout temp_buffers temp_file_limit temp_tablespaces timezone timezone_abbreviations trace_notify trace_sort track_activities \
+    track_counts track_functions track_io_timing track_wal_io_timing transaction_deferrable transaction_isolation transaction_read_only \
+    transform_null_equals update_process_title vacuum_buffer_usage_limit vacuum_cost_delay vacuum_cost_limit vacuum_cost_page_dirty \
+    vacuum_cost_page_hit vacuum_cost_page_miss vacuum_failsafe_age vacuum_freeze_min_age vacuum_freeze_table_age vacuum_mem \
+    vacuum_multixact_failsafe_age vacuum_multixact_freeze_min_age vacuum_multixact_freeze_table_age wal_compression \
+    wal_consistency_checking wal_init_zero wal_recycle wal_sender_timeout wal_skip_threshold work_mem xmlbinary xmloption \
+    zero_damaged_pages";
+
+/// And those it has that no session sets (contexts postmaster, sighup and internal): refused as Postgres refuses them (55P02),
+/// and SHOW knows them. In lower case, by name.
+const POSTGRES_SERVERS: &str = "archive_cleanup_command archive_command archive_library archive_mode archive_timeout authentication_timeout autovacuum \
+    autovacuum_analyze_scale_factor autovacuum_analyze_threshold autovacuum_freeze_max_age autovacuum_max_workers \
+    autovacuum_multixact_freeze_max_age autovacuum_naptime autovacuum_vacuum_cost_delay autovacuum_vacuum_cost_limit \
+    autovacuum_vacuum_insert_scale_factor autovacuum_vacuum_insert_threshold autovacuum_vacuum_scale_factor autovacuum_vacuum_threshold \
+    autovacuum_work_mem bgwriter_delay bgwriter_flush_after bgwriter_lru_maxpages bgwriter_lru_multiplier block_size bonjour bonjour_name \
+    checkpoint_completion_target checkpoint_flush_after checkpoint_timeout checkpoint_warning cluster_name config_file data_checksums \
+    data_directory data_directory_mode data_sync_retry db_user_namespace debug_assertions debug_io_direct dynamic_shared_memory_type \
+    event_source external_pid_file file_extend_method fsync full_page_writes gss_accept_delegation hba_file hot_standby hot_standby_feedback \
+    huge_page_size huge_pages ident_file ignore_invalid_pages in_hot_standby integer_datetimes is_superuser jit_provider krb_caseins_users \
+    krb_server_keyfile lc_collate lc_ctype listen_addresses log_autovacuum_min_duration log_checkpoints log_destination log_directory \
+    log_file_mode log_filename log_hostname log_line_prefix log_recovery_conflict_waits log_rotation_age log_rotation_size \
+    log_startup_progress_interval log_timezone log_truncate_on_rotation logging_collector max_connections max_files_per_process \
+    max_function_args max_identifier_length max_index_keys max_locks_per_transaction max_logical_replication_workers \
+    max_parallel_apply_workers_per_subscription max_pred_locks_per_page max_pred_locks_per_relation max_pred_locks_per_transaction \
+    max_prepared_transactions max_replication_slots max_slot_wal_keep_size max_standby_archive_delay max_standby_streaming_delay \
+    max_sync_workers_per_subscription max_wal_senders max_wal_size max_worker_processes min_dynamic_shared_memory min_wal_size \
+    old_snapshot_threshold port pre_auth_delay primary_conninfo primary_slot_name recovery_end_command recovery_init_sync_method \
+    recovery_min_apply_delay recovery_prefetch recovery_target recovery_target_action recovery_target_inclusive recovery_target_lsn \
+    recovery_target_name recovery_target_time recovery_target_timeline recovery_target_xid remove_temp_files_after_crash reserved_connections \
+    restart_after_crash restore_command segment_size send_abort_for_crash send_abort_for_kill server_encoding server_version \
+    server_version_num shared_buffers shared_memory_size shared_memory_size_in_huge_pages shared_memory_type shared_preload_libraries ssl \
+    ssl_ca_file ssl_cert_file ssl_ciphers ssl_crl_dir ssl_crl_file ssl_dh_params_file ssl_ecdh_curve ssl_key_file ssl_library \
+    ssl_max_protocol_version ssl_min_protocol_version ssl_passphrase_command ssl_passphrase_command_supports_reload ssl_prefer_server_ciphers \
+    superuser_reserved_connections synchronous_standby_names syslog_facility syslog_ident syslog_sequence_numbers syslog_split_messages \
+    trace_recovery_messages track_activity_query_size track_commit_timestamp unix_socket_directories unix_socket_group unix_socket_permissions \
+    wal_block_size wal_buffers wal_decode_buffer_size wal_keep_size wal_level wal_log_hints wal_receiver_create_temp_slot \
+    wal_receiver_status_interval wal_receiver_timeout wal_retrieve_retry_interval wal_segment_size wal_sync_method wal_writer_delay \
+    wal_writer_flush_after";
+
+/// Is `n` (lower case) one of `names`' (`POSTGRES`, `POSTGRES_SERVERS`)? Asked as a setting is set or shown by name, never by
+/// a statement that does neither.
+fn among(names: &str, n: &str) -> bool { names.split(' ').any(|p| p == n) }
+
+/// Is `n` a setting's name here: one of Pondra's, one of Postgres 16's, or a client's own this session set?
+pub fn known(n: &str) -> bool {
+    let n = n.to_lowercase();
+    crate::settings::named(&n).is_some_and(|s| matches!(s.who, Who::Node | Who::Session)) || among(POSTGRES, &n) || among(POSTGRES_SERVERS, &n) || shown(&n).is_some()
+}
+
+/// Why a session may not set `n` (lower case), a name the settings table has no entry of, if it may not: one Postgres keeps
+/// from a session too (55P02), the node's memory (`datafusion.runtime.*`, 55P02), a name with a dot that isn't written as
+/// one of a client's own is (42602), and one no setting has (42704), all as Postgres refuses each. A Spark setting says where
+/// Pondra's are.
+fn no_setting(n: &str) -> Option<(&'static str, String)> {
+    let unknown = |more: &str| Some(("42704", format!("unrecognized configuration parameter \"{n}\"{more}")));
+    if n.starts_with("datafusion.runtime.") {
+        let how = |var| crate::settings::find(var).map(|s| s.how()).unwrap_or_default();
+        return Some(("55P02", format!("{n} is the node's, not a session's: {} for its queries' memory; {} for where its spill files go", how("PONDRA_MEMORY_GB"), how("PONDRA_SPILL_DIR"))));
+    }
+    if n.starts_with("spark.") {
+        return unknown(": Spark's settings aren't Pondra's (SHOW ALL lists Pondra's)");
+    }
+    if custom(n) {
+        let word = |w: &str| w.starts_with(|c: char| c.is_alphabetic() || c == '_') && w.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+        return (!n.split('.').all(word)).then(|| ("42602", format!("invalid configuration parameter name \"{n}\": a name with a dot is two or more words separated by dots")));
+    }
+    if among(POSTGRES_SERVERS, n) {
+        return Some(("55P02", format!("parameter \"{n}\" cannot be changed: it is a server's, and no session's")));
+    }
+    if n.starts_with("datafusion.") || among(POSTGRES, n) {
+        return None; // (DataFusion says itself which names it has: `set`)
+    }
+    unknown("")
+}
+
+/// `DateStyle`'s words Pondra takes, with the order of days and months each asks for (none: the one there was).
+const DATE_STYLES: &[(&str, Option<&str>)] =
+    &[("iso", None), ("mdy", Some("MDY")), ("us", Some("MDY")), ("noneuro", Some("MDY")), ("noneuropean", Some("MDY")), ("dmy", Some("DMY")), ("euro", Some("DMY")), ("european", Some("DMY")), ("ymd", Some("YMD"))];
+
+/// The words of a `DateStyle`, in lower case.
+fn styles(value: &str) -> Vec<String> { value.to_lowercase().split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).map(str::to_string).collect() }
+
+/// `value` as setting `n` (lower case) keeps it, by the one spelling Postgres shows and tells a client whatever it was given,
+/// since drivers read what they are told: pgjdbc ends a connection whose `client_encoding` isn't `UTF8` to the letter, or
+/// whose `DateStyle` doesn't begin `ISO`. A switch is `on` or `off`. A value it doesn't take is left for `refused` to say.
+fn spelled(n: &str, value: String) -> String {
+    let as_kept = match n {
+        // (as Postgres reads an encoding's name: its letters and digits alone, so asyncpg's `'utf-8'`, quotes and all, is UTF8)
+        "client_encoding" => match value.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "").as_str() {
+            "utf8" | "unicode" | "utf8mb4" | "utf8mb3" => Some("UTF8".to_string()),
+            "sqlascii" => Some("SQL_ASCII".to_string()),
+            _ => None,
+        },
+        "datestyle" => {
+            let asked = styles(&value).iter().map(|w| DATE_STYLES.iter().find(|(d, _)| d == w).map(|(_, o)| *o)).collect::<Option<Vec<_>>>();
+            asked.map(|asked| match asked.into_iter().flatten().last() {
+                Some(order) => format!("ISO, {order}"),
+                None => shown(n).unwrap_or_else(|| "ISO, MDY".into()),
+            })
+        }
+        "intervalstyle" => Some(value.trim().to_lowercase()),
+        _ => crate::settings::named(n).filter(|s| s.kind == Bool).and_then(|_| crate::settings::on(&value)).map(|on| if on { "on" } else { "off" }.to_string()),
+    };
+    as_kept.unwrap_or(value)
+}
+
 /// Why a session may not set `n` (as it named it) to `value`, with the SQLSTATE: a name a setting had (42704, naming the one
-/// it has now: kept as given, as a name no entry has is, its value would be set and read by nothing); a node's own setting, by its name or
-/// another engine's (`memory_limit`), whatever the value (55P02, saying how a node is given it); a value that isn't of the
+/// it has now); a node's own setting, by its name or
+/// another engine's (`memory_limit`), whatever the value (55P02, saying how a node is given it); a name no setting has
+/// (`no_setting`); a value that isn't of the
 /// setting's kind (22023); one Pondra does another way (`Setting::only`). `DEFAULT` is always kept. `DateStyle` takes any
-/// order of days and months, but only ISO's output. None: kept.
+/// order of days and months, but only ISO's output, and `IntervalStyle` only Postgres's own. None: kept.
 fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
     let n = n.to_lowercase();
     if let Some(why) = crate::settings::renamed(&n) {
@@ -468,13 +808,22 @@ fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
     if let Some(s) = s.filter(|s| !s.session) {
         return Some(("55P02", format!("{n} is the node's, not a session's: {}", s.how()))); // (cant_change_runtime_param)
     }
-    let v = value.trim().to_lowercase();
-    if v == "default" {
+    if let (None, Some(no)) = (s, no_setting(&n)) {
+        return Some(no);
+    }
+    if is_default(value) {
         return None;
     }
+    let v = value.trim().to_lowercase();
     if n == "datestyle" {
-        let other = v.split(|c: char| c == ',' || c.is_whitespace()).find(|w| matches!(*w, "postgres" | "sql" | "german"))?;
-        return Some(("22023", format!("DateStyle {other}: dates are shown as ISO 8601 here (2026-10-11): SET DateStyle = 'ISO'")));
+        let other = styles(value).into_iter().find(|w| !DATE_STYLES.iter().any(|(d, _)| d == w))?;
+        return Some(("22023", match other.as_str() {
+            "postgres" | "sql" | "german" => format!("DateStyle {other}: dates are shown as ISO 8601 here (2026-10-11): SET DateStyle = 'ISO'"),
+            _ => format!("invalid value for parameter \"DateStyle\": \"{value}\""),
+        }));
+    }
+    if n == "intervalstyle" && v != "postgres" {
+        return Some(("22023", format!("invalid value for parameter \"IntervalStyle\": \"{value}\": intervals are shown in Postgres's own style here: SET IntervalStyle = 'postgres'")));
     }
     let s = s?;
     if !s.reads(value) {
@@ -614,8 +963,9 @@ fn defaults_kept(n: String, value: String) -> Result<(String, String)> {
 
 /// What setting `n` is now in the current session, as `SHOW n` says it and `pondra.settings`' `value`: the open
 /// transaction's level and mode (`txn::shown`), what the session set, else the node's for a node setting a session may
-/// set over it, else the setting's default. (No lake here: the node's as the process was given it, `env::get`.) None: a
-/// node's own setting, or a name no setting has that the session didn't set.
+/// set over it, else the setting's default. (No lake here: the node's as the process was given it, `env::get`.) One of the
+/// node's that Postgres has by the same name (`max_connections`) is said too, as Postgres says it to anyone. None: another of
+/// the node's own, or a name no setting has that the session didn't set.
 pub fn now(n: &str) -> Option<String> {
     let n = n.to_lowercase();
     if n == "language" {
@@ -627,19 +977,36 @@ pub fn now(n: &str) -> Option<String> {
     if let Some(d) = named(&n) {
         return resolved(d, None, None, None, crate::env::get(d.var).as_deref()).ok().map(|(v, _)| v); // (Pondra's own, for a node's bad one: SHOW isn't CREATE)
     }
-    let s = crate::settings::named(&n).filter(|s| s.session)?;
+    let s = crate::settings::named(&n).filter(|s| s.session || among(POSTGRES_SERVERS, &n))?;
     (s.scope != Scope::Session).then(|| crate::env::get(s.var)).flatten().or_else(|| s.default())
 }
 
-/// The settings a client sent as its session started, set for the current session as `SET name = 'value'` sets each, in
-/// order: a Postgres client's startup `options` (`-c name=value`) and `application_name`, as Postgres sets them. A value
-/// `SET` refuses is refused here with its code, and the connection with it.
-pub fn at_start(settings: &[(String, String)]) -> Result<()> {
-    let session = crate::temp::current().context(NO_SESSION)?;
-    settings.iter().try_for_each(|(n, v)| set(&session, n, v.clone()))
+/// The settings a client sent as its session started, each set for the current session as `SET name = 'value'` sets it, in
+/// order (`pg::startup_settings`). A value `SET` refuses is refused here with its code, and the connection with it. What the
+/// session then has, its database's search path with it, is what a RESET goes back to.
+pub async fn at_start(lake: &Lake, settings: &[(String, String)]) -> Result<()> {
+    let here = crate::temp::here().context(NO_SESSION)?;
+    for (n, v) in settings {
+        assign(lake, &here.name, n, v.clone(), false).await.map_err(|e| match name(n).as_str() {
+            // (psql asks for its locale's, LATIN1 or WIN1252: no SET can be sent on a connection that never opens)
+            "client_encoding" => crate::codes::coded("22023", format!("client_encoding = '{v}': text is UTF-8 here: connect with PGCLIENTENCODING=UTF8 in the environment, or client_encoding=UTF8 in the connection string")),
+            _ => e,
+        })?;
+    }
+    here.at.set(&here.name, |x| x.start = x.settings.clone());
+    crate::txn::settled(true); // (a first message that fails undoes none of them)
+    Ok(())
 }
 
-fn set(session: &str, variable: &str, value: String) -> Result<()> {
+/// `SET variable = value` in `session`, `local` or until it is set again: checked, then kept by its one name and spelling. As
+/// `change` answers.
+fn set(session: &str, variable: &str, value: String, local: bool) -> Result<bool> {
+    if let Some(v) = variable.strip_prefix('@') {
+        return Err(crate::codes::coded("0A000", crate::dialect_stmts::user_variable(v)));
+    }
+    if is_default(&value) {
+        return reset(session, Some(variable), local);
+    }
     let mut n = name(variable);
     // (the session's language, `languages.rs`: by its name, or by DataFusion's dialect where that names one (`spark`). A
     // language picks the parse, so DataFusion's dialect is then generic, the one its print is read in; another dialect
@@ -660,67 +1027,158 @@ fn set(session: &str, variable: &str, value: String) -> Result<()> {
             },
         }
     } else {
-        value
+        spelled(&n, value)
     };
-    if n == "language" || n == DIALECT {
-        let other = if n == "language" { DIALECT } else { "language" };
-        crate::temp::with(session, false, |s| Ok(drop(s.settings.remove(other))))?;
-    }
-    if let Some(v) = n.strip_prefix('@') {
-        return Err(crate::codes::coded("0A000", crate::dialect_stmts::user_variable(v)));
-    }
+    let (n, value) = defaults_kept(n, value)?;
     if let Some((code, why)) = refused(variable, &value) {
         return Err(crate::codes::coded(code, why));
     }
-    let (n, value) = defaults_kept(n, value)?;
     // (Postgres's time zone as its SET reads it, or Spark SQL's in a Spark session; DataFusion's own name keeps Arrow's)
-    let value = match n == "datafusion.execution.time_zone" && !variable.trim().to_lowercase().starts_with("datafusion.") {
+    let value = match n == ZONE && !variable.trim().to_lowercase().starts_with("datafusion.") {
         true => crate::zones::setting(&value, language() == "spark")?,
         false => value,
     };
-    if n.starts_with("datafusion.runtime.") {
-        let how = |var| crate::settings::find(var).map(|s| s.how()).unwrap_or_default();
-        return Err(crate::codes::coded("55P02", format!("{n} is the node's, not a session's: {} for its queries' memory; {} for where its spill files go", how("PONDRA_MEMORY_GB"), how("PONDRA_SPILL_DIR"))));
-    }
-    if n.contains('.') {
-        // (a name DataFusion has is datafusion.…: any other dotted name is no setting of Pondra's, refused as Postgres refuses
-        // one it doesn't have; a Spark one says where its settings are)
-        if !n.starts_with("datafusion.") {
-            let spark = match n.starts_with("spark.") {
-                true => ": Spark's settings aren't Pondra's (SHOW ALL lists Pondra's)",
-                false => "",
-            };
-            return Err(crate::codes::coded("42704", format!("unrecognized configuration parameter \"{n}\"{spark}")));
-        }
+    if n.starts_with("datafusion.") {
         datafusion::config::ConfigOptions::new().set(&n, &value)?; // (a value DataFusion takes for a name it has)
     }
-    crate::temp::with(session, false, |s| Ok(s.settings.insert(n, value)))?;
-    Ok(())
+    // (the language and the dialect are one choice: setting either lets the other go)
+    let other = [("language", DIALECT), (DIALECT, "language")].into_iter().find(|(of, _)| *of == n).map(|(_, other)| other);
+    change(session, local, |x| {
+        if let Some(other) = other {
+            x.remove(other);
+        }
+        x.insert(n.clone(), value.clone());
+    })
 }
 
-/// Does the current session have settings of DataFusion's, or of an installed extension's (`h3.resolution`, the only other
-/// names with a dot `SET` keeps)? Its queries then run on its node, planned with them (an extension's calls read them as
-/// the query is planned: `ext_host::functions`), and aren't answered from what another query found.
+/// Do session `x`'s settings keep its queries to its node (`any`)? One of DataFusion's does, but the time zone, which goes
+/// where they go (`zone_of`), and an installed extension's (`h3.resolution`: `tuned`); a setting of the client's own
+/// (`my.tenant`) is read by nothing that spreads. Asked as the settings change (`Sessions::set`).
+pub fn pins(x: &Session) -> bool {
+    x.settings.keys().any(|k| match k.starts_with("datafusion.") {
+        true => k != ZONE,
+        false => x.tuned && k.contains('.'),
+    })
+}
+
+/// Session `x`'s time zone, where it isn't its node's own: UTC, but for a node given another (`PONDRA_SQL_OPTIONS`). None:
+/// the node's, whose queries are planned, spread and remembered as a session's with no zone are; pgjdbc sends one on every
+/// connection. Asked as the settings change (`Sessions::set`).
+pub fn zone_of(x: &Session) -> Option<String> {
+    let (zone, node) = (x.settings.get(ZONE)?, node_option(ZONE));
+    let same = match crate::zones::is_utc(Some(zone)) {
+        true => crate::zones::is_utc(node.as_deref()),
+        false => node.as_ref() == Some(zone),
+    };
+    (!same).then(|| zone.clone())
+}
+
+/// Do the current session's settings change how its queries are planned (`pins`)? They then run on its node, planned with
+/// them (an extension's calls read them as the query is planned: `ext_host::functions`), and aren't answered from what
+/// another query found.
 pub fn any() -> bool {
-    crate::temp::current().is_some_and(|s| crate::temp::with(&s, false, |s| Ok(s.settings.keys().any(|k| k.contains('.')))).unwrap_or(false))
+    planning().is_some_and(|s| crate::temp::with(&s, false, |s| Ok(s.pinned)).unwrap_or(false))
 }
 
-/// A query's session with the current session's settings of DataFusion's. (Spark SQL's meaning is in the statement
-/// itself, its functions and casts turned as it arrives: `sparksql.rs`, `statement::in_language`.)
+tokio::task_local! {
+    /// The time zone what runs here is planned in, whatever session it runs in (`in_zone`; None: the node's own).
+    static IN_ZONE: Option<String>;
+    /// Set while the node's own work runs in a writer's task (`of_node`).
+    static OF_NODE: ();
+}
+
+/// The session whose settings what is planned here follows: the current one, but in the node's own work (`of_node`), none.
+fn planning() -> Option<String> { crate::temp::current().filter(|_| OF_NODE.try_with(|_| ()).is_err()) }
+
+/// `work` planned in time zone `zone`: a part of a spread query in the zone of the session it was sent from
+/// (`spmd::Slice::zone`), on its own node and every other alike.
+pub fn in_zone<F: std::future::Future>(zone: Option<String>, work: F) -> impl std::future::Future<Output = F::Output> { IN_ZONE.scope(zone, work) }
+
+/// `work` planned as the node's own, by none of the session's settings and in the node's time zone: a view's rows, whoever's
+/// write brings them.
+pub fn of_node<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> { OF_NODE.scope((), in_zone(None, work)) }
+
+/// The time zone the current session's queries are planned in, where it isn't the node's own (`zone_of`). What an answer is
+/// kept under and a query's parts carry; None in no session.
+pub fn zone() -> Option<String> {
+    IN_ZONE.try_with(Clone::clone).unwrap_or_else(|_| crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.zone.clone())))
+}
+
+/// The current session's time zone where it isn't UTC (`zone`'s, or the node's own): the one a text that names no zone is read
+/// in where it becomes a TIMESTAMPTZ outside any plan (a write's row, a key looked up: `zones`).
+pub fn clock() -> Option<String> { zone().or_else(|| node_option(ZONE)).filter(|z| !crate::zones::is_utc(Some(z))) }
+
+/// A query's session with the current session's settings of DataFusion's, where they change anything (`any`), and the time
+/// zone it is planned in (`zone`), before anything is planned there. (Spark SQL's meaning is in the statement itself, its
+/// functions and casts turned as it arrives: `sparksql.rs`, `statement::in_language`.)
 pub async fn apply(ctx: SessionContext) -> Result<SessionContext> {
-    let kept = crate::temp::current().map(|s| crate::temp::with(&s, false, |s| Ok(s.settings.iter().filter(|(k, _)| k.starts_with("datafusion.")).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>())));
-    for (variable, value) in kept.transpose()?.unwrap_or_default() {
-        ctx.execute_logical_plan(LogicalPlan::Statement(Plan::SetVariable(SetVariable { variable, value }))).await?; // (as DataFusion sets one: functions that read it told)
+    let own = |x: &Session| x.settings.iter().filter(|(k, _)| k.starts_with("datafusion.") && *k != ZONE).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+    let kept = planning().map(|s| crate::temp::with(&s, false, |x| Ok((if x.pinned { own(x) } else { vec![] }, x.zone.clone()))));
+    let (own, zone) = kept.transpose()?.unwrap_or_default(); // (one look at the session for both: every query's)
+    let zone = IN_ZONE.try_with(Clone::clone).unwrap_or(zone).map(|z| (ZONE.to_string(), z));
+    for (variable, value) in own.into_iter().chain(zone) {
+        told(&ctx, variable, value).await?;
     }
     Ok(ctx)
 }
 
+/// `ctx`'s option `variable` set as DataFusion sets one: the functions that read it are told.
+async fn told(ctx: &SessionContext, variable: String, value: String) -> Result<()> {
+    ctx.execute_logical_plan(LogicalPlan::Statement(Plan::SetVariable(SetVariable { variable, value }))).await?;
+    Ok(())
+}
+
+/// `ctx`, a session of the node's own, planning in time zone `zone`: a condition read as its maker's session reads it
+/// (`write::condition_told`), by none of its other settings.
+pub(crate) async fn planned_in(ctx: SessionContext, zone: &str) -> Result<SessionContext> {
+    told(&ctx, ZONE.into(), zone.into()).await?;
+    Ok(ctx)
+}
+
+/// What a change for the leader of `lake` says of the session it was asked in, so that the leader plans it as the session would
+/// (`write::change_for`): each option of DataFusion's it set that can change what a statement writes (`writes`), each setting
+/// of an extension installed there, and its time zone (`zone`) by its option's name. A session with none of them set says
+/// nothing, for one look at it. A setting of the client's own (`my.tenant`) stays here: no change reads one there.
+pub async fn sent(lake: &Lake) -> Result<Settings> {
+    let own = planning().and_then(|s| crate::temp::peek(&s, |x| x.pinned.then(|| x.settings.clone()))).unwrap_or_default();
+    let (mut sent, mut others): (Settings, Settings) = own.into_iter().partition(|(k, _)| k.starts_with("datafusion."));
+    sent.retain(|k, _| writes(k));
+    others.retain(|k, _| custom(k));
+    if !others.is_empty() {
+        let installed = crate::extension::listed(lake).await?;
+        others.retain(|k, _| k.split_once('.').is_some_and(|(of, n)| installed.iter().any(|(x, r)| x == of && r.settings.iter().any(|s| s.name == n))));
+        sent.append(&mut others);
+    }
+    sent.extend(zone().map(|z| (ZONE.to_string(), z)));
+    Ok(sent)
+}
+
+/// The options of `execution` that change more than how a statement runs (`writes`).
+const RUN_AND_WRITE: [&str; 7] = ["enable_ansi_mode", "enable_recursive_ctes", "listing_table_ignore_subdirectory", "listing_table_factory_infer_partitions", "parquet.binary_as_string", "parquet.coerce_int96", "parquet.coerce_int96_tz"];
+
+/// Can DataFusion's option `k` change what a statement writes, and not only how it runs (`optimizer`, most of `execution`) or
+/// is shown (`explain`, `format`)? How names, literals and the order of NULLs are read, what a function answers, and which rows
+/// and values a file's read gives. Not the time zone, which `zone` says, nor the dialect: a change's text is Pondra's own
+/// print, read as that at its leader (`query::for_printed`).
+fn writes(k: &str) -> bool {
+    match k.strip_prefix("datafusion.").and_then(|k| k.split_once('.')) {
+        Some(("sql_parser", _)) => k != DIALECT,
+        Some(("catalog" | "spark", _)) => true,
+        Some(("execution", n)) => RUN_AND_WRITE.contains(&n),
+        _ => false,
+    }
+}
+
+/// DataFusion's option Postgres's `timezone` is kept as.
+pub const ZONE: &str = "datafusion.execution.time_zone";
+
 const DIALECT: &str = "datafusion.sql_parser.dialect";
 
-/// The node's DataFusion dialect (`PONDRA_SQL_OPTIONS`).
-fn node_dialect() -> Option<String> {
-    crate::env::get("PONDRA_SQL_OPTIONS")?.split(',').find_map(|kv| Some(kv.trim().split_once('=').filter(|(k, _)| *k == DIALECT)?.1.trim().to_string()))
-}
+/// The node's own value of DataFusion's option `name` (`optimize::options`).
+fn node_option(name: &str) -> Option<String> { crate::optimize::options().iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()) }
+
+/// The node's DataFusion dialect (`node_option`).
+fn node_dialect() -> Option<String> { node_option(DIALECT) }
 
 /// The SQL dialect the session set (or the node: `PONDRA_SQL_OPTIONS`), for a statement the generic parser doesn't take
 /// (DuckDB's `STRUCT(a INT)`, …). A dialect that names a language (`spark`) is the language's, read as the statement
@@ -731,7 +1189,7 @@ pub fn dialect() -> Option<Box<dyn datafusion::sql::sqlparser::dialect::Dialect>
 
 /// The name of `dialect`'s: the session's setting, else the node's, unless it names a language.
 fn dialect_name() -> Option<String> {
-    let session = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned()));
+    let session = planning().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned()));
     session.or_else(node_dialect).filter(|d| crate::languages::get().named(d).is_none())
 }
 
@@ -804,7 +1262,7 @@ fn may_write(sql: &str) -> bool {
 /// with `$`, so `$1` and `$day` are names to them. Pondra's reader finds a placeholder and writes its value in
 /// (`routines::bind_given`) before the session's dialect reads the text, a query's and a write's alike.
 fn read_in(theirs: &dyn datafusion::sql::sqlparser::dialect::Dialect, sql: &str) -> Result<Vec<Statement>> {
-    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    use datafusion::sql::sqlparser::tokenizer::Tokenizer;
     let mut tokens = Tokenizer::new(theirs, sql).tokenize_with_location()?;
     for t in &mut tokens {
         let name = match &t.token {
@@ -843,30 +1301,44 @@ pub fn node_language() -> &'static str {
 
 /// What a statement does to the session's language, as `statement` does it: `Some(Some(name))` when it sets one (by
 /// `language`, or by DataFusion's dialect where that names one), `Some(None)` when it lets the session's own go (RESET
-/// language or ALL, DISCARD ALL, a dialect that names none), `None` when it doesn't touch it. A request's statements
-/// after it are read in the language it leaves (`statement::in_language`), as each would be sent on its own.
-pub(crate) fn language_change(one: &str) -> Option<Option<String>> {
+/// language or ALL, DISCARD ALL, a dialect that names none), `None` when it doesn't touch it; and whether it is a SET
+/// LOCAL's, over with its transaction. A request's statements after it are read in the language it leaves
+/// (`statement::Reading`), as each would be sent on its own.
+pub(crate) fn language_change(one: &str) -> Option<(Option<String>, bool)> {
     let head = crate::text::head(one);
     if !["set", "reset", "discard"].iter().any(|h| head.eq_ignore_ascii_case(h)) {
         return None;
     }
     let mut parsed = crate::parsed::once(one).ok()?;
-    let assigned = |n: &str, value: String| match name(n).as_str() {
-        "language" => Some(Some(value)),
-        DIALECT => Some(crate::languages::get().named(&value).map(|l| l.name.to_string())),
-        _ => None,
+    let assigned = |n: &str, value: String, scope: &Option<ast::ContextModifier>| {
+        let to = match name(n).as_str() {
+            "language" => (!is_default(&value)).then_some(value),
+            DIALECT => crate::languages::get().named(&value).map(|l| l.name.to_string()),
+            _ => return None,
+        };
+        Some((to, is_local(scope)))
     };
     match (parsed.len(), parsed.pop()?) {
-        (1, Statement::Set(Set::SingleAssignment { variable, values, .. })) => assigned(&variable.to_string(), values.iter().map(text).collect::<Result<Vec<_>>>().ok()?.join(", ")),
-        (1, Statement::Set(Set::MultipleAssignments { assignments })) => assignments.iter().filter_map(|a| assigned(&a.name.to_string(), text(&a.value).ok()?)).last(),
+        (1, Statement::Set(Set::SingleAssignment { scope, variable, values, .. })) => assigned(&variable.to_string(), values.iter().map(text).collect::<Result<Vec<_>>>().ok()?.join(", "), &scope),
+        (1, Statement::Set(Set::MultipleAssignments { assignments })) => assignments.iter().filter_map(|a| assigned(&a.name.to_string(), text(&a.value).ok()?, &a.scope)).last(),
         (1, Statement::Reset(r)) => match r.reset {
-            Reset::ALL => Some(None),
-            Reset::ConfigurationParameter(n) => matches!(name(&n.to_string()).as_str(), "language" | DIALECT).then_some(None),
+            Reset::ALL => Some((None, false)),
+            Reset::ConfigurationParameter(n) => matches!(name(&n.to_string()).as_str(), "language" | DIALECT).then_some((None, false)),
         },
-        (1, Statement::Discard { object_type: ast::DiscardObject::ALL }) => Some(None),
+        (1, Statement::Discard { object_type: ast::DiscardObject::ALL }) => Some((None, false)),
         _ => None,
     }
 }
+
+/// The language of a session whose settings are `x`: its own, or its node's.
+fn language_in(x: &Settings) -> &'static str { x.get("language").and_then(|l| crate::languages::get().named(l)).map_or_else(node_language, |l| l.name) }
+
+/// The language a ROLLBACK and a COMMIT of the session's open transaction would leave it, where it SET anything (`txn::leaves`).
+pub(crate) fn language_ends() -> Option<(&'static str, &'static str)> { crate::txn::leaves(language_in) }
+
+/// The savepoints of the session's open transaction, each with the language a ROLLBACK TO it, and a COMMIT after that, would
+/// leave the session, where the transaction had SET anything (`txn::points`).
+pub(crate) fn language_points() -> Vec<(String, Option<(&'static str, &'static str)>)> { crate::txn::points(language_in) }
 
 /// The language the session itself set (`SET language`, or the dialect's setting that names one), not the node's.
 pub fn own_language() -> Option<&'static str> {
@@ -916,7 +1388,8 @@ pub fn type_name(t: &DataType) -> String {
 
 /// `SHOW name` of a setting a session may set, or a Postgres one the session keeps: one row, its column named as the
 /// setting, as Postgres answers it (`now`: `search_path` is `public` until set). `SHOW ALL` is every setting, with what
-/// each is now (`pondra.settings`), and `SHOW name` of a node's own is its row's value there (`SHOW cores`). `SHOW threads`
+/// each is now (`pondra.settings`), and `SHOW name` of a node's own is its row's value there (`SHOW cores`), which its door
+/// refuses first to who may not examine it (`may_show`). `SHOW threads`
 /// is the threads a query runs on (DuckDB's name; DataFusion's `target_partitions`, which a session's `SET threads` sets).
 /// DataFusion's own (`datafusion.*`, `TIME ZONE`) and a name never set that no setting has are left to DataFusion's `SHOW`.
 pub fn show(sql: &str) -> Option<String> {
@@ -927,10 +1400,14 @@ pub fn show(sql: &str) -> Option<String> {
     static DOTTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
     if let Some(c) = DOTTED.captures(sql).filter(|c| !["datafusion", "spark"].contains(&c[1].to_lowercase().as_str())) {
         // (an installed extension's setting, `SHOW h3.resolution`: its row of `pondra.settings`, which the lake's records add,
-        // the session's value else its default; a name no installed extension declares is refused as Postgres refuses it)
+        // its default; a name no installed extension declares is as `current_setting` has it: refused as Postgres refuses it,
+        // or '' where it is one of the client's own, unset)
         let n = format!("{}.{}", c[1].to_lowercase(), c[2].to_lowercase());
-        let unknown = format!("unrecognized configuration parameter \"{n}\"");
-        return Some(format!("SELECT CASE WHEN count(*) = 0 THEN error('{unknown}') ELSE max(value) END AS \"{n}\" FROM pondra.settings WHERE name = '{n}'"));
+        if let Some(v) = shown(&n) {
+            return Some(format!("SELECT '{}' AS \"{n}\"", v.replace('\'', "''"))); // (the session's: a client's own, or an extension's it set)
+        }
+        let none = if placeholder(&n) { "''".to_string() } else { format!("error('unrecognized configuration parameter \"{n}\"')") };
+        return Some(format!("SELECT CASE WHEN count(*) = 0 THEN {none} ELSE max(value) END AS \"{n}\" FROM pondra.settings WHERE name = '{n}'"));
     }
     let n = SHOW.captures(sql)?[1].to_lowercase();
     if n == "all" {
@@ -975,7 +1452,7 @@ pub fn executed(sql: &str) -> Option<String> {
         return None; // (a word read, nothing allocated: the Postgres door asks it of every answer it types, L3)
     }
     let Some(Statement::Execute { name: Some(name), .. }) = crate::parsed::once(sql).ok()?.pop() else { return None };
-    let name = name.to_string().to_lowercase();
+    let name = crate::text::object(&name);
     let kept = crate::temp::peek(&crate::temp::current()?, |s| s.prepared.get(&name).cloned())?; // (read: a session isn't made for it)
     match crate::parsed::once(&kept).ok()?.pop()? {
         Statement::Prepare { statement, .. } => Some(crate::text::sql(&statement)),
@@ -983,7 +1460,35 @@ pub fn executed(sql: &str) -> Option<String> {
     }
 }
 
-/// Did this session PREPARE a statement `name` (lower case, as PREPARE keeps one)? The Postgres door asks it of a
+/// The statement an `EXECUTE p(…)` runs, for an EXPLAIN of it on the Postgres door: one this session prepared, or the one a
+/// Parse gave the name (`parsed`; to Postgres the two are one: sqlx's `query!` explains what it parsed). A value that is NULL
+/// leaves its `$n`, as Postgres's generic plan does: a filter on NULL would be planned away with all it filters, and a
+/// driver that wants only the plan fills every parameter with it.
+#[cfg(feature = "doors")]
+pub fn explains(sql: &str, parsed: impl FnOnce(&str) -> Option<String>) -> Result<String> {
+    let Some(Statement::Execute { name: Some(name), parameters, .. }) = crate::parsed::once(sql)?.pop() else {
+        return Err(crate::codes::coded("42601", "EXPLAIN EXECUTE takes a prepared statement's name, and its values: EXPLAIN EXECUTE p(1)"));
+    };
+    let name = crate::text::object(&name);
+    let kept = crate::temp::current().and_then(|s| crate::temp::peek(&s, |s| s.prepared.get(&name).cloned()));
+    let kept = kept.or_else(|| parsed(&name).map(|text| format!("PREPARE p AS {text}")));
+    filled(&name, &kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?, parameters, true)
+}
+
+/// The statement `EXECUTE name(values)` runs: that of `kept`, its PREPARE, each `$1`, `$2`… the value given it (`open`: but
+/// a NULL).
+fn filled(name: &str, kept: &str, values: Vec<Expr>, open: bool) -> Result<String> {
+    let Some(Statement::Prepare { data_types, statement, .. }) = crate::parsed::once(kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
+    let mut statement = *statement;
+    let mut args = Arguments { values, types: data_types, open, wrong: None };
+    let _ = crate::walk::visit_mut(&mut statement, &mut args);
+    if let Some(e) = args.wrong {
+        bail!(e);
+    }
+    Ok(crate::text::sql(&statement)) // (`text::sql`: a value's `''` and `\'` read back as written)
+}
+
+/// Did this session PREPARE a statement `name` (as SQL reads it, `text::ident`, which PREPARE keeps it by)? The Postgres door asks it of a
 /// DEALLOCATE whose name one of its Parses gave (`pg::Backend::protocols_only`).
 pub fn prepared(name: &str) -> bool {
     crate::temp::current().is_some_and(|s| crate::temp::peek(&s, |x| x.prepared.contains_key(name).then_some(())).is_some())
@@ -1028,14 +1533,18 @@ pub fn shown(n: &str) -> Option<String> {
 }
 
 /// A setting session `s` of `at` set (`shown`), read where it isn't the current session (a statement's end: `txn::Busy`).
+/// Postgres's time zone is said as a client can set it again (`zones::shown`); by DataFusion's own name, as it is kept.
 pub fn shown_by(at: &crate::temp::Sessions, s: &str, n: &str) -> Option<String> {
-    at.peek(s, |x| x.settings.get(&*key(n)).cloned()).filter(|v| !v.eq_ignore_ascii_case("default")) // (a peek: reading a setting makes no session)
+    let kept = key(n);
+    let v = at.peek(s, |x| x.settings.get(&*kept).cloned()).filter(|v| !v.eq_ignore_ascii_case("default"))?; // (a peek: reading a setting makes no session)
+    Some(if &*kept == ZONE && !n.eq_ignore_ascii_case(ZONE) { crate::zones::shown(v) } else { v })
 }
 
 /// `EXECUTE`'s arguments put where `$1`, `$2`, … are.
 struct Arguments {
     values: Vec<Expr>,
     types: Vec<ast::DataType>,
+    open: bool, // (a NULL leaves its placeholder: `explains`)
     wrong: Option<String>,
 }
 
@@ -1052,6 +1561,8 @@ impl VisitorMut for Arguments {
             self.wrong = Some(format!("No value found for placeholder with name {p} (EXECUTE name(1, 'a') gives one value per placeholder, in order)"));
             return ControlFlow::Break(());
         };
+        let stays = self.open && matches!(&value, Expr::Value(v) if v.value == Value::Null);
+        let value = if stays { e.clone() } else { value };
         *e = match self.types.get(i - 1) {
             Some(t) => Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(value), data_type: t.clone(), array: false, format: None },
             None => Expr::Nested(Box::new(value)),
@@ -1101,7 +1612,7 @@ mod tests {
     fn vacuum_is_taken_in_postgres_forms_and_its_mistakes_refused() {
         let tag = |sql: &str| match upkeep(sql) {
             Ok(Some(Upkeep::Vacuum(_))) => "VACUUM".to_string(),
-            Ok(Some(Upkeep::Analyze)) => "ANALYZE".into(),
+            Ok(Some(Upkeep::Analyze(tables))) => format!("ANALYZE {}", tables.len()),
             Ok(None) => "none".into(),
             Err(e) => format!("{}: {}", crate::codes::of(&e), crate::codes::words(&e)),
         };
@@ -1110,25 +1621,28 @@ mod tests {
             assert!(is(sql), "{sql}");
             assert_eq!(tag(sql), "VACUUM", "{sql}");
         }
-        assert_eq!(tag("ANALYZE t"), "ANALYZE");
+        for (sql, tables) in [("ANALYZE t", 1), ("analyze;", 0), ("ANALYZE VERBOSE t (a, b), s.u;", 2), ("ANALYZE (VERBOSE, SKIP_LOCKED) t", 1), ("ANALYZE TABLE t COMPUTE STATISTICS", 0)] {
+            assert_eq!(tag(sql), format!("ANALYZE {tables}"), "{sql}");
+        }
         assert_eq!(tag("VACUUM (nosuch) t"), "42601: unrecognized \"vacuum\" option \"nosuch\"");
         for sql in ["VACUUM t u", "VACUUM ANALYZE FULL t", "VACUUM (FULL t", "VACUUM t (", "VACUUM t, "] {
             assert!(tag(sql).starts_with("42601"), "{sql}: {}", tag(sql));
         }
     }
 
-    /// A VACUUM's tables are looked up as its asker reads them: one that isn't there is refused as Postgres refuses it
-    /// (42P01), alone or in a list; the lake's own, a bare VACUUM and a quoted name that is there pass (12-20 audit L9).
+    /// A VACUUM's and an ANALYZE's tables are looked up as their asker reads them: one that isn't there is refused as
+    /// Postgres refuses it (42P01), alone or in a list; the lake's own, none named and a quoted name that is there pass
+    /// (12-20 audit L9).
     #[tokio::test]
     async fn a_vacuum_of_a_table_that_isnt_there_is_refused() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-vacuum-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         crate::write::create_table(&lake, "t", r#"{"columns": [["id", "Int64"]]}"#).await?;
         let scope = crate::rights::Scope::everything();
-        for sql in ["VACUUM", "VACUUM t", "vacuum analyze \"t\" (id)", "VACUUM (VERBOSE) t"] {
+        for sql in ["VACUUM", "VACUUM t", "vacuum analyze \"t\" (id)", "VACUUM (VERBOSE) t", "ANALYZE", "ANALYZE t", "ANALYZE TABLE nosuch COMPUTE STATISTICS"] {
             statement(&lake, sql, &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
         }
-        for sql in ["VACUUM nosuch", "VACUUM FULL t, nosuch", "VACUUM \"T\""] {
+        for sql in ["VACUUM nosuch", "VACUUM FULL t, nosuch", "VACUUM \"T\"", "ANALYZE nosuch", "ANALYZE t, nosuch"] {
             let e = statement(&lake, sql, &scope).await.err().unwrap_or_else(|| panic!("{sql}: refused"));
             assert_eq!(crate::codes::of(&e), "42P01", "{sql}: {e:#}");
             assert!(crate::codes::words(&e).starts_with("relation \""), "{sql}: {e:#}");
@@ -1178,18 +1692,120 @@ mod tests {
         }
         let (c, why) = code("Cache_MB", "512").expect("a name a setting had");
         assert!(c == "42704" && why == "cache_mb is now memory_cache_mb: a setting's old name is refused, not read", "{why}");
-        for (n, v, what) in [("statement_timeout", "soon", "a number and its unit"), ("lock_timeout", "-1", "a number and its unit"), ("idle_in_transaction_session_timeout", "a while", "a number and its unit"), ("default_transaction_read_only", "maybe", "on or off")] {
+        for (n, v, what) in [("statement_timeout", "soon", "a number and its unit"), ("lock_timeout", "-1", "a number and its unit"), ("idle_in_transaction_session_timeout", "a while", "a number and its unit"), ("idle_session_timeout", "soon", "a number and its unit"), ("default_transaction_read_only", "maybe", "on or off")] {
             let (c, why) = code(n, v).unwrap_or_else(|| panic!("{n} = {v} is refused"));
             assert!(c == "22023" && why.starts_with(&format!("invalid value for parameter \"{n}\": \"{v}\": it takes")) && why.contains(what), "{why}");
         }
         for (n, v, c) in [("client_encoding", "LATIN1", "22023"), ("standard_conforming_strings", "off", "22023"), ("autocommit", "off", "22023"), ("default_transaction_isolation", "serializable", "0A000"), ("transaction_isolation", "SERIALIZABLE", "0A000"), ("DateStyle", "SQL, DMY", "22023")] {
             assert_eq!(code(n, v).map(|c| c.0), Some(c), "{n} = {v}");
         }
-        for (n, v) in [("statement_timeout", "1.5s"), ("lock_timeout", "200ms"), ("idle_in_transaction_session_timeout", "5min"), ("default_transaction_read_only", "ON"), ("client_encoding", "utf8"), ("autocommit", "yes"), ("search_path", "crm, public"),
+        for (n, v) in [("statement_timeout", "1.5s"), ("lock_timeout", "200ms"), ("idle_in_transaction_session_timeout", "5min"), ("idle_session_timeout", "10min"), ("default_transaction_read_only", "ON"), ("client_encoding", "utf8"), ("autocommit", "yes"), ("search_path", "crm, public"),
             ("default_transaction_isolation", "repeatable read"), ("DateStyle", "ISO, DMY"), ("extra_float_digits", "3"), ("application_name", "psql"), ("statement_timeout", "DEFAULT")] {
             assert!(code(n, v).is_none(), "{n} = {v} keeps");
         }
         assert_eq!((name("TIME ZONE"), name("Worker_Threads"), name("Search_Path")), ("datafusion.execution.time_zone".into(), "datafusion.execution.target_partitions".into(), "search_path".into()));
+    }
+
+    /// A name is a setting's or refused as Postgres refuses it: one no setting has (42704), one a server has and no session
+    /// sets (55P02), one of the client's own that isn't written as names with dots are (42602). Each of Postgres's a session
+    /// sets is taken, in any case, and a client's own.
+    #[test]
+    fn a_name_no_setting_has_is_refused() {
+        for (n, c) in [("nosuch", "42704"), ("spark.sql.shuffle.partitions", "42704"), ("shared_buffers", "55P02"), ("server_version", "55P02"), ("a b.c", "42602"), ("my.", "42602"), ("my.1", "42602")] {
+            assert_eq!(refused(n, "1").map(|c| c.0), Some(c), "{n}");
+            assert_eq!(refused(n, "default").map(|c| c.0), Some(c), "RESET {n}");
+        }
+        for n in ["extra_float_digits", "GEQO", "work_mem", "synchronous_commit", "session_replication_role", "my.tenant", "App.Current_User$1", "a.b.c"] {
+            assert!(refused(n, "1").is_none(), "{n}");
+        }
+        assert!(known("Work_Mem") && known("server_version") && known("search_path") && known("cores") && !known("nosuch") && !known("my.tenant"));
+    }
+
+    /// A value is kept by the one spelling Postgres tells a client, whatever it was given; one it doesn't take is refused.
+    #[test]
+    fn a_value_is_kept_as_postgres_says_it() {
+        for (n, v, kept) in [("client_encoding", "'utf-8'", "UTF8"), ("client_encoding", "unicode", "UTF8"), ("client_encoding", "sql_ascii", "SQL_ASCII"), ("datestyle", "iso", "ISO, MDY"), ("datestyle", "ISO, European", "ISO, DMY"), ("datestyle", "ymd", "ISO, YMD"),
+            ("intervalstyle", "POSTGRES", "postgres"), ("default_transaction_read_only", "TRUE", "on"), ("standard_conforming_strings", "1", "on"), ("application_name", "My App", "My App"), ("extra_float_digits", "3", "3")] {
+            assert_eq!(spelled(n, v.into()), kept, "{n} = {v}");
+            assert!(refused(n, kept).is_none(), "{n} = {kept}");
+        }
+        for (n, v) in [("client_encoding", "LATIN1"), ("datestyle", "german"), ("datestyle", "nosuch"), ("intervalstyle", "iso_8601"), ("default_transaction_read_only", "maybe")] {
+            assert_eq!(refused(n, &spelled(n, v.into())).map(|c| c.0), Some("22023"), "{n} = {v}");
+        }
+    }
+
+    /// A session's queries keep to its node, and out of the result cache, only for a setting that changes how they are
+    /// planned: a time zone (which drivers send on every connection, and which goes with its queries: `zone`), a client's own
+    /// setting and Postgres's that do nothing here don't, and one put back stops doing so.
+    #[tokio::test]
+    async fn only_a_setting_that_changes_a_plan_keeps_queries_to_their_node() {
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
+            for (n, v) in [("TimeZone", "UTC"), ("timezone", "Etc/UTC"), ("extra_float_digits", "2"), ("search_path", "crm"), ("my.tenant", "7")] {
+                set(&s, n, v.into(), false).unwrap();
+                assert_eq!((any(), zone()), (false, None), "{n} = {v}");
+            }
+            for (v, kept, said) in [("Europe/Rome", "Europe/Rome", "Europe/Rome"), ("GMT-02:00", "+02:00", "Etc/GMT-2"), ("-3.5", "-03:30", "GMT+03:30")] {
+                set(&s, "TimeZone", v.into(), false).unwrap();
+                assert_eq!((any(), zone().as_deref()), (false, Some(kept)), "TimeZone = {v}");
+                assert_eq!((now("TimeZone").as_deref(), now(ZONE).as_deref()), (Some(said), Some(kept)), "TimeZone = {v}, as it reads back");
+            }
+            set(&s, "datafusion.execution.batch_size", "100".into(), false).unwrap();
+            assert_eq!((any(), zone().as_deref()), (true, Some("-03:30")), "beside another setting, which keeps them here");
+            reset(&s, Some("datafusion.execution.batch_size"), false).unwrap();
+            assert!(!any(), "RESET datafusion.execution.batch_size");
+            reset(&s, Some("TimeZone"), false).unwrap();
+            assert_eq!(zone(), None, "RESET TimeZone");
+        });
+        at.end(&s);
+    }
+
+    /// The zone a query is planned in is its session's, or the one it was sent with (`in_zone`: a spread query's part, on a
+    /// member that has no such session), its functions told of it; and a view's rows are the node's, whoever writes them, by none
+    /// of the writer's other settings either (`of_node`).
+    #[tokio::test]
+    async fn a_query_is_planned_in_its_sessions_zone_or_the_one_it_was_sent_with() {
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let day = || async {
+            let ctx = apply(crate::engine::session(Default::default(), Default::default())).await.unwrap();
+            let rows = ctx.sql("SELECT CAST(CAST(TIMESTAMPTZ '2024-01-01 22:30:00+00' AS TIMESTAMP) AS VARCHAR) AS wall, CAST(date_trunc('day', TIMESTAMPTZ '2024-01-01 22:30:00+00') AS VARCHAR) AS day").await.unwrap().collect().await.unwrap();
+            let said = |c: usize| datafusion::arrow::util::display::array_value_to_string(rows[0].column(c), 0).unwrap();
+            (said(0), said(1))
+        };
+        let (utc, karachi) = (("2024-01-01 22:30:00".to_string(), "2024-01-01 00:00:00+00".to_string()), ("2024-01-02 03:30:00".to_string(), "2024-01-02 00:00:00+05".to_string()));
+        assert_eq!(day().await, utc, "no session");
+        assert_eq!(in_zone(Some("Asia/Karachi".into()), day()).await, karachi, "a part sent to a member");
+        let here = Some(crate::temp::Named::new(s.clone(), at.clone()));
+        crate::temp::SESSION.sync_scope(here.clone(), || set(&s, "TimeZone", "Asia/Karachi".into(), false)).unwrap();
+        assert_eq!(crate::temp::SESSION.scope(here.clone(), day()).await, karachi, "the session's own");
+        assert_eq!(crate::temp::SESSION.scope(here.clone(), of_node(day())).await, utc, "a view's rows its write brings");
+        let nulls = || async { (any(), apply(crate::engine::session(Default::default(), Default::default())).await.unwrap().copied_config().options().sql_parser.default_null_ordering.clone()) };
+        let nodes = nulls().await;
+        crate::temp::SESSION.sync_scope(here.clone(), || set(&s, "datafusion.sql_parser.default_null_ordering", "nulls_min".into(), false)).unwrap();
+        assert_eq!(crate::temp::SESSION.scope(here.clone(), nulls()).await, (true, "nulls_min".to_string()), "the session's own");
+        assert_eq!(crate::temp::SESSION.scope(here, of_node(nulls())).await, nodes, "a view's rows its write brings");
+        at.end(&s);
+    }
+
+    /// Every option of DataFusion's is one that can change what a statement writes, which a change says to its leader (`sent`), or
+    /// one of how it runs or is shown, which stays: these are the first, by name, and a section DataFusion adds is looked at here.
+    #[test]
+    fn only_the_options_that_change_what_a_statement_writes_go_with_a_change() {
+        let all: Vec<String> = datafusion::config::ConfigOptions::new().entries().into_iter().map(|e| e.key).collect();
+        for k in &all {
+            let of = k.split('.').nth(1).unwrap_or_default();
+            assert!(["catalog", "execution", "optimizer", "sql_parser", "explain", "format", "spark"].contains(&of), "{k}: a section this doesn't know (`writes`)");
+        }
+        for n in RUN_AND_WRITE {
+            let k = format!("datafusion.execution.{n}");
+            assert!(writes(&k) && all.contains(&k), "{k}: DataFusion has no such option now");
+        }
+        for k in ["datafusion.sql_parser.default_null_ordering", "datafusion.sql_parser.parse_float_as_decimal", "datafusion.catalog.default_schema", "datafusion.spark.map_key_dedup_policy"] {
+            assert!(writes(k) && all.iter().any(|a| a == k), "{k}");
+        }
+        for k in [ZONE, DIALECT, "datafusion.execution.batch_size", "datafusion.optimizer.prefer_hash_join"] {
+            assert!(!writes(k) && all.iter().any(|a| a == k), "{k}");
+        }
     }
 
     /// What a setting is now: what the session set, else the node's for one a session may set over it, else its default;
@@ -1197,19 +1813,19 @@ mod tests {
     #[tokio::test]
     async fn a_setting_is_now_the_sessions_else_the_nodes_else_its_default() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             for (n, v) in [("search_path", "public"), ("lock_timeout", "0"), ("statement_timeout", "0"), ("default_transaction_read_only", "off"), ("timezone", "UTC"), ("client_encoding", "UTF8")] {
                 assert_eq!(now(n).as_deref(), Some(v), "{n} unset");
             }
-            assert_eq!((now("memory_gb"), now("threads"), now("extra_float_digits")), (None, None, None), "a node's own; the node's own count; a name no setting has");
-            set(&s, "lock_timeout", "2s".into()).unwrap();
-            set(&s, "Search_Path", "crm".into()).unwrap();
-            set(&s, "worker_threads", "3".into()).unwrap();
-            set(&s, "statement_timeout", "default".into()).unwrap();
+            assert_eq!((now("memory_gb"), now("threads"), now("extra_float_digits")), (None, None, None), "a node's own; the node's own count; one of Postgres's not set");
+            set(&s, "lock_timeout", "2s".into(), false).unwrap();
+            set(&s, "Search_Path", "crm".into(), false).unwrap();
+            set(&s, "worker_threads", "3".into(), false).unwrap();
+            set(&s, "statement_timeout", "default".into(), false).unwrap();
             assert_eq!((now("lock_timeout"), now("search_path"), now("threads"), now("statement_timeout")), (Some("2s".into()), Some("crm".into()), Some("3".into()), Some("0".into())));
             assert_eq!(show("SHOW lock_timeout").as_deref(), Some("SELECT '2s' AS lock_timeout"));
             assert_eq!(crate::locks::lock_wait(), Some(std::time::Duration::from_secs(2)));
-            let e = set(&s, "lock_timeout", "a while".into()).unwrap_err();
+            let e = set(&s, "lock_timeout", "a while".into(), false).unwrap_err();
             assert_eq!(crate::codes::of(&e), "22023");
             assert_eq!(now("lock_timeout").as_deref(), Some("2s"), "a refused value leaves the one set");
         });
@@ -1223,8 +1839,23 @@ mod tests {
         let rows = crate::lists::rows(list);
         let row = |n: &str| rows.iter().find(|r| r["name"] == n).unwrap_or_else(|| panic!("{n} is listed")).clone();
         assert_eq!((row("search_path")["value"].as_str(), row("search_path")["variable"].is_null(), row("search_path")["who"].as_str()), (Some("public"), true, Some("session")));
-        assert!(row("memory_gb")["value"].is_null() && row("admin_token")["value"].is_null(), "a node's own shows no value");
+        assert!(row("memory_gb")["value"].is_null() && row("admin_token")["value"].is_null(), "a node's own shows no value where no node says it");
         assert_eq!(row("statement_timeout")["variable"].as_str(), Some("PONDRA_STATEMENT_TIMEOUT"));
+    }
+
+    /// What a node's own setting is on it: what that node was given, else its default, said to anyone; one that names a place, a
+    /// host or a command only to whoever runs the node, given or not; and a secret to nobody.
+    #[test]
+    fn a_nodes_own_setting_is_what_it_was_given() {
+        let own = crate::settings::Values::of(&[("PONDRA_AUDIT_DAYS", "7"), ("PONDRA_CONFIG_DIR", "/etc/lake"), ("PONDRA_KMS_COMMAND", "unwrap --key k"), ("PONDRA_ADMIN_TOKEN", "hush")]);
+        let on = |n: &str, process| on_node(&own, crate::settings::named(n).unwrap(), process).map_err(|e| (crate::codes::of(&e), e.to_string()));
+        for process in [false, true] {
+            assert_eq!((on("audit_days", process), on("broadcast_mb", process), on("admin_token", process)), (Ok(Some("7".into())), Ok(Some("64".into())), Ok(None)));
+        }
+        assert_eq!((on("config_dir", true), on("kms_command", true), on("audit", true)), (Ok(Some("/etc/lake".into())), Ok(Some("unwrap --key k".into())), Ok(Some("role,ddl,function".into()))));
+        for n in ["config_dir", "kms_command", "audit", "spill_dir"] {
+            assert_eq!(on(n, false), Err(("42501", format!("permission denied to examine \"{n}\""))));
+        }
     }
 
     /// A table's default formats (I11): SET keeps a format this build has, refuses one that comes later by name and any
@@ -1288,17 +1919,17 @@ mod tests {
     #[tokio::test]
     async fn a_session_s_language_is_its_own_or_pondra_s_sql() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             assert_eq!((language(), own_language()), ("pondra", None));
-            set(&s, "language", " Spark".into()).unwrap();
+            set(&s, "language", " Spark".into(), false).unwrap();
             assert_eq!((language(), own_language()), ("spark", Some("spark")));
-            set(&s, DIALECT, "mysql".into()).unwrap();
+            set(&s, DIALECT, "mysql".into(), false).unwrap();
             assert_eq!((language(), dialect().is_some()), ("pondra", true), "another dialect: Pondra's SQL read so");
-            set(&s, DIALECT, "databricks".into()).unwrap();
+            set(&s, DIALECT, "databricks".into(), false).unwrap();
             assert_eq!((language(), dialect().is_none()), ("spark", true), "a dialect that names a language is the language's alone");
-            set(&s, "LANGUAGE", "pondra".into()).unwrap();
+            set(&s, "LANGUAGE", "pondra".into(), false).unwrap();
             assert_eq!((language(), own_language()), ("pondra", Some("pondra")));
-            let refused = set(&s, "language", "cobol".into()).unwrap_err();
+            let refused = set(&s, "language", "cobol".into(), false).unwrap_err();
             assert_eq!(crate::codes::of(&refused), "22023");
             assert!(refused.to_string().contains("(the languages are pondra (Pondra's SQL) or spark (Spark SQL))"), "{refused}");
         });
@@ -1311,14 +1942,14 @@ mod tests {
     #[tokio::test]
     async fn a_write_s_placeholders_are_placeholders_in_every_dialect() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             for d in ["mysql", "hive", "postgresql"] {
-                set(&s, DIALECT, d.into()).unwrap();
+                set(&s, DIALECT, d.into(), false).unwrap();
                 for sql in ["DELETE FROM t WHERE name = $1", "UPDATE t SET name = $1 WHERE name IN ($2, 'a')", "INSERT INTO t VALUES ($1, 'a')", "DELETE FROM t WHERE name < $top"] {
                     written_as_read(sql).unwrap_or_else(|e| panic!("{d}, {sql}: {e:#}"));
                 }
             }
-            set(&s, DIALECT, "mysql".into()).unwrap();
+            set(&s, DIALECT, "mysql".into(), false).unwrap();
             for sql in [r#"DELETE FROM t WHERE name = $1 OR name = "a""#, r"UPDATE t SET name = $1 WHERE name = 'a\\b'", "DELETE FROM t WHERE name = $a$b$a$"] {
                 assert_eq!(crate::codes::of(&written_as_read(sql).expect_err(sql)), "0A000", "{sql}");
             }
@@ -1332,8 +1963,8 @@ mod tests {
     #[tokio::test]
     async fn only_a_text_with_a_write_is_parsed_for_the_sessions_dialect() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
-            set(&s, DIALECT, "mysql".into()).unwrap();
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
+            set(&s, DIALECT, "mysql".into(), false).unwrap();
             for sql in ["SELECT name FROM t WHERE name = 'a'", "SET ack = 'durable'", "CREATE TABLE u (a INT);", "SELECT 1; SELECT 2", "SELECT 'a; DELETE FROM t'", "SELECT 1; -- b; DELETE FROM t\nSELECT 2"] {
                 crate::context::sync_scope(|| {
                     written_as_read(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
@@ -1358,15 +1989,47 @@ mod tests {
     #[tokio::test]
     async fn an_execute_runs_what_its_session_prepared() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
             assert_eq!(executed("EXECUTE put(6)").as_deref(), Some("INSERT INTO t VALUES ($1)"));
             assert_eq!(executed("  execute PUT (6);").as_deref(), Some("INSERT INTO t VALUES ($1)"), "its name in any case");
             assert_eq!(executed("EXECUTE other(6)"), None, "not prepared");
             assert_eq!(executed("SELECT 1"), None);
         });
+        #[cfg(feature = "doors")]
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
+            // (an EXPLAIN's, on the Postgres door: a NULL leaves its placeholder, and a name may be a Parse's)
+            let parsed = |name: &str| (name == "sqlx_s_1").then(|| "SELECT a FROM t WHERE a = $1 AND b < $2".to_string());
+            assert_eq!(explains("EXECUTE put(6)", parsed).unwrap(), "INSERT INTO t VALUES ((6))");
+            assert_eq!(explains("EXECUTE sqlx_s_1(NULL, 5);", parsed).unwrap(), "SELECT a FROM t WHERE a = ($1) AND b < (5)");
+            assert_eq!(crate::codes::of(&explains("EXECUTE other(6)", parsed).unwrap_err()), "26000");
+        });
         at.end(&s);
         assert_eq!(executed("EXECUTE put(6)"), None, "no session");
+    }
+
+    /// A prepared statement's name is read as SQL reads names: folded unless quoted, in PREPARE, EXECUTE and DEALLOCATE alike,
+    /// and `"all"` in quotes is a name (Postgres 16's answers).
+    #[tokio::test]
+    async fn a_prepared_statements_name_is_read_as_a_name() {
+        let lake = Lake::open(&format!("memory://prepared-names-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.scope(Some(crate::temp::Named::new(s.clone(), at.clone())), async {
+            let scope = crate::auth::Principal::node().scope;
+            let runs = async |sql: &str| match statement(&lake, sql, &scope).await {
+                Ok(Done::Run(run)) => run,
+                Ok(Done::Said(kind)) => kind.words().to_string(),
+                Err(e) => crate::codes::of(&e).to_string(),
+            };
+            for (sql, does) in [
+                (r#"PREPARE "P" AS SELECT 1"#, "PREPARE"), ("EXECUTE P", "26000"), ("EXECUTE p", "26000"), (r#"EXECUTE "P""#, "SELECT 1"), ("DEALLOCATE P", "26000"),
+                (r#"DEALLOCATE "P""#, "DEALLOCATE"), (r#"EXECUTE "P""#, "26000"), ("PREPARE Q AS SELECT 2", "PREPARE"), (r#"EXECUTE "q""#, "SELECT 2"), ("EXECUTE Q", "SELECT 2"),
+                (r#"DEALLOCATE "all""#, "26000"), ("EXECUTE q", "SELECT 2"), ("DEALLOCATE ALL", "DEALLOCATE ALL"), ("EXECUTE q", "26000"),
+            ] {
+                assert_eq!(runs(sql).await, does, "{sql}");
+            }
+        }).await;
+        at.end(&s);
     }
 
     /// An EXECUTE's values are put into its statement, which runs as printed the way the parse reads it back (`text::sql`): a
@@ -1375,7 +2038,7 @@ mod tests {
     async fn an_executes_values_stay_in_their_strings() {
         let lake = Lake::open(&format!("memory://execute-values-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), async {
+        crate::temp::SESSION.scope(Some(crate::temp::Named::new(s.clone(), at.clone())), async {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("del".into(), "PREPARE del AS DELETE FROM t WHERE name = $1".into()))).unwrap();
             for value in ["'x\\'' OR true --'", "'a''''b'"] {
                 let done = statement(&lake, &format!("EXECUTE del({value})"), &crate::auth::Principal::node().scope).await.unwrap();
@@ -1389,21 +2052,35 @@ mod tests {
     #[tokio::test]
     async fn discard_is_a_sessions() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             let kept = |f: fn(&crate::temp::Session) -> bool| crate::temp::peek(&s, |x| Some(f(x))).unwrap_or(false);
             let fill = || {
-                set(&s, "language", "spark".into()).unwrap();
-                crate::temp::with(&s, false, |x| Ok(x.currval.insert("s".into(), 1))).unwrap();
+                set(&s, "language", "spark".into(), false).unwrap();
+                crate::seq::Moved { db: None, sequence: "s".into(), id: Default::default(), value: 1, set: false }.kept(&crate::temp::here().unwrap());
             };
             fill();
             discard(&s, ast::DiscardObject::SEQUENCES).unwrap();
-            assert!(kept(|x| x.currval.is_empty() && !x.settings.is_empty()), "SEQUENCES: currval alone");
+            assert!(kept(|x| x.moved.is_empty() && !x.settings.is_empty()), "SEQUENCES: currval alone");
             discard(&s, ast::DiscardObject::PLANS).unwrap();
             discard(&s, ast::DiscardObject::TEMP).unwrap();
             assert_eq!(own_language(), Some("spark"), "PLANS and TEMP keep the settings");
             fill();
             discard(&s, ast::DiscardObject::ALL).unwrap();
-            assert_eq!((own_language(), kept(|x| !x.currval.is_empty())), (None, false), "ALL: the session starts again");
+            assert_eq!((own_language(), kept(|x| !x.moved.is_empty())), (None, false), "ALL: the session starts again");
+            // (among statements sent as one: an error after it undoes what they set since, and brings back nothing it let go)
+            let sent = crate::txn::Opened::new(&at, &s);
+            crate::temp::SESSION.sync_scope(Some(sent.named()), || {
+                fill();
+                discard(&s, ast::DiscardObject::ALL).unwrap();
+                set(&s, "lock_timeout", "2s".into(), false).unwrap();
+            });
+            sent.end(false);
+            assert_eq!((own_language(), now("lock_timeout").as_deref()), (None, Some("0")));
+            // (an extension's setting its client's startup gave counts on: the session's queries keep to its node)
+            config("h3.resolution", Some("9".into()), false).unwrap();
+            at.set(&s, |x| x.start = x.settings.clone());
+            discard(&s, ast::DiscardObject::ALL).unwrap();
+            assert_eq!((now("h3.resolution").as_deref(), any()), (Some("9"), true));
         });
         at.end(&s);
         for form in ["DISCARD ALL", "discard temp;", "/* a pooler's */ DISCARD  ALL"] {
@@ -1412,28 +2089,42 @@ mod tests {
         assert!(!is("-- DISCARD ALL\nSELECT 1"));
     }
 
+    /// A session's door looks at its settings again once they changed (`pg::Backend::report`), by what their end put back too,
+    /// and never for what another session set.
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_door_looks_again_for_its_own_sessions_settings_alone() {
+        let at = std::sync::Arc::new(crate::temp::Sessions::default());
+        let (a, b) = (crate::txn::Opened::watching(&at, "ann~a"), crate::txn::Opened::watching(&at, "ann~b"));
+        crate::temp::SESSION.sync_scope(Some(a.named()), || set("ann~a", "lock_timeout", "2s".into(), false)).unwrap();
+        let set = a.changes();
+        a.end(false);
+        assert_eq!((set > 0, a.changes() > set, b.changes()), (true, true, 0));
+        at.end("ann~a");
+    }
+
     /// A session may ask for durable acks alone (`SET ack = 'durable'`), each of its writes then answered once it is in the
     /// bucket (`statement::run`), whatever its node's `--ack`: `SHOW ack` says so, the other modes are refused saying what
     /// a session may ask, and RESET leaves it to the node's again (`SHOW ack` then reads the node's metric).
     #[tokio::test]
     async fn a_session_may_ask_for_durable_acks_alone() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             let node_s = show("SHOW ack").expect("SHOW ack");
             assert!(!durable() && node_s.contains("FROM pondra.metrics WHERE name = 'ack_copies'"), "the node's: {node_s}");
             for v in ["replicated", "auto", "Fast"] {
-                let e = set(&s, "ack", v.into()).unwrap_err();
+                let e = set(&s, "ack", v.into(), false).unwrap_err();
                 assert_eq!(crate::codes::of(&e), "22023", "{v}");
                 assert!(e.to_string().starts_with(&format!("ack = '{v}': a session may ask for durable acks alone")) && e.to_string().contains("RESET ack"), "{e}");
             }
             assert!(!durable(), "a refused value sets nothing");
-            set(&s, "ACK", " Durable".into()).unwrap();
+            set(&s, "ACK", " Durable".into(), false).unwrap();
             assert!(durable());
             assert_eq!(show("show ack").as_deref(), Some("SELECT 'durable: a write is acknowledged once it is in the bucket (this session: SET ack = ''durable''; RESET ack for the node''s)' AS ack"));
-            reset(&s, Some("ack")).unwrap();
+            reset(&s, Some("ack"), false).unwrap();
             assert!(!durable() && show("SHOW ack").as_deref() == Some(node_s.as_str()), "RESET: the node's again");
-            set(&s, "ack", "durable".into()).unwrap();
-            set(&s, "ack", "DEFAULT".into()).unwrap();
+            set(&s, "ack", "durable".into(), false).unwrap();
+            set(&s, "ack", "DEFAULT".into(), false).unwrap();
             assert!(!durable(), "DEFAULT: the node's");
         });
         at.end(&s);

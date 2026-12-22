@@ -232,7 +232,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    refused (53300: a client asks again, or another node). A query run inside one this task runs (a
    procedure's, a script's, a probe of DuckDB's spellings) uses its caller's turn (`TURN`), never
    waiting for one its caller holds; the cluster's own calls (a spread query's shares and stages)
-   take none, or a coordinator holding every turn would wait for shares waiting for one.
+   take none, or a coordinator holding every turn would wait for shares waiting for one. A query whose
+   answer nobody takes for a second (a portal read in part, a client that stopped reading) lets go of its
+   turn (`app::rests`, at `query::give`, the one place a plan waits for its door), and stands in line for
+   one again before more of its plan runs: the test is `a_portal_read_in_part_gives_its_turn_to_who_waits`.
+   Its `statement_timeout` doesn't count that time where its client fetches rows a few at a time (`audit::rests`).
+   A read whose Postgres client went is stopped within two seconds, and a write runs to its end (`Backend::gone`:
+   `a_client_that_went_stops_its_read_and_not_its_write`).
    `pondra_queries_running` and `pondra_queries_waiting` count them. `harness.py answers_big`:
    two turns and four slow queries, two at once and the rest refused (53300) or answered after;
    one turn does for a PIVOT, which asks the data first.
@@ -261,11 +267,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the request on the queries' runtime with its session and apply flag (`auth::carried`). A body ends only after its
    last piece was written (`Handed::ended`): a plan that fails, or a client gone, cuts it, and the client sees an
    error, never a short answer. An answer half sent is never run again (`frugally`, `App::query`'s retry), never
-   remembered, and the requests that waited for it run on their own. The turn and the quota are held while the client
-   reads, a client that takes no piece for a minute ends it (57014), and its time in `pondra.history` includes
-   the reading. `harness.py answers_big`: 12M rows as CSV past a 0.25 GB node's memory for queries at a peak of 171 MB
-   (the build before refused it, 53200), a cut answer fails its read, an identical query while another is half read
-   answers at once.
+   remembered, and the requests that waited for it run on their own. The turn is held while the client
+   reads (289), the quota until the end, a client that takes no piece for a minute ends it (57014), and its time in
+   `pondra.history` includes the reading. `harness.py answers_big`: 12M rows as CSV past a 0.25 GB node's memory for
+   queries at a peak of 171 MB (the build before refused it, 53200), a cut answer fails its read, an identical query
+   while another is half read answers at once.
 431. **A table version's planning facts are worked out once** (`query::facts`): its read schema, manifest list, ranges,
    statistics and `hot::known`, kept by the parsed entry's `Arc` (a hit only while its `Weak` upgrades to that same
    `Arc`) and whether system columns are in. `table_view` takes the catalog's `Arc`; a meta of a caller's own goes
@@ -285,3 +291,23 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    members split between them would count a row twice or not at all.
    `cargo test --release --lib spmd::tests::which_steps_are_dealt_again`; the sim's `a_ranking_below_a_shuffle_keeps_one_stand_in`
    and `a_lost_members_scans_are_shared_and_every_row_counts_once` (ADR-085).
+505. **A session's time zone goes with what it asks**: every slice carries it (`Slice::of`, one place) and each node plans its
+   part in it (`shared`, `set::in_zone`), and an answer is kept and found under it (`App::remembered`); so a zone, which
+   pgjdbc sends on every connection, keeps no query on its node (`set::pins`) and no session is given another zone's
+   answer. A lake not yet at `format::ZONES` may have a member that would plan in UTC: there a zoned session's queries
+   stay on their node (`spmd::keeps_session`), and a change that may read the zone is refused while an earlier release may
+   lead. A change says it to its leader, with each other setting that can change what it writes, DataFusion's or an installed
+   extension's (`set::sent`, `write::change_for`, `ChangeBody::set`; refused alike before `ZONES`), and the leader plans it in
+   a session that has them (`seq::telling`); a session with none set sends nothing more. A view's rows are planned by the
+   node's settings and in its zone, whoever writes (`set::of_node`). `cargo test --lib time_zone` (the sim's spread queries
+   and INSERT, a follower's changes, the answers of three zones, a view's rows), `cargo test --lib sessions_settings`.
+507. **A TIMESTAMPTZ meets its session's time zone in one place** (ADR-086): a plan's casts, calls and sums in
+   `zones::InZone`, after type coercion (`zones::Paired` before it, for the pairs coercion would match in UTC), and the
+   rows a statement gives a table where they are fitted, by the zone their fields carry (`zones::given`, read by
+   `fit::strict_from`). `fit::strict` and `conform` know no zone: rows no session wrote are in UTC. A new path that casts
+   a statement's values outside a plan marks them, or their texts are read in UTC. A constant is an instant before the
+   query runs, so files are pruned and a key is looked up; a session in UTC has no step of either. What is kept (a
+   column's type, a CHECK, a DEFAULT's value, a grant's filter, a view's rows) never says who wrote it: a time its text
+   writes is kept as its maker's instant (`write::constants_told`, `zones::Constants`), and a new kind that keeps a
+   condition or a query joins it there.
+   `tests/forms/zones.slt`, `cargo test --lib zones::`, `cargo test --lib time_zone`.

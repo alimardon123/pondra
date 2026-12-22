@@ -1560,7 +1560,7 @@ pub enum Told<T> {
 /// A door's statement, run where its answer may be handed over as its plan makes it: the hand-off, written once for
 /// every door (HTTP, Flight, Postgres). `statement` comes boxed where it is made (a statement's future is big, and each
 /// scope it went into would move it) with every scope it runs in around it, since once its answer is handed over its
-/// rest runs on aside in them, on `node` (`panics::work`), as its caller (`auth::caller`). `ended` says how that rest
+/// rest runs on aside in them, on `node` (`panics::rest`), as its caller (`auth::caller`). `ended` says how that rest
 /// ended, for the answer's `End`, which waits for it (`Pieces::end`). `hands`: false runs it with no hand, so its
 /// answer is collected. What it said before its first row (all it said, if nothing was handed) comes back with it;
 /// what it says later goes with the `End` (`answer::Status::notices`). The door's own `panics::work` covers it until
@@ -1595,7 +1595,7 @@ where
             // state, its audit line) is polled on the queries' runtime while its client reads, as the plan's partition tasks
             // are wherever the prefix spawned them (`spawns::off_node`). The node may still stop it for memory (`oom.rs`).
             let (said, late) = (ear.take(), ear.clone());
-            let rest = crate::panics::work(node, true, go);
+            let rest = crate::panics::rest(node, go); // (on this one's mark: what it wrote is in)
             node.tasks.aside(crate::auth::caller(), async move {
                 let how = ended(rest.await);
                 pieces.end(how, late.take()).await
@@ -1615,7 +1615,7 @@ enum Takes {
     Rows { patience: fn() -> std::time::Duration },
 }
 
-/// How long a format's part waits for its door: a client that stops reading would hold the query's turn and its memory.
+/// How long a format's part waits for its door: a client that stops reading would hold the query's memory.
 const FORMAT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Lets the query a request runs send its answer in pieces, until it is dropped (`arm`).
@@ -2083,13 +2083,26 @@ impl Maker {
 }
 
 /// Gives the door one part, or says why it can't: its client went, or took no part for `patience` (a client that stops
-/// reading would hold the query's turn and its memory for ever).
+/// reading would hold the query's memory for ever). A query whose door has two parts to read already waits here, the one
+/// place it does, and rests meanwhile: another takes its turn (`app::rests`), its timeout waits where its client fetches rows
+/// (`audit::rests`), and it stands in line for a turn before its plan is asked for more. What it holds then is bounded: those
+/// two parts, this one, what its plan's own channels take before they are full, and the memory its plan reserved.
 async fn give(tx: &Feed, piece: Result<crate::answer::Part>, patience: std::time::Duration) -> Result<()> {
-    match tokio::time::timeout(patience, tx.send(piece)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(gone()),
-        Err(_) if patience == FORMAT_PATIENCE => Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
-        Err(_) => Err(crate::codes::coded("57014", format!("the client took no piece of the answer for {} s", patience.as_secs()))),
+    use tokio::sync::mpsc::error::TrySendError;
+    let piece = match tx.try_send(piece) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Closed(_)) => return Err(gone()),
+        Err(TrySendError::Full(piece)) => piece,
+    };
+    match crate::audit::rests(tokio::time::timeout(patience, crate::app::rests(tx.send(piece)))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(gone()),
+        Err(_) if patience == FORMAT_PATIENCE => return Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
+        Err(_) => return Err(crate::codes::coded("57014", format!("the client took no piece of the answer for {} s", patience.as_secs()))),
+    }
+    tokio::select! {
+        on = crate::app::goes_on() => on,
+        () = tx.closed() => Err(gone()), // (it leaves the line with its client)
     }
 }
 
@@ -2482,7 +2495,8 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
     views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n));
-    let temp_views = !temps.is_empty();
+    let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect(); // (by these names, no lake's view is among `views` now)
+    let temp_views = !own.is_empty();
     views.extend(temps);
     let text = views.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (each function it calls, `mentioned.rs`; an unparsed text's words)
@@ -2535,12 +2549,12 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     let named_only = found.is_some(); // (each entry is a table it names)
     // (a name it reads that is neither a table nor a view here, its text's or its views': read by a path its entries don't
     // say (a materialized view's parts, a table at a moment, a system list…), so `reading` keeps its run by the catalog's version)
-    let unknown = match (&found, &mentioned) {
-        (Some((tables, views)), Some(m)) => local(&catalog, &m.tables).any(|n| {
+    let unread: Option<Vec<String>> = match (&found, &mentioned) {
+        (Some((tables, views)), Some(m)) => Some(local(&catalog, &m.tables).filter(|n| {
             let known = |n: &str| tables.contains_key(&table_key(n)) || views.iter().any(|(v, _)| v == n);
-            !known(&n) && !known(&n.to_lowercase())
-        }),
-        _ => true,
+            !known(n) && !known(&n.to_lowercase())
+        }).collect()),
+        _ => None,
     };
     let (mut read, mut ttl) = (std::collections::BTreeSet::new(), false); // (what `reading` notes: the tables read, and one whose rows age out without a commit)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`; and dropped)
@@ -2895,6 +2909,17 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     if let Some((t, ..)) = &target {
         crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
     }
+    // (a sequence read as Postgres's is, where nothing else has the name: a session's own table or view comes first, so its rights
+    // to a sequence behind one aren't asked. A statement of tables and views looks for none)
+    for name in unread.iter().flatten() {
+        let at = table_ref(name);
+        if views.iter().any(|(v, _)| v == name) || ctx.table_exist(at.clone()).unwrap_or(false) {
+            continue; // (an error: no such schema, which its planning says)
+        }
+        if let Some(row) = crate::seq::row(lake, name, scope).await? {
+            ctx.register_table(at, row)?;
+        }
+    }
     // A listing leaves out a table its user may not read, but a view over it is planned against it: the table is there
     // for the views' planning and taken out again after, unless the session has a table of that name already.
     let mut planned_only = vec![];
@@ -2907,8 +2932,8 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // (a listing shows what it can; and so does a session without `except`, whose caller registers that table after, as a
     // view's new rows: a view over it, only named in the query (a subquery's alias, `views::written_in`), can't be planned
     // yet, and the query fails by itself if it reads one)
-    register_views(&ctx, views, !listing && except.is_empty(), listing).await?;
-    for name in planned_only {
+    register_views(&ctx, views, &own, !listing && except.is_empty(), listing).await?;
+    for name in planned_only.into_iter().filter(|n| !own.iter().any(|o| table_ref(o) == *n)) {
         ctx.deregister_table(name)?;
     }
     if listing {
@@ -2920,7 +2945,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // (what a remembered run notes (`reading`): the tables its entries read, and whether it read anything they don't say:
     // a listing, an unparsed text, a view or a file's name, a function the engine doesn't have, a table that ages out, the
     // system tables, another lake, a request's tables)
-    let other = !named_only || unknown || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
+    let other = !named_only || unread.as_ref().is_none_or(|n| !n.is_empty()) || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
         || !lake.attached.read().unwrap().is_empty()
         || SENT.try_with(|s| !s.is_empty()).unwrap_or(false)
         || mentioned.as_ref().is_none_or(|m| m.functions.iter().any(|f| !crate::engine::own_functions().contains(f)));
@@ -3211,8 +3236,10 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
 /// Stored views over the tables `ctx` has now — again, if they are there already: a node's shares
 /// of its tables replace them (`spmd.rs`), and the views must read those. One view may use
 /// another: until none is left. A view its user may not see (`guarded`) is there for the views over it to be planned
-/// against, and taken out after, as a table is (`session`'s `unlisted`).
-pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, strict: bool, listing: bool) -> Result<()> {
+/// against, and taken out after, as a table is (`session`'s `unlisted`). `own`: those that are the session's temporary ones,
+/// which no grant names, so none is asked for: what each reads is guarded as it is anywhere (a user granted some tables was
+/// told their own view isn't there).
+pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, own: &[String], strict: bool, listing: bool) -> Result<()> {
     if views.is_empty() {
         return Ok(()); // (most statements name no view: the state's copy below and its drop were 0.23M instructions of each)
     }
@@ -3221,7 +3248,8 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
     let asked: Arc<str> = Arc::from(""); // (a view granted in part: its refusals name no column)
     // (one copy of the session's state for every view: its catalog is the session's, so each view registered is seen by
     // those planned after it. `sql` made two copies of all of it for each view: 40% of registering 100 views)
-    let state = ctx.state();
+    let mut state = ctx.state();
+    crate::untyped::listen(&mut state, views.iter().map(|(_, sql)| sql.as_str()))?;
     while !views.is_empty() {
         let before = views.len();
         let mut left = vec![];
@@ -3230,7 +3258,8 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
                 Ok(plan) => {
                     ctx.deregister_table(table_ref(&name))?;
                     let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
-                    match guarded(scope, &name, view.clone(), listing, &asked) {
+                    let read = if own.contains(&name) { Some(view.clone() as Arc<dyn TableProvider>) } else { guarded(scope, &name, view.clone(), listing, &asked) };
+                    match read {
                         Some(v) => ctx.register_table(table_ref(&name), v)?,
                         None => {
                             planned_only.push(table_ref(&name));

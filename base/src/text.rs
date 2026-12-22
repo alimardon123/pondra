@@ -38,6 +38,10 @@ pub fn sql_name(name: &str) -> String {
     name.split('.').map(quoted).collect::<Vec<_>>().join(".")
 }
 
+/// A name as a text names it (`nextval('sales."Order_id_seq"')`, read back by `object_of`): a part quoted only where SQL would read
+/// it otherwise.
+pub fn name_text(name: &str) -> String { name.split('.').map(|p| if plain(p) { p.to_string() } else { quoted(p) }).collect::<Vec<_>>().join(".") }
+
 /// The table a staged name (`sys::staged`: a replace's `t$new-…`, a transaction's CREATE TABLE … AS) is for, if the name is one.
 pub fn staged_for(name: &str) -> Option<&str> {
     let (table, h) = name.rsplit_once("$new-")?;
@@ -183,6 +187,30 @@ fn to_point(words: &[String]) -> bool {
     at(1) == Some("TO") || (matches!(at(1), Some("WORK" | "TRANSACTION")) && at(2) == Some("TO"))
 }
 
+/// Does a COMMIT or a ROLLBACK say, past its first word, `AND CHAIN`, which begins the next transaction at once (true), or
+/// `AND NO CHAIN`, which is as it says neither (false)? None where it says another thing.
+fn chains(sql: &str) -> Option<bool> {
+    let words = bare_words(sql, 6);
+    let said: Vec<&str> = words.iter().skip(1).map(String::as_str).skip_while(|w| ["WORK", "TRANSACTION"].contains(w)).collect();
+    match said[..] {
+        ["AND", "CHAIN"] => Some(true),
+        ["AND", "NO", "CHAIN"] => Some(false),
+        _ => None,
+    }
+}
+
+/// `first_words`, past the comments between them and after them too (`COMMIT -- done`).
+fn bare_words(sql: &str, n: usize) -> Vec<String> {
+    let mut rest = first_word(sql).trim_end_matches(';');
+    let mut words = vec![];
+    while words.len() < n && !rest.is_empty() {
+        let (word, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        words.push(word.to_uppercase());
+        rest = first_word(after);
+    }
+    words
+}
+
 /// Is a BEGIN's or COMMIT's first words SQL Server's `TRAN` (or `TRANSACTION` with a name after it)? (`words` holds at most three.)
 fn tsql_tran(words: &[String]) -> bool {
     match words.get(1).map(String::as_str) {
@@ -192,13 +220,18 @@ fn tsql_tran(words: &[String]) -> bool {
     }
 }
 
-/// `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, and the savepoint words: which, if `sql` is one.
-/// (`SET TRANSACTION` is `set.rs`'s.)
+/// `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, and the savepoint words: which, if `sql` is one, and
+/// `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` for an end that begins the next transaction. (`SET TRANSACTION` is `set.rs`'s.)
 pub fn control(sql: &str) -> Option<&'static str> {
     // (past leading comments: dbt sends `/* {"app": "dbt"} */ commit;`)
-    let words = first_words(sql, 3);
-    let rest_ok = |from: usize| words.get(from..).unwrap_or(&[]).iter().all(|w| BEGIN_WORDS.contains(&w.as_str()) || w.starts_with("ISOLATION"));
+    let mut words = first_words(sql, 3);
+    if words.iter().skip(1).any(|w| w.starts_with("--") || w.starts_with("/*")) {
+        words = bare_words(sql, 3);
+    }
+    let rest_ok = |from: usize| words.get(from..).unwrap_or(&[]).iter().all(|w| BEGIN_WORDS.contains(&w.trim_end_matches(',')) || w.starts_with("ISOLATION")); // (its modes with commas or without)
     match words.first().map(String::as_str) {
+        Some("COMMIT" | "END") if words.iter().any(|w| w == "AND") => chains(sql).map(|chain| if chain { "COMMIT AND CHAIN" } else { "COMMIT" }),
+        Some("ROLLBACK" | "ABORT") if words.iter().any(|w| w == "AND") => chains(sql).map(|chain| if chain { "ROLLBACK AND CHAIN" } else { "ROLLBACK" }),
         // (SQL Server's `BEGIN TRAN [name]` and `BEGIN TRANSACTION name`: a transaction, its name labelling nothing here)
         Some("BEGIN") if rest_ok(1) || tsql_tran(&words) => Some("BEGIN"),
         Some("START") if words.get(1).map(String::as_str) == Some("TRANSACTION") => Some("BEGIN"),
@@ -1012,6 +1045,11 @@ pub fn derived(q: Query, name: &str, columns: Vec<ast::Ident>) -> ast::TableWith
     ast::TableWithJoins { relation: ast::TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None }, joins: vec![] }
 }
 
+/// `CAST(value AS to)`.
+pub fn cast(value: ast::Expr, to: ast::DataType) -> ast::Expr {
+    ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(value), data_type: to, array: false, format: None }
+}
+
 /// `s` is a uuid as Postgres writes one, the only way a uuid column holds it: 36 characters, lower
 /// case, hyphens after the 8th, 12th, 16th and 20th digits.
 pub fn is_uuid(s: &str) -> bool {
@@ -1662,6 +1700,15 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name written into a text reads back as itself (`object_of`): quoted only where a capital or another sign needs it.
+    #[test]
+    fn a_name_in_a_text_reads_back_as_itself() {
+        for (name, text) in [("t_id_seq", "t_id_seq"), ("sales.Order_id_seq", "sales.\"Order_id_seq\""), ("a b.x\"y", "\"a b\".\"x\"\"y\"")] {
+            assert_eq!(name_text(name), text);
+            assert_eq!(object_of(text), name);
+        }
+    }
 
     /// A list of names reads back as it was written, whatever is in a name (12-21: `CLUSTER BY ("Reg,ion")` was cut in two).
     #[test]

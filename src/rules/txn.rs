@@ -14,6 +14,16 @@ pub const ALREADY: &str = "there is already a transaction in progress";
 /// A COMMIT's or a ROLLBACK's warning when no transaction is open.
 pub const NONE_OPEN: &str = "there is no transaction in progress";
 
+/// A transaction word's warning, with the code Postgres gives it.
+pub fn warning(text: String) -> crate::answer::Notice {
+    let code = match text.as_str() {
+        NONE_OPEN => "25P01",
+        ALREADY => "25001",
+        _ => "01000",
+    };
+    crate::answer::Notice { code, ..crate::answer::Notice::warning(text) }
+}
+
 /// READ COMMITTED or REPEATABLE READ (ADR-067 §1). READ UNCOMMITTED is READ COMMITTED, as in Postgres.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -34,7 +44,11 @@ impl Level {
 /// the `BEGIN TRANSACTION` it is here (its name labels nothing: sqlparser reads only the TRANSACTION form).
 pub fn begin_modes(sql: &str) -> Result<Vec<TransactionMode>> {
     static TRAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^((?:\s*(?:--[^\n]*\n|/\*.*?\*/))*\s*)begin\s+tran(?:saction)?(?:\s+[a-z_][a-z0-9_]*)?\s*;?\s*$").expect("a regex"));
-    let sql = TRAN.replace(sql, "${1}BEGIN TRANSACTION");
+    // (Postgres's DEFERRABLE, which psycopg and asyncpg send where they are asked to, means something only to a SERIALIZABLE
+    // transaction, and so nothing here; sqlparser doesn't know it)
+    static DEFERRABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i),\s*(?:not\s+)?deferrable\b|\b(?:not\s+)?deferrable\b\s*,?").expect("a regex"));
+    let sql = DEFERRABLE.replace_all(sql, "");
+    let sql = TRAN.replace(&sql, "${1}BEGIN TRANSACTION");
     Ok(match crate::parsed::once(&sql)?.pop() {
         Some(Statement::StartTransaction { modes, .. }) => modes,
         _ => vec![],
@@ -118,7 +132,6 @@ pub fn ddl_pending(name: &str) -> anyhow::Error {
     crate::codes::coded("0A000", format!("{name} has writes pending in this transaction: DDL on it would change the shape they were written against. COMMIT first, then run the DDL"))
 }
 
-/// The notice DDL in a transaction sends once it has run (ADR-067 §8): it ran as a commit of its own.
 /// The notice for a transaction's write to `table`, a table it renamed (`txn::renamed_first`): what it ran at once first (`ran`,
 /// "the RENAME of a to b, …").
 pub fn ran_before_write(table: &str, ran: &str) -> String {
@@ -131,6 +144,7 @@ pub fn ran_before_alter(table: &str, ran: &str) -> String {
     format!("{ran} ran at once before this ALTER of {table}, which this transaction made and wrote: ROLLBACK won't undo it")
 }
 
+/// The notice DDL in a transaction sends once it has run (ADR-067 §8): it ran as a commit of its own.
 pub fn ran_at_once(word: &str) -> String {
     format!("{word} ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it")
 }
@@ -172,6 +186,10 @@ mod tests {
         let twice = plan(&begin_modes("BEGIN ISOLATION LEVEL READ COMMITTED, ISOLATION LEVEL REPEATABLE READ")?).unwrap_err();
         assert_eq!(crate::codes::of(&twice), "42601");
         assert_eq!(plan(&begin_modes("BEGIN READ ONLY")?)?, (None, Some(true)));
+        for sql in ["BEGIN READ ONLY DEFERRABLE", "BEGIN NOT DEFERRABLE, READ ONLY", "START TRANSACTION READ ONLY, deferrable"] {
+            assert_eq!(plan(&begin_modes(sql)?)?, (None, Some(true)), "{sql}");
+        }
+        assert_eq!(plan(&begin_modes("BEGIN DEFERRABLE;")?)?, (None, None));
         assert_eq!(plan(&begin_modes("START TRANSACTION ISOLATION LEVEL REPEATABLE READ")?)?, (Some(Level::Repeatable), None));
         Ok(())
     }

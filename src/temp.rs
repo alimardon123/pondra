@@ -109,6 +109,9 @@ impl Drop for Owned {
     fn drop(&mut self) { self.0.at.end(&self.0.name); }
 }
 
+/// The name of the session a change another node sent runs in (`Named::sent`; `#`: no client names it so).
+pub const SENT: &str = "#sent";
+
 /// The current session's temporary tables (name, definition) and views (name, SQL), as Postgres's
 /// catalog lists them (`pg_catalog.rs`).
 pub fn listed() -> (Vec<(String, TableMeta)>, Vec<(String, String)>) {
@@ -137,6 +140,7 @@ struct Table {
     meta: TableMeta, // its definition as a lake table's is (columns, PRIMARY KEY, NOT NULL, DEFAULT, CHECK, the typed columns): every write is checked as a lake table's is
     rules: Arc<crate::rules::Table>, // (its rules, made once at CREATE: every write's rows are shaped for them)
     rows: Vec<RecordBatch>, // its columns, then its system columns (`sys.rs`)
+    on_commit: Option<ast::OnCommit>, // what its transaction's end does to it (`at_end`): its rows go (DELETE ROWS), or it does (DROP)
     next: i64,              // the next row id
     version: i64,           // the last change's number (its rows' `_version`)
 }
@@ -149,16 +153,24 @@ impl Table {
     fn bytes(&self) -> usize { self.rows.iter().map(|b| b.get_array_memory_size()).sum() }
 }
 
+/// A session's settings, each by the name `set.rs` keeps it under.
+pub type Settings = std::collections::BTreeMap<String, String>;
+
 #[derive(Default)]
 pub struct Session {
     tables: HashMap<String, Table>,
     views: HashMap<String, String>,
     routines: HashMap<String, crate::expander::Routine>, // CREATE TEMP MACRO | FUNCTION: SQL's, expanded where called (`routines` below)
     secrets: std::collections::BTreeMap<String, crate::ext::Secret>, // (CREATE TEMPORARY SECRET: in memory only)
-    pub settings: std::collections::BTreeMap<String, String>,       // SET name = value (`set.rs`)
+    pub settings: Settings,                                         // SET name = value (`set.rs`: `Sessions::set` alone changes them)
+    pub start: Settings,                                            // those it began with (a Postgres client's startup parameters): what RESET goes back to
+    pub tuned: bool,                                                // one of them may be an installed extension's (`set::assign`)
+    pub placeholders: std::collections::BTreeSet<String>,           // the client's own (`my.tenant`) it ever set: unset, each reads as '' (`set::placeholder`)
+    pub pinned: bool,                                               // they keep its queries to its node (`set::any`), worked out as they change
+    pub zone: Option<String>,                                       // their time zone, where it isn't the node's own (`set::zone`), worked out so too
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
-    pub currval: HashMap<String, i64>,                              // each sequence's last value its nextval gave (`seq.rs`)
+    pub moved: Vec<crate::seq::Moved>,                              // the sequences its nextval moved, each with the last value it gave (`currval`), the last moved last (`lastval()`); before them those its setval alone set
     used: Option<Instant>,
     version: u64, // changes so far (`live.rs` watches them)
 }
@@ -173,6 +185,8 @@ pub struct Sessions {
     pub(crate) book: Mutex<crate::txn::Book>,
     /// Its sessions' cursors, by session and name (`cursors.rs`): their answers are held within one budget, the node's.
     pub(crate) cursors: Mutex<HashMap<String, HashMap<String, crate::cursors::Cursor>>>,
+    /// The connections to its node's Postgres door, set as the door is made (`pg::Door::new`; `backends.rs`).
+    pub(crate) backends: std::sync::OnceLock<Arc<crate::backends::Backends>>,
     /// The leases its procedures' code was lent, by token (`auth::lend`): a token is good at this node alone.
     pub(crate) leases: Mutex<HashMap<String, crate::auth::Lent>>,
     /// Who keeps something of its sessions' (`Keeps`): weak, gone with them.
@@ -191,7 +205,7 @@ pub trait Keeps: Send + Sync {
 
 impl Default for Sessions {
     fn default() -> Self {
-        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, book: Default::default(), cursors: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
+        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, book: Default::default(), cursors: Default::default(), backends: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
     }
 }
 
@@ -201,11 +215,30 @@ impl crate::lake_state::LakeState for Sessions {
     fn make() -> Self { Sessions::default() }
 }
 
-/// The session a request belongs to: its name, and the sessions of the node it talks to.
+/// The session a request belongs to: its name, and the sessions of the node it talks to. With the implicit block the request's
+/// statements are in, if they are in one (`txn::Opened`): the request's own, since two requests of one session may run at once.
 #[derive(Clone)]
 pub struct Named {
     pub name: String,
     pub at: Arc<Sessions>,
+    pub block: Option<Arc<crate::txn::Block>>,
+}
+
+impl Named {
+    /// Session `name` in `at`, for a request that is in no implicit block (yet).
+    pub fn new(name: String, at: Arc<Sessions>) -> Named { Named { name, at, block: None } }
+}
+
+impl Named {
+    /// A session for one change another node sent (`seq::telling`), with the settings `settings` of the one it was asked in
+    /// there (`set::sent`), alone in a map of its own: the node's sessions aren't locked for it, woken by it (`changes`) or given
+    /// a reaper, and it is gone with its last handle, a change dropped half way too.
+    pub fn sent(settings: Settings) -> Named {
+        let mut x = Session { settings, tuned: true, ..Default::default() }; // (a name with a dot among them is an extension's)
+        (x.pinned, x.zone) = (crate::set::pins(&x), crate::set::zone_of(&x));
+        let all = Mutex::new([(SENT.to_string(), x)].into_iter().collect());
+        Named::new(SENT.into(), Arc::new(Sessions { all, ..Default::default() }))
+    }
 }
 
 impl std::fmt::Debug for Named {
@@ -216,7 +249,7 @@ impl std::fmt::Debug for Named {
 pub fn sessions(home: &crate::store::Lake) -> Option<Arc<Sessions>> { home.state::<Sessions>().ok() }
 
 /// The session `name` of the node whose home lake is `home`, for a request's task-local (`SESSION`).
-pub fn named(home: &crate::store::Lake, name: Option<String>) -> Option<Named> { Some(Named { name: name?, at: sessions(home)? }) }
+pub fn named(home: &crate::store::Lake, name: Option<String>) -> Option<Named> { Some(Named::new(name?, sessions(home)?)) }
 
 /// The current request's session and its node's sessions (`SESSION`).
 pub fn here() -> Option<Named> { SESSION.try_with(Clone::clone).ok().flatten() }
@@ -257,6 +290,30 @@ impl Sessions {
     /// (a read of a setting must not start a session, as `with` does).
     pub fn peek<T>(&self, session: &str, f: impl FnOnce(&Session) -> Option<T>) -> Option<T> {
         self.all.lock().unwrap().get(session).and_then(f)
+    }
+
+    /// Changes a session's settings by `f`, the one place they change (`set::change`, and a transaction's end, `txn::Sets`):
+    /// what follows from them is worked out here (`Session::pinned`, `Session::zone`), and the session's door told that they
+    /// did (`txn::changed`). It makes no session.
+    pub fn set(&self, session: &str, f: impl FnOnce(&mut Session)) {
+        if let Some(x) = self.all.lock().unwrap().get_mut(session) {
+            f(x);
+            (x.pinned, x.zone) = (crate::set::pins(x), crate::set::zone_of(x));
+        }
+        crate::txn::changed(self, session);
+    }
+
+    /// A transaction of the session's ended, either way: its temporary tables made ON COMMIT DELETE ROWS are emptied, and those
+    /// made ON COMMIT DROP go. (Their rows are the session's memory, so a ROLLBACK empties them as a COMMIT does.)
+    pub fn at_end(&self, session: &str) {
+        if let Some(x) = self.all.lock().unwrap().get_mut(session) {
+            x.tables.retain(|_, t| t.on_commit != Some(ast::OnCommit::Drop));
+            for t in x.tables.values_mut().filter(|t| t.on_commit == Some(ast::OnCommit::DeleteRows)) {
+                (t.rows, t.version) = (vec![], t.version + 1);
+            }
+            x.version += 1;
+        }
+        self.changes.send_modify(|v| *v += 1);
     }
 
     /// Does this node hold the session: made, used within the idle time, and not ended? One that has
@@ -479,6 +536,17 @@ pub fn columns_of(name: &str) -> Option<Vec<(String, Option<String>)>> {
     peek(&current()?, |x| x.tables.get(name).map(|t| t.meta.list().columns.iter().map(|c| (c.stored_name().to_string(), c.held.clone())).collect()))
 }
 
+/// The rules of the current session's temporary table `name`: its columns and checks.
+#[cfg(feature = "doors")]
+pub fn rules_of(name: &str) -> Result<Arc<crate::rules::Table>> {
+    peek(&current().context(NO_SESSION)?, |x| x.tables.get(name).map(|t| t.rules.clone())).with_context(|| format!("no temporary table {name}"))
+}
+
+/// Do rows put into the current session's temporary table `name` outlive the transaction its client began, a ROLLBACK too? Not in one whose
+/// ON COMMIT empties or drops it at either end (`Sessions::at_end`).
+#[cfg(feature = "doors")]
+pub fn outlives_rollback(name: &str) -> bool { crate::txn::begun() && current().and_then(|s| peek(&s, |x| x.tables.get(name).map(|t| t.on_commit.is_none()))).unwrap_or(false) }
+
 /// The session's temporary tables `text` names, as tables of `ctx` (over the lake's of the same
 /// name), with their system columns if `sys` (the statement names one: `query::session_reading`). A keyed table's
 /// `_deleted` (`TableMeta::marker`) only if `deleted` (the statement names it), as a lake table's is read (`query::named`):
@@ -536,8 +604,9 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             // (in an open transaction it runs at once too, as DDL does: `txn::temp_at_once` refuses REPEATABLE READ and says so)
             let note = crate::txn::temp_at_once()?;
             let out = create(app, &session.context(NO_SESSION)?, c, files, &by.scope).await?;
-            if let (Some(n), false) = (note, out["unchanged"] == true) {
-                crate::routines::heard(crate::answer::Notice::notice(n)); // (IF NOT EXISTS left it as it was: nothing ran)
+            // (nothing to say where IF NOT EXISTS left it as it was, or where a ROLLBACK drops it as a COMMIT does)
+            if let (Some(n), false) = (note, out["unchanged"] == true || c.on_commit == Some(ast::OnCommit::Drop)) {
+                crate::routines::heard(crate::answer::Notice::notice(n));
             }
             return Ok(Some(out));
         }
@@ -548,6 +617,11 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
                 return Ok(Some(j!({"view": name, "temporary": true, "exists": true}))); // (IF NOT EXISTS)
             }
             ensure!(*replace || !has(&s, name, false), "temporary view {name} exists (CREATE OR REPLACE TEMP VIEW replaces it)");
+            let mut sql = sql.clone();
+            if let Some(zone) = crate::set::clock() {
+                Box::pin(crate::write::view_told(&app.lake, &mut sql, &mut None, None, &zone, &by.scope)).await; // (a later SET TIME ZONE doesn't move its times)
+            }
+            let sql = &sql;
             crate::facts::measures_checked(&app.lake, sql).await.with_context(|| format!("temporary view {name}"))?; // (one with measures is a view with measures to the session, shaped and joined as one: M20)
             let expanded = crate::routines::expand_temp_view(&app.lake, sql, &by.scope).await.with_context(|| format!("temporary view {name}"))?; // (as it is read: its functions' bodies in their places, `query.rs`)
             let planned = crate::engine::sql(&crate::query::session_for(&app.lake, &expanded, "", None, &by.scope).await?, &crate::sys::planned(&expanded)?).await.with_context(|| format!("temporary view {name}"))?; // (it plans)
@@ -665,12 +739,26 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     crate::defaults::definition(&columns, &defaults, &checks).await.map_err(crate::write::definition)?; // (checked as CREATE TABLE checks them: 42P16 when wrong)
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, ..Default::default() }); entry.key = key; entry.checks = checks; entry.ids = true; entry };
     let rules = Arc::new(meta.to_rules()?);
-    with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], next: 1, version: 0 })))?;
+    let on_commit = c.on_commit.filter(|o| *o != ast::OnCommit::PreserveRows); // (PRESERVE ROWS is what a table without one does)
+    with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], on_commit, next: 1, version: 0 })))?;
     let rows = match &c.query {
         Some(q) => insert(app, s, &name, None, &crate::text::print(&**q), files, scope).await?["rows"].clone(),
         None => j!(0),
     };
+    if on_commit.is_some() {
+        ends(s)?;
+    }
     Ok(j!({"table": name, "temporary": true, "rows": rows}))
+}
+
+/// A statement made or wrote one of the session's tables with an ON COMMIT: what that says is done as the open transaction
+/// ends, or the statements sent with it do (`txn::tidies`), or now for one sent alone, which was its own transaction
+/// (`Sessions::at_end`).
+fn ends(s: &str) -> Result<()> {
+    if !crate::txn::tidies() {
+        here().context("no session here")?.at.at_end(s);
+    }
+    Ok(())
 }
 
 /// `INSERT INTO name [(columns)] query`.
@@ -691,6 +779,16 @@ async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query:
     let n = rows.rows().num_rows();
     apply(s, name, HashSet::new(), vec![rows])?;
     Ok(j!({"rows": n}))
+}
+
+/// `rows` a COPY sent for the current session's temporary table `name`, put in it as an INSERT's are: how many.
+#[cfg(feature = "doors")]
+pub async fn load(app: &App, name: &str, rows: crate::rules::Rows, scope: &crate::rights::Scope) -> Result<u64> {
+    let host = crate::defaults::Node::new(&app.lake, scope);
+    let shaped = crate::rules::shape(&rules_of(name)?, name, rows, crate::rules::How::Load, &host).await?;
+    let n = shaped.rows().num_rows() as u64;
+    apply(&current().context(NO_SESSION)?, name, HashSet::new(), vec![shaped])?;
+    Ok(n)
 }
 
 /// UPDATE, DELETE or MERGE: what changes, worked out as for a lake table, shaped for the table's rules, applied here.
@@ -730,13 +828,15 @@ fn apply(s: &str, name: &str, gone: HashSet<i64>, new: Vec<crate::rules::Shaped>
         let put = with(s, true, |x| {
             let t = x.tables.get_mut(name).with_context(|| format!("no temporary table {name}"))?;
             if t.version != version {
-                return Ok(false);
+                return Ok(None);
             }
             (t.rows, t.next, t.version) = (rows, next, version + 1);
-            Ok(true)
+            Ok(Some(t.on_commit.is_some()))
         })?;
-        if put {
-            return Ok(());
+        match put {
+            Some(true) => return ends(s),
+            Some(false) => return Ok(()),
+            None => {} // (changed meanwhile: made again from what it is now)
         }
     }
 }
@@ -798,12 +898,13 @@ fn check_key(name: &str, meta: &TableMeta, rows: &[RecordBatch]) -> Result<()> {
             for (k, &i) in key.iter().zip(&at) {
                 let c = b.column(i);
                 if c.is_null(r) {
-                    return Err(crate::codes::coded("23502", format!("null value in column \"{k}\" of relation \"{name}\" violates not-null constraint")));
+                    let e = crate::codes::coded("23502", format!("null value in column \"{k}\" of relation \"{name}\" violates not-null constraint"));
+                    return Err(crate::codes::About::column(&crate::text::join("pg_temp", name), k).on(e));
                 }
                 values.push(datafusion::arrow::util::display::array_value_to_string(c, r)?);
             }
             if !seen.insert(values.clone()) {
-                return Err(crate::codes::coded("23505", format!("duplicate key value violates unique constraint \"{name}_pkey\": Key ({})=({}) already exists", key.join(", "), values.join(", "))));
+                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &crate::rules::keys::pkey(name), key, values.join(", ")));
             }
         }
     }
@@ -815,7 +916,7 @@ mod tests {
     use super::*;
 
     /// The session `s` of the node `at`, for a request's task-local.
-    fn named(at: &Arc<Sessions>, s: &str) -> Option<Named> { Some(Named { name: s.into(), at: at.clone() }) }
+    fn named(at: &Arc<Sessions>, s: &str) -> Option<Named> { Some(Named::new(s.into(), at.clone())) }
 
     /// Two nodes in one process keep their sessions apart: a session of one name made at one is not the other's, its
     /// changes are counted there alone, and ending it at one leaves the other's.
@@ -856,7 +957,7 @@ mod tests {
         let s = "unit-temp-types";
         let at = Arc::new(Sessions::default());
         let meta = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("u".into(), "Utf8".into()), ("v".into(), "Utf8".into()), ("n".into(), "Int64".into())], sql_types: std::collections::BTreeMap::from([("u".to_string(), "uuid".to_string()), ("v".to_string(), "varchar(3)".to_string())]), ..Default::default() }); entry.ids = true; entry };
-        let table = Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], next: 1, version: 0 };
+        let table = Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], on_commit: None, next: 1, version: 0 };
         at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), table);
         SESSION.sync_scope(named(&at, s), || {
             assert_eq!(columns_of("tt"), Some(vec![("u".to_string(), Some("uuid".to_string())), ("v".to_string(), Some("varchar(3)".to_string())), ("n".to_string(), None)]));
@@ -891,7 +992,7 @@ mod tests {
         let at = Arc::new(Sessions::default());
         let meta = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("a".into(), "Int32".into()), ("c".into(), "Int32".into())], not_null: vec!["a".into()], ..Default::default() }); entry.checks = vec![("tt_c_check".into(), "c > 0".into())]; entry.ids = true; entry };
         let rules = Arc::new(meta.to_rules().unwrap());
-        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: rules.clone(), meta, rows: vec![], next: 1, version: 0 });
+        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: rules.clone(), meta, rows: vec![], on_commit: None, next: 1, version: 0 });
         let null_a = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![None], vec![1])), crate::rules::How::Change, &Checks).await.err().expect("a NULL in NOT NULL");
         assert!(format!("{null_a:#}").contains("tt.a is NOT NULL"), "{null_a:#}");
         let bad_c = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.err().expect("a CHECK");
@@ -912,7 +1013,7 @@ mod tests {
         let mut loose = meta.clone();
         loose.checks.clear();
         let shaped = crate::rules::shape(&Arc::new(loose.to_rules().unwrap()), "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.unwrap();
-        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], next: 1, version: 0 });
+        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], on_commit: None, next: 1, version: 0 });
         let refused = SESSION.sync_scope(named(&at, s), || apply(s, "tt", HashSet::new(), vec![shaped])).unwrap_err();
         assert!(format!("{refused:#}").contains("violates check constraint \"tt_c_check\""), "{refused:#}");
         let kept: usize = at.all.lock().unwrap()[s].tables["tt"].rows.iter().map(|b| b.num_rows()).sum();
@@ -938,7 +1039,7 @@ mod tests {
         for s in ["pg-1", "ann#script-1", "a~b#script-1", "a#b~quiet", "ann~busy"] {
             at.all.lock().unwrap().insert(s.to_string(), used_now());
         }
-        let mark = crate::txn::talking(Some(Named { name: "ann~busy".into(), at: at.clone() }));
+        let mark = crate::txn::talking(Some(Named::new("ann~busy".into(), at.clone())));
         tokio::time::advance(idle() + Duration::from_secs(1)).await;
         at.all.lock().unwrap().insert("ann~fresh".into(), used_now());
         assert!(!at.end_idle(), "the others stay");
@@ -952,7 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn a_scripts_session_ends_with_it() {
         let at = Arc::new(Sessions::default());
-        let script = Owned(Named { name: of_script("ann"), at: at.clone() });
+        let script = Owned(Named::new(of_script("ann"), at.clone()));
         let s = script.named().name;
         at.with(&s, true, |x| Ok(x.settings.insert("search_path".into(), "s".into()))).unwrap();
         assert!(at.kept(&s), "made, with its setting");
@@ -967,7 +1068,7 @@ mod tests {
         let at = Arc::new(Sessions::default());
         for panics in [false, true] {
             at.with("pg-1", true, |x| Ok(x.settings.insert("search_path".into(), "s".into()))).unwrap();
-            let owned = Owned(Named { name: "pg-1".into(), at: at.clone() });
+            let owned = Owned(Named::new("pg-1".into(), at.clone()));
             let served = async move { assert!(!panics, "a message its decoder panics on") };
             let ended = tokio::spawn(futures::FutureExt::map(served, move |()| drop(owned))).await;
             assert_eq!((ended.is_err(), at.kept("pg-1")), (panics, false), "ended with its connection");

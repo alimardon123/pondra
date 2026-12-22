@@ -24,7 +24,7 @@ lake = ["pondra-base/lake", "dep:http", "dep:reqwest", "tokio/full", "dep:toml",
 # What listens and how a node is run: the HTTP, Postgres, Kafka and Flight doors, the cluster's own calls, the command
 # line and the service. A module is `lake` unless it is one of these; what reaches outside to answer a statement (Python,
 # Git, another Kafka cluster, a function's Flight server) is lake, and on a page it is the platform's or refused by name.
-doors = ["lake", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:windows-service", "dep:tikv-jemallocator", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log", "pondra-platform/doors", "pondra-catalog/doors"]
+doors = ["lake", "pondra-base/doors", "dep:axum", "dep:clap", "dep:mimalloc", "dep:pgwire", "dep:tokio-util", "dep:windows-service", "dep:tikv-jemallocator", "dep:tower", "dep:http-body-util", "dep:http-body", "dep:log", "pondra-platform/doors", "pondra-catalog/doors"]
 # The extension host: an installed extension's WebAssembly part runs in wasmtime (`wasm.rs`, ADR-075 §2). A build without
 # it (`--no-default-features --features server`, a lean one) refuses such a part by name, as a page does (`extension.rs`):
 # wasmtime and Cranelift are 6.5% of the shipped program's code (12-09, step 16's lean pass).
@@ -139,6 +139,7 @@ aho-corasick.workspace = true
 csv-core = "0.1.13" # (the CSV reader Arrow reads with: a COPY INTO refusal's line is found by reading the file as it does)
 postgres-types = { version = "0.2", optional = true } # (DECIMAL as NUMERIC over the Postgres protocol; already built for pgwire)
 pgwire = { version = "0.41", default-features = false, features = ["server-api-aws-lc-rs", "pg-type-chrono"], optional = true } # the Postgres wire protocol (psql, drivers, BI tools); TLS as sslmode=require asks
+tokio-util = { version = "0.7", default-features = false, features = ["codec"], optional = true } # (pgwire's codec over a socket, whose messages the door reads itself: `pg/messages.rs`; already built for pgwire)
 prost = { version = "0.14", default-features = false, optional = true }
 base64.workspace = true
 # Kafka record batches: their compression codecs and CRC (all already built for parquet, arrow and object_store)

@@ -2,6 +2,7 @@
 use datafusion::arrow::datatypes::{i256, DataType, Field};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_err, Column, DFSchema, NullEquality, Result, ScalarValue};
+use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion::logical_expr::utils::{can_hash, conjunction, disjunction, find_valid_equijoin_key_pair, split_binary, split_conjunction};
 use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion::logical_expr::expr_schema::cast_subquery;
@@ -26,6 +27,17 @@ use crate::united::{beside, widest, wins, won};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// The node's own values of DataFusion's options (`PONDRA_SQL_OPTIONS`, `name=value` with commas between), read and parsed once
+/// a process, whose setting it is: a session is made with them (`config`), and what no plan reads, a point UPDATE's zone, a
+/// COPY's batch, a key looked up, asks them for itself at each (`set::clock`), for no look at the environment.
+pub fn options() -> &'static [(String, String)] {
+    static OPTIONS: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| options_in(&crate::env::get("PONDRA_SQL_OPTIONS").unwrap_or_default()));
+    &OPTIONS
+}
+
+/// The options a text writes, in its order: where one is written twice, the last is the one a session keeps.
+fn options_in(text: &str) -> Vec<(String, String)> { text.split(',').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect() }
+
 /// Engine settings, before the user's own (`PONDRA_SQL_OPTIONS`, DataFusion's names):
 /// - `0.06 + 0.01` is the exact decimal 0.07, as in the SQL standard (and DuckDB, Postgres), not a
 ///   float a hair below it;
@@ -34,7 +46,6 @@ use std::sync::Arc;
 /// - a join whose smaller side is under 128 MB and 4 million rows builds one hash table that every thread probes,
 ///   instead of shuffling both sides by key (`SharedBuilds` hashes the ones whose sides are close in size).
 pub fn config(mut config: SessionConfig) -> SessionConfig {
-    let user = crate::env::get("PONDRA_SQL_OPTIONS").unwrap_or_default();
     let defaults = format!("datafusion.sql_parser.parse_float_as_decimal=true,\
         datafusion.sql_parser.collect_spans=true,\
         datafusion.execution.time_zone=+00:00,\
@@ -76,8 +87,9 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     // 179 ms, not 137. TPC-H's partial aggregates hold fewer (lineitem by order 25%) and run as they did; of TPC-DS's 99,
     // q47 and q65 skip now, 2-4% faster. `logs/round36/partial-aggregation.json`. A spread query's stages keep DataFusion's
     // 80%, `spmd::stage_ctx`)
-    for (k, v) in defaults.split(',').chain(user.split(',')).filter_map(|kv| kv.trim().split_once('=')) {
-        if k.trim() == "datafusion.sql_parser.dialect" && crate::languages::get().named(v).is_some() {
+    let own = options().iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    for (k, v) in defaults.split(',').filter_map(|kv| kv.trim().split_once('=')).chain(own) {
+        if k == "datafusion.sql_parser.dialect" && crate::languages::get().named(v).is_some() {
             continue; // (`spark`: the node's language, whose statements are read as they arrive, `set::language`; DataFusion reads their print)
         }
         config = config.set_str(k, v);
@@ -335,10 +347,12 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
     let before: Vec<Arc<dyn Looks>> = vec![
         Arc::new(WholeLiterals), // (first: WiderWins and type coercion see whole decimals)
         Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
+        Arc::new(crate::untyped::Beside), // (before WiderWins, which sees the number a bare text is by then, and type coercion, which refuses one beside a CASE's or a UNION's booleans, intervals, byteas or lists)
         Arc::new(WiderWins),
         Arc::new(crate::lifted::Lifted), // (just before: a subquery of the outer row in an aggregate or a window, worked out in a projection under it)
         Arc::new(crate::one_row::OneRow), // (a scalar subquery that reads the outer row and isn't aggregated, or ends in LIMIT 1: one DataFusion runs)
         Arc::new(crate::set_all::SetsAll), // (INTERSECT ALL and EXCEPT ALL count copies: before type coercion casts the join's columns)
+        Arc::new(crate::zones::Paired), // (before type coercion: a DATE beside a TIMESTAMPTZ, and two of them of two zones, paired in the session's zone; nothing in UTC)
         Arc::new(crate::casts::TextCasts(readers)), // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
         Arc::new(crate::window_exclude::Excluded), // (before type coercion: a marked window call becomes the call its frame's EXCLUDE makes)
         Arc::new(crate::similar_to::SimilarTo), // (before type coercion, which types regexp_like's text and pattern as any text)
@@ -349,6 +363,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
     ];
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
     let rest: Vec<Arc<dyn Looks>> = vec![
+        Arc::new(crate::zones::InZone), // (after type coercion, and before what folds its casts: they read in the session's zone; nothing in UTC)
         Arc::new(crate::casts::Rounds), // (after type coercion: the casts it adds round too)
         Arc::new(crate::sql_order::SqlOrder), // (after type coercion: what is compared is of one type, and is compared, sorted and grouped as SQL does)
         Arc::new(Runnable), // (after type coercion: a function's simplifier reads its arguments' types)
@@ -714,7 +729,7 @@ pub(crate) fn settled(plan: LogicalPlan) -> Result<LogicalPlan> {
                 LogicalPlan::Values(typed) => typed,
                 _ => unreachable!("LogicalPlanBuilder::values makes a VALUES list"),
             };
-            let fields: Vec<Field> = typed.schema.fields().iter().zip(old.schema.fields().iter()).map(|(t, o)| Field::new(o.name(), t.data_type().clone(), t.is_nullable())).collect();
+            let fields: Vec<Field> = typed.schema.fields().iter().zip(old.schema.fields().iter()).map(|(t, o)| t.as_ref().clone().with_name(o.name())).collect(); // (its marks too: an INET's)
             let schema = DFSchema::from_unqualified_fields(fields.into(), old.schema.metadata().clone())?;
             Ok(LogicalPlan::Values(Values { schema: Arc::new(schema), values: typed.values }))
         }
@@ -1185,13 +1200,18 @@ fn union_widest(u: datafusion::logical_expr::Union) -> Result<Transformed<Logica
 /// made; here they are made without it, every time the session's settings change. (With it, they
 /// also answered a column of text without the zone their type said, and the batch was refused:
 /// the answer is cast to the type they say.)
+///
+/// In a session whose zone isn't UTC they answer a TIMESTAMPTZ, as Postgres's `to_timestamp` does: a TIMESTAMP is that
+/// session's clock (`zones::InZone`), so `to_timestamp(0)` on UTC's, put in a TIMESTAMPTZ column, would be another instant.
+/// So does `from_unixtime`.
 pub fn register_zoned(ctx: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
-    let naive = naive(ctx.copied_config().options());
-    for name in ["to_timestamp", "to_timestamp_seconds", "to_timestamp_millis", "to_timestamp_micros", "to_timestamp_nanos"] {
+    let config = ctx.copied_config();
+    let (naive, zone) = (naive(config.options()), crate::zones::elsewhere(config.options()));
+    for name in ["to_timestamp", "to_timestamp_seconds", "to_timestamp_millis", "to_timestamp_micros", "to_timestamp_nanos", "from_unixtime"] {
         if let Ok(inner) = ctx.udf(name) {
             let inner = inner.inner().with_updated_config(&naive).map(Arc::new).unwrap_or(inner);
-            ctx.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(Zoned(inner)));
+            ctx.register_udf(datafusion::logical_expr::ScalarUDF::new_from_impl(Zoned { inner, zone: zone.clone() }));
         }
     }
 }
@@ -1204,21 +1224,65 @@ fn naive(config: &ConfigOptions) -> ConfigOptions {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct Zoned(Arc<datafusion::logical_expr::ScalarUDF>);
+struct Zoned {
+    /// DataFusion's function, made with no zone: it answers on UTC's clock.
+    inner: Arc<datafusion::logical_expr::ScalarUDF>,
+    /// The session's zone where it isn't UTC.
+    zone: Option<String>,
+}
+
+impl Zoned {
+    /// The type said where the function's own is `t`.
+    fn said(&self, t: DataType) -> DataType {
+        match (&self.zone, t) {
+            (Some(_), DataType::Timestamp(unit, None)) => DataType::Timestamp(unit, Some("+00:00".into())),
+            (_, t) => t, // (`from_unixtime(n, zone)` names its own)
+        }
+    }
+}
 
 impl datafusion::logical_expr::ScalarUDFImpl for Zoned {
-    fn name(&self) -> &str { self.0.name() }
-    fn aliases(&self) -> &[String] { self.0.aliases() }
-    fn signature(&self) -> &datafusion::logical_expr::Signature { self.0.signature() }
-    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { self.0.coerce_types(types) }
-    fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.0.return_type(types) }
-    fn with_updated_config(&self, config: &ConfigOptions) -> Option<datafusion::logical_expr::ScalarUDF> {
-        let inner = self.0.inner().with_updated_config(&naive(config))?;
-        Some(datafusion::logical_expr::ScalarUDF::new_from_impl(Zoned(Arc::new(inner))))
+    fn name(&self) -> &str { self.inner.name() }
+    fn aliases(&self) -> &[String] { self.inner.aliases() }
+    fn signature(&self) -> &datafusion::logical_expr::Signature { self.inner.signature() }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { self.inner.coerce_types(types) }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(self.said(self.inner.return_type(types)?)) }
+    fn return_field_from_args(&self, args: datafusion::logical_expr::ReturnFieldArgs) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let field = self.inner.return_field_from_args(args)?;
+        let said = self.said(field.data_type().clone());
+        Ok(if said == *field.data_type() { field } else { Arc::new(field.as_ref().clone().with_data_type(said)) })
     }
-    fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> Result<datafusion::logical_expr::ColumnarValue> {
+    fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> { self.inner.output_ordering(inputs) }
+    fn preserves_lex_ordering(&self, inputs: &[ExprProperties]) -> Result<bool> { self.inner.preserves_lex_ordering(inputs) }
+    fn strictly_order_preserving(&self, inputs: &[ExprProperties]) -> Result<bool> { self.inner.strictly_order_preserving(inputs) }
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> { self.inner.documentation() }
+    fn with_updated_config(&self, config: &ConfigOptions) -> Option<datafusion::logical_expr::ScalarUDF> {
+        let inner = self.inner.inner().with_updated_config(&naive(config)).map_or_else(|| self.inner.clone(), Arc::new);
+        Some(datafusion::logical_expr::ScalarUDF::new_from_impl(Zoned { inner, zone: crate::zones::elsewhere(config) }))
+    }
+    fn invoke_with_args(&self, mut args: datafusion::logical_expr::ScalarFunctionArgs) -> Result<datafusion::logical_expr::ColumnarValue> {
         let want = args.return_field.data_type().clone();
-        let out = self.0.invoke_with_args(args)?;
+        let out = match &self.zone {
+            None => self.inner.invoke_with_args(args)?,
+            Some(zone) => {
+                if let DataType::Timestamp(unit, Some(z)) = &want {
+                    if z.as_ref() == "+00:00" {
+                        args.return_field = Arc::new(args.return_field.as_ref().clone().with_data_type(DataType::Timestamp(*unit, None))); // (as the function made with no zone says it)
+                    }
+                }
+                // (a text with no zone, and a TIMESTAMP, are the session's clock: the text's instant before it is read, or what
+                // a format of its own with no zone read)
+                let text = args.args.first().is_some_and(|x| matches!(x.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
+                let formats = args.args.get(1..).unwrap_or_default();
+                let formatted = text && !formats.is_empty();
+                let clock = formatted && !formats.iter().any(|f| matches!(f, datafusion::logical_expr::ColumnarValue::Scalar(f) if f.try_as_str().flatten().is_some_and(crate::zones::names_zone)));
+                if let Some(x) = args.args.first_mut().filter(|_| !formatted) {
+                    *x = crate::zones::value_in(x, zone, &want)?;
+                }
+                let out = self.inner.invoke_with_args(args)?;
+                if clock { crate::zones::value_in(&out, zone, &want)? } else { out }
+            }
+        };
         if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) }
     }
 }
@@ -3629,6 +3693,33 @@ mod tests {
     use datafusion::arrow::datatypes::Schema;
     use datafusion::prelude::{col, lit};
 
+    /// The node's options are parsed once, for its sessions and for what asks one outside a plan (`set::clock`, each point
+    /// UPDATE's): the same list each time, its names and values without the spaces round them.
+    #[test]
+    fn the_nodes_options_are_read_once() {
+        assert!(std::ptr::eq(options(), options()));
+        let two = options_in("datafusion.execution.time_zone = Asia/Karachi, x.y=a=b,,nothing");
+        assert_eq!(two, [("datafusion.execution.time_zone".to_string(), "Asia/Karachi".to_string()), ("x.y".into(), "a=b".into())]);
+        assert!(options_in("").is_empty());
+    }
+
+    /// A time's text given its seconds (`Seconds`) leaves its column the name that text gave it: an answer with no name of its
+    /// own was refused, its plan's schema another than it had (XX000). The answers are Postgres 16.15's.
+    #[tokio::test]
+    async fn a_text_given_its_seconds_keeps_its_columns_name() {
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Default::default());
+        for (value, name, answer) in [
+            ("ts = '2024-01-01 10:00'", r#"v.ts = Utf8("2024-01-01 10:00")"#, "true"),
+            ("max(ts) > '2024-01-01 10:00'", r#"max(v.ts) > Utf8("2024-01-01 10:00")"#, "false"),
+            ("ts > TRY_CAST('2024-01-01 09:59' AS TIMESTAMP) AS later", "later", "true"),
+        ] {
+            let sql = format!("SELECT {value} FROM (VALUES (TIMESTAMP '2024-01-01 10:00:00')) AS v(ts)");
+            let rows = crate::engine::sql(&ctx, &sql).await.unwrap().collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(rows[0].schema().field(0).name(), name, "{sql}");
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(rows[0].column(0), 0).unwrap(), answer, "{sql}");
+        }
+    }
+
     /// The shared looks find a step anywhere: `any_step` a join in a subquery's plan (`eliminate_join`'s look,
     /// `query::KeepGuarded`), `any_exec` a node under others. `WiderWins` says whether it changed a plan (`Looked` asks its
     /// looks again only after a change): a function's answer it can't type, no; a DOUBLE meeting a DECIMAL, yes.
@@ -4744,6 +4835,21 @@ mod tests {
         ];
         for sql in statements {
             let text = match crate::engine::sql(&ctx, sql).await {
+                Ok(df) => df.collect().await.err().map(|e| format!("{e:?}")).unwrap_or_default(),
+                Err(e) => format!("{e:?}"),
+            };
+            assert!(!text.contains("look missed"), "{sql}: {text}");
+        }
+        // (what a session in another time zone turns: `zones::Paired`, then `zones::InZone`)
+        let zoned = checked(crate::optimize::config(SessionConfig::new())).await?;
+        zoned.sql("SET datafusion.execution.time_zone = 'Asia/Karachi'").await?;
+        for sql in [
+            "SELECT now() >= DATE '2024-01-01' AS a, now() BETWEEN DATE '2024-01-01' AND DATE '2090-01-01' AS b, now() IN (DATE '2024-01-01') AS c", // Paired
+            "SELECT now() - TIMESTAMP '2024-01-01 00:00:00' AS a",                                                                                // Paired, a difference
+            "SELECT CAST(now() AS DATE) AS a, CAST('2024-01-01 00:00' AS TIMESTAMPTZ) AS b, TRY_CAST(DATE '2024-01-01' AS TIMESTAMPTZ) AS c",       // InZone, casts
+            "SELECT date_trunc('day', arrow_cast(now(), 'Timestamp(Microsecond, Some(\"+00:00\"))')) AS a, now() + INTERVAL '1 day' AS b",          // InZone, a call and a sum
+        ] {
+            let text = match crate::engine::sql(&zoned, sql).await {
                 Ok(df) => df.collect().await.err().map(|e| format!("{e:?}")).unwrap_or_default(),
                 Err(e) => format!("{e:?}"),
             };

@@ -152,7 +152,7 @@ fn by_words(sql: &str) -> &'static str {
         "WITH" if crate::with_writes::of(sql).is_some() => "write", // (`WITH d AS (DELETE …) INSERT …`: its writes, by their CTEs)
         "CALL" | "DO" => "function",
         _ if sql.to_lowercase().contains("pondra.start(") => "function",
-        "SET" | "RESET" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "END" | "DISCARD" | "DEALLOCATE" | "USE" => "misc",
+        "SET" | "RESET" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "END" | "DISCARD" | "DEALLOCATE" | "UNLISTEN" | "USE" => "misc",
         _ => "read",
     }
 }
@@ -335,6 +335,7 @@ fn refusal(m: &str) -> bool { ["permission denied", "needs a", "needs more right
 /// sent to is in scope while it runs (`ext::rooted`): every door's statement passes here, so each stores a
 /// client's relative LOCATION as the same file of the lake's.
 pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<&Principal>, sql: &str, f: impl Future<Output = std::result::Result<T, E>>) -> std::result::Result<T, E> {
+    crate::landing::goes_on().await; // (a script's next one, a CALL's: a stop that waited for a commit of the one before it stops it here)
     if round() {
         let _reading = crate::readings::running(&app.lake); // (its own, while it runs: `Call`)
         return f.await;
@@ -350,11 +351,14 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
         let _turn = quota.turn().await.map_err(|m| E::refusal("53000", m))?; // (insufficient_resources)
         let flag = Arc::new(AtomicBool::new(false)); // (set if the work is dropped first: a timeout drops it, inside the timeout)
         match quota.timeout {
-            Some(t) => tokio::time::timeout(t, stoppable(flag, f)).await.unwrap_or_else(|_| Err(E::refusal("57014", timed_out(&quota, t)))),
+            Some(t) => crate::landing::unless(crate::landing::Landing::inside(), Box::pin(stoppable(flag, f)), past(t)).await.unwrap_or_else(|| Err(E::refusal("57014", timed_out(&quota, t)))),
             None => stoppable(flag, f).await,
         }
     }))))))
     .await;
+    if out.is_ok() {
+        crate::landing::ended();
+    }
     stopped.0 = None;
     let took = start.elapsed();
     let message = out.as_ref().err().map(|e| e.to_string());
@@ -379,6 +383,53 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     out
 }
 
+tokio::task_local! {
+    /// How long the statement this task runs has rested (`rests`), where its client asks for its rows a few at a time (`fetched`).
+    static RESTED: Arc<Rested>;
+}
+
+/// The time a statement's client took from the rows it asked for to asking for more: in all, and since when it does now.
+#[derive(Default)]
+struct Rested(std::sync::Mutex<(Duration, Option<Instant>)>);
+
+impl Rested {
+    fn all(&self) -> std::sync::MutexGuard<'_, (Duration, Option<Instant>)> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    fn so_far(&self) -> Duration {
+        let (before, since) = *self.all();
+        before + since.map_or(Duration::ZERO, |at| at.elapsed())
+    }
+}
+
+/// `statement`, whose client asks for its rows a few at a time (an Execute with a limit: JDBC's fetchSize): what it does
+/// between two of its asks is no time of the statement's, whose timeout stops what runs too long. Postgres's timer ends
+/// with each of them. A client that asks for every row and reads slowly has its reading counted, there and here.
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the Postgres door's)
+pub fn fetched<F: Future>(statement: F) -> impl Future<Output = F::Output> { RESTED.scope(Default::default(), statement) }
+
+/// `wait`, for the client of the statement this task runs to take more of its answer: no time of a `fetched` one's.
+pub async fn rests<T>(wait: impl Future<Output = T>) -> T {
+    let Ok(rested) = RESTED.try_with(Arc::clone) else { return wait.await };
+    rested.all().1 = Some(Instant::now());
+    let out = wait.await;
+    let mut all = rested.all();
+    let took = all.1.take().map_or(Duration::ZERO, |at| at.elapsed());
+    all.0 += took;
+    out
+}
+
+/// Ends once a statement that begins now has run for `t`, its timeout: past it, unless it has rested meanwhile (`rests`).
+fn past(t: Duration) -> impl Future<Output = ()> {
+    let (begun, over) = (Instant::now(), tokio::time::sleep(t));
+    async move {
+        over.await;
+        let Ok(rested) = RESTED.try_with(Arc::clone) else { return };
+        while let Some(left) = (t + rested.so_far()).checked_sub(begun.elapsed()).filter(|left| !left.is_zero()) {
+            tokio::time::sleep(left.max(Duration::from_millis(100))).await; // (one that rests with little left is looked at no oftener)
+        }
+    }
+}
+
 /// What a statement stopped past its timeout `t` says: Postgres's own words for a session's timeout (a client matches them),
 /// else its user's quota.
 fn timed_out(quota: &crate::users::Quota, t: Duration) -> String {
@@ -391,7 +442,7 @@ fn timed_out(quota: &crate::users::Quota, t: Duration) -> String {
 /// A statement whose work comes in several messages, held between them as `statement` holds one: a COPY FROM STDIN, whose
 /// rows and end come after it starts. Refused while this node is cut off (57P03); its user's turn taken (53000) and kept
 /// until it ends; past its timeout, it is stopped where it next goes on (`due`: 57014), or at it, by its door's timer
-/// (`left`, `pg::stop_copy_at`); written once, as it ended (`end`) or when it is dropped (its client went away), to the
+/// (`left`, `pg::Backend::copy_stops`); written once, as it ended (`end`) or when it is dropped (its client went away), to the
 /// audit log by its class and to `pondra.history`.
 pub struct Held {
     app: App,
@@ -411,6 +462,7 @@ pub struct Held {
 impl Held {
     /// `sql`, the statement as `by` sent it, begun.
     pub async fn new<E: Refusal>(app: &App, by: &Principal, sql: &str) -> std::result::Result<Held, E> {
+        crate::landing::goes_on().await; // (as `statement` does)
         if app.members.cut_off() {
             return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into()));
         }

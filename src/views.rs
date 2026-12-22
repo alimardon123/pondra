@@ -948,8 +948,15 @@ pub(crate) fn topic(sql: &str) -> Option<String> {
 /// `explain_view::plans`): a call to nextval or setval, or a read of files outside the lake (a topic's feed is read
 /// before this, `feeds::create`).
 pub(crate) fn followable(sql: &str) -> Result<()> {
-    ensure!(!crate::seq::calls(sql), "a materialized view can't call nextval or setval: its rows are worked out again as its tables change, and would be numbered again (number the rows where they are written: an identity column, or DEFAULT nextval('s'))");
+    numbers_nothing(sql)?;
     ensure!(crate::ext_names::names(sql).is_empty(), "a materialized view follows the rows its tables take in, and files outside the lake take none: read them into a table (CREATE TABLE … AS, INSERT … SELECT) and follow that, or make a stored view (CREATE VIEW)");
+    Ok(())
+}
+
+/// No call to nextval or setval in a materialized view's query, nor in a plain view it reads (`create`, once those are written in):
+/// the node works its rows out as itself, so it would move a sequence its maker may not.
+fn numbers_nothing(sql: &str) -> Result<()> {
+    ensure!(!crate::seq::calls(sql), "a materialized view can't call nextval or setval: its rows are worked out again as its tables change, and would be numbered again (number the rows where they are written: an identity column, or DEFAULT nextval('s'))");
     Ok(())
 }
 
@@ -971,10 +978,12 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, mut o: Options, scope: &
         o.defined = Some(sql.to_string());
     }
     let sql = kept.as_deref().unwrap_or(sql);
-    let (written_in, from) = writing_in(lake, sql, scope).await?; // (its CTEs and the plain views it reads, as subqueries: a view follows a table)
+    // (planned in the node's time zone, as its rows are worked out: `derive_hook`)
+    let (written_in, from) = crate::set::of_node(Box::pin(writing_in(lake, sql, scope))).await?; // (its CTEs and the plain views it reads, as subqueries: a view follows a table)
+    numbers_nothing(&written_in)?;
     o.from = from.clone(); // (made with what `as_written` sets after it, so the view is whole in its first commit)
     o.written = (written_in != sql).then(|| sql.to_string());
-    made(lake, name, &written_in, sql, o, scope).await?;
+    crate::set::of_node(Box::pin(made(lake, name, &written_in, sql, o, scope))).await?;
     if written_in != sql {
         as_written(lake, name, sql, from).await?;
     }
@@ -1520,7 +1529,7 @@ async fn expectations(lake: &Lake, name: &str, source: &str, planned: &str, meta
 }
 
 /// Was this error a row refused by a CHECK or an expectation?
-fn refused(e: &anyhow::Error) -> bool { e.chain().any(|c| c.is::<crate::codes::Violation>()) }
+fn refused(e: &anyhow::Error) -> bool { crate::codes::violates(e) }
 
 /// A row-by-row view's rows taken back (`{view}$deleted`), less those its expectations never let
 /// in: a view that adds them up must not take back what it never had.
@@ -2997,7 +3006,9 @@ pub fn hook() -> crate::log::CommitHook {
 }
 
 /// Every flush's: `derive`'s future, big and moved into its box whole, is made only for a flush whose rows feed an inline view,
-/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`).
+/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`). A view's rows are the node's work,
+/// planned by its settings and in its time zone whoever's write brings them (`set::of_node`): a writer in another zone would put
+/// its days in the view, and in the plans kept for the next writer (`fresh::Plans`).
 fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<Vec<(String, RecordBatch)>>> {
     Box::pin(async move {
         let views = in_order(VIEWS.all(&lake.cat).await?);
@@ -3005,7 +3016,7 @@ fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, 
         if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
             return Ok(vec![]);
         }
-        Box::pin(derive(lake, new, by, views)).await
+        crate::set::of_node(Box::pin(derive(lake, new, by, views))).await
     })
 }
 

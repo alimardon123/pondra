@@ -639,9 +639,13 @@ impl Writer {
         // (its DEFAULTs run for its scope, so an identity's or a default's `nextval` moves its sequence for whoever may move
         // it, `seq::may_move`: the writer's, given in hand, not read off the task; a door that holds its caller in hand, as
         // Postgres's COPY between its messages does, has it here)
-        // (another database's table: its DEFAULTs' and identities' sequences are that database's, by the table's name there)
+        // (another database's table: its DEFAULTs' and identities' sequences are that database's, moved by the caller's grants on
+        // its tables here)
         let (lake, table) = self.placed();
-        let node = crate::defaults::Node::new(lake, &self.who.scope);
+        let mut node = crate::defaults::Node::new(lake, &self.who.scope);
+        if self.there.is_some() {
+            node = node.of_database(&self.app.lake, self.table.split('.').next().unwrap_or_default());
+        }
         let shaped = crate::rules::shape(&self.rules, table, rows, self.how, &node).await.map_err(Refused::Rows)?;
         let name = crate::auth::catalog_name(&self.table);
         if let Ask::Load { .. } = self.ask {

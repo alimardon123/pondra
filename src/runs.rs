@@ -1237,7 +1237,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
                 let go = CALLER.scope(caller.clone(), crate::statement::run_rows(app, req, crate::statement::How { job: Some(&job), ..crate::statement::How::NONE }, who.clone()));
                 let (out, said) = crate::routines::with_notices(async {
                     match task.with.timeout {
-                        Some(s) => tokio::time::timeout(Duration::from_secs(s), go).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {s} s"))),
+                        Some(s) => crate::landing::unless(crate::landing::Landing::inside(), Box::pin(go), tokio::time::sleep(Duration::from_secs(s))).await.unwrap_or_else(|| Err(anyhow::anyhow!("timed out after {s} s"))),
                         None => go.await,
                     }
                 })
@@ -1529,7 +1529,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         (_, "macro") => "macro",
         _ => "function",
     };
-    let arguments = |r: &Routine| r.params.iter().map(|p| [Some(p.name.as_str()).filter(|n| !n.chars().all(|c| c.is_ascii_digit())), p.ty.as_deref(), p.default.as_ref().map(|_| "DEFAULT"), p.default.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ");
+    let arguments = |r: &Routine| r.params.iter().map(|p| [p.named(), p.ty.as_deref(), p.default.as_ref().map(|_| "DEFAULT"), p.default.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ");
     let routines = RecordBatch::try_from_iter(vec![
         ("name", r(&|n, _| Some(n.to_string()))),
         ("kind", r(&|_, r| Some(kind(r).to_string()))),

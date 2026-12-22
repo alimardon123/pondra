@@ -932,9 +932,9 @@ def until(what, secs, step=0.5):
 LISTS = 6  # every table's columns kept as one list (`format::LISTS`): an older lake moves there by itself
 BOUNDS = 8  # files' ranges kept typed (`format::BOUNDS`): an older lake moves there by itself while a node knows no more than 16
 TOLD = 20  # how each version changed its table and whose it is, in its record (`format::TOLD`, with each file's commits, `format::STAMPS`, 17): an older lake moves there by itself once every node knows it
-AUTHORS = 34  # who made each commit's rows, on a follower's requests (`format::AUTHORS`): a new lake starts there, an older one moves there by itself once every node knows it
+ZONES = 36  # a session's time zone on its slices and its settings on its changes (`format::ZONES`): a new lake starts there, an older one moves there by itself once every node knows it
 JOB_IDS = 27  # a view's positions keyed by its id (`format::JOB_IDS`): a view made moves a lake there
-FORMAT = 35  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: an EMIT FINAL view's sliding window, only when one is made, `format::WINDOWS`; 15: a suspended view, only when one is, `format::SUSPENDED`; 16: a GROUP BY view's markers, only when a change reworks a view, `format::RESETS`; 17: each file's commits, `format::STAMPS`, by itself; 18: a materialized view kept by key, only when one is made, `format::KEYED`; 19: a table's EXPECT or ON VIOLATION DROP ROW check, only when one is made, `format::RULES`; 20: how each version changed its table, `format::TOLD`, by itself; 21: a table's whole-table rule, only when one is made, `format::WHOLE_RULES`; 22: a table's FOREIGN KEY checked on writes, only when one is made, `format::LINKS`; 23: a view kept by key that a rename carries with changes still to run, only when one is, `format::RENAMED`; 24: a table that takes a name after it was made, only when one does, `format::NAMED`; 25: a keyed table that views kept from each change follow, only when one is made, `format::TAKEN_BACK`; 26: what a table's columns were filled from, only when a write first feeds one, `format::FED`; 27: a view's positions keyed by its id, only when one is made or a view made before is renamed, `format::JOB_IDS`; 28: a GROUP BY over joins kept by key, only when one is made, `format::JOINED_KEYS`; 29: a table another format keeps, or a default naming one, only when one is made or stored, `format::OWN_TABLES`; 30: an own table's INSERT in a transaction, only when one is, `format::OWN_TXNS`; 31: a registered table's folder its DROP handed back, only when one is, `format::RELEASED`; 32: each entry's lasting id, minted only from it, `format::OBJECT_IDS`, by itself; 33: a view keeping a distinct count's sketch, only when one is made, `format::SKETCHES`; 34: who made a commit's rows, on a follower's requests, `format::AUTHORS`, by itself; 35: a view keeping a percentile's sketch, only when one is made, `format::QUANTILES`)
+FORMAT = ZONES  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: an EMIT FINAL view's sliding window, only when one is made, `format::WINDOWS`; 15: a suspended view, only when one is, `format::SUSPENDED`; 16: a GROUP BY view's markers, only when a change reworks a view, `format::RESETS`; 17: each file's commits, `format::STAMPS`, by itself; 18: a materialized view kept by key, only when one is made, `format::KEYED`; 19: a table's EXPECT or ON VIOLATION DROP ROW check, only when one is made, `format::RULES`; 20: how each version changed its table, `format::TOLD`, by itself; 21: a table's whole-table rule, only when one is made, `format::WHOLE_RULES`; 22: a table's FOREIGN KEY checked on writes, only when one is made, `format::LINKS`; 23: a view kept by key that a rename carries with changes still to run, only when one is, `format::RENAMED`; 24: a table that takes a name after it was made, only when one does, `format::NAMED`; 25: a keyed table that views kept from each change follow, only when one is made, `format::TAKEN_BACK`; 26: what a table's columns were filled from, only when a write first feeds one, `format::FED`; 27: a view's positions keyed by its id, only when one is made or a view made before is renamed, `format::JOB_IDS`; 28: a GROUP BY over joins kept by key, only when one is made, `format::JOINED_KEYS`; 29: a table another format keeps, or a default naming one, only when one is made or stored, `format::OWN_TABLES`; 30: an own table's INSERT in a transaction, only when one is, `format::OWN_TXNS`; 31: a registered table's folder its DROP handed back, only when one is, `format::RELEASED`; 32: each entry's lasting id, minted only from it, `format::OBJECT_IDS`, by itself; 33: a view keeping a distinct count's sketch, only when one is made, `format::SKETCHES`; 34: who made a commit's rows, on a follower's requests, `format::AUTHORS`, by itself; 35: a view keeping a percentile's sketch, only when one is made, `format::QUANTILES`; 36: a session's time zone on its slices, its settings on its changes, `format::ZONES`, by itself)
 
 
 def format_check(new_bin, work, port, old=None):
@@ -947,21 +947,21 @@ def format_check(new_bin, work, port, old=None):
     lake, later = os.path.join(work, "format-lake"), {"PONDRA_TEST_FORMAT": str(FORMAT + 1), **unsealed}
     fmt = lambda n: n.get("/stats", timeout=5)["format"]
     first = Node(new_bin, lake, port, work, env=unsealed, token=False).start()  # makes the lake
-    checks[f"a lake this build makes starts where its commits name who made their rows (format {AUTHORS}, with the formats before it)"] = until(lambda: fmt(first) == AUTHORS, 3, step=0.1)
+    checks[f"a lake this build makes starts where every node reads a session's time zone (format {ZONES}, with the formats before it)"] = until(lambda: fmt(first) == ZONES, 3, step=0.1)
     first.q("CREATE TABLE t (x INT)")
     first.q("INSERT INTO t VALUES (1), (2)")
     first.q("CREATE TABLE s (k VARCHAR, x INT)")
     first.q("INSERT INTO s VALUES ('a', 1), ('a', 2)")
     first.q("CREATE MATERIALIZED VIEW means AS SELECT k, avg(x) AS m FROM s GROUP BY k")  # (grouped: a view of one row keeps its query otherwise)
     checks["…and a view of averages keeps its query's own state there (format 7's), its positions by its id (format 27's)"] = \
-        until(lambda: fmt(first) == AUTHORS, 3, step=0.1) and until(lambda: first.q("SELECT m FROM means") == [{"m": 1.5}], 10)
+        until(lambda: fmt(first) == ZONES, 3, step=0.1) and until(lambda: first.q("SELECT m FROM means") == [{"m": 1.5}], 10)
     first.stop()
     a = Node(new_bin, lake, port, work, env=later, token=False).start()  # leads, and knows format 23 (this build's, plus one)
     b = Node(new_bin, lake, port + 1, work, env=unsealed, token=False).start()  # follows, and knows format 22 (this build's)
     time.sleep(22)  # (the leader's first two looks: it must not go past what the follower knows)
     info["with a node of each"] = {"leader's": fmt(a), "follower's": fmt(b), "releases": a.get("/stats")["releases"]}
-    # (at `AUTHORS`, where it started and every node knows; the leader's FORMAT + 1 waits for the follower to go)
-    checks["a lake moves on only to the newest format every node knows"] = fmt(a) == AUTHORS and fmt(b) == AUTHORS
+    # (at `ZONES`, where it started and every node knows; the leader's FORMAT + 1 waits for the follower to go)
+    checks["a lake moves on only to the newest format every node knows"] = fmt(a) == ZONES and fmt(b) == ZONES
     checks["…and reads as it did"] = all(z.q("SELECT count(*) AS n FROM t") == [{"n": 2}] and z.q("SELECT m FROM means") == [{"m": 1.5}] for z in (a, b))
     b.stop()
     checks["…and on again once the node that didn't know the next one has gone"] = until(lambda: fmt(a) == FORMAT + 1, 40)
@@ -1076,8 +1076,8 @@ def guests_check(new_bin, work, port):
         got = {"refused": o.said()[-300:]}
     o.stop("kill")
     info["made by pondra sql"] = {"exit": made_fresh.returncode, **got}
-    checks[f"…and a folder lake pondra sql makes starts at format {AUTHORS}: a node of format 5 is refused it by name"] = \
-        made_fresh.returncode == 0 and f"format {AUTHORS}" in got.get("refused", "") and "run Pondra" in got.get("refused", "")
+    checks[f"…and a folder lake pondra sql makes starts at format {ZONES}: a node of format 5 is refused it by name"] = \
+        made_fresh.returncode == 0 and f"format {ZONES}" in got.get("refused", "") and "run Pondra" in got.get("refused", "")
     # A RESTORE by this build into a new folder, of a backup a node of format 5 took: the new place is led for the moment by
     # `pondra lead`, which doesn't raise it, so its entries are written in format 5's shape under the backup's own mark (below
     # 6), and a node of format 5 serves it with the same rows (going back to 0.80 after a restore by main).
@@ -1821,8 +1821,8 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
         steps[f"{was} {x.port} on the new binary"] = {"longest wait for an ack, s": load.longest(t0 - 0.5), "seconds": round(time.time() - t0, 1)}
     info["tier rounds with nodes of both releases"] = rounds
     checks[f"a tier round with nodes of both releases: every job done, Pondra {old_v}'s and this build's entries each read by the other"] = bool(rounds) and all(r["every job done"] for r in rounds)
-    raised = until(lambda: all(y.get("/stats", timeout=5)["format"] == AUTHORS for y in live), 60)
-    # who made each change (W1 P4, `_changed_by`): once the lake is at AUTHORS, an UPDATE on a follower names its user in the
+    raised = until(lambda: all(y.get("/stats", timeout=5)["format"] == ZONES for y in live), 60)
+    # who made each change (W1 P4, `_changed_by`): once the lake is past `format::AUTHORS`, an UPDATE on a follower names its user in the
     # feed, and the rows from before it read NULL (`mid` is an append table, so the UPDATE names its user: see ADR-080)
     follower = next(y for y in live if role(y) != "leader")
     me = follower.q("SELECT current_user AS u")[0]["u"]
@@ -1830,7 +1830,7 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     follower.q("UPDATE mid SET a = 2")
     after = [r.get("_changed_by") for r in follower.q(f"SELECT DISTINCT _changed_by FROM changes(mid) WHERE _version > {mark}")]
     before = [r.get("_changed_by") for r in follower.q(f"SELECT DISTINCT _changed_by FROM changes(mid) WHERE _version <= {mark}")]
-    checks[f"at format {AUTHORS}, an UPDATE on a follower names its user in the change feed (_changed_by); the rows from before read NULL"] = after == [me] and before == [None]
+    checks[f"at format {ZONES}, an UPDATE on a follower names its user in the change feed (_changed_by); the rows from before read NULL"] = after == [me] and before == [None]
     follower.q("UPDATE mid SET a = 1")  # (put back: the checks below read `mid` as it was)
     # The next upgrade, from this build: each node drained and its leader stepping down.
     restarting, timeline = time.time(), []  # (timeline: each step's moments, in seconds from `restarting`)
@@ -1866,7 +1866,7 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     checks["every acknowledged batch once, no torn read, through every step"] = not result["lost or twice"] and not result["torn reads"]
     checks["every node answers the same: rows, a keyed table, a view"] = same("SELECT count(*) AS n FROM ev2") and same("SELECT * FROM kv2 ORDER BY k") and same("SELECT * FROM per_producer ORDER BY producer")
     checks["the view equals its rows"] = live[0].q("SELECT * FROM per_producer ORDER BY producer") == live[0].q("SELECT producer, count(*) AS n, max(seq) AS mx FROM ev2 GROUP BY producer ORDER BY producer")
-    checks[f"the lake moves to this build's format ({AUTHORS}: who made its commits' rows, with the formats before it) once every node runs it, under load"] = bool(raised)
+    checks[f"the lake moves to this build's format ({ZONES}: a session's time zone on its slices, with the formats before it) once every node runs it, under load"] = bool(raised)
     checks["…and the table made before it answers as it did"] = same("SELECT * FROM mid") and live[0].q("SELECT a, c FROM mid") == [{"a": 1, "c": "x"}]
     checks["the leader hears every node say its release (none from before formats)"] = len(info["releases"]) == 3 and "older" not in info["releases"].values()
     checks["restarted a node at a time from this build, no batch waits more than 2 s (drained, the leader stepping down)"] = restarted < 2

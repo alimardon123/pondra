@@ -403,13 +403,13 @@ fn float_json<T: std::fmt::LowerExp + Copy + Into<f64>>(out: &mut String, v: T) 
     } else if x.is_infinite() {
         out.push_str(if x > 0.0 { "\"Infinity\"" } else { "\"-Infinity\"" });
     } else {
-        out.push_str(&float_text(&format!("{v:e}")));
+        out.push_str(&float_text(&format!("{v:e}"), 15));
     }
 }
 
-/// A float as Postgres 16 prints a float8 with its shortest digits, from Rust's scientific form of it (`1.5e-7`): plain
-/// notation when the decimal exponent is from -4 to 14, else `1.5e-07` (a sign, two digits at least).
-fn float_text(sci: &str) -> String {
+/// A float as Postgres 16 prints it with its shortest digits, from Rust's scientific form of it (`1.5e-7`): plain notation
+/// from an exponent of -4 to one below `whole` (15 for a float8, 6 for a float4), else `1.5e-07` (a sign, two digits at least).
+pub(crate) fn float_text(sci: &str, whole: i32) -> String {
     let (mantissa, exp) = sci.split_once('e').unwrap_or((sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
     let (sign, digits) = match mantissa.strip_prefix('-') {
@@ -417,7 +417,7 @@ fn float_text(sci: &str) -> String {
         None => ("", mantissa),
     };
     let digits: String = digits.chars().filter(|c| *c != '.').collect();
-    if (-4..=14).contains(&exp) {
+    if (-4..whole).contains(&exp) {
         return format!("{sign}{}", plain(&digits, exp));
     }
     let (first, rest) = digits.split_at(1);
@@ -1078,14 +1078,14 @@ mod tests {
 
     #[test]
     fn floats_are_written_as_postgres_writes_them() {
-        assert_eq!(float_text("1.5e-7"), "1.5e-07");
-        assert_eq!(float_text("1e14"), "100000000000000");
-        assert_eq!(float_text("1e15"), "1e+15");
-        assert_eq!(float_text("-1.2345e17"), "-1.2345e+17");
-        assert_eq!(float_text("1e-3"), "0.001");
-        assert_eq!(float_text("1e-5"), "1e-05");
-        assert_eq!(float_text("0e0"), "0");
-        assert_eq!(float_text("-0e0"), "-0");
+        assert_eq!(float_text("1.5e-7", 15), "1.5e-07");
+        assert_eq!(float_text("1e14", 15), "100000000000000");
+        assert_eq!(float_text("1e15", 15), "1e+15");
+        assert_eq!(float_text("-1.2345e17", 15), "-1.2345e+17");
+        assert_eq!(float_text("1e-3", 15), "0.001");
+        assert_eq!(float_text("1e-5", 15), "1e-05");
+        assert_eq!(float_text("0e0", 15), "0");
+        assert_eq!(float_text("-0e0", 15), "-0");
     }
 
     #[test]

@@ -63,7 +63,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 125. **A change to another lake's table is its leader's, with everything it reads that the leader
    can't read sent along** (`change::for_leader`: this lake's tables, files here, the session's
    temporary tables, as `__sent_N`). `harness.py across`: that lake has tables of the same names
-   with other rows, so a relation not sent reads the wrong rows.
+   with other rows, so a relation not sent reads the wrong rows. That leader carries it out as its node, so what the
+   caller may do is asked here: another table of that lake is left to it only where the caller reads all of it, and is
+   read here by the caller's grants otherwise (test: 530's).
 127. **A folder named relatively is where the node runs, made absolute** (`ddl::full`: canonical if
    it exists, otherwise absolute with `.` and `..` removed, since object stores refuse them).
    Delta and Iceberg tables written to one (`write_delta("out/x")`) and read back
@@ -137,7 +139,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    sequence's `version`: a node's block from before a change (`ALTER`, `setval`, a rename) is told
    apart by it and dropped. A commit that only takes blocks is quiet (invariant 224). `VALUES`
    rows take theirs in order (`write::whole_rows` → `seq::taken`: DataFusion plans a `VALUES` with a
-   call in it as one-row projections run at once). An identity column owns its sequence; `ALWAYS`
+   call in it as one-row projections run at once), and a `currval` or `lastval()` in them answers by its
+   place among those (`seq::places`). An identity column owns its sequence, which goes with it; `ALWAYS`
    refuses a value given or set at every SQL door (428C9); loading doors (JSON, Arrow, Kafka,
    Flight, `COPY`) keep a given value, as Postgres's `COPY` does. `harness.py sequences`: with the
    numbers shared, "…RESTART…" hands out the old block; "after the leader is killed…" checks no
@@ -279,7 +282,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `UNDROP DATABASE` takes the mark off (the server's `POST /databases/{name}/undrop`). A new database of its name lets it
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
-   `cargo test --lib undrop::`
+   `dropped_by` is the statement's user from a follower too, which tells its leader who asked (`write::ddl_for`); a leader
+   takes that name from a node alone (`Principal::a_node`), never from a caller's own request.
+   `cargo test --lib undrop::`, and the sim's `what_a_followers_statement_drops_is_kept_as_its_users`
 
 498. **A change in the feed names the user whose statement made it (`_changed_by`), or NULL where its writer said none; never
    another user's** (`query::tail_by`, `change::feed`, ADR-080). The test that fails without it is
@@ -293,3 +298,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 504. **Every word of a write statement is carried out or refused by name (0A000)** (`rules/said.rs`): it takes each of
    sqlparser's statements apart with no `..`, so a field sqlparser learns later doesn't build until it is read. `DELETE … LIMIT 1`
    was read as `DELETE …`, and deleted every row. `cargo test --lib rules::said::`, `tests/forms/writes.slt`
+530. **A sequence is moved by the lake it is in, and a table of an attached database takes that database's numbers**
+   (`seq::Meant`, `seq::attached`). A row filled here for `b.t` has its DEFAULTs and identities by the names their sequences
+   have here (`nextval('b.public.t_id_seq')`, in full, as a schema here may be called `b` too: `seq::in_full`), so
+   `seq::next` alone finds the lake: its record, its leader (or whoever leads it for
+   the moment, `write::sequence_there`), its block, and the caller's grants on `b.t`. What fills such a row reads its DEFAULTs
+   off `seq::attached`'s entry, or through `defaults::Node::of_database`: off the plain entry, they would move this lake's
+   sequence of the name, silently. A change sent to that database's leader names its sequences as it knows them, once the
+   caller's grants here let it move each; one of this lake's in it is refused (`seq::for_its_leader`). `cargo test --lib node::tests::an_attached_databases_table_takes`,
+   `seq::tests::another_databases_sequences`; `harness.py schemas`, "an INSERT into an attached database nobody leads…".

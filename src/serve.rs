@@ -96,9 +96,19 @@ pub(crate) fn typed<'a>(meta: &'a TableMeta, parts: &[String]) -> Result<Vec<(&'
             return Ok((c.as_str(), value));
         }
         let t: datafusion::arrow::datatypes::DataType = type_name.parse()?;
-        let value = ScalarValue::try_from_string(v.clone(), &t).map_err(|e| crate::codes::coded("22P02", format!("key column {c}: {v:?} isn't a {t}: {e}")))?;
+        let value = ScalarValue::try_from_string(in_session(type_name, v).into_owned(), &t).map_err(|e| crate::codes::coded("22P02", format!("key column {c}: {v:?} isn't a {t}: {e}")))?;
         Ok((c.as_str(), value))
     }).collect()
+}
+
+/// A key part's text for a column of the type named: a TIMESTAMPTZ's that names no zone is read in the session's, as the
+/// same comparison planned reads it (`zones`), so a lookup and SQL find one row. Any other's, and a session's in UTC, as it is.
+pub(crate) fn in_session<'a>(type_name: &str, v: &'a str) -> std::borrow::Cow<'a, str> {
+    let zoned = type_name.starts_with("Timestamp(") && type_name.contains('"');
+    match zoned.then(crate::set::clock).flatten() {
+        Some(zone) => crate::zones::text_in(v, &zone),
+        None => v.into(),
+    }
 }
 
 /// A key part typed by its column's type name, with no type parse and no cast: a whole number as digits, or a text, which
@@ -165,6 +175,7 @@ pub struct Point {
     params: HashMap<String, String>, // a key column a parameter stands for -> its name (`$1`: "1", `$id`: "id")
     schema: datafusion::arrow::datatypes::SchemaRef, // its answer's columns (`shown`), made once here, not per lookup
     read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types
+    places: crate::pg_types::Places, // which of its table's columns each is, as Postgres's catalog numbers them
 }
 
 impl Point {
@@ -178,7 +189,10 @@ impl Point {
             crate::answer::schema(&columns)
         };
         let (schema, read) = (schema_of(&shown)?, schema_of(&names)?);
-        Ok(Point { table, meta, names, shown, key, params, schema, read })
+        let (oid, listed) = (crate::pg_catalog::table_oid(&table), meta.sql_order());
+        let listed: Vec<&String> = listed.iter().filter(|c| !meta.marker(c)).collect();
+        let places = names.iter().map(|n| Some((oid, listed.iter().position(|c| *c == n)? as i16 + 1))).collect();
+        Ok(Point { table, meta, names, shown, key, params, schema, read, places })
     }
 
     /// Its answer's columns.
@@ -191,10 +205,18 @@ impl Point {
             + self.key.iter().map(|k| 24 + k.as_ref().map_or(0, |k| k.len())).sum::<usize>()
             + self.params.iter().map(|(k, v)| text(k) + text(v)).sum::<usize>()
             + self.schema.fields().iter().chain(self.read.fields().iter()).map(|f| 64 + f.name().len()).sum::<usize>()
+            + std::mem::size_of_val(&*self.places)
     }
 
     /// Which types its columns are (`pg_types`: a uuid, json, jsonb, varchar(n) or named enum): its table's own, by name.
     pub fn types(&self) -> Vec<Option<crate::pg_types::Ty>> { self.names.iter().map(|n| self.meta.col(n).and_then(crate::host::held)).collect() }
+
+    /// What its columns are to the Postgres door, as `scope` reads its table: one granted some of its columns alone is told no
+    /// places, since its catalog numbers those (`pg_catalog::relation_oid`).
+    pub fn shape(&self, scope: &crate::rights::Scope) -> crate::pg_types::Shape {
+        let places = if scope.columns(&self.table) == Some(None) { self.places.clone() } else { Default::default() };
+        crate::pg_types::Shape::unnamed(self.types(), places)
+    }
 
     /// Its parameters' types (`$1`…, in order), as the key columns they stand for.
     pub fn parameters(&self, sql: &str) -> Vec<datafusion::arrow::datatypes::DataType> {

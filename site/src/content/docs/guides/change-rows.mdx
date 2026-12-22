@@ -571,7 +571,8 @@ ends. A plain `INSERT` into an append table locks nothing: new rows can't meet a
 table with a `UNIQUE` constraint takes no row locks either: its `COMMIT` refuses a row another commit
 changed with `40001` instead.
 `SELECT … FOR UPDATE` locks the rows it returns. With `NOWAIT` it refuses at once with `55P03` instead
-of waiting. `SKIP LOCKED` is refused by name (`0A000`).
+of waiting. `SKIP LOCKED` is refused by name (`0A000`). Outside a transaction it waits, or is refused, the
+same way, and lets its locks go as it ends.
 
 A wait can end in three ways besides a commit:
 
@@ -645,6 +646,22 @@ nothing with the rest of it. An identity's
 sequence is made with the table, under the name it takes after `COMMIT`; other sessions can see that
 sequence before `COMMIT`, and `ROLLBACK` drops it with the table.
 
+A `FOREIGN KEY` between tables the transaction makes belongs to it too, written in the `CREATE TABLE` or added
+by `ALTER TABLE … ADD CONSTRAINT`, so two tables may each reference the other. The rows the transaction writes
+are checked against it at once, `COMMIT` writes it with the tables, and `ROLLBACK`, or a `ROLLBACK TO` before
+it, leaves none. A `CREATE TABLE … AS` takes no `FOREIGN KEY` to a table its transaction made or renamed
+(`0A000`): add it with the next statement. As outside a transaction, the key says `NOT ENFORCED`:
+
+```sql
+BEGIN;
+CREATE TABLE authors (id BIGINT PRIMARY KEY);
+CREATE TABLE books (id BIGINT PRIMARY KEY, author BIGINT);
+ALTER TABLE books ADD CONSTRAINT books_author_fkey FOREIGN KEY (author) REFERENCES authors (id) NOT ENFORCED ON VIOLATION FAIL;
+INSERT INTO authors VALUES (1);
+INSERT INTO books VALUES (10, 1);
+COMMIT;
+```
+
 A `DROP TABLE` in a transaction belongs to it too. From then on the transaction's statements see no such
 table, while other sessions read it as it was until `COMMIT`, which drops it in the same commit as the
 rest of the transaction. `ROLLBACK` keeps the table. So a migration that replaces a table works as on
@@ -712,7 +729,7 @@ meanwhile. Other sessions see it from `COMMIT`, and so do the transaction's own 
 `SHOW CREATE INDEX`), which Postgres shows inside the transaction.
 The rest of DDL isn't part of a transaction yet: `CREATE OR REPLACE TABLE`, `CREATE TABLE … LIKE` or
 `CLONE`, `SET NOT NULL`, the `ALTER`s of the table itself
-(keys, constraints, options), a view's rename, `CREATE UNIQUE INDEX`, `ALTER INDEX` and `DROP INDEX`, views and the rest each
+(keys, options, and constraints but for a `FOREIGN KEY` of a table the transaction made), a view's rename, `CREATE UNIQUE INDEX`, `ALTER INDEX` and `DROP INDEX`, views and the rest each
 run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
 The client gets a notice that says so:
 
@@ -730,8 +747,30 @@ is kept as an upsert of its rows, as it writes them outside a transaction: a key
 column the `COPY` doesn't give takes its default), and a key it gives twice keeps its last row. Nothing is
 read or locked for it until `COMMIT`, so it takes about as long as outside a transaction. Its rows wait
 in memory until `COMMIT`, up to a quarter of the node's memory for queries: a bigger load is refused
-(`53200`), and runs outside a transaction, where its rows stream. A `COPY` into a merge table or one with an
+(`53200`), and runs outside a transaction, where its rows stream. The rows of a transaction's `INSERT`s may take
+as much, all of them together. A `COPY` into a merge table or one with an
 enforced `UNIQUE` runs at once, with a notice that says so.
+
+### Lock table
+
+`LOCK TABLE t IN ACCESS SHARE MODE`, `ROW SHARE` and `ROW EXCLUSIVE` are taken in a transaction, as
+`pg_dump` sends the first of them for every table it reads. They ask what Postgres asks: a transaction
+(`25P01`), a table that is there (`42P01`), and a right to it (`42501`: `SELECT` is enough for `ACCESS SHARE`;
+`INSERT`, `UPDATE` or `DELETE` for all three). They hold nothing, as reads and writes of rows never wait for
+a table here. So, unlike in Postgres, another session can still change the table itself:
+
+| Another session's | what `REPEATABLE READ` reads next | what `READ COMMITTED` reads next |
+|---|---|---|
+| `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` | the rows as of its snapshot, or `40001` where the table keeps no past to read them from | the rows as they are now |
+| `ALTER TABLE` | the columns as they are now, with the snapshot's rows | the columns and rows as they are now |
+| `DROP TABLE` | nothing: refused (`42P01`). One made again under the name reads as empty, or is refused with `40001` | the same `42P01`, or the new table's rows |
+
+Run `pg_dump` while nothing drops or alters a table it reads. Postgres doesn't restore what it hasn't: a view or a function in SQL
+that only Pondra reads, a Python function, one with an untyped parameter or no `RETURNS`, and a foreign key to columns with no
+`PRIMARY KEY` or `UNIQUE`. Take those out of the dump.
+
+A stronger mode, or none, which means `ACCESS EXCLUSIVE`, is refused
+(`0A000`): lock the rows with `SELECT … FOR UPDATE`.
 
 Two kinds of DDL are refused (`0A000`): DDL that runs at once on a table the transaction has already written
 to, and any DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
@@ -740,7 +779,8 @@ to, and any DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `
 
 A transaction with no statement for `PONDRA_TXN_IDLE_SECS` (600 seconds) ends. Its writes are dropped
 and its row locks let go, so other writers aren't kept waiting. The session's next statement is refused
-with `25P03`, and so is its `COMMIT`, which says that nothing was committed. `ROLLBACK` ends the refusal.
+with `25P03`, and so is its `COMMIT`, which says that nothing was committed. `ROLLBACK` ends the refusal; on the Postgres port the
+connection ends instead, as Postgres's does.
 A statement that is still running is not idle, and a wait for a row counts as running.
 
 <Aside type="note">

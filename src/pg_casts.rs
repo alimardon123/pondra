@@ -198,6 +198,86 @@ pub(crate) async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mu
     }
 }
 
+/// A stored text in Postgres's words again, where it has the engine's (what `rewrite` and the front wrote for it), so that a dump of it
+/// is read there: `pondra_jsonb('{}')` is `'{}'::jsonb`, an array's `make_array('a')` is `ARRAY['a']`, `DOUBLE` is `DOUBLE PRECISION`,
+/// and the label in `m <> 'sad'::VARCHAR` is a bare `'sad'`, which Postgres reads as the enum m is of: it compares none with a
+/// varchar. Whether anything changed.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a stored text's: a lake-less build has none)
+pub(crate) fn in_postgres(s: &mut Statement) -> bool {
+    use ast::BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
+    let mut changed = false;
+    let _ = crate::walk::visit_expressions_mut(s, |e| {
+        changed |= match e {
+            ast::Expr::BinaryOp { left, op: Eq | NotEq | Lt | LtEq | Gt | GtEq, right } => bare(left) | bare(right),
+            ast::Expr::InList { list, .. } => list.iter_mut().fold(false, |any, e| bare(e) | any),
+            // (`m = ANY(ARRAY['ok'::mood])`, as Postgres says an IN: its array of bare strings would be of text, which it compares no enum with)
+            ast::Expr::AnyOp { left, compare_op: Eq, right, .. } => match labels(right) {
+                Some(list) => {
+                    let expr = std::mem::replace(left, Box::new(ast::Expr::value(ast::Value::Null)));
+                    *e = ast::Expr::InList { expr, list, negated: false };
+                    true
+                }
+                None => false,
+            },
+            ast::Expr::Between { low, high, .. } => bare(low) | bare(high),
+            ast::Expr::IsDistinctFrom(left, right) | ast::Expr::IsNotDistinctFrom(left, right) => bare(left) | bare(right),
+            ast::Expr::Case { operand: Some(_), conditions, .. } => conditions.iter_mut().fold(false, |any, when| bare(&mut when.condition) | any),
+            ast::Expr::Cast { data_type, .. } if matches!(data_type, ast::DataType::Double(ast::ExactNumberInfo::None)) => {
+                *data_type = ast::DataType::DoublePrecision;
+                true
+            }
+            ast::Expr::Function(f) => match literal_of(f) {
+                Some(literal) => {
+                    *e = literal;
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        ControlFlow::<()>::Continue(())
+    });
+    changed
+}
+
+/// Makes a string cast to text, `'sad'::VARCHAR`, the string alone. Whether `e` was one.
+fn bare(e: &mut ast::Expr) -> bool {
+    let ast::Expr::Cast { expr, data_type: ast::DataType::Varchar(None), .. } = e else { return false };
+    if !matches!(expr.as_ref(), ast::Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_))) {
+        return false;
+    }
+    *e = std::mem::replace(expr.as_mut(), ast::Expr::value(ast::Value::Null));
+    true
+}
+
+/// The items of an array with a string cast to text among them, each such string alone. None: `e` is none.
+fn labels(e: &mut ast::Expr) -> Option<Vec<ast::Expr>> {
+    let ast::Expr::Array(of) = e else { return None };
+    let any = of.elem.iter_mut().fold(false, |any, e| bare(e) | any);
+    any.then(|| std::mem::take(&mut of.elem))
+}
+
+/// The cast or the array literal that a call of the engine's stands for. None: it is another's.
+fn literal_of(f: &ast::Function) -> Option<ast::Expr> {
+    let ast::FunctionArguments::List(list) = &f.args else { return None };
+    let data_type = match (crate::text::object(&f.name).as_str(), list.args.len()) {
+        ("make_array", _) => None,
+        ("pondra_uuid", 1) => Some(ast::DataType::Uuid),
+        ("pondra_json", 1) => Some(ast::DataType::JSON),
+        ("pondra_jsonb", 1) => Some(ast::DataType::JSONB),
+        _ => return None,
+    };
+    // (copied only now: a call in a call in a call would be copied once a level)
+    let mut args = list.args.iter().map(|a| match a {
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e.clone()),
+        _ => None,
+    }).collect::<Option<Vec<_>>>()?;
+    let Some(data_type) = data_type else { return Some(ast::Expr::Array(ast::Array { elem: args, named: true })) };
+    let of = args.remove(0);
+    let kind = if matches!(of, ast::Expr::Value(_)) { ast::CastKind::DoubleColon } else { ast::CastKind::Cast }; // (`CAST(a || b AS JSONB)`)
+    Some(ast::Expr::Cast { kind, expr: Box::new(of), data_type, array: false, format: None })
+}
+
 /// The type a cast writes its value as, when the lake holds the value as text that is checked: "uuid",
 /// "json" or "jsonb" (the function that writes it is `pondra_{type}`).
 fn held_cast(t: &ast::DataType) -> Option<&'static str> {
@@ -585,6 +665,26 @@ impl CastAses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored text's casts and arrays as Postgres 16 reads them, and a label compared with an enum column bare: it refuses
+    /// `m <> 'sad'::varchar` of an enum m (42883). A string cast to text that is compared with nothing keeps its cast.
+    #[test]
+    fn a_stored_texts_words_are_postgress_again() {
+        for (sql, said) in [
+            (r#"SELECT pondra_jsonb('{"a": 1}'), pondra_json('[]')"#, r#"SELECT '{"a": 1}'::JSONB, '[]'::JSON"#),
+            ("SELECT pondra_json(a || 'x'), pondra_uuid(b)", "SELECT CAST(a || 'x' AS JSON), CAST(b AS UUID)"),
+            ("SELECT make_array('a', 'b'), make_array(make_array(1), make_array(2))", "SELECT ARRAY['a', 'b'], ARRAY[ARRAY[1], ARRAY[2]]"),
+            ("SELECT 1 FROM t WHERE m <> 'sad'::VARCHAR AND 'ok'::VARCHAR = n AND k IN ('ok'::VARCHAR, 'sad')", "SELECT 1 FROM t WHERE m <> 'sad' AND 'ok' = n AND k IN ('ok', 'sad')"),
+            ("SELECT 1 FROM t WHERE m BETWEEN 'ok'::VARCHAR AND 'sad'::VARCHAR AND CASE m WHEN 'ok'::VARCHAR THEN 'a'::VARCHAR ELSE 'b' END = n AND m IS DISTINCT FROM 'sad'::VARCHAR",
+                "SELECT 1 FROM t WHERE m BETWEEN 'ok' AND 'sad' AND CASE m WHEN 'ok' THEN 'a'::VARCHAR ELSE 'b' END = n AND m IS DISTINCT FROM 'sad'"),
+            ("SELECT 1 FROM t WHERE m = ANY(make_array('ok'::VARCHAR, 'sad'::VARCHAR)) AND k = ANY(make_array(1, 2))", "SELECT 1 FROM t WHERE m IN ('ok', 'sad') AND k = ANY(ARRAY[1, 2])"),
+            ("SELECT CAST(a AS DOUBLE)", "SELECT CAST(a AS DOUBLE PRECISION)"),
+            ("SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t", "SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t"),
+        ] {
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            assert_eq!((in_postgres(&mut stmts[0]), crate::text::sql(&stmts[0]).as_str()), (sql != said, said));
+        }
+    }
 
     /// The one text `sql` answers, through the functions `register` makes.
     async fn one(sql: &str) -> String {

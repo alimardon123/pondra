@@ -714,7 +714,12 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
     }
     crate::dialect_stmts::hint_refused(sql)?; // (MySQL's `/*! … */`: binding prints the text back without it, 11-07 audit M2)
     let sql = &crate::languages::inline(sql)?; // (a parameter of Spark SQL's is in its text: bound once it is Pondra's)
-    let mut stmts = crate::parsed::read(sql)?; // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`, `t AT (VERSION => $v)`)
+    // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`, `t AT (VERSION => $v)`; and `doc ? $k`, which only
+    // Postgres's dialect reads as its operator)
+    let mut stmts = crate::parsed::read(sql).or_else(|e| match crate::grouping::text(sql) {
+        std::borrow::Cow::Owned(grouped) => crate::parsed::read(&grouped),
+        std::borrow::Cow::Borrowed(_) => Err(e),
+    })?;
     let values = params.iter().map(|(k, v)| Ok((k.clone(), literal(v).map_err(|e| unbound(&[format!("${k}")], Some(format!("{e:#}"))))?))).collect::<Result<HashMap<_, _>>>()?;
     let bound = |p: &str| numbered || p.trim_start_matches('$').starts_with(|c: char| c.is_alphabetic() || c == '_');
     named_as_written(&mut stmts, |e| {
@@ -1361,37 +1366,65 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
         let answer = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql))).await; // (on the heap: procedures call procedures deep)
         crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
         let (tag, warning) = answer?;
-        warning.iter().for_each(|w| heard(crate::answer::Notice::warning(w.clone())));
+        warning.into_iter().for_each(|w| heard(crate::rules::txn::warning(w)));
         let mut done = crate::answer::Whole::done(j!({"transaction": tag.to_lowercase()}));
         (done.status.kind, done.status.txn) = (Some(crate::answer::Kind::new(tag)), crate::txn::word_change(word));
         return Ok(done.answer());
     }
+    if crate::txn::sent_together() && by_itself(app, sql).await? {
+        crate::txn::apart(app).await?;
+    }
     let shows = who.scope.shows_code(); // (a failed transaction's words, as its caller is told them)
     guarded(app, by.as_ref(), shows, sql, Box::pin(one_or_locked(app, sql, who, job))).await // (on the heap: procedures call procedures deep)
+}
+
+/// Does `sql`, sent with other statements and no BEGIN, commit as it goes, or not run in a transaction at all, whatever it writes
+/// (`txn::apart`, ADR-087)? What runs code (a CALL, a DO, a script's block), a statement taken one part at a time (`steps`),
+/// CHECKPOINT, VACUUM, DISCARD ALL, INSTALL and LOAD, and an installed extension's. A write is asked as it is written
+/// (`write::together`), a prepared one as the statement it is.
+async fn by_itself(app: &App, sql: &str) -> Result<bool> {
+    let ran = crate::set::executed(sql);
+    let sql = ran.as_deref().unwrap_or(sql);
+    if crate::cursors::of(sql).is_some() {
+        return Ok(false); // (DECLARE reads as a script does)
+    }
+    let mut words = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).map(str::to_lowercase);
+    let alone = match words.next().as_deref() {
+        Some("vacuum") => true,
+        Some("discard") => words.next().as_deref() == Some("all"),
+        _ => false,
+    };
+    Ok(alone || runs_procedure(sql) || several(sql) || crate::write::checkpoint(sql) || crate::extension::is(sql) || crate::statements::claimed(&app.lake, sql).await?)
 }
 
 /// `f`, a statement `sql`, as a session's transaction takes one, audited as `sql` (`audit::statement`; the gate runs
 /// inside it, so a refusal there is audited and fails the transaction too: a write in a READ ONLY one (25006) leaves it
 /// failed, and the next statement gets 25P02). A failed transaction takes nothing but its end, READ COMMITTED reads the
 /// newest commit, and the transaction stays busy while `f` runs (`txn::next`); a write that outlives the transaction it
-/// began in is refused (25000, `txn::began`); an error fails the transaction it ran in (`txn::failed`, told as `shows`
-/// says). Every statement `one` runs, and a read `statement::run` runs in a transaction.
+/// began in, or that began in none and finds one begun since, is refused (25000, `txn::began`); an error fails the
+/// transaction it ran in (`txn::failed`, told as `shows` says). Every statement `one` runs, and a read `statement::run` runs
+/// in a transaction.
 pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, shows: bool, sql: &str, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    let out = crate::audit::statement(app, by, sql, async move {
+    let mut began = None;
+    let out = crate::audit::statement(app, by, sql, async {
         let busy = crate::txn::next(app, sql).await?; // (the guard keeps the transaction busy while this runs)
-        crate::txn::began(busy.id(), f).await
+        began = busy.id();
+        crate::txn::began(began.clone(), f).await
     })
     .await;
     if let Err(e) = &out {
-        crate::txn::failed(&crate::codes::told(e, shows)); // (in a transaction: it fails with the statement)
+        // (in a transaction: it fails with the statement; not another one, begun since, that refused it for being none of its own)
+        if crate::codes::of(e) != "25000" || crate::txn::id() == began {
+            crate::txn::failed(&crate::codes::told(e, shows));
+        }
     }
     out
 }
 
-/// One statement's outcome, a locking read in a transaction (`txn::locked_read`) first: its rows, locked.
+/// One statement's outcome, a locking read (`txn::locked_read`) first: its rows, locked.
 async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     match crate::txn::locked_read(app, sql, &who).await? {
-        Some(rows) => Ok(Answer::rows(crate::app::cut(rows, who.scope.max_rows())?.0)), // (SELECT … FOR UPDATE in a transaction: a door's answer, cut as a query's is)
+        Some(rows) => Ok(Answer::rows(crate::app::cut(rows, who.scope.max_rows())?.0)), // (SELECT … FOR UPDATE: a door's answer, cut as a query's is)
         None => one_of(app, sql, who, job, true).await,
     }
 }
@@ -1468,7 +1501,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
                 // as the Postgres door's chain gated it; and a prepared locking read locks, `one_or_locked`: DataFusion's plan
                 // ignores FOR UPDATE)
                 crate::txn::gate(&app.lake, &sql)?;
-                Box::pin(one_or_locked(app, &sql, who, job)).await
+                crate::pg_catalog::speaking_prepared(Box::pin(one_or_locked(app, &sql, who, job))).await
             }
         };
     }
@@ -1500,8 +1533,10 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_write(&who.asker(), &stmt)?;
         crate::history::parsed(&stmt); // (the history writer then doesn't parse the text again: `history::touched`)
-        let kind = stmt.kind(sql);
-        return Ok(Answer::done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?).kinded(kind, None));
+        let (kind, view) = (stmt.kind(sql), stmt.makes_view());
+        let out = crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?;
+        let (kind, rows) = crate::write::ended_as(app, kind, view, &out, &who.scope).await;
+        return Ok(Answer::done(out).kinded(kind, rows));
     }
     if let Some(answer) = Box::pin(crate::statements::installed(app, sql, &who, job.clone())).await? {
         return Ok(answer); // (a statement a lake's installed extension adds, none of the core's: step 15-5)
@@ -1633,7 +1668,11 @@ async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Opt
     let Some(local) = crate::ddl::local(lake, &crate::text::object(name)) else { return Ok(None) }; // (another lake's: its own path)
     let readers = match function {
         true => crate::ddl::callers(lake, &local).await?,
-        false => crate::ddl::refusing_readers(lake, &local).await?,
+        false => {
+            let mut readers = crate::ddl::refusing_readers(lake, &local).await?;
+            readers.extend(crate::txn::links_to(&local).iter().map(|(child, link)| crate::ddl::link_label(link, child))); // (its transaction's own, which the catalog hasn't)
+            readers
+        }
     };
     let mut out = vec![];
     views_reading(lake, &local, readers, if function { "calls" } else { "reads" }, 0, &mut out).await?;
@@ -1875,22 +1914,26 @@ async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, jo
     let shows = who.scope.shows_code();
     let inner = Who { depth: who.depth + 1, ..who };
     let mut heard = vec![];
-    let out = match (r.python(), name == "do") {
-        (true, true) => Box::pin(python(app, &name, &r, row, inner, job, &mut heard)).await, // (a session's DO: the session's variables)
-        (true, false) => Box::pin(crate::vars::own(HashMap::new(), python(app, &name, &r, row, inner, job, &mut heard))).await,
-        (false, _) => {
-            let mut values = values_of(&row)?;
-            for (i, p) in r.params.iter().enumerate() {
-                values.insert((i + 1).to_string(), values[&p.name].clone()); // ($1: the first)
-            }
-            let (given, views) = (HashMap::new(), HashMap::new());
-            let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job, false)); // (a procedure's variables are its own)
-            match name == "do" || shows {
-                true => Box::pin(go).await,
-                false => Box::pin(crate::script::unshown(go)).await, // (its errors don't quote its code to this caller: S27)
+    // (its body is one: what it SET LOCAL holds to its end, or to the end of what it was sent with, `txn::Block`)
+    let out = crate::txn::in_block(app, async {
+        match (r.python(), name == "do") {
+            (true, true) => Box::pin(python(app, &name, &r, row, inner, job, &mut heard)).await, // (a session's DO: the session's variables)
+            (true, false) => Box::pin(crate::vars::own(HashMap::new(), python(app, &name, &r, row, inner, job, &mut heard))).await,
+            (false, _) => {
+                let mut values = values_of(&row)?;
+                for (i, p) in r.params.iter().enumerate() {
+                    values.insert((i + 1).to_string(), values[&p.name].clone()); // ($1: the first)
+                }
+                let (given, views) = (HashMap::new(), HashMap::new());
+                let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job, false)); // (a procedure's variables are its own)
+                match name == "do" || shows {
+                    true => Box::pin(go).await,
+                    false => Box::pin(crate::script::unshown(go)).await, // (its errors don't quote its code to this caller: S27)
+                }
             }
         }
-    };
+    })
+    .await;
     let _ = log.end(app, &out, heard); // (written a moment later: a call doesn't wait for its log)
     out
 }
@@ -2222,6 +2265,17 @@ mod tests {
         for p in own {
             assert!(KEPT.contains(&p.names), "{:?}: keep its names in routines' KEPT", p.names);
         }
+    }
+
+    /// A parameter of `?`, `?|` and `?&`, which only Postgres's dialect reads as operators, is bound as any other is.
+    #[test]
+    fn a_parameter_beside_a_json_key_operator_is_bound() {
+        let given = |v: Value| HashMap::from([("1".to_string(), v)]);
+        for op in ["?", "?|", "?&"] {
+            let bound = bind(&format!("SELECT doc {op} $1 FROM t"), &given(j!("a"))).unwrap_or_else(|e| panic!("{op}: {e}"));
+            assert!(bound.contains("'a'") && !bound.contains('$'), "{op}: {bound}");
+        }
+        assert!(bind("SELECT doc ? ? $1", &given(j!("a"))).is_err(), "what no dialect reads is refused as before");
     }
 
     /// A parameter bound typed is the constant its literal plans to (`typed`), the value the same parameter bound into the

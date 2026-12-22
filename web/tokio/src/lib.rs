@@ -478,7 +478,7 @@ pub mod task {
     use std::sync::Arc;
     use std::task::{Context, Poll};
 
-    pub use tokio::task::LocalKey;
+    pub use tokio::task::{coop, LocalKey};
 
     /// Starts `future` on the page's thread and gives its handle. The task ends when the future does, or when it is
     /// aborted. Dropping the handle leaves the task running.

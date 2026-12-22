@@ -165,7 +165,13 @@ pub async fn functions(lake: &Lake, ctx: &datafusion::prelude::SessionContext, c
     for (name, r) in &named(installed, calls) {
         let part = part(lake, name, r).await?;
         // (its calls read the settings the session has now, as it plans the query: every call of the query reads the same)
-        let set = crate::set::of_extension(name);
+        // (each checked as SET checked it: `set_config` can't, having no lake to ask, `set::config`)
+        let mut set = vec![];
+        for (n, v) in crate::set::of_extension(name) {
+            if let Some(s) = r.settings.iter().find(|s| s.name == n) {
+                set.push((n, s.taken(name, &v)?));
+            }
+        }
         let part = match set.is_empty() {
             true => part,
             false => Arc::new(part.set(&set)),

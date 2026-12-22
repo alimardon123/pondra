@@ -518,9 +518,10 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
         r.settle().await.map_err(|e| e.context(format!("line {}", line(sql, r.at))))?; // (what it started with ASYNC ends before it does)
         Ok(r.last.answer())
     };
-    match crate::vars::scoped() || one && steps[0].1.plain().is_some() {
-        true => go.await, // (a lone DECLARE with no session is refused: nothing would read it)
-        false => crate::vars::local(go).await, // (no session: the script's variables are its own)
+    match (one && steps[0].1.plain().is_some(), crate::vars::scoped()) {
+        (true, _) => go.await, // (a lone DECLARE with no session is refused: nothing would read it)
+        (false, true) => crate::txn::in_block(app, go).await, // (several: what they SET LOCAL holds to the last, and an error undoes what they SET)
+        (false, false) => crate::vars::local(crate::txn::in_block(app, go)).await, // (no session: the script's variables are its own)
     }
 }
 

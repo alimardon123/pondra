@@ -373,7 +373,9 @@ pub struct Entry {
 /// a file with no rows loads nothing. Such a file is listed in the answer with 0 rows, and nothing is recorded for it:
 /// each later run lists it again with 0 rows, FORCE changes nothing, and `pondra.loads` doesn't show it. A CSV's text
 /// and integer columns are read as the table's types (`read_as`), as Postgres's COPY reads each value: `007` stays
-/// `007`, and `2.5` into an integer is refused, where the file's own inferred type would round it. A value that won't
+/// `007`, and `2.5` into an integer is refused, where the file's own inferred type would round it. Its times are read a
+/// value at a time where the file's own type would move one: a time that names no zone is the session's in a TIMESTAMPTZ,
+/// and one that names its zone is the time it writes in a TIMESTAMP. A value that won't
 /// go into its column is refused with Postgres's words and SQLSTATE (`casts::into`, `casts::parse_refusal`).
 ///
 /// Invariant 337: a file is loaded into a table once a version (`copy::copy_into`, `adopt::file`):
@@ -422,7 +424,7 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         // when all_varchar reads every column as text already).
         let query = match &p.reader {
             Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => {
-                let types = typed_columns(&given, &names, &table_types);
+                let types = typed_columns(&given, &names, &table_types, crate::set::clock().is_some());
                 if types.is_empty() {
                     p.query
                 } else {
@@ -528,12 +530,18 @@ fn reader_query(format: &str, file: &str, reader: &BTreeMap<String, String>, typ
 }
 
 /// The type a CSV column is read as, when its table column is text or an integer: the table's type as SQL spells it, so
-/// each value is read as Postgres's COPY reads it (`007` stays `007`; `2.5` into an integer is refused). None when the
-/// file's own inferred type is that one already, or the table's column is another type, which is read and cast as before.
-fn read_as(table_type: &str, inferred: &DataType) -> Option<String> {
-    let (want, spelled) = match crate::answer::dtype(table_type).ok()? {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => (DataType::Utf8, "VARCHAR".to_string()), // (Arrow's CSV reader can't parse LargeUtf8)
-        t if t.is_integer() => (t, crate::answer::cast_named(table_type)), // (read_csv's types, read as DataFusion's SQL reads a type)
+/// each value is read as Postgres's COPY reads it (`007` stays `007`; `2.5` into an integer is refused). A file's times are
+/// read as text, each on its own as the write reads it (`zones::given_in`), into a TIMESTAMPTZ in a session that isn't in UTC
+/// (`elsewhere`: past the records its type came from, a file's times may name a zone or none), and into a TIMESTAMP or a DATE
+/// where they name their zone, which these drop. None when the file's own inferred type is that one already, or the table's
+/// column is another type, which is read and cast as before.
+fn read_as(table_type: &str, inferred: &DataType, elsewhere: bool) -> Option<String> {
+    let text = || (DataType::Utf8, "VARCHAR".to_string()); // (Arrow's CSV reader can't parse LargeUtf8)
+    let (want, spelled) = match (crate::answer::dtype(table_type).ok()?, inferred) {
+        (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, _) => text(),
+        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(..)) if elsewhere => text(),
+        (DataType::Timestamp(_, None) | DataType::Date32, DataType::Timestamp(_, Some(_))) => text(),
+        (t, _) if t.is_integer() => (t, crate::answer::cast_named(table_type)), // (read_csv's types, read as DataFusion's SQL reads a type)
         _ => return None,
     };
     (*inferred != want).then_some(spelled)
@@ -541,8 +549,8 @@ fn read_as(table_type: &str, inferred: &DataType) -> Option<String> {
 
 /// The columns a CSV file is read again with (`reader_query`'s `types`), by the file's own names: each whose table column
 /// `read_as` says to read as another type.
-fn typed_columns(given: &[(String, DataType)], names: &[String], table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    given.iter().zip(names).filter_map(|((file, inferred), table)| Some((file.clone(), read_as(table_types.get(table)?, inferred)?))).collect()
+fn typed_columns(given: &[(String, DataType)], names: &[String], table_types: &BTreeMap<String, String>, elsewhere: bool) -> Vec<(String, String)> {
+    given.iter().zip(names).filter_map(|((file, inferred), table)| Some((file.clone(), read_as(table_types.get(table)?, inferred, elsewhere)?))).collect()
 }
 
 /// A CSV value the reader refused (`22P02`, `22003`) with the file and the line its cell starts on (`casts::parse_refusal_in`).
@@ -998,13 +1006,25 @@ mod tests {
     /// differs: VARCHAR for text, the integer's SQL type for an integer. Other table types are read as before.
     #[test]
     fn a_csv_column_is_read_as_its_text_or_integer_table_type() {
-        assert_eq!(read_as("Utf8", &DataType::Int64), Some("VARCHAR".to_string()));
-        assert_eq!(read_as("Utf8", &DataType::Utf8), None);
-        assert_eq!(read_as("Int32", &DataType::Int64), Some("INT".to_string()));
-        assert_eq!(read_as("Int64", &DataType::Int64), None, "the same type: the same query");
-        assert_eq!(read_as("UInt8", &DataType::Float64), Some("TINYINT UNSIGNED".to_string()));
-        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Float64), None);
-        assert_eq!(read_as("Date32", &DataType::Utf8), None);
+        assert_eq!(read_as("Utf8", &DataType::Int64, false), Some("VARCHAR".to_string()));
+        assert_eq!(read_as("Utf8", &DataType::Utf8, false), None);
+        assert_eq!(read_as("Int32", &DataType::Int64, false), Some("INT".to_string()));
+        assert_eq!(read_as("Int64", &DataType::Int64, false), None, "the same type: the same query");
+        assert_eq!(read_as("UInt8", &DataType::Float64, false), Some("TINYINT UNSIGNED".to_string()));
+        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Float64, false), None);
+        assert_eq!(read_as("Date32", &DataType::Utf8, false), None);
+        // (times: each its own text, where the file's type would move one)
+        let times = |zone: Option<&str>| DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Second, zone.map(Into::into));
+        let (zoned, plain) = (crate::answer::type_name(&times(Some("+00:00"))), crate::answer::type_name(&times(None)));
+        for (table, inferred, elsewhere, read) in [
+            (&zoned, times(None), true, true),
+            (&zoned, times(Some("+00:00")), true, true),
+            (&zoned, times(None), false, false),
+            (&plain, times(Some("+00:00")), false, true),
+            (&plain, times(None), true, false),
+        ] {
+            assert_eq!(read_as(table, &inferred, elsewhere), read.then(|| "VARCHAR".to_string()), "{table} from {inferred}, elsewhere {elsewhere}");
+        }
     }
 
     /// The reader's options as they were, and `read_csv`'s `types` as a struct after them when there are some.

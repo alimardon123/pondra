@@ -16,7 +16,7 @@ pub mod whole;
 
 #[cfg(feature = "lake")]
 use crate::store::TableMeta;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -258,7 +258,8 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
     for c in t.columns.iter().filter(|c| c.not_null) {
         let Some(col) = rows.column_by_name(if sql_names { &c.name } else { &c.stored }).filter(|col| col.null_count() > 0) else { continue };
         if (0..col.len()).any(|i| col.is_null(i) && !marker(i)) {
-            bail!("{name}.{} is NOT NULL, and a row gives it no value", c.name);
+            let e = crate::codes::coded("23502", format!("{name}.{} is NOT NULL, and a row gives it no value", c.name));
+            return Err(crate::codes::About::column(name, &c.name).on(e));
         }
     }
     if !t.checks.is_empty() {
@@ -291,11 +292,17 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
                 },
             };
             if (0..bad.len()).any(|i| bad.value(i) && !marker(i)) {
-                return Err(anyhow::Error::new(crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{check}\": CHECK ({condition})"), "23514")));
+                return Err(refused(name, check, &format!("CHECK ({condition})")));
             }
         }
     }
     Ok(())
+}
+
+/// The 23514 a row of the table `name` that breaks `check` gives, in Postgres's words, and why.
+fn refused(name: &str, check: &str, why: &str) -> anyhow::Error {
+    let e = crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{check}\": {why}"), "23514");
+    crate::codes::About::constraint(name, check).on(e.into())
 }
 
 tokio::task_local! {
@@ -543,7 +550,7 @@ fn row_rules(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, bas
             continue;
         }
         if e.on == OnViolation::Fail && !filling {
-            return Err(anyhow::Error::new(crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{}\": {}", e.name, reason(e)), "23514")));
+            return Err(refused(name, &e.name, &reason(e)));
         }
         if e.on != OnViolation::Keep {
             for i in bad.values().set_indices() {
@@ -753,7 +760,7 @@ mod tests {
     impl Host for Parents {
         fn base(&self) -> &SessionContext { &self.base }
 
-        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { bail!("no DEFAULTs in this test") }
+        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { anyhow::bail!("no DEFAULTs in this test") }
 
         async fn held(&self, _parent: &str, _keys: &[String], values: RecordBatch) -> Result<BooleanArray> {
             let asked: Vec<Option<i64>> = values.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64").iter().collect();
@@ -917,7 +924,7 @@ mod tests {
     impl Host for Pairs {
         fn base(&self) -> &SessionContext { &self.base }
 
-        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { bail!("no DEFAULTs in this test") }
+        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { anyhow::bail!("no DEFAULTs in this test") }
 
         async fn held(&self, _parent: &str, _keys: &[String], values: RecordBatch) -> Result<BooleanArray> {
             let x = values.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64");

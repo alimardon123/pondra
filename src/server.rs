@@ -326,7 +326,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     // admin token, the program that started this one) and only to `/cluster/*`; any other caller is itself, so a token
     // never acts or is recorded as a user. It only narrows: the user's rights within the caller's role. The audit names
     // the node it came through: door `node`, from the node's address)
-    let by_node = who.operator && who.role == crate::auth::Role::Admin && req.uri().path().starts_with("/cluster/");
+    let by_node = who.a_node() && req.uri().path().starts_with("/cluster/");
     let who = match req.headers().get(crate::auth::AS_USER).and_then(|v| v.to_str().ok()) {
         Some(user) if by_node => match crate::signin::principal(&app.lake, user).await {
             Ok(p) if p.role > who.role => crate::auth::Principal { role: who.role, ..p.at("node", from) },
@@ -859,6 +859,9 @@ pub fn error_response(status: Option<StatusCode>, e: &anyhow::Error) -> Response
     if let Some(position) = crate::codes::at(e) {
         r.headers_mut().insert("x-pondra-position", position.into()); // (where in the statement it stood, E1)
     }
+    if let Some(about) = crate::codes::about(e).and_then(|a| axum::http::HeaderValue::from_bytes(&serde_json::to_vec(a).ok()?).ok()) {
+        r.headers_mut().insert(crate::codes::ABOUT, about); // (for the node that asked: its Postgres port says it in fields)
+    }
     if full != told {
         r.extensions_mut().insert(Told(full));
     }
@@ -893,6 +896,20 @@ mod tests {
         assert_eq!(r.headers()["x-pondra-sqlstate"], "42601");
         assert_eq!(r.headers()["x-pondra-position"], "15");
         assert!(super::error_response(None, &anyhow::anyhow!("no table t")).headers().get("x-pondra-position").is_none());
+    }
+
+    /// A refusal tells the node that asked what it is about, beside its SQLSTATE (`codes::ABOUT`): read back as the same error
+    /// (`write::post_as`), any letter in its names. One about nothing says nothing.
+    #[test]
+    fn a_refusal_crosses_nodes_with_what_it_is_about() {
+        use crate::codes::{about, about_said, coded, About, ABOUT};
+        let of = About::constraint("s.Bestellungen \u{fc}", "one\"u");
+        let r = super::error_response(None, &of.clone().on(coded("23505", "duplicate key value")));
+        assert_eq!(r.headers()["x-pondra-sqlstate"], "23505");
+        let back = about_said(coded("23505", "the leader: duplicate key value"), r.headers().get(ABOUT).map(|v| v.as_bytes()));
+        assert_eq!((crate::codes::of(&back), about(&back)), ("23505", Some(&of)));
+        let r = super::error_response(None, &coded("42P01", "no table t"));
+        assert!(r.headers().get(ABOUT).is_none() && about(&about_said(coded("42P01", "no table t"), None)).is_none());
     }
 
     /// An error's quoted lines (a procedure's traceback) are told only to a caller shown code, and cut for any other: the

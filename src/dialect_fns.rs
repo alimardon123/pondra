@@ -841,7 +841,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     for how in [duck::How::Text, duck::How::Regex, duck::How::Postgres] {
         ctx.register_udf(duck::split(how));
     }
-    ctx.register_udf(duck::age());
+    ctx.register_udf(duck::age(crate::zones::elsewhere(ctx.copied_config().options())));
     ctx.register_udaf(duck::product());
     ctx.register_udaf(duck::histogram());
     ctx.register_udaf(duck::moments4(duck::Which::Skewness));
@@ -930,7 +930,7 @@ mod duck {
 
     pub(super) fn struct_insert() -> ScalarUDF { ScalarUDF::new_from_impl(StructInsert(Signature::variadic_any(Volatility::Immutable))) }
 
-    pub(super) fn age() -> ScalarUDF { ScalarUDF::new_from_impl(Age(Signature::any(2, Volatility::Immutable))) }
+    pub(super) fn age(zone: Option<String>) -> ScalarUDF { ScalarUDF::new_from_impl(Age { zone, signature: Signature::any(2, Volatility::Immutable) }) }
 
     pub(super) fn product() -> AggregateUDF { AggregateUDF::from(Product(Signature::numeric(1, Volatility::Immutable))) }
 
@@ -1081,24 +1081,29 @@ mod duck {
     }
 
     /// Postgres's `age(a, b)`, DuckDB's too: `a - b` in years, months and days and a time, as the two moments' calendar
-    /// fields differ (`age(ts)` is from today's midnight, `dialect_fns::call`).
+    /// fields differ (`age(ts)` is from today's midnight, `dialect_fns::call`): a zoned one's in the session's zone (`zone`,
+    /// where it isn't UTC).
     #[derive(Debug, PartialEq, Eq, Hash)]
-    struct Age(Signature);
+    struct Age {
+        zone: Option<String>,
+        signature: Signature,
+    }
 
     impl ScalarUDFImpl for Age {
         fn name(&self) -> &str { "age" }
-        fn signature(&self) -> &Signature { &self.0 }
+        fn signature(&self) -> &Signature { &self.signature }
         fn return_type(&self, args: &[DataType]) -> Result<DataType> {
             match args {
                 [a, b] if [a, b].iter().all(|t| moment(t) || t.is_null()) => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
                 _ => plan_err!("age takes two moments, TIMESTAMPs or DATEs: age(a, b) is a - b in years, months, days and a time"),
             }
         }
+        fn with_updated_config(&self, config: &datafusion::common::config::ConfigOptions) -> Option<ScalarUDF> { Some(age(crate::zones::elsewhere(config))) }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
             columnar::answered(args, |args| {
                 let [a, b] = &args.args[..] else { return exec_err!("age takes two moments") };
-                let us = DataType::Timestamp(TimeUnit::Microsecond, None);
-                let (a, b) = (a.cast_to(&us, None)?.into_array(args.number_rows)?, b.cast_to(&us, None)?.into_array(args.number_rows)?);
+                let clock = |x: &ColumnarValue| crate::zones::clock(&x.to_array(args.number_rows)?, self.zone.as_deref());
+                let (a, b) = (clock(a)?, clock(b)?);
                 let (a, b) = (a.as_primitive::<TimestampMicrosecondType>(), b.as_primitive::<TimestampMicrosecondType>());
                 let out: IntervalMonthDayNanoArray = a.iter().zip(b.iter()).map(|(a, b)| between(a?, b?)).collect();
                 Ok(Arc::new(out))

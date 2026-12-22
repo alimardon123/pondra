@@ -48,6 +48,12 @@ pub struct Index {
 impl Index {
     /// The stored columns it names: its keys' expressions', its predicate's and its include.
     pub(crate) fn columns(&self) -> Vec<String> { self.keys.iter().flat_map(|k| columns(&k.expr)).chain(self.predicate.iter().flat_map(|p| columns(p))).chain(self.include.iter().cloned()).collect() }
+
+    /// Does it name a column its reader may not read (`hidden`, asked of each by its name in SQL: `meta` is its table's)? Its
+    /// statement says every column it names, a key's, INCLUDE's and its WHERE's, so no listing shows such a one (invariant 382).
+    pub(crate) fn names_hidden(&self, meta: Option<&TableMeta>, hidden: impl Fn(&str) -> bool) -> bool {
+        self.columns().iter().any(|c| hidden(meta.map_or(c.as_str(), |m| m.name_of(c))))
+    }
 }
 
 /// One of an index's keys: an expression, then its operator class and order as written.
@@ -184,7 +190,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         }
         Change::Rename { name, to, if_exists } => {
             let Some((name, index)) = find(lake, &name).await? else {
-                ensure!(if_exists, "index \"{name}\" does not exist");
+                if !if_exists {
+                    return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
+                }
                 return Ok(j!({"index": name, "exists": false}));
             };
             let to = match to.split('.').collect::<Vec<_>>()[..] {
@@ -198,7 +206,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             Ok(j!({"index": name, "renamed": to}))
         }
         Change::Drop { names, if_exists } => {
-            let mut gone = vec![];
+            let (mut gone, mut missing) = (vec![], vec![]);
             for n in names {
                 match find(lake, &n).await? {
                     Some((n, _)) => gone.push(n),
@@ -207,13 +215,18 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                         let (schema, short) = crate::text::split(&n);
                         match crate::constraints::index_of(lake, schema, short).await? {
                             Some(t) => drop(crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name: short.into(), if_exists: false }).await?),
-                            None => ensure!(if_exists, "index \"{n}\" does not exist"),
+                            None if if_exists => missing.push(n.clone()),
+                            None => return Err(crate::codes::coded("42704", format!("index \"{n}\" does not exist"))),
                         }
                     }
                 }
             }
             lake.cat.commit(vec![], &gone.iter().map(|n| key(n)).collect::<Vec<_>>()).await?;
-            Ok(j!({"index": gone.first(), "dropped": gone}))
+            let mut out = j!({"index": gone.first(), "dropped": gone});
+            if !missing.is_empty() {
+                out["notice"] = crate::ddl::skipping("index", &missing).into();
+            }
+            Ok(out)
         }
     }
 }
@@ -349,11 +362,18 @@ fn plain(text: &str) -> Option<String> {
     }
 }
 
+/// Text over an index's stored names in SQL's (`meta`: its table's).
+fn in_sql(text: &str, meta: Option<&TableMeta>) -> String {
+    rewrite(text, false, &|c| Ok(crate::objects::ident(meta.map_or(c, |m| m.name_of(c))))).unwrap_or_else(|_| text.to_string())
+}
+
+/// Each of its keys in SQL's names, without the operator class and order said after it.
+pub fn keys_sql(i: &Index, meta: Option<&TableMeta>) -> Vec<String> { i.keys.iter().map(|k| shown(&in_sql(&k.expr, meta))).collect() }
+
 /// The statement that makes it, in SQL's names (`index` and `table` as they are to be written).
 pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>) -> String {
     let sql = |c: &str| crate::objects::ident(meta.map_or(c, |m| m.name_of(c)));
-    let back = |t: &str| rewrite(t, false, &|c| Ok(sql(c))).unwrap_or_else(|_| t.to_string());
-    let keys: Vec<String> = i.keys.iter().map(|k| format!("{}{}", shown(&back(&k.expr)), k.rest)).collect();
+    let keys: Vec<String> = keys_sql(i, meta).iter().zip(&i.keys).map(|(key, k)| format!("{key}{}", k.rest)).collect();
     let mut out = format!("CREATE INDEX {index} ON {table}");
     if let Some(u) = &i.using {
         out += &format!(" USING {u}");
@@ -366,7 +386,7 @@ pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>)
         out += &format!(" WITH ({})", i.with.join(", "));
     }
     if let Some(p) = &i.predicate {
-        out += &format!(" WHERE ({})", back(p));
+        out += &format!(" WHERE ({})", in_sql(p, meta));
     }
     out
 }

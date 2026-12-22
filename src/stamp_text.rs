@@ -168,6 +168,14 @@ pub fn zoned(text: &str) -> Result<Cow<'_, str>, String> {
     out.map(Cow::Owned).map_err(|f| words(f, kind, text))
 }
 
+/// A timestamptz's text that names no zone, at UTC: the instant `at` says its clock reads, `2024-01-05 15:30:15Z`. None for
+/// one that names its own, that is no timestamp, or whose clock `at` gives no instant.
+pub fn at(text: &str, at: &dyn Fn(i64) -> Option<i64>) -> Option<String> {
+    let p = read(text.as_bytes()).ok().filter(|p| p.zone.is_none())?;
+    let us = checked(at(wall(&p).and_then(checked).ok()?)?).ok()?;
+    Some(format!("{}Z", stamp(us, p.nanos)))
+}
+
 /// The microseconds of the day in a text of a date and a time (`time_text`): `2024-1-5 04:05` is 04:05:00. A time of 24:00:00 is
 /// none a TIME here holds.
 pub fn clock_of(text: &str) -> Result<i64, String> {

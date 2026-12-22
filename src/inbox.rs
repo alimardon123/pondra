@@ -25,6 +25,7 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
     let (kind, body) = r.inbox()?;
     let id = uuid::Uuid::new_v4();
     let (req, out) = (Path::from(format!("inbox/{id}.{kind}")), Path::from(format!("inbox/{id}.out")));
+    let way = crate::landing::under_way()?; // (there, any leader may take it: whoever stops its statement waits for the answer)
     store.put(&req, body.into()).await?;
     let mut ear = crate::terms::Ear::ring(store, holder, &id.to_string(), node.map(|n| &*n.node.claims)).await;
     let woke = wake.map(|(dir, node)| {
@@ -46,6 +47,7 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
             Ok(r) => {
                 let answer: Value = serde_json::from_slice(&r.bytes().await?)?;
                 let _ = store.delete(&out).await;
+                way.landed();
                 if let Some(w) = woke {
                     // (it answers, then checkpoints and lets go: the caller's next step may need the
                     // lake free, as DROP DATABASE of a branch just unpinned does)
@@ -113,16 +115,20 @@ pub fn serve(lake: Arc<Lake>, seq: Arc<Sequencer>, lock: Arc<crate::lake_lock::L
 /// The answer a leader leaves for a refused request: its words, and its SQLSTATE (`codes::of`), so the writer refuses its
 /// statement with the leader's code, as a refusal over HTTP keeps it (`write::post_as`): a CHECK's 23514, a conflict's 40001
 /// (which a client retries), not XX000.
-fn refused(e: &anyhow::Error) -> Value { json!({"error": format!("{e:#}"), "code": crate::codes::of(e)}) }
+fn refused(e: &anyhow::Error) -> Value { json!({"error": format!("{e:#}"), "code": crate::codes::of(e), "about": crate::codes::about(e)}) }
 
 /// What the writer makes of a leader's answer (`send`): its value, or its refusal under the leader's code (`codes::received`;
 /// a leader older than this one leaves none, and XX000 says nothing).
 fn read(answer: &Value) -> Result<Value> {
     let Some(e) = answer.get("error") else { return Ok(answer["ok"].clone()) };
     let words = format!("the leader: {}", e.as_str().unwrap_or_default());
-    Err(match answer["code"].as_str().and_then(crate::codes::received) {
+    let e = match answer["code"].as_str().and_then(crate::codes::received) {
         Some(code) => crate::codes::coded(code, words),
         None => anyhow::anyhow!(words),
+    };
+    Err(match serde_json::from_value::<crate::codes::About>(answer["about"].clone()) {
+        Ok(about) => about.on(e),
+        Err(_) => e, // (null: it said none)
     })
 }
 
@@ -149,7 +155,7 @@ pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLo
         let answer = match async {
             let req = Request::from_inbox(kind, body)?;
             if !first_runs {
-                if let Request::Ddl(d, _) = &req {
+                if let Request::Ddl(d, ..) = &req {
                     crate::backup::sent(d)?;
                 }
             }
@@ -193,7 +199,7 @@ mod tests {
         let life = Arc::new(Fails(Default::default()));
         let (store, node) = (crate::memory_lake::store(&url), crate::node_state::NodeState::new(life.clone()));
         for (job, code) in [(crate::log::auto_job(), "40003"), ("nightly-7".to_string(), "08006")] {
-            let r = Request::Ddl(crate::ddl::Ddl::DropSchema { name: "s".into(), if_exists: false, cascade: false }, Some(job));
+            let r = Request::Ddl(crate::ddl::Ddl::DropSchema { name: "s".into(), if_exists: false, cascade: false }, Some(job), None);
             life.0.store(0, std::sync::atomic::Ordering::SeqCst);
             let sent = crate::write::send(&url, r, &node);
             let e = tokio::time::timeout(Duration::from_secs(20), sent).await.expect("the write ends").unwrap_err();
@@ -211,6 +217,9 @@ mod tests {
         let back = read(&refused(&check)).unwrap_err();
         assert_eq!(crate::codes::of(&back), "23514");
         assert!(format!("{back:#}").starts_with("the leader: new row for relation"), "{back:#}");
+        let about = crate::codes::About::constraint("t", "c");
+        let back = read(&refused(&about.clone().on(back))).unwrap_err();
+        assert_eq!((crate::codes::of(&back), crate::codes::about(&back)), ("23514", Some(&about)), "and what it is about");
         let conflict = crate::codes::coded("40001", "could not serialize access due to concurrent update");
         assert_eq!(crate::codes::of(&read(&refused(&conflict)).unwrap_err()), "40001");
         // (a leader older than this one leaves no code: the words are read as before)

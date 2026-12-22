@@ -146,6 +146,16 @@ impl Host for Asking {
 /// The words an aggregate a rollup answers is called by (`rollups.rs`): a statement with none of them is asked nothing more.
 const ROLLED_UP: [&str; 10] = ["sum", "count", "avg", "min", "max", "approx_distinct", "hll_accumulate", "approx_percentile_cont", "approx_median", "approx_percentile_accumulate"];
 
+/// The words that make or read a TIMESTAMPTZ where no column of a table is one (`date_trunc('day', ts AT TIME ZONE 'UTC')`).
+const CLOCKED: [&str; 14] = ["timestamptz", "zone", "timezone", "now", "current_timestamp", "current_date", "to_timestamp", "to_timestamp_seconds", "to_timestamp_millis", "to_timestamp_micros", "to_timestamp_nanos", "from_unixtime", "make_timestamptz", "make_timestamp"];
+
+/// Whether a session in a time zone of its own reads another clock in `t` than a view of it, whose rows are worked out in
+/// the node's zone (`views::derive_hook`): it holds a TIMESTAMPTZ, whose day, hour or text is the session's. (Asked of such
+/// a session alone.)
+fn clocked(t: &TableMeta) -> bool {
+    crate::set::zone().is_some() && t.list().columns.iter().any(|c| !c.dropped && c.dtype.contains("Timestamp(") && c.dtype.contains('"'))
+}
+
 /// Whether a statement may read rollups at all: not with `SET rollups = off`; not stored SQL (a stored view's query: its
 /// expansion must read the same for every reader, and rollups depend on the reader's scope and session); not a statement
 /// with rows bound by name (`query::SENT`: a request's own tables, a writable CTE's rows), which shadow the lake's
@@ -166,9 +176,10 @@ fn may_roll_up(stored: bool) -> bool {
 /// no MATCH_RECOGNIZE, no measures, no EXPECT that drops or fails rows, and no history, versions or time to live; one the
 /// asker reads whole too. A statement that calls no aggregate a rollup answers pays one look at its text. A statement
 /// `may_roll_up` refuses (stored SQL, rows bound by name, REPEATABLE READ, another dialect, `SET rollups = off`) reads its
-/// tables, and pays no look more. A lake with no inline view pays one look more.
+/// tables, and pays no look more; so does one in a session in a time zone of its own that reads a clock (`clocked`, `CLOCKED`).
+/// A lake with no inline view pays one look more.
 async fn rollups(lake: &Lake, scope: &Scope, stored: bool, sql: &str) -> Result<Arc<HashMap<String, crate::front::Rolled>>> {
-    if !crate::text::has_word_ci(sql, &ROLLED_UP) || !may_roll_up(stored) {
+    if !crate::text::has_word_ci(sql, &ROLLED_UP) || !may_roll_up(stored) || (crate::set::zone().is_some() && crate::text::has_word_ci(sql, &CLOCKED)) {
         return Ok(Arc::default());
     }
     let inline = crate::views::inline(lake).await?;
@@ -231,7 +242,8 @@ async fn look(lake: &Lake, scope: &Scope, temporary: &[(String, String)], seen: 
 /// Whether a rollup may follow `table` (the source of a view, or a table one joins): the asker reads it whole, no open
 /// transaction of the session wrote it, no temporary table or view of its name shadows it (as `relation` reads it), and
 /// only Pondra's own commits change it: its meta, unless another engine or a folder of files changes it (`registered`,
-/// `outside`, `ext`), it publishes it, or its rows leave it by their age (`ttl`, with no commit). (A joined table is never
+/// `outside`, `ext`), it publishes it, or its rows leave it by their age (`ttl`, with no commit); nor does it hold a time
+/// the session reads otherwise than the view (`clocked`). (A joined table is never
 /// a view's: `views::followable_tables` keeps none in `looks_up`.)
 async fn followed(lake: &Lake, scope: &Scope, temporary: &[(String, String)], table: &str) -> Result<Option<Arc<TableMeta>>> {
     if crate::txn::touched(table) || !scope.reads_all(table) {
@@ -241,7 +253,7 @@ async fn followed(lake: &Lake, scope: &Scope, temporary: &[(String, String)], ta
         return Ok(None);
     }
     let Some(t) = lake.cat.meta(&crate::store::table_key(table)).await? else { return Ok(None) };
-    if t.registered || t.outside.is_some() || t.ext.is_some() || !t.publish.is_empty() || t.ttl.is_some() {
+    if t.registered || t.outside.is_some() || t.ext.is_some() || !t.publish.is_empty() || t.ttl.is_some() || clocked(&t) {
         return Ok(None);
     }
     Ok(Some(t))
@@ -300,7 +312,7 @@ fn rows_of(m: &TableMeta) -> u64 { m.files.iter().map(|f| f.rows).sum::<u64>() +
 async fn ask_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<datafusion::prelude::DataFrame> {
     let sql = crate::routines::expand(lake, sql, scope).await?;
     let sql = crate::sys::planned(&sql)?.into_owned();
-    let ctx = crate::query::session_for(lake, &sql, "", None, scope).await?;
+    let ctx = crate::pg_catalog::session_for_ask(lake, &sql, scope).await?;
     crate::engine::sql(&ctx, &sql).await
 }
 
@@ -350,6 +362,7 @@ async fn own_body(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
     }
     let sql = &*sql;
     if let Some(q) = crate::routines::show(sql) {
+        crate::set::may_show(lake, sql, scope).await?;
         return Ok(Own::Answer(q));
     }
     if let Some(q) = crate::explain_view::answer(lake, sql, scope).await? {
@@ -492,7 +505,7 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
     if let Some(cols) = crate::temp::columns_of(name) {
         // (a session's temporary table shadows a lake table of its name, and the catalog's, as Postgres searches pg_temp
         // first: so its own columns and types come first)
-        return Some(Relation::Columns(cols.into_iter().map(|(c, t)| (c, t.as_deref().and_then(Ty::of))).collect()));
+        return Some(Relation::Columns(cols.into_iter().map(|(c, t)| (c, t.as_deref().and_then(Ty::of), None)).collect()));
     }
     // (a session's temporary view: its query, traced as a stored view's is)
     if let Some((_, sql)) = crate::temp::views(name).into_iter().find(|(n, _)| n == name) {
@@ -501,7 +514,7 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
     // (then the catalog's own tables, as Postgres reads `pg_catalog` before the search path: a whole row of one, as
     // `to_jsonb(a)` of `pg_attribute a`, is made of its columns)
     if let Some(cols) = crate::pg_catalog::columns_of(name) {
-        return Some(Relation::Columns(cols.into_iter().map(|c| (c, None)).collect()));
+        return Some(Relation::Columns(cols.into_iter().map(|c| (c, None, None)).collect()));
     }
     let (other, local) = crate::ddl::resolve(lake, name).await.ok()?;
     let lake = other.as_deref().unwrap_or(lake);
@@ -509,7 +522,7 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
         if m.finish.is_some() {
             // (a view that finishes its answers shows the columns it answers, SQL's names as `SELECT *` shows them, not its partial ones)
             let l = m.described();
-            return Some(Relation::Columns(l.list().columns.iter().filter(|c| !l.marker(&c.name)).map(|c| (c.name.clone(), held(c))).collect()));
+            return Some(Relation::Columns(l.list().columns.iter().filter(|c| !l.marker(&c.name)).map(|c| (c.name.clone(), held(c), None)).collect()));
         }
         return Some(Relation::Columns(typed_columns(&m)));
     }
@@ -519,8 +532,8 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
 
 /// A table's columns as SQL sees them, in order, without an upsert table's delete markers, each with the type the port names it
 /// by: from its column list, each column's facts by its stored name.
-fn typed_columns(m: &Arc<TableMeta>) -> Vec<(String, Option<Ty>)> {
-    m.cols().sql().filter(|c| !m.marker(&c.stored)).map(|c| (c.name.clone(), m.col(&c.stored).and_then(held))).collect()
+fn typed_columns(m: &Arc<TableMeta>) -> crate::pg_trace::Cols {
+    m.cols().sql().filter(|c| !m.marker(&c.stored)).map(|c| (c.name.clone(), m.col(&c.stored).and_then(held), None)).collect()
 }
 
 /// The type the port names a table's column by: the type it is held as (`Col::held`: uuid, json, jsonb, varchar(n)), or

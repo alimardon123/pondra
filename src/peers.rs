@@ -10,9 +10,9 @@ use crate::server::{cluster_call, error_response, scope_of, signed_of, to_leader
 use crate::statement::App;
 use crate::store::*;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -29,7 +29,25 @@ pub static PEERS: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| r.section_mut::<crate::statement::Routes>().add("peers", routes),
 };
 
+/// The commits other nodes posted here (`landing::post`) that this node still works out, by the name each came with, and what is
+/// told when its statement is to be stopped.
+#[derive(Clone, Default)]
+struct Posted(Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>);
+
+impl Posted {
+    fn all(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<tokio::sync::Notify>>> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+/// One of them, forgotten once it is answered or its sender went.
+struct Here(Posted, String);
+
+impl Drop for Here {
+    fn drop(&mut self) { self.0.all().remove(&self.1); }
+}
+
 fn routes(app: &App) -> Router<App> {
+    let posted = Posted::default();
+    let stoppable = middleware::from_fn_with_state(posted.clone(), named);
     let leader_only = Router::new()
         .route("/cluster/ddl", post(ddl))
         .route("/cluster/ddl/once", post(ddl_once)) // (a statement's DDL with its job: carried out once for it, `write::apply_once`)
@@ -47,11 +65,12 @@ fn routes(app: &App) -> Router<App> {
         }))
         .route("/cluster/iceberg", post(|State(app): State<App>, Json(c): Json<Vec<crate::adopt::Commit>>| async move { Ok::<_, E>(Json(app.record_iceberg(c).await?)) }))
         .route("/cluster/pointer", post(|State(app): State<App>, Json(ps): Json<Vec<crate::adopt::Pointer>>| async move { Ok::<_, E>(Json(app.record_pointers(ps).await?)) })) // (an own table's pointer move, I9d: the nodes' alone; auth::needed gives it Admin)
+        .route_layer(stoppable.clone())
+        .route("/cluster/stop/{name}", post(move |Path(name): Path<String>| async move { Json(stop(&posted, &name)) }))
         .route_layer(middleware::from_fn_with_state(app.clone(), to_leader));
     Router::new()
         .merge(leader_only)
-        .route("/cluster/files", post(files))
-        .route("/cluster/commit", post(commit))
+        .merge(Router::new().route("/cluster/files", post(files)).route("/cluster/commit", post(commit)).route_layer(stoppable))
         .route("/cluster/log", get(feed))
         .route("/cluster/kv", get(kv))
         .route("/cluster/records", post(records).layer(axum::extract::DefaultBodyLimit::max(1 << 20))) // (a joined page's own statements: 256 lines, a 1 MB body)
@@ -185,6 +204,21 @@ async fn beat(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum
 async fn said(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum::http::HeaderMap) -> Result<(), E> {
     Ok(crate::readings::heard(&app.lake, &p.from, &headers)?)
 }
+
+/// A commit another node posted with a name, which it may be stopped by until it is handed over (`stop`): then it answers 57014,
+/// and nothing of it was written. A post with none (a node from before, or a statement nobody stops) runs as it is.
+async fn named(State(posted): State<Posted>, req: Request, next: Next) -> Response {
+    let Some(name) = req.headers().get(crate::landing::NAMED).and_then(|v| v.to_str().ok()).map(str::to_string) else { return next.run(req).await };
+    let told = Arc::new(tokio::sync::Notify::new());
+    posted.all().insert(name.clone(), told.clone());
+    let _here = Here(posted, name);
+    let answer = crate::landing::unless(Arc::default(), next.run(req), async move { told.notified().await }).await;
+    answer.unwrap_or_else(|| error_response(None, &crate::codes::coded("57014", "canceling statement: the node it was asked of stopped it")))
+}
+
+/// `POST /cluster/stop/{name}`: the statement of the commit posted under `name` is to be stopped. False: no such post is being
+/// worked out here; it hasn't come yet, or its answer went.
+fn stop(posted: &Posted, name: &str) -> bool { posted.all().get(name).map(|told| told.notify_one()).is_some() }
 
 /// A follower's flush, to be sequenced (leader only). A node that doesn't lead refuses it as misdirected (421) before any
 /// sequencer sees it, so its follower knows it was never taken and asks again once it follows the leader there is
@@ -485,29 +519,40 @@ async fn txn(State(app): State<App>, body: Bytes) -> Result<Json<Value>, E> {
     Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, crate::txn::Commit::sent(&body)?).await?))
 }
 
-/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job, sent]`, with who made its rows fourth (W1).
+/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`), as `write::ChangeBody` reads it: planned as the
+/// session it was asked in would plan it.
 async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(b): Json<crate::write::ChangeBody>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;
     let sent = Arc::new(crate::change::unpack(&b.sent)?); // (what it reads that this node can't: `change::for_leader`)
-    Ok(Json(crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &b.sql, None, &b.job, &scope_of(who), b.by.as_ref())).await?))
+    let scope = scope_of(who);
+    let run = crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &b.sql, None, &b.job, &scope, b.by.as_ref()));
+    Ok(Json(crate::seq::telling(b.set, run).await?))
 }
 
 /// A `CREATE`/`DROP` of a schema, view or table that a follower's SQL asked for (`ddl.rs`), and a
 /// branch's pin (ADR-058). A follower sends it to the leader, asked with the caller's own token.
 async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json(d): Json<crate::ddl::Ddl>) -> Result<Json<Value>, E> {
-    ddl_as(app, headers, role, who, d, None).await
+    ddl_as(app, headers, role, who, d, None, None).await
 }
 
-/// `ddl`, for a statement's DDL that was sent with its job (`/cluster/ddl/once`): carried out once for that job.
-async fn ddl_once(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json((job, d)): Json<(String, crate::ddl::Ddl)>) -> Result<Json<Value>, E> {
-    ddl_as(app, headers, role, who, d, Some(job)).await
+/// `ddl`, for a statement's DDL that was sent with its job (`/cluster/ddl/once`), or with who asked for it: carried out once for
+/// that job, as that user's (`write::DdlBody`).
+async fn ddl_once(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json(b): Json<crate::write::DdlBody>) -> Result<Json<Value>, E> {
+    ddl_as(app, headers, role, who, b.ddl, b.job, b.by).await
 }
 
-/// `ddl`'s body, with the job the DDL was sent with (`job`: None, for `/cluster/ddl`).
-async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, mut d: crate::ddl::Ddl, job: Option<String>) -> Result<Json<Value>, E> {
+/// `ddl`'s body, with the job the DDL was sent with and who asked for it (`job`, `asked`: None, for `/cluster/ddl`).
+async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, mut d: crate::ddl::Ddl, job: Option<String>, asked: Option<String>) -> Result<Json<Value>, E> {
     crate::backup::sent(&d)?;
-    let by = &signed_of(who);
+    // (whose statement it is, taken from the nodes alone, whose own rights carry it out: the user's were checked at the node
+    // they asked, where the statement came in: `rights::may_write`, then `protect::door` and `branch::door`)
+    let who = signed_of(who);
+    let asked = asked.filter(|_| who.a_node());
+    let by = &match &asked {
+        Some(name) => who.for_user(name.clone()),
+        None => who,
+    };
     let credential = crate::auth::Credential::of_headers(&headers);
     let key = credential.token().filter(|k| k.starts_with("pb_"));
     if let Some(key) = key {
@@ -522,7 +567,7 @@ async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate
     crate::branch::said_release(&mut d, crate::format::said(&headers).0); // (who pins: the release its server runs, N1)
     let out = match &app.seq {
         Some(seq) => crate::write::ddl_here(&app.lake, seq, &app.lock, d.clone(), by, job.as_deref()).await?,
-        None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone(), job.clone()), credential.token(), &app.lake.node)).await?, // (the leader makes it)
+        None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone(), job.clone(), asked), credential.token(), &app.lake.node)).await?, // (the leader makes it)
         None => crate::write::apply_once(&app.lake, &app.lock, d.clone(), by, job.as_deref()).await?,
     };
     app.settle(&d).await?; // (ATTACH, CREATE DATABASE: the leader too at once, not in a second)

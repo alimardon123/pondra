@@ -3,47 +3,51 @@
 //! writes (CREATE TABLE, INSERT, UPDATE, DELETE) run exactly as `POST /sql` runs them. Results go
 //! out as text or binary, whichever the client asks for, a batch at a time; `$1` parameters are
 //! bound as literals. `COPY … TO STDOUT` sends a table or a query in text, CSV or binary (what the
-//! ADBC Postgres driver reads results with), `COPY … FROM STDIN` loads text or CSV (psql's
-//! `\copy`, psycopg's `cursor.copy`).
+//! ADBC Postgres driver reads results with), `COPY … FROM STDIN` loads the same three (psql's
+//! `\copy`, psycopg's `cursor.copy`, Npgsql's importer).
 //! With tokens set or users made (`users.rs`), a client signs in with SCRAM-SHA-256, as Postgres's
 //! own: a user with its password (or one of its tokens), or `reader`, `writer`, `admin` with that
 //! role's token. A user with no password sends an identity provider's token as its password, or, when
 //! the provider says `POSTGRES 'oauth'`, through OAUTHBEARER, which psql 18 fetches itself (ADR-074).
 //! Each statement runs as whoever signed in (`Backend::signed`).
-use crate::pg_types::Ty;
+use crate::pg_trace::Place;
+use crate::pg_types::{Places, Ty};
 use crate::answer::Kind;
 use crate::app::App;
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray};
+use datafusion::arrow::compute::{cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Fields, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, IntervalMonthDayNanoType, IntervalUnit, Schema, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, ExactNumberInfo, Expr, UnaryOperator, Value};
 use futures::{stream, Sink, SinkExt};
-use pgwire::api::auth::{DefaultServerParameterProvider, StartupHandler};
+use pgwire::api::auth::{DefaultServerParameterProvider, ServerParameterProvider, StartupHandler};
 use pgwire::api::portal::{Format, Portal, PortalExecutionState};
-use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
-use pgwire::api::copy::CopyHandler;
-use pgwire::api::results::{CopyCsvOptions, CopyEncoder, CopyResponse, CopyTextOptions, DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
+use pgwire::api::query::ExtendedQueryHandler;
+use pgwire::api::results::{CopyEncoder, CopyResponse, DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
 use pgwire::api::stmt::{QueryParser, StoredStatement};
-use pgwire::api::cancel::{CancelHandler, DefaultCancelHandler};
 use pgwire::api::store::{Entry, PortalStore};
-use pgwire::api::{ClientInfo, ClientPortalStore, ConnectionManager, PgWireServerHandlers, Type};
+use pgwire::api::{ClientInfo, ClientPortalStore, ConnectionHandle, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
-use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
-use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Parse, ParseComplete, TARGET_TYPE_BYTE_PORTAL};
-use pgwire::messages::simplequery::Query;
+use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
+use pgwire::messages::extendedquery::{Bind, BindComplete, Close, CloseComplete, Describe, Execute, Parse, ParseComplete, PortalSuspended, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
+use pgwire::messages::response::{EmptyQueryResponse, TransactionStatus};
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
-use pgwire::messages::data::RowDescription;
+use pgwire::messages::data::{NoData, ParameterDescription, RowDescription};
 use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// The registry a door's connections are kept in, by the key a cancel request names (`Door::new`).
-pub(crate) type Cancels = Arc<ConnectionManager>;
+mod messages;
+
+/// The registry a door's connections are kept in, by the number and the key a cancel request names (`Door::new`).
+pub(crate) type Cancels = Arc<crate::backends::Backends>;
 
 /// A new registry for a node's doors (`node::Ports`).
-pub(crate) fn cancels() -> Cancels { Arc::new(ConnectionManager::new()) }
+pub(crate) fn cancels() -> Cancels { Cancels::default() }
+
+/// A new registry for the door of a folder's database, whose clients take `places` with the other databases' (`node::Start`).
+pub(crate) fn cancels_among(places: &Arc<crate::backends::Places>) -> Cancels { Arc::new(crate::backends::Backends::among(places.clone())) }
 
 /// Accept Postgres clients on `listener`, with the TLS its host hands it (`Door::new`). The loop ends when the node's door
 /// closes: the socket may be its host's (`node::Ports`), and the next start's loop must be the only one taking from it.
@@ -65,6 +69,17 @@ pub async fn serve(app: App, listener: tokio::net::TcpListener, tls: Option<toki
     }
 }
 
+/// Has the system ask, once `socket` has been quiet for long, whether its client's machine is still there (SO_KEEPALIVE, as Postgres
+/// sets it): a connection whose client went without a word ends, and lets go of its transaction's locks. (Set by a second handle,
+/// as tokio sets it on no stream: it is the socket's, not a handle's.)
+pub(crate) fn keep_alive(socket: &tokio::net::TcpStream) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let handle = std::os::fd::AsFd::as_fd(socket).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let handle = std::os::windows::io::AsSocket::as_socket(socket).try_clone_to_owned()?;
+    tokio::net::TcpSocket::from_std_stream(handle.into()).set_keepalive(true)
+}
+
 /// A node's Postgres door: what each connection to it is handed, whether it came to the node's own port (`serve`) or a
 /// host that keeps the node in its process passed it on (a lakes server's database, `dbserver.rs`). Its connections share
 /// one registry, where a cancel request finds its connection by its key.
@@ -74,26 +89,28 @@ pub struct Door {
     listening: crate::net::Listening, // (what a plain connection may carry: `tls::listening`)
     parser: Arc<Parser>,
     pub(crate) cancels: Cancels,
-    cancel: Arc<DefaultCancelHandler>,
 }
 
 impl Door {
     /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by. Its
-    /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`).
+    /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`), and its SQL lists them there.
     pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> Door {
-        Door { app, tls, listening, parser: Arc::new(Parser), cancel: Arc::new(DefaultCancelHandler::new(cancels.clone())), cancels }
+        if let Some(at) = crate::temp::sessions(&app.lake) {
+            let _ = at.backends.set(cancels.clone()); // (its lake's first door's: a node's doors share one)
+        }
+        Door { app, tls, listening, parser: Arc::new(Parser), cancels }
     }
 
     /// A new connection's handlers, and its session: a connection is a session, whose temporary tables end with it
     /// (`temp.rs`). None while the node drains: a new connection goes to another node (`drain.rs`).
-    fn handlers(&self, peer: Option<Peer>) -> Option<(Arc<Pg>, String)> {
+    fn handlers(&self, peer: Option<Peer>) -> Option<(Pg, String)> {
         if self.app.lake.node.drain.draining() {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default(), taken: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::watching(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default(), connection: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
-        Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
+        Some((Pg(backend, startup, self.cancels.clone()), session))
     }
 
     /// A connection to the node's own port, served on a task of the node's.
@@ -103,17 +120,19 @@ impl Door {
     #[cfg(any(test, feature = "sim"))]
     pub(crate) fn lake(&self) -> &Arc<crate::store::Lake> { &self.app.lake }
 
+    /// Its node's app, whose sequencer and lock a test holds a commit back with.
+    #[cfg(test)]
+    pub(crate) fn app(&self) -> &App { &self.app }
+
     /// A connection its host passed on over this machine's loopback (Windows has no pair of sockets), `peer` its client's.
     #[cfg(not(unix))]
     pub fn take_handed(&self, socket: tokio::net::TcpStream, peer: Peer) { self.take_from(socket, Some(peer)) }
 
     fn take_from(&self, socket: tokio::net::TcpStream, peer: Option<Peer>) {
         let Some((pg, session)) = self.handlers(peer) else { return };
+        let _ = keep_alive(&socket); // (one it can't be set on is served as it is)
         let tls = if peer.is_some() { None } else { self.tls.clone() }; // (a passed one's TLS ended at its host)
-        self.serve_one(session, async move {
-            let _ = socket.set_nodelay(true);
-            let _ = pgwire::tokio::process_socket(socket, tls, pg).await;
-        });
+        self.serve_one(session, async move { pg.tcp(socket, tls).await });
     }
 
     /// A connection its host passed on in this process, its startup message not read yet: the host ended the client's TLS
@@ -122,9 +141,7 @@ impl Door {
     #[cfg(unix)]
     pub fn take_passed(&self, socket: tokio::net::UnixStream, peer: Peer) {
         let Some((pg, session)) = self.handlers(Some(peer)) else { return };
-        self.serve_one(session, async move {
-            let _ = pgwire::tokio::process_socket_unix(socket, pg).await;
-        });
+        self.serve_one(session, async move { pg.unix(socket).await });
     }
 
     fn serve_one(&self, session: String, served: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -137,8 +154,8 @@ impl Door {
 }
 
 /// A connection's handlers: the statements' (`Backend`), the sign-in (`Startup`), and the cancel
-/// requests' (one for the server: `serve`).
-struct Pg(Arc<Backend>, Arc<Startup>, Arc<DefaultCancelHandler>);
+/// requests' (one for the server: `serve`). Its messages go through them in `messages.rs`.
+struct Pg(Arc<Backend>, Startup, Cancels);
 
 struct Backend {
     app: App,
@@ -148,15 +165,31 @@ struct Backend {
     again: std::sync::Mutex<Option<Again>>,                // (how that sign-in is checked again: `signed`)
     named: std::sync::Mutex<Option<String>>,               // (the principal's name, when a token signed it in: `user_of`)
     copy: std::sync::Mutex<Option<Pending>>,               // (its COPY FROM STDIN under way: the connection's own, so its bytes end with it)
-    copy_stopped: std::sync::Mutex<Option<PgWireError>>,   // (its COPY stopped at its timeout: told at the client's next COPY message, `stop_copy_at`)
+    rest: std::sync::Mutex<Option<messages::Rest>>, // (a simple Query's statements after a COPY … FROM STDIN that waits for its rows)
+    idle: std::sync::atomic::AtomicU64, // (the session's `idle_session_timeout`, in ms, read as its settings change (`untold`): 0 for none)
     me: std::sync::Weak<Backend>,                          // (a statement runs on the queries' runtime: `told`)
-    parsed: std::sync::Mutex<std::collections::HashSet<String>>, // (the names its Parses gave, which pgwire's store can't list: `forgotten`)
+    parsed: std::sync::Mutex<std::collections::HashMap<String, Option<Arc<StoredStatement<Prepared>>>>>, // (what its Parses gave each name, as pgwire's store has it, which can't list them: `forgotten`; None: an empty text)
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
-    late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
-    in_turn: InTurn, // (the tags of a simple query's answers pgwire writes in turn: `Corked::retag`)
+    late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers written a few rows an Execute: written once their rows are, `on_execute`)
+    running: std::sync::Mutex<Option<Arc<Found>>>, // (what a Describe found of the prepared statement running, where it told its client its columns: `Told`)
     taken: std::sync::Mutex<Option<crate::node_state::Busy>>, // (a statement taken during a stop holds its count until its message's answer is written: `Answered`, ADR-079)
+    sessions: Option<Arc<crate::temp::Sessions>>, // (its node's: `named`)
+    block: Option<crate::txn::Opened>, // (its session's implicit block: what a Query's statements, or a pipeline's, leave to do at their end, `ready` and `refused`, and the transaction of their writes, `landed`)
+    sets: std::sync::atomic::AtomicU64, // (how many times its session's settings had changed when its client was last told: `report`)
+    told: std::sync::Mutex<[Option<String>; REPORTED.len()]>, // (what it was told each of `REPORTED` is)
+    marks: std::sync::atomic::AtomicUsize, // (the savepoints its transaction has, as its last word left them: `after_word`)
+    under: std::sync::Mutex<std::collections::HashMap<String, usize>>, // (the portals made since a savepoint, each with how many there were: a ROLLBACK TO ends them. Empty where `marks` is 0)
+    landing: std::sync::Mutex<Arc<crate::landing::Landing>>, // (its running statement's commits on their way, which a cancel request waits for: `messages::unless`)
+    text: std::sync::Mutex<Arc<str>>, // (the statement it runs, asked whether it only reads once its client went, `gone`; none once it is answered, `ready`)
+    fetched: std::sync::atomic::AtomicBool, // (the statement about to run is one whose client asks for its rows a few at a time: `audit::fetched`)
+    connection: std::sync::OnceLock<Arc<crate::backends::Connection>>, // (it in the node's registry, once signed in: `Startup::finish`)
+    stored: std::sync::atomic::AtomicBool, // (pgwire's store ever held a statement or a portal of its: a client that sends only Queries takes none of the store's locks)
 }
+
+/// The settings a session can change that Postgres 16 tells its client of, as the connection opens and whenever one changes
+/// (`Backend::report`): drivers read and write values by them.
+const REPORTED: [&str; 7] = ["application_name", "client_encoding", "DateStyle", "default_transaction_read_only", "IntervalStyle", "standard_conforming_strings", "TimeZone"];
 
 /// Lets go of a statement's taken count when its message's answer is written (`caught`): the stop waits until then.
 struct Answered<'a>(&'a std::sync::Mutex<Option<crate::node_state::Busy>>);
@@ -165,11 +198,31 @@ impl Drop for Answered<'_> {
     fn drop(&mut self) { self.0.lock().unwrap().take(); }
 }
 
-/// What a statement drops of the statements the protocol prepared (a Parse's), as Postgres's does.
+/// Lets go of the prepared statement running (`Backend::running`) once its run is over, however it ends: the next statement on
+/// the connection has its own, or none.
+struct Told<'a>(&'a std::sync::Mutex<Option<Arc<Found>>>);
+
+impl Drop for Told<'_> {
+    fn drop(&mut self) { self.0.lock().unwrap().take(); }
+}
+
+/// What a statement drops of what the protocol keeps, as Postgres's does: the statements a Parse prepared, and the portals.
 enum Forget {
     One(String), // DEALLOCATE name (psycopg sends it as it lets one go)
     All,         // DEALLOCATE ALL
     Everything,  // DISCARD ALL: the portals too
+    Portals(usize), // a transaction's end: every portal (0); a ROLLBACK TO: those made with this many savepoints or more
+}
+
+/// Refuses, among several statements sent as one Query, what Postgres runs in no transaction block (25001): there they are one.
+fn runs_alone(sql: &str) -> PgWireResult<()> {
+    let words = crate::text::first_words(sql, 2);
+    let what = match (words.first().map(String::as_str), words.get(1).map(String::as_str)) {
+        (Some("VACUUM"), _) => "VACUUM",
+        (Some("DISCARD"), Some("ALL")) => "DISCARD ALL",
+        _ => return Ok(()),
+    };
+    Err(error("25001", format!("{what} cannot run inside a transaction block")))
 }
 
 /// The statements and portals `sql` drops from pgwire's store once it has run (`Backend::forgotten`), as Postgres's
@@ -212,14 +265,6 @@ enum Again {
 }
 
 
-impl PgWireServerHandlers for Pg {
-    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> { self.0.clone() }
-    fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> { self.0.clone() }
-    fn copy_handler(&self) -> Arc<impl CopyHandler> { self.0.clone() }
-    fn startup_handler(&self) -> Arc<impl StartupHandler> { self.1.clone() }
-    fn cancel_handler(&self) -> Arc<impl CancelHandler> { self.2.clone() }
-}
-
 /// Signing in: SCRAM-SHA-256 against the user's verifier (`users::Scram`), or a role's token; with
 /// nothing that needs a sign-in, straight in as an admin.
 struct Startup {
@@ -227,7 +272,7 @@ struct Startup {
     scram: tokio::sync::Mutex<Option<(crate::users::Scram, String)>>, // (the exchange so far, and whose)
     plain: tokio::sync::Mutex<bool>, // (a token asked for as a plain password)
     oauth: tokio::sync::Mutex<Option<Bearer>>, // (a token asked for by OAUTHBEARER, psql 18's)
-    cancels: Cancels, // (the server's connections, by the key a cancel request names)
+    cancels: Cancels, // (the node's connections: `Cancels`)
     peer: Option<Peer>, // (a client its host passed on: `peer`)
     listening: crate::net::Listening, // (its door's: `Door::new`)
 }
@@ -244,18 +289,65 @@ struct Bearer {
     told: Option<String>, // (told, and why it is refused once it answers)
 }
 
-fn params() -> DefaultServerParameterProvider {
-    let mut params = DefaultServerParameterProvider::default();
-    params.server_version = "16.0 (Pondra)".into();
-    params
+/// What a client is told as its connection opens: pgwire's parameters, the session's own for those Postgres tells of
+/// (`REPORTED`: what its startup set), and no `search_path`, which Postgres 16 tells no client of (it would be wrong after a SET).
+struct Opening(Vec<(&'static str, String)>);
+
+impl ServerParameterProvider for Opening {
+    fn server_parameters<C>(&self, client: &C) -> Option<std::collections::HashMap<String, String>>
+    where
+        C: ClientInfo,
+    {
+        let mut params = DefaultServerParameterProvider::default();
+        params.server_version = "16.0 (Pondra)".into();
+        let mut told = params.server_parameters(client)?;
+        told.remove("search_path");
+        told.extend(self.0.iter().map(|(name, value)| (name.to_string(), value.clone())));
+        Some(told)
+    }
 }
 
 /// The settings a client sent at startup, for its session, in the order Postgres sets them: its `options`' (`PGOPTIONS`),
-/// then `application_name`. (The database is `ready`'s; the other startup parameters drivers send are left as before.)
-fn startup_settings(sent: &std::collections::HashMap<String, String>) -> Result<Vec<(String, String)>, String> {
-    let mut settings = sent.get("options").map(|o| startup_options(o)).transpose()?.unwrap_or_default();
-    settings.extend(sent.get("application_name").map(|v| ("application_name".to_string(), v.clone())));
+/// then every other parameter by its name, each a setting's (`set::at_start` refuses one that is none), but for those the
+/// protocol keeps for itself: `user`, `database` (`Startup::ready`'s), `_pq_.` options (`negotiated`) and `replication`, whose
+/// connections aren't built here (0A000).
+fn startup_settings(sent: &std::collections::HashMap<String, String>) -> anyhow::Result<Vec<(String, String)>> {
+    let mut settings = sent.get("options").map(|o| startup_options(o)).transpose().map_err(|why| crate::codes::coded("42601", why))?.unwrap_or_default();
+    let others = sent.iter().filter(|(n, _)| !["user", "database", "options"].contains(&n.as_str()) && !n.starts_with(PROTOCOLS));
+    for (name, value) in std::collections::BTreeMap::from_iter(others) {
+        if name != "replication" {
+            settings.push((name.clone(), value.clone()));
+            continue;
+        }
+        match crate::settings::on(value) {
+            Some(false) => {}
+            None if value != "database" => return Err(crate::codes::coded("22023", format!("invalid value for parameter \"replication\": \"{value}\""))),
+            _ => return Err(crate::codes::coded("0A000", format!("replication = '{value}': there is no replication connection here: read a table's changes with SELECT * FROM changes(t)"))),
+        }
+    }
     Ok(settings)
+}
+
+/// What a protocol option's name begins with.
+const PROTOCOLS: &str = "_pq_.";
+
+/// The protocol's version, as pgwire settles it with the client, and the protocol options it asked for (`_pq_.…`), which it is
+/// told are none this server has, in the one message that says both; the connection then goes on without them, as Postgres's does.
+async fn negotiated<C>(client: &mut C, startup: &pgwire::messages::startup::Startup) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    use pgwire::messages::{startup::NegotiateProtocolVersion, ProtocolVersion};
+    let options: Vec<String> = startup.parameters.keys().filter(|n| n.starts_with(PROTOCOLS)).cloned().collect();
+    if options.is_empty() || startup.protocol_number_major != 3 {
+        return pgwire::api::auth::protocol_negotiation(client, startup).await;
+    }
+    let version = ProtocolVersion::from_version_number(3, startup.protocol_number_minor).unwrap_or_default();
+    client.set_protocol_version(version);
+    client.send(PgWireBackendMessage::NegotiateProtocolVersion(NegotiateProtocolVersion::new(version.into(), options))).await?;
+    Ok(())
 }
 
 /// A startup's `options` as Postgres reads them: words split at white space (a backslash keeps the character after it, a
@@ -325,6 +417,9 @@ impl Startup {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let lake = &self.backend.app.lake;
+        if !self.backend.scope().superuser() && client.session_extensions().get::<crate::backends::Place>().is_some_and(|p| p.is_reserved()) {
+            return Err(error("53300", "remaining connection slots are reserved for roles with the SUPERUSER attribute"));
+        }
         let said = |e: anyhow::Error| {
             let (_, code, words) = crate::codes::answer(&e, false);
             PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), code.into(), words)))
@@ -337,12 +432,34 @@ impl Startup {
                 crate::temp::SESSION.scope(self.backend.named(), into).await.map_err(said)?;
             }
         }
-        let settings = startup_settings(client.metadata()).map_err(|why| PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "42601".into(), why))))?;
-        if !settings.is_empty() {
-            let set = async { crate::set::at_start(&settings) };
-            crate::temp::SESSION.scope(self.backend.named(), set).await.map_err(said)?;
-        }
-        finish(client, &self.cancels).await
+        let settings = startup_settings(client.metadata()).map_err(said)?;
+        let set = crate::set::at_start(lake, &settings);
+        crate::temp::SESSION.scope(self.backend.named(), set).await.map_err(said)?;
+        self.finish(client, Opening(self.backend.untold())).await
+    }
+
+    /// Signed in: Postgres's parameters, a number and a key to cancel with, ready for queries.
+    async fn finish<C>(&self, client: &mut C, params: Opening) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        use futures::FutureExt;
+        use pgwire::api::PidSecretKeyGenerator;
+        let backend = &self.backend;
+        let (_, key) = pgwire::api::RandomPidSecretKeyGenerator::default().generate(client); // (as long as the client's protocol has one)
+        // The connection in the node's registry, with what stops the statement it runs (`messages::cancel_of`), until it ends.
+        let handle = Arc::new(ConnectionHandle::new());
+        let stop = { let handle = handle.clone(); move || while handle.cancel().now_or_never().is_none() { std::thread::yield_now() } }; // (its lock is held only as a statement starts)
+        let sessions = backend.sessions.as_ref().map(Arc::downgrade).unwrap_or_default();
+        let of = crate::backends::Of { scope: backend.scope(), user: backend.user_of(client), from: self.peer(client).0, session: backend.session.clone(), sessions };
+        let (connection, held) = self.cancels.open(of, key.to_bytes().to_vec(), stop);
+        client.set_pid_and_secret_key(connection.pid, key);
+        client.session_extensions().insert(handle);
+        client.session_extensions().insert(held);
+        let _ = backend.connection.set(connection);
+        pgwire::api::auth::finish_authentication(client, &params).await
     }
 
     /// OAUTHBEARER asked for (true), when a provider that says `POSTGRES 'oauth'` would sign this user in: one
@@ -423,7 +540,10 @@ impl StartupHandler for Startup {
                 if !self.listening.allowed(secure, at.ip().is_loopback()) {
                     return Err(fatal(crate::net::PLAIN.into()));
                 }
-                pgwire::api::auth::protocol_negotiation(client, startup).await?;
+                negotiated(client, startup).await?;
+                // (its place, taken before it is asked who it is, as Postgres's: `max_connections`)
+                let place = self.cancels.places.take().ok_or_else(|| error("53300", "sorry, too many clients already"))?;
+                client.session_extensions().insert(place);
                 pgwire::api::auth::save_startup_parameters_to_metadata(client, startup);
                 let epoch = app.lake.cat.rights_version(); // (before it is asked: a user made after it moves the version past it)
                 if app.open().await {
@@ -496,78 +616,125 @@ impl StartupHandler for Startup {
                     }
                 }
             }
-            _ => {}
+            _ => return Err(error("08P01", "expected a password response")), // (a statement before its client signed in: FATAL, as any error here, `Pg::refused`)
         }
         Ok(())
     }
-}
-
-/// Signed in: Postgres's parameters, a key to cancel with, ready for queries.
-async fn finish<C>(client: &mut C, cancels: &Arc<ConnectionManager>) -> PgWireResult<()>
-where
-    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-    C::Error: Debug,
-    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-{
-    use pgwire::api::PidSecretKeyGenerator;
-    let (pid, key) = pgwire::api::RandomPidSecretKeyGenerator::default().generate(client);
-    client.set_pid_and_secret_key(pid, key.clone());
-    // The connection's cancel handle, under its key: a cancel request fires the statement running now
-    // (pgwire races each query with it). The guard unregisters the key when the connection ends.
-    let (handle, guard) = cancels.register(pid, key);
-    client.session_extensions().insert(handle);
-    client.session_extensions().insert(guard);
-    pgwire::api::auth::finish_authentication(client, &params()).await
 }
 
 impl Debug for App {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("App") }
 }
 
-/// A COPY line the CSV reader refused, as Postgres words it: a line of another width is 22P04 (`pg_copy::width`),
-/// with the reader's words after. Anything else is as the reader says it. The reader reads every field as text
-/// (`load`), so a value its column can't take is refused by `pg_copy::typed`, not here.
-fn copy_refused(given: &[String], e: datafusion::arrow::error::ArrowError) -> anyhow::Error {
-    static FIELDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"incorrect number of fields for line \d+, expected (\d+) got (\d+)").expect("a pattern"));
-    let said = e.to_string();
-    match FIELDS.captures(&said).and_then(|c| c[2].parse::<usize>().ok()) {
-        Some(got) => crate::codes::coded("22P04", format!("{} ({said})", crate::pg_copy::width(given, got))),
-        None => e.into(),
-    }
-}
-
 /// An error's words as the client reads them, for the audit log.
 fn said(e: &PgWireError) -> String {
     match e {
-        PgWireError::UserError(info) => info.message.clone(),
+        PgWireError::UserError(info) => in_one(info),
         e => e.to_string(),
+    }
+}
+
+/// An error's words in one line, its detail after them (`informed`), as every other door says them.
+fn in_one(info: &ErrorInfo) -> String {
+    match &info.detail {
+        Some(detail) => format!("{}: {detail}", info.message),
+        None => info.message.clone(),
     }
 }
 
 /// An error as a client reads it: the SQLSTATE and words every door gives, a routine's code quoted in them only for a
 /// caller who may see code (`shows_code`: the connection's sign-in's, `Backend::err`). A transaction the idle timeout ended
-/// (25P03) is FATAL, so the connection closes with it, as Postgres closes one (pgwire closes after a FATAL error).
+/// (25P03) is FATAL, so the connection closes with it, as Postgres closes one, and in its words: a session of HTTP's goes on
+/// after a ROLLBACK, this one doesn't.
 fn worded(e: anyhow::Error, shows_code: bool) -> PgWireError {
     let (_, code, words) = crate::codes::answer(&e, shows_code);
-    let severity = if code == "25P03" { "FATAL" } else { "ERROR" };
-    PgWireError::UserError(Box::new(ErrorInfo::new(severity.into(), code.into(), words)))
+    let mut info = ErrorInfo::new("ERROR".into(), code.into(), words);
+    if code == "25P03" {
+        let why = std::mem::replace(&mut info.message, "terminating connection due to idle-in-transaction timeout".into());
+        info.detail = Some(why.trim_end_matches("; ROLLBACK to go on").to_string());
+        info.severity = "FATAL".into();
+    }
+    if let Some(about) = crate::codes::about(&e) {
+        informed(&mut info, about);
+    }
+    PgWireError::UserError(Box::new(info))
+}
+
+/// What an error is about, in the fields Postgres's own have (`s t c n`), and as its detail (`D`) what our words say after a
+/// constraint's name: `Key (id)=(1) already exists.` A driver gives each to an application (`e.diag.constraint_name`).
+fn informed(info: &mut ErrorInfo, about: &crate::codes::About) {
+    let (schema, table) = crate::text::split(&about.table);
+    (info.schema, info.table) = (Some(schema.to_string()), Some(table.to_string()));
+    (info.column, info.constraint) = (about.column.clone(), about.constraint.clone());
+    let named = about.constraint.as_ref().map(|c| format!("\"{c}\""));
+    let split = named.and_then(|n| info.message.split_once(&format!("{n}: ")).map(|(before, why)| (format!("{before}{n}"), why.to_string())));
+    if let Some((message, why)) = split {
+        let stop = if why.starts_with("Key (") { "." } else { "" }; // (Postgres's sentence; a CHECK's text stays as it was written)
+        (info.message, info.detail) = (message, Some(format!("{why}{stop}")));
+    }
 }
 
 /// A COPY's error, with the rows it wrote before it as its detail: each 32 MB of its data is committed as it comes (`load`), so
-/// one refused past its first chunk keeps the chunks before it (12-01 audit M3).
+/// one refused past its first chunk, or stopped there by a cancel request, keeps the chunks before it (12-01 audit M3).
 fn written_before(e: PgWireError, rows: u64) -> PgWireError {
+    if rows == 0 {
+        return e;
+    }
+    let mut info = ErrorInfo::from(e); // (pgwire's own errors have no detail to say it in: a cancel's is one)
+    detailed(&mut info, format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes"));
+    PgWireError::UserError(Box::new(info))
+}
+
+/// Says `more` in an error's detail, after what it says already: what stays written though the error came.
+fn detailed(info: &mut ErrorInfo, more: String) {
+    info.detail = Some(match info.detail.take() {
+        Some(detail) => format!("{detail} {more}"),
+        None => more,
+    });
+}
+
+/// A COPY's error, with the line of its data that it is about as its CONTEXT, as Postgres gives it (`pg_copy::Refused`).
+fn in_line(e: PgWireError, line: String) -> PgWireError {
     match e {
-        PgWireError::UserError(mut info) if rows > 0 => {
-            info.detail = Some(format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes"));
+        PgWireError::UserError(mut info) => {
+            info.where_context = Some(line);
             PgWireError::UserError(info)
         }
         e => e,
     }
 }
 
+/// A statement's or a portal's name as its client gave it: nothing, for the one pgwire keeps as `DEFAULT_NAME`.
+fn as_sent(name: &str) -> &str { if name == pgwire::api::DEFAULT_NAME { "" } else { name } }
+
+/// An error the door gives itself, `code` its SQLSTATE.
+fn error(code: &str, why: impl Into<String>) -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), code.into(), why.into()))) }
+
 /// An error whose words quote no routine's code (a COPY's form, a parameter's value, a value's cast): the same for every
 /// caller, said as to one who may not see code.
 fn plain(e: anyhow::Error) -> PgWireError { worded(e, false) }
+
+/// Refuses text that begins with a number, a string or a sign no statement begins with, as Postgres's Parse does (42601): what
+/// can be told from its first character. A Parse reads no more of it, as its Describe or its run does, so a wrong word is refused
+/// there: read here, a statement would be parsed twice.
+fn begins_a_statement(sql: &str) -> PgWireResult<()> {
+    let text = crate::text::first_word(sql);
+    if !text.starts_with(|c: char| c.is_ascii_digit() || "'+-*/%=<>,.)".contains(c)) {
+        return Ok(());
+    }
+    let near = text.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or(text);
+    Err(error("42601", format!("syntax error at or near \"{near}\"")))
+}
+
+/// Refuses a Parse of two statements or more (42601), as Postgres does: what stands behind a `;` in it, put there by whoever gave
+/// the text a value, never runs. A lone statement, its last `;` behind it or not, is looked through for another and not split.
+fn one_statement(sql: &str) -> PgWireResult<()> {
+    let lone = !sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).contains(';');
+    match lone || crate::routines::split(sql).len() < 2 {
+        true => Ok(()),
+        false => Err(error("42601", "cannot insert multiple commands into a prepared statement")),
+    }
+}
 
 /// `e` with where it stood in the text the client sent, as `position` says from the spot it has (Postgres's `P`: from 1,
 /// in characters; psql draws its `LINE 1:` and caret from it, E1). None leaves it at no spot.
@@ -600,34 +767,116 @@ fn stands(query: &str, statements: &[String], i: usize) -> Option<usize> {
 
 impl Backend {
     /// This connection's session, with its node's sessions (the scope its statements run in: `temp::SESSION`).
-    fn named(&self) -> Option<crate::temp::Named> { crate::temp::named(&self.app.lake, Some(self.session.clone())) }
+    fn named(&self) -> Option<crate::temp::Named> { Some(self.block.as_ref()?.named()) }
+
+    /// Tells the client what the statements since it was last told made of the settings Postgres reports (`REPORTED`), before
+    /// the ReadyForQuery that ends their message: a SET, a `set_config`, a transaction's end that put one back. The end of a
+    /// message calls it; where its session's settings haven't changed since, that is a count read and compared.
+    async fn report<C>(&self, client: &mut C) -> PgWireResult<()>
+    where
+        C: Sink<PgWireBackendMessage> + Unpin + Send,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if self.block.as_ref().is_some_and(|b| b.changes() != self.sets.load(std::sync::atomic::Ordering::Relaxed)) {
+            for (name, value) in self.untold() {
+                client.feed(PgWireBackendMessage::ParameterStatus(pgwire::messages::startup::ParameterStatus::new(name.into(), value))).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How long this session may stay quiet out of a transaction before its connection ends (`idle_session_timeout`): None for
+    /// as long as it likes, Postgres's default, and in a transaction, which has a limit of its own.
+    fn idle_limit(&self) -> Option<std::time::Duration> {
+        let ms = self.idle.load(std::sync::atomic::Ordering::Relaxed);
+        (ms > 0 && self.failing().is_none()).then(|| std::time::Duration::from_millis(ms))
+    }
+
+    /// Its session's transaction, as a ReadyForQuery says it (`txn::failing`): one look in the book, nothing made for it.
+    fn failing(&self) -> Option<bool> { self.sessions.as_ref().and_then(|at| crate::txn::failing(at, &self.session)) }
+
+    /// Those of `REPORTED` that aren't what the client was last told, each with what it is now, which it is told next.
+    fn untold(&self) -> Vec<(&'static str, String)> {
+        if let Some(b) = &self.block {
+            self.sets.store(b.changes(), std::sync::atomic::Ordering::Relaxed); // (before they are read: a change after it is looked for again)
+        }
+        let (now, idle) = crate::temp::SESSION.sync_scope(self.named(), || (REPORTED.map(|n| crate::pg_catalog::setting(n).unwrap_or_default()), crate::set::shown("idle_session_timeout")));
+        let idle = idle.as_deref().and_then(crate::settings::limit).map_or(0, |d| d.as_millis() as u64);
+        self.idle.store(idle, std::sync::atomic::Ordering::Relaxed);
+        let mut told = self.told.lock().unwrap();
+        let changed = REPORTED.into_iter().zip(now).zip(told.iter_mut()).filter(|((_, now), told)| told.as_deref() != Some(now.as_str()));
+        changed.map(|((name, now), told)| (name, told.insert(now).clone())).collect()
+    }
 
     /// What the statements just run dropped of the protocol's (`forgets`), taken out of pgwire's store, which can't list
     /// its statements: their names are this connection's Parses'.
     fn forgotten<S: PortalStore>(&self, store: &S) {
         let Some(f) = self.forget.lock().unwrap().take() else { return };
-        let mut parsed = self.parsed.lock().unwrap();
         match &f {
-            Forget::One(name) => {
-                store.rm_statement(name);
-                parsed.remove(name);
-            }
-            Forget::All | Forget::Everything => parsed.drain().for_each(|n| store.rm_statement(&n)),
+            Forget::One(name) => self.forget_statement(store, name),
+            Forget::All | Forget::Everything => self.parsed.lock().unwrap().drain().for_each(|(n, _)| store.rm_statement(&n)),
+            Forget::Portals(0) => {}
+            Forget::Portals(marks) => self.under.lock().unwrap().retain(|portal, at| {
+                let stays = *at < *marks;
+                if !stays {
+                    store.rm_portal(portal);
+                }
+                stays
+            }),
         }
-        if let Forget::Everything = f {
+        if matches!(f, Forget::Everything | Forget::Portals(0)) {
+            self.end_portals(store);
+        }
+    }
+
+    /// Lets every portal go, as its transaction's end does: one read in part lets go of its query's turn.
+    fn end_portals<S: PortalStore>(&self, store: &S) {
+        if self.stored.load(std::sync::atomic::Ordering::Relaxed) {
             store.clear_portals();
         }
+        if self.marks.swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.under.lock().unwrap().clear();
+        }
+    }
+
+    /// What a transaction's word, done as `status` says, makes of the portals: its end (COMMIT, ROLLBACK, either AND CHAIN) lets
+    /// all of them go, whatever begins next, and a ROLLBACK TO those made since its savepoint, once the word is answered
+    /// (`forgotten`); a RELEASE leaves those made since it to the savepoint before it.
+    fn after_word(&self, status: &crate::answer::Status) {
+        let word = status.kind.as_ref().map_or("", Kind::words);
+        if !["SAVEPOINT", "RELEASE", "COMMIT", "ROLLBACK"].contains(&word) {
+            return;
+        }
+        let marks = self.sessions.as_ref().map_or(0, |at| crate::txn::marks(at, &self.session));
+        self.marks.store(marks, std::sync::atomic::Ordering::Relaxed);
+        match word {
+            "SAVEPOINT" => {}
+            "RELEASE" => self.under.lock().unwrap().retain(|_, at| {
+                *at = marks.min(*at);
+                *at > 0
+            }),
+            _ => *self.forget.lock().unwrap() = Some(Forget::Portals(marks)),
+        }
+    }
+
+    /// Lets the statement a Parse gave `name` go: a DEALLOCATE's, or a Close's.
+    fn forget_statement<S: PortalStore>(&self, store: &S, name: &str) {
+        store.rm_statement(name);
+        self.parsed.lock().unwrap().remove(name);
     }
 
     /// Run one statement the way `POST /sql` does, for a client whose role comes from its user name: in a transaction or
     /// out of one, a transaction's own words too (BEGIN, COMMIT…: `routines::one`'s, their tag and status byte said by
     /// `done`), through the statement path every door takes (`piped`: `statement::run`, which acks what it runs as its
     /// session asked, once). The door answers only what is the wire's, each as a transaction takes a statement
-    /// (`Backend::guarded`, M2): a session's SHOW and a word that does nothing here (`session_command`), `COPY … TO STDOUT`
+    /// (`Backend::guarded`, M2): a session's SHOW (`session_command`), `COPY … TO STDOUT`
     /// (`copy_out`), a DEALLOCATE of a statement only the protocol prepared (`protocols_only`); none writes anything to
     /// wait for. What it drops of pgwire's store, once it ran (`forgets`). (Its future is copied as `caught` boxes it, so
     /// each branch here is kept a few KB: a heavy, rare one is boxed where it is made.)
     async fn run(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
+        if self.block.as_ref().is_some_and(crate::txn::Opened::is_of_several) {
+            runs_alone(sql)?;
+        }
         let forget = forgets(sql);
         let out = if let Some(r) = session_command(sql) {
             self.guarded(sql, async move { Ok(r) }).await
@@ -671,7 +920,7 @@ impl Backend {
     /// another name (26000); a name both gave goes there, and `forgotten` drops the Parse's too.
     fn protocols_only(&self, forget: Option<&Forget>) -> bool {
         let Some(Forget::One(name)) = forget else { return false };
-        self.parsed.lock().unwrap().contains(name) && !crate::set::prepared(&name.to_lowercase())
+        self.parsed.lock().unwrap().contains_key(name) && !crate::set::prepared(name)
     }
 
     /// A statement, in a transaction or out of one, through the statement path every door takes (`statement::run`): read in the
@@ -681,7 +930,8 @@ impl Backend {
     /// Bind's (`values_of`), the request's, which the run binds typed in its plan or into its text by its tree.
     async fn piped(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
         let err = self.err(); // (once: S3)
-        let (text, placed, rewritten) = self.read_for_run(sql, user).await?;
+        let read = self.explained(sql, values)?.map_or(std::borrow::Cow::Borrowed(sql), |e| e.text.into()); // (its first word looked at, for any other)
+        let (text, placed, rewritten) = self.read_for_run(&read, user).await?;
         if debug() {
             eprintln!("pg {user}: {text}");
         }
@@ -695,6 +945,13 @@ impl Backend {
         let how = crate::statement::How { read: Some(!as_sent), placed, ..crate::statement::How::NONE };
         let req = crate::routines::Request { sql: text, params: values.clone(), ..Default::default() };
         let run = crate::statement::run(&self.app, req, how, who, crate::answer::Takes::KeptRows);
+        // (a prepared write's RETURNING, and a writing WITH, answers the columns its client was told, or writes nothing:
+        // `returning::promised`)
+        let promise = self.running.lock().unwrap().clone().filter(|_| crate::statement::writes_rows(sql) || is_with(sql));
+        let run = match promise {
+            Some(found) => futures::future::Either::Left(crate::returning::promised(Arc::new(move |now| found.answers(now)), run)),
+            None => futures::future::Either::Right(run),
+        };
         let spotted = |e: anyhow::Error| {
             let at = crate::codes::at(&e).filter(|_| as_sent);
             positioned(err(e), |_| at)
@@ -703,6 +960,20 @@ impl Backend {
             Some(answer) => self.response(answer.whole().await.map_err(&err)?, sql, values, user, format).await,
             None => Ok(Response::EmptyQuery), // (its rows went to `told` as its plan made them, typed there: only the statement's end is left)
         }
+    }
+
+    /// `sql`, when it is an EXPLAIN, as this door reads it (`explain::of_postgres`): with the statement its EXECUTE runs, the
+    /// session's or a Parse's, and each `$i` that has no value as NULL.
+    fn explained(&self, sql: &str, values: &Values) -> PgWireResult<Option<crate::explain::Asked>> {
+        if !crate::explain::asked(sql) {
+            return Ok(None);
+        }
+        let parsed = |name: &str| self.parsed.lock().unwrap().get(name)?.as_ref().map(|kept| kept.statement.sql.clone());
+        let mut asked = crate::explain::of_postgres(sql, |execute| crate::set::explains(execute, parsed)).map_err(self.err())?;
+        if asked.open && values.is_empty() {
+            asked.text = nulled(&asked.text);
+        }
+        Ok(Some(asked))
     }
 
     /// `sql` as the door sends it to the statement path: placed by the session's search path first where a key lookup or
@@ -733,17 +1004,19 @@ impl Backend {
     /// answer with no columns (a plan that made no batch, a remembered empty answer) is planned for them (`planned_columns`).
     async fn response(&self, whole: crate::answer::Whole, sql: &str, values: &Values, user: &str, format: &Format) -> PgWireResult<Response> {
         if !whole.is_rows() {
+            self.after_word(&whole.status);
             return Ok(done(&whole.status, sql));
         }
         let crate::answer::Whole { schema, rows: batches, status } = whole;
         // (a plain EXPLAIN in Postgres's text shape, this door's format entry, its width from its query's columns:
-        // `explain::in_postgres_shape`)
-        let batches = match crate::explain::plain(sql, None) {
-            Some(query) => {
+        // `explain::in_postgres_shape`; or in its JSON's, from its query's plan: `explain::in_postgres_json`)
+        let batches = match self.explained(sql, values)? {
+            Some(crate::explain::Asked { json: true, query, text, .. }) => Box::pin(self.plan_as_json(query.as_deref(), &text, values, user)).await?,
+            Some(crate::explain::Asked { query: Some(query), .. }) => {
                 let columns = Box::pin(self.planned_columns(&query, values, user)).await?;
                 crate::explain::in_postgres_shape(batches, &columns).map_err(self.err())?
             }
-            None => batches,
+            _ => batches,
         };
         let schema = match batches.first() {
             Some(b) => b.schema(),
@@ -751,10 +1024,10 @@ impl Backend {
             None => schema,
         };
         let shape = self.shape_of(sql).await;
-        let schema = crate::pg_types::typed(&schema, &shape);
-        let mut answer = rows(&schema, batches, format)?;
-        if let Some(prefix) = rows_tag(status.kind.as_ref()) {
-            answer.command_tag = prefix;
+        let schema = self.as_told(crate::pg_types::typed(&schema, &shape));
+        let mut answer = rows(&schema, &shape.places, batches, format)?;
+        if let Some(tag) = rows_tag(status.kind.as_ref()).or_else(|| uncounted(sql).map(String::from)) {
+            answer.command_tag = tag;
         }
         if status.kind.is_some() {
             // (its kind and a count of its own, a RETURNING's rows written, kept as its End: the door's writer tags it so
@@ -763,6 +1036,20 @@ impl Backend {
             *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(kept))));
         }
         Ok(Response::Query(answer))
+    }
+
+    /// The columns an answer of `schema`'s goes out as: its own, or those a Describe told the client of the prepared
+    /// statement running, where they differ. The client reads the rows by those (an Execute sends none), so each value is
+    /// cast to its column's (`each_row`); whether the statement still answers them is `answered`'s to say, before a row goes.
+    fn as_told(&self, schema: Arc<Schema>) -> Arc<Schema> {
+        let running = self.running.lock().unwrap();
+        let Some((found, told)) = running.as_ref().and_then(|found| Some((found, found.told()?))).filter(|(_, told)| !alike(told, &schema)) else { return schema };
+        *found.sent.lock().unwrap() = Some(schema.clone());
+        if told.fields().len() != schema.fields().len() {
+            return schema; // (`answered` refuses it)
+        }
+        let fields = told.fields().iter().zip(schema.fields()).map(|(told, own)| if typed_as(told) == typed_as(own) { own.clone() } else { told.clone() });
+        Arc::new(Schema::new(fields.collect::<Fields>())) // (one of the same type keeps its own Arrow type: a numeric its scale)
     }
 
     /// The Postgres types of `sql`'s rows as the client wrote it (its uuids, enums and names, which the plan's Arrow types
@@ -784,7 +1071,7 @@ impl Backend {
         let scope = self.scope();
         if !crate::temp::mentioned(&written) {
             if let Ok(Some(p)) = crate::serve::point(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
-                return Arc::new(p.types().into());
+                return Arc::new(p.shape(&scope));
             }
         }
         crate::pg_types::columns_kept(&self.app.lake, &written, &scope).await
@@ -793,12 +1080,28 @@ impl Backend {
     /// The columns of a query that answered no rows and no schema, planned and not run, as the run read it (the door's text,
     /// its `$name`s bound, its macros expanded); an EXECUTE's statement with each `$i` as NULL, as Describe plans one.
     async fn planned_columns(&self, sql: &str, values: &Values, user: &str) -> PgWireResult<Arc<Schema>> {
+        self.schema(&self.to_plan(sql, values, user).await?, user).await
+    }
+
+    /// The JSON plan of `query` (`explain::in_postgres_json`), planned as `planned_columns` plans one, or, with none, of the
+    /// write that `text`, its EXPLAIN, explains.
+    async fn plan_as_json(&self, query: Option<&str>, text: &str, values: &Values, user: &str) -> PgWireResult<Vec<RecordBatch>> {
+        let sql = match query {
+            Some(query) => crate::sys::planned(&self.to_plan(query, values, user).await?).map_err(self.err())?.to_string(),
+            None => "SELECT 1".into(), // (a write's says no step below it)
+        };
+        let ctx = self.session(&sql, user).await?;
+        let plan = crate::engine::planned(&ctx, &sql).await.map_err(self.err())?;
+        crate::explain::in_postgres_json(&ctx.state(), query.map(|_| &plan), text).await.map_err(self.err())
+    }
+
+    /// `sql`, a query, as its run reads it, to be planned and not run (`planned_columns`).
+    async fn to_plan(&self, sql: &str, values: &Values, user: &str) -> PgWireResult<String> {
         let executed = crate::set::executed(sql).map(|s| nulled(&s));
         let given = (!values.is_empty()).then(|| bound(sql, values)).transpose().map_err(self.err())?; // (a Bind's values written in, as its Describe plans them)
         let (text, _, _) = self.read_for_run(executed.as_deref().or(given.as_deref()).unwrap_or(sql), user).await?;
         let bound = crate::vars::bound(&text).map_err(self.err())?;
-        let expanded = crate::routines::expand(&self.app.lake, &bound, &self.scope()).await.map_err(self.err())?;
-        self.schema(&expanded, user).await
+        crate::routines::expand(&self.app.lake, &bound, &self.scope()).await.map_err(self.err())
     }
 
     /// `run`, the notices its procedures send (what they print) sent first: psql shows NOTICE. They wait in the client's
@@ -811,8 +1114,10 @@ impl Backend {
     async fn told<C: Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, user: &str, sql: &str, values: Values, format: &Format, streams: bool) -> PgWireResult<Response> {
         let t0 = crate::clock::Instant::now();
         *self.ended.lock().unwrap() = None; // (an earlier statement's End: none. A collected answer's own count sets one, `response`)
+        self.runs(t0, sql);
         let me = self.me.upgrade().expect("its connection holds it");
-        let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
+        let (u, q, f) = (user.to_string(), Arc::<str>::from(sql), format.clone());
+        *self.text.lock().unwrap() = q.clone();
         self.signed().await?; // (`caught` reads who it is: `who`)
         // (boxed where it is made: a statement's future is big, and the scopes around it would each move it; `query::told`
         // takes it boxed)
@@ -845,12 +1150,19 @@ impl Backend {
         out
     }
 
+    /// Its connection runs `sql` from `at` on (`pg_stat_activity`).
+    fn runs(&self, at: crate::clock::Instant, sql: &str) {
+        if let Some(c) = self.connection.get() {
+            c.runs(at, sql);
+        }
+    }
+
     /// An answer handed to `told` as its plan makes it: its rows as DataRows, encoded a batch at a time as the client takes
     /// them, typed by the statement's columns (`shape_of`). One whose statement fails after its rows ends with that
     /// error, an ErrorResponse after them, never as if whole; a suspended portal holds it between Executes.
     fn streamed(&self, answer: crate::answer::Answer, shape: &crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
-        let schema = crate::pg_types::typed(&answer.schema, shape);
-        let (info, types) = fields(&schema, &|i| format.format_for(i));
+        let schema = self.as_told(crate::pg_types::typed(&answer.schema, shape));
+        let (info, types) = fields(&schema, &shape.places, &|i| format_of(format, i));
         let (each, marked, failed) = (info.clone(), schema.fields().clone(), self.err());
         let ended = crate::answer::Ended::default();
         let rows = futures::StreamExt::flat_map(answer.batches_then(ended.clone()), move |b| {
@@ -858,7 +1170,7 @@ impl Backend {
                 Ok(b) => each_row(&b, &marked, &types, |cols, i| {
                     let mut row = DataRowEncoder::new(each.clone());
                     for (c, f) in cols.iter().zip(each.iter()) {
-                        field!(&mut row, c, i, f.datatype())?;
+                        encode(&mut row, c, i..i + 1, f.datatype())?;
                     }
                     Ok(row.take_row())
                 }),
@@ -883,10 +1195,10 @@ impl Backend {
         Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P01".into(), "this node is stopping: connect to another node".into()))))
     }
 
-    /// `run`, a panic in it answered as an error (`panics.rs`); in a transaction, an error fails it.
+    /// `run`, a panic in it answered as an error (`panics.rs`). An error fails the open transaction as the client is told it (`Pg::refused`).
     async fn caught(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
         if let Some(b) = self.stopping()? {
-            *self.taken.lock().unwrap() = Some(b); // (held until this message's answer is written: `on_query`, `on_sync`, ADR-079)
+            *self.taken.lock().unwrap() = Some(b); // (held until this message's answer is written: `ready`, ADR-079)
         }
         // (boxed where it is made, as each statement future here is: moved by value through `panics::door`,
         // `audit::statement` and `authored::door`, its 100 KB and more were copied at each, 60% of a remembered answer's
@@ -894,13 +1206,10 @@ impl Backend {
         let answered = Box::pin(self.run(user, sql, values, format));
         let run = async { crate::panics::door(&self.app.lake.node, answered).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
         let by = self.who();
-        let out = crate::audit::statement(&self.app, Some(&by), sql, run).await;
-        if let Err(e) = &out {
-            if crate::text::control(sql).is_none() {
-                crate::txn::failed(&said(e)); // (its words as the client reads them, which a later statement's 25P02 quotes)
-            }
+        match self.fetched.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            false => crate::audit::statement(&self.app, Some(&by), sql, run).await,
+            true => crate::audit::fetched(Box::pin(crate::audit::statement(&self.app, Some(&by), sql, run))).await,
         }
-        out
     }
 
     /// Whoever signed in on this connection (nobody, before).
@@ -986,18 +1295,6 @@ impl Backend {
         }
     }
 
-    /// A statement pgwire cancelled (a cancel request, psql's Ctrl-C), or one the node stopped for memory
-    /// (`oom.rs`), is dropped before it reaches `caught`, which would fail its transaction: here it does,
-    /// as the error would have.
-    fn cancelled<T>(&self, out: &PgWireResult<T>) {
-        let why = match out {
-            Err(PgWireError::QueryCanceled) => "canceling statement due to user request",
-            Err(PgWireError::UserError(e)) if e.message == crate::oom::OOM => crate::oom::OOM,
-            _ => return,
-        };
-        crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(why));
-    }
-
     /// `COPY … TO STDOUT`: the rows, one COPY message each.
     async fn copy_out(&self, c: Copy) -> PgWireResult<Response> {
         let sql = match &c.query {
@@ -1012,34 +1309,53 @@ impl Backend {
             None => self.schema(&ran, "").await?,
         };
         // (typed as RowDescription types an answer, so binary COPY sends a jsonb's version byte and a uuid's 16 bytes)
-        let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &ran, &scope).await); // (the text it ran: its names placed, so a table found under the session's search path is typed)
-        let format = if c.format == "binary" { FieldFormat::Binary } else { FieldFormat::Text };
-        let (info, types) = fields(&schema, &|_| format);
+        let schema = crate::pg_types::typed(&schema, &*self.shape_of(&sql).await); // (from its text as it came, as an answer's: the text it ran has a `::uuid` as a function's call)
+        let binary = c.format == "binary";
+        let (info, types) = fields(&schema, &[], &|_| if binary { FieldFormat::Binary } else { FieldFormat::Text });
         let pg_types: Vec<Type> = info.iter().map(|f| f.datatype().clone()).collect();
-        let mut enc = match c.format.as_str() {
-            "binary" => CopyEncoder::new_binary(info.clone()),
-            "csv" => CopyEncoder::new_csv(info.clone(), CopyCsvOptions { delimiter: c.delimiter.unwrap_or(',').to_string().as_str().into(), null_string: c.null.clone().unwrap_or_default().as_str().into(), ..Default::default() }),
-            _ => CopyEncoder::new_text(info.clone(), CopyTextOptions { delimiter: c.delimiter.unwrap_or('\t').to_string().as_str().into(), null_string: c.null.clone().unwrap_or("\\N".into()).as_str().into() }),
+        let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+        if let Err(left_out) = c.lines.names(&names) {
+            // (its column list may leave out one that its table has: only one that the table, or the query, hasn't is 42703)
+            let all: Vec<String> = match c.columns.is_empty() {
+                true => names,
+                false => Box::pin(self.planned_columns(&format!("SELECT * FROM {}", c.table), &Values::new(), "")).await?.fields().iter().map(|f| f.name().clone()).collect(),
+            };
+            let table = c.query.is_none().then(|| crate::text::object_of(&c.table));
+            c.lines.known(table.as_deref(), &all, &scope).map_err(self.err())?;
+            return Err(self.err()(left_out));
+        }
+        let mut header = bytes::BytesMut::new();
+        if c.lines.header != crate::pg_copy::Header::No {
+            names.iter().enumerate().for_each(|(i, name)| c.lines.write(&mut header, (i, names.len()), Some(name.as_bytes()), false));
+        }
+        let quoted = names.iter().map(|n| c.lines.quotes(n));
+        let mut out = CopyRows {
+            binary: binary.then(|| CopyEncoder::new_binary(info.clone())),
+            columns: pg_types.iter().cloned().zip(quoted).collect(),
+            lines: c.lines,
+            at: 0,
+            value: Default::default(),
+            line: Default::default(),
         };
-        let mut header = (c.header && c.format == "csv").then(|| {
-            let names = schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(&c.delimiter.unwrap_or(',').to_string());
-            bytes::Bytes::from(names + "\n")
-        });
         let marked = schema.fields().clone();
+        let count = batches.iter().map(|b| b.num_rows() as u64).sum();
+        *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(crate::answer::Status { rows: Some(count), ..Default::default() })))); // (its tag's: `copied_out`)
         let mut rows = batches.into_iter().flat_map(move |b| each_row(&b, &marked, &types, |cols, i| {
             for (col, t) in cols.iter().zip(&pg_types) {
-                field!(&mut enc, col, i, t)?;
+                encode(&mut out, col, i..i + 1, t)?;
             }
-            Ok(enc.take_copy())
+            Ok(out.take())
         }));
-        // The header goes in with the first row: COPY's count is of messages, and it isn't a row.
-        let first = match (header.take(), rows.next()) {
-            (Some(h), Some(Ok(row))) => Some(Ok(CopyData::new([h, row.data].concat().into()))),
-            (Some(h), None) => Some(Ok(CopyData::new(h))),
-            (_, row) => row,
+        // (the header goes in with the first row; a binary COPY's is in its first row's already, as pgwire writes it: with no
+        // row, it is a message of its own)
+        let first = match rows.next() {
+            Some(Ok(row)) if !header.is_empty() => Some(Ok(CopyData::new([header.freeze(), row.data].concat().into()))),
+            None if binary => Some(Ok(CopyData::new(bytes::Bytes::from_static(b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0")))),
+            None if !header.is_empty() => Some(Ok(CopyData::new(header.freeze()))),
+            row => row,
         };
         let data = stream::iter(first.into_iter().chain(rows));
-        Ok(Response::CopyOut(CopyResponse::new(if c.format == "binary" { 1 } else { 0 }, schema.fields().len(), data)))
+        Ok(Response::CopyOut(CopyResponse::new(if binary { 1 } else { 0 }, schema.fields().len(), data)))
     }
 
     /// A `COPY … TO STDOUT`'s query's rows, as the statement path runs a plain query (`statement::plain_of`: its `$name`s
@@ -1056,7 +1372,14 @@ impl Backend {
         }
     }
 
-    /// `COPY t FROM STDIN` (`sql`, as the client sent it): what is to come, noted on the connection (`on_copy_data` gathers
+    /// `copy_in`, in the connection's session, as whoever signs in now.
+    async fn copy_from<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, sql: &str, c: Copy) -> PgWireResult<Response> {
+        self.runs(crate::clock::now(), sql);
+        self.signed().await?;
+        crate::temp::SESSION.scope(self.named(), self.copy_in(client, sql, c)).await
+    }
+
+    /// `COPY t FROM STDIN` (`sql`, as the client sent it): what is to come, noted on the connection (`copy_data` gathers
     /// it). It is a statement, held from here to its end as `caught` holds one (`audit::Held`): refused while this node
     /// stops, in its user's quota and timeout, one line of the audit log and of `pondra.history` as it ends, or now if it
     /// is refused; and counted by the drain until it ends, as an answer sent in pieces is (`Drain::carried`).
@@ -1066,32 +1389,28 @@ impl Backend {
         let (begun, unseen) = crate::rights::noting(self.copy_begun(client, c)).await; // (a table it can't see: refused in the audit log)
         held.told_unseen(unseen);
         let (copy, n, kept) = begun.inspect_err(|e| held.end(Some(said(e))))?;
-        let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `on_query`, `on_execute`)
-        let left = held.left();
-        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, _talking: crate::txn::talking(self.named()), kept, kept_bytes: 0 });
-        if let Some(left) = left {
-            self.app.lake.node.tasks.spawn_as(crate::auth::Door, stop_copy_at(self.me.clone(), left)); // (its timeout, while its client is quiet)
-        }
-        Ok(Response::CopyIn(CopyResponse::new(0, n, stream::empty())))
-    }
-
-    /// A COPY whose rows its transaction keeps (`Pending::kept`) failed, or its client gave it up: so does the transaction, as
-    /// Postgres's does, so its COMMIT can't write the chunks kept before (a ROLLBACK then, 25P02 until it ends).
-    fn copy_failed(&self, p: &Pending, e: &PgWireError) {
-        if p.kept.is_some() {
-            crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(&said(e)));
-        }
+        let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `go_on`, `on_execute`)
+        let format = i8::from(copy.format == "binary"); // (each column's, as the client reads it before it sends its rows)
+        *self.copy.lock().unwrap() = Some(Pending { ends: crate::pg_copy::RowEnds::of(&copy.lines), copy, data: vec![], headed: false, rows: 0, lines: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, _talking: crate::txn::talking(self.named()), kept, kept_bytes: 0 });
+        Ok(Response::CopyIn(CopyResponse::new(format, n, stream::empty())))
     }
 
     /// `copy_in`'s checks: the COPY with its table resolved, how many columns it sends, and the open transaction that keeps
     /// its rows (`txn::copy_kept`), if one does.
     async fn copy_begun<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, c: Copy) -> PgWireResult<(Copy, usize, Option<String>)> {
-        let refuse = |why: &str| Err(self.err()(anyhow::anyhow!("{why}")));
-        if c.query.is_some() || c.format == "binary" {
-            return refuse("COPY FROM STDIN takes a table, in text or CSV");
-        }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
         let placed = crate::path::table(&self.app.lake, &c.table, &self.scope()).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
+        let placed = crate::text::object_of(&placed); // (by its name, not as SQL writes it: `"Vv"` is Vv, `"public"."vv"` is public.vv)
+        if let Ok(rules) = crate::temp::rules_of(&placed) {
+            // (this session's temporary table shadows a lake's of the name, and takes a COPY as it takes an INSERT: with no right
+            // asked, at once in a transaction too)
+            crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
+            let n = c.fills(&placed, &rules, &self.scope()).map_err(self.err())?.len();
+            if crate::temp::outlives_rollback(&placed) {
+                let _ = client.feed(notice(crate::answer::Notice::notice(COPIED_AT_ONCE))).await; // (as below)
+            }
+            return Ok((Copy { table: placed, temporary: true, ..c }, n, None));
+        }
         crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
         // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
         // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
@@ -1099,6 +1418,8 @@ impl Backend {
         // transaction refuse the COPY (25006, 25P02).
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
         let (other, table) = crate::ddl::resolve(&self.app.lake, &placed).await.map_err(self.err())?;
+        // (sent with others and no BEGIN: its rows go to the log as they come, as they do sent alone, once what those wrote has landed)
+        crate::txn::apart(&self.app).await.map_err(self.err())?;
         if other.is_some() {
             // (another database's table: its rows go to its own leader a chunk at a time, `Writer::open`. A transaction here
             // doesn't keep them yet: into an agent's own branch it runs at once with a notice, `txn::on_branch`, step 6 piece
@@ -1107,15 +1428,15 @@ impl Backend {
                 let Some(note) = crate::txn::on_branch("COPY", &placed, &self.scope()).map_err(self.err())? else {
                     return Err(self.err()(crate::codes::coded("0A000", format!("COPY into another database's table ({placed}) runs outside a transaction for now: run it with autocommit on"))));
                 };
-                let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
+                let _ = client.feed(PgWireBackendMessage::NoticeResponse(graded(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into())))).await; // (written with CopyInResponse: `told`)
             }
             let writer = copy_writer(&self.app, self.who(), &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
-            let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
+            let n = c.fills(&placed, writer.rules(), &self.scope()).map_err(self.err())?.len();
             return Ok((Copy { table: placed, ..c }, n, None));
         }
         // (into a table this transaction renamed: its renames at once first, and the COPY kept as into any table: T3c)
         if let Some(note) = Box::pin(crate::txn::renamed_first(&self.app, &table)).await.map_err(self.err())? {
-            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await;
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(graded(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into())))).await;
         }
         let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
         if kept.is_none() && crate::txn::open() {
@@ -1124,16 +1445,16 @@ impl Backend {
                 Some(_) => Box::pin(crate::txn::made_at_once(&self.app, &[])).await.map_err(self.err())?,
                 None => None,
             };
-            let mut note = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it".to_string();
+            let mut note = COPIED_AT_ONCE.to_string();
             if let Some(ran) = ran {
                 note += &format!(". So did {ran} before it in this transaction");
             }
-            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(graded(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into())))).await; // (written with CopyInResponse: `told`)
         }
         // (the caller's rights first, as every row door asks them (`writer::may`), and again for each chunk (`load`): a
         // keyed table's rows replace their keys', UPDATE too; a `_deleted` column named may delete them: S11)
         let writer = copy_writer(&self.app, self.who(), &table, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
-        let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
+        let n = c.fills(&table, writer.rules(), &self.scope()).map_err(self.err())?.len();
         Ok((Copy { table, ..c }, n, kept))
     }
 
@@ -1144,83 +1465,114 @@ impl Backend {
             return Ok(());
         }
         let err = self.err();
-        let csv = p.copy.format == "csv";
-        let cut = if all { p.data.len() } else { p.ends.end(&p.data, csv) };
-        let mut chunk: Vec<u8> = p.data.drain(..cut).collect();
-        p.ends.taken(cut);
-        if let Some(end) = crate::pg_copy::data_end(&chunk, csv).map_err(&err)? {
-            chunk.truncate(end);
-            p.ended = true;
-            p.data.clear(); // (what comes after the marker is not read)
+        let binary = p.copy.format == "binary";
+        if binary && !p.headed {
+            let header = crate::pg_copy::header(&p.data).map_err(&err)?;
+            p.data.drain(..header);
+            p.headed = true;
         }
-        if chunk.is_empty() {
+        let cut = match binary {
+            _ if all => p.data.len(),
+            true => crate::pg_copy::tuples_end(&p.data),
+            false => p.ends.end(&p.data, p.copy.format == "csv"),
+        };
+        let mut chunk: Vec<u8> = p.data.drain(..cut).collect();
+        if !binary {
+            p.ends.taken(cut);
+            if let Some(end) = crate::pg_copy::data_end(&chunk, &p.copy.lines, p.ends.cr).map_err(&err)? {
+                chunk.truncate(end);
+                p.ended = true;
+                p.data.clear(); // (what comes after the marker is not read)
+            }
+        }
+        // (data that ends without its header line matches no HEADER MATCH: read below, and refused there)
+        let unmatched = p.lines == 0 && (all || p.ended) && p.copy.lines.header == crate::pg_copy::Header::Match;
+        if chunk.is_empty() && !unmatched {
             return Ok(()); // (no whole line yet, or the marker comes first)
         }
-        let header = p.copy.header && p.seq == 0;
-        // (both formats read Postgres's UTF-8 only: a chunk that isn't is refused before any line is read)
-        let text = crate::pg_bytea::checked_utf8(&chunk).map_err(|b| err(crate::codes::coded(b.code, b.message)))?;
+        // (text and CSV read Postgres's UTF-8 only: a chunk that isn't is refused before any line is read. A binary one has no
+        // text of its own: each of its texts is read so, `pg_values::field_text`)
+        let text = match binary {
+            true => "",
+            false => crate::pg_bytea::checked_utf8(&chunk).map_err(|b| err(crate::codes::coded(b.code, b.message)))?,
+        };
         // Each chunk is written by the caller as it is now: signed in again once who may do what changed (`signed`: one
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
         let author = p.held.author(&who); // (who made these rows, under the COPY's statement id, W1: `txn::copied`, and its Src)
-        let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
-        let rules = writer.rules().clone();
-        let table = rules.schema.clone(); // (SQL's names: ADR-022)
-        let given: Vec<String> = if p.copy.columns.is_empty() { rules.order.iter().filter(|c| *c != "_deleted").cloned().collect() } else { p.copy.columns.clone() }; // (as `SELECT *` shows it)
-        let schema = Arc::new(Schema::new(given.iter().map(|c| table.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>().map_err(|e| err(e.into()))?));
-        let null = p.copy.null.clone().unwrap_or(if csv { String::new() } else { "\\N".into() });
-        let delimiter = p.copy.delimiter.unwrap_or(if csv { ',' } else { '\t' }) as u8;
-        // each chunk as text columns, read as its format says; `pg_copy::typed` makes them the table's types
-        let sets: Vec<Vec<ArrayRef>> = match csv {
-            true => {
-                let null = regex::Regex::new(&format!("^{}$", regex::escape(&null))).map_err(|e| err(e.into()))?;
-                let as_text = Arc::new(Schema::new(schema.fields().iter().map(|f| Field::new(f.name(), DataType::Utf8, true)).collect::<Vec<_>>()));
-                let reader = datafusion::arrow::csv::ReaderBuilder::new(as_text.clone()).with_header(header).with_delimiter(delimiter).with_null_regex(null);
-                let lines = crate::pg_copy::csv_blank_lines(text);
-                let batches = reader.build(std::io::Cursor::new(lines.as_bytes())).map_err(|e| err(copy_refused(&given, e)))?.collect::<Result<Vec<_>, _>>().map_err(|e| err(copy_refused(&given, e)))?;
-                // (one set for the chunk, as text's: the reader's 1,024-row batches were each a commit of their own, waited for
-                // in turn, and a row refused left the ones before it written: 12-01 audit M3)
-                match batches.is_empty() {
-                    true => vec![],
-                    false => vec![datafusion::arrow::compute::concat_batches(&as_text, &batches).map_err(|e| err(e.into()))?.columns().to_vec()],
-                }
-            }
-            false => vec![crate::pg_copy::text_columns(text, &given, delimiter, &null, header).map_err(&err)?],
+        let scope = who.scope.clone();
+        let table = p.copy.table.clone();
+        // (a temporary table is the session's, in its memory: no writer of the lake's puts its rows)
+        let writer = match p.copy.temporary {
+            true => None,
+            false => Some(crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?),
         };
-        for cols in sets {
-            // (a set with no rows is nothing to load: the CSV reader gives no batch for it)
-            if cols.first().is_none_or(|c| c.is_empty()) {
-                continue;
+        let rules = match &writer {
+            Some(w) => w.rules().clone(),
+            None => crate::temp::SESSION.sync_scope(self.named(), || crate::temp::rules_of(&table)).map_err(&err)?,
+        };
+        let given = p.copy.fills(&table, &rules, &scope).map_err(&err)?;
+        let schema = Arc::new(Schema::new(given.iter().map(|c| rules.schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>().map_err(|e| err(e.into()))?)); // (SQL's names: ADR-022)
+        // each chunk as text columns, read as its format says (`pg_copy::Chunk`, a binary one's `pg_copy::tuples`);
+        // `pg_copy::typed` makes them the table's types
+        let data = crate::pg_copy::Chunk { text, how: &p.copy.lines, first: p.lines == 0, cr: p.ends.cr };
+        let before = p.lines;
+        let refused = |r: crate::pg_copy::Refused| {
+            let line = r.context(&table, before);
+            in_line(err(r.error), line)
+        };
+        let columns = match binary {
+            true => {
+                let types: Vec<Type> = schema.fields().iter().map(|f| column_type(&rules, f)).collect();
+                let (columns, ended) = crate::pg_copy::tuples(&chunk, &given, |c, raw| crate::pg_values::field_text(&types[c], raw)).map_err(refused)?;
+                p.ended = ended;
+                columns
             }
-            let b = crate::pg_copy::typed(cols, &schema).map_err(&err)?;
-            let b = crate::rules::typed::spelled(&rules, b, true).map_err(&err)?; // (`'A0EE…'` in a uuid column as Postgres reads it)
-            let left_out = crate::rules::left_out(&rules, &given); // (the columns not given take their DEFAULT, or are null)
-            let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: Some(author.clone()) };
-            // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's
-            // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
-            // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
-            // audit M1)
-            let placed = p.copy.columns.is_empty().then(|| (p.copy.table.clone(), writer.meta().placed()));
-            let rows = match &p.kept {
-                // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
-                // table's each replacing its key's: `txn::copied`)
-                Some(id) => {
-                    let shaped = writer.shape(crate::rules::Rows::Named(b, left_out)).await.map_err(|r| err(r.into()))?;
-                    let rows = shaped.rows().num_rows() as u64;
-                    let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &p.copy.table, shaped, writer.rules(), id, &mut p.kept_bytes, &author));
-                    crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
-                    rows
-                }
-                None => {
-                    let queued = crate::log::placed_as(placed, writer.put(crate::rules::Rows::Named(b, left_out), src)).await.map_err(|r| err(r.into()))?;
-                    let rows = queued.rows.rows().num_rows() as u64;
-                    queued.ack.await.map_err(&err)?;
-                    rows
-                }
-            };
-            p.rows += rows;
-            p.seq += 1;
+            false => data.columns(&given).map_err(refused)?,
+        };
+        if !all {
+            let rows = columns.first().map_or(0, |c| c.len());
+            p.lines += if binary { rows } else { data.lines(rows) };
         }
+        if columns.first().is_none_or(|c| c.is_empty()) {
+            return Ok(()); // (a header alone is nothing to load)
+        }
+        // (`'A0EE…'` in a uuid column as Postgres reads it; in the session, whose time zone a TIMESTAMPTZ's text is read in)
+        let read = |columns: &[ArrayRef], schema: &Arc<Schema>| crate::temp::SESSION.sync_scope(self.named(), || crate::rules::typed::spelled(&rules, crate::pg_copy::typed(columns, schema)?, true));
+        let b = read(&columns, &schema).map_err(|e| {
+            // (which value it was is asked only now: the columns are read whole)
+            let one = |c: usize, values: ArrayRef| read(&[values], &Arc::new(schema.project(&[c])?)).map(|_| ());
+            let misread = if binary { crate::pg_copy::misread_tuple(&columns, &given, one) } else { data.misread(&columns, &given, one) };
+            misread.map_or_else(|| err(e), refused)
+        })?;
+        drop(columns); // (their text, up to 32 MB, isn't kept while the rows are written)
+        let left_out = crate::rules::left_out(&rules, &given); // (the columns not given take their DEFAULT, or are null)
+        let rows = crate::rules::Rows::Named(b, left_out);
+        // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's
+        // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
+        // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
+        // audit M1)
+        let placed = writer.as_ref().filter(|_| p.copy.columns.is_empty()).map(|w| (table.clone(), w.meta().placed()));
+        p.rows += match (&writer, &p.kept) {
+            (None, _) => crate::temp::SESSION.scope(self.named(), crate::temp::load(&self.app, &table, rows, &scope)).await.map_err(&err)?,
+            // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
+            // table's each replacing its key's: `txn::copied`)
+            (Some(writer), Some(id)) => {
+                let shaped = writer.shape(rows).await.map_err(|r| err(r.into()))?;
+                let n = shaped.rows().num_rows() as u64;
+                let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &table, shaped, writer.rules(), id, &mut p.kept_bytes, &author));
+                crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
+                n
+            }
+            (Some(writer), None) => {
+                let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: Some(author.clone()) };
+                let queued = crate::log::placed_as(placed, writer.put(rows, src)).await.map_err(|r| err(r.into()))?;
+                let n = queued.rows.rows().num_rows() as u64;
+                queued.ack.await.map_err(&err)?;
+                n
+            }
+        };
+        p.seq += 1;
         Ok(())
     }
 
@@ -1329,6 +1681,44 @@ fn says_nothing(sql: &str) -> bool {
 /// RETURNING's `INSERT 0`, `UPDATE`, `DELETE`, `MERGE`. None: pgwire's SELECT.
 fn rows_tag(kind: Option<&Kind>) -> Option<String> { kind.filter(|k| k.counts() && k.words() != "SELECT").map(Kind::prefix) }
 
+/// The commands whose rows Postgres sends under their word alone, with no count.
+const UNCOUNTED: [&str; 2] = ["SHOW", "EXPLAIN"];
+
+/// Which of `UNCOUNTED` the statement `sql` is, if one.
+fn uncounted(sql: &str) -> Option<&'static str> {
+    let word = crate::text::first_word(sql);
+    UNCOUNTED.into_iter().find(|u| word.get(..u.len()).is_some_and(|w| w.eq_ignore_ascii_case(u)))
+}
+
+/// The end of rows sent under `tag`, `sent` of them.
+fn rows_end(tag: &str, sent: usize) -> PgWireBackendMessage {
+    let end = match UNCOUNTED.contains(&tag) {
+        true => Tag::new(tag),
+        false => Tag::new(tag).with_rows(sent),
+    };
+    PgWireBackendMessage::CommandComplete(end.into())
+}
+
+/// How many values `sql` takes: its highest `$n`, one in a string or a comment not counted. None for a PREPARE's and a routine's,
+/// whose `$n` are their body's own: a Bind may bring any number, and brings none.
+fn takes(sql: &str) -> Option<usize> {
+    if !sql.contains('$') {
+        return Some(0);
+    }
+    let words = crate::text::first_words(sql, 5);
+    let is = |w: &str| words.first().is_some_and(|first| first == w);
+    let routine = |w: &String| ["FUNCTION", "PROCEDURE", "MACRO"].contains(&w.as_str());
+    match is("PREPARE") || is("CREATE") && words.iter().any(routine) {
+        true => None,
+        false => Some(crate::text::numbered(sql).iter().map(|(_, n)| *n).max().unwrap_or_default()),
+    }
+}
+
+/// A Bind of `values` values to the statement `name`, which takes another number of them.
+fn misfit(values: usize, name: &str, takes: usize) -> PgWireError {
+    error("08P01", format!("bind message supplies {values} parameters, but prepared statement \"{}\" requires {takes}", as_sent(name)))
+}
+
 /// `sql` with each `$i` as NULL, as Describe plans a statement it hasn't the values of (each `$i` once: `$1` is not the
 /// start of `$10`): Describe's probes and `planned_columns`.
 fn nulled(sql: &str) -> String {
@@ -1348,59 +1738,36 @@ fn tag(kind: &Kind, rows: Option<u64>) -> Tag {
     }
 }
 
-/// Postgres's session commands: `SHOW` of a Postgres setting (what the session set, or what
-/// clients expect), and a transaction's word `text::control` declines (COMMIT PREPARED) accepted. A transaction's own words
-/// (`text::control`'s) are the statement path's (`routines::one`). (`SET`, `CLOSE`, `DISCARD`
-/// and the rest: `set.rs`, `cursors.rs`.)
+/// Postgres's `SHOW` of a setting: what the session set, or what clients expect (a name no setting has is refused by the
+/// front). Every other statement is the statement path's: a transaction's word answered here would begin or end nothing.
 fn session_command(sql: &str) -> Option<Response> {
     let word = crate::text::first_word(sql).split_whitespace().next()?;
-    if !["SHOW", "BEGIN", "START", "COMMIT", "END", "ROLLBACK"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
-        return None; // (any other statement: no word upper-cased, no script read, L3)
+    if !word.eq_ignore_ascii_case("SHOW") {
+        return None; // (no word upper-cased, L3)
     }
-    if crate::text::control(sql).is_some() || crate::script::is(sql) {
-        // (a transaction's word is `txn::command`'s, through the statement path: answered here it would begin or end
-        // nothing; `BEGIN … END` that opens a block is a script's. Only these six words get here: L3)
+    let (name, column) = show_column(sql)?;
+    // (a SHOW the registry refuses, 1.1's SHOW PIPELINES, is the front's to refuse: `refusals.rs`)
+    if crate::routines::show(sql).is_some() || shows_create(sql) || crate::refusals::refusal_in(crate::registry::get(), sql).is_some() {
         return None;
     }
-    // (past a comment: dbt's. A word that is only a no-op here is refused when a comment came before it,
-    // as it was before this: a `BEGIN` answered as if it began a transaction would autocommit what follows.)
-    let commented = crate::text::first_word(sql) != sql.trim_start();
-    let first = word.to_uppercase();
-    let setting = |column: &str, v: &str| {
-        let field = Arc::new(vec![FieldInfo::new(column.into(), None, None, Type::VARCHAR, FieldFormat::Text)]);
-        let mut row = DataRowEncoder::new(field.clone());
-        row.encode_field(&v).ok()?;
-        Some(Response::Query(QueryResponse::new(field, stream::iter([Ok(row.take_row())]))))
+    // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
+    // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
+    let now = match name.as_str() {
+        "language" => crate::set::shown(&name).or(Some("pondra".into())),
+        _ => crate::set::now(&column).or_else(|| crate::pg_catalog::setting(&column)),
     };
-    match first.as_str() {
-        "START" if crate::routines::start_of(sql).is_some() => None, // (`START CALL p(…)`: a run started)
-        "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" if !commented => {
-            Some(Response::Execution(tag(&Kind::new(first.clone()), None)))
-        }
-        // (a SHOW the registry refuses, 1.1's SHOW PIPELINES, is the front's to refuse: `refusals.rs`)
-        "SHOW" if show_column(sql).is_some() && crate::routines::show(sql).is_none() && !shows_create(sql) && crate::refusals::refusal_in(crate::registry::get(), sql).is_none() => {
-            let (name, column) = show_column(sql)?;
-            // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
-            // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
-            let now = if name == "language" { crate::set::shown(&name) } else { crate::set::now(&column) };
-            setting(&column, &now.unwrap_or_else(|| match name.as_str() {
-                "language" => "pondra".into(),
-                s if s.contains("standard_conforming_strings") => "on".into(),
-                s if s.contains("transaction") => "read committed".into(),
-                s if s.contains("server_version") => "16.0".into(),
-                s if s.contains("encoding") => "UTF8".into(),
-                s if s.contains("zone") => "UTC".into(),
-                _ => String::new(),
-            }))
-        }
-        _ => None,
-    }
+    let field = Arc::new(vec![FieldInfo::new(column, None, None, Type::VARCHAR, FieldFormat::Text)]);
+    let mut row = DataRowEncoder::new(field.clone());
+    row.encode_field(&now.unwrap_or_default()).ok()?;
+    let mut answer = QueryResponse::new(field, stream::iter([Ok(row.take_row())]));
+    answer.set_command_tag("SHOW");
+    Some(Response::Query(answer))
 }
 
 /// Is `sql` a `SHOW CREATE …` (`objects::show_create`'s, which the front answers)? Two words read, nothing allocated.
 fn shows_create(sql: &str) -> bool { crate::text::first_word(sql).split_whitespace().nth(1).is_some_and(|w| w.eq_ignore_ascii_case("create")) }
 
-/// A `SHOW` that `session_command` answers: the setting's name, and the column its one row comes back in.
+/// A `SHOW` of a setting (`set::known`), as `session_command` answers one: its name, and the column its one row comes back in.
 /// Postgres names that column after the parameter (`SHOW TRANSACTION ISOLATION LEVEL` is
 /// `transaction_isolation`), and pgjdbc and psycopg read the row by that name, so Describe must say it too.
 fn show_column(sql: &str) -> Option<(String, String)> {
@@ -1416,18 +1783,18 @@ fn show_column(sql: &str) -> Option<(String, String)> {
         "time zone" => "timezone".to_string(),
         _ => name.replace(' ', "_"),
     };
-    Some((name, column))
+    crate::set::known(&column).then_some((name, column))
 }
 
 /// Result rows, each column as the Postgres type closest to its Arrow type — encoded a batch at a
 /// time, as the client takes them.
-fn rows(schema: &Schema, batches: Vec<RecordBatch>, format: &Format) -> PgWireResult<QueryResponse> {
-    let (info, types) = fields(schema, &|i| format.format_for(i));
+fn rows(schema: &Schema, places: &[Option<Place>], batches: Vec<RecordBatch>, format: &Format) -> PgWireResult<QueryResponse> {
+    let (info, types) = fields(schema, places, &|i| format_of(format, i));
     let (each, marked) = (info.clone(), schema.fields().clone());
     let rows = batches.into_iter().flat_map(move |b| each_row(&b, &marked, &types, |cols, i| {
         let mut row = DataRowEncoder::new(each.clone());
         for (c, f) in cols.iter().zip(each.iter()) {
-            field!(&mut row, c, i, f.datatype())?;
+            encode(&mut row, c, i..i + 1, f.datatype())?;
         }
         Ok(row.take_row())
     }));
@@ -1440,25 +1807,44 @@ fn statement_end(out: Result<PgWireResult<Response>, String>) -> anyhow::Result<
     match out {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(PgWireError::UserError(info))) => Err(match crate::codes::received(&info.code) {
-            Some(code) => crate::codes::coded(code, info.message.clone()),
-            None => anyhow::anyhow!(info.message.clone()),
+            Some(code) => crate::codes::coded(code, in_one(&info)),
+            None => anyhow::anyhow!(in_one(&info)),
         }),
         Ok(Err(e)) => Err(anyhow::anyhow!(e.to_string())),
         Err(panicked) => Err(anyhow::anyhow!(panicked)),
     }
 }
 
-/// Columns as Postgres sees them, and the Arrow types their values are sent as.
-fn fields(schema: &Schema, format: &dyn Fn(usize) -> FieldFormat) -> (Arc<Vec<FieldInfo>>, Vec<DataType>) {
+/// Columns as Postgres sees them (`places`: which tables' they are, `pg_types::Shape`), and the Arrow types their values are
+/// sent as.
+fn fields(schema: &Schema, places: &[Option<Place>], format: &dyn Fn(usize) -> FieldFormat) -> (Arc<Vec<FieldInfo>>, Vec<DataType>) {
     let types: Vec<(Type, DataType)> = schema.fields().iter().enumerate().map(|(i, f)| field_type(f, format(i))).collect();
-    let info = schema.fields().iter().zip(&types).enumerate().map(|(i, (f, (t, _)))| info(f, t.clone(), format(i))).collect();
+    let info = schema.fields().iter().zip(&types).enumerate().map(|(i, (f, (t, _)))| info(f, t.clone(), place(schema, places, i), format(i))).collect();
     (Arc::new(info), types.into_iter().map(|(_, a)| a).collect())
 }
 
-/// A column as RowDescription says it, whether a statement's Describe or its run sends it: its name as shown, its type, and
-/// its typmod (`typmod`).
-fn info(f: &datafusion::arrow::datatypes::Field, t: Type, format: FieldFormat) -> FieldInfo {
-    FieldInfo::new(crate::pg_names::shown(f).to_string(), None, None, t, format).with_type_modifier(typmod(f))
+/// Which table's column the `i`th of `schema` is. None is said where `places` isn't one for each: its trace went wrong.
+fn place(schema: &Schema, places: &[Option<Place>], i: usize) -> Option<Place> { places.get(i).copied().flatten().filter(|_| places.len() == schema.fields().len()) }
+
+/// A column as RowDescription says it, whether a statement's Describe or its run sends it: its name as shown, which table's it
+/// is, its type, that type's length, and its typmod (`typmod`).
+fn info(f: &datafusion::arrow::datatypes::Field, t: Type, of: Option<Place>, format: FieldFormat) -> FieldInfo {
+    let length = length(&t);
+    FieldInfo::new(crate::pg_names::shown(f).to_string(), of.map(|(table, _)| table as i32), of.map(|(_, n)| n), t, format)
+        .with_type_modifier(typmod(f, of.is_some())).with_type_size(length)
+}
+
+/// A type's length as `pg_type` says it (`typlen`), -1 for one whose values have lengths of their own.
+fn length(t: &Type) -> i16 {
+    match *t {
+        Type::BOOL | Type::CHAR => 1,
+        Type::INT2 => 2,
+        Type::INT4 | Type::FLOAT4 | Type::DATE | Type::OID => 4,
+        Type::INT8 | Type::FLOAT8 | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ => 8,
+        Type::INTERVAL | Type::UUID => 16,
+        _ if matches!(t.kind(), postgres_types::Kind::Enum(_)) => 4,
+        _ => -1,
+    }
 }
 
 /// `row(columns, i)` for each row of `b`, its columns cast to `types` first: a column of a type sent as text whose storage
@@ -1466,18 +1852,51 @@ fn info(f: &datafusion::arrow::datatypes::Field, t: Type, format: FieldFormat) -
 fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: impl FnMut(&[ArrayRef], usize) -> PgWireResult<T>) -> Vec<PgWireResult<T>> {
     let sent = |(c, (f, t)): (&ArrayRef, (&FieldRef, &DataType))| match crate::column_types::show_of(f) {
         Some(show) if *t == DataType::Utf8 => show(c),
+        // (a struct, a map, and a list Postgres has no array for, as `::text` writes them: `type_names::pg_of`)
+        _ if *t == DataType::Utf8 && crate::casts::nested(c.data_type()) => crate::casts::nested_text(c).map_err(Into::into),
+        _ if matches!(t, DataType::Interval(_) | DataType::List(_)) && apart(c.data_type()) => days_apart(c).map_err(Into::into),
         // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
         // as written, not cut here alone. 12-11 audit L6)
         // (`ts - ts`, an Arrow Duration, as the interval Postgres's is)
         _ if matches!((c.data_type(), t), (DataType::Duration(_), DataType::Interval(_))) => crate::interval_math::as_intervals(c).map_err(anyhow::Error::from),
-        // (a list with no Postgres array type here, a struct or a map: its text as a cast to text writes it)
-        _ if c.data_type().is_nested() && *t == DataType::Utf8 => crate::casts::nested_text(c).map_err(anyhow::Error::from),
-        _ => cast(c, t).map_err(anyhow::Error::from),
+        // (a value past the type its Describe told is refused, never sent as NULL: `as_told`)
+        _ => cast_with_options(c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| crate::casts::number_refusal(t, e).into()),
     };
     match b.columns().iter().zip(fields.iter().zip(types)).map(sent).collect::<anyhow::Result<Vec<_>>>() {
         Ok(cols) => (0..b.num_rows()).map(|i| row(&cols, i)).collect(),
         Err(e) => vec![Err(plain(e))],
     }
+}
+
+/// Is `t` the time between two instants, or a list of such times?
+fn apart(t: &DataType) -> bool {
+    match t {
+        DataType::Duration(_) => true,
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) => apart(f.data_type()),
+        _ => false,
+    }
+}
+
+/// The time between two instants as Postgres's `-` answers it: an interval, its whole days counted as days (`1 day 02:00:00`),
+/// in a list too (`array_agg(t - u)`), which a cast would count in hours alone.
+fn days_apart(c: &ArrayRef) -> Result<ArrayRef, datafusion::arrow::error::ArrowError> {
+    if let DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) = c.data_type() {
+        let lists = datafusion::arrow::compute::cast(c, &DataType::List(f.clone()))?; // (as `encode` reads one, whatever kind of list it is)
+        let lists = lists.as_list::<i32>();
+        let items = days_apart(lists.values())?;
+        let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+        return Ok(Arc::new(ListArray::try_new(item, lists.offsets().clone(), items, lists.nulls().cloned())?));
+    }
+    let second: i64 = match c.data_type() {
+        DataType::Duration(TimeUnit::Second) => 1,
+        DataType::Duration(TimeUnit::Millisecond) => 1_000,
+        DataType::Duration(TimeUnit::Microsecond) => 1_000_000,
+        _ => 1_000_000_000,
+    };
+    let (day, nanos) = (86_400 * second, 1_000_000_000 / second);
+    let apart = datafusion::arrow::compute::cast(c, &DataType::Int64)?;
+    let split = |v: i64| datafusion::arrow::datatypes::IntervalMonthDayNano::new(0, (v / day) as i32, v % day * nanos);
+    Ok(Arc::new(apart.as_primitive::<Int64Type>().unary::<_, IntervalMonthDayNanoType>(split)))
 }
 
 /// A column's Postgres type and the Arrow type its values are sent as: a uuid's, json's, jsonb's, a `varchar(n)`'s or a
@@ -1506,119 +1925,258 @@ fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (
 }
 
 /// A column's typmod as RowDescription sends it: a `varchar(n)`'s `n + 4`, as Postgres keeps it (every value written since
-/// writes cut trailing spaces is at most `n` characters: `rules::typed`); -1 for the rest.
-fn typmod(f: &datafusion::arrow::datatypes::Field) -> i32 {
+/// writes cut trailing spaces is at most `n` characters: `rules::typed`); a table's own numeric's precision and scale
+/// (`own`), which the plan gives an expression too and Postgres doesn't; -1 for the rest.
+fn typmod(f: &datafusion::arrow::datatypes::Field, own: bool) -> i32 {
     // (a varchar(n)'s mark is its held text, `varchar(n)`: read as it is, with no `Ty` made, since each batch asks)
     match f.metadata().get(crate::column_types::MARK).and_then(|m| crate::rules::typed::length(m)) {
         Some(n) => i32::try_from(n).map_or(-1, |n| n.saturating_add(4)),
+        None if own => crate::type_names::pg_of(f.data_type()).1,
         None => -1,
     }
 }
 
-/// The Postgres type for an Arrow type, and the Arrow type its values are sent as. The type is as Arrow's answer sends it
-/// (`answer::sent_type`: a dictionary as its values), so a column of an answer the results cache kept keeps its type.
+/// The Postgres type for an Arrow type, as the catalog and `pg_typeof` say it (`type_names::pg_of`), and the Arrow type its
+/// values are sent from. The type is as Arrow's answer sends it (`answer::sent_type`: a dictionary as its values), so a
+/// column of an answer the results cache kept keeps its type.
 pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
     let t = &crate::answer::sent_type(t); // (as Arrow's answer sends it: a dictionary as its values, a view as its string, at any depth)
+    let from = match t {
+        DataType::Decimal256(..) if format == FieldFormat::Text => DataType::Utf8, // (its text as it is; a Describe, which knows no format yet, says the same type)
+        t => sent_from(t),
+    };
+    (Type::from_oid(crate::type_names::pg_of(t).0).unwrap_or(Type::VARCHAR), from)
+}
+
+/// The Arrow type a column of `t` is cast to (`each_row`) for `encode` to read its values, in a list as in a column.
+fn sent_from(t: &DataType) -> DataType {
     match t {
-        DataType::Boolean => (Type::BOOL, DataType::Boolean),
-        DataType::Int8 | DataType::Int16 | DataType::UInt8 => (Type::INT2, DataType::Int16),
-        DataType::Int32 | DataType::UInt16 => (Type::INT4, DataType::Int32),
-        DataType::UInt32 => (Type::OID, DataType::UInt32), // (the catalog's oids: `pg_catalog.rs`)
-        DataType::Int64 => (Type::INT8, DataType::Int64),
-        DataType::UInt64 => (Type::NUMERIC, DataType::Decimal128(20, 0)), // (UBIGINT: every value, 2^63 and above too; INT8 sent those as NULL)
-        DataType::Float32 => (Type::FLOAT4, DataType::Float32),
-        DataType::Float64 => (Type::FLOAT8, DataType::Float64),
-        DataType::Decimal128(..) => (Type::NUMERIC, t.clone()), // (`Numeric`: text or binary)
-        DataType::Decimal256(..) if format == FieldFormat::Text => (Type::NUMERIC, DataType::Utf8),
-        DataType::Decimal256(..) => (Type::FLOAT8, DataType::Float64),
-        DataType::Date32 | DataType::Date64 => (Type::DATE, DataType::Date32),
-        DataType::Time32(_) | DataType::Time64(_) => (Type::TIME, DataType::Time64(TimeUnit::Microsecond)), // (`time`, as `micros_time` gives it)
-        DataType::Interval(_) | DataType::Duration(_) => (Type::INTERVAL, DataType::Interval(IntervalUnit::MonthDayNano)), // (`PgInterval`: Postgres's text and binary)
-        DataType::Timestamp(_, Some(_)) => (Type::TIMESTAMPTZ, DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))), // (an instant: sent in UTC)
-        DataType::Timestamp(..) => (Type::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, None)),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => (Type::BYTEA, DataType::Binary),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => (Type::TEXT, DataType::Utf8), // (text, as Postgres names a string expression's type)
-        // Lists as Postgres's arrays (drivers give them as lists); of other things, as text.
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
-            let of = |t: DataType| DataType::List(Arc::new(datafusion::arrow::datatypes::Field::new("item", t, true)));
-            match f.data_type() {
-                // (text[], as the catalog's pg_attribute and pg_type give a list of strings: pg_catalog.rs)
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => (Type::TEXT_ARRAY, of(DataType::Utf8)),
-                DataType::Int8 | DataType::Int16 | DataType::UInt8 => (Type::INT2_ARRAY, of(DataType::Int16)),
-                DataType::Int32 | DataType::UInt16 => (Type::INT4_ARRAY, of(DataType::Int32)),
-                DataType::Int64 => (Type::INT8_ARRAY, of(DataType::Int64)), // (a UBIGINT[] as text, below: INT8 can't hold its values)
-                DataType::UInt32 => (Type::OID_ARRAY, of(DataType::UInt32)),
-                DataType::Float16 | DataType::Float32 => (Type::FLOAT4_ARRAY, of(DataType::Float32)),
-                DataType::Float64 => (Type::FLOAT8_ARRAY, of(DataType::Float64)),
-                DataType::Boolean => (Type::BOOL_ARRAY, of(DataType::Boolean)),
-                _ => (Type::VARCHAR, DataType::Utf8),
-            }
+        DataType::Int8 | DataType::UInt8 => DataType::Int16,
+        DataType::UInt16 => DataType::Int32,
+        DataType::UInt64 => DataType::Decimal128(20, 0), // (UBIGINT: every value, 2^63 and above too; INT8 sent those as NULL)
+        DataType::Float16 => DataType::Float32,
+        DataType::Decimal32(p, s) | DataType::Decimal64(p, s) => DataType::Decimal128(*p, *s),
+        // (`Numeric`: text or binary. UInt32: the catalog's oids, `pg_catalog.rs`)
+        DataType::Boolean | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt32 | DataType::Float32 | DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => t.clone(),
+        DataType::Date32 | DataType::Date64 => DataType::Date32,
+        DataType::Time32(_) | DataType::Time64(_) => DataType::Time64(TimeUnit::Microsecond), // (`time`, as `micros_time` gives it)
+        DataType::Interval(_) | DataType::Duration(_) => DataType::Interval(IntervalUnit::MonthDayNano), // (`PgInterval`: Postgres's text and binary)
+        DataType::Timestamp(_, Some(_)) => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())), // (an instant: sent in UTC)
+        DataType::Timestamp(..) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => DataType::Binary,
+        // Lists as Postgres's arrays (drivers give them as lists), of what has one; the rest, and all else, as text.
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) if crate::type_names::pg_of(t).0 != Type::VARCHAR.oid() => {
+            DataType::List(Arc::new(Field::new("item", sent_from(f.data_type()), true)))
         }
-        _ => (Type::VARCHAR, DataType::Utf8),
+        _ => DataType::Utf8,
     }
 }
 
-/// Item `i` of a list column, as a Vec of its element type (an array's value).
-fn items<T: datafusion::arrow::datatypes::ArrowPrimitiveType>(c: &ArrayRef, i: usize) -> Vec<Option<T::Native>> {
-    let v = c.as_list::<i32>().value(i);
-    v.as_primitive::<T>().iter().collect()
+/// What takes values one at a time, each written as its Postgres type sends it: a result's row, a COPY's, an array.
+trait Encoder {
+    fn encode_field<T: postgres_types::ToSql + pgwire::types::ToSqlText>(&mut self, value: &T) -> PgWireResult<()>;
 }
 
-/// Value `i` of column `c` into a row being encoded (a result row, or a COPY row).
-macro_rules! encode {
-    ($row:expr, $c:expr, $i:expr) => {{
-        let (row, c, i) = ($row, $c, $i);
-        match c.data_type() {
-            _ if c.is_null(i) => row.encode_field(&None::<i32>),
-            DataType::Boolean => row.encode_field(&c.as_boolean().value(i)),
-            DataType::Int16 => row.encode_field(&c.as_primitive::<Int16Type>().value(i)),
-            DataType::Int32 => row.encode_field(&c.as_primitive::<Int32Type>().value(i)),
-            DataType::Int64 => row.encode_field(&c.as_primitive::<Int64Type>().value(i)),
-            DataType::UInt32 => row.encode_field(&c.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(i)),
-            DataType::Float32 => row.encode_field(&c.as_primitive::<Float32Type>().value(i)),
-            DataType::Float64 => row.encode_field(&c.as_primitive::<Float64Type>().value(i)),
-            DataType::Date32 => row.encode_field(&c.as_primitive::<Date32Type>().value_as_date(i)),
-            DataType::Time64(_) => row.encode_field(&PgTime(c.as_primitive::<Time64MicrosecondType>().value(i))),
-            DataType::Interval(_) => row.encode_field(&PgInterval::of(c.as_primitive::<IntervalMonthDayNanoType>().value(i))),
-            DataType::Timestamp(_, zone) => row.encode_field(&c.as_primitive::<TimestampMicrosecondType>().value_as_datetime(i).map(|at| PgStamp { at, zoned: zone.is_some() })),
-            DataType::Binary => row.encode_field(&c.as_binary::<i32>().value(i)),
-            DataType::List(f) => match f.data_type() {
-                DataType::Utf8 => row.encode_field(&c.as_list::<i32>().value(i).as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect::<Vec<_>>()),
-                DataType::Int16 => row.encode_field(&items::<Int16Type>(c, i)),
-                DataType::Int32 => row.encode_field(&items::<Int32Type>(c, i)),
-                DataType::Int64 => row.encode_field(&items::<Int64Type>(c, i)),
-                DataType::UInt32 => row.encode_field(&items::<datafusion::arrow::datatypes::UInt32Type>(c, i)),
-                DataType::Float32 => row.encode_field(&items::<Float32Type>(c, i)),
-                DataType::Float64 => row.encode_field(&items::<Float64Type>(c, i)),
-                DataType::Boolean => row.encode_field(&c.as_list::<i32>().value(i).as_boolean().iter().collect::<Vec<_>>()),
-                _ => row.encode_field(&None::<i32>),
-            },
-            DataType::Decimal128(..) => row.encode_field(&Numeric(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>().value_as_string(i))),
-            _ => row.encode_field(&c.as_string::<i32>().value(i)),
-        }
-    }};
+impl Encoder for DataRowEncoder {
+    fn encode_field<T: postgres_types::ToSql + pgwire::types::ToSqlText>(&mut self, value: &T) -> PgWireResult<()> { DataRowEncoder::encode_field(self, value) }
 }
-use encode;
 
-/// One column's value in a row or a COPY's line, as its Postgres type sends it: a uuid, json or jsonb as its
-/// own type (`PgUuid`, `PgJson`), anything else as its Arrow type says (`encode!`). `t` is the column's type.
-macro_rules! field {
-    ($row:expr, $c:expr, $i:expr, $t:expr) => {{
-        let (c, i, t): (&datafusion::arrow::array::ArrayRef, usize, &Type) = ($c, $i, $t);
-        if c.is_null(i) {
-            encode!($row, c, i)
-        } else if *t == Type::UUID {
-            $row.encode_field(&PgUuid(c.as_string::<i32>().value(i).to_string()))
-        } else if *t == Type::JSON || *t == Type::JSONB {
-            $row.encode_field(&PgJson(c.as_string::<i32>().value(i).to_string()))
-        } else if *t == Type::INET {
-            $row.encode_field(&PgInet(c.as_fixed_size_binary().value(i).to_vec()))
-        } else {
-            encode!($row, c, i)
-        }
-    }};
+/// Values `at` of column `c` into what is being written, `row`: a row's one value, or an array's items. `t` is their type: a
+/// uuid, json or jsonb goes as its own (`PgUuid`, `PgJson`), anything else as its Arrow type says (`sent_from`), which is
+/// matched once for all of `at` (an embedding is 1,536 items).
+fn encode<E: Encoder>(row: &mut E, c: &ArrayRef, at: std::ops::Range<usize>, t: &Type) -> PgWireResult<()> {
+    macro_rules! each {
+        ($column:expr, |$a:ident, $i:ident| $value:expr) => {{
+            let $a = $column;
+            for $i in at {
+                match $a.is_null($i) {
+                    true => row.encode_field(&None::<i32>)?,
+                    false => row.encode_field(&$value)?,
+                }
+            }
+        }};
+    }
+    match c.data_type() {
+        DataType::Boolean => each!(c.as_boolean(), |a, i| a.value(i)),
+        DataType::Int16 => each!(c.as_primitive::<Int16Type>(), |a, i| a.value(i)),
+        DataType::Int32 => each!(c.as_primitive::<Int32Type>(), |a, i| a.value(i)),
+        DataType::Int64 => each!(c.as_primitive::<Int64Type>(), |a, i| a.value(i)),
+        DataType::UInt32 => each!(c.as_primitive::<datafusion::arrow::datatypes::UInt32Type>(), |a, i| a.value(i)),
+        DataType::Float32 => each!(c.as_primitive::<Float32Type>(), |a, i| PgFloat(a.value(i))),
+        DataType::Float64 => each!(c.as_primitive::<Float64Type>(), |a, i| PgFloat(a.value(i))),
+        DataType::Date32 => each!(c.as_primitive::<Date32Type>(), |a, i| a.value_as_date(i)),
+        DataType::Time64(_) => each!(c.as_primitive::<Time64MicrosecondType>(), |a, i| PgTime(a.value(i))),
+        DataType::Interval(_) => each!(c.as_primitive::<IntervalMonthDayNanoType>(), |a, i| PgInterval::of(a.value(i))),
+        DataType::Timestamp(_, zone) => each!(c.as_primitive::<TimestampMicrosecondType>(), |a, i| a.value_as_datetime(i).map(|at| PgStamp { at, zoned: zone.is_some() })),
+        DataType::Binary => each!(c.as_binary::<i32>(), |a, i| a.value(i)),
+        DataType::FixedSizeBinary(_) => each!(c.as_fixed_size_binary(), |a, i| PgInet(a.value(i).to_vec())), // (an INET's: every other goes as Binary)
+        DataType::Decimal128(..) => each!(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>(), |a, i| Numeric(a.value_as_string(i))),
+        DataType::Decimal256(..) => each!(c.as_primitive::<datafusion::arrow::datatypes::Decimal256Type>(), |a, i| Numeric(a.value_as_string(i))),
+        DataType::List(_) => each!(c.as_list::<i32>(), |a, i| PgArray::of(a.value(i))?),
+        _ if *t == Type::UUID => each!(c.as_string::<i32>(), |a, i| PgUuid(a.value(i).to_string())),
+        _ if *t == Type::JSON || *t == Type::JSONB => each!(c.as_string::<i32>(), |a, i| PgJson(a.value(i).to_string())),
+        _ => each!(c.as_string::<i32>(), |a, i| a.value(i)),
+    }
+    Ok(())
 }
-use field;
+
+/// A list as Postgres sends an array: `{1,NULL,3}`, or `array_send`'s bytes. Its items go as a column's values of their type
+/// do (`encode`).
+#[derive(Debug)]
+struct PgArray {
+    items: ArrayRef,  // (the innermost lists', one after another)
+    dims: Vec<usize>, // (how many each dimension has; no dimension for an array of nothing, as Postgres has it)
+}
+
+impl PgArray {
+    /// `items`, a list's. Lists among them, of one length by their type (`type_names::array_of`), are its second dimension.
+    fn of(mut items: ArrayRef) -> PgWireResult<Self> {
+        let mut dims = vec![items.len()];
+        while let Some(lists) = items.as_list_opt::<i32>() {
+            // (a NULL among them has no place in an array of two dimensions, and Postgres refuses to make one: said with the way
+            // out, since it is the item type's length that made this an array of two, not the client's)
+            if lists.null_count() > 0 {
+                return Err(plain(crate::codes::coded("2202E", "an array of two dimensions can't hold a NULL list or vector: leave it out, as array_agg(v) FILTER (WHERE v IS NOT NULL) does")));
+            }
+            let n = lists.offsets().lengths().next().unwrap_or(0);
+            if lists.offsets().lengths().any(|len| len != n) {
+                return Err(plain(crate::codes::coded("2202E", "multidimensional arrays must have array expressions with matching dimensions")));
+            }
+            let within = lists.values().slice(lists.value_offsets()[0] as usize, n * lists.len());
+            dims.push(n);
+            items = within;
+        }
+        if items.is_empty() {
+            dims.clear();
+        }
+        Ok(PgArray { items, dims })
+    }
+
+    /// Its items after what `out` holds: in binary, or in text as `text` says.
+    fn write(&self, t: &Type, out: &mut bytes::BytesMut, text: Option<&pgwire::types::format::FormatOptions>) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let lists: Vec<usize> = (0..self.dims.len()).map(|d| self.dims[d..].iter().product::<usize>()).collect();
+        encode(&mut Items { of: item_of(t), out, text, lists: &lists, at: 0 }, &self.items, 0..self.items.len(), item_of(t))?;
+        Ok(postgres_types::IsNull::No)
+    }
+}
+
+/// The type of an array type's items.
+fn item_of(array: &Type) -> &Type {
+    match array.kind() {
+        postgres_types::Kind::Array(item) => item,
+        _ => array,
+    }
+}
+
+impl postgres_types::ToSql for PgArray {
+    fn to_sql(&self, t: &Type, out: &mut bytes::BytesMut) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        use bytes::BufMut;
+        out.put_i32(self.dims.len() as i32);
+        out.put_i32((self.items.null_count() > 0).into());
+        out.put_u32(item_of(t).oid());
+        for n in &self.dims {
+            out.put_i32(*n as i32);
+            out.put_i32(1); // (the number of its first item)
+        }
+        self.write(t, out, None)
+    }
+    fn accepts(t: &Type) -> bool { matches!(t.kind(), postgres_types::Kind::Array(_)) }
+    postgres_types::to_sql_checked!();
+}
+
+impl pgwire::types::ToSqlText for PgArray {
+    fn to_sql_text(&self, t: &Type, out: &mut bytes::BytesMut, o: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        if self.dims.is_empty() {
+            out.extend_from_slice(b"{}");
+        }
+        self.write(t, out, Some(o))
+    }
+}
+
+/// An array being written, an item at a time: in binary each item's length and bytes, in text its text, in quotes where
+/// Postgres puts them, and the braces around each dimension.
+struct Items<'a> {
+    of: &'a Type,
+    out: &'a mut bytes::BytesMut,
+    text: Option<&'a pgwire::types::format::FormatOptions>, // (None: binary)
+    lists: &'a [usize], // (how many items a list of each dimension holds, the outermost first)
+    at: usize,
+}
+
+impl Items<'_> {
+    /// A brace for each list that begins, or ends, before the item it is at.
+    fn braces(&mut self, brace: &[u8]) {
+        for n in self.lists {
+            if self.at % n == 0 {
+                self.out.extend_from_slice(brace);
+            }
+        }
+    }
+}
+
+impl Encoder for Items<'_> {
+    fn encode_field<T: postgres_types::ToSql + pgwire::types::ToSqlText>(&mut self, value: &T) -> PgWireResult<()> {
+        let Some(options) = self.text else {
+            let start = self.out.len();
+            self.out.extend_from_slice(&(-1i32).to_be_bytes()); // (a NULL's length, unless its bytes follow)
+            if matches!(value.to_sql(self.of, self.out)?, postgres_types::IsNull::No) {
+                let len = (self.out.len() - start - 4) as i32;
+                self.out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+            }
+            return Ok(());
+        };
+        if self.at > 0 {
+            self.out.extend_from_slice(b",");
+        }
+        self.braces(b"{");
+        let start = self.out.len();
+        match value.to_sql_text(self.of, self.out, options)? {
+            postgres_types::IsNull::Yes => self.out.extend_from_slice(b"NULL"),
+            postgres_types::IsNull::No if crate::casts::array_bare(&self.out[start..]) => {}
+            postgres_types::IsNull::No => {
+                let (text, mut quoted) = (String::from_utf8_lossy(&self.out[start..]).into_owned(), String::new());
+                crate::casts::array_quoted(&text, &mut quoted);
+                self.out.truncate(start);
+                self.out.extend_from_slice(quoted.as_bytes());
+            }
+        }
+        self.at += 1;
+        self.braces(b"}");
+        Ok(())
+    }
+}
+
+/// A REAL or a DOUBLE as Postgres's float4 or float8: its bytes, or its shortest digits in Postgres's notation (`1`, `1e+15`,
+/// `Infinity`), where the codec writes `1.0`, `1e15` and `inf`, which JavaScript's drivers read as NaN.
+#[derive(Debug)]
+struct PgFloat<T>(T);
+
+impl<T: postgres_types::ToSql> postgres_types::ToSql for PgFloat<T> {
+    fn to_sql(&self, t: &Type, out: &mut bytes::BytesMut) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> { self.0.to_sql(t, out) }
+    fn accepts(t: &Type) -> bool { T::accepts(t) }
+    postgres_types::to_sql_checked!();
+}
+
+impl<T: pgwire::types::ToSqlText + std::marker::Copy + Into<f64> + std::fmt::LowerExp> pgwire::types::ToSqlText for PgFloat<T> {
+    fn to_sql_text(&self, t: &Type, out: &mut bytes::BytesMut, o: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let v: f64 = self.0.into();
+        let whole = if size_of::<T>() == 4 { 6 } else { 15 }; // (how many digits before its point are written plainly)
+        match v {
+            0.0 => out.extend_from_slice(if v.is_sign_negative() { b"-0" } else { b"0" }),
+            f64::INFINITY => out.extend_from_slice(b"Infinity"),
+            f64::NEG_INFINITY => out.extend_from_slice(b"-Infinity"),
+            // (nearly every value: the codec's own digits, plain here too, but for the `.0` of a whole one)
+            _ if (1e-4..10f64.powi(whole)).contains(&v.abs()) || v.is_nan() => {
+                self.0.to_sql_text(t, out, o)?;
+                if out.ends_with(b".0") {
+                    out.truncate(out.len() - 2);
+                }
+            }
+            _ => out.extend_from_slice(crate::pg_json_make::float_text(&format!("{:e}", self.0), whole).as_bytes()),
+        }
+        Ok(postgres_types::IsNull::No)
+    }
+}
 
 /// A DECIMAL as Postgres's NUMERIC: its text as it is, or the binary form (base-10000 digits
 /// around the point) that binary results and `COPY … (FORMAT binary)` carry.
@@ -1813,69 +2371,99 @@ impl pgwire::types::ToSqlText for PgUuid {
     }
 }
 
+/// A COPY TO's rows, a field at a time (`encode`): in binary by pgwire's encoder, in text and CSV each value's text, as its
+/// type writes it in a DataRow, by `pg_copy::Lines::write`.
+struct CopyRows {
+    binary: Option<CopyEncoder>,
+    lines: crate::pg_copy::Lines,
+    columns: Vec<(Type, bool)>, // (… and is it in quotes whatever its value: FORCE_QUOTE)
+    at: usize,
+    value: bytes::BytesMut,
+    line: bytes::BytesMut,
+}
+
+impl Encoder for CopyRows {
+    fn encode_field<T: postgres_types::ToSql + pgwire::types::ToSqlText>(&mut self, value: &T) -> PgWireResult<()> {
+        if let Some(binary) = &mut self.binary {
+            return binary.encode_field(value);
+        }
+        let (t, quoted) = &self.columns[self.at];
+        self.value.clear();
+        let null = value.to_sql_text(t, &mut self.value, &Default::default())?;
+        let value = matches!(null, postgres_types::IsNull::No).then_some(&self.value[..]);
+        self.lines.write(&mut self.line, (self.at, self.columns.len()), value, *quoted);
+        self.at += 1;
+        Ok(())
+    }
+}
+
+impl CopyRows {
+    /// The row whose fields were given, as its COPY message.
+    fn take(&mut self) -> CopyData {
+        self.at = 0;
+        match &mut self.binary {
+            Some(binary) => binary.take_copy(),
+            None => CopyData::new(self.line.split().freeze()),
+        }
+    }
+}
+
 /// A `COPY` to or from the client, as it asked for it.
 struct Copy {
-    table: String,
+    table: String, // (as SQL writes it; a COPY FROM's by its name once `copy_begun` placed it)
     columns: Vec<String>,
     query: Option<String>, // COPY (query) TO STDOUT
     to: bool,
     format: String, // text, csv or binary
-    header: bool,
-    delimiter: Option<char>,
-    null: Option<String>,
+    lines: crate::pg_copy::Lines,
+    temporary: bool, // (into this session's temporary table: `copy_begun`)
 }
 
 impl Copy {
     /// `sql` as a COPY to STDOUT or from STDIN (None: not a COPY).
     fn of(sql: &str) -> Option<PgWireResult<Copy>> {
-        use datafusion::sql::sqlparser::ast::{CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopySource, CopyTarget, Statement};
         if !crate::text::first_word(sql).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("copy")) {
             return None;
         }
         if matches!(crate::ext::copy(sql), Ok(crate::write::Stmt::CopyTo(..))) {
             return None; // (`COPY … TO 's3://…'`: files anywhere, the statement every door runs: ADR-026)
         }
-        let parse = |sql: &str| datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql);
-        let parsed = parse(sql).or_else(|e| copy_booleans(sql).map_or(Err(e), |again| parse(&again))); // (`FREEZE on`: pgbench -i's)
-        let Ok(Some(Statement::Copy { source, to, target, options, legacy_options, .. })) = parsed.map(|mut s| s.pop()) else {
-            return Some(Err(plain(crate::pg_copy::not_one_byte(sql).unwrap_or_else(|| anyhow::anyhow!("COPY: can't read {sql}")))));
-        };
-        if !matches!((to, &target), (true, CopyTarget::Stdout) | (false, CopyTarget::Stdin)) {
-            return Some(Err(plain(anyhow::anyhow!("COPY reads and writes the client's files: psql's \\copy, or COPY … TO STDOUT / FROM STDIN"))));
-        }
-        let mut c = Copy { table: String::new(), columns: vec![], query: None, to, format: "text".into(), header: false, delimiter: None, null: None };
-        match source {
-            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.iter().map(crate::text::ident).collect()), // (`A` is a, `"A"` is A, as Postgres folds them)
-            CopySource::Query(q) => c.query = Some(crate::text::print(&*q)), // (as written, its values' quotes too: `text::print`)
-        }
-        for o in options {
-            match o {
-                CopyOption::Format(f) => c.format = f.value.to_lowercase(),
-                CopyOption::Header(h) => c.header = h,
-                CopyOption::Delimiter(d) => c.delimiter = Some(d),
-                CopyOption::Null(n) => c.null = Some(n),
-                _ => {}
-            }
-        }
-        for o in legacy_options {
-            match o {
-                CopyLegacyOption::Binary => c.format = "binary".into(),
-                CopyLegacyOption::Csv(opts) => (c.format, c.header) = ("csv".into(), c.header || opts.iter().any(|o| matches!(o, CopyLegacyCsvOption::Header))),
-                CopyLegacyOption::Delimiter(d) => c.delimiter = Some(d),
-                CopyLegacyOption::Null(n) => c.null = Some(n),
-                _ => {}
-            }
-        }
-        Some(Ok(c))
+        Some(Copy::read(sql).map_err(plain))
     }
-}
 
-/// A COPY with Postgres's other words for an option's boolean (`FREEZE on`, as pgbench -i sends it; `HEADER 1`) in the
-/// words the parser takes, TRUE and FALSE; None when it has none. FREEZE is Postgres's heap's, and taken as nothing here.
-fn copy_booleans(sql: &str) -> Option<String> {
-    static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(FREEZE|HEADER)\s+(ON|OFF|1|0)\b").expect("a regex"));
-    let word = |c: &regex::Captures| format!("{} {}", &c[1], if c[2].eq_ignore_ascii_case("on") || &c[2] == "1" { "TRUE" } else { "FALSE" });
-    WORDS.is_match(sql).then(|| WORDS.replace_all(sql, word).into_owned())
+    fn read(sql: &str) -> anyhow::Result<Copy> {
+        use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, keywords::Keyword, parser::{IsOptional, Parser}, tokenizer::Token};
+        let mut p = Parser::new(&PostgreSqlDialect {}).try_with_sql(sql)?;
+        p.expect_keyword(Keyword::COPY)?;
+        let (mut table, mut columns, mut query) = (String::new(), vec![], None);
+        if p.consume_token(&Token::LParen) {
+            query = Some(crate::text::print(&*p.parse_query()?)); // (as written, its values' quotes too: `text::print`)
+            p.expect_token(&Token::RParen)?;
+        } else {
+            table = p.parse_object_name(false)?.to_string();
+            columns = p.parse_parenthesized_column_list(IsOptional::Optional, false)?.iter().map(crate::text::ident).collect(); // (`A` is a, `"A"` is A, as Postgres folds them)
+        }
+        let to = p.expect_one_of_keywords(&[Keyword::FROM, Keyword::TO])? == Keyword::TO;
+        if query.is_some() && !to {
+            return Err(crate::codes::coded("42601", "syntax error at or near \"FROM\": COPY FROM STDIN takes a table"));
+        }
+        if p.parse_one_of_keywords(&[Keyword::STDIN, Keyword::STDOUT]).is_none() { // (Postgres takes either word either way)
+            anyhow::bail!("COPY reads and writes the client's files: psql's \\copy, or COPY … TO STDOUT / FROM STDIN");
+        }
+        let (format, lines) = crate::pg_copy::options(&mut p, to)?;
+        Ok(Copy { table, columns, query, to, format, lines, temporary: false })
+    }
+
+    /// The columns of `table` that a COPY FROM's fields fill, in order: its column list's, checked as an INSERT's are, or
+    /// without one every column but `_deleted` (as `SELECT *` shows it).
+    fn fills(&self, table: &str, rules: &crate::rules::Table, scope: &crate::rights::Scope) -> anyhow::Result<Vec<String>> {
+        let all = crate::rules::rows::row_columns(rules.order.iter().cloned(), &self.columns);
+        crate::rules::rows::named(table, &all, &self.columns, scope)?;
+        self.lines.known(Some(table), &all, scope)?;
+        let columns = if self.columns.is_empty() { all } else { self.columns.clone() };
+        self.lines.names(&columns)?;
+        Ok(columns)
+    }
 }
 
 /// Does a COPY name `_deleted`, so its rows may delete (S11)? Then it asks DELETE before its first row.
@@ -1887,7 +2475,9 @@ struct Pending {
     copy: Copy,
     data: Vec<u8>,
     ends: crate::pg_copy::RowEnds,
+    headed: bool, // (has a binary COPY's header been read, and left `data`)
     rows: u64,
+    lines: usize, // (… and of its lines read, for an error's CONTEXT)
     seq: u64,
     job: String,
     ended: bool,
@@ -1896,22 +2486,6 @@ struct Pending {
     _talking: crate::txn::Talking,  // (a COPY in progress is no idle transaction)
     kept: Option<String>,          // (the open transaction that keeps its rows: `txn::copy_kept`)
     kept_bytes: usize,              // (… and how much of them it keeps: `txn::copied`)
-}
-
-/// A COPY FROM STDIN at its timeout while its client is quiet: stopped here as `on_copy_data` stops one that goes on late
-/// (its user's turn and the node's drain let go, written failed), and told at the client's next COPY message
-/// (`copy_stopped`). It wakes once, at the timeout: a COPY gone by then is left alone, one whose chunk is loading is
-/// stopped as the load ends (`on_copy_data`), and whichever COPY is in the slot is stopped only past its own timeout.
-async fn stop_copy_at(me: std::sync::Weak<Backend>, left: std::time::Duration) {
-    tokio::time::sleep(left).await;
-    let Some(me) = me.upgrade() else { return };
-    let mut copy = me.copy.lock().unwrap();
-    let Some(Err(e)) = copy.as_ref().map(|p| p.held.due::<PgWireError>()) else { return };
-    let mut p = copy.take().expect("there");
-    p.held.end(Some(said(&e)));
-    let e = written_before(e, p.rows);
-    me.copy_failed(&p, &e);
-    *me.copy_stopped.lock().unwrap() = Some(e); // (under `copy`'s lock: a COPY message that finds no COPY finds this)
 }
 
 /// A COPY FROM's writer: a table this session's transaction made (`txn::made_in`) as the transaction has it, which nobody
@@ -1932,32 +2506,29 @@ async fn copy_writer(app: &crate::app::App, who: crate::auth::Principal, table: 
 /// this and one frame.
 const LONGEST_ROW: usize = 64 << 20;
 
-#[async_trait]
-impl CopyHandler for Backend {
-    /// Gathered, and loaded 32 MB at a time.
-    async fn on_copy_data<C>(&self, _: &mut C, data: CopyData) -> PgWireResult<()>
-    where
-        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
+fn too_long() -> anyhow::Error { crate::codes::coded("54000", "a row of COPY data is longer than 64 MB") }
+
+/// The notice of a COPY FROM in a transaction that doesn't keep its rows (`Backend::copy_begun`).
+const COPIED_AT_ONCE: &str = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it";
+
+impl Backend {
+    /// Rows a COPY FROM's client sent: gathered, and loaded 32 MB at a time.
+    async fn copy_data(&self, data: CopyData) -> PgWireResult<()> {
         let mut p = {
             let mut copy = self.copy.lock().unwrap();
-            let Some(p) = copy.as_mut() else { return Err(self.copy_stopped.lock().unwrap().take().unwrap_or_else(|| self.err()(anyhow::anyhow!("COPY data without a COPY")))) }; // (stopped at its timeout: `stop_copy_at`)
-            if let Err(e) = p.held.due() {
-                p.held.end(Some(said(&e))); // (past its timeout: stopped as it next goes on, its chunks before it kept, `load`)
-                let p = copy.take().expect("there");
-                self.copy_failed(&p, &e);
-                return Err(written_before(e, p.rows));
+            let Some(p) = copy.as_mut() else { return Ok(()) };
+            p.held.due::<PgWireError>()?; // (past its timeout, its client still sending: `copy_stops` looks while it is quiet)
+            if p.ended && p.copy.format == "binary" && !data.data.is_empty() {
+                let e = self.err()(crate::codes::coded("22P04", "received copy data after EOF marker")); // (as Postgres; `pg_copy::tuples` says it of one chunk)
+                return Err(in_line(e, format!("COPY {}, line {}", p.copy.table, p.lines + 1)));
             }
             if !p.ended {
                 p.data.extend_from_slice(&data.data); // (what follows the end marker is not gathered)
+            }
+            if !p.ended && p.copy.format != "binary" {
                 let end = p.ends.end(&p.data, p.copy.format == "csv"); // (each byte is looked at once, as it comes)
                 if p.data.len() - end > LONGEST_ROW {
-                    let e = self.err()(crate::codes::coded("54000", "a row of COPY data is longer than 64 MB"));
-                    p.held.end(Some(said(&e)));
-                    *copy = None; // (dropped: nothing more is gathered, and the connection goes on)
-                    return Err(e);
+                    return Err(self.err()(too_long()));
                 }
             }
             if p.data.len() < 32 << 20 {
@@ -1965,61 +2536,66 @@ impl CopyHandler for Backend {
             }
             copy.take().expect("there")
         };
-        // (a chunk refused ends the COPY: pgwire answers it, and drops what the client still sends, so its bytes go too)
-        if let Err(e) = self.load(&mut p, false).await.and_then(|()| p.held.due()) {
-            let e = written_before(e, p.rows);
-            p.held.end(Some(said(&e)));
-            self.copy_failed(&p, &e);
-            return Err(e);
-        }
-        *self.copy.lock().unwrap() = Some(p);
-        Ok(())
+        let loaded = self.load(&mut p, false).await.and_then(|()| match p.copy.format == "binary" && p.data.len() > LONGEST_ROW {
+            true => Err(self.err()(too_long())), // (a binary COPY's whole rows are loaded: what is left is of one)
+            false => p.held.due(),
+        });
+        *self.copy.lock().unwrap() = Some(p); // (an error ends it there: `copy_ended`)
+        loaded
     }
 
-    async fn on_copy_done<C>(&self, client: &mut C, _: CopyDone) -> PgWireResult<()>
+    /// The COPY FROM's client sent all its rows: the last of them loaded, and what it did said.
+    async fn copy_done<C>(&self, client: &mut C) -> PgWireResult<()>
     where
-        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::Error: Debug,
+        C: Sink<PgWireBackendMessage> + Unpin + Send,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let Some(mut p) = self.copy.lock().unwrap().take() else { return Err(self.copy_stopped.lock().unwrap().take().unwrap_or_else(|| self.err()(anyhow::anyhow!("COPY done without a COPY")))) };
+        let Some(mut p) = self.copy.lock().unwrap().take() else { return Ok(()) };
         let loaded = match p.held.due() {
             Ok(()) => self.load(&mut p, true).await,
-            Err(e) => Err(e), // (past its timeout: what came since its last chunk isn't loaded)
+            late => late, // (past its timeout: what came since its last chunk isn't loaded)
         };
-        let loaded = loaded.map_err(|e| written_before(e, p.rows));
-        p.held.end(loaded.as_ref().err().map(said));
-        if let Err(e) = &loaded {
-            self.copy_failed(&p, e);
+        if loaded.is_err() {
+            *self.copy.lock().unwrap() = Some(p); // (as a chunk's error: `copy_ended`)
+            return loaded;
         }
-        loaded?;
+        p.held.end(None);
         // (a session that asked for durable acks: answered once its chunks are in the bucket, `statement::durably`)
         crate::temp::SESSION.scope(self.named(), crate::statement::durably(&self.app)).await.map_err(self.err())?;
-        // (written with the ReadyForQuery that follows: pgwire's, or the Sync's in the extended protocol)
         client.feed(PgWireBackendMessage::CommandComplete(tag(&Kind::new("COPY"), Some(p.rows)).into())).await?;
         Ok(())
     }
 
-    /// The client gave the COPY up: what it sent since the last chunk is dropped, as Postgres drops it, with its words
-    /// and code (query_canceled). The chunks before it stay written (`load`).
-    async fn on_copy_fail<C>(&self, _: &mut C, fail: CopyFail) -> PgWireError
-    where
-        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        let e = PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57014".into(), format!("COPY from stdin failed: {}", fail.message))));
-        if let Some(mut p) = self.copy.lock().unwrap().take() {
-            p.held.end(Some(said(&e)));
-            self.copy_failed(&p, &e);
-        }
-        self.copy_stopped.lock().unwrap().take(); // (the client gave it up: its own 57014 stands)
+    /// `e`, which ends the message being answered, as it ends a COPY FROM under way, if one is: a chunk refused, its timeout, a
+    /// cancel request, its client giving it up. What it sent since the last chunk is dropped, as Postgres drops it; the chunks
+    /// before stay written, unless a transaction keeps them (`load`), and `e` says so.
+    fn copy_ended(&self, e: PgWireError) -> PgWireError {
+        let Some(mut p) = self.copy.lock().unwrap().take() else { return e };
+        let e = written_before(e, if p.kept.is_some() { 0 } else { p.rows });
+        p.held.end(Some(said(&e)));
         e
     }
 }
 
+/// Writes a `COPY … TO STDOUT`'s rows, to their end, and returns its tag, whose count is the rows its query answered
+/// (`Backend::copy_out`): a message isn't always a row, a header's or a binary COPY's first and last. An error among them is
+/// the statement's, as any other's is.
+async fn copied_out<C>(client: &mut C, mut out: CopyResponse, ended: Option<crate::answer::Ended>) -> PgWireResult<Tag>
+where
+    C: Sink<PgWireBackendMessage> + Unpin + Send,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    client.feed(PgWireBackendMessage::CopyOutResponse(CopyOutResponse::new(out.format, out.columns as i16, out.column_formats()))).await?;
+    while let Some(row) = futures::StreamExt::next(out.data_stream()).await {
+        client.feed(PgWireBackendMessage::CopyData(row?)).await?;
+    }
+    client.feed(PgWireBackendMessage::CopyDone(CopyDone::new())).await?;
+    let status = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or_default();
+    Ok(tag(&Kind::new("COPY"), Some(status.rows.unwrap_or_default())))
+}
+
 /// The client as Parse, Bind, Describe and Execute write to it: their messages wait in its buffer, and the socket is written
-/// at Sync (`on_sync`) or Flush, as Postgres writes it, not after each message. pgwire sends each of ParseComplete,
+/// at Sync (`ready`) or Flush, as Postgres writes it, not after each message. pgwire sends each of ParseComplete,
 /// BindComplete, a portal's RowDescription and CommandComplete on its own: a prepared key lookup took four writes to the
 /// socket where a simple query takes one, and the client as many wake-ups (2,000 lookups: 8,004 `sendto` to 2,002). A
 /// COPY's start is written at once, since the client answers it before it sends a Sync; a full buffer is written anyway
@@ -2027,38 +2603,20 @@ impl CopyHandler for Backend {
 struct Corked<'a, C> {
     c: &'a mut C,
     now: bool, // (a COPY began: write as asked from here)
-    retag: Option<&'a InTurn>,
 }
 
 impl<'a, C> Corked<'a, C> {
-    fn new(c: &'a mut C) -> Self { Corked { c, now: false, retag: None } }
-
-    /// One that writes as asked, as a simple query's answers are, ended by its ReadyForQuery's flush: only retagged.
-    fn writing(c: &'a mut C) -> Self { Corked { c, now: true, retag: None } }
-
-    /// Each CommandComplete pgwire writes told the next of `tags`, where it has one.
-    fn retag(self, tags: &'a InTurn) -> Self { Corked { retag: Some(tags), ..self } }
+    fn new(c: &'a mut C) -> Self { Corked { c, now: false } }
 }
-
-/// The tags of a simple query's several answers, which pgwire writes in turn once they have all run, one for each
-/// CommandComplete, in order (`do_query`): an answer's own count (`own_tag`) where its rows sent aren't it, a write's RETURNING
-/// cut by `MAX_ROWS` (12-13 audit M6), else None, pgwire's tag. (A portal read a few rows an Execute keeps pgwire's, its last
-/// Execute's rows, as Postgres's does: its PortalRun counts the rows each Execute fetched.)
-type InTurn = std::sync::Mutex<std::collections::VecDeque<Option<String>>>;
 
 impl<C: Sink<PgWireBackendMessage> + Unpin> Sink<PgWireBackendMessage> for Corked<'_, C> {
     type Error = C::Error;
     fn poll_ready(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
         std::pin::Pin::new(&mut *self.c).poll_ready(cx)
     }
-    fn start_send(mut self: std::pin::Pin<&mut Self>, mut item: PgWireBackendMessage) -> Result<(), Self::Error> {
+    fn start_send(mut self: std::pin::Pin<&mut Self>, item: PgWireBackendMessage) -> Result<(), Self::Error> {
         if matches!(item, PgWireBackendMessage::CopyInResponse(_) | PgWireBackendMessage::CopyOutResponse(_) | PgWireBackendMessage::CopyBothResponse(_)) {
             self.now = true;
-        }
-        if let (PgWireBackendMessage::CommandComplete(done), Some(tags)) = (&mut item, self.retag) {
-            if let Some(tag) = tags.lock().unwrap_or_else(|e| e.into_inner()).pop_front().flatten() {
-                done.tag = tag;
-            }
         }
         std::pin::Pin::new(&mut *self.c).start_send(item)
     }
@@ -2120,8 +2678,67 @@ struct Found {
     /// the statement's whatever its values (its text, its types). A portal's own texts are kept in a context inside this
     /// one (`Prepared::context`), so its bound text a Describe of it planned is not parsed again to run.
     context: Arc<crate::context::Context>,
-    types: tokio::sync::OnceCell<Vec<Type>>, // ($1, $2…: `param_types`, the first time they are asked for)
+    params: tokio::sync::OnceCell<Params>, // ($1, $2…: `param_types`, the first time they are asked for)
+    takes: std::sync::OnceLock<Option<usize>>, // (how many: `takes`, read at its first Bind)
+    /// A row write's as a Bind of texts takes them before any Describe, unplanned (`Backend::types`).
+    unplanned: tokio::sync::OnceCell<Params>,
     columns: std::sync::Mutex<Columns>,
+    /// The columns its run answered, where they aren't those its client was told (`Backend::as_told`, `Backend::answered`).
+    sent: std::sync::Mutex<Option<Arc<Schema>>>,
+    /// Those of them that its values made so, not a change under it: the next run that answers them is not described again.
+    varied: std::sync::OnceLock<Arc<Schema>>,
+}
+
+impl Found {
+    /// The columns its client was told, if a Describe told it any that are kept.
+    fn told(&self) -> Option<Arc<Schema>> {
+        match &*self.columns.lock().unwrap() {
+            Columns::Kept(schema, _) | Columns::Changed(schema) => Some(schema.clone()),
+            Columns::Unknown | Columns::None | Columns::Each => None,
+        }
+    }
+
+    /// Would a RETURNING of `now`'s columns answer those its client was told, by their Arrow types (all it has before it
+    /// writes: `returning::promised`)? Changed from here on if not.
+    fn answers(&self, now: &Schema) -> bool {
+        let same = self.told().is_none_or(|told| self.varies(&told, now, |f| pg_type(f.data_type(), FieldFormat::Text).0));
+        if !same {
+            self.changed();
+        }
+        same
+    }
+
+    /// Are `now`'s columns those `told`, by the types `of` says, but for what a run's values alone make of them: a NULL bound
+    /// for one, a whole number worked out of a parameter or out of a list, as a bigint where an int4 was told (`exact`), and a
+    /// date moved by an interval of whole days, which is a date here and a timestamp in Postgres?
+    fn varies(&self, told: &Schema, now: &Schema, of: impl Fn(&Field) -> Type) -> bool {
+        let params = self.params.get().or(self.unplanned.get());
+        let (widens, moves) = params.map_or((false, false), |p| (p.lists || p.stands.iter().any(|s| s.computed), p.moves));
+        paired(told, now, |t, n| {
+            let same = n.data_type().is_null() || of(t) == of(n);
+            same || widens && whole(t) > 0 && whole(t) == whole(n) || moves && of(t) == Type::TIMESTAMP && of(n) == Type::DATE
+        })
+    }
+
+    /// Its runs are refused until a Describe finds its columns afresh.
+    fn changed(&self) {
+        if let Some(told) = self.told() {
+            *self.columns.lock().unwrap() = Columns::Changed(told);
+        }
+    }
+}
+
+/// What a statement says of its parameters (`Backend::param_types`).
+#[derive(Default)]
+struct Params {
+    /// Each one's type: text where nothing says.
+    types: Vec<Type>,
+    /// Where each stands, by number less one.
+    stands: Vec<crate::pg_params::Stands>,
+    /// Is one an interval, by its client or by the statement?
+    moves: bool,
+    /// Is one a list of int4s or int2s that an answer is made of (`unnest($1)`, `$1[1]`)? A run's items are bigints.
+    lists: bool,
 }
 
 /// What a statement's Describe found, for the next one.
@@ -2131,11 +2748,12 @@ enum Columns {
     Unknown,
     /// No rows: a write or a session's command, as its text says.
     None,
-    /// A query's columns. `given` once a Describe was answered from them, not found afresh: the client
-    /// reads the rows by them, so an answer whose columns differ is refused (`answered`).
-    Kept { schema: Arc<Schema>, given: bool },
-    /// Described each time: a cursor's FETCH (its cursor may be declared again), a SHOW, or a statement
-    /// whose columns changed once.
+    /// The columns a Describe told the client, which reads the rows by them until it asks again, and which tables' they are.
+    Kept(Arc<Schema>, Places),
+    /// The same, but the statement answers others since (a table altered, another search path), so its runs are refused
+    /// (`Backend::answered`) until a Describe of a portal finds those afresh.
+    Changed(Arc<Schema>),
+    /// Described each time: a cursor's FETCH (its cursor may be declared again) or a SHOW.
     Each,
 }
 
@@ -2148,45 +2766,62 @@ impl Prepared {
     /// It, as a portal Bind made of it runs it: in a context of its own, inside its statement's (`context`).
     fn portal(&self) -> Self { Prepared { context: crate::context::Context::inside(&self.found.context), ..self.clone() } }
 
+    /// How many values a Bind of it brings: its own (`takes`), or as many as its client gave types for (`given`), where that is more.
+    fn takes(&self, given: usize) -> Option<usize> { self.found.takes.get_or_init(|| takes(&self.sql)).map(|n| n.max(given)) }
+
     /// The columns a Describe of the portal answers without planning, if kept.
     fn kept(&self, format: &Format) -> Option<Vec<FieldInfo>> {
-        match &mut *self.found.columns.lock().unwrap() {
+        match &*self.found.columns.lock().unwrap() {
             Columns::None => Some(vec![]),
-            Columns::Kept { schema, given } => {
-                *given = true;
-                Some(described(schema, format))
-            }
-            Columns::Unknown | Columns::Each => None,
+            Columns::Kept(schema, places) => Some(described(schema, places, format)),
+            Columns::Unknown | Columns::Changed(_) | Columns::Each => None,
         }
     }
 
     /// Did a Describe say it answers no rows? Its Execute then sends none (`unsent`).
     fn answers_none(&self) -> bool { matches!(*self.found.columns.lock().unwrap(), Columns::None) }
 
-    /// What its first Describe found, kept (a later one's never replaces it).
-    fn keep(&self, columns: Columns) {
-        let mut kept = self.found.columns.lock().unwrap();
-        if matches!(*kept, Columns::Unknown) {
-            *kept = columns;
-        }
-    }
+    /// What a Describe found, kept for the next one: the client reads its rows by the last it asked for.
+    fn keep(&self, columns: Columns) { *self.found.columns.lock().unwrap() = columns; }
+}
 
-    /// An answer checked against the columns its Describe gave from what was kept: a query whose columns
-    /// changed since (a table altered, another search path) is refused, as Postgres refuses it (0A000),
-    /// and described afresh from then on. One that differs from a Describe found afresh is answered as
-    /// it was before anything was kept, and not kept.
-    fn answered(&self, out: &Response, format: &Format) -> PgWireResult<()> {
-        let mut kept = self.found.columns.lock().unwrap();
-        let (Columns::Kept { schema, given }, Response::Query(q)) = (&*kept, out) else { return Ok(()) };
-        if described(schema, format).iter().map(FieldInfo::datatype).eq(q.row_schema.iter().map(FieldInfo::datatype)) {
-            return Ok(());
-        }
-        let given = *given;
-        *kept = Columns::Each;
-        match given {
-            true => Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "0A000".into(), "cached plan must not change result type".into())))),
-            false => Ok(()),
-        }
+/// Are `a`'s columns and `b`'s of the same Postgres types, one by one?
+fn alike(a: &Schema, b: &Schema) -> bool { paired(a, b, |a, b| typed_as(a) == typed_as(b)) }
+
+/// Does each of the columns `told` hold what `sent`'s has, or refuse it (`each_row`: a whole number past it)? One whose values
+/// go as text holds any, and a double any number; another cast would lose some of a value: a numeric's fraction, a timestamp's
+/// time.
+fn holds(told: &Schema, sent: &Schema) -> bool {
+    paired(told, sent, |t, s| {
+        let ((told, goes), sent) = (field_type(t, FieldFormat::Text), typed_as(s));
+        s.data_type().is_null() || told == sent || goes == DataType::Utf8 || whole(t) > 0 && whole(t) == whole(s)
+            || told == Type::FLOAT8 && sent == Type::NUMERIC || whole(s) == 1 && matches!(told, Type::FLOAT8 | Type::NUMERIC)
+    })
+}
+
+/// Have `a` and `b` as many columns, and does `are` hold of each pair?
+fn paired(a: &Schema, b: &Schema, are: impl Fn(&Field, &Field) -> bool) -> bool {
+    a.fields().len() == b.fields().len() && a.fields().iter().zip(b.fields()).all(|(a, b)| are(a, b))
+}
+
+/// The Postgres type a Describe says of `f`, whatever the format its values go in.
+fn typed_as(f: &Field) -> Type { field_type(f, FieldFormat::Text).0 }
+
+/// The type a binary COPY FROM's values of `f`, a column of the table `rules` are of, come in: what a Describe says of the
+/// column, a uuid's, a json's and a jsonb's as the table holds them.
+fn column_type(rules: &crate::rules::Table, f: &Field) -> Type {
+    match rules.columns.iter().find(|c| c.name == *f.name()).and_then(|c| c.held.clone()) {
+        Some(held) => typed_as(&f.clone().with_metadata([(crate::column_types::MARK.to_string(), held)].into())),
+        None => typed_as(f),
+    }
+}
+
+/// 1 for a column of whole numbers, 2 for one of their lists, whatever their width; 0 for any other.
+fn whole(f: &Field) -> u8 {
+    match typed_as(f) {
+        Type::INT2 | Type::INT4 | Type::INT8 => 1,
+        Type::INT2_ARRAY | Type::INT4_ARRAY | Type::INT8_ARRAY => 2,
+        _ => 0,
     }
 }
 
@@ -2215,30 +2850,70 @@ type Values = std::collections::HashMap<String, serde_json::Value>;
 
 /// The portal's values, `$1`, `$2`…, each as the value a client sends `POST /sql` for it (`pg_values::param`), for the run
 /// to bind: typed in its plan where it can, else into its text by its tree (`statement::run`). A parameter's type is the
-/// client's, or else the one the query implies (`inferred`).
-fn values_of(portal: &Portal<Prepared>, inferred: &[Type]) -> PgWireResult<Values> {
-    use serde_json::Value;
-    let sql = |l: Option<String>| l.map_or(Value::Null, |l| serde_json::json!({"sql": l}));
+/// client's (`given`), or else the one the query implies (`params`). `described`: for a Describe of the portal, whose columns
+/// are of its values' own types (`exact`).
+fn values_of(portal: &Portal<Prepared>, params: &Params, described: bool) -> PgWireResult<Values> {
     let mut values = Values::with_capacity(portal.parameter_len());
     for i in 0..portal.parameter_len() {
-        let given = portal.statement.parameter_types.get(i).cloned().flatten().filter(|t| *t != Type::UNKNOWN);
-        let (t, binary) = read_as(given, inferred.get(i), portal.parameter_format.is_binary(i));
-        let v = match t {
-            Type::BOOL => portal.parameter::<bool>(i, &t)?.map_or(Value::Null, Value::Bool),
-            Type::INT2 => portal.parameter::<i16>(i, &t)?.map_or(Value::Null, Value::from),
-            Type::INT4 => portal.parameter::<i32>(i, &t)?.map_or(Value::Null, Value::from),
-            Type::INT8 => portal.parameter::<i64>(i, &t)?.map_or(Value::Null, Value::from),
-            // arrays (embeddings for vector search): DataFusion's `[a, b, …]`
-            Type::FLOAT4_ARRAY => sql(list(portal.parameter::<Vec<Option<f32>>>(i, &t)?)),
-            Type::FLOAT8_ARRAY => sql(list(portal.parameter::<Vec<Option<f64>>>(i, &t)?)),
-            Type::INT4_ARRAY => sql(list(portal.parameter::<Vec<Option<i32>>>(i, &t)?)),
-            Type::INT8_ARRAY => sql(list(portal.parameter::<Vec<Option<i64>>>(i, &t)?)),
-            Type::OID_ARRAY => sql(list(portal.parameter::<Vec<Option<u32>>>(i, &t)?)), // (asyncpg's type lookup, `pg_catalog::driver_query`)
-            _ => crate::pg_values::param(&t, portal.parameters[i].as_deref(), binary).map_err(plain)?,
+        let (t, binary) = read_as(given(&portal.statement, i), params.types.get(i), portal.parameter_format.is_binary(i));
+        let raw = portal.parameters[i].as_deref();
+        // (a list in an INSERT's rows goes as its text, which its column reads: a row of literals is written with no plan)
+        let row = raw.filter(|_| params.stands.get(i).is_some_and(|s| s.row()));
+        let v = match row.map(|raw| crate::pg_values::list_text(&t, raw, binary)).transpose().map_err(plain)?.flatten() {
+            Some(text) => serde_json::Value::String(text),
+            None => exact(params, i, &t, crate::pg_values::param(&t, raw, binary).map_err(plain)?, described),
         };
         values.insert((i + 1).to_string(), v);
     }
     Ok(values)
+}
+
+/// A value for each parameter to describe `statement` with, before any Bind: one of its type (`pg_values::sample`), read as a
+/// value sent is, so its columns are worked out as its runs' are. None where each is NULL (`describe` plans that itself), in a
+/// text that reads its literals, and in a write that answers no rows.
+fn samples(statement: &StoredStatement<Prepared>, params: &Params) -> PgWireResult<Values> {
+    let sql = &statement.statement.sql;
+    if reads_literals(sql) || crate::statement::writes_rows(sql) && !crate::text::contains_ci(sql, "returning") {
+        return Ok(Values::new());
+    }
+    let mut values = Values::with_capacity(params.types.len());
+    for i in 0..params.types.len() {
+        let (t, _) = read_as(given(statement, i), params.types.get(i), false);
+        let v = crate::pg_values::param(&t, crate::pg_values::sample(&t).map(str::as_bytes), false).map_err(plain)?;
+        values.insert((i + 1).to_string(), exact(params, i, &t, v, true));
+    }
+    Ok(if values.values().all(serde_json::Value::is_null) { Values::new() } else { values })
+}
+
+/// Parameter `i`'s value `v` of type `t`, cast to `t` where that decides an answer's type (`pg_params::Stands`): a numeric
+/// each time (`$1 / 2` of a 5, `round($1, 2)` of a 100), and a NULL, which says none (`$1 * 2` of a float8's would be a bigint);
+/// a whole number for a Describe (`described`), which then says an int4 of `i + $1` as Postgres does. The run works those out as
+/// bigints, which overflow later, and sends them as told (`Backend::as_told`), or refuses one past that type (22003). A
+/// Describe's interval is one of an hour whatever it is, for the timestamp a date moved by it is: moved by whole days it would
+/// be a date (`Found::varies`).
+fn exact(params: &Params, i: usize, t: &Type, v: serde_json::Value, described: bool) -> serde_json::Value {
+    let stands = params.stands.get(i).copied().unwrap_or_default();
+    let own = match *t {
+        _ if stands.count => false,
+        Type::INTERVAL if described => return serde_json::json!({"sql": "INTERVAL '1 hour'"}),
+        Type::INT2 | Type::INT4 | Type::INT8 => stands.computed && (described || v.is_null()),
+        _ => stands.shown, // (another type's value says it already: only a numeric's and a NULL are changed)
+    };
+    if own { crate::pg_values::exact(t, v) } else { v }
+}
+
+/// The type the client gave parameter `i` (`$1` is 0) at its Parse: None where it left it to the statement.
+fn given(statement: &StoredStatement<Prepared>, i: usize) -> Option<Type> { statement.parameter_types.get(i).cloned().flatten().filter(|t| *t != Type::UNKNOWN) }
+
+/// Is a plan asked for the types of `stmt`'s `n` parameters, which stand at `stands`? For one its client left to the statement:
+/// any, for a Describe and for a query (`planned`); in a row write's run, a list alone, whose text says nothing untyped.
+fn unsaid(stmt: &StoredStatement<Prepared>, n: usize, stands: &[crate::pg_params::Stands], planned: bool) -> bool {
+    (0..n).any(|i| (planned || stands.get(i).is_some_and(|s| s.listed)) && given(stmt, i).is_none())
+}
+
+/// Did the client send a value in binary whose type it left to the statement? Only that type says what its bytes are.
+fn untyped_binary(portal: &Portal<Prepared>) -> bool {
+    (0..portal.parameter_len()).any(|i| portal.parameter_format.is_binary(i) && portal.parameters[i].is_some() && given(&portal.statement, i).is_none())
 }
 
 /// The type a Bind's value is read by, and whether it is read as binary: the client's type (`given`), else the statement's
@@ -2281,89 +2956,10 @@ fn bound(sql: &str, values: &Values) -> anyhow::Result<String> {
     }
 }
 
-fn list<T: ToString>(v: Option<Vec<Option<T>>>) -> Option<String> {
-    let item = |x: &Option<T>| x.as_ref().map_or("NULL".to_string(), T::to_string);
-    v.map(|v| format!("[{}]", v.iter().map(item).collect::<Vec<_>>().join(", ")))
-}
-
-#[async_trait]
-impl SimpleQueryHandler for Backend {
-    // pgwire races each statement with a cancel request (psql's Ctrl-C): see `cancelled`.
-    async fn on_query<C>(&self, client: &mut C, query: Query) -> PgWireResult<()>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        let _answered = Answered(&self.taken); // (before `_busy`: it drops after everything this call wrote)
-        // (pgwire writes the answer's rows inside this call, so the drain counts the call until they are written)
-        let _busy = self.app.lake.node.drain.busy();
-        let _talking = crate::txn::talking(self.named()); // (nor is the session idle in its transaction while this message is answered: rows a slow client takes slowly included)
-        self.in_turn.lock().unwrap().clear(); // (a query that failed before it set its own: none of its tags)
-        let out = self._on_query(&mut Corked::writing(client).retag(&self.in_turn), query).await;
-        self.forgotten(client.portal_store());
-        self.cancelled(&out);
-        out
-    }
-
-    async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
-    where
-        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        let user = self.user_of(client);
-        let mut out = vec![];
-        let statements = crate::routines::split(query);
-        if statements.is_empty() {
-            return Ok(vec![Response::EmptyQuery]); // (a query of nothing but comments or blanks: Postgres's EmptyQueryResponse)
-        }
-        // (pgwire writes the answers once all the statements have run: so only a lone statement's answer comes as its plan
-        // makes it, written here, as one with a count of its own is (`counted`); each of several is collected, as before
-        // answers streamed, and its tag is told its own count as pgwire writes it, `InTurn`)
-        let streams = statements.len() == 1;
-        let mut tags = std::collections::VecDeque::new();
-        for (i, q) in statements.iter().map(|q| q.trim()).enumerate() {
-            let one = Box::pin(async {
-                let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
-                let out = match Copy::of(read) {
-                    Some(Ok(c)) if !c.to => {
-                        self.signed().await?; // (as whoever signs in now: `copy_in` reads `who`)
-                        crate::temp::SESSION.scope(self.named(), self.copy_in(client, read, c)).await
-                    }
-                    _ => self.told(client, &user, read, Values::new(), &Format::UnifiedText, streams).await,
-                };
-                // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
-                out.map_err(|e| positioned(e, |at| Some(at? + stands(query, &statements, i).filter(|_| read == q)?)))
-            });
-            match crate::context::scope(one).await? {
-                // (each statement in a context of its own)
-                Response::Query(mut rows) if streams && self.ended.lock().unwrap().is_some() => {
-                    let ended = self.ended.lock().unwrap().take();
-                    let fields = rows.row_schema();
-                    client.feed(PgWireBackendMessage::RowDescription(RowDescription::new(fields.iter().map(Into::into).collect()))).await?;
-                    let n = rows_out(client, &mut rows, ended).await?;
-                    client.feed(PgWireBackendMessage::CommandComplete(Tag::new(rows.command_tag()).with_rows(n).into())).await?;
-                }
-                r => {
-                    if matches!(r, Response::Query(_) | Response::Execution(_) | Response::TransactionStart(_) | Response::TransactionEnd(_)) {
-                        let ended = self.ended.lock().unwrap().take().filter(|_| matches!(r, Response::Query(_))); // (a collected answer's own count, `response`)
-                        tags.push_back(ended.and_then(|e| own_tag(e.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?))); // (one for each CommandComplete pgwire writes)
-                    }
-                    out.push(r)
-                }
-            }
-        }
-        *self.in_turn.lock().unwrap() = tags;
-        Ok(out)
-    }
-}
-
 /// Writes an answer's rows as its plan makes them, then what its statement said after them (`ended`: its End's
-/// `answer::Status::notices`, in order), and returns the count its tag carries (`counted`). For a lone simple query and an Execute with no row
-/// limit; pgwire's portal would first collect every row (`Portal::fetch`, outside the query's memory) and, on an error
-/// after some, drop them all. Here the rows before an error reach the client, then the error, as in Postgres.
-async fn rows_out<C>(client: &mut C, rows: &mut QueryResponse, ended: Option<crate::answer::Ended>) -> PgWireResult<usize>
+/// `answer::Status::notices`, in order), and returns the count its tag carries (`counted`). None once it has written `most`
+/// (0: any number), what is left of them in `rows`. The rows before an error reach the client, then the error, as in Postgres.
+async fn rows_out<C>(client: &mut C, rows: &mut QueryResponse, ended: Option<crate::answer::Ended>, most: usize) -> PgWireResult<Option<usize>>
 where
     C: Sink<PgWireBackendMessage> + Unpin + Send,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
@@ -2372,13 +2968,16 @@ where
     while let Some(row) = futures::StreamExt::next(rows.data_rows()).await {
         client.feed(PgWireBackendMessage::DataRow(row?)).await?;
         n += 1;
+        if n == most {
+            return Ok(None);
+        }
     }
     let status = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or_default();
     let count = counted(&status, n);
     for n in status.notices {
         client.feed(notice(n)).await?;
     }
-    Ok(count)
+    Ok(Some(count))
 }
 
 /// The rows of a run its Describe said answers none (a CALL's, a DO's, a script's: only its run knows them,
@@ -2409,9 +3008,7 @@ where
 
 /// The count a rows answer's tag carries: the rows sent, but a write's own where its End has one (`Status::rows`), a
 /// RETURNING's rows written, of which `MAX_ROWS` may have sent fewer. psycopg's and JDBC's rowcount is the tag's, and it
-/// says what the write did, as in Postgres. (An answer pgwire writes itself, one of several statements in a simple query
-/// is told the same count as it is written, `InTurn`; a portal read a few rows an Execute counts its last Execute's, as
-/// Postgres's does.)
+/// says what the write did, as in Postgres. (A portal read a few rows an Execute counts its last Execute's, as Postgres's does.)
 fn counted(status: &crate::answer::Status, sent: usize) -> usize {
     match (rows_tag(status.kind.as_ref()), status.rows) {
         (Some(_), Some(n)) => n as usize,
@@ -2419,12 +3016,15 @@ fn counted(status: &crate::answer::Status, sent: usize) -> usize {
     }
 }
 
-/// A rows answer's whole tag where its End counts rows of its own (`counted`), as `INSERT 0 10`: None where the rows sent
-/// are its count.
-fn own_tag(status: &crate::answer::Status) -> Option<String> { Some(format!("{} {}", rows_tag(status.kind.as_ref())?, status.rows?)) }
-
 /// A notice as Postgres sends it, with its own severity and code.
-fn notice(n: crate::answer::Notice) -> PgWireBackendMessage { PgWireBackendMessage::NoticeResponse(ErrorInfo::new(n.severity.word().into(), n.code.into(), n.text).into()) }
+fn notice(n: crate::answer::Notice) -> PgWireBackendMessage { PgWireBackendMessage::NoticeResponse(graded(ErrorInfo::new(n.severity.word().into(), n.code.into(), n.text))) }
+
+/// An error, or a notice, as it is sent: how grave it is said twice, as Postgres says it, for the drivers that read only the one
+/// no server translates (`V`: postgres.js's `severity`).
+fn graded<M: From<ErrorInfo>>(mut info: ErrorInfo) -> M {
+    info.severity_nonlocalized = Some(info.severity.clone());
+    info.into()
+}
 
 #[async_trait]
 impl ExtendedQueryHandler for Backend {
@@ -2433,23 +3033,6 @@ impl ExtendedQueryHandler for Backend {
 
     fn query_parser(&self) -> Arc<Self::QueryParser> { self.parser.clone() }
 
-    // (pgwire's default answer to a Sync, copied here so the statements' taken counts let go once its ReadyForQuery is written,
-    // as `on_query` lets them go: ADR-079. pgwire-0.41.0 src/api/query.rs.)
-    async fn on_sync<C>(&self, client: &mut C, _message: pgwire::messages::extendedquery::Sync) -> PgWireResult<()>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        let _answered = Answered(&self.taken);
-        client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
-        client.send(PgWireBackendMessage::ReadyForQuery(pgwire::messages::response::ReadyForQuery::new(client.transaction_status()))).await?;
-        client.flush().await?;
-        Ok(())
-    }
-
-    // (pgwire races the portal's statement with a cancel request, as it does a simple query: `cancelled`.)
     async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -2457,22 +3040,12 @@ impl ExtendedQueryHandler for Backend {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        // (pgwire writes the rows this Execute sends inside this call, so the drain counts the call until they are written)
+        // (the rows this Execute sends are written inside this call, so the drain counts it until they are)
         let _busy = self.app.lake.node.drain.busy();
         let _talking = crate::txn::talking(self.named()); // (nor is the session idle in its transaction while this message is answered: rows a slow client takes slowly included)
-        // (a suspended portal's next Execute never reaches a statement, so its transaction's idle end is asked here: the portal
-        // goes on only as Postgres has it, and a fresh one (`Initial`) keeps the statement path's words)
-        let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
-        if let Some(portal) = client.portal_store().get_portal(name).and_then(|e| e.value().cloned()) {
-            let state = portal.state();
-            if !matches!(*state.lock().await, PortalExecutionState::Initial) {
-                if let Some(e) = crate::txn::ended_while_idle(&self.named()) {
-                    return Err(self.err()(e));
-                }
-            }
-        }
-        let out = self._on_execute(&mut Corked::new(client), message).await;
-        // (what a statement said after its rows, once a portal read a few at a time has sent its last, `do_query`; one whose
+        let most = message.max_rows.max(0) as usize; // (fewer than none is no limit, as Postgres reads it)
+        let out = self.executed(&mut Corked::new(client), message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME), most).await;
+        // (what a statement said after its rows, once a portal read a few at a time has sent its last, `executed`; one whose
         // portal went before its end, its rows' stream with it, is let go)
         let said: Vec<crate::answer::Notice> = {
             let mut said = vec![];
@@ -2492,7 +3065,6 @@ impl ExtendedQueryHandler for Backend {
         if self.app.lake.node.drain.draining() {
             client.flush().await?; // (a node stopping writes the rows now, while the drain still counts this call)
         }
-        self.cancelled(&out);
         out
     }
 
@@ -2508,10 +3080,25 @@ impl ExtendedQueryHandler for Backend {
     {
         if let Some(name) = message.name.clone().filter(|_| message.target_type == TARGET_TYPE_BYTE_PORTAL) {
             if client.portal_store().get_portal(&name).is_none() {
+                self.stored.store(true, std::sync::atomic::Ordering::Relaxed);
                 crate::temp::SESSION.sync_scope(self.named(), || cursor_portal(&*client, name));
             }
         }
-        self._on_describe(&mut Corked::new(client), message).await
+        let client = &mut Corked::new(client);
+        // (a statement that answers no rows says NoData whatever parameters it takes: pgwire's own answer says an empty
+        // RowDescription where it takes any, which pgjdbc reads as a query's)
+        if message.target_type == TARGET_TYPE_BYTE_STATEMENT {
+            if let Some(Entry::Value(statement)) = client.portal_store().get_statement(message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME)) {
+                let DescribeStatementResponse { parameters, fields, .. } = self.do_describe_statement(client, &statement).await?;
+                client.feed(PgWireBackendMessage::ParameterDescription(ParameterDescription::new(parameters.iter().map(Type::oid).collect()))).await?;
+                client.feed(match fields.is_empty() {
+                    true => PgWireBackendMessage::NoData(NoData::new()),
+                    false => PgWireBackendMessage::RowDescription(RowDescription::new(fields.iter().map(Into::into).collect())),
+                }).await?;
+                return Ok(());
+            }
+        }
+        self._on_describe(client, message).await
     }
 
     // (pgwire's own Parse and Bind, their answers written at the Sync with the rest: `Corked`)
@@ -2523,20 +3110,54 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
-        self.parsed.lock().unwrap().insert(name.clone());
+        self.stored.store(true, std::sync::atomic::Ordering::Relaxed); // (a Bind's portal is of a statement a Parse stored)
         let mut message = message;
-        let read = self.in_language(self.language(), &message.query)?; // (its `$1`s are placeholders in the language's grammar too)
+        let read = match self.in_language(self.language(), &message.query) { // (its `$1`s are placeholders in the language's grammar too)
+            Ok(read) => self.noted(&message.query, self.takes_statement(client, message.name.as_deref(), &read)).await.map(|()| read),
+            refused => refused,
+        };
+        if read.is_err() && message.name.is_none() {
+            self.forget_statement(client.portal_store(), &name); // (Postgres lets the unnamed one go before it reads the next)
+        }
+        let read = read?;
         let translated = read != message.query;
         message.query = read;
-        match StoredStatement::parse(client, &message, self.query_parser()).await? {
+        let kept = match StoredStatement::parse(client, &message, self.query_parser()).await? {
             Some(mut stmt) => {
                 stmt.statement.translated = translated;
                 crate::pg_values::types(&mut stmt.parameter_types, &message.type_oids); // (pgvector's `vector` too)
-                client.portal_store().put_statement(Arc::new(stmt))
+                let kept = Arc::new(stmt);
+                client.portal_store().put_statement(kept.clone());
+                Some(kept)
             }
-            None => client.portal_store().put_empty_statement(&name),
-        }
+            None => {
+                client.portal_store().put_empty_statement(&name);
+                None
+            }
+        };
+        self.parsed.lock().unwrap().insert(name, kept);
         client.feed(PgWireBackendMessage::ParseComplete(ParseComplete::new())).await?;
+        Ok(())
+    }
+
+    // (Postgres's: one that isn't there is closed all the same. Its answer waits for the Sync, as a Parse's and a Bind's do)
+    async fn on_close<C>(&self, client: &mut C, message: Close) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+        match message.target_type {
+            TARGET_TYPE_BYTE_STATEMENT => self.forget_statement(client.portal_store(), name),
+            TARGET_TYPE_BYTE_PORTAL => {
+                client.portal_store().rm_portal(name);
+                self.under.lock().unwrap().remove(name);
+            }
+            kind => return Err(PgWireError::InvalidTargetType(kind)),
+        }
+        client.feed(PgWireBackendMessage::CloseComplete(CloseComplete::new())).await?;
         Ok(())
     }
 
@@ -2551,21 +3172,31 @@ impl ExtendedQueryHandler for Backend {
         let portal_name = message.portal_name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
         match client.portal_store().get_statement(statement_name) {
             Some(Entry::Value(statement)) => {
+                let values = message.parameters.len();
+                if let Some(takes) = statement.statement.takes(statement.parameter_types.len()).filter(|n| *n != values) {
+                    return Err(misfit(values, statement_name, takes));
+                }
+                self.takes_more(client.transaction_status(), &statement.statement.sql)?;
+                if message.portal_name.is_some() && client.portal_store().get_portal(portal_name).is_some() {
+                    return Err(error("42P03", format!("cursor \"{portal_name}\" already exists")));
+                }
+                self.formats_fit(&statement, &message).await?;
                 let bound = StoredStatement::new(statement.id.clone(), statement.statement.portal(), statement.parameter_types.clone());
                 client.portal_store().put_portal(Arc::new(Portal::try_new(&message, Arc::new(bound))?))
             }
-            Some(Entry::Empty) if !message.parameters.is_empty() => {
-                let why = format!("bind message supplies {} parameters, but prepared statement {statement_name:?} requires 0", message.parameters.len());
-                return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".to_owned(), "08P01".to_owned(), why))));
-            }
+            Some(Entry::Empty) if !message.parameters.is_empty() => return Err(misfit(message.parameters.len(), statement_name, 0)),
             Some(Entry::Empty) => client.portal_store().put_empty_portal(portal_name),
             None => return Err(PgWireError::StatementNotFound(statement_name.to_owned())),
+        }
+        let marks = self.marks.load(std::sync::atomic::Ordering::Relaxed);
+        if marks > 0 {
+            self.under.lock().unwrap().insert(portal_name.to_owned(), marks);
         }
         client.feed(PgWireBackendMessage::BindComplete(BindComplete::new())).await?;
         Ok(())
     }
 
-    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Self::Statement>, max_rows: usize) -> PgWireResult<Response>
+    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Self::Statement>, most: usize) -> PgWireResult<Response>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
@@ -2573,8 +3204,7 @@ impl ExtendedQueryHandler for Backend {
         let user = self.user_of(client);
         let statement = &portal.statement.statement;
         if let Some(Ok(c)) = Copy::of(&statement.sql).filter(|c| c.as_ref().is_ok_and(|c| !c.to)) {
-            self.signed().await?; // (as whoever signs in now: `copy_in` reads `who`)
-            return crate::temp::SESSION.scope(self.named(), self.copy_in(client, &statement.sql, c)).await;
+            return self.copy_from(client, &statement.sql, c).await;
         }
         self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in, `scope`)
         // (its values go to the run as its request's (`piped`), which binds them typed in its plan or into its text by its
@@ -2588,10 +3218,13 @@ impl ExtendedQueryHandler for Backend {
             if !crate::statement::writes_rows(&statement.sql) && !self.pointed(&statement.sql).await {
                 let _ = crate::parsed::read(&statement.sql);
             }
-            crate::temp::SESSION.scope(self.named(), self.types(statement, false)).await
+            crate::temp::SESSION.scope(self.named(), self.types(&portal.statement, untyped_binary(portal))).await
         });
+        let _told = self.telling(statement); // (its rows go as its Describe told them: `as_told`)
+        self.fetched.store(most > 0, std::sync::atomic::Ordering::Relaxed);
         let run = Box::pin(async {
-            let values = values_of(portal, inferred.await)?;
+            let params = inferred.await;
+            let values = crate::temp::SESSION.sync_scope(self.named(), || values_of(portal, params, false))?; // (a timestamp's text with no zone is in the session's)
             match written {
                 false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,
                 true => self.told(client, &user, &bound(&statement.sql, &values).map_err(self.err())?, Values::new(), &portal.result_column_format, true).await,
@@ -2603,27 +3236,13 @@ impl ExtendedQueryHandler for Backend {
             true => positioned(e, |_| None),
             false => e,
         })?;
-        let ended = self.ended.lock().unwrap().take(); // (a portal's: pgwire writes its rows, and what came after them is the run log's)
-        match statement.answered(&out, &portal.result_column_format) {
-            Ok(()) => match out {
-                Response::Query(mut rows) if statement.answers_none() => unsent(client, &mut rows, ended, &statement.sql).await,
-                Response::Query(mut rows) if max_rows == 0 => {
-                    let n = rows_out(client, &mut rows, ended).await?;
-                    Ok(Response::Execution(Tag::new(rows.command_tag()).with_rows(n)))
-                }
-                // (a portal read a few rows an Execute, JDBC's fetchSize: pgwire writes them, across Executes, and what its
-                // statement said after them is written once they are all sent, `on_execute`: 12-01 audit L8; its tag counts
-                // the rows of its last Execute, as Postgres's does, `InTurn`)
-                out @ Response::Query(_) => {
-                    self.late.lock().unwrap().extend(ended);
-                    Ok(out)
-                }
-                out => Ok(out),
-            },
-            Err(e) => {
-                crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(&said(&e))); // (as any error fails a transaction: `caught`)
-                Err(e)
+        self.answered(&portal.statement).await?;
+        match out {
+            Response::Query(mut rows) if statement.answers_none() => {
+                let ended = self.ended.lock().unwrap().take();
+                unsent(client, &mut rows, ended, &statement.sql).await
             }
+            out => Ok(out), // (written by `executed`)
         }
     }
 
@@ -2631,21 +3250,10 @@ impl ExtendedQueryHandler for Backend {
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     {
-        let sql = pg_dialect(&self.app.lake, &stmt.statement.sql, "", &self.scope());
-        // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
-        if let Err(e) = self.signed().await {
-            return self.noted(&stmt.statement.sql, Err(e)).await;
-        }
-        let described = Box::pin(async {
-            let types = self.types(&stmt.statement, true).await.to_vec();
-            let (fields, columns) = self.describe(&sql, &stmt.statement.sql, &Values::new(), &Format::UnifiedText, !stmt.statement.translated).await?;
-            if matches!(columns, Columns::None) {
-                stmt.statement.keep(columns); // (its words say it answers none, whatever its values: each Execute keeps to it)
-            }
-            Ok(DescribeStatementResponse::new(types, fields))
-        });
-        let out = crate::context::carried(stmt.statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), described)).await; // (its temporary tables too)
-        self.noted(&stmt.statement.sql, out).await
+        let out = Box::pin(self.said_of(stmt)).await;
+        let (types, fields, columns) = self.noted(&stmt.statement.sql, out).await?;
+        stmt.statement.keep(columns); // (its runs keep to what it told: `as_told`, `answers_none`)
+        Ok(DescribeStatementResponse::new(types, fields))
     }
 
     async fn do_describe_portal<C>(&self, _client: &mut C, portal: &Portal<Self::Statement>) -> PgWireResult<DescribePortalResponse>
@@ -2661,7 +3269,7 @@ impl ExtendedQueryHandler for Backend {
             return self.noted(&statement.sql, Err(e)).await;
         }
         let described = Box::pin(async {
-            let values = values_of(portal, crate::context::carried(statement.found.context.clone(), self.types(statement, false)).await)?;
+            let values = values_of(portal, crate::context::carried(statement.found.context.clone(), self.types(&portal.statement, untyped_binary(portal))).await, true)?;
             // (a text that reads its literals has them written in first, as its Execute's has: `do_query`'s `written`)
             let written = reads_literals(&statement.sql);
             let (sent, values) = match written {
@@ -2679,10 +3287,193 @@ impl ExtendedQueryHandler for Backend {
     }
 }
 
+/// The portal whose Execute panics, in the tests alone: what a message's turn leaves behind when it does (`messages::caught`).
+#[cfg(test)]
+pub(crate) const PANICS: &str = "panics";
+
 impl Backend {
+    /// An Execute of the portal `name`, for `most` rows at most (0: all of them). Its rows are written as its plan makes them: none
+    /// is gathered first, and what a cancel or an error stops goes at once, its query's turn with it. A portal is run once, as
+    /// Postgres runs it: one read in part goes on, one read to its end answers no more rows, and any other isn't run again.
+    async fn executed<C>(&self, client: &mut C, name: &str, most: usize) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Prepared>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let portal = match client.portal_store().get_portal(name) {
+            Some(Entry::Value(portal)) => portal,
+            Some(Entry::Empty) => return Ok(client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?),
+            None => return Err(PgWireError::PortalNotFound(name.to_owned())),
+        };
+        let state = portal.state();
+        let mut state = state.lock().await;
+        // (one that ran already never reaches a statement's gate, so its transaction is asked here: a failed one, or one that
+        // ended while idle, reads no further. The portal is left as it is: a ROLLBACK TO a savepoint after it lets it go on)
+        if !matches!(*state, PortalExecutionState::Initial) {
+            if let Some(e) = self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session)) {
+                return Err(self.err()(e));
+            }
+        }
+        let (mut rows, ended) = match std::mem::replace(&mut *state, PortalExecutionState::Finished) {
+            PortalExecutionState::Initial => match self.do_query(client, &portal, most).await? {
+                Response::Query(rows) => (rows, self.ended.lock().unwrap().take()),
+                done => {
+                    if let Some(last) = self.answer(client, done, true).await? {
+                        client.feed(last).await?;
+                    }
+                    return Ok(());
+                }
+            },
+            PortalExecutionState::Suspended(rows) => {
+                // (a write that no transaction holds, the client's or its pipeline's, is in: a cancel request is too late for it)
+                let sql = &portal.statement.statement.sql;
+                let writes = || crate::statement::writes_rows(sql) || is_with(sql) && crate::with_writes::of(sql).is_some();
+                if self.failing().is_none() && !self.block.as_ref().is_some_and(|b| b.open()) && writes() {
+                    crate::landing::reads_on();
+                }
+                (rows, None)
+            }
+            PortalExecutionState::Finished => return Err(error("55000", format!("portal \"{}\" cannot be run", as_sent(name)))),
+        };
+        #[cfg(test)]
+        assert!(name != PANICS, "a panic of a test's own, as a statement's rows are sent");
+        let last = match rows_out(client, &mut rows, ended.clone(), most).await? {
+            Some(n) => {
+                let end = rows_end(rows.command_tag(), n);
+                let mut none = QueryResponse::new(rows.row_schema(), stream::empty());
+                none.set_command_tag(rows.command_tag());
+                *state = PortalExecutionState::Suspended(none);
+                end
+            }
+            // (JDBC's fetchSize: what its statement says after its rows is written once they are all sent, `on_execute`: 12-01
+            // audit L8)
+            None => {
+                self.late.lock().unwrap().extend(ended);
+                *state = PortalExecutionState::Suspended(rows);
+                PgWireBackendMessage::PortalSuspended(PortalSuspended::new())
+            }
+        };
+        client.feed(last).await?;
+        Ok(())
+    }
+
+    /// Refuses a Parse of `sql` as `name` (None: the unnamed one) as Postgres's does: text that is no one statement
+    /// (`begins_a_statement`, `one_statement`), one its failed transaction doesn't take, and a name in use.
+    fn takes_statement<C>(&self, client: &C, name: Option<&str>, sql: &str) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore,
+        C::PortalStore: PortalStore<Statement = Prepared>,
+    {
+        begins_a_statement(sql)?;
+        one_statement(sql)?;
+        self.takes_more(client.transaction_status(), sql)?;
+        match name.filter(|name| client.portal_store().get_statement(name).is_some()) {
+            Some(name) => Err(error("42P05", format!("prepared statement \"{name}\" already exists"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a Parse or a Bind of `sql` in a transaction that takes nothing more but its end (25P02), as Postgres does, so an
+    /// error is told where the client looks for it; its Execute would be refused in any case. `told`: the status its client was
+    /// last told, which is all that is looked at out of a failed one.
+    fn takes_more(&self, told: TransactionStatus, sql: &str) -> PgWireResult<()> {
+        if told != TransactionStatus::Error || says_nothing(sql) || crate::text::control(sql).is_some_and(|w| w.starts_with("COMMIT") || w.starts_with("ROLLBACK")) {
+            return Ok(());
+        }
+        match self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session)) {
+            Some(e) => Err(self.err()(e)),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a Bind of `stmt` that says two or more formats of its values, or of its columns, and not each one's (08P01), as
+    /// Postgres does: none, and one for them all, fit any number. Its columns are those its client was told; for a Bind that says
+    /// several with no Describe before it (pgx's `cache_describe`) they are worked out, and kept as a Describe's are: the
+    /// portal's Describe behind it plans nothing again. A statement that answers no rows takes any.
+    async fn formats_fit(&self, stmt: &StoredStatement<Prepared>, bind: &Bind) -> PgWireResult<()> {
+        let (formats, values) = (bind.parameter_format_codes.len(), bind.parameters.len());
+        if formats > 1 && formats != values {
+            return Err(error("08P01", format!("bind message has {formats} parameter formats but {values} parameters")));
+        }
+        let formats = bind.result_column_format_codes.len();
+        if formats < 2 {
+            return Ok(());
+        }
+        let statement = &stmt.statement;
+        let columns = match statement.found.told() {
+            Some(told) => told.fields().len(),
+            None if statement.answers_none() => 0,
+            None => {
+                let said = Box::pin(self.said_of(stmt)).await;
+                let (_, fields, columns) = self.noted(&statement.sql, said).await?;
+                if !fields.is_empty() {
+                    statement.keep(columns); // (one said to answer none is held to that only by a Describe its client sent: `unsent`)
+                }
+                fields.len()
+            }
+        };
+        match columns == 0 || columns == formats {
+            true => Ok(()),
+            false => Err(error("08P01", format!("bind message has {formats} result formats but query has {columns} columns"))),
+        }
+    }
+
     /// Is `sql` a key lookup this connection's user may read (`serve::point`)? Its plan is worked out once for its text,
     /// whatever values it is sent with, and its run reads no tree.
     async fn pointed(&self, sql: &str) -> bool { matches!(crate::serve::point(&self.app.lake, sql, &self.scope()).await, Ok(Some(_))) }
+
+    /// What a Describe says of a statement: the types of its parameters, those the client gave at its Parse as it gave them and
+    /// the rest as the statement implies them; its columns; and what of them its runs keep to.
+    async fn said_of(&self, stmt: &StoredStatement<Prepared>) -> PgWireResult<(Vec<Type>, Vec<FieldInfo>, Columns)> {
+        let statement = &stmt.statement;
+        let sql = pg_dialect(&self.app.lake, &statement.sql, "", &self.scope());
+        self.signed().await?; // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
+        let described = Box::pin(async {
+            let params = self.types(stmt, true).await;
+            let said = |i: usize| given(stmt, i).or_else(|| params.types.get(i).filter(|t| **t != Type::UNKNOWN).cloned()).unwrap_or(Type::TEXT);
+            let types = (0..params.types.len().max(stmt.parameter_types.len())).map(said).collect();
+            let samples = samples(stmt, params)?;
+            let sampled = match samples.is_empty() {
+                true => None,
+                false => self.describe(&sql, &statement.sql, &samples, &Format::UnifiedText, false).await.ok(),
+            };
+            let (fields, columns) = match sampled {
+                Some(said) => said,
+                None => self.describe(&sql, &statement.sql, &Values::new(), &Format::UnifiedText, !statement.translated).await?, // (each a NULL, its error the statement's own)
+            };
+            Ok((types, fields, columns))
+        });
+        crate::context::carried(statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), described)).await // (its temporary tables too)
+    }
+
+    /// `statement`'s run keeps to the columns a Describe told its client, until the guard drops (`as_told`).
+    fn telling(&self, statement: &Prepared) -> Told<'_> {
+        *statement.found.sent.lock().unwrap() = None; // (an earlier run's, which failed after it)
+        *self.running.lock().unwrap() = Some(statement.found.clone()).filter(|found| found.told().is_some());
+        Told(&self.running)
+    }
+
+    /// Refuses a prepared statement whose columns are no more those its client was told, as Postgres refuses it (0A000), where
+    /// its run answered others (`as_told`). Which it is, a change under it (a table altered, another search path) or only this
+    /// run's values, a Describe of it says; not asked where its values are known to make such columns of those told
+    /// (`Found::varies`), nor of a statement that wrote, which can't be refused now (a RETURNING was asked before:
+    /// `returning::promised`).
+    async fn answered(&self, stmt: &StoredStatement<Prepared>) -> PgWireResult<()> {
+        let found = &stmt.statement.found;
+        let (Some(sent), Some(told)) = (found.sent.lock().unwrap().take(), found.told()) else { return Ok(()) };
+        let wrote = || told.fields().len() == sent.fields().len() && !crate::statement::plain_statement(&stmt.statement.sql);
+        if found.varies(&told, &sent, typed_as) || found.varied.get().is_some_and(|known| alike(known, &sent)) || wrote() {
+            return Ok(());
+        }
+        if holds(&told, &sent) && !matches!(Box::pin(self.said_of(stmt)).await, Ok((.., Columns::Kept(now, _))) if alike(&now, &sent)) {
+            let _ = found.varied.set(sent);
+            return Ok(());
+        }
+        found.changed();
+        Err(plain(crate::returning::changed()))
+    }
 
     /// A Describe that failed: the client gives up on the statement at that error, so it never runs, and it
     /// is recorded here as failed, as `caught` records every statement that runs (`audit::statement`: the
@@ -2695,66 +3486,95 @@ impl Backend {
     }
 
     /// A statement's `param_types`, worked out once (`Prepared`). `described`: for a Describe of the statement, whose answer
-    /// the client sends its values by (asyncpg's every statement), and the Binds after it read them so.
-    async fn types<'a>(&self, statement: &'a Prepared, described: bool) -> &'a [Type] {
-        statement.found.types.get_or_init(|| async { self.param_types(&pg_dialect(&self.app.lake, &statement.sql, "", &self.scope()), described).await }).await
+    /// the client sends its values by (asyncpg's every statement), and for a value sent in binary untyped (`untyped_binary`);
+    /// a row write's are planned only for these. A Bind of texts with no Describe before it (node-postgres, pgbench's -M
+    /// extended: a Parse for each run) takes them unplanned, as the write casts them to its columns, and pays for no plan.
+    async fn types<'a>(&self, stmt: &'a StoredStatement<Prepared>, described: bool) -> &'a Params {
+        let (found, sql) = (&stmt.statement.found, &stmt.statement.sql);
+        if let Some(params) = found.params.get().or_else(|| found.unplanned.get().filter(|_| !described)) {
+            return params;
+        }
+        let writes = || crate::statement::writes_rows(sql) || is_with(sql) && crate::write::parse(sql).is_some();
+        let planned = described || !writes();
+        let params = if planned { &found.params } else { &found.unplanned };
+        params.get_or_init(|| async { self.param_types(&pg_dialect(&self.app.lake, sql, "", &self.scope()), stmt, planned).await }).await
     }
 
-    /// The types of `$1`, `$2`… as the query implies them (`WHERE id = $1`: id's type); text when
-    /// it doesn't say. A row write's are planned only for a Describe (`described`): a Bind with no Describe before it
-    /// (node-postgres, pgbench's -M extended: a Parse for each run) takes its values as text, which the write casts to its
-    /// columns, and pays for no plan.
-    async fn param_types(&self, sql: &str, described: bool) -> Vec<Type> {
-        let mut types = self.inferred(sql, described).await;
-        for (i, ty) in crate::pg_types::params(&self.app.lake, sql, &self.scope()).await {
-            if let Some(t) = types.get_mut(i).filter(|t| **t == Type::TEXT) {
-                // (a uuid's: asyncpg sends it as one, and `pg_values` takes it as Postgres's text or binary; a jsonb's is
-                // read as jsonb's text there, as the string it is compared with would be)
-                *t = match ty {
-                    crate::pg_types::Ty::Jsonb => Type::JSONB,
-                    _ => Type::UUID,
-                };
+    /// The types of `$1`, `$2`… as the query implies them (`WHERE id = $1`: id's type); text when it doesn't say, and for
+    /// some of those `stmt`'s client gave types itself (`given`). `planned`: a row write's too (`types`).
+    async fn param_types(&self, sql: &str, stmt: &StoredStatement<Prepared>, planned: bool) -> Params {
+        let mut params = self.inferred(sql, stmt, planned).await;
+        for (i, ty) in crate::pg_types::params(&self.app.lake, sql, &self.scope(), planned).await {
+            // (a uuid's: asyncpg sends it as one, and `pg_values` takes it as Postgres's text or binary; a jsonb's is
+            // read as jsonb's text there, as the string it is compared with would be)
+            let ours = match ty {
+                crate::pg_types::Ty::Json => Type::JSON,
+                crate::pg_types::Ty::Jsonb => Type::JSONB,
+                _ => Type::UUID,
+            };
+            match params.types.get_mut(i) {
+                Some(t) if *t == Type::TEXT => *t = ours,
+                Some(t) if *t == Type::TEXT_ARRAY => *t = crate::pg_values::list_of(&ours).unwrap_or(Type::TEXT_ARRAY),
+                _ => {}
             }
         }
-        types
+        let types: Vec<Type> = params.types.iter().enumerate().map(|(i, t)| given(stmt, i).unwrap_or_else(|| t.clone())).collect();
+        params.moves = types.contains(&Type::INTERVAL);
+        params.lists = types.iter().zip(&params.stands).any(|(t, s)| s.shown && matches!(*t, Type::INT2_ARRAY | Type::INT4_ARRAY));
+        params
     }
 
-    /// `param_types`, but for uuids and jsonbs (`pg_types`), which are text to the planner.
-    async fn inferred(&self, sql: &str, described: bool) -> Vec<Type> {
+    /// `param_types`, but for uuids and jsons (`pg_types`), which are text to the planner.
+    async fn inferred(&self, sql: &str, stmt: &StoredStatement<Prepared>, planned: bool) -> Params {
         if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.scope()).await {
-            return p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect(); // (a key lookup's: its key's types, unplanned)
+            return Params { types: p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect(), ..Default::default() }; // (a key lookup's: its key's types, unplanned)
         }
-        let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
-        let mut types = vec![Type::TEXT; n]; // (text when the query doesn't say, as the doc above has it)
-        if n > 0 {
-            arithmetic_types(sql, &mut types); // (an operand of + - * / %: the other operand's type, as Postgres gives it; the plan below still wins)
+        let n = stmt.statement.takes(0).unwrap_or_default();
+        if n == 0 {
+            return Params::default();
         }
-        // (a row write is planned and never run: DataFusion gives INSERT's VALUES and UPDATE's SET their columns' types,
-        // and a WHERE's what it compares with, so asyncpg sends an int as one. Any other write stays text)
-        use crate::write::Stmt;
-        let write = crate::write::parse(sql);
-        let rows = write.as_ref().is_none_or(|w| described && matches!(w, Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..)));
-        if n > 0 && rows && session_command(sql).is_none() && !crate::set::is(sql) && Copy::of(sql).is_none() && !crate::script::is(sql) {
-            let fields = async {
-                let sql = crate::routines::expand(&self.app.lake, sql, &self.scope()).await.ok()?;
-                planned_parameters(&self.session(&sql, "").await.ok()?, &sql, write.is_some()).await
-            }.await;
-            // (by its field, so one compared with an INET is an inet, which asyncpg then sends as one)
-            for (name, f) in fields.unwrap_or_default() {
-                if let (Some(i @ 1..), Some(f)) = (name.trim_start_matches('$').parse::<usize>().ok(), f) {
-                    if i <= n {
-                        types[i - 1] = match field_type(&f, FieldFormat::Text).0 {
-                            Type::INET => Type::INET,
-                            _ => pg_type(f.data_type(), FieldFormat::Text).0,
-                        };
-                    }
+        let mut types = unplanned(&stmt.statement.sql, sql, n);
+        let statement = crate::pg_types::one(sql);
+        let stands = statement.as_ref().map(crate::pg_params::stands).unwrap_or_default();
+        arithmetic_types(sql, &mut types); // (an operand of + - * / %: a number's own type, as Postgres gives it)
+        // (a row write is planned and never run where its types are asked for, `unsaid`: DataFusion gives INSERT's VALUES and
+        // UPDATE's SET their columns' types, and a WHERE's what it compares with, so asyncpg sends an int as one. Any other
+        // write stays text)
+        let rows = matches!(statement, Some(ast::Statement::Query(_) | ast::Statement::Insert(_) | ast::Statement::Update(_) | ast::Statement::Delete(_)));
+        let mut found = std::collections::HashMap::new();
+        if unsaid(stmt, n, &stands, planned) && (rows || crate::write::parse(sql).is_none()) && session_command(sql).is_none() && !crate::set::is(sql) && Copy::of(sql).is_none() && !crate::script::is(sql) {
+            let probes = crate::pg_params::probes(sql, statement.as_ref());
+            for probe in &probes.texts {
+                for (i, f) in self.implied(probe, &probes.worked).await.unwrap_or_default() {
+                    found.entry(i).or_insert(f);
+                }
+            }
+            // (over what arithmetic says: the first place that types it does, as `pg_params::implied` reads them)
+            for (i, f) in &found {
+                // (by its field, so one compared with an INET is an inet, which asyncpg then sends as one)
+                let t = match field_type(f, FieldFormat::Text).0 {
+                    Type::INET => Type::INET,
+                    _ => pg_type(f.data_type(), FieldFormat::Text).0,
+                };
+                let t = if probes.lists.contains(i) { crate::pg_values::list_of(&t).unwrap_or(Type::TEXT_ARRAY) } else { t };
+                if let Some(slot) = types.get_mut(*i).filter(|slot| t != Type::TEXT || **slot != Type::UNKNOWN) {
+                    *slot = t;
                 }
             }
         }
-        if n > 0 {
-            cast_types(sql, &mut types); // ($1::vector, CAST($2 AS date): the cast's type, over the plan's, which reads the cast's input untyped)
+        for (t, s) in types.iter_mut().zip(&stands) {
+            if s.count {
+                *t = Type::INT8;
+            }
         }
-        types
+        cast_types(sql, &mut types, |i| found.contains_key(&i)); // ($1::vector, CAST($2 AS date): the cast's type)
+        Params { types, stands, ..Default::default() }
+    }
+
+    /// The fields of a probe's parameters, by number less one, from its plan (`pg_params::implied`). None where it doesn't plan.
+    async fn implied(&self, probe: &str, worked: &[(usize, BinaryOperator)]) -> Option<std::collections::HashMap<usize, FieldRef>> {
+        let sql = crate::routines::expand(&self.app.lake, probe, &self.scope()).await.ok()?;
+        planned_parameters(&self.session(&sql, "").await.ok()?, &sql, worked).await
     }
 
     /// `sql` with the session's search path written in (`path.rs`). Only a session that set one:
@@ -2772,13 +3592,16 @@ impl Backend {
     /// prepared statement may keep (`Columns`). `sql` is what is planned (rewritten for Postgres's catalog);
     /// `written` is the statement as the client sent it, whose uuids and column names are the answer's, as
     /// `run` has them (a rewrite turns `current_user` into a literal, and the literal has no name of its own). `values`:
-    /// a portal's Bind's (`values_of`), none for a Describe of the statement, whose plans read each `$i` as NULL. `spots`:
+    /// a portal's Bind's (`values_of`), or for a Describe of the statement one of each parameter's type (`samples`); none, and
+    /// its plans read each `$i` as NULL. `spots`:
     /// `written` is the client's own text, so a plan's error says where it stood in it (`spot_of`, E1). What the door answers
-    /// by its wire comes first (SHOW, a session's command, COPY) and a key lookup's columns, unplanned; the rest is read as
+    /// by its wire comes first (SHOW, COPY) and a key lookup's columns, unplanned; the rest is read as
     /// `run` reads it (`statement::described_here`), and a query is planned here, with Postgres's catalog where it reads it.
     async fn describe(&self, sql: &str, written: &str, values: &Values, format: &Format, spots: bool) -> PgWireResult<(Vec<FieldInfo>, Columns)> {
         use crate::statement::Described;
         let client = written;
+        let explained = self.explained(sql, values)?;
+        let sql = explained.as_ref().map_or(sql, |e| e.text.as_str());
         let sql = &self.placed(sql.to_string()).await?; // (the session's search path, as `run` has it)
         let written = self.placed(written.to_string()).await?;
         if let Some((_, column)) = show_column(sql) {
@@ -2786,15 +3609,17 @@ impl Backend {
             // prepared psycopg statements fail on a row with no column description.
             return Ok((vec![FieldInfo::new(column, None, None, Type::VARCHAR, FieldFormat::Text)], Columns::Each));
         }
-        if session_command(sql).is_some() || Copy::of(sql).is_some() {
+        if Copy::of(sql).is_some() {
             return Ok((vec![], Columns::None)); // (a COPY's columns come with its data)
         }
         // (a key lookup's columns, unplanned, typed by its table: its plan is kept by its text, whatever values it is sent
         // with (`serve::point`); not where a temporary table may stand for the lake's, as its run asks)
         if !crate::temp::mentioned(sql) {
-            let point = crate::serve::point(&self.app.lake, sql, &self.scope()).await.ok().flatten();
-            if let Some(schema) = point.and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))) {
-                return Ok((described(&schema, format), Columns::Kept { schema, given: false }));
+            let scope = self.scope();
+            let point = crate::serve::point(&self.app.lake, sql, &scope).await.ok().flatten();
+            if let Some((schema, shape)) = point.and_then(|p| Some((p.schema().ok()?, p.shape(&scope)))) {
+                let schema = crate::pg_types::typed(&schema, &shape);
+                return Ok((described(&schema, &shape.places, format), Columns::Kept(schema, shape.places)));
             }
         }
         // (a Bind's values written in by the tree (`bound`), or each `$i` as NULL: no plan reads a placeholder)
@@ -2804,7 +3629,7 @@ impl Backend {
         };
         let schema = match crate::statement::described_here(&self.app, &probe, &self.scope()).await.map_err(self.err())? {
             // (FETCH's columns are its cursor's, which a DECLARE may change: asked each time)
-            Described::Cursor(columns) => return Ok((columns.map_or(vec![], |s| described(&s, format)), Columns::Each)),
+            Described::Cursor(columns) => return Ok((columns.map_or(vec![], |s| described(&s, &[], format)), Columns::Each)),
             Described::Count | Described::Nothing | Described::Runs => return Ok((vec![], Columns::None)), // (a transaction's word sends none)
             Described::Said(schema) | Described::Rows(schema) => schema,
             Described::Query(text) => {
@@ -2823,33 +3648,32 @@ impl Backend {
                 }
             }
         };
-        // (a plain EXPLAIN answers Postgres's one text column here (`response`): planned above, so a wrong one is refused)
-        let schema = match crate::explain::plain(sql, None).is_some() {
-            true => crate::explain::postgres_columns(),
-            false => schema,
+        // (a plain EXPLAIN answers Postgres's one column here (`response`): planned above, so a wrong one is refused)
+        let schema = match explained {
+            Some(e) if e.json || e.query.is_some() => crate::explain::postgres_columns(e.json),
+            _ => schema,
         };
-        let marks = crate::pg_types::columns_kept(&self.app.lake, &written, &self.scope()).await; // (its uuids, from the statement as written, as `run` has them)
-        let schema = crate::pg_types::typed(&schema, &marks);
-        Ok((described(&schema, format), Columns::Kept { schema, given: false }))
+        let shape = crate::pg_types::columns_kept(&self.app.lake, &written, &self.scope()).await; // (its uuids, from the statement as written, as `run` has them)
+        let schema = crate::pg_types::typed(&schema, &shape);
+        Ok((described(&schema, &shape.places, format), Columns::Kept(schema, shape.places.clone())))
     }
 }
 
-/// The fields DataFusion gives `$1`, `$2`… of `sql` in `ctx`: a query's from its plan, and a row write's from its plan, made
-/// and never run (INSERT's VALUES and UPDATE's SET give their columns', a WHERE what it compares with). None where it doesn't plan.
-async fn planned_parameters(ctx: &datafusion::prelude::SessionContext, sql: &str, write: bool) -> Option<std::collections::HashMap<String, Option<datafusion::arrow::datatypes::FieldRef>>> {
+/// The fields of `$1`, `$2`… of `sql`, a probe, in `ctx` by where they stand in its plan, made and never run, by number less
+/// one (`pg_params::implied`, with the probes' `worked`). None where it doesn't plan.
+async fn planned_parameters(ctx: &datafusion::prelude::SessionContext, sql: &str, worked: &[(usize, BinaryOperator)]) -> Option<std::collections::HashMap<usize, FieldRef>> {
     let sql = crate::sys::planned(sql).ok()?;
-    let plan = match write {
-        true => crate::engine::planned(ctx, &sql).await.ok()?,
-        false => crate::engine::sql(ctx, &sql).await.ok()?.logical_plan().clone(),
-    };
-    plan.get_parameter_fields().ok()
+    Some(crate::pg_params::implied(&crate::engine::planned(ctx, &sql).await.ok()?, worked))
 }
+
+/// Does `sql` start with a WITH, which may write (`with_writes::of`)?
+fn is_with(sql: &str) -> bool { crate::text::first_word(sql).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with")) }
 
 /// Where an unknown parameter is an operand of `+ - * / %` (`$1 * 1000000000000000 + $2`), its type as Postgres gives it: the
 /// other operand's. A client that sends text (pgbench, node-postgres, psycopg's str) then lands as that number, not as text.
-/// Written into `types`, which holds TEXT where nothing says. A parameter whose other operand is a column or a function is
-/// UNKNOWN, which `pg_values::literal` writes as a number when it reads as one. A parse and a walk, with no plan, so a write
-/// takes it too (`INSERT … VALUES ($1 * …)`).
+/// Written into `types`, before what a plan says, which knows its other places too. A parameter whose other operand is a
+/// column or a function is UNKNOWN, which `pg_values::read` writes as a number when it reads as one. A parse and a walk, with
+/// no plan, so a write takes it too (`INSERT … VALUES ($1 * …)`).
 fn arithmetic_types(sql: &str, types: &mut [Type]) {
     let Some(statement) = crate::pg_types::one(sql) else { return };
     let mut typed: Vec<Option<Type>> = vec![None; types.len()];
@@ -2903,7 +3727,7 @@ fn arithmetic_params(statement: &ast::Statement, mut f: impl FnMut(usize, &Expr)
 }
 
 /// Is `op` one of the operators whose operands Postgres types alike: `+ - * / %`.
-fn is_arithmetic(op: &BinaryOperator) -> bool {
+pub(crate) fn is_arithmetic(op: &BinaryOperator) -> bool {
     matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo)
 }
 
@@ -2940,19 +3764,38 @@ fn number_type(n: &str) -> Type {
     }
 }
 
+/// A statement's `n` parameters before `sql`, its text as Pondra reads it, says more of them: those its client's own, `said`,
+/// names, each text, but one that `sql` leaves out (`generate_subscripts(indkey, $1::int)`, whose dimension no list here has)
+/// of the type it is cast to there: a client sends a value for each it wrote.
+fn unplanned(said: &str, sql: &str, n: usize) -> Vec<Type> {
+    let mut types = vec![Type::TEXT; n];
+    if (1..=n).any(|i| !sql.contains(&format!("${i}"))) {
+        cast_types(said, &mut types, |_| false);
+    }
+    types
+}
+
 /// Where a parameter is cast (`$1::vector`, `CAST($2 AS date)`), the cast's type, as Postgres describes such a parameter:
 /// a client then sends its value as that type (asyncpg sends a registered `vector`, pgvector's codec, or a `date` as one).
-/// Written into `types` over what the plan gave, which reads a cast's input as untyped. A type `named_type` doesn't name
-/// is left as found. A parse and a walk, only for a statement that says `::` or CAST.
-fn cast_types(sql: &str, types: &mut [Type]) {
+/// Written into `types` over what the plan gave (`said`: did it say of this one?), but where that is an earlier place's
+/// (`b = $1 OR $1::int IS NULL`: b's), as the first place that types a parameter does. A type `named_type` doesn't name is left
+/// as found. A parse and a walk, only for a statement that says `::` or CAST.
+fn cast_types(sql: &str, types: &mut [Type], said: impl Fn(usize) -> bool) {
     if !sql.contains("::") && !crate::text::contains_ci(sql, "cast") {
         return;
     }
     let Some(statement) = crate::pg_types::one(sql) else { return };
+    let mut met = vec![false; types.len()]; // (typed by a place already: a cast's own `$1` is met after it)
     let _ = crate::walk::visit_expressions(&statement, |e| {
-        if let Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, .. } = e {
-            if let (Some(t), Some(slot)) = (named_type(data_type), crate::pg_trace::param(expr).and_then(|i| types.get_mut(i))) {
-                *slot = t;
+        let cast = match e {
+            Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, .. } => crate::pg_trace::param(expr).zip(named_type(data_type)),
+            _ => None,
+        };
+        let place = cast.as_ref().map(|(i, _)| *i).or_else(|| crate::pg_trace::param(e).filter(|i| said(*i)));
+        if let Some(i) = place.filter(|i| met.get(*i) == Some(&false)) {
+            met[i] = true;
+            if let Some((_, t)) = cast {
+                types[i] = t;
             }
         }
         ControlFlow::<()>::Continue(())
@@ -2961,7 +3804,7 @@ fn cast_types(sql: &str, types: &mut [Type]) {
 
 /// The Postgres type a cast names, of those a parameter is read as (`bind`, `pg_values`): a number's (`cast_type`), text,
 /// varchar, bool, date, time, timestamp with or without its zone, interval, uuid, json, jsonb, bytea, inet, pgvector's
-/// `vector`, and `oid[]`. None for any other type.
+/// `vector`, oid, and a list of any of them. None for any other type.
 fn named_type(t: &ast::DataType) -> Option<Type> {
     use ast::{DataType as D, TimezoneInfo as Z};
     if let Some(t) = cast_type(t) {
@@ -2980,10 +3823,12 @@ fn named_type(t: &ast::DataType) -> Option<Type> {
         D::JSON => Type::JSON,
         D::JSONB => Type::JSONB,
         D::Bytea => Type::BYTEA,
-        D::Array(ast::ArrayElemTypeDef::SquareBracket(e, _)) if matches!(**e, D::IntUnsigned(_) | D::IntegerUnsigned(_)) => Type::OID_ARRAY, // (`oid[]`, as `pg_catalog::rewrite` casts it)
+        D::IntUnsigned(_) | D::IntegerUnsigned(_) => Type::OID, // (`oid`, as `pg_catalog::rewrite` casts it)
+        D::Array(ast::ArrayElemTypeDef::SquareBracket(e, _)) => return crate::pg_values::list_of(&named_type(e)?),
         D::Custom(name, _) => match name.to_string().to_lowercase().as_str() {
             "vector" => crate::pg_values::vector_type(),
             "inet" => Type::INET,
+            "oid" => Type::OID,
             "timestamptz" => Type::TIMESTAMPTZ,
             _ => return None,
         },
@@ -3038,9 +3883,18 @@ where
     client.portal_store().put_portal(Arc::new(Portal::new_cursor(cursor, statement)));
 }
 
-/// A result's columns as Postgres describes them: each one's type, in the format the client asked for.
-fn described(schema: &Schema, format: &Format) -> Vec<FieldInfo> {
-    schema.fields().iter().enumerate().map(|(i, f)| info(f, field_type(f, format.format_for(i)).0, format.format_for(i))).collect()
+/// The format a client asked for column `i` in: a text where it said some columns' formats and not this one's. (A Bind that says
+/// too few is refused, `formats_fit`; a run may answer more columns than were counted there, and pgwire's own look panics.)
+fn format_of(format: &Format, i: usize) -> FieldFormat {
+    match format {
+        Format::Individual(codes) => codes.get(i).map_or(FieldFormat::Text, |code| FieldFormat::from(*code)),
+        all => all.format_for(i),
+    }
+}
+
+/// A result's columns as Postgres describes them: each one's type, in the format the client asked for, and its table's place.
+fn described(schema: &Schema, places: &[Option<Place>], format: &Format) -> Vec<FieldInfo> {
+    schema.fields().iter().enumerate().map(|(i, f)| info(f, field_type(f, format_of(format, i)).0, place(schema, places, i), format_of(format, i))).collect()
 }
 
 /// `PONDRA_DEBUG_PG=1`: each statement as it runs, on stderr. Read once, as `trace`.
@@ -3058,6 +3912,7 @@ fn trace() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Field;
 
     /// A portal's texts, its values written into them, go with it: twenty Bind and Execute rounds of a long prepared INSERT,
     /// each run in its portal's context, leave its statement's context holding its own text alone, which each portal's
@@ -3119,12 +3974,12 @@ mod tests {
     #[test]
     fn a_varchar_and_an_enum_go_as_their_types() {
         let plain = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true), Field::new("m", DataType::Utf8, true), Field::new("t", DataType::Utf8, true)]));
-        let schema = crate::pg_types::typed(&plain, &vec![Some(Ty::Varchar(3)), Some(Ty::Enum("s.mood".into())), None].into());
+        let schema = crate::pg_types::typed(&plain, &crate::pg_types::Shape::unnamed(vec![Some(Ty::Varchar(3)), Some(Ty::Enum("s.mood".into())), None], Default::default()));
         let said = |f: &FieldInfo| (f.datatype().oid(), f.type_modifier());
         let want = [(1043, 7), (crate::pg_catalog::enum_oid("s.mood"), -1), (25, -1)];
-        let (info, types) = fields(&schema, &|_| FieldFormat::Text);
+        let (info, types) = fields(&schema, &[], &|_| FieldFormat::Text);
         assert_eq!(info.iter().map(said).collect::<Vec<_>>(), want, "a run's RowDescription");
-        assert_eq!(described(&schema, &Format::UnifiedBinary).iter().map(said).collect::<Vec<_>>(), want, "a Describe's");
+        assert_eq!(described(&schema, &[], &Format::UnifiedBinary).iter().map(said).collect::<Vec<_>>(), want, "a Describe's");
         let b = RecordBatch::try_new(schema.clone(), ["ab     ", "ok", "ab     "].iter().map(|v| Arc::new(datafusion::arrow::array::StringArray::from(vec![Some(*v), None])) as ArrayRef).collect()).unwrap();
         let rows: Vec<Vec<Option<String>>> = each_row(&b, schema.fields(), &types, |cols, i| Ok(cols.iter().map(|c| c.is_valid(i).then(|| c.as_string::<i32>().value(i).to_string())).collect()))
             .into_iter().map(|r| r.unwrap()).collect();
@@ -3134,7 +3989,7 @@ mod tests {
     /// A COPY option's boolean in Postgres's other words (`FREEZE on`, pgbench -i's; `HEADER 1`, `HEADER off`) reads as TRUE and FALSE do.
     #[test]
     fn copy_takes_postgres_booleans() {
-        let read = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| (c.table, c.format, c.header));
+        let read = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| (c.table, c.format, c.lines.header == crate::pg_copy::Header::Yes));
         assert_eq!(read("copy pgbench_accounts from stdin with (freeze on)"), Some(("pgbench_accounts".into(), "text".into(), false)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER 1)"), Some(("t".into(), "csv".into(), true)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER off, FREEZE 0)"), Some(("t".into(), "csv".into(), false)));
@@ -3148,6 +4003,24 @@ mod tests {
         assert_eq!(columns("COPY t (Id, NAME, \"Mixed\") FROM STDIN"), Some(vec!["id".into(), "name".into(), "Mixed".into()]));
     }
 
+    /// A COPY that is none, or that asks for what isn't taken, is refused with its SQLSTATE: never read as another COPY.
+    #[test]
+    fn a_copy_that_cant_be_read_says_why() {
+        let read = |sql: &str| match Copy::of(sql).expect("a COPY") {
+            Ok(c) => (c.format, c.table),
+            Err(PgWireError::UserError(e)) => (e.code.clone(), e.message.clone()),
+            Err(e) => panic!("{sql}: {e}"),
+        };
+        assert_eq!(read("COPY \"public\".\"Vv\" (\"Id\") FROM STDIN CSV"), ("csv".into(), "\"public\".\"Vv\"".into()));
+        assert_eq!(read("COPY (SELECT 1) TO STDOUT (FORMAT \"binary\")").0, "binary");
+        assert_eq!(read("COPY t FROM STDIN BINARY"), ("binary".into(), "t".into()));
+        let (code, words) = read("COPY t FROM STDIN (DEFAULT 'd')");
+        assert_eq!((code.as_str(), words.contains("DEFAULT option isn't taken")), ("0A000", true), "{words}");
+        assert_eq!(read("COPY (SELECT 1) FROM STDIN").0, "42601");
+        assert_eq!(read("COPY t FROM STDIN (FORMAT csv").0, "42601");
+        assert_eq!(read("COPY t FROM STDIN (FORMAT nope)"), ("22023".into(), "COPY format \"nope\" not recognized".into()));
+    }
+
     /// A dictionary is typed as its values, as Arrow's answer sends it (`pg_type`): a Hive partition's column is TEXT, and a
     /// list of them TEXT[].
     #[test]
@@ -3158,12 +4031,110 @@ mod tests {
         assert_eq!(pg_type(&list, FieldFormat::Text).0, Type::TEXT_ARRAY);
     }
 
+    /// A column's first value as a row sends it: its Postgres type's name, its text, and its binary form in hex.
+    fn sent(c: ArrayRef) -> (String, String, String) {
+        let schema = Schema::new(vec![Field::new("c", c.data_type().clone(), true)]);
+        let b = RecordBatch::try_new(Arc::new(schema.clone()), vec![c]).unwrap();
+        let cell = |format: FieldFormat| {
+            let (info, types) = fields(&schema, &[], &|_| format);
+            let rows = each_row(&b, schema.fields(), &types, |cols, i| {
+                let mut row = DataRowEncoder::new(info.clone());
+                encode(&mut row, &cols[0], i..i + 1, info[0].datatype())?;
+                Ok(row.take_row().data[4..].to_vec()) // (after its length)
+            });
+            (info[0].datatype().name().to_string(), rows.into_iter().next().unwrap().unwrap())
+        };
+        let ((name, text), (_, binary)) = (cell(FieldFormat::Text), cell(FieldFormat::Binary));
+        (name, String::from_utf8(text).unwrap(), binary.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// A list goes as the Postgres array of its items' type, its NULLs among them, each item as a column of its type goes:
+    /// each text and each binary form here is what Postgres 16 answers for the same array (`encode(array_send(…), 'hex')`).
+    #[test]
+    fn a_list_goes_as_a_postgres_array() {
+        use datafusion::arrow::array::{BinaryArray, Date32Array, Decimal128Array, FixedSizeListArray, Float32Array, Int32Array, IntervalMonthDayNanoArray, ListArray, StringArray, Time64MicrosecondArray, TimestampMicrosecondArray};
+        use datafusion::arrow::{buffer::OffsetBuffer, datatypes::IntervalMonthDayNano};
+        // (its second row, so that its items don't start at its column's first)
+        let list = |items: ArrayRef, before: usize| -> ArrayRef {
+            let offsets = OffsetBuffer::from_lengths([before, items.len() - before]);
+            Arc::new(ListArray::new(Arc::new(Field::new("item", items.data_type().clone(), true)), offsets, items, None).slice(1, 1))
+        };
+        let ten: i64 = 1_704_103_200_000_000; // (2024-01-01 10:00)
+        let pairs = FixedSizeListArray::new(Arc::new(Field::new("item", DataType::Float32, true)), 2, Arc::new(Float32Array::from(vec![9.0, 9.0, 1.0, 2.0, 3.0, 4.0])), None);
+        for (c, name, text, binary) in [
+            (list(Arc::new(Int32Array::from(vec![Some(9), Some(1), None])), 1), "_int4", "{1,NULL}", "00000001 00000001 00000017 00000002 00000001 00000004 00000001 ffffffff"),
+            (list(Arc::new(Date32Array::from(vec![Some(19_723), None])), 0), "_date", "{2024-01-01,NULL}", "00000001 00000001 0000043a 00000002 00000001 00000004 0000223e ffffffff"),
+            (list(Arc::new(Date32Array::from(vec![19_723])), 1), "_date", "{}", "00000000 00000000 0000043a"),
+            (list(Arc::new(Decimal128Array::from(vec![Some(150), None]).with_precision_and_scale(10, 2).unwrap()), 0), "_numeric", "{1.50,NULL}",
+                "00000001 00000001 000006a4 00000002 00000001 0000000c 0002 0000 0000 0002 0001 1388 ffffffff"),
+            (list(Arc::new(Time64MicrosecondArray::from(vec![36_000_500_000])), 0), "_time", "{10:00:00.5}", "00000001 00000000 0000043b 00000001 00000001 00000008 0000000861cc0920"),
+            (list(Arc::new(TimestampMicrosecondArray::from(vec![ten])), 0), "_timestamp", "{\"2024-01-01 10:00:00\"}", "00000001 00000000 0000045a 00000001 00000001 00000008 0002b0de36ada800"),
+            (list(Arc::new(TimestampMicrosecondArray::from(vec![ten]).with_timezone("Europe/Paris")), 0), "_timestamptz", "{\"2024-01-01 10:00:00+00\"}",
+                "00000001 00000000 000004a0 00000001 00000001 00000008 0002b0de36ada800"),
+            (list(Arc::new(IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(0, 1, 7_200_000_000_000)])), 0), "_interval", "{\"1 day 02:00:00\"}",
+                "00000001 00000000 000004a2 00000001 00000001 00000010 00000001ad274800 00000001 00000000"),
+            (list(Arc::new(BinaryArray::from_iter([Some(vec![1u8, 255]), Some(vec![]), None])), 0), "_bytea", r#"{"\\x01ff","\\x",NULL}"#,
+                "00000001 00000001 00000011 00000003 00000001 00000002 01ff 00000000 ffffffff"),
+            (list(Arc::new(StringArray::from(vec![Some("a b"), Some(""), None, Some("NULL"), Some("q\"x")])), 0), "_text", r#"{"a b","",NULL,"NULL","q\"x"}"#,
+                "00000001 00000001 00000019 00000005 00000001 00000003 612062 00000000 ffffffff 00000004 4e554c4c 00000003 712278"),
+            // (lists of one length, by their type: two dimensions)
+            (list(Arc::new(pairs), 1), "_float4", "{{1,2},{3,4}}",
+                "00000002 00000000 000002bc 00000002 00000001 00000002 00000001 00000004 3f800000 00000004 40000000 00000004 40400000 00000004 40800000"),
+        ] {
+            assert_eq!(sent(c), (name.to_string(), text.to_string(), binary.replace(' ', "")));
+        }
+    }
+
+    /// What Postgres has no type for goes as its text, as `::text` writes it, its NULLs too: a struct, a list of structs, and
+    /// a list of lists of any length.
+    #[test]
+    fn a_struct_and_an_uneven_list_go_as_their_text() {
+        use datafusion::arrow::{array::{Int32Array, ListArray, StructArray}, buffer::OffsetBuffer};
+        let numbers: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(2)]));
+        let list = |items: ArrayRef, lengths: &[usize]| -> ArrayRef {
+            Arc::new(ListArray::new(Arc::new(Field::new("item", items.data_type().clone(), true)), OffsetBuffer::from_lengths(lengths.iter().copied()), items, None))
+        };
+        let row: ArrayRef = Arc::new(StructArray::from(vec![(Arc::new(Field::new("a", DataType::Int32, true)), numbers.clone())]));
+        for (c, text) in [(row.clone(), "{'a': 1}"), (row.slice(1, 1), "{'a': NULL}"), (list(row, &[2, 1]), "[{'a': 1}, {'a': NULL}]"), (list(list(numbers, &[2, 1]), &[2]), "[[1, NULL], [2]]")] {
+            let (name, said, binary) = sent(c);
+            assert_eq!((name.as_str(), said.as_str()), ("varchar", text));
+            assert_eq!(binary, text.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+        }
+    }
+
+    /// The time between two timestamps is an interval, its whole days counted as days, as Postgres's `-` answers it, however
+    /// long, and in a list; and a decimal past 38 digits a numeric, in binary too.
+    #[test]
+    fn a_span_goes_as_an_interval_and_a_long_decimal_as_a_numeric() {
+        use datafusion::arrow::{array::{Decimal256Array, DurationMicrosecondArray, DurationSecondArray}, buffer::OffsetBuffer, datatypes::i256};
+        for (c, text) in [
+            (Arc::new(DurationMicrosecondArray::from(vec![180_000_000_000])) as ArrayRef, "2 days 02:00:00"),
+            (Arc::new(DurationMicrosecondArray::from(vec![-90_000_000_000])), "-1 days -01:00:00"),
+            (Arc::new(DurationSecondArray::from(vec![146_097 * 86_400])), "146097 days"), // (400 years: past what nanoseconds hold)
+        ] {
+            let (name, said, _) = sent(c);
+            assert_eq!((name.as_str(), said.as_str()), ("interval", text));
+        }
+        let spans: ArrayRef = Arc::new(DurationMicrosecondArray::from(vec![Some(0), Some(129_600_000_000), None, Some(3_600_000_000)]));
+        let list = ListArray::new(Arc::new(Field::new("item", spans.data_type().clone(), true)), OffsetBuffer::from_lengths([1, 3]), spans, None);
+        for kind in [DataType::List, DataType::LargeList] {
+            let list = datafusion::arrow::compute::cast(&list, &kind(Arc::new(Field::new("item", list.value_type(), true)))).unwrap();
+            // (as Postgres 16 writes and sends this array: `array_send`)
+            let binary = "0000000100000001000004a20000000300000001000000100000000a0eebb0000000000100000000ffffffff0000001000000000d693a4000000000000000000";
+            assert_eq!(sent(list.slice(1, 1)), ("_interval".to_string(), r#"{"1 day 12:00:00",NULL,01:00:00}"#.to_string(), binary.to_string()));
+        }
+        let digits = format!("1{}", "0".repeat(39));
+        let long = Decimal256Array::from(vec![i256::from_string(&digits)]).with_precision_and_scale(40, 0).unwrap();
+        assert_eq!(sent(Arc::new(long)), ("numeric".to_string(), digits, "000100090000000003e8".to_string()));
+    }
+
     #[test]
     fn what_a_statement_drops_of_the_protocols() {
         let said = |sql: &str| match forgets(sql) {
             Some(Forget::One(n)) => n,
             Some(Forget::All) => "(all)".into(),
             Some(Forget::Everything) => "(everything)".into(),
+            Some(Forget::Portals(n)) => format!("(portals {n})"),
             None => "-".into(),
         };
         let cases = [("DISCARD ALL", "(everything)"), ("/* a pooler's */ discard all;", "(everything)"), ("DEALLOCATE ALL", "(all)"),
@@ -3183,12 +4154,13 @@ mod tests {
         crate::write::create_table(&lake, "users", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["score", "Float64"]]}"#).await?;
         let types = async |sql: &str| -> anyhow::Result<Vec<String>> {
             let ctx = crate::query::session_for(&lake, sql, "", None, &crate::rights::Scope::everything()).await?;
-            let mut fields: Vec<_> = planned_parameters(&ctx, sql, crate::write::parse(sql).is_some()).await.unwrap_or_default().into_iter().collect();
+            let mut fields: Vec<_> = planned_parameters(&ctx, sql, &[]).await.unwrap_or_default().into_iter().collect();
             fields.sort_by(|a, b| a.0.cmp(&b.0));
-            Ok(fields.into_iter().map(|(n, f)| format!("{n}:{}", f.map_or("?".into(), |f| f.data_type().to_string()))).collect())
+            Ok(fields.into_iter().map(|(n, f)| format!("${}:{}", n + 1, f.data_type())).collect())
         };
         assert_eq!(types("INSERT INTO users VALUES ($1, $2, $3)").await?, ["$1:Int64", "$2:Utf8View", "$3:Float64"]);
         assert_eq!(types("INSERT INTO users (score, id) VALUES ($1, $2), ($3, $4)").await?, ["$1:Float64", "$2:Int64", "$3:Float64", "$4:Int64"]);
+        assert_eq!(types("INSERT INTO users (id, name) SELECT $1, $2").await?, ["$1:Int64", "$2:Utf8View"]);
         assert_eq!(types("UPDATE users SET score = $1 WHERE id = $2").await?, ["$1:Float64", "$2:Int64"]);
         assert_eq!(types("DELETE FROM users WHERE name = $1").await?, ["$1:Utf8View"]);
         assert_eq!(types("SELECT name FROM users WHERE id = $1").await?, ["$1:Int64"], "a query's, as before");
@@ -3204,21 +4176,72 @@ mod tests {
         Ok(())
     }
 
+    /// A catalog query is described with every parameter its client wrote, those its rewrite leaves out too, by their casts:
+    /// SQLAlchemy's asyncpg dialect sends a value for each (it was told 2 of the 21 of its columns' query).
+    #[test]
+    fn a_catalog_querys_parameters_are_all_described() {
+        let over = |said: &str| unplanned(said, &crate::pg_catalog::rewrite(said, "ann", "public"), takes(said).unwrap_or_default()).iter().map(|t| t.name().to_string()).collect::<Vec<_>>();
+        let keys = "SELECT unnest(pg_catalog.pg_index.indkey) AS attnum, generate_subscripts(pg_catalog.pg_index.indkey, $1::INTEGER) AS ord FROM pg_catalog.pg_index \
+            WHERE pg_catalog.pg_index.indrelid IN ($2::OID)";
+        assert_eq!(over(keys), ["int4", "oid"]);
+        assert_eq!(over("SELECT relname FROM pg_class WHERE oid = $1::regclass AND relkind = $2"), ["text", "text"], "none left out: as the plan says");
+        assert_eq!(over("SELECT $1::int + 1"), ["text"], "no catalog's: `cast_types` reads it");
+    }
+
     /// A parameter cast to a type is described as that type, as Postgres describes it: pgvector's `vector`, a date, a bool, a
     /// zone's timestamp… A type a parameter isn't read as here, and a parameter not cast, are left as found.
     #[test]
     fn a_cast_parameter_is_its_casts_type() {
-        let cast = |sql: &str, n: usize| {
+        let over = |sql: &str, n: usize, said: bool| {
             let mut types = vec![Type::TEXT; n];
-            cast_types(sql, &mut types);
+            cast_types(sql, &mut types, |_| said);
             types.iter().map(|t| t.name().to_string()).collect::<Vec<_>>()
         };
+        let cast = |sql: &str, n: usize| over(sql, n, false);
         assert_eq!(cast("INSERT INTO items (id, embedding) VALUES ($1, $2::vector)", 2), ["text", "vector"]);
         assert_eq!(cast("SELECT cosine_distance(v, $1::vector(3)), $2::inet FROM t", 2), ["vector", "inet"]);
         assert_eq!(cast("SELECT * FROM t WHERE d > CAST($1 AS date) AND n = $2::int AND ok = $3::boolean AND id = ($4)::bigint", 4), ["date", "int4", "bool", "int8"]);
         assert_eq!(cast("SELECT $1::timestamptz, $2::timestamp with time zone, $3::timestamp, $4::jsonb, $5::uuid, $6::interval", 6),
             ["timestamptz", "timestamptz", "timestamp", "jsonb", "uuid", "interval"]);
-        assert_eq!(cast("SELECT $1::text[], $2 || 'x', $3::varchar", 3), ["text", "text", "varchar"], "an array's cast and no cast: as found");
+        assert_eq!(cast("SELECT $1::text[], $2 || 'x', $3::varchar, $4::int[], $5::point", 5), ["_text", "text", "varchar", "_int4", "text"], "no cast, or a type not read here: as found");
+        // (the first place that types it does: a plan's, where that says)
+        let sql = "SELECT 1 FROM t WHERE (b = $1 OR $1::int IS NULL) AND ($2::int IS NULL OR b = $2) AND $3::int < $3::bigint";
+        assert_eq!((over(sql, 3, true), over(sql, 3, false)), (["text", "int4", "int4"].map(String::from).to_vec(), ["int4"; 3].map(String::from).to_vec()));
+    }
+
+    /// A plan is made for the types its client left to the statement, and for no other: none for a statement given them all,
+    /// nor in a row write's run (pgbench's, node-postgres's), but for a list, whose text says nothing untyped.
+    #[test]
+    fn a_plan_is_made_only_for_a_type_left_to_the_statement() {
+        let asked = |sql: &str, given: &[Option<Type>], planned: bool| {
+            let stands = crate::pg_params::stands(&crate::pg_types::one(sql).unwrap());
+            unsaid(&StoredStatement::new(String::new(), Prepared::new(sql.into()), given.to_vec()), sql.matches('$').count(), &stands, planned)
+        };
+        let (list, update) = ("DELETE FROM t WHERE id = ANY($1)", "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2");
+        assert!(asked(list, &[], false) && asked(list, &[Some(Type::UNKNOWN)], false) && !asked(list, &[Some(Type::INT4_ARRAY)], false));
+        assert!(!asked(update, &[], false) && !asked("INSERT INTO t (id, tags) VALUES ($1, $2)", &[], false), "a write's run");
+        assert!(asked(update, &[], true) && asked(update, &[Some(Type::INT4)], true) && !asked(update, &[Some(Type::INT4), Some(Type::INT8)], true));
+    }
+
+    /// A list in an INSERT's rows is bound as its text, so they stay rows of literals, written with no plan; the same list
+    /// anywhere else is a list.
+    #[test]
+    fn a_rows_list_leaves_it_a_row_of_literals() {
+        let bound_as = |sql: &str| {
+            let statement = StoredStatement::new(String::new(), Prepared::new(sql.into()), vec![Some(Type::INT4), Some(Type::TEXT_ARRAY)]);
+            let given = ["1", r#"{a,"b,c"}"#].map(|v| Some(bytes::Bytes::from_static(v.as_bytes()))).to_vec();
+            let portal = Portal::try_new(&Bind::new(None, None, vec![], given, vec![]), Arc::new(statement)).unwrap();
+            let params = Params { stands: crate::pg_params::stands(&crate::pg_types::one(sql).unwrap()), ..Default::default() };
+            bound(sql, &values_of(&portal, &params, false).unwrap()).unwrap()
+        };
+        let row = bound_as("INSERT INTO t (id, tags) VALUES ($1, $2)");
+        assert!(row.ends_with(r#"VALUES (1, '{a,"b,c"}')"#), "{row}");
+        let target = Schema::new(vec![Field::new("id", DataType::Int32, true), Field::new("tags", DataType::new_list(DataType::Utf8, true), true)]);
+        assert!(crate::literals::literal_rows(&row[row.find("VALUES").unwrap()..], &target).is_some(), "{row}");
+        for sql in ["INSERT INTO t (id, tags) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET tags = $2", "INSERT INTO t (id, tags) VALUES ($1, $2), (2, ARRAY['x'])"] {
+            let list = bound_as(sql);
+            assert!(!list.contains('{') && list.contains("'b,c'"), "{list}");
+        }
     }
 
     /// The types of `n` parameters of `sql`, as `arithmetic_types` leaves them (TEXT where nothing says).
@@ -3247,6 +4270,35 @@ mod tests {
         assert_eq!(typed("SELECT $1 + 1 + abalance * $2", 2), [Type::INT4, Type::UNKNOWN]);
     }
 
+    /// Which answers go out under the columns their client was told: the same types, other widths of whole numbers, and what a
+    /// column told holds whole; never a cast that would cut a value (`Backend::answered`).
+    #[test]
+    fn an_answer_goes_under_the_columns_told_only_where_they_hold_it() {
+        use DataType::{Date32, Decimal128, Float64, Int32, Int64, Null, Utf8};
+        let of = |types: &[DataType]| Schema::new(types.iter().map(|t| Field::new("x", t.clone(), true)).collect::<Vec<_>>());
+        let ints = |t: DataType| DataType::new_list(t, true);
+        assert!(alike(&of(&[Int32, Decimal128(5, 2)]), &of(&[Int32, Decimal128(38, 0)])), "a numeric, whatever its scale");
+        assert!(!alike(&of(&[Int32]), &of(&[Int64])) && !alike(&of(&[Int32]), &of(&[Int32, Int32])));
+        let varies = |sql: &str, moves: bool, told: &[DataType], now: &[DataType]| {
+            let stands = crate::pg_params::stands(&crate::pg_types::one(sql).unwrap());
+            Found { params: tokio::sync::OnceCell::new_with(Some(Params { stands, moves, ..Default::default() })), ..Default::default() }.varies(&of(told), &of(now), typed_as)
+        };
+        let (plain, sum, time) = ("SELECT i FROM t WHERE i = $1", "SELECT i + $1 FROM t", DataType::Timestamp(TimeUnit::Microsecond, None));
+        assert!(varies(sum, false, &[Int32, ints(Int32)], &[Int64, ints(Int64)]) && !varies(sum, false, &[Int32], &[Float64]) && !varies(sum, false, &[Int32], &[ints(Int32)]));
+        assert!(!varies(plain, false, &[Int32], &[Int64]), "no parameter widens it");
+        let of_list = Found { params: tokio::sync::OnceCell::new_with(Some(Params { lists: true, ..Default::default() })), ..Default::default() };
+        assert!(of_list.varies(&of(&[Int32]), &of(&[Int64]), typed_as) && !of_list.varies(&of(&[Int32]), &of(&[Float64]), typed_as), "an item of a list");
+        assert!(varies(plain, false, &[Int32, Utf8], &[Null, Utf8]) && varies(plain, false, &[Int32, Utf8], &[Int32, Null]), "a NULL for either");
+        assert!(varies(plain, true, &[time.clone()], &[Date32]) && !varies(plain, false, &[time.clone()], &[Date32]) && !varies(plain, true, &[Date32], &[time.clone()]));
+        for (told, sent) in [(Int32, Int64), (Utf8, Date32), (Decimal128(5, 2), Int64), (Float64, Int32), (Float64, Decimal128(5, 2)), (Date32, Null), (Null, Int64)] {
+            assert!(holds(&of(&[told.clone()]), &of(&[sent.clone()])), "{told} holds {sent}");
+        }
+        for (told, sent) in [(Int64, Decimal128(5, 2)), (Int32, Utf8), (Date32, DataType::Timestamp(TimeUnit::Microsecond, None)), (Int32, ints(Int32)), (ints(Int32), Int32)] {
+            assert!(!holds(&of(&[told.clone()]), &of(&[sent.clone()])), "{told} cuts {sent}");
+        }
+        assert!(!holds(&of(&[Utf8]), &of(&[Utf8, Utf8])), "another count of columns");
+    }
+
     /// A startup's `options` are read as Postgres reads them: `-c name=value` in its three spellings, backslashes keeping a
     /// space, a `-` in a name read as `_`; anything else refused in Postgres's words. `application_name` is set after them.
     #[test]
@@ -3261,8 +4313,23 @@ mod tests {
         assert_eq!(pairs("--x").unwrap_err(), "--x requires a value");
         assert_eq!(pairs("-B 100").unwrap_err(), "invalid command-line argument for server process: -B");
         assert_eq!(pairs("endpoint=ep-1").unwrap_err(), "invalid command-line argument for server process: endpoint=ep-1");
-        let sent = std::collections::HashMap::from([("options".to_string(), "-c timezone=UTC".to_string()), ("application_name".to_string(), "psql".to_string()), ("client_encoding".to_string(), "UTF8".to_string())]);
-        assert_eq!(startup_settings(&sent).unwrap(), [("timezone".to_string(), "UTC".to_string()), ("application_name".to_string(), "psql".to_string())]);
+    }
+
+    /// A startup's parameters are the session's settings, its `options`' first, but for those the protocol keeps for itself; a
+    /// replication connection is refused by name, and `replication = off` is an ordinary one, as in Postgres.
+    #[test]
+    fn a_startups_parameters_are_its_sessions_settings() {
+        let settings = |sent: &[(&str, &str)]| {
+            let sent = sent.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+            startup_settings(&sent).map(|v| v.into_iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>()).map_err(|e| crate::codes::of(&e).to_string())
+        };
+        let sent = [("user", "ann"), ("database", "crm"), ("options", "-c geqo=off"), ("client_encoding", "UTF8"), ("TimeZone", "Europe/Rome"), ("application_name", "psql"), ("_pq_.new", "1"), ("replication", "false")];
+        assert_eq!(settings(&sent).unwrap(), ["geqo=off", "TimeZone=Europe/Rome", "application_name=psql", "client_encoding=UTF8"]);
+        assert_eq!(settings(&[("user", "ann")]).unwrap(), Vec::<String>::new());
+        for (value, code) in [("database", "0A000"), ("true", "0A000"), ("some", "22023")] {
+            assert_eq!(settings(&[("replication", value)]).unwrap_err(), code, "replication = {value}");
+        }
+        assert_eq!(settings(&[("options", "-c")]).unwrap_err(), "42601");
     }
 
     /// A statement that doesn't parse as one, or has no arithmetic on a parameter, leaves every type as it was.
@@ -3308,7 +4375,8 @@ mod tests {
 
     /// A transaction's word, answered as `routines::one_in` says it (`txn::command`'s tag its kind, `txn::word_change` its
     /// status), goes out under that tag as Postgres answers it: BEGIN starts a transaction, COMMIT and ROLLBACK end one,
-    /// ROLLBACK TO reopens one, a savepoint's words leave it as it is, a failed transaction's COMMIT says ROLLBACK.
+    /// ROLLBACK TO reopens one, an end AND CHAIN begins the next, a savepoint's words leave it as it is, a failed
+    /// transaction's COMMIT says ROLLBACK.
     /// (START TRANSACTION's tag is BEGIN here, where Postgres says START TRANSACTION: `txn::begin`'s, from before 3c-2, L6.)
     #[test]
     fn a_transactions_word_says_its_tag_and_status() {
@@ -3323,6 +4391,10 @@ mod tests {
             ("ROLLBACK", "ROLLBACK", "TransactionEnd"),
             ("ABORT", "ROLLBACK", "TransactionEnd"),
             ("ROLLBACK TO SAVEPOINT a", "ROLLBACK", "TransactionStart"),
+            ("COMMIT AND CHAIN", "COMMIT", "TransactionStart"),
+            ("COMMIT AND CHAIN", "ROLLBACK", "TransactionStart"),
+            ("ROLLBACK AND CHAIN", "ROLLBACK", "TransactionStart"),
+            ("COMMIT AND NO CHAIN", "COMMIT", "TransactionEnd"),
             ("SAVEPOINT a", "SAVEPOINT", "Execution"),
             ("RELEASE a", "RELEASE", "Execution"),
         ];
@@ -3389,38 +4461,20 @@ mod tests {
         assert_eq!(counted(&Default::default(), 3), 3);
     }
 
-    /// pgwire tags an answer it writes with the rows it sent: a counted one's CommandComplete among a simple query's several
-    /// answers is told its own, in turn (`InTurn`); every other tag stays (12-13 audit M6).
-    #[tokio::test]
-    async fn an_answer_pgwire_writes_is_tagged_with_the_rows_its_write_wrote() {
-        use futures::SinkExt;
-        let done = |t: &str| PgWireBackendMessage::CommandComplete(Tag::new(t).into());
-        let tags = |sent: &[PgWireBackendMessage]| sent.iter().filter_map(|m| match m { PgWireBackendMessage::CommandComplete(c) => Some(c.tag.clone()), _ => None }).collect::<Vec<_>>();
-        let in_turn = std::sync::Mutex::new(std::collections::VecDeque::from([None, Some("INSERT 0 10".to_string())]));
-        let mut sent = vec![];
-        let mut c = Corked::writing(&mut sent).retag(&in_turn);
-        for t in ["BEGIN", "INSERT 0 3", "SELECT 2"] {
-            c.feed(done(t)).await.unwrap();
-        }
-        assert_eq!(tags(&sent), ["BEGIN", "INSERT 0 10", "SELECT 2"], "the second of three told its own; one past the queue's stays");
-    }
-
-    /// The door answers a SHOW of a Postgres setting no session keeps and a word that does nothing here (COMMIT PREPARED,
-    /// ROLLBACK PREPARED). A transaction's own words are the statement path's (`routines::one`, 3c-2), and so are SET,
-    /// RESET, CLOSE and DEALLOCATE (`set.rs`, `cursors.rs`); a commented COMMIT, a block, a run started and a SHOW the
-    /// registry refuses (1.1's SHOW PIPELINES: `refusals.rs`) are no session command.
+    /// The door answers a SHOW of a Postgres setting no session keeps, and nothing else: a transaction's words are the
+    /// statement path's (`routines::one`, 3c-2), those it hasn't built too, which are refused there and never answered as
+    /// done (COMMIT PREPARED); and so are SET, RESET, CLOSE and DEALLOCATE (`set.rs`, `cursors.rs`), a block, a run started
+    /// and a SHOW the registry refuses (1.1's SHOW PIPELINES: `refusals.rs`).
     #[test]
-    fn the_door_answers_only_a_show_and_a_word_that_does_nothing() {
+    fn the_door_answers_only_a_show() {
         for sql in ["SET x = 1", "RESET x", "CLOSE c", "DEALLOCATE p", "SELECT 1", "/* dbt */ COMMIT", "BEGIN IF 1 = 1 THEN SELECT 1; END IF; END", "START CALL p()",
                     "SHOW USERS", "SHOW CREATE TABLE t", "SHOW search_path", "SHOW ack", "SHOW TABLES", "SHOW PIPELINES",
                     "BEGIN", "begin;", "/* dbt */ commit;", "START TRANSACTION", "BEGIN ISOLATION LEVEL SERIALIZABLE", "COMMIT", "END", "ABORT",
-                    "ROLLBACK", "rollback", "ROLLBACK TO SAVEPOINT a", "SAVEPOINT a", "RELEASE a"] {
+                    "ROLLBACK", "rollback", "ROLLBACK TO SAVEPOINT a", "SAVEPOINT a", "RELEASE a",
+                    "COMMIT PREPARED 'x'", "ROLLBACK PREPARED 'x'", "COMMIT AND CHAIN", "COMMIT now", "BEGIN -- start"] {
             assert!(session_command(sql).is_none(), "{sql}"); // (the front's SHOWs: `routines::show`, `set::show`, `objects::show_create`)
         }
         assert!(matches!(session_command("SHOW TRANSACTION ISOLATION LEVEL"), Some(Response::Query(_))));
-        for sql in ["COMMIT PREPARED 'x'", "ROLLBACK PREPARED 'x'"] {
-            assert!(matches!(session_command(sql), Some(Response::Execution(_))), "{sql}"); // (`text::control` declines them)
-        }
     }
 
     /// What only Postgres says, said Pondra's way before the statement path reads it (`pg_said`): a plain statement borrowed and
@@ -3444,7 +4498,7 @@ mod tests {
         let (types, rewritten) = said("WITH RECURSIVE typeinfo_tree(oid, attrtypoids, depth) AS (SELECT 1, 2, 0) SELECT * FROM typeinfo_tree, pg_type WHERE pg_type.oid = any($1::oid[])");
         assert!(types.contains("tree AS") && types.contains("CAST($1 AS INT UNSIGNED[])") && !types.contains("typeinfo_tree") && rewritten, "{types}");
         let mut sent = vec![Type::TEXT]; // (its parameter goes as oid[], whose codec asyncpg has without a lookup of its own)
-        cast_types(&types, &mut sent);
+        cast_types(&types, &mut sent, |_| false);
         assert_eq!(sent, [Type::OID_ARRAY]);
         let lookup = "WITH RECURSIVE typeinfo_tree(oid, attrtypoids, depth) AS (SELECT 1, 2, 0) SELECT * FROM typeinfo_tree, pg_type WHERE pg_type.oid = any([23, 25]::oid[])";
         let (bound, _) = said(lookup); // (as it runs: the list bound in its parameter's place is the answer's)
@@ -3469,5 +4523,39 @@ mod tests {
         assert_eq!(at(positioned(error(), |p| Some(p? + 16))), Some("24".to_string()));
         assert_eq!(at(positioned(error(), |_| None)), None);
         assert_eq!(at(positioned(plain(anyhow::anyhow!("no spot")), |p| Some(p? + 16))), None);
+    }
+
+    /// An error says what it is about in Postgres's own fields (M7): its table's schema and name, the constraint or the column,
+    /// and what the words say after the constraint's name as its detail. In one line again for the audit log; an error about
+    /// nothing has none.
+    #[test]
+    fn an_error_says_its_table_and_constraint_in_fields() {
+        use crate::codes::{coded, About};
+        let info = |e: anyhow::Error| match plain(e) {
+            PgWireError::UserError(info) => info,
+            e => panic!("{e}"),
+        };
+        let at = |i: &ErrorInfo| [&i.schema, &i.table, &i.column, &i.constraint].map(|f| f.clone().unwrap_or_default()).join("|");
+        let twice = || crate::rules::keys::violated("sales.t", "t_pkey", &["id".to_string()], "1".into());
+        let i = info(twice());
+        assert_eq!((i.code.as_str(), i.message.as_str(), i.detail.as_deref()), ("23505", "duplicate key value violates unique constraint \"t_pkey\"", Some("Key (id)=(1) already exists.")));
+        assert_eq!(at(&i), "sales|t||t_pkey");
+        assert_eq!(said(&plain(twice())), "duplicate key value violates unique constraint \"t_pkey\": Key (id)=(1) already exists.");
+        let i = info(About::constraint("t", "small").on(coded("23514", "new row for relation \"t\" violates check constraint \"small\": CHECK (n < 10)")));
+        assert_eq!((i.message.as_str(), i.detail.as_deref(), at(&i).as_str()), ("new row for relation \"t\" violates check constraint \"small\"", Some("CHECK (n < 10)"), "public|t||small"));
+        let i = info(About::column("t", "n").on(coded("23502", "t.n is NOT NULL, and a row gives it no value")));
+        assert_eq!((i.message.as_str(), i.detail.as_deref(), at(&i).as_str()), ("t.n is NOT NULL, and a row gives it no value", None, "public|t|n|"));
+        let PgWireError::UserError(after) = written_before(plain(twice()), 7) else { panic!("a user's error") };
+        assert_eq!(after.detail.as_deref(), Some("Key (id)=(1) already exists. 7 rows before it were written: COPY commits each 32 MB of its data as it comes"));
+        assert_eq!(at(&info(coded("42P01", "relation \"t\" does not exist"))), "|||");
+    }
+
+    /// A COPY that a cancel request stops says what it wrote before, as one refused does; one that wrote nothing, nothing.
+    #[test]
+    fn a_cancelled_copy_says_what_it_wrote() {
+        let PgWireError::UserError(stopped) = written_before(PgWireError::QueryCanceled, 7) else { panic!("an error with fields") };
+        assert_eq!((stopped.severity.as_str(), stopped.code.as_str(), stopped.message.as_str()), ("ERROR", "57014", "canceling statement due to user request"));
+        assert_eq!(stopped.detail.as_deref(), Some("7 rows before it were written: COPY commits each 32 MB of its data as it comes"));
+        assert!(matches!(written_before(PgWireError::QueryCanceled, 0), PgWireError::QueryCanceled));
     }
 }

@@ -322,10 +322,12 @@ fn indexes<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Re
         let mut all = vec![];
         for (name, l) in lakes_for(lake, scope, form).await {
             for (k, i) in l.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
-                if !(if name == here { scope.sees(crate::rights::Object::Table(&i.table)) } else { scope.sees_named(&format!("{name}.{}", i.table)) }) {
+                let (schema, table) = crate::text::split(&i.table);
+                let Some(seen) = crate::ddl::seen(scope, (name != here).then_some(name.as_str()), schema, table) else { continue };
+                let meta = l.cat.meta(&table_key(&i.table)).await?;
+                if seen.shown.is_some_and(|these| i.names_hidden(meta.as_deref(), |c| !these.contains(c))) {
                     continue;
                 }
-                let meta = l.cat.meta(&table_key(&i.table)).await?;
                 let lake_part = if name == here { String::new() } else { format!("{}.", ident(&name)) };
                 let def = crate::index::create_sql(&ident(crate::text::split(&k[3..]).1), &format!("{lake_part}{}", name_sql(&i.table)), &i, meta.as_deref());
                 all.push(Object::new("index", &name, &k[3..], Some(def)));
@@ -661,15 +663,18 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     format!("CREATE MATERIALIZED VIEW {name}{list}{with}{moves} AS\n{query}{after}")
 }
 
+/// A routine's parameter as its CREATE says it: its name, `ty`, and after `word` (`DEFAULT`, a macro's `:=`; None: not said) what it is
+/// where a call leaves it out.
+pub(crate) fn param_sql(p: &crate::expander::Param, ty: Option<String>, word: Option<&str>) -> String {
+    let default = word.zip(p.default.as_ref()).map(|(word, default)| format!("{word} {default}"));
+    [p.named().map(ident), ty, default].into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
 /// `CREATE FUNCTION`, `CREATE MACRO` or `CREATE PROCEDURE`, in the form it was made in.
 pub(crate) fn routine_sql(name: &str, r: &crate::expander::Routine) -> String {
     use crate::expander::Kind as R;
     let macro_ = r.what() == "macro";
-    let params = r.params.iter().map(|p| {
-        let named = Some(p.name.as_str()).filter(|n| !n.chars().all(|c| c.is_ascii_digit())).map(ident);
-        let default = p.default.as_ref().map(|d| if macro_ { format!(":= {d}") } else { format!("DEFAULT {d}") });
-        [named, p.ty.clone(), default].into_iter().flatten().collect::<Vec<_>>().join(" ")
-    }).collect::<Vec<_>>().join(", ");
+    let params = r.params.iter().map(|p| param_sql(p, p.ty.clone(), Some(if macro_ { ":=" } else { "DEFAULT" }))).collect::<Vec<_>>().join(", ");
     if macro_ {
         return format!("CREATE MACRO {name}({params}) AS {}{}", if r.kind == R::Table { "TABLE " } else { "" }, r.body);
     }
@@ -701,8 +706,7 @@ pub(crate) fn routine_sql(name: &str, r: &crate::expander::Routine) -> String {
         s += &format!(" WITH ({})", with.join(", "));
     }
     // (a SQL function of an expression: RETURN it; anything else is a body in dollar quotes)
-    let expression = r.language == "sql" && r.kind == R::Macro && Parser::new(&GenericDialect {}).try_with_sql(&r.body).and_then(|mut p| p.parse_expr().map(|_| p.peek_token().token == Token::EOF)).unwrap_or(false);
-    match expression {
+    match r.is_expression() {
         true => format!("{s} RETURN {}", r.body),
         false => format!("{s} LANGUAGE {} AS {}", r.language, dollar(&r.body)),
     }

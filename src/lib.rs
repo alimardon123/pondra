@@ -117,6 +117,7 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod lateral_join;
 mod leaves;
@@ -241,6 +242,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod follow; // (one follow reader for /watch, Flight and MCP: step 13-3)
 #[cfg(feature = "lake")] mod copy;
 #[cfg(feature = "lake")] pub use pondra_platform::crypto;
+#[cfg(feature = "lake")] mod backends;
 #[cfg(feature = "lake")] mod cursors;
 #[cfg(feature = "lake")] mod guard;
 #[cfg(feature = "lake")] use pondra_catalog::hilbert;
@@ -314,6 +316,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "doors")] mod dbserver;
 #[cfg(feature = "lake")] mod drain;
 #[cfg(feature = "lake")] mod idle;
+#[cfg(feature = "lake")] use pondra_catalog::landing;
 #[cfg(feature = "lake")] use pondra_catalog::log;
 #[cfg(feature = "lake")] use pondra_catalog::manifest;
 #[cfg(feature = "lake")] pub mod memory;
@@ -354,6 +357,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod pg_catalog;
 #[cfg(feature = "lake")] mod pg_names;
 #[cfg(feature = "lake")] mod pg_types;
+#[cfg(all(feature = "doors", test))] mod pg_tools_tests;
+#[cfg(feature = "doors")] mod pg_params;
 #[cfg(feature = "doors")] mod pg_values;
 #[cfg(feature = "lake")] mod pg_copy;
 #[cfg(feature = "lake")] mod literals;

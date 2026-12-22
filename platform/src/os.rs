@@ -41,12 +41,29 @@ impl Machine for Os {
         #[cfg(unix)]
         {
             let at = std::ffi::CString::new(dir.ancestors().find(|a| a.exists())?.as_os_str().as_encoded_bytes()).ok()?;
-            let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-            (unsafe { libc::statvfs(at.as_ptr(), &mut s) } == 0).then(|| (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
+            let s = unsafe {
+                let mut s: libc::statvfs = std::mem::zeroed();
+                (libc::statvfs(at.as_ptr(), &mut s) == 0).then_some(s)
+            }?;
+            Some((s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
         }
         #[cfg(not(unix))]
         {
             let _ = dir;
+            None
+        }
+    }
+
+    /// `ulimit -n`, the soft limit, on Unix. (Windows limits no process's sockets so. sysinfo's own answer is a constant on a Mac.)
+    fn files(&self) -> Option<usize> {
+        #[cfg(unix)]
+        {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0;
+            read.then(|| usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
+        }
+        #[cfg(not(unix))]
+        {
             None
         }
     }
@@ -129,12 +146,12 @@ mod tests {
         assert!(ours.abs_diff(theirs) * 4 <= theirs, "resident {ours} bytes, VmRSS {theirs} bytes");
     }
 
-    /// The machine reads its memory, its cores and the free room of a folder's disk.
+    /// The machine reads its memory, its cores, how many files it may open and the free room of a folder's disk.
     #[cfg(unix)]
     #[test]
     fn this_machine_says_its_memory_its_cores_and_a_disks_room() {
         let os = Os::default();
-        assert!(os.ram().is_some_and(|b| b > 0) && os.cores() >= 1);
+        assert!(os.ram().is_some_and(|b| b > 0) && os.cores() >= 1 && os.files().is_some_and(|n| n > 0));
         let (free, total) = os.space(&std::env::temp_dir().join("not-made-yet")).expect("the temp folder's disk");
         assert!(total > 0 && free <= total, "free {free} of {total}");
     }

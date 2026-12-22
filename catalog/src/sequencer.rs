@@ -158,14 +158,7 @@ impl Held {
                 (s.last, s.called, s.version) = (value, called, version);
                 (0, 0, 0)
             }
-            (Op::Rename { to, .. }, Some(_)) => {
-                let mut s = slot.take().expect("there");
-                s.version = version;
-                self.touched.insert(name);
-                *self.get(lake, &to).await? = Some(s);
-                self.touched.insert(to);
-                return Ok(Outcome::Acks(vec![Ack::default()]));
-            }
+            (Op::Rename { to, .. }, Some(_)) => return Ok(Outcome::Acks(vec![self.swap(lake, &name, &to, version).await?])),
             (Op::Drop { .. }, Some(_)) => {
                 *slot = None;
                 (0, 0, 0)
@@ -173,6 +166,29 @@ impl Held {
         };
         self.touched.insert(name);
         Ok(Outcome::Acks(vec![Ack { block: first as u64, row: n, ms: step as u64, seg: version, ..Default::default() }]))
+    }
+
+    /// The sequences named `a` and `b` exchange their names in commit `version`; where no sequence is named `b`, `a`'s is
+    /// renamed. Each keeps its lasting id. The ack: the versions the two had (`block` and `row`; 0 for none), which a node's
+    /// blocks of them are told by (`seq::followed`), and the one they have now (`seg`).
+    pub async fn swap(&mut self, lake: &Lake, a: &str, b: &str, version: u64) -> Result<Ack> {
+        let (x, was_a) = self.taken(lake, a, version).await?;
+        let (y, was_b) = self.taken(lake, b, version).await?;
+        *self.get(lake, a).await? = y;
+        *self.get(lake, b).await? = x;
+        self.touched.extend([a.to_string(), b.to_string()]);
+        Ok(Ack { block: was_a, row: was_b, seg: version, ..Default::default() })
+    }
+
+    /// The sequence `name`, if there is one, taken from its name by commit `version`, and the version it had.
+    async fn taken(&mut self, lake: &Lake, name: &str, version: u64) -> Result<(Option<Sequence>, u64)> {
+        let Some(mut s) = self.get(lake, name).await?.take() else { return Ok((None, 0)) };
+        if s.object_id.is_empty() {
+            // (the catalog's write gave it its id: the counter kept here hasn't it, and put under another name it would get a new one)
+            s.object_id = lake.cat.get::<Sequence>(&key(name)).await?.map(|s| s.object_id).unwrap_or_default();
+        }
+        let was = std::mem::replace(&mut s.version, version);
+        Ok((Some(s), was))
     }
 
     /// What this commit writes: the sequences it changed, and those it dropped.

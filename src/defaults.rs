@@ -66,6 +66,7 @@ fn alone(expr: &str) -> Option<datafusion::logical_expr::Expr> {
 /// lake's own, where `nextval` is the lake's sequence.
 pub struct Node<'a> {
     lake: &'a crate::store::Lake,
+    asked: Option<(&'a crate::store::Lake, &'a str)>, // (the lake a write into another database's table came to, and the name it has that one attached under)
     scope: crate::rights::Scope, // (whom a DEFAULT's `nextval` moves a sequence for: the writer's, `seq::may_move`)
     at: Option<chrono::DateTime<chrono::Utc>>,
     spans: bool,
@@ -78,14 +79,18 @@ fn node_scope() -> crate::rights::Scope { crate::auth::Principal::node().scope }
 impl<'a> Node<'a> {
     /// The host of a write on `lake` for whom `scope` is: `now()` in a DEFAULT is the time its values are worked out, and a
     /// DEFAULT's `nextval` moves a sequence for `scope` (`Scope::onto`, `seq::may_move`).
-    pub fn new(lake: &'a crate::store::Lake, scope: &crate::rights::Scope) -> Self { Node { lake, scope: scope.clone(), at: None, spans: false } }
+    pub fn new(lake: &'a crate::store::Lake, scope: &crate::rights::Scope) -> Self { Node { lake, asked: None, scope: scope.clone(), at: None, spans: false } }
 
     /// `new`, for the node's own work (what no request asked for): its DEFAULTs move sequences as the node.
-    pub fn of_node(lake: &'a crate::store::Lake) -> Self { Node { lake, scope: node_scope(), at: None, spans: false } }
+    pub fn of_node(lake: &'a crate::store::Lake) -> Self { Node { lake, asked: None, scope: node_scope(), at: None, spans: false } }
 
     /// `new`, with `now()` in a DEFAULT `at` (when given): an INSERT … SELECT's query's start, so a left-out column's
     /// `DEFAULT now()` is the `now()` its SELECT gives, as in Postgres, where both are the statement's.
     pub fn at(lake: &'a crate::store::Lake, scope: &crate::rights::Scope, at: Option<chrono::DateTime<chrono::Utc>>) -> Self { Node { at, ..Node::new(lake, scope) } }
+
+    /// `new`'s, for a table of a database attached to `here` as `db`, by a write that came to `here`: its DEFAULTs' numbers are that
+    /// database's, asked for by their sequences' names on `here`, whose grants and session the writer has (`seq::in_database`).
+    pub fn of_database(self, here: &'a crate::store::Lake, db: &'a str) -> Self { Node { asked: Some((here, db)), ..self } }
 
     /// `at`'s, for a bulk write's batches: `rules::Host::spans`.
     pub fn spanning(self) -> Self { Node { spans: true, ..self } }
@@ -105,9 +110,17 @@ impl crate::rules::Host for Node<'_> {
             }
         }
         let ctx = copy();
+        let mut expr = std::borrow::Cow::Borrowed(expr);
         if calls {
             self.scope.onto(&ctx); // (whom its `nextval` moves for: `seq::register` hands the session's scope to its functions, `Asking`)
-            crate::seq::register(&ctx, self.lake.arc()); // (an identity's `nextval('t_id_seq')`)
+            let lake = match self.asked {
+                Some((here, db)) => {
+                    expr = std::borrow::Cow::Owned(crate::seq::in_database(db, &expr)?);
+                    here
+                }
+                None => self.lake,
+            };
+            crate::seq::register(&ctx, lake.arc()); // (an identity's `nextval('t_id_seq')`)
         }
         let batches = ctx.sql(&format!("SELECT {expr} AS v FROM range({n})")).await?.collect().await?;
         let rows: Vec<ArrayRef> = batches.iter().map(|b| b.column(0).clone()).collect();
@@ -119,11 +132,16 @@ impl crate::rules::Host for Node<'_> {
     /// own rows over the table, so a parent it inserted earlier is held.
     async fn held(&self, parent: &str, keys: &[String], values: datafusion::arrow::record_batch::RecordBatch) -> Result<datafusion::arrow::array::BooleanArray> {
         // (a parent that is gone (a child undropped after it went: `ddl::undrop`), or has no such column (dropped or renamed, before 2d), holds nothing: every value is an orphan)
-        let there = self.lake.cat.meta(&crate::store::table_key(parent)).await?.filter(|m| keys.iter().all(|k| m.logical_columns().iter().any(|(n, _)| n == k)));
+        // (as this session's transaction has it: one it made, altered or renamed is held by its own entry, one it dropped by none)
+        let there = match crate::txn::own_in(self.lake, parent) {
+            Some(own) => own,
+            None => self.lake.cat.meta(&crate::store::table_key(parent)).await?,
+        };
+        let there = there.filter(|m| keys.iter().all(|k| m.logical_columns().iter().any(|(n, _)| n == k)));
         let Some(m) = there else { return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; values.num_rows()])) };
         match crate::txn::snapshot() {
-            Some(at) => crate::constraints::held_of(self.lake, parent, &values, keys, at).await, // (its own rows laid over the table's)
-            None => crate::constraints::held_now(self.lake, parent, &m, &values, keys).await,
+            Some(at) => crate::constraints::held_of(self.lake, parent, &values, keys, at, false).await, // (its own rows laid over the table's)
+            None => crate::constraints::held_now(self.lake, parent, &m, &values, keys, false).await,
         }
     }
 }
@@ -160,6 +178,10 @@ pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Re
     if let Change::NotNull(true) = change {
         let stored = column_of(table, &m, column)?;
         return set_not_null(lake, table, column, &stored, m).await;
+    }
+    if let Change::Identity { always, declared, sequence } = change {
+        let identity = crate::seq::Identity { always, declared, sequence: String::new() };
+        return numbered(lake, table, column, m, identity, sequence).await;
     }
     let with = changed(lake, table, &mut m, column, change).await?;
     lake.cat.commit(std::iter::once((key, crate::store::json(&m))).chain(with).collect(), &[]).await?;
@@ -198,6 +220,34 @@ pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, 
     Ok(vec![])
 }
 
+/// ADD GENERATED … AS IDENTITY (how pg_dump makes a column an identity), of a column Postgres takes it of: a whole number, NOT
+/// NULL already, and with no DEFAULT. Its sequence is made as a CREATE TABLE's is (`seq::owned`), under the name given, if one
+/// is, and counts from its own start, whatever the rows there hold (a dump's `setval` follows).
+async fn numbered(lake: &Lake, table: &str, column: &str, mut m: TableMeta, mut identity: crate::seq::Identity, sequence: Option<String>) -> Result<Value> {
+    use crate::codes::coded;
+    let stored = m.stored(column).map(str::to_string).with_context(|| format!("column \"{column}\" of relation \"{table}\" does not exist"))?;
+    let refused = |why: &str| Err(coded("55000", format!("column \"{column}\" of relation \"{table}\" {why}")));
+    let c = m.col(&stored).cloned().unwrap_or_default();
+    match () {
+        _ if c.identity.is_some() => return refused("is already an identity column"),
+        _ if c.default.is_some() => return refused("already has a default value"),
+        _ if !c.not_null && !m.key.contains(&stored) => return refused("must be declared NOT NULL before identity can be added"),
+        _ => {}
+    }
+    let as_type = match c.dtype.as_str() {
+        "Int16" => "smallint",
+        "Int32" => "integer",
+        "Int64" => "bigint",
+        _ => return Err(coded("22023", "identity column type must be smallint, integer, or bigint")),
+    };
+    let options = [vec![crate::seq::Opt::As(as_type.into())], identity.declared.clone()].concat();
+    identity.sequence = crate::seq::owned(lake, table, &stored, sequence.as_deref(), options).await?;
+    let counts = identity.sequence.clone();
+    m.set_identity(&stored, identity);
+    lake.cat.commit(vec![(crate::store::table_key(table), crate::store::json(&m))], &[]).await?;
+    Ok(json!({"table": table, "column": column, "sequence": counts}))
+}
+
 /// SET NOT NULL, as `constraints.rs` adds an enforced UNIQUE: the column is NOT NULL from now on,
 /// committed first, then one flush through the sequencer so the writes before it are in; then the
 /// rows there are counted, and a NULL among them puts the entry back and refuses.
@@ -217,7 +267,8 @@ async fn set_not_null(lake: &Lake, table: &str, column: &str, stored: &str, mut 
     };
     if nulls > 0 {
         lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?;
-        return Err(crate::codes::coded("23502", format!("column \"{column}\" of relation \"{table}\" contains null values ({nulls} rows): UPDATE {table} SET {column} = … WHERE {column} IS NULL first")));
+        let e = crate::codes::coded("23502", format!("column \"{column}\" of relation \"{table}\" contains null values ({nulls} rows): UPDATE {table} SET {column} = … WHERE {column} IS NULL first"));
+        return Err(crate::codes::About::column(table, column).on(e));
     }
     Ok(json!({"table": table, "column": column, "not_null": true}))
 }

@@ -1,7 +1,7 @@
 //! Postgres's functions that BI tools and drivers send through every door, not only in catalog queries:
 //! array bounds (Grafana, pgjdbc), `format` (Metabase), `quote_*` and `parse_ident` (Grafana),
 //! `to_char`, `to_date` and `to_timestamp` with Postgres's templates (Superset, Metabase), and
-//! `generate_series` over any integers (DataFusion's takes only BIGINT). Registered in every session
+//! `generate_series` over any integers and numerics (DataFusion's takes only BIGINT). Registered in every session
 //! (`engine::session`); the catalog's own are `pg_catalog.rs`'s. The text and templates follow Postgres 16
 //! (`pg_text.rs`, `pg_formats.rs`); this file is only how they meet DataFusion.
 
@@ -13,9 +13,9 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array}
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNanoType, IntervalUnit, Schema, TimeUnit};
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
-use datafusion::common::{exec_err, Result, ScalarValue};
+use datafusion::common::{exec_err, Result, ScalarValue, UnnestOptions};
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::MemTable;
+use datafusion::datasource::{MemTable, ViewTable};
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
@@ -84,7 +84,7 @@ pub static POSTGRES: crate::registry::BuiltIn = crate::registry::BuiltIn {
 pub fn register(ctx: &SessionContext) {
     for name in ["generate_series", "range"] {
         if let Ok(f) = ctx.table_function(name) {
-            ctx.register_udtf(name, Arc::new(Widened(f.function().clone())));
+            ctx.register_udtf(name, Arc::new(Series { name, inner: f.function().clone() }));
         }
     }
     let pure = |n: usize| Signature::any(n, Volatility::Immutable);
@@ -104,7 +104,7 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(Sleep(Signature::any(1, Volatility::Volatile)))).into_scalar_udf());
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
-            ctx.register_udf(templated(inner, kind));
+            ctx.register_udf(templated(inner, kind, crate::zones::elsewhere(ctx.copied_config().options())));
         }
     }
     if let Ok(inner) = ctx.udf("date_trunc") {
@@ -133,11 +133,26 @@ pub fn register(ctx: &SessionContext) {
 /// `generate_series(1, array_upper(…, 1))`: DataFusion's series take only BIGINT literals, and Postgres's
 /// clients pass INTEGER ones (pgjdbc's type cache, Grafana's schema lookups), so any integer literal is
 /// taken as a BIGINT (and a NULL of one as NULL: no rows, as in Postgres). Its timestamps take only nanoseconds,
-/// so a timestamp literal of any other unit is taken as a nanosecond one of the same zone.
+/// so a timestamp literal of any other unit is taken as a nanosecond one of the same zone. What it hasn't is the list the
+/// function of the same name makes, a row an item (`listed`): numerics (`generate_series(1.1, 4, 1.3)`), and a step by an
+/// interval of parts both ways (`1 day -01:00`), which it took as one going back and gave no rows.
 #[derive(Debug)]
-struct Widened(Arc<dyn TableFunctionImpl>);
+struct Series {
+    name: &'static str,
+    inner: Arc<dyn TableFunctionImpl>,
+}
 
-impl TableFunctionImpl for Widened {
+impl Series {
+    /// The rows of the list that the function of this name makes of `args`; none where it is NULL.
+    fn listed(&self, args: Vec<Expr>, session: &dyn datafusion::catalog::Session) -> Result<Arc<dyn TableProvider>> {
+        let Some(list) = session.scalar_functions().get(self.name) else { return exec_err!("{} takes no such arguments in a FROM", self.name) };
+        let row = LogicalPlanBuilder::empty(true).project([list.call(args).alias("value")])?;
+        let rows = row.unnest_column_with_options("value", UnnestOptions::new().with_preserve_nulls(false))?.build()?;
+        Ok(Arc::new(ViewTable::new(rows, None))) // (its plan is read in its place)
+    }
+}
+
+impl TableFunctionImpl for Series {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let widened = args.exprs().iter().map(|e| match e {
             Expr::Literal(v, _) if v.data_type().is_integer() && (v.is_null() || v.data_type() != DataType::Int64) => {
@@ -149,7 +164,24 @@ impl TableFunctionImpl for Widened {
             }
             e => Ok(e.clone()),
         }).collect::<Result<Vec<_>>>()?;
-        self.0.call_with_args(TableFunctionArgs::new(&widened, args.session()))
+        let step = match widened.get(2) {
+            Some(Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _)) => [v.months.into(), v.days.into(), v.nanoseconds],
+            Some(Expr::Literal(ScalarValue::Int64(Some(n)), _)) => [0, 0, *n],
+            _ => [0, 0, 1], // (none, a NULL, or one the function reads itself)
+        };
+        if step == [0; 3] {
+            return Err(crate::duck_lists::no_step());
+        }
+        let both_ways = step.iter().any(|n| *n < 0) && step.iter().any(|n| *n > 0);
+        if both_ways || widened.iter().any(|e| matches!(e, Expr::Literal(v, _) if v.data_type().is_decimal())) {
+            // (a FROM's series over DATEs is of TIMESTAMPs, where the list is of DATEs)
+            let dated = widened.into_iter().map(|e| match e {
+                Expr::Literal(v, _) if v.data_type() == DataType::Date32 => Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None))?, None)),
+                e => Ok(e),
+            });
+            return self.listed(dated.collect::<Result<Vec<_>>>()?, args.session());
+        }
+        self.inner.call_with_args(TableFunctionArgs::new(&widened, args.session()))
     }
 }
 
@@ -228,9 +260,9 @@ fn parse_ident(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 /// `pg_sleep(seconds)`, which tools, tests and health checks call: waits each row's seconds in turn, as Postgres does
 /// (`pg_sleep(x) FROM t` waits their sum; a NULL, a negative or a NaN waits nothing), and answers Postgres's `void` as the
 /// empty text it sends (NULL for NULL). Asynchronous, so a wait holds no thread; a statement stopped while it waits (its
-/// statement_timeout, a cancel) drops the wait with its plan. A client that goes doesn't stop it, as in Postgres, whose
-/// `client_connection_check_interval` is off by default: `pg_sleep('infinity')` from a client gone waits until its
-/// statement_timeout, if it has one (12-20 audit L7). A page waits on the page's timer.
+/// statement_timeout, a cancel, a client that went: `pg::messages`' `gone`) drops the wait with its plan. Postgres, whose
+/// `client_connection_check_interval` is off by default, lets a `pg_sleep('infinity')` from a client gone wait on, and so
+/// did this door, on one of its node's turns (12-20 audit L7). A page waits on the page's timer.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Sleep(Signature);
 
@@ -288,12 +320,14 @@ struct Templated {
     inner: Arc<ScalarUDF>,
     signature: Signature,
     kind: Kind,
+    /// The session's zone where it isn't UTC: a template writes a zoned timestamp's wall clock there, and reads one.
+    zone: Option<String>,
 }
 
-/// `inner`, reading Postgres's templates.
-fn templated(inner: Arc<ScalarUDF>, kind: Kind) -> ScalarUDF {
+/// `inner`, reading Postgres's templates on `zone`'s clock.
+fn templated(inner: Arc<ScalarUDF>, kind: Kind, zone: Option<String>) -> ScalarUDF {
     let signature = Signature::user_defined(inner.signature().volatility);
-    ScalarUDF::new_from_impl(Templated { inner, signature, kind })
+    ScalarUDF::new_from_impl(Templated { inner, signature, kind, zone })
 }
 
 impl ScalarUDFImpl for Templated {
@@ -316,9 +350,10 @@ impl ScalarUDFImpl for Templated {
         }
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { self.inner.return_field_from_args(args) }
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
-        let inner = self.inner.inner().with_updated_config(config)?;
-        Some(templated(Arc::new(inner), self.kind))
+        let inner = self.inner.inner().with_updated_config(config).map_or_else(|| self.inner.clone(), Arc::new);
+        Some(templated(inner, self.kind, crate::zones::elsewhere(config)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         if self.kind == Kind::Char && args.args[0].data_type().is_numeric() {
@@ -340,9 +375,19 @@ impl ScalarUDFImpl for Templated {
         let values = args.args[0].to_array(args.number_rows)?;
         let out = match self.kind {
             Kind::Char if is_span(values.data_type()) => span_to_char(&values, &templates)?,
-            Kind::Char => to_char(&values, &templates)?,
+            Kind::Char => to_char(&values, &templates, self.zone.as_deref())?,
             Kind::Date => read(&values, &templates, |s, t| Ok(pg_formats::to_date(s, t)?.signed_duration_since(epoch()).num_days()), DataType::Date32)?,
-            Kind::Timestamp => read(&values, &templates, |s, t| stamp(pg_formats::to_timestamp(s, t)?, &want), want.clone())?,
+            Kind::Timestamp => {
+                let read = read(&values, &templates, |s, t| stamp(pg_formats::to_timestamp(s, t)?, &want), want.clone())?;
+                match &self.zone {
+                    // (what a template with no TZH reads is the session's clock, as in Postgres)
+                    Some(z) if !templates.iter().flatten().any(|t| crate::zones::names_zone(t)) => {
+                        let clock = cast(&read, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
+                        crate::zones::given_in(&clock, z, &want)?
+                    }
+                    _ => read,
+                }
+            }
         };
         let out = ColumnarValue::Array(out);
         if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) }
@@ -360,14 +405,22 @@ fn is_moment(t: &DataType) -> bool { matches!(t, DataType::Date32 | DataType::Da
 
 fn epoch() -> chrono::NaiveDate { chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("1970-01-01 is a date") }
 
-/// `to_char` over dates and timestamps (in UTC, the session's zone).
-fn to_char(values: &ArrayRef, templates: &[Option<String>]) -> Result<ArrayRef> {
-    let micros = cast(values, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
-    let micros = micros.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>();
+/// `to_char` over dates and timestamps: a zoned one as its clock in the session's zone (`zone`, where it isn't UTC) and that
+/// clock's offset (OF, TZH, TZM, TZ), and a DATE there as its midnight's, which is a TIMESTAMPTZ to Postgres's `to_char`.
+fn to_char(values: &ArrayRef, templates: &[Option<String>], zone: Option<&str>) -> Result<ArrayRef> {
+    use datafusion::arrow::datatypes::TimestampMicrosecondType;
+    let instants = DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()));
+    let there = match zone {
+        Some(z) if !matches!(values.data_type(), DataType::Timestamp(_, None)) => Some((cast(&crate::zones::given_in(values, z, &instants)?, &instants)?, crate::zones::offsets(z)?)),
+        _ => None,
+    };
+    let micros = crate::zones::clock(there.as_ref().map_or(values, |(at, _)| at), zone)?;
+    let micros = micros.as_primitive::<TimestampMicrosecondType>();
     let rows = (0..values.len()).map(|i| match (micros.is_valid(i), &templates[i]) {
         (true, Some(t)) => {
             let Some(at) = chrono::DateTime::from_timestamp_micros(micros.value(i)) else { return exec_err!("to_char: a time out of range") };
-            pg_formats::to_char(at.naive_utc(), t).map(Some).or_else(|e| exec_err!("to_char: {e}"))
+            let offset = || there.as_ref().map_or((0, String::new()), |(at, offset)| offset(at.as_primitive::<TimestampMicrosecondType>().value(i)));
+            pg_formats::to_char(at.naive_utc(), t, &offset).map(Some).or_else(|e| exec_err!("to_char: {e}"))
         }
         _ => Ok(None),
     });
@@ -664,7 +717,7 @@ mod tests {
             Expr::Literal(ScalarValue::TimestampMicrosecond(Some(day + 86_400_000_000), None), None),
             Expr::Literal(step, None),
         ];
-        let rows = Widened(series).call_with_args(TableFunctionArgs::new(&exprs, &state)).unwrap();
+        let rows = Series { name: "generate_series", inner: series }.call_with_args(TableFunctionArgs::new(&exprs, &state)).unwrap();
         ctx.register_table("s", rows).unwrap();
         let batches = ctx.sql("SELECT count(*) AS n FROM s").await.unwrap().collect().await.unwrap();
         let b = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();

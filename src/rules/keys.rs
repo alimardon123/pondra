@@ -12,14 +12,15 @@ pub fn pkey(table: &str) -> String { format!("{}_pkey", table.rsplit('.').next()
 pub fn once(table: &str, key: &[String], new: &RecordBatch) -> Result<(String, Vec<String>)> {
     let name = pkey(table); // (Postgres's name for a primary key that isn't named)
     if let Some(found) = twice(new, key, &[])? {
-        return Err(violated(&name, key, found));
+        return Err(violated(table, &name, key, found));
     }
     Ok((name, key.to_vec()))
 }
 
-/// The 23505 a duplicate gives, with Postgres's words.
-pub fn violated(name: &str, columns: &[String], key: String) -> anyhow::Error {
-    crate::codes::coded("23505", format!("duplicate key value violates unique constraint \"{name}\": Key ({})=({key}) already exists", columns.join(", ")))
+/// The 23505 a duplicate gives, with Postgres's words: `name` the key's, or the UNIQUE's, of `table`.
+pub fn violated(table: &str, name: &str, columns: &[String], key: String) -> anyhow::Error {
+    let e = crate::codes::coded("23505", format!("duplicate key value violates unique constraint \"{name}\": Key ({})=({key}) already exists", columns.join(", ")));
+    crate::codes::About::constraint(table, name).on(e)
 }
 
 /// A value of `columns` two new rows give (of two keys, in a keyed table: one key's rows are its

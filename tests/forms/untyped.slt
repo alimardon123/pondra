@@ -1,0 +1,294 @@
+# A bare quoted text is of no type until its place gives it one, as in Postgres (untyped.rs; every answer here is Postgres
+# 16.15's). A FROM's function's arguments, by the function's own: the examples of Postgres's page on its set returning
+# functions first.
+query T
+SELECT CAST(s AS VARCHAR) FROM generate_series('2008-03-01 00:00'::timestamp, '2008-03-04 12:00', '10 hours') AS g(s)
+----
+2008-03-01 00:00:00
+2008-03-01 10:00:00
+2008-03-01 20:00:00
+2008-03-02 06:00:00
+2008-03-02 16:00:00
+2008-03-03 02:00:00
+2008-03-03 12:00:00
+2008-03-03 22:00:00
+2008-03-04 08:00:00
+
+query T
+SELECT CAST(s AS VARCHAR) FROM generate_series('2001-10-22 00:00 -04:00'::timestamptz, '2001-10-24 00:00 -05:00'::timestamptz, '1 day'::interval) AS g(s)
+----
+2001-10-22 04:00:00+00
+2001-10-23 04:00:00+00
+2001-10-24 04:00:00+00
+
+query T
+SELECT CAST(n AS VARCHAR) FROM generate_series(1.1, 4, 1.3) AS g(n)
+----
+1.1
+2.4
+3.7
+
+query I
+SELECT count(*) FROM generate_series(1.1, 4, 1.3) AS a, generate_series(1, '3') AS b
+----
+9
+
+# (a NULL is no rows; a step of nothing, and a text that says no such time, are refused)
+query I
+SELECT count(*) FROM generate_series(TIMESTAMP '2024-01-01', NULL, '1 day')
+----
+0
+
+query error 22023 step size cannot equal zero
+SELECT * FROM generate_series(1.5, 4, 0)
+
+query error 22007 soon
+SELECT * FROM generate_series(TIMESTAMP '2024-01-01', 'soon', '1 day')
+
+# (and a stored view's, planned with the views it is registered with)
+statement ok
+CREATE VIEW un_hours AS SELECT s FROM generate_series('2024-01-01 10:00'::timestamp, '2024-01-01 12:00', '1 hour') AS g(s)
+
+query TI
+SELECT CAST(min(s) AS VARCHAR), count(*) FROM un_hours
+----
+2024-01-01 10:00:00 3
+
+# a list of texts is read text by text
+query T
+SELECT CAST(t AS VARCHAR) FROM unnest(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05']::timestamp[]) AS u(t)
+----
+2024-01-01 10:00:00
+2024-01-02 11:30:00
+
+query T
+SELECT CAST(t AS VARCHAR) FROM unnest(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05']::timestamptz[]) AS u(t)
+----
+2024-01-01 10:00:00+00
+2024-01-02 06:30:00+00
+
+query T
+SELECT CAST(t AS VARCHAR) FROM unnest(ARRAY['1 day', '03:04']::interval[]) AS u(t)
+----
+1 day
+03:04:00
+
+# A column of a VALUES: its texts are of the type its other rows' values have, whichever comes first
+query IT
+SELECT k, CAST(d AS VARCHAR) FROM (VALUES (1, '2024-07-01'), (2, DATE '2024-07-02'), (3, NULL)) AS v(k, d) ORDER BY k
+----
+1 2024-07-01
+2 2024-07-02
+3 NULL
+
+query B
+SELECT d > now() FROM (VALUES (1, '2024-07-01'), (2, now())) AS v(k, d) ORDER BY k
+----
+false
+false
+
+query TT
+SELECT CAST(t AS VARCHAR), CAST(z AS VARCHAR) FROM (VALUES (TIMESTAMP '2024-07-01 10:00', '2024-07-01 10:30+05'), ('2024-07-02 11:30', TIMESTAMPTZ '2024-07-02 10:00:00+00')) AS v(t, z) ORDER BY 1
+----
+2024-07-01 10:00:00 2024-07-01 05:30:00+00
+2024-07-02 11:30:00 2024-07-02 10:00:00+00
+
+query TT
+SELECT CAST(b AS VARCHAR), CAST(i AS VARCHAR) FROM (VALUES (1, true, '2 days 03:04'), (2, 'f', INTERVAL '1 day'), (3, 'yes', '02:00')) AS v(k, b, i) ORDER BY k
+----
+true 2 days 03:04:00
+false 1 day
+true 02:00:00
+
+query II
+SELECT k, a[1] FROM (VALUES (1, ARRAY[1, 2]), (2, '{3,4}')) AS v(k, a) ORDER BY k
+----
+1 1
+2 3
+
+query B
+SELECT b FROM (VALUES ('yes'), (true)) AS v(b)
+----
+true
+true
+
+query T
+SELECT d + 1 FROM (VALUES ('2024-01-01'), (DATE '2024-01-02')) AS v(d) ORDER BY 1
+----
+2024-01-02
+2024-01-03
+
+query T
+SELECT a[1] FROM (VALUES ('{y}'), (ARRAY['x'])) AS v(a) ORDER BY 1
+----
+x
+y
+
+query IT
+SELECT k, encode(b, 'hex') FROM (VALUES (1, '\x61'::bytea), (2, '\x6263')) AS v(k, b) ORDER BY k
+----
+1 61
+2 6263
+
+query IT
+SELECT k, j ->> 'b' FROM (VALUES (1, '{"b": 1}'::jsonb), (2, '{"b": 2}')) AS v(k, j) ORDER BY k
+----
+1 1
+2 2
+
+query I
+SELECT count(*) FROM (VALUES ('10.0.0.1'::inet), ('10.0.0.2')) AS v(ip) WHERE ip = '10.0.0.2'
+----
+1
+
+# (nor is a NULL beside one of a type that its cast alone gives)
+query II
+SELECT count(ip), count(*) FROM (VALUES (NULL), ('10.0.0.1'::inet), ('10.0.0.2')) AS v(ip)
+----
+2 3
+
+query II
+SELECT count(j), count(*) FROM (VALUES ('{"b": 1}'::jsonb), (NULL)) AS v(j)
+----
+1 2
+
+# (a text of a type is no bare one, and two types with none in common stay refused)
+query error 42804 VALUES types text and date cannot be matched
+VALUES ('a'::text), (DATE '2024-07-01')
+
+query error 42804 VALUES types boolean and date cannot be matched
+VALUES (true), (DATE '2024-07-01'), ('t')
+
+query error 22P02 maybe
+VALUES (true), ('maybe')
+
+# An INSERT's are of its table's columns' types, each row read alone
+statement ok
+CREATE TABLE un (k INT PRIMARY KEY, d DATE, z TIMESTAMPTZ, b BOOLEAN, s TEXT)
+
+statement ok
+INSERT INTO un VALUES (1, '2024-07-01', TIMESTAMP '2024-07-01', true, 1.5), (2, DATE '2024-07-02', '2024-07-02 00:00:00+05', 'f', 2.25), (3, NULL, NULL, NULL, 'x')
+
+statement ok
+INSERT INTO un (k, b, s) VALUES (4, 'yes', now() > now()), (5, now() = now(), INTERVAL '1 day')
+
+query ITTTT
+SELECT k, CAST(d AS VARCHAR), CAST(z AS VARCHAR), CAST(b AS VARCHAR), s FROM un ORDER BY k
+----
+1 2024-07-01 2024-07-01 00:00:00+00 true 1.5
+2 2024-07-02 2024-07-01 19:00:00+00 false 2.25
+3 NULL NULL NULL x
+4 NULL NULL true false
+5 NULL NULL true 1 day
+
+statement error 22P02 maybe
+INSERT INTO un (k, b) VALUES (6, now() = now()), (7, 'maybe')
+
+statement ok
+CREATE TABLE un_lists (k INT PRIMARY KEY, a TEXT[], n INT)
+
+statement ok
+INSERT INTO un_lists VALUES (1, ARRAY['x'], 1), (2, '{y,z}', '2'), (3, NULL, NULL)
+
+query II
+SELECT k, coalesce(cardinality(a), 0) + coalesce(n, 0) FROM un_lists ORDER BY k
+----
+1 2
+2 4
+3 0
+
+statement ok
+INSERT INTO un (k, d, b) VALUES (1, '2024-08-01', now() = now()), (6, now()::date, 'f') ON CONFLICT (k) DO UPDATE SET d = EXCLUDED.d, b = EXCLUDED.b
+
+statement ok
+MERGE INTO un AS t USING (VALUES (2, '2024-09-01', 'yes'), (7, DATE '2024-09-02', false)) AS s(k, d, b) ON t.k = s.k WHEN MATCHED THEN UPDATE SET d = s.d, b = s.b WHEN NOT MATCHED THEN INSERT (k, d, b) VALUES (s.k, s.d, s.b)
+
+query ITT
+SELECT k, CAST(d AS VARCHAR), CAST(b AS VARCHAR) FROM un WHERE k IN (1, 2, 7) ORDER BY k
+----
+1 2024-08-01 true
+2 2024-09-01 true
+7 2024-09-02 false
+
+# (a value worked out of the source's, which is read by a query of its own; and a PREPARE's, planned as its EXECUTE is)
+statement ok
+MERGE INTO un AS t USING (VALUES (7, '2024-10-01'), (8, DATE '2024-10-02')) AS s(k, d) ON t.k = s.k WHEN MATCHED THEN UPDATE SET d = s.d WHEN NOT MATCHED THEN INSERT (k, d) VALUES (s.k, s.d + 1)
+
+statement ok
+PREPARE undated AS SELECT CAST(un.d AS VARCHAR), CAST(v.d AS VARCHAR) FROM un JOIN (VALUES (7, '2024-10-01'), (8, DATE '2024-10-02')) AS v(k, d) ON v.k = un.k WHERE un.k > $1 ORDER BY 1
+
+query TT
+EXECUTE undated(1)
+----
+2024-10-01 2024-10-01
+2024-10-03 2024-10-02
+
+statement ok
+UPDATE un SET b = v.b FROM (VALUES (1, 'f'), (2, now() < now())) AS v(k, b) WHERE un.k = v.k
+
+statement ok
+CREATE TABLE un2 AS SELECT * FROM (VALUES (1, 'f', '1 day'), (2, true, INTERVAL '2 days')) AS v(k, b, i)
+
+query TI
+SELECT CAST(b AS VARCHAR), count(*) FROM (SELECT b FROM un WHERE k IN (1, 2) UNION ALL SELECT b FROM un2) AS x GROUP BY b ORDER BY 1
+----
+false 3
+true 1
+
+# A CASE's results and a UNION's branches: a bare text is of the others' type
+query IT
+SELECT k, CAST(CASE k WHEN 1 THEN b ELSE 'f' END AS VARCHAR) FROM (VALUES (1, true), (2, true)) AS v(k, b) ORDER BY k
+----
+1 true
+2 false
+
+query TT
+SELECT CAST(CASE WHEN k > 0 THEN '02:00' ELSE i END AS VARCHAR), encode(CASE WHEN k > 0 THEN '\x61' ELSE c END, 'hex') FROM (VALUES (1, INTERVAL '1 day', '\x62'::bytea)) AS v(k, i, c)
+----
+02:00:00 61
+
+query IT
+SELECT k, CAST(b AS VARCHAR) FROM (SELECT 1 AS k, 'f' AS b UNION ALL SELECT 2, true UNION ALL SELECT 3, 'yes') AS x ORDER BY k
+----
+1 false
+2 true
+3 true
+
+query IT
+SELECT k, encode(b, 'hex') FROM (SELECT 1 AS k, '\x61'::bytea AS b UNION ALL SELECT 2, '\x62') AS x ORDER BY k
+----
+1 61
+2 62
+
+query error 22P02 maybe
+SELECT true AS b UNION ALL SELECT 'maybe'
+
+# (beside a number it is one, by its own digits: as texts, the greatest was 9)
+query II
+SELECT max(CASE k WHEN 1 THEN 9 ELSE '10' END), sum(CASE k WHEN 1 THEN 9 ELSE '10' END) FROM (VALUES (1), (2)) AS v(k)
+----
+10 19
+
+query T
+SELECT CAST(max(CASE k WHEN 1 THEN 9.5 ELSE '10.25' END) AS VARCHAR) FROM (VALUES (1), (2)) AS v(k)
+----
+10.25
+
+query I
+SELECT v FROM (SELECT 1 AS v UNION ALL SELECT '10' UNION ALL SELECT 9) AS x ORDER BY v
+----
+1
+9
+10
+
+# a comparison with a time's text that leaves out its seconds, unnamed: its column keeps its name
+query B
+SELECT z > '2024-07-01 10:30' FROM un WHERE k = 1
+----
+false
+
+query T
+SELECT CAST(ts AS VARCHAR) FROM (SELECT CAST(x AS TIMESTAMP) AS ts FROM (VALUES ('2024-01-01 10:00'), ('2024-01-02 11:30+05')) AS v(x)) AS t ORDER BY 1
+----
+2024-01-01 10:00:00
+2024-01-02 11:30:00

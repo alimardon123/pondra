@@ -13,6 +13,11 @@
 //! one key (`change::Merge::point_upsert`) is a transaction of its own (`autocommit`, §7), appended through the log under the
 //! job's producer.
 //!
+//! Statements sent as one with no `BEGIN` (a Query of several, a script) are in their session's implicit block (`Block`), which
+//! keeps their settings and a temporary table's ON COMMIT to their end. At the Postgres door (a Query of several, a pipeline)
+//! their writes are one transaction too, begun by the first of them (`together`) and landed at their end (`land`); one it can't
+//! hold lands what came before it and commits by itself (`apart`): ADR-087. A script's elsewhere each commit as they end.
+//!
 //! A failed statement fails the transaction: until `ROLLBACK` (or `COMMIT`), every statement is refused with 25P02. A plain
 //! CREATE TABLE is the transaction's until COMMIT (`kept_ddl`, `Made`), the rest of DDL runs at once (`ddl_at_once`);
 //! savepoints are `Mark`s; a READ ONLY transaction refuses its writes (25006). An idle
@@ -23,7 +28,9 @@
 //! a transaction word ends it.
 use crate::store::*;
 use crate::locks::{lock_wait, passes, Hold, Locks, Place, LOCK_MAX};
+use crate::constraints::Constraint;
 use crate::set::SERIALIZABLE;
+use crate::temp::Settings;
 use crate::write::Stmt;
 pub use crate::rules::txn::Level;
 use crate::rules::txn::{aborted, begin_modes, plan, read_only, savepoint_name, write_word};
@@ -39,7 +46,7 @@ use serde_json::{json as j, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use crate::clock::Instant;
 use std::time::Duration;
@@ -77,9 +84,7 @@ fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()
     let n = crate::temp::here().context(NO_SESSION)?;
     let mut book = n.at.book.lock().unwrap();
     let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
-    if t.id != id {
-        return Err(ended_since());
-    }
+    still(t, id)?;
     let c = t.tables.entry(table.to_string()).or_default();
     c.written = true;
     c.found.push(found);
@@ -120,6 +125,14 @@ impl MadeFor {
             MadeFor::For(t) => MadeFor::Mixed(met(t.rule_ids().map(str::to_string).collect())),
             MadeFor::Mixed(ids) => MadeFor::Mixed(met(ids)),
         };
+    }
+
+    /// After rule `id` was added and its statements' rows so far were checked against it (`link_added`).
+    fn meets(&mut self, id: &str) {
+        if let Some(mut ids) = self.met() {
+            ids.push(id.to_string());
+            *self = MadeFor::Mixed(ids);
+        }
     }
 
     fn rules(&self) -> Option<Arc<crate::rules::Table>> {
@@ -262,8 +275,9 @@ impl ByKey {
 /// The keys of rows, as text: a keyed table's key, or an append table's `_row_id`.
 pub type Keys = Vec<Vec<String>>;
 
-/// What a transaction read of the rows it changed, per table (ADR-067 §6): the commit each row was read at, and for
-/// rows no lock covers, `floor`: the least commit its statements read at. Sent to the leader as it is.
+/// What a transaction read of the rows it changed, per table (ADR-067 §6): the commit each row was read at, and for the
+/// rows of a statement that changed too many to name (`LOCK_MAX`), `floor`: the least commit such a statement read at. Sent
+/// to the leader as it is.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)] // (`Commit::sent`)
 pub struct Reads {
@@ -325,6 +339,220 @@ struct Txn {
     busy: usize,            // statements in progress (`Busy`): a statement that waits for a lock keeps it alive
     next: i64,              // the next new row's temporary id (-1, -2, …)
     by: Option<crate::log::By>, // who made its rows: its first write's that went through (`first_author`), sent with its COMMIT (`Commit::by`, W1)
+    owed: Owed,             // what its end leaves to do in its session
+    alone: bool,            // one write's own (`as_one`): its session's implicit block, where it has one, keeps what it owes (`owing`)
+    implicit: Option<Implicit>, // the statements' of an implicit block (`together`): none to a transaction's words, and a BEGIN makes it its client's
+    inserted: usize,        // the bytes of the rows its INSERTs gave it, at least those it still holds of them (`insert_room`)
+}
+
+/// What an end leaves to do in its session (`After`): an open transaction's, or an implicit block's (`Block`).
+#[derive(Default)]
+struct Owed {
+    sets: Option<Sets>, // its session's settings around its SETs (`Sets`): None until it has one
+    tidies: bool,       // it made or wrote a temporary table with an ON COMMIT (`tidies`)
+}
+
+/// A session's settings around the SETs of its open transaction or its implicit block (`sets`), copied as the first one
+/// comes, so one without a SET copies nothing: as they were before it, which a ROLLBACK puts back; as its COMMIT leaves them,
+/// without what SET LOCAL set; and as these SETs have left them now, which a savepoint after goes back to. Going back is by
+/// name (`back`): what another request of the session SET meanwhile is no part of these, and stays.
+#[derive(Clone)]
+struct Sets {
+    began: Settings,
+    kept: Settings,
+    now: Settings,
+}
+
+/// Puts back in a session's settings `x` what `then` says of each name that has another value `now` (`Sets`).
+fn back(x: &mut Settings, now: &Settings, then: &Settings) {
+    for n in now.keys().chain(then.keys()).filter(|n| now.get(*n) != then.get(*n)) {
+        match then.get(n) {
+            Some(v) => x.insert(n.clone(), v.clone()),
+            None => x.remove(n),
+        };
+    }
+}
+
+/// What the end of a transaction (or of an implicit block) of session `s` leaves to do there, done as this drops, so a COMMIT
+/// that is cancelled while it is sent does it too: the session's settings are as the COMMIT leaves them (`committed`) or as
+/// they were before the transaction (`Sets`), and its temporary tables' ON COMMIT is done (`Sessions::at_end`). Dropped
+/// outside the book's lock: it takes the sessions', which is never taken inside the book's (`temp::Sessions::stale`).
+struct After<'a> {
+    at: &'a crate::temp::Sessions,
+    s: &'a str,
+    owed: Owed,
+    committed: bool,
+}
+
+impl<'a> After<'a> {
+    /// What transaction `t` leaves, taken out of it: rolled back, until its COMMIT says otherwise.
+    fn of(at: &'a crate::temp::Sessions, s: &'a str, t: &mut Txn) -> After<'a> {
+        After { at, s, owed: std::mem::take(&mut t.owed), committed: false }
+    }
+}
+
+impl Drop for After<'_> {
+    fn drop(&mut self) {
+        if let Some(sets) = self.owed.sets.take() {
+            self.at.set(self.s, |x| back(&mut x.settings, &sets.now, if self.committed { &sets.kept } else { &sets.began }));
+        }
+        if self.owed.tidies {
+            self.at.at_end(self.s);
+        }
+    }
+}
+
+/// A session's implicit block: what statements that run as one leave to do in their session at their end, where no BEGIN is
+/// open, as Postgres's implicit transaction block has it. They are a simple Query's, a pipeline's up to its Sync, a script's,
+/// a DO's or a procedure's. At its end what SET LOCAL set goes back, an error's undoes the plain SETs too, and a temporary
+/// table's ON COMMIT is done (`After`); a BEGIN in it takes what it owes (`begin`), as the transaction it then is. The Postgres
+/// door's holds its statements' writes too, in a transaction the first of them begins (`together`, ADR-087); any other's each
+/// commit as they end. It is the request's, which carries it as it runs (`temp::Named::block`), not the session's: another
+/// request of the session at the same time has its own.
+#[derive(Default)]
+pub struct Block {
+    owed: std::sync::Mutex<Owed>,
+    owes: AtomicBool,    // `owed` has something: an end that leaves nothing to do reads this alone
+    several: AtomicBool, // several statements run in it: a SET LOCAL among them is no mistake (`lone`)
+    begins: AtomicBool,  // more is sent behind the statement that runs: the first write begins their transaction (`together`)
+    open: AtomicBool,    // that transaction is in the book, or being sent (`Implicit`)
+    nth: AtomicU64,      // how many of its statements have begun, the one that runs among them
+    apart: AtomicBool,   // the one that runs commits by itself (`apart`)
+    stays: AtomicU64,    // how many of them, from the first, are past undoing: what they wrote is written (`Opened::written`)
+}
+
+/// The mark of a transaction that `block`'s statements began (`together`): the block says `open` while this lives, whatever
+/// ends the transaction. Its door looks at that alone, so a statement sent by itself pays a load for it.
+struct Implicit {
+    block: Arc<Block>,
+    held: usize, // the bytes of the rows its statements wrote, which wait in memory (`together`)
+}
+
+impl Drop for Implicit {
+    fn drop(&mut self) { self.block.open.store(false, Ordering::SeqCst); }
+}
+
+impl Block {
+    /// The transaction its statements began (`together`), taken out of the book of session `s`. None: none is open.
+    fn taken(self: &Arc<Self>, at: &crate::temp::Sessions, s: &str) -> Option<Txn> {
+        if !self.open.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut book = at.book.lock().unwrap();
+        let ours = book.txns.get(s).and_then(|t| t.implicit.as_ref()).is_some_and(|i| Arc::ptr_eq(&i.block, self));
+        if ours { book.txns.remove(s) } else { None }
+    }
+
+    fn owe<R>(&self, f: impl FnOnce(&mut Owed) -> R) -> R {
+        let mut owed = self.owed.lock().unwrap();
+        let out = f(&mut owed);
+        self.owes.store(owed.sets.is_some() || owed.tidies, Ordering::Release);
+        out
+    }
+
+    /// What it owes, which it owes no more: its end does it, or the transaction a BEGIN makes of it.
+    fn take(&self) -> Owed { self.owe(std::mem::take) }
+
+    /// Ends the block of session `s`, `done` or failed. What comes after is in it afresh: a connection's has many ends.
+    fn end(&self, at: &crate::temp::Sessions, s: &str, done: bool) {
+        if self.owes.load(Ordering::Acquire) {
+            drop(After { at, s, owed: self.take(), committed: done });
+        }
+    }
+}
+
+/// An implicit block (`Block`), as whoever opened it holds it: the Postgres door for a connection's life, ended at each of its
+/// messages' ends, or a script for its run (`in_block`). Dropped, by a client gone or a run cancelled, it ends as a failed one
+/// does.
+pub struct Opened {
+    at: Arc<crate::temp::Sessions>,
+    s: String,
+    block: Arc<Block>,
+    changes: Option<Arc<AtomicU64>>, // (a door's: how many times its session's settings changed, whoever changed them: `watching`)
+}
+
+impl Opened {
+    pub fn new(at: &Arc<crate::temp::Sessions>, s: &str) -> Opened { Opened { at: at.clone(), s: s.to_string(), block: Default::default(), changes: None } }
+
+    /// `new`, for a door that tells its client what changed in the session: the book counts it while this is held (`changes`).
+    #[cfg(feature = "doors")]
+    pub fn watching(at: &Arc<crate::temp::Sessions>, s: &str) -> Opened {
+        let (mut opened, changes) = (Opened::new(at, s), Arc::<AtomicU64>::default());
+        at.book.lock().unwrap().watched.insert(s.to_string(), changes.clone());
+        opened.changes = Some(changes);
+        opened
+    }
+
+    /// The session, for what runs in this block (`temp::SESSION`).
+    pub fn named(&self) -> crate::temp::Named { crate::temp::Named { block: Some(self.block.clone()), ..crate::temp::Named::new(self.s.clone(), self.at.clone()) } }
+
+    /// Whether what runs next was sent as several statements, or as one, whose SET LOCAL is warned of (`lone`).
+    pub fn several(&self, yes: bool) { self.block.several.store(yes, Ordering::Relaxed); }
+
+    /// Was it said to be several (`several`)?
+    #[cfg(feature = "doors")]
+    pub fn is_of_several(&self) -> bool { self.block.several.load(Ordering::Relaxed) }
+
+    /// The next statement runs in it now. `more`: others were sent behind it, so if it writes it begins their transaction
+    /// (`together`); a statement sent alone, or the last with none begun before it, runs as it does outside a block.
+    #[cfg(feature = "doors")]
+    pub fn begins(&self, more: bool) {
+        self.block.nth.fetch_add(1, Ordering::Relaxed);
+        self.block.apart.store(false, Ordering::Relaxed);
+        self.block.begins.store(more, Ordering::SeqCst);
+    }
+
+    /// The statement `begins` said went through: one that committed by itself (`apart`) is written, whatever comes after it.
+    #[cfg(feature = "doors")]
+    pub fn ran(&self) {
+        if self.block.apart.swap(false, Ordering::Relaxed) {
+            self.block.stays.store(self.block.nth.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    /// Does it hold writes to land (`land`)?
+    #[cfg(feature = "doors")]
+    pub fn open(&self) -> bool { self.block.open.load(Ordering::SeqCst) }
+
+    /// What an error that ends its statements leaves written, said for its client: those up to the last that committed by
+    /// itself (`apart`). None: nothing, as Postgres leaves it.
+    #[cfg(feature = "doors")]
+    pub fn written(&self) -> Option<String> {
+        let first = match self.block.stays.load(Ordering::Relaxed) {
+            0 => return None,
+            1 => "statement".to_string(),
+            n => format!("{n} statements"),
+        };
+        Some(format!("what the first {first} sent with it wrote stays written: one that a transaction can't hold commits by itself, and what came before it too"))
+    }
+
+    /// How many times the session's settings have changed since it was opened (`watching`): a door that tells its client what
+    /// changed looks no further while it stands (`pg::Backend::report`), whatever other sessions set.
+    #[cfg(feature = "doors")]
+    pub fn changes(&self) -> u64 { self.changes.as_ref().map_or(0, |c| c.load(Ordering::Acquire)) }
+
+    /// Its statements are over, `done` or ended by an error: what they left is done (`Block::end`). One that left nothing pays
+    /// a load and a compare. What they wrote and has not landed (`land`) is dropped, its row locks let go: an error's, a
+    /// cancelled one's, or a client's that went.
+    pub fn end(&self, done: bool) {
+        self.several(false);
+        self.block.begins.store(false, Ordering::SeqCst); // (first: one stopped and still on its way out begins none after this, `start`)
+        if let Some(t) = self.block.taken(&self.at, &self.s) {
+            release_txn(&t);
+        }
+        self.block.nth.store(0, Ordering::Relaxed);
+        self.block.stays.store(0, Ordering::Relaxed);
+        self.block.end(&self.at, &self.s, done);
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.end(false);
+        if self.changes.is_some() {
+            self.at.book.lock().unwrap().watched.remove(&self.s);
+        }
+    }
 }
 
 /// A savepoint: the transaction's kept writes and reads as they were when it was taken. ROLLBACK TO puts them back; the
@@ -336,6 +564,7 @@ struct Mark {
     reads: BTreeMap<String, Reads>,
     kept: Kept,
     keys: BTreeMap<String, Vec<String>>, // (each keyed table's key whose rows it kept: a DROP since forgets its `ByKey`)
+    sets: Option<Sets>, // (its session's settings then, if it had SET one)
 }
 
 /// The DDL a transaction keeps until COMMIT (step 10: `kept_ddl`, `index_kept`), as one: a savepoint takes it whole and ROLLBACK
@@ -355,6 +584,40 @@ struct Kept {
 
 /// The name a table's kept copy says dropped it (`ddl::Dropped::by`), of who did, `by`: the node's own (`auth::user_named`) for none.
 fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or(crate::auth::NODE_USER, |b| b.user.as_str()) }
+
+impl Kept {
+    /// Entry `m` of `r`, a table it made under a hidden name or renamed, as the transaction's statements read it: with the FOREIGN
+    /// KEYs it made on it (`Renamed::links`), and each one's parent by the transaction's name for it, never a hidden one. None: as
+    /// it is, with no such key.
+    fn named(&self, r: &Renamed, m: &TableMeta) -> Option<TableMeta> {
+        if r.links.is_empty() && !m.constraints.iter().any(|c| c.is_link()) {
+            return None;
+        }
+        let mut m = m.clone();
+        for l in &r.links {
+            m.constraints.insert(l.at.min(m.constraints.len()), l.link.clone());
+        }
+        let names: Vec<(&str, &str)> = self.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();
+        crate::ddl::follow(&mut m, &names);
+        Some(m)
+    }
+
+    /// The FOREIGN KEYs to table `parent` on the tables it made under hidden names or renamed, each with its table.
+    fn links_to<'a>(&'a self, parent: &'a str) -> impl Iterator<Item = (&'a Renamed, &'a Constraint)> + 'a {
+        let names = move |c: &Constraint| c.is_link() && c.references.as_ref().is_some_and(|(p, _)| p == parent);
+        self.renamed.iter().flat_map(move |r| r.meta.constraints.iter().filter(move |c| names(c)).map(move |c| (r, c)))
+    }
+
+    /// The FOREIGN KEYs to table `name` name it `to` from now on (`rename_kept`).
+    fn follow(&mut self, name: &str, to: &str) {
+        let children: BTreeSet<String> = self.links_to(name).map(|(r, _)| r.from.clone()).collect();
+        for r in self.renamed.iter_mut().filter(|r| children.contains(&r.from)) {
+            let mut m = (*r.meta).clone();
+            crate::ddl::follow(&mut m, &[(name, to)]);
+            r.meta = Arc::new(m);
+        }
+    }
+}
 
 impl Txn {
     /// Takes out of its kept DDL, and every savepoint's, what `forget` takes (`made_at_once`: what ran at once is kept no more).
@@ -473,14 +736,15 @@ impl Alter {
         Ok(crate::ddl::column_changed(lake, name, m, self.column(), change, carry).await?.map(|_| Default::default()))
     }
 
-    /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c).
+    /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c; nor ADD GENERATED … AS IDENTITY,
+    /// whose sequence is made at once, as CREATE SEQUENCE's).
     fn of(column: &str, change: &crate::ddl::Change) -> Option<Alter> {
         use crate::ddl::Change;
         let column = column.to_string();
         Some(match change {
             Change::Default(expr) => Alter::Default { column, expr: expr.clone() },
             Change::NotNull(false) => Alter::Nullable { column },
-            Change::NotNull(true) => return None,
+            Change::NotNull(true) | Change::Identity { .. } => return None,
             Change::Rename(to) => Alter::Rename { column, to: to.clone() },
             Change::Drop { if_exists } => Alter::Drop { column, if_exists: *if_exists },
             Change::Type(sql_type) => Alter::Type { column, sql_type: sql_type.clone() },
@@ -579,9 +843,25 @@ pub struct Renamed {
     /// makes `to` (42P07 if another session made it meanwhile), and its end drops it otherwise (`Staged`).
     #[serde(default)]
     pub made: bool,
-    /// The entry the RENAME read: what `own_in` gives for `to` (read as the lake has it now, `read_in`).
+    /// The FOREIGN KEYs the transaction made on it, one it made, that its hidden entry hasn't (`link_kept`), in order: its COMMIT
+    /// writes them there first (`write_links`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<KeptLink>,
+    /// The entry the RENAME read: what `own_in` gives for `to` (read as the lake has it now, `read_in`), its links with their
+    /// parents as the transaction names them (`Kept::named`).
     #[serde(skip)]
     meta: Arc<TableMeta>,
+}
+
+/// A FOREIGN KEY a transaction made, on a table it made (`Renamed::links`): `link` as the entry has it, but its parent by the
+/// lake's name for it now (a hidden one for a table the transaction made, itself too; the old one for one it renamed), which its
+/// COMMIT's renames change to the name it has by then (`ddl::follow`); at `at` among the table's constraints, so the entry is the
+/// one the same statements make outside a transaction.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)] // (`Commit::sent`)
+pub struct KeptLink {
+    pub at: usize,
+    pub link: Constraint,
 }
 
 /// A table a CREATE TABLE in a transaction made under a hidden name (step 10, T8, T10: `made_as`), dropped once the transaction
@@ -642,6 +922,7 @@ pub(crate) struct Book {
     txns: HashMap<String, Txn>,
     upkeep: bool,
     talking: HashMap<String, usize>, // (the sessions with a door's message in progress, by name: `talking`)
+    watched: HashMap<String, Arc<AtomicU64>>, // (how many times the settings of each session a door tells its client of changed, by name: `changed`)
     wake: Arc<tokio::sync::Notify>, // (a transaction's idle limit got shorter: the upkeep loop looks again now, `upkeep`)
 }
 
@@ -656,9 +937,10 @@ impl Book {
 
 tokio::task_local! {
     /// Set by `at_once` around the statements that run at once in an open transaction (DDL, and the two steps of
-    /// CREATE TABLE … AS): `statement` lets them through as they are.
+    /// CREATE TABLE … AS): `statement` lets them through as they are. Whether they read the lake as it is, without what the
+    /// transaction made of its own (`unowned`): not a CREATE TABLE … AS whose table the transaction keeps (`made_as`).
     static AT_ONCE: bool;
-    /// The transaction a statement began in (`began`): a statement that outlived it is refused (`statement`, `keep`).
+    /// The transaction a statement began in (`began`; None: in none its client began): it keeps nothing in another (`its_own`).
     static BEGAN: Option<String>;
     /// Set by `kept_whole` around one statement's DDL: what can't be kept until COMMIT ends it, instead of running at once.
     static WHOLE: ();
@@ -679,13 +961,13 @@ fn whole() -> bool { WHOLE.try_with(|_| ()).is_ok() }
 /// Runs `body`, the DDL of one statement that says several changes (`ALTER TABLE t DROP COLUMN a, ADD COLUMN b …`, `DROP TABLE a,
 /// b`), as one transaction of its own (`as_one`), so that a refusal of one of them changes nothing, as Postgres's one statement.
 /// None, with nothing done: one of them can't be kept until COMMIT (SET NOT NULL, a constraint, a view's DROP …), or a transaction
-/// is open, which keeps them itself; each runs by itself then.
+/// is open, or one of the statements sent with it (`sent_together`), which keeps them itself; each runs by itself then.
 pub async fn kept_whole<T, F, Fut>(app: &crate::app::App, job: Option<String>, body: F) -> Result<Option<Option<T>>>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    if open() || whole() || leader_needed(app).is_err() {
+    if open() || sent_together() || whole() || leader_needed(app).is_err() {
         return Ok(None);
     }
     if let Some(j) = &job {
@@ -694,7 +976,7 @@ where
         }
     }
     // (what its steps say is said once they stand: one by one, they say it again)
-    let (out, said) = crate::routines::with_notices(WHOLE.scope((), as_one(app, job, body))).await;
+    let (out, said) = crate::routines::with_notices(WHOLE.scope((), as_one(app, job, false, body))).await;
     if out.as_ref().is_err_and(|e| e.chain().any(|c| c.is::<NotKept>())) {
         return Ok(None);
     }
@@ -714,6 +996,8 @@ pub const KEY_SEP: &str = "\u{1}";
 /// A statement that may take row locks (`FOR UPDATE`, `FOR SHARE`, and the weaker `FOR NO KEY UPDATE` and `FOR KEY SHARE`,
 /// which take the same locks here): checked before anything is parsed, so a statement without one costs nothing.
 static LOCKING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bfor\s+(?:no\s+key\s+update|key\s+share|update|share)\b").expect("a regex"));
+/// May `sql` take row locks (`locked_read`)? Its words alone are read: a string that holds them says yes too.
+pub(crate) fn may_lock(sql: &str) -> bool { LOCKING.is_match(sql) }
 const NESTED_LOCK: &str = "a row lock in a subquery, a union or a write's query isn't taken here: lock one table's rows, in a SELECT of its own";
 const ONE_TABLE: &str = "FOR UPDATE over a join, GROUP BY, DISTINCT or WITH isn't taken here: lock one table's rows, in a SELECT of its own";
 const MERGE_TABLE: &str = "is a merge table: its rows add up as they're read, so UPDATE and DELETE aren't taken; insert rows that add up to the change";
@@ -730,6 +1014,10 @@ fn at_in<R>(at: &crate::temp::Sessions, s: &str, f: impl FnOnce(&mut Txn) -> R) 
 fn at<R>(s: &str, f: impl FnOnce(&mut Txn) -> R) -> Option<R> {
     crate::temp::here().and_then(|n| at_in(&n.at, s, f))
 }
+
+/// `at`, for a transaction its client began: one an implicit block's statements began (`together`) is none to a transaction's
+/// words, nor to what its client is told of it, as Postgres has it.
+fn at_begun<R>(s: &str, f: impl FnOnce(&mut Txn) -> R) -> Option<R> { at(s, |t| t.implicit.is_none().then(|| f(t))).flatten() }
 
 /// `at` for the current session.
 fn with_txn<R>(f: impl FnOnce(&mut Txn) -> R) -> Option<R> { at(&crate::temp::current()?, f) }
@@ -753,6 +1041,9 @@ pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable)
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
 pub fn open() -> bool { crate::temp::SESSION.try_with(|s| s.as_ref().is_some_and(|n| held(&n.at, &n.name))).unwrap_or(false) }
 
+/// Is a transaction open that its client began (`at_begun`)?
+pub fn begun() -> bool { crate::temp::current().and_then(|s| at_begun(&s, |_| ())).is_some() }
+
 /// A write's column lineage, kept by the session's open transaction until its COMMIT notes it (`commit`), so a ROLLBACK
 /// (or one to a savepoint before it) notes nothing. Given back when no transaction keeps the write's rows (none open, or
 /// a statement run at once), for the caller to note now.
@@ -761,7 +1052,7 @@ pub fn fed_at_commit(w: crate::column_lineage::Write, scope: &crate::rights::Sco
         return Some(w);
     }
     let mut w = Some(w);
-    with_txn(|t| t.kept.fed.push((w.take().expect("taken once"), scope.clone())));
+    let _ = with_own(|t| t.kept.fed.push((w.take().expect("taken once"), scope.clone()))); // (refused: as where none is open)
     w
 }
 
@@ -793,7 +1084,7 @@ pub fn made_in(lake: &Lake, name: &str) -> Option<Arc<TableMeta>> { own_in(lake,
 /// table it made or altered (`made_in`), or an own table it wrote, its pointer at the metadata its last INSERT wrote (`Pointed`); Some(None), one it dropped (step 10, T2), which they read as no table whatever the lake has until
 /// COMMIT. None: nothing of its own (the lake's entry as it is), and outside a transaction and under `at_once`.
 pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
-    if once() {
+    if unowned() {
         return None;
     }
     with_txn(|t| {
@@ -816,7 +1107,7 @@ pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
 /// make again (`own_in`), for a statement that reads or lists every table (`query::session_reading`, `pg_catalog`). Empty
 /// outside a transaction and under `at_once`.
 pub fn own_tables_in(lake: &Lake) -> (Vec<String>, Vec<String>) {
-    if once() {
+    if unowned() {
         return Default::default();
     }
     with_txn(|t| match t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
@@ -839,7 +1130,7 @@ pub async fn copy_kept(lake: &Lake, table: &str) -> Result<Option<String>> {
     if once() {
         return Ok(None);
     }
-    let Some(id) = with_txn(|t| t.id.clone()) else { return Ok(None) };
+    let Some(id) = with_own(|t| t.id.clone())? else { return Ok(None) };
     let stored = match own_in(lake, table) {
         Some(Some(m)) => m,
         Some(None) => bail!("no table {table}"), // (it dropped it: nothing is written to it, now or at COMMIT)
@@ -862,6 +1153,27 @@ fn copy_room(kept: usize) -> Result<()> {
     Ok(())
 }
 
+/// The rows of a transaction's INSERTs wait in memory as a COPY's do, and may take as much (`room`: `copy_room`'s), all of them
+/// together, `more` bytes of the statement that comes to keep its own included; past it that INSERT is refused (53200). They are
+/// counted as they come, and only a count past the room looks at what the transaction still holds: a row it deleted, wrote
+/// again or rolled back to a savepoint counts no more. Not where its client began none: statements sent together land what they
+/// hold (`together`), and a write that runs as one of its own holds what it answers.
+fn insert_room(t: &mut Txn, more: usize, room: impl FnOnce() -> usize) -> Result<()> {
+    t.inserted += more;
+    if t.alone || t.implicit.is_some() || t.inserted < 1 << 20 {
+        return Ok(()); // (a small transaction doesn't ask what the node has)
+    }
+    let room = room();
+    if t.inserted > room {
+        let held: usize = t.tables.values().flat_map(|c| &c.new).map(RecordBatch::get_array_memory_size).sum();
+        t.inserted = t.inserted.min(held + more);
+    }
+    if t.inserted > room {
+        return Err(crate::codes::coded("53200", format!("a transaction's INSERTs keep their rows in memory until COMMIT, and this one's passed {} MB, a quarter of the node's memory for queries: COMMIT more often, load them outside the transaction, where they stream to the table, or {}", room >> 20, crate::env::raise_memory())));
+    }
+    Ok(())
+}
+
 /// A COPY FROM STDIN's rows, shaped by its writer for `made_for`, kept in this session's open transaction `id` as an INSERT's
 /// are (`keep`), so its COMMIT writes them with the rest and ROLLBACK drops them (`copy_kept` says which COPY's). They wait in
 /// memory, so the COPY's (`kept`: its bytes so far) may hold a quarter of the node's memory for queries; past it the COPY is
@@ -875,7 +1187,7 @@ pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_f
     let (rows, found) = rows.into_parts();
     if key.is_empty() {
         let at = snapshot().context(NO_SESSION)?;
-        keep(table, &stored, vec![], vec![rows], made_for, at, None, id)?;
+        keep(table, &stored, vec![], vec![rows], made_for, at, Some(vec![]), id)?; // (it read no row)
     } else {
         let (rows, texts) = last_of_each(&rows, key_texts(&rows, &key)?)?;
         keep_load(table, &key, rows, texts, made_for, id)?;
@@ -899,9 +1211,7 @@ fn keep_load(table: &str, key: &[String], rows: RecordBatch, texts: Vec<String>,
     let n = crate::temp::here().context(NO_SESSION)?;
     let mut book = n.at.book.lock().unwrap();
     let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
-    if t.id != id {
-        return Err(ended_since());
-    }
+    still(t, id)?;
     if let Some(why) = &t.failed {
         return Err(aborted(why)); // (as `keep`'s)
     }
@@ -1174,7 +1484,8 @@ fn last_of_each(rows: &RecordBatch, texts: Vec<String>) -> Result<(RecordBatch, 
 pub async fn read_in(lake: &Lake, name: &str, own: Arc<TableMeta>) -> Result<Arc<TableMeta>> {
     // (one it renamed to the name: the lake's entry of its old name, as it is now, if it is still the table the RENAME read)
     if let Some(r) = with_txn(|t| t.kept.renamed.iter().find(|r| r.to == name && Arc::ptr_eq(&r.meta, &own)).cloned()).flatten() {
-        return lake.cat.meta(&table_key(&r.from)).await?.filter(|m| r.read.is(&r.from, m)).ok_or_else(|| renamed_away(&r.from, &r.to));
+        let there = lake.cat.meta(&table_key(&r.from)).await?.filter(|m| r.read.is(&r.from, m)).ok_or_else(|| renamed_away(&r.from, &r.to))?;
+        return Ok(with_txn(|t| t.kept.named(&r, &there)).flatten().map_or(there, Arc::new));
     }
     let Some((read, seen)) = with_txn(|t| t.kept.altered.iter().find(|a| a.name == name && Arc::ptr_eq(&a.meta, &own)).and_then(|a| Some((a.read.clone()?, a.seen.clone())))).flatten() else {
         return Ok(own); // (one it made: nobody else's yet)
@@ -1195,7 +1506,7 @@ pub async fn read_in(lake: &Lake, name: &str, own: Arc<TableMeta>) -> Result<Arc
 /// The name the lake keeps table `name`'s rows under, for this session's transaction, when that is another: a table it renamed
 /// (`Renamed`), whose log rows and files are its old name's until COMMIT (`query::session_reading` reads them so).
 pub fn stored_as(lake: &Lake, name: &str) -> Option<String> {
-    if once() {
+    if unowned() {
         return None;
     }
     with_txn(|t| t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)).then(|| t.kept.renamed.iter().find(|r| r.to == name).map(|r| r.from.clone())).flatten()).flatten()
@@ -1207,10 +1518,23 @@ pub fn stored_as(lake: &Lake, name: &str) -> Option<String> {
 /// other name, and for a table its CREATE TABLE made under a hidden name (T9: nobody else writes or reads that one, so its
 /// rows are kept under the name and written to it at COMMIT before it is named, `made_rows`).
 pub async fn renamed_first(app: &crate::app::App, name: &str) -> Result<Option<String>> {
-    if !with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) {
+    if !renamed_there(name) {
         return Ok(None);
     }
     Ok(Box::pin(made_at_once(app, &[])).await?.map(|ran| crate::rules::txn::ran_before_write(name, &ran)))
+}
+
+/// Did this session's transaction rename a table that was there before it to `name`?
+pub fn renamed_there(name: &str) -> bool { with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) }
+
+/// Is `table`, as a statement names it, one this session's transaction renamed, or its CREATE TABLE made under a hidden name
+/// (`Renamed`)?
+pub async fn renamed_here(lake: &Lake, table: &str) -> Result<bool> {
+    if with_txn(|t| t.kept.renamed.is_empty()).unwrap_or(true) {
+        return Ok(false);
+    }
+    let (other, name) = crate::ddl::resolve(lake, table).await?;
+    Ok(other.is_none() && with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name)).unwrap_or(false))
 }
 
 /// A write kept for `name`, a table transaction `t` renamed and not yet at once (`keep`, `keep_load`): never, as each write
@@ -1253,16 +1577,20 @@ pub fn keeps(stmt: &Stmt) -> bool { matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_
 /// DROP TABLE of this lake's tables, which forgets a table it made and the rows it kept, and keeps the drop of one that was
 /// there before as `Dropped` (its statements read no such table, everyone else reads it until COMMIT, ROLLBACK forgets the
 /// drop), forgetting the rows it kept for it too; an ALTER TABLE … ADD COLUMN, SET or DROP DEFAULT or DROP NOT NULL of
-/// either (T3a: `alter_kept`); and a table's RENAME TO (T3c: `rename_kept`). None: not such a statement (the rest runs at
-/// once: `ddl_at_once`), or no transaction is open.
+/// either (T3a: `alter_kept`); a table's RENAME TO (T3c: `rename_kept`); and an ALTER TABLE … ADD of a FOREIGN KEY to a table
+/// it made, or DROP of one it added (`link_added`, `link_dropped`). None: not such a statement (the rest runs at once:
+/// `ddl_at_once`), or no transaction is open.
 pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
-    if once() || with_txn(|t| t.level) != Some(Level::Committed) {
+    if once() || with_own(|t| t.level)? != Some(Level::Committed) {
         return Ok(None); // (REPEATABLE READ's snapshot can't hold a table made after it: refused there, `at_once_notice`)
     }
     let lake = &app.lake;
+    if matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_)) {
+        crate::constraints::may_reference_in(lake, stmt, &by.scope).await?; // (as `run_listed` asks it: the steps `made_as` takes say no REFERENCES)
+    }
     match stmt {
         Stmt::Create(c) if c.query.is_some() && !c.or_replace && !c.temporary && !c.external && c.location.is_none() && c.like.is_none() && c.clone.is_none() => {
-            Box::pin(made_as(app, c, files, by)).await
+            Box::pin(made_as(app, c, None, files, by)).await
         }
         Stmt::Create(c) if c.query.is_none() && !c.or_replace && !c.temporary && !c.external && c.location.is_none() && c.like.is_none() && c.clone.is_none() => {
             let (other, name) = crate::ddl::resolve(lake, &crate::text::object(&c.name)).await?;
@@ -1275,7 +1603,8 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
             if !crate::write::deferrable(&spec)? {
                 // (a key, an identity, a constraint, partitions or another file format: made empty under a hidden name, as a
                 // CREATE TABLE … AS's table is, and named at COMMIT: step 10, T10)
-                return Box::pin(made_as(app, c, files, by)).await;
+                let linked = own_links(lake, &name, &spec).await?;
+                return Box::pin(made_as(app, c, linked, files, by)).await;
             }
             writable("CREATE TABLE")?;
             let own = own_in(lake, &name);
@@ -1287,7 +1616,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                 };
             }
             let Some((name, meta, out)) = crate::write::entry_for(lake, &name, &spec, dropped).await? else { return Ok(None) };
-            with_txn(|t| t.kept.made.push(Made { name, spec, meta: Arc::new(meta) })).context(NO_SESSION)?;
+            with_own(|t| t.kept.made.push(Made { name, spec, meta: Arc::new(meta) }))?.context(NO_SESSION)?;
             Ok(Some(out))
         }
         Stmt::Ddl(ds) if !ds.is_empty() && ds.iter().all(|d| matches!(d, crate::ddl::Ddl::DropTable { made_by: None, .. })) => {
@@ -1328,8 +1657,14 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                 ensure!(what.is_some() || *if_exists, "no table {name}");
                 drops.push((name, what));
             }
+            // (a FOREIGN KEY to it on a table this transaction made stands in its way, as at once, unless that table goes too)
+            let goes = |n: &str| drops.iter().any(|(d, what)| d == n && what.is_some());
+            for (name, _) in drops.iter().filter(|(_, what)| what.is_some()) {
+                let readers: Vec<String> = links_to(name).into_iter().filter(|(child, _)| !goes(child)).map(|(child, link)| crate::ddl::link_label(&link, &child)).collect();
+                ensure!(readers.is_empty(), crate::ddl::still_used(name, "read", &readers, Some(format!("DROP TABLE {name} CASCADE"))));
+            }
             let mut out = j!({});
-            with_txn(|t| {
+            with_own(|t| {
                 for (name, what) in drops {
                     out = j!({"table": name, "dropped": what.is_some()});
                     let Some(what) = what else { continue };
@@ -1347,7 +1682,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                         t.kept.dropped_by.get_or_insert_with(|| by.author());
                     }
                 }
-            })
+            })?
             .context(NO_SESSION)?;
             Ok(Some(out))
         }
@@ -1363,6 +1698,15 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
         Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::RenameTable { .. }]) => {
             let [crate::ddl::Ddl::RenameTable { name, to, binding, .. }] = &ds[..] else { return Ok(None) };
             rename_kept(lake, name, to, *binding).await
+        }
+        Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::Constraint { .. }]) => {
+            use crate::constraints::Change;
+            let [crate::ddl::Ddl::Constraint { table, change }] = &ds[..] else { return Ok(None) };
+            match change {
+                Change::Add(link, false) if link.on.is_some() => Box::pin(link_added(app, table, link, by)).await,
+                Change::Drop { name, .. } => link_dropped(lake, table, name).await,
+                _ => Ok(None),
+            }
         }
         Stmt::Ddl(ds) => {
             // (an ALTER of one table's columns, of the kinds kept: `DROP COLUMN a, b` is two of them)
@@ -1399,6 +1743,10 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
     if with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name)).unwrap_or(false) {
         return Ok(None); // (one it renamed to the name: renamed at once first, and altered at once, `made_at_once`)
     }
+    let keyed = |t: &mut Txn| t.kept.links_to(&name).any(|(_, c)| c.references.iter().any(|(_, keys)| keys.iter().any(|k| k == alter.column())));
+    if matches!(alter, Alter::Rename { .. } | Alter::Drop { .. } | Alter::Type { .. }) && with_txn(keyed).unwrap_or(false) {
+        return Ok(None); // (a column that a FOREIGN KEY of a table it made names: at once, where the catalog knows of that key)
+    }
     writable("ALTER TABLE")?;
     let Some((base, read)) = read_kept(lake, &name).await? else { return Ok(None) };
     if base.kept_by().is_some() {
@@ -1415,10 +1763,15 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
         ensure!(if_not_exists, crate::rules::alter::has_column(&name, &column));
         return unchanged();
     }
+    if matches!(alter, Alter::Drop { .. }) {
+        crate::seq::droppable(lake, &name, &m, &column).await?;
+    }
     let made = match alter.made(lake, &name, &mut m, false).await {
         // (one of a statement's several: what at once carries along and a kept one doesn't, the views and grants that name a
         // renamed column, runs by itself; what at once refuses too is refused with nothing done)
         Err(_) if whole() => return Err(alter.made(lake, &name, &mut (*base).clone(), true).await.err().unwrap_or_else(|| NotKept.into())),
+        // (sent with others and no BEGIN, likewise: `apart`)
+        Err(_) if sent_together() && alter.made(lake, &name, &mut (*base).clone(), true).await.is_ok() => return Ok(None),
         made => made?,
     };
     let Some((_, readers)) = made else { return unchanged() };
@@ -1434,7 +1787,7 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
         Alter::Type { .. } => Some(m.to_rules()?.schema.field_with_name(&column)?.clone()),
         _ => None,
     };
-    with_txn(|t| {
+    with_own(|t| {
         // (its INSERTs without a column list put their values by the order it had, which `base` still has unless the table moved
         // since: their rows hold them by name now, so the order the ALTER makes is the one met from here, `write_changes`)
         if let Some(c) = t.tables.get_mut(&name) {
@@ -1481,7 +1834,7 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
             None => t.kept.altered.push(Altered { name: name.clone(), read, alters: vec![alter], meta, seen: None }),
         }
         Ok(())
-    })
+    })?
     .context(NO_SESSION)??;
     Ok(Some(out))
 }
@@ -1549,7 +1902,7 @@ async fn index_kept(lake: &Lake, c: crate::index::Change) -> Result<Option<Value
         Ok((name, mut index)) => {
             index.made_by = Some(made_by(&id)); // (its transaction's mark: a COMMIT sent again finds its own, `write_changes_in`)
             let out = crate::index::answer_made(&name, &index.table);
-            with_txn(|t| t.kept.indexes.push(KeptIndex { name, index })).context(NO_SESSION)?;
+            with_own(|t| t.kept.indexes.push(KeptIndex { name, index }))?.context(NO_SESSION)?;
             Ok(Some(out))
         }
         Err(name) => Ok(Some(crate::index::answer_exists(&name))),
@@ -1622,19 +1975,22 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::d
     crate::ddl::unclaimed(lake, &to).await?;
     if meta.is_some() {
         crate::ddl::renamable(lake, &name).await?; // (met again at COMMIT, `write_changes`)
-        crate::ddl::renamed_alone(lake, &name).await?;
+        if let Err(e) = crate::ddl::renamed_alone(lake, &name).await {
+            return if sent_together() { Ok(None) } else { Err(e) }; // (by itself, the links that name it follow it: `apart`)
+        }
     }
-    with_txn(|t| match (t.kept.renamed.iter().position(|r| r.to == name), meta) {
+    with_own(|t| match (t.kept.renamed.iter().position(|r| r.to == name), meta) {
         (Some(i), _) if t.kept.renamed[i].from == to => drop(t.kept.renamed.remove(i)),
         (Some(i), _) => {
             let r = &mut t.kept.renamed[i];
             r.to = to.clone();
             r.binding = binding.or(r.binding); // (a chained RENAME keeps the setting it has unless it says one)
         }
-        (None, Some(meta)) => t.kept.renamed.push(Renamed { from: name.clone(), to: to.clone(), read: Read::of(&name, &meta), made: false, meta, binding }),
+        (None, Some(meta)) => t.kept.renamed.push(Renamed { from: name.clone(), to: to.clone(), read: Read::of(&name, &meta), made: false, links: vec![], meta, binding }),
         (None, None) => {}
-    })
+    })?
     .context(NO_SESSION)?;
+    with_txn(|t| t.kept.follow(&name, &to));
     Ok(Some(j!({"table": name, "renamed": to})))
 }
 
@@ -1643,8 +1999,9 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::d
 /// are, under a hidden name (`sys::staged`, a folder of its own) that nobody else reads, kept as a rename of it to the name
 /// (`Renamed::made`): the transaction's statements read it by the name, its COMMIT names it with the rest in one commit, and
 /// its end drops it otherwise (`Staged`), with its identity's sequences. A name the transaction dropped or renamed away is
-/// free. None: at once, as before (an attached lake's table, and one that publishes: `write::stageable`).
-async fn made_as(app: &crate::app::App, c: &datafusion::sql::sqlparser::ast::CreateTable, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
+/// free. `linked`: its definition without the FOREIGN KEYs this transaction keeps itself, and those (`own_links`).
+/// None: at once, as before (an attached lake's table, and one that publishes: `write::stageable`).
+async fn made_as(app: &crate::app::App, c: &datafusion::sql::sqlparser::ast::CreateTable, linked: Option<(String, Vec<KeptLink>)>, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
     let lake = &app.lake;
     let (other, name) = crate::ddl::resolve(lake, &crate::text::object(&c.name)).await?;
     if other.is_some() || !crate::write::stageable(c) {
@@ -1661,19 +2018,201 @@ async fn made_as(app: &crate::app::App, c: &datafusion::sql::sqlparser::ast::Cre
             false => Err(crate::write::already(&name)),
         };
     }
-    let (id, n) = with_txn(|t| (t.job.clone().unwrap_or_else(|| t.id.clone()), t.staged.len())).context(NO_SESSION)?;
-    let job = format!("{}-{n}", made_by(&id)); // (the transaction's: `sys::staged_in_txn`; and each one's own name)
-    let staged = crate::sys::staged(&name, &job);
-    with_txn(|t| t.staged.push(Staged { name: staged.clone(), job: job.clone(), drop: Some((app.clone(), by.clone())) })).context(NO_SESSION)?;
-    let made = Box::pin(at_once(crate::write::create_staged(app, c, &staged, &job, files, by))).await;
+    if linked.is_some() {
+        links_sent(lake).await?;
+    }
+    if c.query.is_some() {
+        parents_there(lake, &name, c).await?;
+    }
+    let (staged, job) = stage(app, &name, by)?;
+    let made = match &linked {
+        Some((spec, _)) => Box::pin(at_once(crate::write::define(app, &staged, &crate::write::made_by_job(spec.clone(), &job)?))).await,
+        // (its query reads as the transaction's statements do: the tables it made, altered, renamed and dropped)
+        None => Box::pin(AT_ONCE.scope(c.query.is_none(), crate::write::create_staged(app, c, &staged, &job, files, by))).await,
+    };
     let mut out = made.map_err(|e| crate::replace::named(e, &staged, &name))?;
-    crate::write::seen_there(lake, Some(table_key(&staged))).await; // (a follower reads it before what follows)
-    let meta = lake.cat.meta(&table_key(&staged)).await?.with_context(|| format!("{name}: its table is gone"))?;
-    with_txn(|t| t.kept.renamed.push(Renamed { from: staged.clone(), to: name.clone(), read: Read::of(&staged, &meta), made: true, meta, binding: None })).context(NO_SESSION)?;
+    staged_as(lake, &staged, &name).await?;
+    for l in linked.into_iter().flat_map(|(_, links)| links) {
+        link_kept(lake, &name, Some(l.at), l.link).await?;
+    }
     if let Some(t) = out.get_mut("table") {
         *t = Value::from(name); // (its answer names the table the statement named)
     }
     Ok(Some(out))
+}
+
+/// A hidden name for table `name`, which this transaction makes under it (`sys::staged`), and the job that makes it: what is
+/// there when the transaction ends without naming it is dropped (`Staged`).
+fn stage(app: &crate::app::App, name: &str, by: &crate::auth::Principal) -> Result<(String, String)> {
+    let (id, n) = with_txn(|t| (t.job.clone().unwrap_or_else(|| t.id.clone()), t.staged.len())).context(NO_SESSION)?;
+    let job = format!("{}-{n}", made_by(&id)); // (the transaction's: `sys::staged_in_txn`; and each one's own name)
+    let staged = crate::sys::staged(name, &job);
+    with_own(|t| t.staged.push(Staged { name: staged.clone(), job: job.clone(), drop: Some((app.clone(), by.clone())) }))?.context(NO_SESSION)?;
+    Ok((staged, job))
+}
+
+/// The table made under `staged` is this transaction's table `name` from now on (`Renamed::made`), in the place of the plain one
+/// it kept under the name (`Made`), if it did (`link_added`): the rows it kept for it stay, by the name.
+async fn staged_as(lake: &Lake, staged: &str, name: &str) -> Result<()> {
+    crate::write::seen_there(lake, Some(table_key(staged))).await; // (a follower reads it before what follows)
+    let meta = lake.cat.meta(&table_key(staged)).await?.with_context(|| format!("{name}: its table is gone"))?;
+    with_own(|t| {
+        t.kept.made.retain(|m| m.name != name);
+        t.kept.renamed.push(Renamed { from: staged.to_string(), to: name.to_string(), read: Read::of(staged, &meta), made: true, links: vec![], meta: meta.clone(), binding: None });
+        let named = t.kept.renamed.last().and_then(|r| t.kept.named(r, &meta));
+        if let (Some(r), Some(m)) = (t.kept.renamed.last_mut(), named) {
+            r.meta = Arc::new(m);
+        }
+    })?
+    .context(NO_SESSION)
+}
+
+/// A CREATE TABLE's definition (`spec`, table `name`'s) without its FOREIGN KEYs, and those, when one names a table as only this
+/// transaction has it (`own_in`: made, altered, renamed or dropped here): the leader can't find that one, so the transaction
+/// checks and keeps them all (`link_kept`). None: the leader finds each parent as it makes the table (`constraints::link_to`).
+async fn own_links(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String, Vec<KeptLink>)>> {
+    let mut spec: Value = serde_json::from_str(spec)?;
+    let all: Vec<Constraint> = serde_json::from_value(spec["constraints"].clone())?;
+    let mut own = false;
+    for (written, _) in all.iter().filter(|c| c.on.is_some()).filter_map(|c| c.references.as_ref()) {
+        let (other, parent) = crate::ddl::resolve(lake, written).await?;
+        own |= other.is_none() && parent != name && own_in(lake, &parent).is_some();
+    }
+    if !own {
+        return Ok(None);
+    }
+    let (links, rest): (Vec<_>, Vec<_>) = all.into_iter().enumerate().partition(|(_, c)| c.on.is_some());
+    spec["constraints"] = serde_json::to_value(rest.into_iter().map(|(_, c)| c).collect::<Vec<_>>())?;
+    Ok(Some((spec.to_string(), links.into_iter().map(|(at, link)| KeptLink { at, link }).collect())))
+}
+
+/// A CREATE TABLE … AS (`c`, table `name`'s) is written whole by the leader, its FOREIGN KEYs and its rows, so none may name a
+/// table by a name only this transaction has for it, one it made or renamed (0A000): the entry would hold that name, which is no
+/// table of the lake's, or another's, and the key would go to that one at COMMIT. Nor one it dropped (42P01).
+async fn parents_there(lake: &Lake, name: &str, c: &datafusion::sql::sqlparser::ast::CreateTable) -> Result<()> {
+    let Ok(all) = crate::rules::create::carried(c).and_then(|(_, links)| crate::rules::create::constraints_of(c, name, &links)) else { return Ok(()) }; // (refused when the table is defined)
+    for link in all.iter().filter(|k| k.on.is_some()) {
+        let Some((written, _)) = &link.references else { continue };
+        let (other, parent) = crate::ddl::resolve(lake, written).await?;
+        if other.is_some() || parent == name {
+            continue;
+        }
+        if with_txn(|t| t.kept.made.iter().any(|m| m.name == parent) || t.kept.renamed.iter().any(|r| r.to == parent)).unwrap_or(false) {
+            return Err(crate::codes::coded("0A000", format!("CREATE TABLE {name} AS: its FOREIGN KEY {} names {parent}, which this transaction made or renamed: leave the key out, and add it next with ALTER TABLE {name} ADD CONSTRAINT", link.name)));
+        }
+        if matches!(own_in(lake, &parent), Some(None)) {
+            return Err(crate::codes::coded("42P01", format!("relation \"{written}\" does not exist")));
+        }
+    }
+    Ok(())
+}
+
+/// Asked before a transaction keeps a FOREIGN KEY (`Renamed::links`): a leader from before `format::OWN_TXNS` drops what it can't
+/// read of a commit and answers COMMIT (12-14 audit H1), so the key would be gone unsaid; one since refuses it (`Commit::sent`).
+async fn links_sent(lake: &Lake) -> Result<()> {
+    crate::write::raised(lake, crate::format::OWN_TXNS, "a FOREIGN KEY to a table made in the same transaction", "run the first such transaction through the leader").await
+}
+
+/// Keeps `link` (its columns by SQL's names), a FOREIGN KEY on table `name`, which this transaction made under a hidden name,
+/// until COMMIT (`KeptLink`), at `at` among its constraints (None: last): checked now as the leader checks one, its parent as the
+/// transaction has it (`constraints::link_to`). The link as the transaction's statements name it. It is kept here and not in the
+/// hidden entry, so ROLLBACK TO forgets it with the rest of `Kept`.
+async fn link_kept(lake: &Lake, name: &str, at: Option<usize>, mut link: Constraint) -> Result<Constraint> {
+    use crate::codes::coded;
+    let mut m = (*made_in(lake, name).context(NO_SESSION)?).clone();
+    ensure!(!crate::constraints::taken(&m, &link.name), coded("42710", format!("constraint \"{}\" for relation \"{name}\" already exists", link.name)));
+    let columns = link.columns.iter().map(|c| m.stored(c).map(str::to_string).ok_or_else(|| coded("42703", format!("column \"{c}\" of relation \"{name}\" does not exist")))).collect::<Result<Vec<_>>>()?;
+    crate::constraints::link_to(lake, name, &m, &mut link).await?;
+    let at = at.unwrap_or(usize::MAX).min(m.constraints.len());
+    let mut kept = Constraint { columns, ..link.clone() };
+    m.constraints.insert(at, kept.clone());
+    with_own(|t| {
+        if let Some((parent, _)) = kept.references.as_mut() {
+            if let Some(r) = t.kept.renamed.iter().find(|r| r.to == *parent) {
+                *parent = r.from.clone(); // (the lake's name for it: it stays while the transaction renames it)
+            }
+        }
+        if let Some(r) = t.kept.renamed.iter_mut().find(|r| r.made && r.to == name) {
+            r.links.push(KeptLink { at, link: kept });
+            r.meta = Arc::new(m);
+        }
+    })?
+    .context(NO_SESSION)?;
+    Ok(link)
+}
+
+/// An ALTER TABLE … ADD of a FOREIGN KEY kept until COMMIT (`kept_ddl`, `link_kept`): on a table this transaction made, a plain
+/// one made under a hidden name first, its kept rows left as they are (`staged_as`). Those rows are checked as at once
+/// (`constraints::apply`): one whose key no parent row holds is 23503 with ON VIOLATION FAIL, else told in a notice. None: one
+/// that runs at once, as before: on a table that was there, or one it made and altered since, and while a leader may run that
+/// would drop the key (`links_sent`).
+async fn link_added(app: &crate::app::App, table: &str, link: &Constraint, by: &crate::auth::Principal) -> Result<Option<Value>> {
+    use crate::constraints::OnViolation;
+    let lake = &app.lake;
+    let (other, name) = crate::ddl::resolve(lake, table).await?;
+    if other.is_some() {
+        return Ok(None);
+    }
+    let (plain, made) = with_txn(|t| {
+        let altered = t.kept.altered.iter().any(|a| a.name == name);
+        (t.kept.made.iter().find(|m| m.name == name && !altered).map(|m| m.spec.clone()), t.kept.renamed.iter().any(|r| r.made && r.to == name))
+    })
+    .context(NO_SESSION)?;
+    if !(made || plain.is_some()) || links_sent(lake).await.is_err() {
+        return Ok(None);
+    }
+    writable("ALTER TABLE")?;
+    crate::constraints::links_format(lake).await?;
+    if let Some(spec) = plain {
+        let (staged, job) = stage(app, &name, by)?;
+        let spec = crate::write::made_by_job(spec, &job)?;
+        Box::pin(at_once(crate::write::define(app, &staged, &spec))).await.map_err(|e| crate::replace::named(e, &staged, &name))?;
+        staged_as(lake, &staged, &name).await?;
+    }
+    let link = link_kept(lake, &name, None, link.clone()).await?;
+    let mut out = j!({"table": name, "constraint": link.name});
+    // (its rows as the transaction's statements read them: those it kept, and those a CREATE TABLE … AS wrote with the table)
+    let breaking = crate::constraints::violations(lake, &name, &link, snapshot().context(NO_SESSION)?).await?.unwrap_or(0);
+    match link.on {
+        _ if breaking == 0 => {}
+        Some(OnViolation::Fail) => {
+            let parent = link.references.as_ref().map(|(p, _)| p.as_str()).unwrap_or_default();
+            return Err(crate::constraints::broken_already(&name, &link.name, parent, breaking));
+        }
+        _ if by.scope.whole() || by.scope.reads_all(&name) => out["notice"] = j!(crate::write::already_breaking(&link.name, &name, breaking)),
+        _ => {} // (told to one who reads all of the table, as `write::breaking` tells it)
+    }
+    // (checked now, those it kept have met the key: named at once later, `made_at_once`, the table asks them at COMMIT)
+    with_own(|t| if let Some(c) = t.tables.get_mut(&name) { c.made_for.meets(&link.id); })?.context(NO_SESSION)?;
+    Ok(Some(out))
+}
+
+/// An ALTER TABLE … DROP CONSTRAINT of a FOREIGN KEY this transaction keeps (`link_kept`): forgotten. None: another's, at once.
+async fn link_dropped(lake: &Lake, table: &str, constraint: &str) -> Result<Option<Value>> {
+    let (other, name) = crate::ddl::resolve(lake, table).await?;
+    if other.is_some() {
+        return Ok(None);
+    }
+    writable("ALTER TABLE")?;
+    let dropped = with_own(|t| {
+        let r = t.kept.renamed.iter_mut().find(|r| r.to == name)?;
+        let i = r.links.iter().position(|l| l.link.name == constraint)?;
+        let gone = r.links.remove(i);
+        r.links.iter_mut().filter(|l| l.at > gone.at).for_each(|l| l.at -= 1);
+        let mut m = (*r.meta).clone();
+        m.constraints.retain(|c| c.id != gone.link.id);
+        r.meta = Arc::new(m);
+        Some(())
+    })?
+    .flatten();
+    Ok(dropped.map(|()| j!({"table": name, "constraint": constraint, "dropped": true})))
+}
+
+/// The FOREIGN KEYs to table `parent` on the other tables this session's transaction made or renamed, each its table and its
+/// name: they stand in the way of a DROP of `parent` in it, and its CASCADE drops them (`routines::cascade_steps`), but the
+/// catalog's records of what reads a table (`ddl::refusing_readers`) haven't them before COMMIT. One to its own table goes with it.
+pub fn links_to(parent: &str) -> Vec<(String, String)> {
+    with_txn(|t| t.kept.links_to(parent).filter(|(r, _)| r.to != parent).map(|(r, c)| (r.to.clone(), c.name.clone())).collect()).unwrap_or_default()
 }
 
 /// What marks a table a transaction made, in its entry (`made_by`) and its definition: its job, or its id.
@@ -1706,12 +2245,13 @@ fn end_if(at: &crate::temp::Sessions, session: &str, which: impl FnOnce(&Txn) ->
         let mut book = at.book.lock().unwrap();
         book.txns.get(session).is_some_and(which).then(|| book.txns.remove(session)).flatten()
     };
-    if let Some(t) = gone {
+    if let Some(mut t) = gone {
         release_txn(&t);
+        drop(After::of(at, session, &mut t));
     }
 }
 
-/// The book's transaction of session `s`, removed (`commit`).
+/// The book's transaction of session `s`, removed (`end`, `commit`).
 fn take(at: &crate::temp::Sessions, s: &str) -> Option<Txn> { at.book.lock().unwrap().txns.remove(s) }
 
 /// A statement failed in this session's transaction: it is failed now (25P02 for the ones that follow, and for one still
@@ -1749,8 +2289,8 @@ fn writable(word: &str) -> Result<()> {
 /// protocol's: `command` refuses the transaction words in it.
 fn protocol_owned(s: &str) -> bool { crate::temp::here().is_some_and(|n| n.at.book.lock().unwrap().txns.get(s).is_some_and(|t| t.protocol)) }
 
-/// `BEGIN`, `COMMIT` or `ROLLBACK` (`control`), or a savepoint word, for the current session. Its answer: the command's
-/// tag (a failed transaction's COMMIT is a ROLLBACK, as in Postgres), and a warning, if any. A transaction Flight SQL began
+/// `BEGIN`, `COMMIT` or `ROLLBACK` (`control`), an end AND CHAIN (`chained`), or a savepoint word, for the current session.
+/// Its answer: the command's tag (a failed transaction's COMMIT is a ROLLBACK, as in Postgres), and a warning, if any. A transaction Flight SQL began
 /// is ended by the protocol (`protocol`), so its words are refused here, whether they come from a script, a block or a
 /// procedure (each runs its statements through `routines::one`, which calls this).
 pub async fn command(app: &crate::app::App, word: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
@@ -1758,14 +2298,30 @@ pub async fn command(app: &crate::app::App, word: &str, sql: &str) -> Result<(&'
     if protocol_owned(&s) {
         return Err(crate::codes::coded("0A000", PROTOCOL_OWN));
     }
-    word_in(app, &s, word, sql).await
+    match word.strip_suffix(" AND CHAIN") {
+        Some(end) => chained(app, &s, word, end).await,
+        None => word_in(app, &s, word, sql).await,
+    }
 }
 
-/// How the transaction word `word` (`control`'s) changes its session's transaction: BEGIN and ROLLBACK TO start one, every
-/// other end (COMMIT, ROLLBACK) ends one, and a savepoint word (SAVEPOINT, RELEASE) leaves it as it is.
+/// `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` (`word`): session `s`'s transaction ended as `end` ends it, whose tag it
+/// answers, and the next begun at once at the same level and access mode, as Postgres does it. A COMMIT that is refused
+/// begins none. Outside a transaction it is refused (25P01).
+async fn chained(app: &crate::app::App, s: &str, word: &str, end: &str) -> Result<(&'static str, Option<String>)> {
+    let at = crate::temp::here().context(NO_SESSION)?.at;
+    let modes = at.book.lock().unwrap().txns.get(s).filter(|t| t.implicit.is_none()).map(|t| (t.level, t.read_only));
+    let Some((level, read_only)) = modes else { return Err(crate::rules::txn::outside(word)) };
+    leader_needed(app)?; // (asked before the end: what can't begin the next leaves this one as it is)
+    let ended = word_in(app, s, end, "").await?;
+    start(app, s, level, read_only, None, false, None);
+    Ok(ended)
+}
+
+/// How the transaction word `word` (`control`'s) changes its session's transaction: BEGIN, ROLLBACK TO and an end AND CHAIN
+/// leave one open, every other end (COMMIT, ROLLBACK) none, and a savepoint word (SAVEPOINT, RELEASE) leaves it as it is.
 pub fn word_change(word: &str) -> Option<crate::answer::Txn> {
     match word {
-        "BEGIN" | "ROLLBACK TO" => Some(crate::answer::Txn::Started),
+        "BEGIN" | "ROLLBACK TO" | "COMMIT AND CHAIN" | "ROLLBACK AND CHAIN" => Some(crate::answer::Txn::Started),
         "SAVEPOINT" | "RELEASE" => None,
         _ => Some(crate::answer::Txn::Ended),
     }
@@ -1785,8 +2341,9 @@ pub async fn protocol(app: &crate::app::App, word: &str) -> Result<(&'static str
 async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let at = crate::temp::here().context(NO_SESSION)?.at; // (the request's node's sessions: its transactions)
     // (an idle end: a COMMIT must not say its writes landed; a transaction word ends the refusal)
+    let implicit = block().is_some_and(|b| b.open.load(Ordering::SeqCst)); // (a transaction the statements sent with it began, which is none to it)
     if let Some(idle) = ended(s) {
-        if word == "COMMIT" {
+        if word == "COMMIT" || implicit && word != "ROLLBACK" {
             end(&at, s);
             return Err(idle.commit());
         }
@@ -1803,20 +2360,26 @@ async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str) -> Resul
         "SAVEPOINT" => savepoint(s, sql),
         "RELEASE" => release_savepoint(s, sql),
         "ROLLBACK TO" => rollback_to(s, sql),
-        "ROLLBACK" => match at.book.lock().unwrap().txns.remove(s) {
-            Some(t) => {
-                release_txn(&t);
-                Ok(("ROLLBACK", None))
-            }
-            None => Ok(("ROLLBACK", Some(crate::rules::txn::NONE_OPEN.into()))),
-        },
-        _ => commit(app, s).await.map(|(tag, warning, _)| (tag, warning)),
+        "ROLLBACK" if held(&at, s) && !implicit => {
+            end(&at, s);
+            Ok(("ROLLBACK", None))
+        }
+        "ROLLBACK" => {
+            end(&at, s); // (what the statements sent before it wrote is undone, as Postgres undoes it)
+            crate::statement::durably(app).await?; // (what came before it is written, and may have asked it in the block that ends here)
+            settled(false);
+            Ok(("ROLLBACK", Some(crate::rules::txn::NONE_OPEN.into())))
+        }
+        _ => {
+            land(app).await?; // (what the statements sent before it wrote: then none is open, and it warns so, as Postgres does)
+            commit(app, s).await.map(|(tag, warning, _)| (tag, warning))
+        }
     }
 }
 
-/// Runs `f` on the session's open transaction (25P01 outside one), answering `tag`.
+/// Runs `f` on the transaction the session's client began (25P01 outside one), answering `tag`.
 fn on_open(s: &str, what: &str, tag: &'static str, f: impl FnOnce(&mut Txn) -> Result<()>) -> Result<(&'static str, Option<String>)> {
-    at(s, f).unwrap_or_else(|| Err(crate::rules::txn::outside(what))).map(|()| (tag, None))
+    at_begun(s, f).unwrap_or_else(|| Err(crate::rules::txn::outside(what))).map(|()| (tag, None))
 }
 
 /// `SAVEPOINT name` (ADR-067 §9): a mark in the transaction's kept writes, which `ROLLBACK TO` returns to.
@@ -1824,7 +2387,7 @@ fn savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "SAVEPOINT", "SAVEPOINT", |t| {
         refused(t, || None)?;
-        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t) });
+        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone() });
         Ok(())
     })
 }
@@ -1844,19 +2407,27 @@ fn release_savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>
 }
 
 /// `ROLLBACK [WORK] TO [SAVEPOINT] name`: the kept writes and reads go back to the savepoint, which stays, and a failed
-/// state is cleared, so the transaction goes on. Row locks taken since stay held until it ends (ADR-067 §9).
+/// state is cleared, so the transaction goes on. The session's settings are as they were then too. Row locks taken since
+/// stay held until it ends (ADR-067 §9).
 fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
-    on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
+    let mut then = None;
+    let out = on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
         let i = mark_of(t, &name)?;
-        let Mark { tables, reads, kept, keys, .. } = t.marks[i].clone();
+        let Mark { tables, reads, kept, keys, sets, .. } = t.marks[i].clone();
         let keys: BTreeMap<String, Vec<String>> = key_columns_of(t).into_iter().chain(keys).collect(); // (the savepoint's, where both have one)
         t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
         (t.tables, t.reads, t.kept) = (tables, reads, kept);
         t.marks.truncate(i + 1);
         t.failed = None;
+        // (its settings where it SET any since: the savepoint's, or those before the transaction where no SET came before it)
+        then = std::mem::replace(&mut t.owed.sets, sets.clone()).map(|o| (o.now, sets.map_or(o.began, |at| at.now)));
         Ok(())
-    })
+    })?;
+    if let (Some(n), Some((now, then))) = (crate::temp::here(), then) {
+        n.at.set(s, |x| back(&mut x.settings, &now, &then)); // (past the book's lock: `After`)
+    }
+    Ok(out)
 }
 
 /// The newest savepoint of that name (3B001 when there is none). As in Postgres, that error fails the transaction.
@@ -1910,12 +2481,16 @@ impl Idle {
     /// Session `s`'s limit, in `at`: read with the book unlocked, as its settings are peeked under the sessions' lock, which the
     /// book's is taken inside of (`temp::Sessions::stale`), never the other way round.
     fn of(at: &crate::temp::Sessions, s: &str) -> Idle {
-        let node = Idle { after: idle_limit(), by: EndedBy::Setting("PONDRA_TXN_IDLE_SECS") };
+        let node = Idle::node();
         match crate::set::shown_by(at, s, IDLE_SETTING).as_deref().and_then(crate::settings::limit) {
             Some(after) if after < node.after => Idle { after, by: EndedBy::Setting(IDLE_SETTING) },
             _ => node,
         }
     }
+
+    /// The node's own limit: all that bounds a transaction its client didn't begin (`together`), as Postgres counts a session
+    /// idle in a transaction from a ReadyForQuery, which ends that one.
+    fn node() -> Idle { Idle { after: idle_limit(), by: EndedBy::Setting("PONDRA_TXN_IDLE_SECS") } }
 
     /// This limit, as its node's stop names it: the stop ended the transaction, not its idle time (`stop`).
     #[cfg(feature = "doors")]
@@ -1956,10 +2531,27 @@ fn leader_needed(app: &crate::app::App) -> Result<()> {
 fn begin(app: &crate::app::App, s: &str, sql: &str, protocol: bool) -> Result<(&'static str, Option<String>)> {
     leader_needed(app)?;
     let (level, read_only) = plan(&begin_modes(sql)?)?;
-    let level = level.map_or_else(default_level, Ok)?;
-    let read_only = read_only.unwrap_or_else(default_read_only);
-    if !start(app, s, level, read_only, None, protocol) {
-        return Ok(("BEGIN", Some(crate::rules::txn::ALREADY.into())));
+    // (what the statements sent before it wrote is the client's transaction's from here, at the level it was written at)
+    let joined = at(s, |t| {
+        if t.implicit.is_none() {
+            return Ok(false);
+        }
+        if level.is_some_and(|l| l != t.level) {
+            return Err(crate::codes::coded("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query"));
+        }
+        (t.read_only, t.implicit) = (read_only.unwrap_or(t.read_only), None);
+        Ok(true)
+    });
+    if !joined.unwrap_or(Ok(false))? {
+        let level = level.map_or_else(default_level, Ok)?;
+        if !start(app, s, level, read_only.unwrap_or_else(default_read_only), None, protocol, None) {
+            return Ok(("BEGIN", Some(crate::rules::txn::ALREADY.into())));
+        }
+    }
+    // (what the statements sent before it in the same Query or script SET is the transaction's from here, as Postgres's BEGIN
+    // makes its implicit block the client's: a ROLLBACK undoes it, and a SET LOCAL holds until the COMMIT)
+    if let Some(b) = block() {
+        at(s, |t| t.owed = b.take());
     }
     Ok(("BEGIN", None))
 }
@@ -1967,19 +2559,28 @@ fn begin(app: &crate::app::App, s: &str, sql: &str, protocol: bool) -> Result<(&
 /// Opens a transaction for session `s` (false: it has one). Its snapshot is taken at its first statement (as Postgres
 /// takes it: `gate`), so this is a placeholder until then. Starts the upkeep loop if none runs. Its id is new each time; a
 /// `job` names its commit instead (`alone`). `protocol`: Flight SQL began it (`protocol`). The transaction is in the app's
-/// node's sessions (none: it doesn't start, as there is no book to keep it in).
-fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Option<String>, protocol: bool) -> bool {
+/// node's sessions (none: it doesn't start, as there is no book to keep it in). `implicit`: the block whose statements it is
+/// (`together`); it doesn't start either once they are over.
+fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Option<String>, protocol: bool, implicit: Option<&Arc<Block>>) -> bool {
     let Some(at) = crate::temp::sessions(&app.lake) else { return false };
-    let idle = Idle::of(&at, s);
+    let idle = if implicit.is_some() { Idle::node() } else { Idle::of(&at, s) };
     let mut book = at.book.lock().unwrap();
     if book.txns.contains_key(s) {
         return false;
     }
+    // (said `open` before `begins` is read, as `Opened::end` ends `begins` before it reads `open`: one of the two sees the other)
+    let implicit = implicit.map(|b| {
+        b.open.store(true, Ordering::SeqCst);
+        Implicit { block: b.clone(), held: 0 }
+    });
+    if implicit.as_ref().is_some_and(|i| !i.block.begins.load(Ordering::SeqCst)) {
+        return false;
+    }
     let id = uuid::Uuid::new_v4().simple().to_string(); // (fresh each time: a leader refuses locks to an id that ended)
     let txn = Txn {
-        id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: false, leader: leader_of(app), protocol,
+        id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: implicit.is_some(), leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), idle, busy: 0, next: -1, by: None,
+        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0,
     };
     book.txns.insert(s.to_string(), txn);
     if idle.after < idle_limit() {
@@ -1999,14 +2600,14 @@ pub fn modes(modes: &[TransactionMode], for_session: bool) -> Result<Option<Stri
     let s = crate::temp::current().context(NO_SESSION)?;
     if for_session {
         if let Some(l) = level {
-            set_default(&s, "default_transaction_isolation", l.name())?;
+            crate::set::config("default_transaction_isolation", Some(l.name().into()), false)?;
         }
         if let Some(r) = read_only {
-            set_default(&s, "default_transaction_read_only", on_off(r))?;
+            crate::set::config("default_transaction_read_only", Some(on_off(r).into()), false)?;
         }
         return Ok(None);
     }
-    match at(&s, |t| {
+    match at_begun(&s, |t| {
         if t.ran {
             return Err(crate::codes::coded("25001", "SET TRANSACTION must be called before any query"));
         }
@@ -2023,9 +2624,186 @@ pub fn modes(modes: &[TransactionMode], for_session: bool) -> Result<Option<Stri
     }
 }
 
-fn set_default(s: &str, name: &str, value: &str) -> Result<()> {
-    crate::temp::with(s, false, |x| Ok(x.settings.insert(name.to_string(), value.to_string())))?;
+/// What request `n` owes at the end of what it is in, for `f` to add to: its session's open transaction's, or its own implicit
+/// block's. None: it is in neither. (A write run as a transaction of its own, `as_one`, is one statement of the block it stands
+/// in, and a transaction the block's statements began ends with it, so what is SET in either is the block's.)
+fn owing<R>(n: &crate::temp::Named, f: impl FnOnce(&mut Owed) -> R) -> Option<R> {
+    let mut book = n.at.book.lock().unwrap();
+    match book.txns.get_mut(&n.name).filter(|t| t.state == State::Open && !((t.alone || t.implicit.is_some()) && n.block.is_some())) {
+        Some(t) => Some(f(&mut t.owed)),
+        None => n.block.as_ref().map(|b| b.owe(f)),
+    }
+}
+
+/// What `f` finds in the current session's settings as a ROLLBACK and as a COMMIT of its open transaction would leave them
+/// (`Sets`). None: neither would change any.
+pub fn leaves<T>(f: impl Fn(&Settings) -> T) -> Option<(T, T)> {
+    owing(&crate::temp::here()?, |o| o.sets.as_ref().map(|s| (f(&s.began), f(&s.kept)))).flatten()
+}
+
+/// The savepoints of the current session's open transaction, oldest first: each one's name, and what `f` finds in the settings a
+/// ROLLBACK TO it goes back to and in those a COMMIT after that leaves. None for one no SET of the transaction came before: it
+/// goes back to what a ROLLBACK does (`leaves`).
+pub fn points<T>(f: impl Fn(&Settings) -> T) -> Vec<(String, Option<(T, T)>)> {
+    with_txn(|t| t.marks.iter().map(|m| (m.name.clone(), m.sets.as_ref().map(|s| (f(&s.now), f(&s.kept))))).collect()).unwrap_or_default()
+}
+
+/// Keeps a change `f` of the settings of request `n`'s session with its open transaction, or the request's implicit block
+/// (`Sets`), if it is in one (false: in neither): `local`, one its end undoes whatever it is (SET LOCAL's); else one its COMMIT
+/// keeps.
+pub fn sets(n: &crate::temp::Named, local: bool, f: &dyn Fn(&mut Settings)) -> bool {
+    let Some(first) = owing(n, |o| o.sets.is_none()) else { return false };
+    let now = first.then(|| n.at.peek(&n.name, |x| Some(x.settings.clone())).unwrap_or_default()); // (read before the book is locked again: `After`)
+    owing(n, |o| {
+        let sets = o.sets.get_or_insert_with(|| {
+            let now = now.unwrap_or_default();
+            Sets { began: now.clone(), kept: now.clone(), now }
+        });
+        if !local {
+            f(&mut sets.kept);
+        }
+        f(&mut sets.now);
+    })
+    .is_some()
+}
+
+/// The end of the open transaction, or of the implicit block, does what a temporary table it made or wrote says ON COMMIT
+/// (`temp::ends`). False: the session is in neither.
+pub fn tidies() -> bool { crate::temp::here().is_some_and(|n| owing(&n, |o| o.tidies = true).is_some()) }
+
+/// Is request `n` in no transaction, and in no block of several statements? Its SET LOCAL is then over with itself, which
+/// Postgres warns of (25P01).
+pub fn lone(n: &crate::temp::Named) -> bool { !n.block.as_ref().is_some_and(|b| b.several.load(Ordering::Relaxed)) && !held(&n.at, &n.name) }
+
+/// The implicit block the current request's statements are in, if they are in one.
+fn block() -> Option<Arc<Block>> { crate::temp::here()?.block }
+
+/// Ends what the current request's implicit block holds so far, `done` or undone, and the block goes on: a COMMIT or a ROLLBACK
+/// where no transaction is open, which warns of it, or settings changed that no error undoes (`set::at_start`).
+pub fn settled(done: bool) {
+    if let Some(crate::temp::Named { name, at, block: Some(b) }) = crate::temp::here() {
+        b.end(&at, &name, done);
+    }
+}
+
+/// Session `s`'s settings changed (`Sessions::set`): counted where its door, if it has one, looks (`Opened::changes`).
+pub fn changed(at: &crate::temp::Sessions, s: &str) {
+    if let Some(changes) = at.book.lock().unwrap().watched.get(s) {
+        changes.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The current request's implicit block owes nothing more: what it kept went with all its session held (DISCARD ALL).
+pub fn forgotten() {
+    if let Some(b) = block() {
+        drop(b.take());
+    }
+}
+
+/// Is the statement one of several sent to the Postgres door as one, whose writes land together: a transaction of theirs is open,
+/// or its write begins one (`together`)? Not in a transaction of its client's, nor in one that runs by itself (`apart`). Asked of
+/// every write: two loads for one sent alone.
+pub fn sent_together() -> bool {
+    let asks = |b: &Block| (b.open.load(Ordering::SeqCst), b.begins.load(Ordering::SeqCst));
+    let block = crate::temp::SESSION.try_with(|s| s.as_ref()?.block.as_deref().map(asks)).ok().flatten();
+    block.is_some_and(|(its, begins)| (its || begins && !open()) && !once())
+}
+
+/// Puts the write that comes next in the transaction of the statements sent with it (`sent_together`), begun here if it is the
+/// first, at the session's level and access mode, as Postgres begins an implicit one. Its rows are kept there as any
+/// transaction's are, and land with the rest (`land`); but once they hold a quarter of the node's memory for queries, as many
+/// rows as a COPY may (`copy_room`), what is held lands first, and this one begins another: a pipeline of a million INSERTs
+/// ran without holding them all, and still does.
+pub async fn together(app: &crate::app::App) -> Result<()> {
+    let n = crate::temp::here().context(NO_SESSION)?;
+    let b = n.block.as_ref().context(NO_SESSION)?;
+    if b.open.load(Ordering::SeqCst) {
+        if let Some(idle) = ended(&n.name) {
+            return Err(idle.ended()); // (its node's stop ended it since: never written by itself after)
+        }
+        if !with_txn(|t| t.implicit.as_ref().is_some_and(|i| i.held > crate::store::memory_limit() / 4)).unwrap_or(false) {
+            return Ok(());
+        }
+        land(app).await?;
+        b.stays.store(b.nth.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+        crate::landing::goes_on().await; // (that was the ones before it: a stop that waited for it stops this one here)
+        if !b.begins.load(Ordering::SeqCst) {
+            return Ok(()); // (the last of them: by itself)
+        }
+    }
+    if !start(app, &n.name, default_level().unwrap_or(Level::Committed), default_read_only(), None, false, Some(b)) {
+        return Err(crate::codes::coded("57014", "canceling statement due to user request")); // (the statements ended while this one ran: nobody waits for it)
+    }
     Ok(())
+}
+
+/// Lands what the statements sent as one have written so far, in one commit, as their COMMIT: at their end, at a COMMIT among
+/// them, and before one of them that commits by itself (`apart`). Whether there was anything. An error is the commit's, and
+/// nothing of it is written: refused, or ended while it sat idle.
+pub async fn land(app: &crate::app::App) -> Result<bool> {
+    let taken = crate::temp::here().and_then(|n| n.block.as_ref()?.taken(&n.at, &n.name));
+    let Some(mut t) = taken else { return Ok(false) };
+    if t.state != State::Open {
+        return Err(t.idle.commit());
+    }
+    if let Some(why) = t.failed.take() {
+        release_txn(&t);
+        return Err(aborted(&why));
+    }
+    let wrote = !only_read(&t);
+    send(app, t).await?;
+    if wrote {
+        crate::statement::durably(app).await?; // (as each would have asked it, sent alone)
+    }
+    crate::cursors::sweep(); // (as after a COMMIT)
+    Ok(wrote)
+}
+
+/// The statement about to run can't be held in the transaction of those sent with it: what they wrote so far lands, and it runs
+/// as it does sent alone, each of its commits its own; what is sent after it begins another. So nothing that runs alone is refused
+/// for what it was sent with, and an error after it says what stays written (`Opened::written`). Nothing where it is in none.
+/// (Boxed where it is made: the statements that ask it hold none of a commit's.)
+pub fn apart(app: &crate::app::App) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        if !sent_together() {
+            return Ok(());
+        }
+        let landed = land(app).await?;
+        if let Some(b) = block() {
+            b.begins.store(false, Ordering::SeqCst); // (till the next one: `Opened::begins`)
+            b.apart.store(true, Ordering::Relaxed);
+            if landed || b.stays.load(Ordering::Relaxed) > 0 {
+                b.stays.store(b.nth.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+            }
+        }
+        crate::landing::goes_on().await; // (as in `together`)
+        Ok(())
+    })
+}
+
+/// Runs `work`, several statements or a routine's body, as one implicit block of its session (`Block`): its own, ended as
+/// `work` ends, or part of the one the request is in already (its Postgres connection's, a script's around it), whose end is
+/// that one's. Outside a session `work` just runs, since nothing it sets is kept.
+pub fn in_block<'a, T: 'a>(app: &'a crate::app::App, work: impl Future<Output = Result<T>> + 'a) -> impl Future<Output = Result<T>> + 'a {
+    let work = Box::pin(work); // (one future held once, not at each layer that takes it)
+    async move {
+        let Some(n) = crate::temp::here() else { return work.await };
+        if let Some(b) = &n.block {
+            let was = b.several.swap(true, Ordering::Relaxed);
+            let out = work.await;
+            b.several.store(was, Ordering::Relaxed);
+            return out;
+        }
+        let mine = Opened::new(&n.at, &n.name);
+        mine.several(true);
+        let out = match crate::temp::SESSION.scope(Some(mine.named()), work).await {
+            // (as its own SET LOCAL ack = 'durable' asks, which goes with it: `commit`)
+            Ok(out) if mine.block.owes.load(Ordering::Acquire) => crate::statement::durably(app).await.map(|()| out),
+            out => out,
+        };
+        mine.end(out.is_ok());
+        out
+    }
 }
 
 fn on_off(b: bool) -> &'static str {
@@ -2068,16 +2846,20 @@ fn default_read_only() -> bool {
 /// A statement in progress in a session's transaction (`next`): while it lives, the transaction isn't idle, and when it
 /// ends the idle time starts again. It names the transaction it began in, so a statement that outlived its transaction
 /// doesn't count against the next one.
-pub struct Busy(Option<(Arc<crate::temp::Sessions>, String, String)>);
+pub struct Busy {
+    of: Option<(Arc<crate::temp::Sessions>, String, String)>,
+    begun: bool, // (its client began that transaction: `id`)
+}
 
 impl Busy {
-    /// The transaction this statement began in, if one was open (`began`).
-    pub fn id(&self) -> Option<String> { self.0.as_ref().map(|(_, _, id)| id.clone()) }
+    /// The transaction this statement began in, if its client had one open (`began`). None in one the statements sent with it
+    /// began (`together`): that may land before this one runs (`apart`), which then runs by itself.
+    pub fn id(&self) -> Option<String> { self.of.as_ref().filter(|_| self.begun).map(|(_, _, id)| id.clone()) }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        let Some((at, s, id)) = self.0.take() else { return };
+        let Some((at, s, id)) = self.of.take() else { return };
         let idle = Idle::of(&at, &s); // (as the statement left it: a SET of the session's idle limit holds from now)
         let mut book = at.book.lock().unwrap();
         let Some(t) = book.txns.get_mut(&s).filter(|t| t.id == id) else { return };
@@ -2087,7 +2869,7 @@ impl Drop for Busy {
 }
 
 /// A session answering its client (`talking`): a door's message in progress, its answer's rows being written included
-/// (the Postgres door's `on_query`, `on_execute`, a COPY FROM STDIN until it ends; an HTTP reply until its last byte is
+/// (the Postgres door's `go_on`, `on_execute`, a COPY FROM STDIN until it ends; an HTTP reply until its last byte is
 /// written, `server::sql`; a Flight answer until its stream ends, `flight::answered`). Its transaction isn't idle while one
 /// lasts, as Postgres counts only the time a session waits for its client; when the last one ends, the idle time starts
 /// again (a portal suspended between Executes is idle, as Postgres has it). Parse, Bind, Describe and Sync take no mark:
@@ -2138,6 +2920,7 @@ impl Drop for Talking {
 /// `Talking`). Nothing unless that transaction is open; the upkeep loop looks again now when the limit got shorter.
 fn idle_from_now(book: &mut Book, s: &str, idle: Idle) {
     let Some(t) = book.txns.get_mut(s).filter(|t| t.state == State::Open) else { return };
+    let idle = if t.implicit.is_some() { Idle::node() } else { idle };
     t.used = Instant::now();
     let shorter = idle.after < t.idle.after;
     t.idle = idle;
@@ -2146,12 +2929,40 @@ fn idle_from_now(book: &mut Book, s: &str, idle: Idle) {
     }
 }
 
-/// The error a session's suspended portal gets when its transaction ended while idle (25P03, `Idle::ended`), if it did: the
-/// Postgres door asks before a portal goes on, since that Execute never reaches a statement's gate. None when the session's
-/// transaction is open, or it has none.
+/// What the Postgres protocol says of a session's transaction in each ReadyForQuery: None out of one, and in one its client
+/// didn't begin (`together`), else whether it takes nothing more but its end (a statement failed in it, or it ended while idle).
 #[cfg(feature = "doors")]
-pub fn ended_while_idle(named: &Option<crate::temp::Named>) -> Option<anyhow::Error> {
-    named.as_ref().and_then(|n| ended_in(&n.at, &n.name)).map(Idle::ended)
+pub fn failing(at: &crate::temp::Sessions, s: &str) -> Option<bool> {
+    at.book.lock().unwrap().txns.get(s).filter(|t| t.implicit.is_none()).map(|t| t.failed.is_some() || t.state != State::Open)
+}
+
+/// What session `s` is doing, as `pg_stat_activity` says it, and since when, where it waits in its transaction.
+pub fn state_of(at: &crate::temp::Sessions, s: &str) -> (&'static str, Option<Instant>) {
+    let book = at.book.lock().unwrap();
+    match book.txns.get(s) {
+        _ if book.talking.contains_key(s) => ("active", None),
+        Some(t) if t.implicit.is_some() => ("active", None), // (a pipeline's, till its Sync: `together`)
+        None => ("idle", None),
+        Some(t) if t.failed.is_some() || t.state != State::Open => ("idle in transaction (aborted)", Some(t.used)),
+        Some(t) => ("idle in transaction", Some(t.used)),
+    }
+}
+
+/// How many savepoints session `s`'s transaction has: none out of one.
+#[cfg(feature = "doors")]
+pub fn marks(at: &crate::temp::Sessions, s: &str) -> usize { at.book.lock().unwrap().txns.get(s).map_or(0, |t| t.marks.len()) }
+
+/// The error session `s`'s suspended portal gets where its transaction takes nothing more but its end (`failing`): it failed
+/// (25P02), or it ended while idle (25P03, `Idle::ended`). The Postgres door asks before a portal goes on, since that Execute
+/// never reaches a statement's gate. None when the session's transaction is open, or it has none.
+#[cfg(feature = "doors")]
+pub fn stops_a_portal(at: &crate::temp::Sessions, s: &str) -> Option<anyhow::Error> {
+    let book = at.book.lock().unwrap();
+    let t = book.txns.get(s)?;
+    match t.state {
+        State::Open => t.failed.as_deref().map(aborted),
+        State::Ended(_) => Some(t.idle.ended()),
+    }
 }
 
 /// How long after its last statement a transaction still counts as at work when its node is told to stop (`finishing`): an
@@ -2221,28 +3032,68 @@ fn at_work(t: &Txn, talking: bool) -> bool { t.state == State::Open && quiet_for
 /// Before each statement, at each door (ADR-067 §1, §2): the gate (`gate`). The statement runs while the guard it returns
 /// lives: a transaction with a statement in progress isn't idle, even while that statement waits for a lock.
 pub async fn next(app: &crate::app::App, sql: &str) -> Result<Busy> {
-    let busy = Busy(crate::temp::here().and_then(|n| {
+    let mut begun = false;
+    let of = crate::temp::here().and_then(|n| {
         let leader = leader_of(app);
         let id = at_in(&n.at, &n.name, |t| {
             t.busy += 1;
             t.leader = leader;
+            begun = t.implicit.is_none();
             t.id.clone()
         })?;
         Some((n.at, n.name, id))
-    }));
+    });
+    let busy = Busy { of, begun };
     gate(&app.lake, sql)?;
     Ok(busy)
 }
 
-/// Runs `f` as a statement that began in transaction `id` (None: in none): a statement that outlives it is refused
-/// (25000), never written into the next one (ADR-067 §1). `routines::one` wraps each statement with it.
-pub async fn began<F: Future>(id: Option<String>, f: F) -> F::Output { BEGAN.scope(id, f).await }
+/// Runs `f` as a statement that began in transaction `id` (None: in none its client began): a statement that outlives it is
+/// refused (25000), never written into the next one (ADR-067 §1, `its_own`). `routines::guarded` wraps each statement with it.
+pub fn began<F: Future>(id: Option<String>, f: F) -> impl Future<Output = F::Output> + use<F> { BEGAN.scope(id, f) } // (`f` held once)
 
 /// The transaction the current statement began in (`began`), if it began in one.
 fn began_id() -> Option<String> { BEGAN.try_with(|b| b.clone()).ok().flatten() }
 
 /// The error for a statement that outlived its transaction (25000).
 fn ended_since() -> anyhow::Error { crate::codes::coded("25000", "the transaction this statement began in has ended") }
+
+/// The error for a statement that began outside a transaction, where its session's client has begun one since (25000).
+fn begun_since() -> anyhow::Error { crate::codes::coded("25000", "a transaction began in this session while this statement, begun outside one, ran: run it again") }
+
+/// Refused where the open transaction `t` isn't the current statement's: the one it began in (`began`), or one the statements
+/// sent with it have begun since (`together`). A statement that outlives its message (another request's in the same session, or
+/// one that was stopped and is in its last step still) would leave its rows in a transaction that never ran it, whose COMMIT
+/// writes them and whose ROLLBACK undoes them. One that was stopped leaves nothing in its own either: its client was told so.
+fn its_own(t: &Txn) -> Result<()> {
+    let other = BEGAN.try_with(|b| match b {
+        Some(id) if *id != t.id => Some(ended_since()),
+        None if t.implicit.is_none() => Some(begun_since()),
+        _ => None,
+    });
+    match other.ok().flatten() {
+        Some(e) => Err(e),
+        None => crate::landing::stands(),
+    }
+}
+
+/// `its_own` for transaction `t` where a statement that read it as `id` comes to keep something in it.
+fn still(t: &Txn, id: &str) -> Result<()> {
+    if t.id != id {
+        return Err(ended_since());
+    }
+    crate::landing::stands()
+}
+
+/// `f` on the open transaction, where the current statement comes to write in it (`its_own`). None: none is open, nor was as the
+/// statement began (nor in what it runs outside its session).
+fn with_own<R>(f: impl FnOnce(&mut Txn) -> R) -> Result<Option<R>> {
+    match with_txn(|t| its_own(t).map(|()| f(t))) {
+        Some(out) => out.map(Some),
+        None if began_id().is_some() && crate::temp::current().is_some() => Err(ended_since()),
+        None => Ok(None),
+    }
+}
 
 /// A statement in a failed transaction is refused (25P02), a write in a READ ONLY one, or outside any with
 /// `default_transaction_read_only` on, is refused (25006), and a READ COMMITTED transaction reads the newest commit this
@@ -2306,7 +3157,7 @@ fn word_of(stmt: &Stmt) -> &'static str {
 /// Statements that set or show something rather than run a query: they don't make a transaction one that has run.
 fn is_setting(sql: &str) -> bool {
     let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default().to_uppercase();
-    matches!(word.as_str(), "SET" | "RESET" | "SHOW" | "DISCARD" | "DEALLOCATE" | "PREPARE" | "CLOSE")
+    matches!(word.as_str(), "SET" | "RESET" | "SHOW" | "DISCARD" | "DEALLOCATE" | "PREPARE" | "CLOSE" | "UNLISTEN" | "LOCK")
 }
 
 // ---------------------------------------------------------------- the idle end, and locks let go
@@ -2361,16 +3212,19 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
         };
         let _ = tokio::time::timeout(tick, wake.notified()).await; // (the tick, or sooner where a limit got shorter)
         let Some(at) = sessions.upgrade() else { return };
+        let mut undone = vec![];
         let (gone, holding, done) = {
             let mut book = at.book.lock().unwrap();
             // (a statement in progress, a wait for a lock included, or its session answering its client (`Talking`), makes a transaction busy, not idle)
             let book = &mut *book;
             let (txns, talking) = (&mut book.txns, &book.talking);
             let mut gone = vec![];
-            for t in txns.iter_mut().filter(|(s, t)| t.state == State::Open && quiet_for(t, talking.contains_key(*s)).is_some_and(|q| q >= t.idle.after)).map(|(_, t)| t) {
+            for (s, t) in txns.iter_mut().filter(|(s, t)| t.state == State::Open && quiet_for(t, talking.contains_key(*s)).is_some_and(|q| q >= t.idle.after)) {
+                undone.push((s.clone(), std::mem::take(&mut t.owed)));
                 gone.extend(ended_now(t));
             }
-            book.txns.retain(|_, t| !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
+            // (one its client didn't begin stays till its statements' end, which must hear that their rows went: `land`)
+            book.txns.retain(|_, t| t.implicit.is_some() || !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
             let holding: Vec<Place> = book.txns.values().filter(|t| t.locked && t.state == State::Open).map(place).collect();
             let done = book.txns.is_empty();
             if done {
@@ -2378,6 +3232,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
             }
             (gone, holding, done)
         };
+        undone.into_iter().for_each(|(s, owed)| drop(After { at: &at, s: &s, owed, committed: false }));
         drop(at);
         gone.into_iter().for_each(crate::locks::release_place);
         crate::locks::renew_places(holding);
@@ -2394,7 +3249,10 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
 pub fn at_once<F: Future>(f: F) -> impl Future<Output = F::Output> + use<F> { AT_ONCE.scope(true, f) }
 
 /// Is the statement coming in one that runs at once (`at_once`)?
-fn once() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
+fn once() -> bool { AT_ONCE.try_with(|_| ()).is_ok() }
+
+/// Does it read the lake without what the transaction made of its own (`AT_ONCE`)?
+fn unowned() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
 
 /// Statements that change what a lake holds (its catalog, not its rows): DDL. A temporary table is the session's
 /// (`temp.rs`), so its CREATE is not one of these.
@@ -2408,9 +3266,10 @@ fn is_ddl(stmt: &Stmt) -> bool {
 
 /// What a statement that runs at once in this session's open transaction gets before it runs (ADR-067 §8): None when no
 /// transaction is open, or the statement runs at once already (`at_once`). Otherwise the refusals (`writable`, and 0A000
-/// under REPEATABLE READ: its snapshot can't see what the DDL makes), and the notice to send once it has run.
+/// under REPEATABLE READ: its snapshot can't see what the DDL makes), and the notice to send once it has run. None too in a
+/// transaction its client didn't begin (`together`): it asked for none, and a temporary table's CREATE runs as it does alone.
 fn at_once_notice(word: &str) -> Result<Option<String>> {
-    if once() || snapshot().is_none() {
+    if once() || with_own(|_| ())?.is_none() || !begun() {
         return Ok(None);
     }
     if whole() {
@@ -2480,9 +3339,9 @@ pub fn on_branch(word: &str, table: &str, scope: &crate::rights::Scope) -> Resul
 /// once and may name or read its tables (DDL: `ddl_at_once`; a COPY FROM STDIN: `pg.rs`): nobody else would see them, it
 /// included. Its drops first (`Dropped`: a table made under a name it dropped comes after the drop), each of the table it read
 /// (40001 otherwise), then the tables it made (`Made`), then its ALTERs (`Altered`: of a table it made, or of the one it read,
-/// 40001 otherwise), whose rows kept so far stay the transaction's, written at COMMIT as any table's. So what isn't kept yet
-/// runs as it did, and nothing is refused that ran before. What ran ("the DROP TABLE of a, the CREATE TABLE of b and the ALTER
-/// TABLE of c"), None for nothing.
+/// 40001 otherwise), whose rows kept so far stay the transaction's, written at COMMIT as any table's, and the FOREIGN KEYs it
+/// kept (`Renamed::links`), once each table they name has its name. So what isn't kept yet runs as it did, and nothing is
+/// refused that ran before. What ran ("the DROP TABLE of a, the CREATE TABLE of b and the ALTER TABLE of c"), None for nothing.
 pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Option<String>> {
     if whole() {
         return Err(NotKept.into());
@@ -2507,6 +3366,12 @@ pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Op
     })
     .unwrap_or_default();
     let mut renamed: Vec<(String, Renamed)> = with_txn(|t| t.kept.renamed.iter().map(|r| (r.from.clone(), r.clone())).collect()).unwrap_or_default();
+    renamed.sort_by_key(|(_, r)| !r.made); // (the tables it made first, where their names are free: a RENAME at once follows no link of a hidden one, `ddl::moved`)
+    let linked: Vec<(String, Constraint)> = renamed.iter().flat_map(|(_, r)| {
+        let m = r.meta.logical_ref();
+        let kept = |c: &&Constraint| r.links.iter().any(|l| l.link.id == c.id);
+        m.constraints.iter().filter(kept).map(|c| (r.to.clone(), c.clone())).collect::<Vec<_>>()
+    }).collect();
     let ran_renames: Vec<String> = renamed.iter().filter(|(_, r)| !r.made).map(|(_, r)| format!("{} to {}", r.from, r.to)).collect();
     let ran_made: Vec<String> = renamed.iter().filter(|(_, r)| r.made).map(|(_, r)| r.to.clone()).collect(); // (a staged CREATE TABLE's: `made_as`)
     while !renamed.is_empty() {
@@ -2549,6 +3414,10 @@ pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Op
         }
         crate::write::seen_there(&app.lake, Some(table_key(&a.name))).await; // (a follower reads its new entry before what follows)
         with_txn(|t| t.ran(|k| k.altered.retain(|x| x.name != a.name)));
+    }
+    for (name, link) in linked {
+        Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::Constraint { table: name.clone(), change: crate::constraints::Change::Add(link, false) }))).await?;
+        crate::write::seen_there(&app.lake, Some(table_key(&name))).await; // (a follower reads its new entry before what follows)
     }
     // (the indexes it kept, last: they are on the tables above, and what runs at once after this moves them, `follow`)
     let indexes = with_txn(|t| t.kept.indexes.clone()).unwrap_or_default();
@@ -2941,9 +3810,7 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
     let n = crate::temp::here().context(NO_SESSION)?;
     let mut book = n.at.book.lock().unwrap();
     let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
-    if t.id != id {
-        return Err(ended_since());
-    }
+    still(t, id)?;
     if let Some(why) = &t.failed {
         return Err(aborted(why));
     }
@@ -2961,7 +3828,8 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
 }
 
 /// One statement in a transaction: `Some` when it ran there. Its first write that goes through names the transaction's author
-/// (`first_author`); a failed one names none.
+/// (`first_author`); a failed one names none. None: no transaction is open, or none is any more (one of more rows than are
+/// locked, sent with others and no BEGIN: `apart`), and the caller runs it as outside one.
 pub fn statement<'a>(app: &'a crate::app::App, stmt: &'a Stmt, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Option<Value>>> {
     Box::pin(async move {
         let out = statement_body(app, stmt, files, by).await?;
@@ -2977,16 +3845,9 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     let scope = &by.scope;
     // (every write comes here, whatever its text: a comment or a `WITH` in front of it doesn't get it past READ ONLY)
     // (the snapshot and the id are read together: a statement that outlives its transaction is refused at `keep`, ADR-067 §1)
-    let began = began_id();
-    let Some((snapshot, id, rc)) = with_txn(|t| (t.snapshot, t.id.clone(), t.level == Level::Committed)) else {
-        if began.is_some() {
-            return Err(ended_since());
-        }
+    let Some((snapshot, id, rc)) = with_own(|t| (t.snapshot, t.id.clone(), t.level == Level::Committed))? else {
         return if default_read_only() { Err(read_only(word_of(stmt))) } else { Ok(None) };
     };
-    if began.is_some_and(|b| b != id) {
-        return Err(ended_since());
-    }
     writable(word_of(stmt))?;
     if once() {
         return Ok(None); // (DDL, and a CREATE TABLE … AS's steps, run at once: `ddl_at_once`)
@@ -2997,6 +3858,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
         Stmt::InsertInto(t, _, q) => (t.clone(), Some(q.clone())), // (its column list placed below, on the entry stored_table reads)
         Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => (stmt.table(), None),
         Stmt::Refused(code, why) => return Err(crate::codes::coded(*code, why.clone())), // (in its own words, in a transaction or out of one: 11-30 audit L11)
+        Stmt::Invalid(why) => bail!(why.clone()), // (as `run_listed` says it)
         _ => return Err(crate::codes::coded("0A000", format!("{}: not in a transaction (yet): run it outside one", stmt.table()))),
     };
     let (other, name) = crate::ddl::resolve(lake, &table).await?;
@@ -3025,9 +3887,16 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     let taken = AtomicBool::new(false);
     let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking, committed: rc, wait: lock_wait(), taken: &taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, insert.is_some())?;
-    let (old, new, at, keys) = match insert {
+    // (more rows of a keyed table than are locked, sent with other statements and no BEGIN: held till their end, another writer's
+    // change of one of them would refuse them all, where by itself it is appended at once. So it runs by itself: `apart`)
+    let unheld = |rows: usize, keys: &Option<Keys>| rows > LOCK_MAX && keys.is_none() && !meta.key.is_empty() && sent_together();
+    let ((old, new, at, keys), found) = match insert {
         Some(query) => {
             let (rows, at, keys) = insert_rows(&l, &writer, &query, snapshot, files).await?;
+            if unheld(rows.rows().num_rows(), &keys) {
+                apart(app).await?;
+                return Ok(None);
+            }
             if stored.key_checked() {
                 // A plain INSERT's keys are checked at the statement, where Postgres checks them, so a SAVEPOINT can roll the
                 // refusal back: a key this transaction's own rows hold is refused, one it took away is free (`ByKey`), and the
@@ -3037,19 +3906,32 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
                 crate::constraints::key_check_over(lake, &name, &stored, rows.rows(), &kept, false).await?;
             }
             let (rows, found) = rows.into_parts();
-            kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
-            (vec![], vec![rows], at, keys)
+            let keys = keys.or_else(|| meta.key.is_empty().then(Vec::new)); // (into a table without a key: it read no row of it)
+            ((vec![], vec![rows], at, keys), found)
         }
         None => {
             let (changed, found) = change(&l, &writer, &stored, stmt, snapshot, scope).await?;
+            if unheld(changed.0.iter().chain(&changed.1).map(|b| b.num_rows()).sum(), &changed.3) {
+                apart(app).await?;
+                return Ok(None);
+            }
             if stored.key_checked() && sets_key(&meta, stmt) {
                 moved_keys(lake, &name, &stored, &changed.0, &changed.1, true).await?; // (at its statement, as Postgres checks it: a SAVEPOINT can roll it back)
             }
-            kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
-            changed
+            (changed, found)
         }
     };
-    crate::returning::wrote(&old, &new).await?;
+    crate::returning::wrote(&old, &new).await?; // (before anything of it is kept: an item that fails on a row refuses it whole)
+    kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
+    let bytes = |rows: &[RecordBatch]| rows.iter().map(RecordBatch::get_array_memory_size).sum::<usize>();
+    let inserts = matches!(stmt, Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Merge(_));
+    with_own(|t| {
+        if let Some(i) = &mut t.implicit {
+            i.held += bytes(&old) + bytes(&new);
+        }
+        if inserts { insert_room(t, bytes(&new), || crate::store::memory_limit() / 4) } else { Ok(()) }
+    })?
+    .transpose()?;
     let out = tally(&old, &new);
     keep(&name, &stored, old, new, writer.rules(), at, keys, &id)?;
     Ok(Some(out))
@@ -3223,9 +4105,7 @@ fn keep(table: &str, stored: &TableMeta, old: Vec<RecordBatch>, new: Vec<RecordB
     let n = crate::temp::here().context(NO_SESSION)?; // (the request's node's sessions: its transactions)
     let mut book = n.at.book.lock().unwrap();
     let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
-    if t.id != id {
-        return Err(ended_since());
-    }
+    still(t, id)?;
     renamed_unwritten(t, table)?;
     if let Some(why) = &t.failed {
         // (another statement of it failed while this one ran, as an older one whose lock wait this one's took over does:
@@ -3238,6 +4118,14 @@ fn keep(table: &str, stored: &TableMeta, old: Vec<RecordBatch>, new: Vec<RecordB
     shaped(c, made_for);
     let mut by = (!stored.key.is_empty()).then(|| t.by_key.entry(table.to_string()).or_insert_with(|| ByKey { key: stored.sql_key(), ..Default::default() }));
     let reads = t.reads.entry(table.to_string()).or_default();
+    // (a statement that took no locks, one that found no row or any on an enforced UNIQUE, read the rows it changed at `at` all
+    // the same: each is noted by itself. The table's floor, taken for these too, held a row that a later statement read and
+    // locked to this one's point, a false 40001: 12-22)
+    let keys = match keys {
+        None if old.iter().chain(&new).map(RecordBatch::num_rows).sum::<usize>() <= LOCK_MAX => Some(write_keys(&stored.logical_ref(), &old, &new)?),
+        keys => keys,
+    };
+    note(reads, keys, at, Some(&*c), by.as_deref()); // (before its rows join the transaction's: `note` asks which were there)
     let mut mine = HashSet::new(); // (rows of its own it replaces: no `_version`)
     for b in old.iter().filter(|b| b.num_rows() > 0) {
         let ids = b.column_by_name(crate::text::ROW_ID).context("old rows' ids")?.as_primitive::<Int64Type>();
@@ -3260,7 +4148,6 @@ fn keep(table: &str, stored: &TableMeta, old: Vec<RecordBatch>, new: Vec<RecordB
     for b in new {
         add_rows(&mut t.next, c, by.as_deref_mut().map(|by| (by, None)), b, made_for)?;
     }
-    note(reads, keys, at);
     t.used = Instant::now();
     Ok(())
 }
@@ -3294,18 +4181,35 @@ fn add_rows(next: &mut i64, c: &mut Changes, by: Option<(&mut ByKey, Option<Vec<
     Ok(())
 }
 
-/// Records what a transaction read of a table's rows (`Reads`, ADR-067 §6): each of `keys` at `at`, or for rows no lock
-/// covers (`keys` None), the table's floor. A key keeps its earliest point, so a lock taken after an unlocked read doesn't
-/// move the point up past it.
-fn note(r: &mut Reads, keys: Option<Keys>, at: u64) {
-    match keys {
-        Some(keys) => {
-            for k in keys {
-                let earlier = r.keys.get(&k).copied().or(r.floor).map_or(at, |p| p.min(at));
-                r.keys.insert(k, earlier);
-            }
+/// Records what a transaction read of a table's rows (`Reads`, ADR-067 §6): each of `keys` at `at`, or for more rows than are
+/// named (`keys` None), the table's floor. A key keeps its earliest point, so a lock taken after an unlocked read doesn't
+/// move the point up past it: with a floor, a row the transaction changed already (`c`, a keyed table's `by`: as they are
+/// before this statement's) was read at the floor, and any other only now.
+fn note(r: &mut Reads, keys: Option<Keys>, at: u64, c: Option<&Changes>, by: Option<&ByKey>) {
+    let Some(keys) = keys else {
+        r.floor = Some(r.floor.map_or(at, |f| f.min(at)));
+        return;
+    };
+    // (a table without a key: which of these rows the transaction took away before. They are looked for in the ids it keeps, no
+    // text made of those: after a DELETE of millions this runs at each statement, under the book's lock)
+    let mut taken = HashSet::new();
+    if let (Some(_), None, Some(c)) = (r.floor, by, c) {
+        let mut asked: Vec<i64> = keys.iter().filter(|k| !r.keys.contains_key(*k)).filter_map(|k| k[0].parse().ok()).collect();
+        asked.sort_unstable();
+        for ids in c.old.iter().filter(|_| !asked.is_empty()).filter_map(|b| b.column_by_name(crate::text::ROW_ID)) {
+            taken.extend(ids.as_primitive::<Int64Type>().iter().flatten().filter(|i| asked.binary_search(i).is_ok()).map(|i| i.to_string()));
         }
-        None => r.floor = Some(r.floor.map_or(at, |f| f.min(at))),
+    }
+    let changed = |k: &[String]| {
+        is_on(k) // (a conflict target's value: which rows held it isn't kept, so it takes the floor)
+            || match by {
+                Some(by) => by.kept(&[k.join(KEY_SEP)])[0].is_some(),
+                None => taken.contains(&k[0]),
+            }
+    };
+    for k in keys {
+        let earlier = r.keys.get(&k).copied().or_else(|| r.floor.filter(|_| changed(&k))).map_or(at, |p| p.min(at));
+        r.keys.insert(k, earlier);
     }
 }
 
@@ -3313,7 +4217,7 @@ fn note(r: &mut Reads, keys: Option<Keys>, at: u64) {
 /// to `at` (READ COMMITTED: the statement reads what its locks were granted at).
 fn read_keys(table: &str, keys: Keys, at: u64) {
     with_txn(|t| {
-        note(t.reads.entry(table.to_string()).or_default(), Some(keys), at);
+        note(t.reads.entry(table.to_string()).or_default(), Some(keys), at, t.tables.get(table), t.by_key.get(table));
         if t.level == Level::Committed {
             t.snapshot = t.snapshot.max(at); // (REPEATABLE READ keeps the snapshot BEGIN saw)
         }
@@ -3431,12 +4335,13 @@ impl Visitor for Locking {
     }
 }
 
-/// A locking read in a transaction (ADR-067 §3): a single table's `SELECT … FOR UPDATE` (or `FOR SHARE`, the same locks
-/// here) locks the rows it returns. It runs with their keys appended to its columns, so `ORDER BY 1` means what it says.
-/// Outside a transaction, and for any other statement, None: a plain read. `who` asks it: its scope reads the rows, and
-/// it may lock them (`lock_select`).
+/// A locking read (ADR-067 §3): a single table's `SELECT … FOR UPDATE` (or `FOR SHARE`, the same locks here) locks the rows
+/// it returns. It runs with their keys appended to its columns, so `ORDER BY 1` means what it says. Outside a transaction it
+/// is one of its own, as Postgres's is: it waits for whoever holds its rows, or is refused, and lets its locks go as it ends;
+/// what this can't lock (a join, a view, more rows than `LOCK_MAX`), Postgres could, and it is answered there as a plain read is.
+/// Any other statement: None. `who` asks it: its scope reads the rows, and it may lock them (`lock_select`).
 pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines::Who) -> Result<Option<Vec<RecordBatch>>> {
-    if !LOCKING.is_match(sql) {
+    if !may_lock(sql) {
         return Ok(None);
     }
     let scope = &who.scope;
@@ -3445,10 +4350,15 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines
     let Ok(stmts) = crate::parsed::once(&expanded) else { return Ok(None) }; // (the door reports the error)
     for stmt in &stmts {
         // (SKIP LOCKED: refused here, and outside a transaction at the front, `dialect_stmts::skip_locked`)
-        if let Some((q, lock)) = lock_clause(stmt)? {
-            let Some(open) = with_txn(|t| (t.level, t.read_only, t.snapshot)) else { return Ok(None) }; // (outside one, a locking read is a plain read)
-            return Ok(Some(lock_select(app, open, q, lock, who).await?));
+        let Some((q, lock)) = lock_clause(stmt)? else { continue };
+        if let Some(open) = with_txn(|t| (t.level, t.read_only, t.snapshot)) {
+            return lock_select(app, open, q, lock, who).await.map(Some);
         }
+        let alone = || lock_select(app, (Level::Committed, default_read_only(), app.lake.visible()), q, lock, who);
+        return match Box::pin(as_one(app, None, false, alone)).await {
+            Err(e) if crate::codes::of(&e) == "0A000" => Ok(None),
+            rows => Ok(Some(rows?.unwrap_or_default())), // (no job names it, so it is no duplicate)
+        };
     }
     Ok(None)
 }
@@ -3510,13 +4420,13 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     if !meta.merge.is_empty() {
         return Err(crate::codes::coded("0A000", format!("{name} is a merge table: its rows add up as they're read, so there is no row to lock")));
     }
-    ensure!(meta.ids, "{name} holds rows from before row ids (made before Pondra 0.19): copy it once and change the copy");
+    ensure!(meta.ids, crate::codes::coded("0A000", format!("{name} holds rows from before row ids (made before Pondra 0.19): copy it once and change the copy")));
     crate::rights::may(&who.asker(), crate::rights::Action::Lock, crate::rights::Object::Table(&name))?; // (the right to UPDATE it: Postgres asks that of FOR UPDATE)
     let append = meta.key.is_empty();
     let cols = if append { vec![crate::text::ROW_ID.to_string()] } else { meta.key.clone() };
     let (n, table_name) = (cols.len(), name.as_str());
     let text = crate::text::sql(&Statement::Query(Box::new(with_keys(q, &cols))));
-    let id = with_txn(|t| t.id.clone()).context(NO_SESSION)?;
+    let id = with_own(|t| t.id.clone())?.context(NO_SESSION)?;
     let nowait = matches!(lock.nonblock, Some(NonBlock::Nowait));
     let wait = if nowait { Some(Duration::ZERO) } else { lock_wait() };
     let taken = AtomicBool::new(false);
@@ -3685,6 +4595,10 @@ pub struct Commit {
     /// lake is at `format::AUTHORS` (`write::to_leader`): a leader from step 10 until then refuses a field it doesn't know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<crate::log::By>,
+    /// The name each table its CREATE TABLEs made under a hidden name has once committed, by the hidden one (`made_rows`): what its
+    /// checks' findings are kept under (`pondra.rejects` shows a table's by its name).
+    #[serde(skip)]
+    pub shown: BTreeMap<String, String>,
 }
 
 /// The fields of a `Commit` a leader before step 10 reads (`Commit::kept`).
@@ -3757,6 +4671,7 @@ impl Commit {
             load_rows: BTreeMap::new(),
             found: BTreeMap::new(),
             by: self.by.clone(),
+            shown: hidden.iter().map(|(to, from)| (from.clone(), to.clone())).collect(),
         };
         for i in (0..self.tables.len()).rev() {
             let Some(from) = hidden.get(&self.tables[i].0) else { continue };
@@ -3856,18 +4771,39 @@ fn loaded(c: &Changes, by: &ByKey) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>
     Ok((checked, free, lone))
 }
 
-/// Sends the transaction's writes to the leader, here or over HTTP, and ends the transaction: its locks go (`release_txn`)
-/// whatever the answer. A failed send lets go too, and the lease covers a send that never arrived.
 /// COMMIT: the tag and warning Postgres gives, and what the leader answered (`duplicate`: a job's commit sent again).
 async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<String>, Value)> {
-    let taken = crate::temp::sessions(&app.lake).and_then(|at| take(&at, s));
-    let Some(mut t) = taken else { return Ok(("COMMIT", Some(crate::rules::txn::NONE_OPEN.into()), j!({}))) };
+    let none = || Ok(("COMMIT", Some(crate::rules::txn::NONE_OPEN.into()), j!({})));
+    let Some(at) = crate::temp::sessions(&app.lake) else { return none() };
+    let Some(mut t) = take(&at, s) else {
+        crate::statement::durably(app).await?; // (as below: what came before it in its script is written)
+        settled(true);
+        return none();
+    };
+    let mut after = After::of(&at, s, &mut t);
+    let out = send(app, t).await?;
+    after.committed = out.0 == "COMMIT"; // (a failed transaction's is a ROLLBACK)
+    if after.committed && after.owed.sets.is_some() {
+        crate::statement::durably(app).await?; // (as its own SET LOCAL ack = 'durable' asks, which goes with it)
+    }
+    Ok(out)
+}
+
+/// Has transaction `t` nothing for its COMMIT to write?
+fn only_read(t: &Txn) -> bool {
+    let k = &t.kept;
+    k.made.is_empty() && k.dropped.is_empty() && k.altered.is_empty() && k.renamed.is_empty() && k.indexes.is_empty() && k.own.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty() && c.found.is_empty())
+}
+
+/// Sends the writes of transaction `t`, taken from the book, to the leader, here or over HTTP, and ends it: its locks go
+/// (`release_txn`) whatever the answer. A failed send lets go too, and the lease covers a send that never arrived.
+async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option<String>, Value)> {
     if t.failed.is_some() {
         release_txn(&t);
         return Ok(("ROLLBACK", None, j!({})));
     }
-    if t.kept.made.is_empty() && t.kept.dropped.is_empty() && t.kept.altered.is_empty() && t.kept.renamed.is_empty() && t.kept.indexes.is_empty() && t.kept.own.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty() && c.found.is_empty()) {
-        release_txn(&t); // (it only read)
+    if only_read(&t) {
+        release_txn(&t);
         noted(app, std::mem::take(&mut t.kept.fed)).await; // (a write of no rows: noted as one outside a transaction is)
         return Ok(("COMMIT", None, j!({})));
     }
@@ -3905,7 +4841,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     let found = t.tables.iter().filter(|(_, c)| !c.found.is_empty()).map(|(n, c)| (n.clone(), c.found.clone())).collect();
     let met = t.tables.iter().filter_map(|(n, c)| Some((n.clone(), c.made_for.met()?))).collect();
     let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let mut c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()) };
+    let mut c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), shown: BTreeMap::new() };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => {
@@ -3944,23 +4880,27 @@ pub async fn committed(lake: &Lake, job: &str, table: &str) -> Result<bool> {
 /// It is for a change the leader would otherwise work out (`write::changes`): here its rows are worked out where they can be
 /// returned, and they still land in one commit. A COMMIT refused with 40001 runs it again, three times at most, since nothing
 /// has been answered yet (as Postgres works an UPDATE out again on the newest version of a row it waited for). A job names the
-/// transaction's commit, so its commit sent again is a duplicate.
-pub async fn alone(app: &crate::app::App, sql: &str, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
-    let out = as_one(app, job, move || async move {
-        let stmt = crate::write::parse(sql).context("not a write")?;
-        Box::pin(crate::write::on_node_as(app, stmt, None, files, by)).await // (refused: the session's end rolls it back)
+/// transaction's commit, so its commit sent again is a duplicate. `stmt` is `sql` parsed.
+pub async fn alone(app: &crate::app::App, sql: &str, stmt: crate::write::Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let skips = matches!(&stmt, crate::write::Stmt::Merge(m) if m.skips());
+    let mut first = Some(stmt);
+    let out = as_one(app, job, skips, move || {
+        let stmt = first.take().or_else(|| crate::write::parse(sql)); // (run again: parsed again)
+        async move { Box::pin(crate::write::on_node_as(app, stmt.context("not a write")?, None, files, by)).await } // (refused: the session's end rolls it back)
     })
     .await?;
     Ok(out.unwrap_or_else(|| j!({"duplicate": true})))
 }
 
 /// Runs `body` as one transaction of its own, committed when it returns: BEGIN, the body and COMMIT, in the caller's session (none
-/// open there: its temporary tables and settings are read as the body's own would be), or one of its own. A job names the commit,
+/// open there, or refused, 25000: its temporary tables and settings are read as the body's own would be), or one of its own. A job names the commit,
 /// so a commit sent again is a duplicate (None), and what it wrote lands nowhere. A COMMIT refused with 40001 runs the body again,
 /// three times at most, since nothing has been answered yet (as Postgres works an UPDATE out again on the newest version of a row
-/// it waited for). A commit that answers ROLLBACK, or finds no transaction open, is a 40001 error and never a success: nothing was
+/// it waited for). `skips`: it writes an INSERT … ON CONFLICT DO NOTHING, so a COMMIT refused with 23505 runs it again too: another
+/// writer committed a row its rows conflict with since it looked, which it skips now, as Postgres's waits for that writer and
+/// does. A commit that answers ROLLBACK, or finds no transaction open, is a 40001 error and never a success: nothing was
 /// written.
-pub async fn as_one<T, F, Fut>(app: &crate::app::App, job: Option<String>, mut body: F) -> Result<Option<T>>
+pub async fn as_one<T, F, Fut>(app: &crate::app::App, job: Option<String>, skips: bool, mut body: F) -> Result<Option<T>>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -3977,20 +4917,31 @@ where
     let job = job.map(|j| as_job(&j));
     let run = async {
         let mut tries = 0;
+        let moved = crate::temp::peek(&s, |x| Some(x.moved.clone())).unwrap_or_default();
         loop {
             tries += 1;
+            if tries > 1 {
+                // (nothing was answered yet: a `lastval()` in the body is the caller's still, not a number its last run took)
+                let _ = crate::temp::with(&s, false, |x| Ok(x.moved.clone_from(&moved)));
+            }
             // (the caller's session is kept, the transaction begun here not)
-            let _ends = start(app, &s, Level::Committed, false, job.clone(), false).then(|| crate::temp::named(&app.lake, Some(s.clone())).and_then(Ends::of)).flatten();
+            // (one that a second request in the session has begun since isn't its to write in, nor to commit)
+            if !start(app, &s, Level::Committed, false, job.clone(), false, None) {
+                return Err(begun_since());
+            }
+            let ends = crate::temp::named(&app.lake, Some(s.clone())).and_then(Ends::of).ok_or_else(ended_since)?;
             let out = {
                 // (a busy mark while the body runs: the idle upkeep must not end the transaction mid-statement)
-                let _busy = Busy(crate::temp::sessions(&app.lake).and_then(|at| {
+                let of = crate::temp::sessions(&app.lake).and_then(|at| {
                     let id = at_in(&at, &s, |t| {
                         t.busy += 1;
+                        t.alone = true;
                         t.id.clone()
                     })?;
                     Some((at, s.clone(), id))
-                }));
-                body().await?
+                });
+                let _busy = Busy { of, begun: false };
+                began(Some(ends.id.clone()), body()).await?
             };
             let sent = match commit(app, &s).await {
                 Ok((tag, warning, _)) if tag == "ROLLBACK" || warning.as_deref() == Some(crate::rules::txn::NONE_OPEN) => {
@@ -4001,12 +4952,13 @@ where
             };
             match sent {
                 Ok(sent) => return Ok((sent["duplicate"] != true).then_some(out)),
-                Err(e) if crate::codes::of(&e) == "40001" && tries < 3 => continue,
+                Err(e) if tries < 3 && matches!((crate::codes::of(&e), skips), ("40001", _) | ("23505", true)) => crate::write::seen_here(app).await, // (a follower reads what refused it)
                 Err(e) => return Err(e),
             }
         }
     };
-    crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(s.clone())), run).await
+    let here = crate::temp::here().or_else(|| crate::temp::named(&app.lake, Some(s.clone()))); // (the caller's, in its block)
+    crate::temp::SESSION.scope(here, run).await
 }
 
 /// The transaction `as_one` just began, by its id, rolled back as this is dropped unless its COMMIT took it: a body that never
@@ -4028,10 +4980,28 @@ impl Drop for Ends {
     fn drop(&mut self) { end_if(&self.session.at, &self.session.name, |t| t.id == self.id); }
 }
 
+/// A transaction's row locks at its leader while its COMMIT is there: let go as this drops, once it is answered, or once it was
+/// given up before its commit was queued (a cancel or a timeout while it waits for the lake's lock, `landing`; a follower's stop,
+/// `peers::named`): nothing of it is written then, and its client's next try writes the same rows. One dropped or unanswered
+/// with its commit in the queue keeps them till their lease ends: who took them before it lands would change rows it hasn't read.
+struct CommitLocks<'a> {
+    lake: &'a Lake,
+    id: String,
+    done: Done,
+}
+
+impl Drop for CommitLocks<'_> {
+    fn drop(&mut self) {
+        if !self.done.queued {
+            crate::locks::release(self.lake, &self.id); // (the transaction is over here, and its locks with it: ADR-067 §4)
+        }
+    }
+}
+
 /// Leader: checks the transaction against what committed since the points it read at, and writes it as one flush (a
-/// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer.
+/// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer (`CommitLocks`).
 pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, c: Commit) -> Result<Value> {
-    let id = c.id.clone();
+    let mut locks = CommitLocks { lake, id: c.id.clone(), done: Done::default() };
     let tables: Vec<String> = c.tables.iter().map(|(name, _, _)| name.clone()).collect();
     let moved: Vec<String> = c.own.iter().map(|p| p.table.clone()).collect(); // (taken before `write_changes` takes `c`)
     // (ADR-067 §7: autocommitted appends to these tables land before this commit reads them, or after it: never between)
@@ -4044,19 +5014,20 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         true => {
             let mut turn = lock.turn().await;
             match crate::locks::close(lake, &tables).await {
-                Ok(_gate) => write_changes(lake, seq, c, Some(&mut turn)).await,
+                Ok(_gate) => write_changes(lake, seq, c, Some(&mut turn), &mut locks.done).await,
                 Err(e) => Err(e),
             }
         }
         false => {
             let _guard = lock.lock().await;
             match crate::locks::close(lake, &tables).await {
-                Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None)).await, // (its views' reworks: `views::derive`)
+                Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None, &mut locks.done)).await, // (its views' reworks: `views::derive`)
                 Err(e) => Err(e),
             }
         }
     };
-    crate::locks::release(lake, &id); // (the transaction is over here, and its locks with it: ADR-067 §4)
+    locks.done.queued &= out.as_ref().is_err_and(crate::log::unanswered);
+    drop(locks);
     if out.is_ok() {
         for name in &moved {
             crate::table_formats::hint_own(lake, name);
@@ -4070,16 +5041,15 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
 /// didn't: `write::entry_for`) are dropped again when it fails before its commit is in, so a failed COMMIT leaves none behind and
 /// the COMMIT sent again makes them.
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-fn write_changes<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, turn: Option<&'a mut crate::lake_lock::Turn<'_>>) -> futures::future::BoxFuture<'a, Result<Value>> {
-    Box::pin(write_changes_body(lake, seq, c, turn))
+fn write_changes<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, turn: Option<&'a mut crate::lake_lock::Turn<'_>>, done: &'a mut Done) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(write_changes_body(lake, seq, c, turn, done))
 }
 
 /// `write_changes`'s body, as its box polls it.
-async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>) -> Result<Value> {
+async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>, done: &mut Done) -> Result<Value> {
     let mark = made_by(c.job.as_ref().unwrap_or(&c.id));
     let by = user_of(c.by.as_ref()).to_string();
-    let mut done = Done::default();
-    let out = write_changes_in(lake, seq, c, turn, &mut done).await;
+    let out = write_changes_in(lake, seq, c, turn, done).await;
     if out.as_ref().is_err_and(|e| !crate::log::unanswered(e)) && !done.landed { // (no answer came: it may have landed)
         for name in &done.made {
             // (only the table this commit made, `made_by`; under the lake's lock still, which `commit_here` holds)
@@ -4092,16 +5062,57 @@ async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit,
 }
 
 /// What `write_changes_in` did that its commit's flush doesn't undo when it fails: the tables it made at once (`made`), and
-/// whether its commit is in (`landed`), after which nothing is undone.
+/// whether its commit was handed to the log (`queued`: it may land from then on, whoever waits for it) and is in (`landed`),
+/// after which nothing is undone.
 #[derive(Default)]
 struct Done {
     made: Vec<String>,
+    queued: bool,
     landed: bool,
 }
 
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
 fn write_changes_in<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, turn: Option<&'a mut crate::lake_lock::Turn<'_>>, done: &'a mut Done) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(write_changes_in_body(lake, seq, c, turn, done))
+}
+
+/// Leader, under the lake's lock: the FOREIGN KEYs a transaction made on tables it made (`Renamed::links`), written in those
+/// tables' hidden entries, in a commit of their own before their rows' (`made_rows`): what the rows' checks found is counted by
+/// each key's id, and the commit's renames give each its parent's name (`ddl::moved`). Each parent of a table it made is asked for
+/// once more, as the catalog refuses no DROP for a hidden table's key: 40001 if another session dropped, renamed or changed it.
+/// Nobody else reads the entries, and the transaction's end drops them if its COMMIT goes no further (`Staged`).
+async fn write_links(lake: &Lake, c: &Commit) -> Result<()> {
+    let (mut puts, mut rules, mut secs): (Vec<(String, Vec<u8>)>, Vec<crate::rules::Expect>, Option<u64>) = Default::default();
+    for r in c.renamed.iter().filter(|r| r.made) {
+        let there = lake.cat.get::<TableMeta>(&table_key(&r.from)).await?.filter(|m| r.read.is(&r.from, m));
+        let mut m = there.ok_or_else(|| moved_away(r))?;
+        for l in &r.links {
+            if !m.constraints.iter().any(|k| k.id == l.link.id) {
+                m.constraints.insert(l.at.min(m.constraints.len()), l.link.clone()); // (there already: this COMMIT sent before)
+            }
+        }
+        for link in m.constraints.iter().filter(|k| k.is_link()) {
+            let Some((parent, _)) = &link.references else { continue };
+            // (one of this commit's own is met below as it is named or altered, `Read::is`)
+            let own = c.renamed.iter().any(|p| p.made && p.from == *parent) || c.altered.iter().any(|a| a.name == *parent);
+            if !own && !crate::constraints::still_there(lake, link).await? {
+                return Err(crate::codes::coded("40001", format!("could not serialize the transaction's CREATE TABLE {}: {parent}, which its FOREIGN KEY {} names, was dropped, renamed or changed while it ran. Run it again", r.to, link.name)));
+            }
+        }
+        if r.links.is_empty() {
+            continue;
+        }
+        rules.extend(m.to_rules()?.links.into_iter().map(|l| l.rule));
+        secs = secs.max(m.retention_secs);
+        puts.push((table_key(&r.from), json(&m)));
+    }
+    if puts.is_empty() {
+        return Ok(());
+    }
+    crate::constraints::links_format(lake).await?; // (an older node would write past them)
+    // (asked once for them all: each answer is the findings' tables' whole entries, made for the longest retention given it)
+    puts.extend(crate::views::checked_tables(lake, &rules, secs, None).await?);
+    lake.cat.commit(puts, &[]).await
 }
 
 /// `write_changes_in`'s body, as its box polls it.
@@ -4139,6 +5150,9 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         let src = crate::log::Src { producer, seq: 1, prev: None, door: false, for_table: None, by: None };
         own_marks.push(crate::log::Append { table: p.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None });
     }
+    if c.renamed.iter().any(|r| r.made) {
+        Box::pin(write_links(lake, &c)).await?;
+    }
     // The rows it wrote to the tables its CREATE TABLEs made under hidden names (step 10, T9), first: written to those tables, in
     // a commit of their own that nobody else reads, each still the table its CREATE made (40001 otherwise). Their renames below
     // then take them into files with the table's own (`ddl::still`) and name them, with the rest of the commit. If that commit
@@ -4149,7 +5163,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
                 return Err(moved_away(r));
             }
         }
-        write_changes(lake, seq, early, None).await?; // (the whole lock is held: a commit with a CREATE is never rows alone)
+        write_changes(lake, seq, early, None, &mut Done::default()).await?; // (the whole lock is held: a commit with a CREATE is never rows alone)
     }
     // (a commit from this node's own transaction carries its rows; one sent over HTTP carries them as IPC)
     let mut rows = match c.rows.is_empty() {
@@ -4382,12 +5396,12 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             true => (false, new.into_iter().chain(free).collect()),
             false => (true, new),
         };
-        let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, false, made_for.as_ref(), c.by.as_ref())).await?;
+        let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, crate::change::Looked::No, made_for.as_ref(), c.by.as_ref())).await?;
         // (its statements' checks' counts and rows left out, with its rows: on its own append, or on one of no rows that moves its
         // producer as its rows' would, when the checks left every row out)
         let mut also = vec![];
         for f in c.found.get(name).into_iter().flatten() {
-            also.extend(crate::views::table_checked(&stored, name, &producer, &f.expected()?)?);
+            also.extend(crate::views::table_checked(&stored, c.shown.get(name).unwrap_or(name), &producer, &f.expected()?)?);
         }
         crate::change::carry(&mut p, name, &stored, &producer, also, c.by.as_ref())?;
         pending.extend(p);
@@ -4442,23 +5456,28 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         puts.insert(crate::index::key(&k.name), json(&k.index));
     }
     let deletes: Vec<String> = gone.into_iter().filter(|k| !puts.contains_key(k) && !defined.iter().any(|(n, _)| table_key(n) == *k)).collect();
-    let puts: Vec<(String, Vec<u8>)> = puts.into_iter().collect();
+    let mut puts: Vec<(String, Vec<u8>)> = puts.into_iter().collect();
+    // (a table it dropped and made again counts in the sequence of the name, as in Postgres: `seq::again`)
+    let made: Vec<&str> = c.renamed.iter().filter(|r| r.made).map(|r| r.to.as_str()).collect();
+    let swaps = crate::seq::again(lake, &made, &mut puts, &deletes).await?;
+    let beside = (&puts[..], &deletes[..], &swaps[..]);
     // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
     let entries: Vec<(String, Arc<TableMeta>)> = defined.iter().chain(&altered).cloned().collect();
+    done.queued = true; // (or about to be: `Locks`)
     let outcome = match turn {
         // (its flush queued in its turn, the next transaction's checks start, and its own flush is waited for outside them, in
         // flight meanwhile: what a turn checks after this reads it once it lands, `Turn::wait_rows`. Rows alone: no entries,
         // puts or deletes, `Commit::rows_alone`)
         Some(turn) => {
-            let queued = crate::change::queue_defining(lake, seq, &pending, &entries, &puts, &deletes).await?;
+            let queued = crate::change::queue_defining(lake, seq, &pending, &entries, beside).await?;
             let _flight = turn.fly(flown);
             turn.checked();
             match queued.outcome().await? {
-                crate::log::Outcome::Retry(r) if r.is_empty() => crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?, // (views changed: packed again)
+                crate::log::Outcome::Retry(r) if r.is_empty() => crate::change::submit_defining(lake, seq, &pending, &entries, beside).await?, // (views changed: packed again)
                 o => o,
             }
         }
-        None => crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?,
+        None => crate::change::submit_defining(lake, seq, &pending, &entries, beside).await?,
     };
     if !entries.is_empty() || !drops.is_empty() || !c.renamed.is_empty() || !c.indexes.is_empty() || !c.own.is_empty() {
         // (a flush that makes tables is written whole or not at all: `log::commit`. Not written, nothing was)
@@ -4471,8 +5490,14 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         }
     }
     done.landed = true;
+    if let crate::log::Outcome::Acks(acks) = &outcome {
+        crate::seq::followed(lake, &swaps, acks).await;
+    }
     for d in drops {
-        d.dropped(lake).await?; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
+        d.dropped(lake, &swaps).await?; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
+    }
+    for (_, m) in &dropped_columns {
+        crate::seq::drop_owned(lake, m, &swaps).await?; // (a dropped column's sequence goes with it, as at once: `ddl::alter_column`)
     }
     // (other engines read the new columns once its commit is in, as after an ALTER at once: `table_def_as`)
     let changed = |n: &str| c.altered.iter().any(|a| a.name == n && a.alters.iter().any(Alter::shown));
@@ -4663,7 +5688,8 @@ fn key_text(meta: &TableMeta, key: &[String]) -> Result<Vec<String>> {
         .zip(key)
         .map(|(c, v)| {
             let (_, ty) = meta.columns().find(|(n, _)| n == c).with_context(|| format!("no key column {c}"))?;
-            let typed = datafusion::arrow::compute::cast_with_options(&datafusion::arrow::array::StringArray::from(vec![v.as_str()]), &crate::answer::dtype(ty)?, &strict)?;
+            let v = crate::serve::in_session(ty, v); // (a TIMESTAMPTZ key's text in the session's zone)
+            let typed = datafusion::arrow::compute::cast_with_options(&datafusion::arrow::array::StringArray::from(vec![v.as_ref()]), &crate::answer::dtype(ty)?, &strict)?;
             let text = datafusion::arrow::compute::cast(&typed, &DataType::Utf8)?;
             Ok(text.as_string::<i32>().value(0).to_string())
         })
@@ -4684,18 +5710,33 @@ async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &[String], s
         Some((alias, proposed)) => Some(joined(alias, &row, proposed)?),
         None => None,
     };
+    let zone = crate::set::clock(); // (None in UTC, whose values are worked out here as SQL would)
     let mut new = row.clone();
     for (c, e) in set_to {
         // (a value that won't evaluate here goes the planned way, which says what is wrong: `rules::fit::evaluate` errs on an
         // unsimplified `now()`, which a default may be)
         let expr = crate::rules::rows::value(meta, c, e);
+        // (in another zone, one that may read the session's clock goes the planned way too: `defaults::base` is in UTC)
+        if zone.is_some() {
+            let schema = match &both {
+                Some((_, schema)) => schema.clone(),
+                None => datafusion::common::DFSchema::try_from(row.schema().as_ref().clone())?,
+            };
+            if !crate::defaults::base().parse_sql_expr(&expr, &schema).is_ok_and(|e| crate::zones::reads_no_clock(&e, &schema)) {
+                return Ok(None);
+            }
+        }
         let value = match &both {
             Some((rows, schema)) => crate::rules::fit::evaluate_in(crate::defaults::base(), rows, schema, &expr).ok().flatten(),
             None => crate::rules::fit::evaluate(crate::defaults::base(), &row, &expr).ok().flatten(),
         };
         let Some(v) = value else { return Ok(None) };
         let f = new.schema().field_with_name(c)?.clone(); // (marked as an INET column's: its text is read as one, `fit::strict_to`)
-        new = set(&new, c, crate::rules::fit::strict_to(&v, &f)?)?;
+        let v = match &zone {
+            Some(zone) => crate::rules::fit::strict_from(&v, &crate::zones::given_field(v.data_type(), zone), &f)?,
+            None => crate::rules::fit::strict_to(&v, &f)?,
+        };
+        new = set(&new, c, v)?;
     }
     let keep: Vec<usize> = (0..new.num_columns()).filter(|&i| new.schema().field(i).name() != crate::text::VERSION).collect();
     Ok(Some((vec![row], vec![new.project(&keep)?])))
@@ -4849,6 +5890,10 @@ mod tests {
             (r#"{"id": "a", "tables": [], "indexes": [{"name": "i", "index": {"table": "t", "keys": [{"expr": "x", "later": "y"}]}}]}"#, "indexes[0].index.keys[0].later"),
             (r#"{"id": "a", "tables": [], "indexes": [{"name": "i", "index": {"table": "t", "keys": [], "later": 2}}]}"#, "indexes[0].index.later"),
             (r#"{"id": "a", "tables": [], "found": {"t": [{"counts": [], "later": [1]}]}}"#, "found.t[0].later"),
+            (
+                r#"{"id": "a", "tables": [], "renamed": [{"from": "c$new-1", "to": "c", "read": {"folder": "c", "order": 1}, "made": true, "links": [{"at": 0, "link": {"name": "k", "kind": "foreign_key", "columns": ["p"], "later": 1}}]}]}"#,
+                "renamed[0].links[0].link.later",
+            ),
         ];
         for (sent, field) in deeper {
             let e = Commit::sent(sent.as_bytes()).err().unwrap_or_else(|| panic!("taken: {sent}"));
@@ -4859,10 +5904,14 @@ mod tests {
         // (a commit this release writes, every part's fields set, reads back whole: nothing it writes is taken for a newer field)
         let whole = r#"{"id": "a", "job": "j", "tables": [["t", "s", "u"]], "placed": {"t": [1, 2]}, "named": {"t": [["a", "b"]]}, "met": {"t": ["e1"]},
             "made": [["m", "{}"]], "indexes": [{"name": "i", "index": {"table": "t", "keys": [{"expr": "x", "rest": "DESC"}], "using": "btree", "include": ["y"], "predicate": "x > 1", "with": ["fillfactor=70"]}}],
+            "renamed": [{"from": "c$new-1", "to": "c", "read": {"folder": "c", "order": 1}, "made": true, "links": [{"at": 0, "link": {"name": "k", "kind": "foreign_key", "columns": ["p"], "references": ["p$new-2", ["id"]], "on": "fail", "id": "x"}}]}],
             "own": [{"table": "t", "job": "j", "from": "f", "to": "g"}]}"#;
-        let read: Commit = serde_json::from_str(whole)?;
+        let mut read: Commit = serde_json::from_str(whole)?;
         let again = Commit::sent(&serde_json::to_vec(&read)?)?;
         assert_eq!(serde_json::to_value(&again)?, serde_json::to_value(&read)?);
+        assert_eq!(again.renamed[0].links[0].link.references, Some(("p$new-2".to_string(), vec!["id".to_string()])));
+        read.renamed[0].links.clear();
+        assert!(!serde_json::to_string(&read)?.contains("links"), "none said where the transaction made no FOREIGN KEY: a leader from before reads the commit");
         Ok(())
     }
 
@@ -5093,7 +6142,7 @@ mod tests {
         Txn {
             id: id.into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
         }
     }
 
@@ -5102,7 +6151,7 @@ mod tests {
     #[test]
     fn a_dropped_write_ends_its_own_transaction_alone() {
         let a = std::sync::Arc::new(crate::temp::Sessions::default());
-        let guard = || Ends::of(crate::temp::Named { name: "ann~t".into(), at: a.clone() });
+        let guard = || Ends::of(crate::temp::Named::new("ann~t".into(), a.clone()));
         assert!(guard().is_none(), "none open");
         a.book.lock().unwrap().txns.insert("ann~t".into(), open(&a, "first"));
         let ends = guard().expect("the first");
@@ -5112,6 +6161,55 @@ mod tests {
         assert!(held(&a, "ann~t"), "the second isn't the first's to end");
         drop(guard());
         assert!(!held(&a, "ann~t"), "its own guard ends it");
+    }
+
+    /// A statement writes in its own transaction alone (`its_own`): the one it began in, or one that the statements sent with it
+    /// began while it ran. One that began in another, or outside any where its client has begun one since, keeps nothing (25000);
+    /// nor does one that was stopped, in its own (57014: it may be in its last step still as the next one begins).
+    #[tokio::test]
+    async fn a_statement_keeps_nothing_in_a_transaction_that_isnt_its_own() {
+        let a = std::sync::Arc::new(crate::temp::Sessions::default());
+        let keeps = |of: Option<&str>| {
+            let (of, here) = (of.map(str::to_string), Some(crate::temp::Named::new("ann~t".into(), a.clone())));
+            async move {
+                let run = began(of, async { with_own(|t| t.id.clone()) });
+                match crate::temp::SESSION.scope(here, run).await {
+                    Ok(id) => id.unwrap_or_else(|| "none".into()),
+                    Err(e) => crate::codes::of(&e).to_string(),
+                }
+            }
+        };
+        assert_eq!((keeps(None).await.as_str(), keeps(Some("t")).await.as_str()), ("none", "25000"), "none open");
+        a.book.lock().unwrap().txns.insert("ann~t".into(), open(&a, "t"));
+        assert_eq!((keeps(Some("t")).await.as_str(), keeps(Some("old")).await.as_str(), keeps(None).await.as_str()), ("t", "25000", "25000"), "its client's");
+        a.book.lock().unwrap().txns.get_mut("ann~t").unwrap().implicit = Some(Implicit { block: Default::default(), held: 0 });
+        assert_eq!((keeps(None).await.as_str(), keeps(Some("old")).await.as_str()), ("t", "25000"), "begun by the statements sent with it");
+        let mark = std::sync::Arc::<crate::landing::Landing>::default();
+        let still = || async { still(&open(&a, "t"), "t").map_err(|e| crate::codes::of(&e)) };
+        assert_eq!((crate::landing::within(mark.clone(), keeps(None)).await.as_str(), crate::landing::within(mark.clone(), still()).await), ("t", Ok(())));
+        assert!(mark.stops(), "nothing of it is on its way");
+        assert_eq!((crate::landing::within(mark.clone(), keeps(None)).await.as_str(), crate::landing::within(mark, still()).await), ("57014", Err("57014")));
+    }
+
+    /// A transaction's INSERTs are refused (53200) once the rows it holds of them pass what a COPY's may take (`insert_room`): all
+    /// of them together, but none it holds no more; a write alone and statements sent together are never refused for it.
+    #[test]
+    fn a_transactions_inserts_have_a_copys_room() {
+        let at = crate::temp::Sessions::default();
+        let rows = RecordBatch::try_from_iter([(crate::text::ROW_ID, Arc::new(Int64Array::from_iter_values(0..1 << 17)) as ArrayRef)]).expect("a batch");
+        let (more, mut t) = (rows.get_array_memory_size(), open(&at, "t"));
+        let adds = |t: &mut Txn| {
+            let said = insert_room(t, more, || 3 * more - 1).map_err(|e| crate::codes::of(&e));
+            if said.is_ok() {
+                t.tables.entry("t".into()).or_default().new.push(rows.clone());
+            }
+            said
+        };
+        assert_eq!([adds(&mut t), adds(&mut t), adds(&mut t)], [Ok(()), Ok(()), Err("53200")], "the third passes it");
+        t.tables.get_mut("t").expect("its rows").new.pop();
+        assert_eq!([adds(&mut t), adds(&mut t)], [Ok(()), Err("53200")], "one of them went, as a DELETE or a ROLLBACK TO takes it");
+        t.alone = true;
+        assert_eq!(adds(&mut t), Ok(()), "a write alone");
     }
 
     /// A transaction at work (ADR-079): open, and busy, talking or quiet under `WORKING`. `working` counts them, and `works`
@@ -5146,7 +6244,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -5206,6 +6304,14 @@ mod tests {
         assert_eq!(ids(&made), Some("e2".into()), "mixed: the one both met");
         made.and(&with(&["e3"]));
         assert_eq!(ids(&made), Some("".into()), "none all of them met");
+        // (a rule added since, which the rows so far were checked against as it was: they met it too)
+        let mut made = MadeFor::default();
+        made.meets("k");
+        assert_eq!(ids(&made), None, "no rows: none to have met it");
+        made.and(&with(&["e1"]));
+        made.meets("k");
+        made.and(&with(&["e1", "k"]));
+        assert_eq!(ids(&made), Some("e1,k".into()));
     }
 
     /// A statement still running when another of its transaction fails (an older one whose lock wait it took over, as when
@@ -5216,10 +6322,10 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
-        let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });
+        let here = Some(crate::temp::Named::new("ann~t".into(), at.clone()));
         let stored = Arc::new(TableMeta::with_columns(vec![("a".into(), "Int64".into())]));
         let rules = stored.rules().expect("rules");
         let kept = || crate::temp::SESSION.sync_scope(here.clone(), || keep("held", &stored, vec![], vec![], &rules, 0, None, "t"));
@@ -5234,6 +6340,7 @@ mod tests {
     fn begin_takes_its_modes_and_refuses_what_is_not_built() {
         assert_eq!(crate::text::control("BEGIN ISOLATION LEVEL REPEATABLE READ"), Some("BEGIN"));
         assert_eq!(crate::text::control("START TRANSACTION READ ONLY"), Some("BEGIN"));
+        assert_eq!(crate::text::control("BEGIN READ ONLY, NOT DEFERRABLE"), Some("BEGIN"));
         assert_eq!(crate::text::control("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"), None, "SET TRANSACTION is set.rs's");
         let modes = begin_modes("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").expect("parses");
         assert_eq!(plan(&modes).expect("plans"), (Some(Level::Repeatable), Some(true)));
@@ -5273,6 +6380,26 @@ mod tests {
         assert_eq!(crate::text::control("/* c */ START TRANSACTION READ ONLY"), Some("BEGIN"));
         assert_eq!(crate::text::control("-- c\nROLLBACK"), Some("ROLLBACK"));
         assert_eq!(crate::text::control("/* c */ SELECT 1"), None);
+        // (one between its words or after them is none of them either: `COMMIT -- done` commits)
+        assert_eq!(crate::text::control("COMMIT -- done"), Some("COMMIT"));
+        assert_eq!(crate::text::control("BEGIN /* a load */ READ ONLY"), Some("BEGIN"));
+        assert_eq!(crate::text::control("ROLLBACK --c\nTO a"), Some("ROLLBACK TO"));
+        assert_eq!(crate::text::control("BEGIN -- a block\nINSERT INTO t VALUES (1); END"), None);
+    }
+
+    #[test]
+    fn an_end_may_begin_the_next_transaction() {
+        for sql in ["COMMIT AND CHAIN", "end and chain;", "COMMIT WORK AND CHAIN", "/* c */ COMMIT TRANSACTION AND /* on */ CHAIN"] {
+            assert_eq!(crate::text::control(sql), Some("COMMIT AND CHAIN"), "{sql}");
+        }
+        for sql in ["ROLLBACK AND CHAIN", "ABORT AND CHAIN", "rollback transaction and chain"] {
+            assert_eq!(crate::text::control(sql), Some("ROLLBACK AND CHAIN"), "{sql}");
+        }
+        assert_eq!(crate::text::control("COMMIT AND NO CHAIN"), Some("COMMIT"));
+        assert_eq!(crate::text::control("ROLLBACK WORK AND NO CHAIN"), Some("ROLLBACK"));
+        for sql in ["COMMIT AND", "COMMIT AND CHAIN NOW", "COMMIT PREPARED 'x'", "ROLLBACK PREPARED 'x'", "COMMIT now"] {
+            assert_eq!(crate::text::control(sql), None, "{sql}: refused, never answered as done");
+        }
     }
 
     #[test]
@@ -5301,13 +6428,24 @@ mod tests {
 
     #[test]
     fn an_unlocked_read_keeps_its_floor_for_a_key_locked_later() {
-        // (H2: a transaction read rows unlocked at 5, then locked k at 9: k's point is 5, so a change at 7 refuses)
+        // (H2: a transaction changed rows unlocked at 5, k among them, then locked k at 9: k's point is 5, so a change at 7
+        // refuses. A row it didn't change was read at 9 alone)
+        let key = |k: &str| vec![k.to_string()];
+        let mut by = ByKey { key: key("id"), ..Default::default() };
+        by.live.insert("k".into(), 1);
+        by.gone.insert("moved".into());
         let mut r = Reads { floor: Some(5), ..Default::default() };
-        note(&mut r, Some(vec![vec!["k".to_string()]]), 9);
-        assert_eq!(r.keys[&vec!["k".to_string()]], 5);
+        note(&mut r, Some(vec![key("k"), key("moved"), key("other")]), 9, None, Some(&by));
+        assert_eq!([r.keys[&key("k")], r.keys[&key("moved")], r.keys[&key("other")]], [5, 5, 9]);
+        // (a table without a key: the row's id is among those it took away)
+        let old = RecordBatch::try_from_iter([(crate::text::ROW_ID, Arc::new(Int64Array::from(vec![7])) as ArrayRef)]).unwrap();
+        let c = Changes { old: vec![old], ..Default::default() };
+        let mut r = Reads { floor: Some(5), ..Default::default() };
+        note(&mut r, Some(vec![key("7"), key("8")]), 9, Some(&c), None);
+        assert_eq!([r.keys[&key("7")], r.keys[&key("8")]], [5, 9]);
         let mut fresh = Reads::default();
-        note(&mut fresh, Some(vec![vec!["k".to_string()]]), 9);
-        assert_eq!(fresh.keys[&vec!["k".to_string()]], 9, "without an unlocked read, the grant is the point");
+        note(&mut fresh, Some(vec![key("k")]), 9, None, Some(&by));
+        assert_eq!(fresh.keys[&key("k")], 9, "without an unlocked read, the grant is the point");
     }
 
     #[test]

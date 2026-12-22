@@ -13,7 +13,7 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{internal_err, DFSchema, DataFusionError, Result, ScalarValue};
-use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+use datafusion::execution::{FunctionRegistry, SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
@@ -68,13 +68,33 @@ pub async fn scan(state: &dyn Session, inner: &Arc<dyn TableProvider>, table: &s
 }
 
 /// `sql` over `schema`'s columns, as this session plans it: coerced to their types and simplified (a filter on the
-/// reader's name that names someone else is FALSE by now).
+/// reader's name that names someone else is FALSE by now), but in the node's time zone, never its reader's: the rows a
+/// grant shows are the same whatever zone they are asked for in, as those its filter lets a writer write are.
 fn planned(state: &dyn Session, schema: &SchemaRef, sql: &str) -> Result<Expr> {
     let Some(session) = state.as_any().downcast_ref::<SessionState>() else { return internal_err!("a filter on rows is planned in a session") };
+    let own = in_the_nodes_zone(session)?;
+    let session = own.as_ref().unwrap_or(session);
     let df = DFSchema::try_from(schema.as_ref().clone())?;
     let e = crate::row_filter::printed_expr(session, sql, &df)?; // (in a filter's dialect, never its reader's: 11-20 audit H2)
     let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(Arc::new(df.clone())).build());
     simplifier.simplify(simplifier.coerce(e, &df)?)
+}
+
+/// `state` with the node's own time zone, its functions told of it as SET tells them; None for a session in UTC, or in it.
+fn in_the_nodes_zone(state: &SessionState) -> Result<Option<SessionState>> {
+    let Some(zone) = crate::zones::elsewhere(state.config_options()) else { return Ok(None) };
+    let node = crate::optimize::config(datafusion::prelude::SessionConfig::new()).options().execution.time_zone.clone();
+    if node.as_ref() == Some(&zone) {
+        return Ok(None);
+    }
+    let mut own = state.clone();
+    own.config_mut().options_mut().execution.time_zone = node;
+    let config = own.config().options().clone();
+    let told: Vec<_> = own.scalar_functions().values().filter_map(|f| f.inner().with_updated_config(&config).map(Arc::new)).collect();
+    for f in told {
+        own.register_udf(f)?;
+    }
+    Ok(Some(own))
 }
 
 /// Can `e`, a condition already coerced to its columns' types, be worked out on a row its reader's grant hides, and tell

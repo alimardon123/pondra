@@ -74,8 +74,16 @@ impl Options {
     fn is_empty(&self) -> bool { *self == Options::default() }
 }
 
+impl Param {
+    /// Its name, if it has one (Postgres's unnamed parameters are numbered here).
+    pub fn named(&self) -> Option<&str> { Some(self.name.as_str()).filter(|n| !n.chars().all(|c| c.is_ascii_digit())) }
+}
+
 impl Routine {
     pub fn python(&self) -> bool { self.language == "python" }
+
+    /// Is its body one SQL expression, `RETURN x * 2`, not a query or a program in a string?
+    pub(crate) fn is_expression(&self) -> bool { self.kind == Kind::Macro && !self.python() && parse_expr(&self.body).is_ok() }
 
     /// What SQL calls it: a function (a macro, if made as one) or a procedure.
     pub fn what(&self) -> &'static str {
@@ -712,15 +720,45 @@ impl<'a> Expander<'a> {
         self.all.get(&name).filter(|r| r.kind == kind).map(|r| (name, r))
     }
 
+    /// A Python function's call as its DataFusion function takes it: every argument, in order, cast
+    /// to its parameter's type, under the name it is registered by.
+    fn whole(&self, name: &str, r: &Routine, args: &[FunctionArg]) -> Result<(ast::ObjectName, Vec<FunctionArg>)> {
+        let values = typed(r, arguments_by(name, r, args, |d| self.default(name, r, d))?)?;
+        let args = r.params.iter().map(|p| FunctionArg::Unnamed(FunctionArgExpr::Expr(values[&p.name].clone()))).collect();
+        let name = match r.kind {
+            Kind::Table => ast::Ident::new(name), // (DataFusion looks a table function up by its name as written)
+            _ => ast::Ident::with_quote('"', name),
+        };
+        Ok((ast::ObjectName::from(vec![name]), args))
+    }
+
+    /// A parameter's default, taken where a call gives it no value: the functions it calls put in, as those of a value the call
+    /// gives are by then.
+    fn default(&self, name: &str, r: &Routine, d: &str) -> Result<Expr> {
+        let mut e = parse_expr(d)?;
+        self.within(name, r, &mut e, vec![])?;
+        Ok(e)
+    }
+
+    /// `part` of the function `name`, `r` (its body, a parameter's default), with the functions it calls put in: a lake
+    /// function's are the lake's, whatever the session made, and one of the session's own calls its own too.
+    fn within<T: ast::VisitMut>(&self, name: &str, r: &Routine, part: &mut T, scopes: Vec<Option<Scope<'a>>>) -> Result<()> {
+        let all = if std::ptr::eq(self.all, self.lake) || self.lake.get(name) == Some(r) { self.lake } else { self.all };
+        match crate::walk::visit_mut(part, &mut Expander { all, depth: self.depth + 1, scopes, ..*self }) {
+            ControlFlow::Break(e) => Err(e),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    }
+
     /// The body with the arguments in its parameters' places (`p`, or `$1`), cast to their types,
     /// its own function calls expanded; and the arguments.
     fn call<T: ast::VisitMut + ast::Visit>(&self, name: &str, r: &Routine, args: &[FunctionArg], mut body: T) -> Result<(T, Vec<Expr>)> {
         ensure!(self.depth < 16, "{name}: functions calling functions 16 deep (a loop?)");
-        let mut values = arguments(name, r, args)?;
+        let mut values = arguments_by(name, r, args, |d| self.default(name, r, d))?;
         if crate::text::mentions(&r.body, "from") {
             let theirs = names_in(&body);
             for v in values.values_mut() {
-                self.qualify(v).map_err(|e| e.context(format!("{name}'s argument {v}")))?;
+                self.qualify(v).map_err(|e| e.context(format!("{name}'s argument {}", crate::text::print(&*v))))?;
                 // A column named by a relation the body names too would be read as the body's.
                 let mut clash = None;
                 let _ = crate::walk::visit_expressions(v, |x| {
@@ -730,7 +768,7 @@ impl<'a> Expander<'a> {
                     ControlFlow::<()>::Continue(())
                 });
                 if let Some(q) = clash.filter(|_| !queries_in(v)) {
-                    bail!("{name}'s argument {v} is a column of {q}, and {name} reads {q} too: name it otherwise in the query (FROM {q} AS x)");
+                    bail!("{name}'s argument {} is a column of {q}, and {name} reads {q} too: name it otherwise in the query (FROM {q} AS x)", crate::text::print(&*v));
                 }
             }
         }
@@ -761,11 +799,7 @@ impl<'a> Expander<'a> {
             }
             ControlFlow::<()>::Continue(())
         });
-        // (a lake function's body calls the lake's functions, whatever the session made: one of its own calls its own too)
-        let all = if std::ptr::eq(self.all, self.lake) || self.lake.get(name) == Some(r) { self.lake } else { self.all };
-        if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut body, &mut Expander { all, depth: self.depth + 1, scopes: self.scopes.clone(), ..*self }) {
-            return Err(e);
-        }
+        self.within(name, r, &mut body, self.scopes.clone())?;
         // (a body calling functions several times grows as theirs do: four calls, ten deep, are a
         // million expressions, which took the node's memory before anything was planned)
         let mut n = 0;
@@ -895,18 +929,6 @@ pub(crate) fn filled(template: &str, parts: &[Expr], each: fn(Expr) -> Expr) -> 
     Ok(e)
 }
 
-/// A Python function's call as its DataFusion function takes it: every argument, in order, cast
-/// to its parameter's type, under the name it is registered by.
-fn whole(name: &str, r: &Routine, args: &[FunctionArg]) -> Result<(ast::ObjectName, Vec<FunctionArg>)> {
-    let values = typed(r, arguments(name, r, args)?)?;
-    let args = r.params.iter().map(|p| FunctionArg::Unnamed(FunctionArgExpr::Expr(values[&p.name].clone()))).collect();
-    let name = match r.kind {
-        Kind::Table => ast::Ident::new(name), // (DataFusion looks a table function up by its name as written)
-        _ => ast::Ident::with_quote('"', name),
-    };
-    Ok((ast::ObjectName::from(vec![name]), args))
-}
-
 impl VisitorMut for Expander<'_> {
     type Break = anyhow::Error;
 
@@ -975,7 +997,7 @@ impl VisitorMut for Expander<'_> {
             _ => vec![],
         };
         if r.python() {
-            return match whole(&name, r, &args) {
+            return match self.whole(&name, r, &args) {
                 Ok((n, args)) => {
                     f.name = n;
                     f.args = FunctionArguments::List(ast::FunctionArgumentList { duplicate_treatment: None, args, clauses: vec![] });
@@ -1059,7 +1081,7 @@ impl VisitorMut for Expander<'_> {
         let TableFactor::Table { name, alias, args: Some(args), .. } = t else { return ControlFlow::Continue(()) };
         let Some((found, r)) = self.find(name, Kind::Table) else { return ControlFlow::Continue(()) };
         if r.python() {
-            return match whole(&found, r, &args.args) {
+            return match self.whole(&found, r, &args.args) {
                 Ok((n, a)) => {
                     (*name, args.args) = (n, a);
                     if alias.is_none() {
@@ -1092,7 +1114,10 @@ impl VisitorMut for Expander<'_> {
 
 /// Each parameter's argument: by position, then by name (`rate := 0.3`, `rate => 0.3`), then its
 /// default.
-pub(crate) fn arguments(name: &str, r: &Routine, given: &[FunctionArg]) -> Result<HashMap<String, Expr>> {
+pub(crate) fn arguments(name: &str, r: &Routine, given: &[FunctionArg]) -> Result<HashMap<String, Expr>> { arguments_by(name, r, given, parse_expr) }
+
+/// `arguments`, a default read by `default`.
+fn arguments_by(name: &str, r: &Routine, given: &[FunctionArg], default: impl Fn(&str) -> Result<Expr>) -> Result<HashMap<String, Expr>> {
     let a = args(name, given)?;
     let mut out = HashMap::new();
     for (i, e) in a.given.into_iter().enumerate() {
@@ -1106,7 +1131,7 @@ pub(crate) fn arguments(name: &str, r: &Routine, given: &[FunctionArg]) -> Resul
     for p in &r.params {
         if !out.contains_key(&p.name) {
             let d = p.default.as_deref().with_context(|| format!("{name}: no value for {}", p.name))?;
-            out.insert(p.name.clone(), parse_expr(d)?);
+            out.insert(p.name.clone(), default(d)?);
         }
     }
     Ok(out)

@@ -52,6 +52,7 @@ pub struct Parts {
     pub tables: Arc<tokio::sync::Mutex<crate::tier::Tables>>, // what this node knows of each table: for the leader's tiering rounds and /metrics (`tier::refresh`)
     pub log_pass: Arc<tokio::sync::Mutex<crate::tier::LogPass>>, // the log as far as the leader's last round read it (`tier::LogPass`)
     pub merging: Arc<tokio::sync::Mutex<()>>, // held by a compaction step's merges, run outside the lake's lock: one step's at a time (`App::compact_step`)
+    pub turns: &'static Turns,       // what its queries wait for (`turns`)
 }
 
 /// Recent query results. By default a result is reused only while what it was made from is as it was (`KeptBy`: the
@@ -148,8 +149,8 @@ impl App {
 }
 
 tokio::task_local! {
-    /// Set while this task holds one of the node's query turns (`App::query_listed`).
-    static TURN: ();
+    /// The query turn of the statement this task runs (`App::query_listed`).
+    static TURN: Turn;
     /// Set around the query whose answer a door sends back (`answering`).
     static ANSWERING: ();
 }
@@ -174,26 +175,84 @@ pub fn cut(batches: Vec<RecordBatch>, cap: Option<u64>) -> anyhow::Result<(Vec<R
 /// they asked, and a query that waits `PONDRA_QUEUE_SECS` (60) for one is refused (53300). Without
 /// them a burst of clients ran at once, and the memory they used was DataFusion's to count only in
 /// part (see `query::collect`), so the node could run out of it.
-struct Turns {
+pub struct Turns {
     turns: tokio::sync::Semaphore,
     most: usize,
     wait: Duration,
 }
 
-static TURNS: std::sync::LazyLock<Turns> = std::sync::LazyLock::new(|| {
-    let most = crate::env::value::<usize>("PONDRA_QUERIES").max(1);
-    Turns { turns: tokio::sync::Semaphore::new(most), most, wait: crate::env::secs("PONDRA_QUEUE_SECS") }
-});
+static TURNS: std::sync::LazyLock<Turns> = std::sync::LazyLock::new(|| Turns::new(crate::env::value("PONDRA_QUERIES")));
 
-/// A turn for one query, once it is its turn (in line, counted as waiting), or 53300.
-async fn turn() -> anyhow::Result<(tokio::sync::SemaphorePermit<'static>, crate::metrics::Now)> {
-    let waiting = crate::metrics::Now::new(&crate::metrics::WAITING);
-    let got = tokio::time::timeout(TURNS.wait, TURNS.turns.acquire()).await;
-    drop(waiting);
-    match got {
-        Ok(Ok(permit)) => Ok((permit, crate::metrics::Now::new(&crate::metrics::RUNNING))),
-        _ => Err(crate::codes::coded("53300", format!("this node is running {} queries, its most at once (PONDRA_QUERIES): try again, or ask another node", TURNS.most))),
+/// The turns `node`'s queries take: its process's, whose nodes share the memory they use.
+#[cfg_attr(not(test), allow(unused_variables))]
+pub fn turns(node: &crate::node_state::NodeState) -> &'static Turns {
+    #[cfg(test)] // (a test's node told how many has its own: a test that takes them all would hold up the others in its process)
+    if let Some(most) = node.settings.parse("PONDRA_QUERIES") {
+        return Box::leak(Box::new(Turns::new(most)));
     }
+    &TURNS
+}
+
+/// A turn taken: its place among those that run, and in the gauge that counts them.
+type Taken = (tokio::sync::SemaphorePermit<'static>, crate::metrics::Now);
+
+impl Turns {
+    fn new(most: usize) -> Turns {
+        let most = most.max(1);
+        Turns { turns: tokio::sync::Semaphore::new(most), most, wait: crate::env::secs("PONDRA_QUEUE_SECS") }
+    }
+
+    /// A turn for one query, once it is its turn (in line, counted as waiting), or 53300 past `most`. The line is in the order
+    /// they came, so one that waits for as long as it takes (None) isn't kept out by those that come after it.
+    async fn turn(&'static self, most: Option<Duration>) -> anyhow::Result<Taken> {
+        let waiting = crate::metrics::Now::new(&crate::metrics::WAITING);
+        let got = match most {
+            Some(most) => tokio::time::timeout(most, self.turns.acquire()).await,
+            None => Ok(self.turns.acquire().await),
+        };
+        drop(waiting);
+        match got {
+            Ok(Ok(permit)) => Ok((permit, crate::metrics::Now::new(&crate::metrics::RUNNING))),
+            _ => Err(crate::codes::coded("53300", format!("this node is running {} queries, its most at once (PONDRA_QUERIES): try again, or ask another node", self.most))),
+        }
+    }
+}
+
+/// One query's turn, from its start until its answer is handed over whole. It is let go of while nobody takes that answer
+/// (`rests`: a portal read in part, a client that stopped reading), for the query runs nothing then: sixteen such portals
+/// kept every other client of a node waiting.
+struct Turn {
+    of: &'static Turns,
+    taken: std::sync::Mutex<Option<Taken>>, // (None: it rests)
+}
+
+impl Turn {
+    fn taken(&self) -> std::sync::MutexGuard<'_, Option<Taken>> { self.taken.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+/// How long a door may take none of an answer before its query's turn goes to the next in line: longer than a client that
+/// reads is between two pieces, so its query stands in line once.
+const RESTS_AFTER: Duration = Duration::from_secs(1);
+
+/// `wait`, for its door to take more of the answer of the query this task runs: past `RESTS_AFTER` with its turn let go of.
+pub async fn rests<T>(wait: impl std::future::Future<Output = T>) -> T {
+    let mut wait = std::pin::pin!(wait);
+    if let Ok(taken) = tokio::time::timeout(RESTS_AFTER, wait.as_mut()).await {
+        return taken;
+    }
+    let _ = TURN.try_with(|t| t.taken().take());
+    wait.await
+}
+
+/// Takes a turn again for the query this task runs, where it let go of its own (`rests`): in line as any other, before more
+/// of its plan runs, but never refused one: its client has rows of it, and its own timeout, a cancel or its client's going
+/// ends the wait.
+pub async fn goes_on() -> anyhow::Result<()> {
+    if let Ok(Some(turns)) = TURN.try_with(|t| t.taken().is_none().then_some(t.of)) {
+        let taken = turns.turn(None).await?;
+        TURN.with(|t| *t.taken() = Some(taken));
+    }
+    Ok(())
 }
 
 /// Each table's job, four at a time: the answers of those that worked, and a line for `failed`
@@ -239,7 +298,7 @@ fn catalog_reads(query: &str) -> (bool, bool) { crate::pg_catalog::reads(query) 
 
 /// The words that make an answer move, as `moves` finds them: the clock, random values, the session's user, sequences, the
 /// catalog's views that change without a commit. A word that is one of a longer name's end (`mynow()`) isn't one.
-const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transaction_timestamp(", "clock_timestamp(", "timeofday(", "get_current_timestamp(", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
+const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transaction_timestamp(", "clock_timestamp(", "timeofday(", "get_current_timestamp(", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "lastval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
 
 /// Does `text` name a word that makes its answer move (`MOVING`), an `AT (OFFSET => …)` (a moment that moves: n seconds before
 /// now) or a file's `ext:` name? A word counts only where a word starts (`pondra_uuid(x)` reads its argument, `uuid()` makes one),
@@ -324,7 +383,7 @@ impl App {
         if crate::query::sent() {
             return Some(Why::Sent);
         }
-        if crate::lists::now(query) {
+        if crate::lists::of_a_node(query) {
             return Some(Why::ListNow);
         }
         if crate::temp::mentioned(query) {
@@ -348,7 +407,7 @@ impl App {
         if crate::txn::open() {
             return Some(Why::Txn);
         }
-        if crate::set::any() {
+        if crate::spmd::keeps_session(&self.lake).await {
             return Some(Why::Settings);
         }
         if crate::vars::mentioned(query) {
@@ -409,15 +468,15 @@ impl App {
         said.unwrap_or_else(|e| crate::guard::Choice::here(crate::guard::Why::Failed(format!("{e:#}"))))
     }
 
-    /// A query on one of the node's turns (`TURNS`): a query run inside another one this task runs
+    /// A query on one of the node's turns (`Turns`): a query run inside another one this task runs
     /// (a procedure's, a view's) is served by the turn its caller holds, never waiting for one.
     /// `tree`: `query`'s parse, when the caller has it (`query_front`); `params`: its placeholders' values (`engine::bound`).
     async fn query_listed(&self, query: &str, tree: Option<&crate::context::Parsed>, params: &crate::engine::Params, spread: Option<&str>, files: bool, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
         if TURN.try_with(|_| ()).is_ok() {
             return self.run_query(query, tree, params, spread, files, false, scope).await; // (a query inside another one: never the door's answer)
         }
-        let _turn = turn().await?; // (held until the answer is made)
-        TURN.scope((), self.run_query(query, tree, params, spread, files, true, scope)).await
+        let taken = std::sync::Mutex::new(Some(self.turns.turn(Some(self.turns.wait)).await?));
+        TURN.scope(Turn { of: self.turns, taken }, self.run_query(query, tree, params, spread, files, true, scope)).await
     }
 
     /// `top`: the query a door sent (it took a turn), whose answer may go to the door in pieces (`query::collect_or_send`).
@@ -1026,10 +1085,10 @@ impl App {
     pub(crate) async fn remembers(&self, query: &str, scope: &crate::rights::Scope) -> Option<u64> {
         let asks = |text: &str| moves(text) || (crate::past_names::mentioned(text) && moves(&crate::past_names::spelled(text)));
         let volatile = asks(query) // (a catalog's answer is kept under its speaker too, or not at all: `version_for`)
-            || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)
+            || crate::lists::of_a_node(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes; `pondra.settings` too: `set::on_node`)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
-            || crate::set::any() // (and its settings may change the answer)
-            || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || catalog_reads(&t).1)) // (and so may a view it reads: `now()`, files, `pondra.parts`)
+            || crate::set::any() // (and its settings may change the answer; its time zone is in the key: `remembered`)
+            || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || catalog_reads(&t).1 || crate::lists::of_a_node(&t))) // (and so may a view it reads: `now()`, files, `pondra.parts`)
             || crate::routines::volatile(&self.lake, query, scope).await // (a Python function may answer differently each time)
             || (crate::path::current(&self.lake, scope).is_some() && crate::path::reads_current(&self.lake, query).await) // (a view's current_schema() is its reader's: not one answer for every session)
             || scope.limits().and_then(|l| l.measure_checks()) == Some(crate::users::Checks::Off); // (a role that says MEASURE_CHECKS OFF is told nothing: an answer made for it isn't one for a reader the checks tell, or refuse)
@@ -1054,11 +1113,17 @@ impl App {
     /// and the bytes to keep and share, when it has them; one that leaves none (an error, or a big
     /// answer) leaves each caller it covered to run on its own. Its own caller takes its answer as it
     /// is: a door that takes rows never decodes the bytes its own run just encoded (`Takes::KeptRows`).
+    /// A session in a time zone of its own asks and keeps under that zone (`set::zone`), so its answers are those of the
+    /// sessions in it alone; every other's are under `key` as it is.
     pub(crate) async fn remembered<T, F, Fut>(&self, key: String, query: &str, version: u64, stale: Option<Duration>, scope: &crate::rights::Scope, run: F) -> anyhow::Result<Kept<T>>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<(Option<bytes::Bytes>, T)>>,
     {
+        let key = match crate::set::zone() {
+            Some(zone) => format!("{zone}\n{key}"),
+            None => key,
+        };
         if let Some(body) = self.results.get(&key, version, stale, &self.lake.cat) {
             crate::chosen::note(|| "remembered".into());
             return Ok(Kept::Bytes(body));
@@ -1124,7 +1189,29 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::moves;
+    use super::{moves, Turns};
+    use std::time::Duration;
+
+    /// A query that has begun waits for its turn again for as long as it takes, and gets it before those that came after it; one
+    /// that hasn't is refused past its wait (a slow client's read, begun, was refused after some of its rows).
+    #[tokio::test(start_paused = true)]
+    async fn a_query_that_has_begun_is_never_refused_its_turn() {
+        let turns: &'static Turns = Box::leak(Box::new(Turns::new(1)));
+        let short = Some(Duration::from_secs(1));
+        let held = turns.turn(short).await.unwrap();
+        let again = tokio::spawn(turns.turn(None));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(!again.is_finished());
+        assert_eq!(crate::codes::of(&turns.turn(short).await.err().expect("refused")), "53300");
+        let later = tokio::spawn(turns.turn(None));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(held);
+        let begun = again.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!later.is_finished(), "in the order they came");
+        drop(begun);
+        drop(later.await.unwrap().unwrap());
+    }
 
     /// Each word is found where a word starts, and only there: `now()` in `now()` and `NOW()`, `pondra.history` in a
     /// table's name, `uuid(` after a space but not in `pondra_uuid(`.

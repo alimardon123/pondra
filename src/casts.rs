@@ -200,7 +200,7 @@ fn has_nan(c: &ArrayRef) -> bool {
 /// The refusal of a number that won't go into `t`: Postgres's range words for the integer types it has (smallint, integer,
 /// bigint, NaN and the infinities too), 22003 for a decimal, and Arrow's words, as 22003, for an integer Postgres has no
 /// type for (Int8, the unsigned ones). Any other target keeps Arrow's error.
-fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
+pub(crate) fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
     match t {
         DataType::Int16 => external("smallint out of range", "22003"),
         DataType::Int32 => external("integer out of range", "22003"),
@@ -361,7 +361,7 @@ impl ScalarUDFImpl for Text {
 }
 
 /// Is a value of this type a list, a struct or a map: one whose text `nested_text` writes.
-fn nested(t: &DataType) -> bool {
+pub(crate) fn nested(t: &DataType) -> bool {
     matches!(t, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) | DataType::Struct(_) | DataType::Map(..))
 }
 
@@ -662,12 +662,17 @@ fn postgres_float(a: &dyn Array, text: String) -> String {
     }
 }
 
-/// An item's text as it sits in Postgres's array text: as it is when a bare word reads back the same, else in double quotes
-/// with each `"` and `\` inside after a `\`. Bare is not empty, not NULL (any case), and holds no quote, backslash, brace,
-/// comma or ASCII white space (a vertical tab too).
-fn array_quoted(t: &str, s: &mut String) {
-    let special = |c: char| matches!(c, '"' | '\\' | '{' | '}' | ',') || c.is_ascii_whitespace() || c == '\x0B';
-    if !t.is_empty() && !t.eq_ignore_ascii_case("NULL") && !t.chars().any(special) {
+/// Does an item's text read back the same as a bare word in Postgres's array text: it is not empty, not NULL (any case), and
+/// holds no quote, backslash, brace, comma or ASCII white space (a vertical tab too).
+pub(crate) fn array_bare(t: &[u8]) -> bool {
+    let special = |b: &u8| matches!(b, b'"' | b'\\' | b'{' | b'}' | b',' | b'\x0B') || b.is_ascii_whitespace();
+    !t.is_empty() && !t.eq_ignore_ascii_case(b"NULL") && !t.iter().any(special)
+}
+
+/// An item's text as it sits in Postgres's array text: as it is when it may be bare (`array_bare`), else in double quotes
+/// with each `"` and `\` inside after a `\`.
+pub(crate) fn array_quoted(t: &str, s: &mut String) {
+    if array_bare(t.as_bytes()) {
         s.push_str(t);
         return;
     }
@@ -838,7 +843,7 @@ impl AnalyzerRule for Rounds {
 }
 
 /// The schema a plan's expressions are over: its inputs' columns, and a table scan's own (its filters name them).
-fn plan_schema(plan: &LogicalPlan) -> Result<DFSchema> {
+pub(crate) fn plan_schema(plan: &LogicalPlan) -> Result<DFSchema> {
     let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
     if let LogicalPlan::TableScan(ts) = plan {
         schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?); // (its filters name its own columns)
@@ -875,17 +880,11 @@ impl crate::registry::Section for CastReaders {
 #[derive(Debug)]
 pub struct TextCasts(pub Vec<CastReader>);
 
-/// Whether the session's clock is its zone's wall clock (`zones::udf`): a zone other than UTC. `TextCasts`' look and its
-/// rewrite both ask it.
-fn wall_on(config: &ConfigOptions) -> bool {
-    !crate::zones::is_utc(config.execution.time_zone.as_deref())
-}
-
 impl Looks for TextCasts {
-    /// Whether an expression casts to text, or is a cast an extension's reader takes, or a zoned timestamp's cast to a plain one
-    /// where the wall clock is on (asked last: it reads the zone). Its look, and the rule's skip, ask it of each expression.
-    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool {
-        to_text(e) || joins(e) || self.0.iter().any(|r| (r.takes)(e)) || (to_local(e) && wall_on(config))
+    /// Whether an expression casts to text, or is a cast an extension's reader takes. Its look, and the rule's skip, ask it of each
+    /// expression.
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        to_text(e) || joins(e) || self.0.iter().any(|r| (r.takes)(e))
     }
 }
 
@@ -895,8 +894,6 @@ impl AnalyzerRule for TextCasts {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        // (a session in UTC keeps Arrow's cast: a zoned timestamp's clock is UTC's already; another zone's is `zones`' clock)
-        let wall = wall_on(config).then(|| crate::zones::udf(config));
         plan.transform_up_with_subqueries(|plan| {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             if !wants(self, &plan, config) {
@@ -904,39 +901,11 @@ impl AnalyzerRule for TextCasts {
             }
             let schema = plan_schema(&plan)?;
             crate::optimize::named_exprs(plan, &mut |e| {
-                e.transform_up(|e| {
-                    let e = match &wall {
-                        Some(w) => wall_cast(e, &schema, w)?,
-                        None => Transformed::no(e),
-                    };
-                    self.0.iter().try_fold(e.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema)))
-                })
+                e.transform_up(|e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
             })
         })
         .data()
     }
-}
-
-/// A cast of a zoned timestamp to a plain TIMESTAMP as a cast of `pondra_at_time_zone(x)` (`zones::udf` for the session's zone):
-/// the wall clock in the session's zone, as Postgres gives it. A cast to microseconds needs no cast after the function.
-fn wall_cast(e: Expr, schema: &DFSchema, wall: &ScalarUDF) -> Result<Transformed<Expr>> {
-    let plain = match &e {
-        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => match field.data_type() {
-            DataType::Timestamp(unit, None) if expr.get_type(schema).is_ok_and(|t| matches!(t, DataType::Timestamp(_, Some(_)))) => Some((expr.as_ref().clone(), *unit)),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some((value, unit)) = plain else { return Ok(Transformed::no(e)) };
-    let clock = wall.call(vec![value]);
-    if unit == TimeUnit::Microsecond {
-        return Ok(Transformed::yes(clock));
-    }
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(clock), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(clock), c.field)),
-        e => e,
-    }))
 }
 
 /// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval or a Duration), not by Arrow's cast.
@@ -1008,19 +977,15 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if !value.get_type(schema).is_ok_and(|t| leaf_written(&t)) {
         return Ok(Transformed::no(e));
     }
-    let text = |v: Expr| Box::new(WHOLE[3].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(text(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
-        e => e,
-    }))
+    Ok(Transformed::yes(recast(e, |v| WHOLE[3].call(vec![v]))))
 }
 
-/// Is `e` a cast to a TIMESTAMP with no zone?
-fn to_local(e: &Expr) -> bool {
+/// `e`, a cast or a TRY_CAST, as the same cast of `f` of its value.
+pub(crate) fn recast(e: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
     match e {
-        Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => matches!(field.data_type(), DataType::Timestamp(_, None)),
-        _ => false,
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(f(*c.expr)), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(f(*c.expr)), c.field)),
+        e => e,
     }
 }
 
@@ -1117,12 +1082,7 @@ fn listed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if !value.get_type(schema).is_ok_and(|t| nested(&t)) {
         return Ok(Transformed::no(e));
     }
-    let text = |v: Expr| Box::new(WHOLE[2].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(text(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
-        e => e,
-    }))
+    Ok(Transformed::yes(recast(e, |v| WHOLE[2].call(vec![v]))))
 }
 
 /// Is `e` a call of one of these functions: a value already cut, as `spark_sql('…')`'s casts arrive. Its
@@ -1141,12 +1101,7 @@ fn rounded(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if already_cut(value) || !value.get_type(schema).is_ok_and(|v| fractional(&v)) {
         return Ok(Transformed::no(e));
     }
-    let cut = |v: Expr| Box::new(WHOLE[0].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(cut(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(cut(*c.expr), c.field)),
-        e => e,
-    }))
+    Ok(Transformed::yes(recast(e, |v| WHOLE[0].call(vec![v]))))
 }
 
 /// The mark on a written value's field that says its text or date is wall-clock time in a zone, the zone its value (a region,
@@ -1478,6 +1433,89 @@ mod tests {
             let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
             assert_eq!(got, text, "{sql}");
         }
+    }
+
+    /// A zone in a DATE's or a TIME's text is dropped, as a TIMESTAMP's is: the day and the time it writes, whatever the zone.
+    #[tokio::test]
+    async fn a_dates_and_a_times_text_drop_the_zone_they_name() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, text) in [
+            ("SELECT CAST(CAST('2026-01-31 +00' AS DATE) AS VARCHAR)", "2026-01-31"),
+            ("SELECT CAST(DATE '2026-01-31 23:11:12-02' AS VARCHAR)", "2026-01-31"),
+            ("SELECT CAST(TIME '10:11:12+02' AS VARCHAR)", "10:11:12"),
+            ("SELECT CAST(TRY_CAST('10:11:12Z' AS TIME) AS VARCHAR)", "10:11:12"),
+            ("SELECT CAST(CAST('2026-01-31 +00' AS TIMESTAMP) AS VARCHAR)", "2026-01-31 00:00:00"),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), text, "{sql}");
+        }
+    }
+
+    /// A time's text with no seconds is one, a column's as a literal's; and a list's items are read as lone texts are, under a
+    /// cast and a TRY_CAST (Postgres 16.15's answers).
+    #[tokio::test]
+    async fn a_times_text_is_read_the_same_in_a_column_and_a_list() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (value, text) in [
+            ("CAST(x AS TIMESTAMP)", "2024-01-01 10:00:00"),
+            ("CAST(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05'] AS TIMESTAMP[])[2]", "2024-01-02 11:30:00"),
+            ("CAST(ARRAY[x, NULL] AS TIMESTAMP[])[1]", "2024-01-01 10:00:00"),
+            ("CAST(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05'] AS TIMESTAMPTZ[])[2]", "2024-01-02 06:30:00+00"),
+            ("CAST(ARRAY[x] AS TIMESTAMPTZ[])[1]", "2024-01-01 10:00:00+00"),
+            ("CAST(ARRAY['1 day', '03:04'] AS INTERVAL[])[2]", "03:04:00"),
+            ("CAST(ARRAY[ARRAY['1 day'], ARRAY['03:04']] AS INTERVAL[][])[2][1]", "03:04:00"),
+            ("coalesce(CAST(TRY_CAST(ARRAY['1 day', 'soon'] AS INTERVAL[])[2] AS VARCHAR), 'none')", "none"),
+        ] {
+            let sql = format!("SELECT CAST({value} AS VARCHAR) FROM (VALUES ('2024-01-01 10:00')) AS v(x)");
+            let batches = ctx.sql(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), text, "{sql}");
+        }
+    }
+
+    /// A cast that keeps no order (`disorders`) leaves out no rows, whoever wrote it (`arrow_cast` too), and sorts what it is
+    /// asked to; one that keeps it still prunes. A plan analyzed twice holds one mark a cast.
+    #[tokio::test]
+    async fn a_cast_that_keeps_no_order_leaves_no_rows_out() {
+        use datafusion::common::{pruning::PrunableStatistics, stats::Precision, tree_node::TreeNodeRecursion, ColumnStatistics, Statistics};
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let rows = "SELECT * FROM (VALUES (TIMESTAMP '2024-03-01 09:00:00', -5), (TIMESTAMP '2024-03-01 10:00:00', 0), (TIMESTAMP '2024-03-02 08:00:00', 5)) v(ts, n)";
+        let rows = ctx.sql(rows).await.unwrap().collect().await.unwrap().remove(0);
+        ctx.register_batch("t", rows.clone()).unwrap();
+        let at = |c: usize, i: usize| Precision::Exact(ScalarValue::try_from_array(rows.column(c), i).unwrap());
+        let ends = |c: usize| ColumnStatistics { min_value: at(c, 0), max_value: at(c, 2), null_count: Precision::Exact(0), ..ColumnStatistics::new_unknown() };
+        let file = Statistics { num_rows: Precision::Exact(3), total_byte_size: Precision::Absent, column_statistics: vec![ends(0), ends(1)] };
+        let stats = PrunableStatistics::new(vec![Arc::new(file)], rows.schema());
+        for (filter, kept, count) in [
+            ("ts::time = '10:00:00'", true, 1),
+            ("ts::time >= '09:00:00'", true, 2),
+            ("TRY_CAST(ts AS TIME) = '10:00:00'", true, 1),
+            ("arrow_cast(ts, 'Time64(Microsecond)') = '10:00:00'", true, 1),
+            ("n::boolean IS NOT DISTINCT FROM false", true, 1),
+            ("ts::date = '2024-03-01'", true, 2),
+            ("ts::date = '2024-03-03'", false, 0),
+            ("n::double > 5.5", false, 0),
+        ] {
+            let df = ctx.sql(&format!("SELECT * FROM t WHERE {filter}")).await.unwrap_or_else(|e| panic!("{filter}: {e}"));
+            let mut asked = vec![];
+            df.clone().into_optimized_plan().unwrap().apply(|p| {
+                if let LogicalPlan::Filter(f) = p {
+                    asked.push(f.predicate.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            }).unwrap();
+            assert_eq!(asked.len(), 1, "{filter}");
+            assert_eq!(crate::scan::may_match(&stats, &asked, &rows.schema()), [kept], "{filter}: {}", asked[0]);
+            assert_eq!(df.count().await.unwrap(), count, "{filter}");
+        }
+        let sorted = ctx.sql("SELECT n FROM (SELECT * FROM t ORDER BY ts LIMIT 3) ORDER BY ts::time").await.unwrap().collect().await.unwrap();
+        let sorted: Vec<i64> = sorted.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+        assert_eq!(sorted, [5, -5, 0], "by the time of day, not as the rows stood");
+        let (state, mut plan) = (ctx.state(), ctx.sql("SELECT n FROM t WHERE ts::time = '10:00:00'").await.unwrap().into_unoptimized_plan());
+        for _ in 0..2 {
+            plan = Rounds.analyze(plan, state.config_options()).unwrap();
+        }
+        let text = plan.display_indent().to_string();
+        assert_eq!(text.matches("pondra_narrowed").count(), 1, "{text}");
     }
 
     /// DuckDB's `MAP(K, V)` as a cast's type (`column_sql::Named`), typed as `MAP {…}` types one, and a map's value a map too.

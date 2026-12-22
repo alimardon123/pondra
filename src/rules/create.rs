@@ -16,6 +16,12 @@ use super::{Column, Table};
 pub use crate::table_record::{Constraint, Kind};
 
 
+/// Does `c` declare a FOREIGN KEY, a column's or the table's?
+pub fn references(c: &ast::CreateTable) -> bool {
+    let column = |c: &ast::ColumnDef| c.options.iter().any(|o| matches!(o.option, ast::ColumnOption::ForeignKey(_)));
+    c.constraints.iter().any(|k| matches!(k, ast::TableConstraint::ForeignKey(_))) || c.columns.iter().any(column)
+}
+
 /// Is a PRIMARY KEY (a column's or the table's) said NOT ENFORCED: a fact, not the table's key?
 pub fn informational(c: &Option<ast::ConstraintCharacteristics>) -> bool { matches!(c, Some(c) if c.enforced == Some(false)) }
 
@@ -218,7 +224,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
 
 // ---------------------------------------------------------------- identity columns (`seq.rs`)
 
-pub use crate::table_record::{Identity, Opt};
+pub use crate::table_record::{identity_default, Identity, Opt};
 pub use crate::sequencer::{options_sql, shape, Shape};
 
 /// The parser's options (an identity column's), checked.
@@ -369,9 +375,6 @@ pub fn identity_sequence(table: &str, column: &str) -> String {
     let (schema, t) = crate::text::split(table);
     crate::text::join(schema, &format!("{t}_{column}_seq"))
 }
-
-/// The DEFAULT of an identity column that counts in `sequence`: `nextval('…')`, the name's quotes doubled.
-pub fn identity_default(sequence: &str) -> String { format!("nextval('{}')", sequence.replace('\'', "''")) }
 
 // ---------------------------------------------------------------- types (`types.rs`)
 
@@ -605,6 +608,9 @@ pub struct Declared {
 
 /// What `c` declares (see `Declared`). Its refusals are the node's, with the same codes and words.
 pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
+    if c.on_commit.is_some() && !c.temporary {
+        return Err(crate::codes::coded("42P16", "ON COMMIT can only be used on temporary tables"));
+    }
     // (a column as SQL names it: unquoted, in lower case; quoted, as written, as the table's columns are)
     let name = |e: &ast::Expr| match e {
         ast::Expr::Identifier(i) => ident(i),
@@ -1241,7 +1247,8 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 17] = [
+    const REFUSED: [(&str, &str, &str); 18] = [
+        ("CREATE TABLE t (a INT) ON COMMIT DELETE ROWS", "42P16", "ON COMMIT can only be used on temporary tables"),
         ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a FOREIGN KEY is taken NOT ENFORCED"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
         ("CREATE TABLE t (a INT, UNIQUE (a) DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),

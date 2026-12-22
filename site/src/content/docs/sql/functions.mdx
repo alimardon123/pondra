@@ -586,8 +586,9 @@ read it and move it.
 | Function | Returns |
 |---|---|
 | `nextval('s')` | the next value of sequence `s`, and moves the sequence on |
-| `currval('s')` | the value this session's last `nextval('s')` gave. It is an error (`55000`) before that session's first `nextval`, and outside a session |
-| `setval('s', n)` | `n`, and the next value becomes the one after `n`. `setval('s', n, false)` returns `n` too, and the next value is `n` |
+| `currval('s')` | the value this session's last `nextval('s')` gave, or its last `setval('s', n)` set, whichever of its names each says (`s`, `public.s`). It is an error (`55000`) before that session's first of either, and outside a session |
+| `lastval()` | the value this session's last `nextval` gave, of any sequence: the key an `INSERT` just took from its default, as Postgres's drivers ask for it. It is an error (`55000`) before the first, and once that sequence is dropped. In an `INSERT`'s row it is worked out in its place, as in Postgres: before the column that takes a number it is the number from before (a parent's key), after it the row's own. The `DO UPDATE` of an upsert that takes a number refuses it (`0A000`) on a node that isn't the leader: name the sequence, `currval('s')` |
+| `setval('s', n)` | `n`, and the next value becomes the one after `n`. `setval('s', n, false)` returns `n` too, the next value is `n`, and `currval` stays as it was |
 
 A session is a Postgres connection, or a client that sends an `x-pondra-session` header (of 8 to
 128 letters, digits, `-` or `_`). A Python connection is one session, so `currval` works on the
@@ -775,8 +776,9 @@ and `$` match at each line. A pattern can't look ahead or refer back (`(?=…)`,
 
 DataFusion's `to_timestamp` turns text or a number into a time. It answers a `TIMESTAMP`, a wall-clock time
 with no zone, as DataFusion, Spark and DuckDB's `strptime` do. `to_timestamp_seconds`, `to_timestamp_millis`,
-`to_timestamp_micros` and `to_timestamp_nanos` answer the same. For text that names a zone, the answer is
-UTC's time of day:
+`to_timestamp_micros` and `to_timestamp_nanos` answer the same. In a session whose
+[time zone](/pondra/sql/statements/#settings-and-prepared-statements) isn't UTC they answer a `TIMESTAMPTZ`, as Postgres's does. For text
+that names a zone, the answer is UTC's time of day:
 
 ```sql
 SELECT to_timestamp('2020-09-08T13:42:29+02:00') AS ts;
@@ -834,6 +836,12 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 - `comment => '#'` (`read_csv`) skips the lines that start with it.
 - `new_line => '\r'` (`read_csv`) is only needed for files whose lines end in `\r`.
 - `all_varchar => true` (`read_csv`) reads every column as text, with no type inference.
+
+A CSV column's type is inferred from the first 1,000 lines: `BOOLEAN`, `BIGINT`, `DOUBLE`, `DATE`, `TIMESTAMP`,
+`TIMESTAMPTZ`, or `VARCHAR` for anything else. Times that name their zone (`2024-03-01T00:00:00Z`,
+`2024-03-01 00:00:00+02`) are a `TIMESTAMPTZ`, the same instants whatever the session's time zone. Times that name none
+are a `TIMESTAMP`. A column with some of each is `VARCHAR`: name its type with `types`, or cast it. A Parquet file's
+`INT96` times, as Spark writes them, are a `TIMESTAMP` in UTC: write `at AT TIME ZONE 'UTC'` for the instant.
 
 An option Pondra doesn't know is an error that lists the ones it does. A bare quoted name in
 `FROM` (`FROM 'sales.csv'`) picks the reader from the file's extension.

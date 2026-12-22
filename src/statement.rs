@@ -18,6 +18,7 @@ pub use crate::app::App;
 #[cfg(feature = "doors")]
 pub use crate::store::Lake;
 use crate::app::Kept;
+use crate::languages::Language;
 use crate::temp;
 use anyhow::Result;
 use bytes::Bytes;
@@ -75,10 +76,16 @@ async fn acked(app: &App, sql: &str) -> Result<()> {
 }
 
 /// A write just answered, once every write acknowledged so far is in the bucket, when its session asked for durable acks
-/// (`set::durable`); in a transaction, nothing until its COMMIT.
+/// (`set::durable`); in a transaction, nothing until its COMMIT. Where the bucket can't say so, or a cancel or a timeout ends
+/// the wait, the write stands: that is 40003, never "canceled" (57014) or a code a client sends its statement again on.
 pub(crate) async fn durably(app: &App) -> Result<()> {
     if crate::set::durable() && !crate::txn::open() {
-        app.durable().await.map_err(|e| e.context("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable')"))?;
+        let known = tokio::select! {
+            biased; // (what is known by then is no longer asked)
+            known = app.durable() => known,
+            () = crate::landing::asked() => Err(anyhow::anyhow!("the wait was stopped, by a cancel request, a timeout or the node's memory line")),
+        };
+        known.map_err(|e| crate::codes::coded("40003", format!("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable'): {e:#}")))?;
     }
     Ok(())
 }
@@ -265,10 +272,10 @@ pub fn takes_values(sql: &str) -> bool { sql.contains('$') && placeholders(sql).
 
 /// One statement sent alone (`single_statement`), run as the script runner would run it but without it, its front
 /// expanded once (`front_of`): a transaction's word as it was sent, from its first word (`routines::one`); in a transaction, a key lookup ahead of the front (`point_in_txn`); a plain read through the plain
-/// path, outside a transaction audited as sent with its remembered answer (`query`), in one as the transaction takes a
-/// statement (`routines::guarded`): a locking read's rows (`txn::locked_read`), else `query` (a transaction's reads
-/// run here: `App::here_only_for`); any other statement as a script's statement is, under its text as sent
-/// (`authored::sent`), by `routines::one`. None: several statements, or an extension's statement, which the script
+/// path, outside a transaction audited as sent with its remembered answer (`query`), in one, or where it may lock rows
+/// (`txn::may_lock`), as the transaction takes a statement (`routines::guarded`): a locking read's rows
+/// (`txn::locked_read`), else `query` (a transaction's reads run here: `App::here_only_for`); any other statement as a
+/// script's statement is, under its text as sent (`authored::sent`), by `routines::one`. None: several statements, or an extension's statement, which the script
 /// runner takes. A plan's error says where it stood in `sql` as the plain path says it (`spanned`, E1). `params`: the
 /// request's, typed (`typed_params`), bound in the plain path's plan; with any, a statement the front makes no plain read,
 /// or one answered from its text, is the script runner's too (None, and `ran_body` binds them into the text first: `routines::bind_given`). So is one whose front
@@ -300,7 +307,8 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         return Ok(None);
     };
     let plain = plain_statement(&one.text);
-    if !params.is_empty() && (!plain || crate::app::postgres_catalog(&one.text) || !routines::binds_typed(&one.text) || placeholders(&one.text) != placeholders(&sent)) {
+    let locks = crate::txn::may_lock(&one.text); // (outside a transaction it is one of its own: run as a statement in one is)
+    if !params.is_empty() && (!plain || locks || crate::app::postgres_catalog(&one.text) || !routines::binds_typed(&one.text) || placeholders(&one.text) != placeholders(&sent)) {
         return Ok(None);
     }
     crate::query::mark("classified");
@@ -311,7 +319,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         true => spanned(sql, &sent, places, e),
         false => e,
     };
-    if plain && !crate::txn::open() {
+    if plain && !locks && !crate::txn::open() {
         crate::query::mark("request read and checked");
         // (the audit log and history keep it as it was sent, any values sent with it bound into its text, as the script
         // runner keeps them; `query` boxed where made, as each layer that takes a future holds it)
@@ -399,8 +407,8 @@ fn spoken(scope: &crate::rights::Scope) -> Option<&'static str> {
 
 /// A request's text in a language (`languages.rs`, the session's as it arrives: `set::language`) as Pondra's SQL: each
 /// statement read by the language's parse and printed (`text::text_kept`, so the front takes its tree and doesn't parse
-/// the print). A statement that sets the session's language (`set::language_change`) has the statements after it read
-/// in that one, as each would be sent on its own; one that lets the session's own go, in the node's (`set::node_language`).
+/// the print). A statement that changes the session's language has the statements after it read in the one it leaves, as
+/// each would be sent on its own (`Reading`).
 /// A text the language's grammar refuses is refused in its words (42601). Pondra's own statements are read as written in
 /// every language (`pondra_s_own`). None: Pondra's SQL throughout.
 /// A routine's or a task's body is read too (`carried`), and stored as Pondra's SQL: one body of several statements is refused.
@@ -411,27 +419,20 @@ pub(crate) fn in_language(name: &str, sql: &str) -> Result<Option<String>> {
 /// `in_language`, in the session's settings where some are given (a language that reads them, `Language::settled`: Spark's
 /// session zone and map key policy, as `spark_sql_text('…', zone, policy)` asks for them; 12-04 audit H3).
 pub(crate) fn in_language_at(name: &str, sql: &str, settings: &[Option<&str>]) -> Result<Option<String>> {
-    let languages = crate::languages::get();
-    let other = |name: &str| languages.named(name).filter(|l| !std::ptr::eq(*l, &crate::parsed::LANGUAGE));
-    let mut language = other(name);
-    if language.is_none() && !sql.contains(';') {
+    if other(name).is_none() && !sql.contains(';') {
         return Ok(None); // (one statement in Pondra's SQL: as written)
     }
+    let mut reading = Reading::of(name, sql);
     let mut read = false;
     let mut out = vec![];
     for one in routines::split(sql) {
         let one = one.trim();
         if pondra_s_own(one) {
-            if let Some(to) = crate::set::language_change(one) {
-                language = match to.as_deref() {
-                    Some(name) => other(name),
-                    None => other(crate::set::node_language()),
-                };
-            }
+            reading.after(one);
             // (what it carries, in the session's language: DECLARE's query, PREPARE's statement, COPY's query, a
             // variable's value, a routine's or a task's body, so a cursor's or a prepared query's answer is the one the query
             // sent alone gives, 11-13 audit H1)
-            let Some(l) = language else {
+            let Some(l) = reading.now else {
                 out.push(one.to_string());
                 continue;
             };
@@ -450,7 +451,7 @@ pub(crate) fn in_language_at(name: &str, sql: &str, settings: &[Option<&str>]) -
             }
             continue;
         }
-        let Some(l) = language else {
+        let Some(l) = reading.now else {
             out.push(one.to_string());
             continue;
         };
@@ -462,6 +463,66 @@ pub(crate) fn in_language_at(name: &str, sql: &str, settings: &[Option<&str>]) -
         });
     }
     Ok(read.then(|| out.join(";\n")))
+}
+
+/// The language `name` names, but Pondra's SQL, which is read as written.
+fn other(name: &str) -> Option<&'static Language> { crate::languages::get().named(name).filter(|l| !std::ptr::eq(*l, &crate::parsed::LANGUAGE)) }
+
+/// The language a request's statements are read in as each comes (None: Pondra's SQL), followed through its text as the
+/// session's settings change when it runs (`txn::Sets`): a SET LOCAL's holds to its transaction's end, a ROLLBACK undoes a
+/// SET's, and a ROLLBACK TO goes back to its savepoint's. The text is read whole before its first statement runs, so what a
+/// CALL, a DO or a block sets in it isn't seen: what follows one in the same request is read as if it set nothing.
+struct Reading {
+    now: Option<&'static Language>,
+    kept: Option<&'static Language>,  // as a COMMIT leaves it
+    began: Option<&'static Language>, // as a ROLLBACK does
+    points: Vec<(String, Option<&'static Language>, Option<&'static Language>)>, // each savepoint's name, `now` and `kept`
+}
+
+impl Reading {
+    /// Request `sql`'s, its session's language `name` as it arrives.
+    fn of(name: &str, sql: &str) -> Reading {
+        let now = other(name);
+        // (in a transaction an earlier request began, its end puts back what was before it, and a savepoint what was then)
+        let several = sql.contains(';');
+        let (began, kept) = several.then(crate::set::language_ends).flatten().map_or((now, now), |(began, kept)| (other(began), other(kept)));
+        let points = if several { crate::set::language_points() } else { vec![] };
+        let points = points.into_iter().map(|(name, then)| {
+            let (now, kept) = then.map_or((began, began), |(now, kept)| (other(now), other(kept)));
+            (name, now, kept)
+        });
+        Reading { now, kept, began, points: points.collect() }
+    }
+
+    /// `one`, one of Pondra's own statements, is run.
+    fn after(&mut self, one: &str) {
+        if let Some((to, local)) = crate::set::language_change(one) {
+            self.now = match to.as_deref() {
+                Some(name) => other(name),
+                None => other(crate::set::node_language()), // (the session's own let go)
+            };
+            if !local {
+                self.kept = self.now;
+            }
+            return;
+        }
+        match crate::text::control(one) {
+            Some("COMMIT" | "COMMIT AND CHAIN") => (self.now, self.began) = (self.kept, self.kept),
+            Some("ROLLBACK" | "ROLLBACK AND CHAIN") => (self.now, self.kept) = (self.began, self.began),
+            Some(control @ ("SAVEPOINT" | "RELEASE" | "ROLLBACK TO")) => {
+                let Ok(name) = crate::rules::txn::savepoint_name(one) else { return }; // (refused as it runs)
+                if control == "SAVEPOINT" {
+                    return self.points.push((name, self.now, self.kept));
+                }
+                let Ok(i) = crate::rules::txn::mark_of(self.points.iter().map(|p| p.0.as_str()), &name) else { return };
+                if control == "ROLLBACK TO" {
+                    (self.now, self.kept) = (self.points[i].1, self.points[i].2);
+                }
+                self.points.truncate(i + (control == "ROLLBACK TO") as usize); // (released, it goes; gone back to, it stays)
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A part of a statement's text that is SQL in the session's language: where it stands (its first token's start to its
@@ -596,11 +657,11 @@ pub(crate) fn plain_statement(one: &str) -> bool {
     !writes_rows(one) && !crate::write::checkpoint(one) && !routines::runs_procedure(one) && crate::write::parse(one).is_none() && !routines::several(one) && crate::text::control(one).is_none() && !crate::set::is(one) && crate::with_writes::of(one).is_none() && crate::cursors::of(one).is_none()
 }
 
-/// Does `sql` only read, as `pondra sql` asks it: one plain statement (`single_statement`, `plain_statement`), or an
-/// export (`COPY … TO`)? Then its process opens a guest that reads (`node::Guest::Reads`), and claims nothing; anything
-/// else may write. The sim's guest asks the same (`sim::cluster::Cluster::guest`).
+/// Does `sql` only read, as `pondra sql` asks it: one plain statement (`single_statement`, `plain_statement`) that locks
+/// nothing (`txn::may_lock`: a lock is the leader's to give), or an export (`COPY … TO`)? Then its process opens a guest
+/// that reads (`node::Guest::Reads`), and claims nothing; anything else may write. The sim's guest asks the same (`sim::cluster::Cluster::guest`).
 pub(crate) fn reads_only(sql: &str) -> bool {
-    single_statement(sql).is_some_and(|one| plain_statement(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
+    single_statement(sql).is_some_and(|one| plain_statement(&one) && !crate::txn::may_lock(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
 }
 
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
@@ -887,6 +948,21 @@ pub(crate) async fn described_here(app: &App, read: &str, scope: &crate::rights:
         true => Described::Query(one.text),
         false => Described::Runs,
     })
+}
+
+/// Can the run of `read`, a statement no parser takes as it was sent, only refuse it as that: a query or a write of rows whose
+/// front, expanded, no parser takes either? The Postgres door asks it of a Query's statements before the first one runs
+/// (`pg::Backend::read_ahead`). False for one that is read some way of its own, which `described_here` tells apart.
+#[cfg(feature = "doors")]
+pub(crate) async fn unreadable(app: &App, read: &str, scope: &crate::rights::Scope) -> bool {
+    let left = match writes_rows(read) {
+        true => front_of(app, read, false, scope).await.map(|one| one.map(|one| one.text).filter(|text| crate::write::parse(text).is_none() && crate::returning::of(text).is_none())),
+        false => described_here(app, read, scope).await.map(|d| if let Described::Query(text) = d { Some(text) } else { None }),
+    };
+    match left {
+        Ok(text) => text.is_some_and(|text| crate::sys::planned(&text).map_or(true, |text| crate::parsed::refuses(&text))),
+        Err(e) => crate::codes::of(&e) == "42601",
+    }
 }
 
 /// Changes data, the lake or a transaction (INSERT, CREATE, CALL, EXECUTE TASK, CHECKPOINT, BEGIN…) in any of `sql`'s
@@ -1214,7 +1290,7 @@ impl Session {
     /// The mark that it is answering its client (`txn::Talking`), for as long as the mark is held: a Flight answer's stream
     /// holds it (`flight::answered`), as an HTTP reply holds `talking`'s.
     #[cfg(feature = "doors")]
-    pub fn talking(&self) -> crate::txn::Talking { crate::txn::talking(self.at.clone().map(|at| temp::Named { name: self.name.clone(), at })) }
+    pub fn talking(&self) -> crate::txn::Talking { crate::txn::talking(self.at.clone().map(|at| temp::Named::new(self.name.clone(), at))) }
 
     /// How many times its temporary tables, views and settings have changed (0 for one that holds none): a query that reads
     /// them may answer otherwise once this moves.
@@ -1232,7 +1308,7 @@ impl Session {
     /// as SQL in it are then refused (`no_sql_transaction`).
     pub async fn begin(&self, app: &App) -> Result<()> { in_session(Some(self.clone()), crate::txn::protocol(app, "BEGIN")).await.map(|_| ()) }
 
-    fn named(&self) -> Option<temp::Named> { Some(temp::Named { name: self.name.clone(), at: self.at.clone()? }) }
+    fn named(&self) -> Option<temp::Named> { Some(temp::Named::new(self.name.clone(), self.at.clone()?)) }
 }
 
 /// Ends the current session's transaction as a protocol's own action (Flight SQL's EndTransaction): `word` is COMMIT or
@@ -1895,6 +1971,18 @@ mod tests {
         assert_eq!(read(r#"SET datafusion.sql_parser.dialect = 'mysql'; SELECT "x""#), None, "a dialect that names no language: the node's, Pondra's SQL");
         assert_eq!(read(r#"DISCARD ALL; SELECT "x""#), None);
         assert_eq!(in_language("pondra", r#"SET search_path = s; SELECT "x""#).unwrap(), None, "another setting: as written");
+        // (a SET LOCAL's holds to its transaction's end, or the request's; what a ROLLBACK undoes is undone; each `?` is
+        // `SELECT 7 / 2`, read as Spark SQL where the answer has an S, as Pondra's where it has a P)
+        for (sql, want) in [
+            ("?; SET LOCAL language = 'spark'; ?; ?", "PSS"), ("BEGIN; SET LOCAL language = 'spark'; ?; COMMIT; ?", "SP"), ("BEGIN; SET LOCAL language = 'spark'; ?; END; ?", "SP"),
+            ("BEGIN; SET language = 'spark'; ?; COMMIT; ?; ROLLBACK; ?", "SSS"), ("BEGIN; SET LOCAL language = 'spark'; ?; COMMIT AND CHAIN; ?; COMMIT", "SP"), ("BEGIN; SET language = 'spark'; ?; ROLLBACK; ?", "SP"), ("SET language = 'spark'; ROLLBACK; ?", "P"),
+            ("SET language = 'spark'; SET LOCAL language = 'pondra'; ?; COMMIT; ?", "PS"), ("SET language = 'spark'; ?; SET language = DEFAULT; ?", "SP"),
+            ("BEGIN; SAVEPOINT a; SET language = 'spark'; ?; ROLLBACK TO a; ?; COMMIT; ?", "SPP"), ("BEGIN; SAVEPOINT a; SET language = 'spark'; SAVEPOINT a; ?; RELEASE a; ROLLBACK TO a; ?", "SP"),
+        ] {
+            let read = in_language("pondra", &sql.replace('?', "SELECT 7 / 2")).unwrap().unwrap_or_else(|| sql.replace('?', "SELECT 7 / 2"));
+            let said: String = read.split(";\n").flat_map(|s| s.split("; ")).filter(|s| s.starts_with("SELECT")).map(|s| if s.contains("spark_divide") { 'S' } else { 'P' }).collect();
+            assert_eq!(said, want, "{sql}: {read}");
+        }
         // (a client's frames too: a frame answers as the same query sent alone, 11-14 audit H1)
         let mut req = crate::routines::Request { sql: "SELECT h FROM f".into(), views: [("f".to_string(), r#"SELECT 7 / 2 AS h, "x" AS s"#.to_string())].into(), ..Default::default() };
         in_its_language(Some("spark"), &mut req).unwrap();

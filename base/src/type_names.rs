@@ -60,19 +60,28 @@ pub fn arrays() -> impl Iterator<Item = (u32, String, String, u32)> {
     TYPES.iter().filter(|t| t.5 != 0).map(|t| (t.5, format!("_{}", t.1), format!("{}[]", t.2), t.0))
 }
 
-/// A column's type as Postgres names it: (type oid, typmod, element type of an array or 0).
+/// A column's type as the Postgres door sends it, and so as the catalog and `pg_typeof` say it: (its oid, its typmod).
+/// What the door sends is read here (`pg::pg_type`), so a Describe, a RowDescription and the catalog say one type.
 pub fn pg_of(t: &DataType) -> (u32, i32) {
     match t {
-        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => (1700, ((*p as i32) << 16 | (*s as i32 & 0xffff)) + 4),
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
-            let (item, _) = pg_of(f.data_type());
-            (TYPES.iter().find(|t| t.0 == item).map_or(1015, |t| t.5), -1) // (as the wire sends them: `pg.rs`)
-        }
-        // (shown as a varchar, as the door has sent them)
-        DataType::ListView(_) | DataType::LargeListView(_) | DataType::Dictionary(..) | DataType::RunEndEncoded(..) | DataType::Decimal32(..) | DataType::Decimal64(..) => (1043, -1),
+        DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => (1700, ((*p as i32) << 16 | (*s as i32 & 0xffff)) + 4),
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) => (array_of(f.data_type()).unwrap_or(1043), -1),
+        DataType::Dictionary(_, values) => pg_of(values),
+        DataType::RunEndEncoded(_, values) => pg_of(values.data_type()),
         // (its row's: Pondra's one string type has no length, which is Postgres's text, pg_type keeping varchar for casts;
-        // what has no Postgres equal, shown as a varchar)
-        t => (of(t).filter(|n| !matches!(n.name, "vector" | "unknown")).map_or(1043, |n| n.oid), -1),
+        // what has no Postgres equal, a varchar)
+        t => (of(t).map_or(1043, |n| n.oid), -1),
+    }
+}
+
+/// The Postgres array that holds a list of `item`s: its item type's own, which is also what a list of lists of one length
+/// goes as, in two dimensions (`array_agg(v)` of a `VECTOR(3)`, whose type says the length). None where a list goes as its
+/// text (`casts::nested_text`): one of structs or maps, which Postgres has no type for, and one of lists of any length,
+/// whose type can't say that each row is as even as an array has to be (`[[1], [2, 3]]`).
+fn array_of(item: &DataType) -> Option<u32> {
+    match item {
+        DataType::FixedSizeList(f, _) => array_of(f.data_type()),
+        item => TYPES.iter().find(|t| t.0 != 1043 && t.0 == pg_of(item).0).map(|t| t.5),
     }
 }
 
@@ -126,13 +135,13 @@ pub const NAMES: &[TypeName] = &[
     TypeName { name: "utinyint", oid: 21 },
     TypeName { name: "usmallint", oid: 23 },
     TypeName { name: "uinteger", oid: 26 },
-    TypeName { name: "ubigint", oid: 20 },
+    TypeName { name: "ubigint", oid: 1700 },
     TypeName { name: "struct", oid: 1043 },
     TypeName { name: "map", oid: 1043 },
     // (pgvector's, a list of n reals)
     TypeName { name: "vector", oid: VECTOR },
-    // (an untyped NULL, as Postgres says of one)
-    TypeName { name: "unknown", oid: 1043 },
+    // (an untyped NULL, as Postgres says of one; it sends a column of it as text)
+    TypeName { name: "unknown", oid: 25 },
 ];
 
 /// `t`'s row in `NAMES` (a list's is its item's; a dictionary's and a run-end encoding's their values'); None for an Arrow
@@ -301,25 +310,32 @@ mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{Field, IntervalUnit, TimeUnit};
 
-    /// The Postgres door's oids are each type's row's, as they were: a type Postgres lacks goes as the one that holds its
-    /// values, and one no row names, as a varchar.
+    /// The Postgres door's oids are each type's row's: a type Postgres lacks goes as the one that holds its values, a list as
+    /// its items' array, and what no Postgres type holds as a varchar.
     #[test]
     fn each_type_is_sent_as_its_rows_oid() {
         use DataType as D;
         let list = |t: D| D::List(Arc::new(Field::new_list_field(t, true)));
+        let row = || D::Struct(vec![Field::new("a", D::Int32, true)].into());
         for (t, oid) in [
-            (D::Boolean, 16), (D::Int8, 21), (D::Int16, 21), (D::UInt8, 21), (D::Int32, 23), (D::UInt16, 23), (D::Int64, 20), (D::UInt64, 20),
+            (D::Boolean, 16), (D::Int8, 21), (D::Int16, 21), (D::UInt8, 21), (D::Int32, 23), (D::UInt16, 23), (D::Int64, 20), (D::UInt64, 1700),
             (D::UInt32, 26), (D::Float16, 700), (D::Float32, 700), (D::Float64, 701), (D::Decimal128(10, 2), 1700), (D::Utf8View, 25),
             (D::Binary, 17), (D::FixedSizeBinary(16), 17), (D::Date32, 1082), (D::Time64(TimeUnit::Microsecond), 1083),
             (D::Timestamp(TimeUnit::Microsecond, None), 1114), (D::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), 1184),
             (D::Interval(IntervalUnit::MonthDayNano), 1186), (D::Duration(TimeUnit::Second), 1186), (list(D::Int64), 1016), (list(D::Utf8), 1009),
-            (D::Struct(vec![Field::new("a", D::Int32, true)].into()), 1043), (D::Null, 1043), (D::Dictionary(Box::new(D::Int32), Box::new(D::Utf8)), 1043),
+            (row(), 1043), (D::Null, 25), (D::Dictionary(Box::new(D::Int32), Box::new(D::Utf8)), 25), (D::Decimal64(10, 2), 1700),
+            (list(D::Date32), 1182), (list(D::Decimal128(10, 2)), 1231), (list(D::UInt64), 1231), (list(D::Time64(TimeUnit::Nanosecond)), 1183),
+            (list(D::Timestamp(TimeUnit::Microsecond, None)), 1115), (list(D::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))), 1185),
+            (list(D::Interval(IntervalUnit::MonthDayNano)), 1187), (list(D::Binary), 1001), (list(D::Null), 1009),
+            (D::FixedSizeList(Arc::new(Field::new_list_field(D::Float32, true)), 3), 1021),
+            (list(D::FixedSizeList(Arc::new(Field::new_list_field(D::Float32, true)), 3)), 1021), (list(list(D::Int32)), 1043), (list(row()), 1043),
         ] {
             assert_eq!(pg_of(&t).0, oid, "{t}");
         }
         assert_eq!(pg_of(&D::Decimal128(10, 2)), (1700, (10 << 16 | 2) + 4));
         assert_eq!(type_of(&D::Float64), "double precision");
         assert_eq!(type_of(&D::Null), "unknown");
+        assert_eq!(type_of(&list(D::Date32)), "date[]");
     }
 
     /// One name for each type: Postgres's, as `format_type` writes it, or DuckDB's or pgvector's for one Postgres lacks.

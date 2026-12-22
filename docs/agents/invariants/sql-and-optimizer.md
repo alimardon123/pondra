@@ -26,9 +26,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 133. **A time without seconds is a timestamp** (`optimize::seconds`): the `Seconds` optimizer rule
    gives a literal DataFusion would cast its `:00` before it is folded, and `query::strict` does
    the same for rows being written. `harness.py found`.
-140. **`to_timestamp` answers a TIMESTAMP with no zone** (`optimize::register_zoned` re-makes
-   DataFusion's function with `naive()` config, and again in `with_updated_config`), whatever the
-   session's zone; text naming a zone is converted to UTC. `harness.py found`.
+140. **`to_timestamp` answers a TIMESTAMP with no zone in a session in UTC, a TIMESTAMPTZ in any other**
+   (`optimize::register_zoned` re-makes DataFusion's function with `naive()` config, and again in
+   `with_updated_config`): a TIMESTAMP is the session's clock (507), and what it was given is an instant
+   (ADR-086). Text naming a zone is converted to UTC. `harness.py found`, `tests/forms/zones.slt`.
 190. **Spark's functions never change DataFusion's answers by default** (`store::spark`): only
    names DataFusion doesn't have are registered. Spark's versions of shared names come only with
    `datafusion.sql_parser.dialect = 'spark' | 'databricks'` (`settings::apply`), or under names of

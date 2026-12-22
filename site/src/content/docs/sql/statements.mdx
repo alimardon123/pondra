@@ -62,6 +62,15 @@ month first), `'20240105'`.
 `to_timestamp(…)` answers a `TIMESTAMP`, not a `TIMESTAMPTZ`: see
 [dates and times](/pondra/sql/functions/#dates-and-times).
 
+A session reads and writes a `TIMESTAMPTZ` in its own time zone, as Postgres does. That is UTC until you
+[set one](#settings-and-prepared-statements). After `SET TIME ZONE 'Asia/Karachi'`, `'2024-03-01 00:00'` is midnight in Karachi wherever it
+becomes a `TIMESTAMPTZ`: in an `INSERT`, a `COPY`, a `WHERE` or a cast. A cast to `DATE`, `TIME` or text,
+`date_trunc` and `extract` read the clock there, and a day added is a day on that clock, also when the clocks
+change. A table keeps the instant, so another session reads the same row in its own zone. A materialized view's rows
+are worked out in UTC, whoever makes it, and a plain view is read in its reader's zone. A time you write in a view's
+query, a `CHECK` or a `GRANT … WHERE` after `SET TIME ZONE` is kept as the instant it is to you, and is shown as one
+(`'2024-02-29T19:00:00Z'`), so everyone gets the same rows. In a view made in UTC, write the zone in the time.
+
 A value that doesn't cast to its column's type is refused, and the error names the value: `'abc'` into
 a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is refused with Postgres's
 22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A length only grows: `ALTER TABLE t ALTER COLUMN c TYPE
@@ -113,7 +122,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `$name` | a [variable](#variables) or a parameter, bound by the node and never pasted into the text |
 | `(expr).field` | a field of a struct: `({'a': 1}).a` |
 | `x::text` of a list, a struct or a map | its text as DuckDB writes it: `[1, NULL]`, `{'a': 1, 'b': x}`, `{k=1}`. A value inside that has a comma, a quote, a bracket, `:` or `=`, is empty or reads NULL is quoted: `['a,b', '']` |
-| `SELECT … FOR UPDATE` | accepted, and no row is locked: a transaction still commits whole ([transactions](#transactions)) |
+| `SELECT … FOR UPDATE` | one table's rows, locked until the transaction ends. Outside a transaction it waits for whoever holds them, then answers ([row locks](/pondra/guides/change-rows/#waiting-for-a-row)) |
 | `FROM t AT (VERSION => n)`, `AT (TIMESTAMP => '…')`, `AT (OFFSET => -3600)` | the table as it was after commit `n`, at that time, or that many seconds ago ([below](#a-tables-past)) |
 | `FROM t VERSION AS OF n`, `FROM t TIMESTAMP AS OF '…'`, `FROM t FOR SYSTEM_TIME AS OF '…'` | the same, in Delta's, Spark's and SQL:2011's words: what follows is a number, a string, `TIMESTAMP '…'`, a variable, `(an expression)` or a call (`now()`) |
 | `FROM a ASOF JOIN b MATCH_CONDITION (a.ts >= b.ts) ON a.k = b.k` | each row gets the other table's row as it was at that moment (`>=`, `>`, `<=`, `<`) |
@@ -392,14 +401,14 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 |---|---|
 | Create | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (column type [NOT NULL] [DEFAULT expression] [CHECK (condition)] [PRIMARY KEY] [UNIQUE] [REFERENCES u (column) NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]] [MERGE sum\|count\|min\|max], … [, PRIMARY KEY (column, …)] [, [CONSTRAINT name] CHECK (condition) \| UNIQUE (column, …) \| FOREIGN KEY (column, …) REFERENCES u (column, …) [MATCH FULL] NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]]) [PARTITION BY expression] [CLUSTER BY (column, …)] [SEQUENCE BY column] [TTL column + INTERVAL '…'] [WITH (option = value, …)]`: the layout clauses in any order ([table options](/pondra/sql/table-options/)) |
 | Create like another | `CREATE TABLE t LIKE s`: an empty table with `s`'s columns and their types, as Postgres's does |
-| Create a transient table | `CREATE TRANSIENT TABLE t (…)`: the same as `CREATE TABLE`, for SQL written for Snowflake |
+| Create a transient table | `CREATE TRANSIENT TABLE t (…)`: the same as `CREATE TABLE`, for SQL written for Snowflake; and so is Postgres's `CREATE UNLOGGED TABLE t (…)`, whose rows are as safe as any table's |
 | Create from a query | `CREATE TABLE t AS SELECT …`, `CREATE TABLE t (a INT, b VARCHAR) AS VALUES …`, or `SELECT … INTO t FROM …` |
 | Add a column | `ALTER TABLE t ADD COLUMN [IF NOT EXISTS] c type [FIRST \| AFTER b]`. It comes last unless `FIRST` or `AFTER` says where. The rows there read NULL, so the column takes its type alone: add a constraint after (`ADD CONSTRAINT`), and fill it with `UPDATE` before `SET NOT NULL`. A materialized view that reads the table with a `*` keeps its own columns and rows, and `SHOW CREATE` then gives its `*` with `EXCLUDE (c)`; a task that reads the table with a `*`, or writes into it by position, does just what it did |
 | Move a column | `ALTER TABLE t ALTER [COLUMN] c FIRST` or `ALTER TABLE t ALTER [COLUMN] c AFTER b`. Only the order SQL lists the columns in changes: `SELECT *`, `DESCRIBE`, `SHOW CREATE`, an `INSERT` with no column list, `COPY` and Delta and Iceberg readers all follow it, and no file is rewritten. A view or materialized view that reads the table with a `*` lists the new order too, in the same step, and a materialized view keeps its rows (one that keeps windows once, sessions or a history keeps its own order). A task that reads the table with a `*`, or writes into it by position, does just what it did: the columns it uses are written out in their old order. Nothing that reads the table stops a move, and the answer's `readers` says what each reader did |
 | Rename a column | `ALTER TABLE t RENAME COLUMN a TO b`. Its key, `UNIQUE` and `CHECK`s follow it; a dropped column takes its `UNIQUE` and `CHECK`s along. A plain view that names `a` is rewritten to read `b`, keeping its own column names (`remark AS note`) and its comments. One the rename can't tell (a join naming `a` unqualified, a subquery, `*`, an unnamed `upper(a)`) still refuses (`0A000`), as do a materialized view or streaming task over `t`, a rename kept in a transaction, and a transaction's rename of a column a grant names. Grants on `t` follow it: a column list takes the new name, and a row filter reads it. Not carried yet: grants another database holds on `t` through an attachment (they live in that database's `u/`), foreign keys' referenced columns, scheduled tasks' and functions' SQL. A view that doesn't name the column doesn't stop it |
 | Rename a table | `ALTER TABLE t RENAME TO u [WITH (binding = 'object' \| 'name')]`: the views that read `t` and the grants on it follow the rename, unless a setting says otherwise. A view's own `binding` (`ALTER VIEW v SET (binding = …)`) decides for that view; else this `WITH`, then the database's (`ALTER DATABASE d SET (binding = …)`); with none, they follow, except a name another table takes in the same transaction. `'name'` keeps them on the name, `'object'` moves them ([rename a table](/pondra/guides/tables/#rename-a-table)). Another option, or the `WITH` on another statement, is `42601`; a word that isn't `'object'` or `'name'` is `22023` |
-| Drop a column | `ALTER TABLE t DROP COLUMN [IF EXISTS] c`. It is refused (`2BP01`) while a view that names `c` stands, or a materialized view or streaming task over `t` does, or a grant's row filter reads `c` (revoke it first); a view that doesn't name it doesn't stop it. In a protected database it is also refused while the history holds statements that read `c`, as is a rename ([Protected production](/pondra/guides/projects/#columns-people-still-read)). A grant's column list loses `c`, and a grant left with none goes; in a transaction, a drop of a column a grant names is refused (`2BP01`) |
-| Widen a column | `ALTER TABLE t ALTER COLUMN c TYPE BIGINT`. Refused (`0A000`) while a view that names `c` stands, or a materialized view or streaming task over `t` does; a view that doesn't name it doesn't stop it |
+| Drop a column | `ALTER TABLE t DROP COLUMN [IF EXISTS] c`. It is refused (`2BP01`) while a view that names `c` stands, or a materialized view or streaming task over `t` does, or a grant's row filter reads `c` (revoke it first); a view that doesn't name it doesn't stop it. An identity column's sequence goes with it, so it is refused too while another column's `DEFAULT` takes from that sequence. In a protected database it is also refused while the history holds statements that read `c`, as is a rename ([Protected production](/pondra/guides/projects/#columns-people-still-read)). A grant's column list loses `c`, and a grant left with none goes; in a transaction, a drop of a column a grant names is refused (`2BP01`) |
+| Widen a column | `ALTER TABLE t ALTER COLUMN c TYPE BIGINT`. A `USING` that casts the column to that type (`USING (c::BIGINT)`, which migration tools write) says the same and is taken; another one is refused (`0A000`). Refused (`0A000`) while a view that names `c` stands, or a materialized view or streaming task over `t` does; a view that doesn't name it doesn't stop it |
 | Set or drop a default, or NOT NULL | `ALTER TABLE t ALTER COLUMN c SET DEFAULT 'free'`, `DROP DEFAULT`, `SET NOT NULL`, `DROP NOT NULL`. A default is worked out for the rows written from now on, not for the rows there |
 | Several actions in one statement | `ALTER TABLE t ADD COLUMN a INT, DROP COLUMN b`: all of them or none, in one commit. With `SET NOT NULL`, a constraint, or a rename of a column that a view or a grant names among them, they run one after another, and those before a refused one stay |
 | Add a constraint | `ALTER TABLE t ADD [CONSTRAINT name] UNIQUE (column, …) \| CHECK (condition) \| FOREIGN KEY (…) REFERENCES u (…) [MATCH FULL] NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]` |
@@ -482,7 +491,8 @@ and a notice says how many; they stay, and the rows written from then on are cou
 constraint references a table, `DROP TABLE` of it, and `DROP COLUMN` or `ALTER COLUMN … TYPE` of a
 column it names, are refused (`2BP01`, naming the constraint); `DROP TABLE … CASCADE` drops the
 constraints and keeps the tables that held them. `RENAME TO` and `RENAME COLUMN` of the parent carry
-the constraints with it (outside a transaction: inside one, `0A000`). A `FOREIGN KEY` made by a
+the constraints with it (inside a transaction, only those the transaction made: with any other, the
+rename is `0A000`). A `FOREIGN KEY` made by a
 release before these checks stays a fact (`pondra.checks` lists it as `unchecked`): drop it and add
 it again to check it. A view's `FOREIGN KEY` is always a fact.
 
@@ -543,7 +553,7 @@ TRUNCATE accounts;
 | Statement | Syntax |
 |---|---|
 | Make a sequence | `CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS] s [AS smallint\|integer\|bigint] [INCREMENT [BY] n] [MINVALUE n \| NO MINVALUE] [MAXVALUE n \| NO MAXVALUE] [START [WITH] n] [CACHE n] [[NO] CYCLE]`, the options in any order |
-| Read and move it | `nextval('s')`, `currval('s')`, `setval('s', n [, false])`: [sequence functions](/pondra/sql/functions/#sequences) |
+| Read and move it | `nextval('s')`, `currval('s')`, `lastval()`, `setval('s', n [, false])`: [sequence functions](/pondra/sql/functions/#sequences). `SELECT last_value, is_called FROM s` reads where it stands, moving nothing: `last_value` is the end of the last block a node took (`CACHE`), so no value given is past it |
 | Change it | `ALTER SEQUENCE [IF EXISTS] s RESTART [WITH n]`, `… INCREMENT BY n` (or any option above), `… RENAME TO t` |
 | Drop | `DROP SEQUENCE [IF EXISTS] s [, …]` |
 | A column numbered for you | `id BIGINT GENERATED ALWAYS AS IDENTITY`, `… GENERATED BY DEFAULT AS IDENTITY (START WITH 100)`, `SERIAL`, `BIGSERIAL`, `SMALLSERIAL`, `AUTO_INCREMENT`, `IDENTITY(1, 1)`, `AUTOINCREMENT` |
@@ -558,11 +568,23 @@ An identity column is a sequence its column owns, named `{table}_{column}_seq`: 
 the column out takes the next value. `ALWAYS` refuses a value given in an `INSERT` or set by an
 `UPDATE` (`428C9`); `BY DEFAULT`, `SERIAL` and the others take one. Loading rows (`POST /append`,
 `COPY`, Kafka, Flight) keeps a value given, as Postgres's `COPY` does. The sequence goes with
-`DROP TABLE … PURGE` and comes back with `UNDROP`.
+`DROP TABLE … PURGE` and comes back with `UNDROP`. A table made again under a dropped one's name
+counts in a new sequence of that name, from its start; the dropped table's is kept under the next free
+one (`t_id_seq1`), and an `UNDROP` numbers on from it.
+
+A column already there becomes one with `ALTER TABLE t ALTER COLUMN id ADD GENERATED { ALWAYS | BY
+DEFAULT } AS IDENTITY [([SEQUENCE NAME s] START WITH 100 …)]`: a whole number, `NOT NULL`, with no
+`DEFAULT` yet. Its sequence counts from its own start whatever the rows hold; `setval` moves it, as
+a Postgres dump does.
 
 A `DEFAULT nextval('s')` needs `s` to be there, and `s` can't be dropped or renamed while a default
 names it. A materialized view can't call `nextval`: its rows are worked out again as its tables
 change, and would be numbered again.
+
+A table of an attached database takes its numbers from that database's sequences, so `INSERT INTO
+crm.tickets (title) …` counts on where `crm` is, and `lastval()` then gives that number. By name, its
+sequences go by the database's: `nextval('crm.invoice_no')`, `currval('crm.tickets_id_seq')`. Whoever
+may write the table may take them. A default of a table here can't name one (`0A000`).
 
 ```sql
 CREATE SEQUENCE invoice_no START 1000 INCREMENT 10;
@@ -616,7 +638,7 @@ SELECT name, definition FROM pondra.objects WHERE kind = 'index';
 | Statement | Syntax |
 |---|---|
 | Insert | `INSERT INTO t [(column, …)] VALUES (…), …` or `INSERT INTO t [(column, …)] SELECT …`; without a column list, a row gives the table's first columns in order and the rest take their `DEFAULT` (NULL if they have none); on a keyed table, a key the table holds (or two rows of one key) is refused with `23505`, the whole statement |
-| Insert, on a key that exists | `INSERT … ON CONFLICT (key) DO NOTHING`, or `… ON CONFLICT (key) DO UPDATE SET column = t.column + excluded.column` (Postgres's) |
+| Insert, on a key that exists | `INSERT … ON CONFLICT (key) DO NOTHING`, or `… ON CONFLICT (key) DO UPDATE SET column = t.column + excluded.column` (Postgres's). `ON CONFLICT DO NOTHING`, with no columns, skips a row that breaks the key or any `UNIQUE`; `INSERT INTO t AS x …` names the table's row `x` in what follows |
 | The same, shorter | `INSERT OR IGNORE INTO t …` (`ON CONFLICT DO NOTHING`), `INSERT OR REPLACE INTO t …` (every column the rows give replaces the row's), as DuckDB and SQLite write them; MySQL's `INSERT IGNORE` too |
 | Update | `UPDATE t SET column = expression [, …] [FROM other o] [WHERE condition]`; several at once, `SET (a, b) = (x, y)`, `= ROW (x, y)` or `= (SELECT x, y …)`, here, in `DO UPDATE SET` and in a `MERGE` |
 | Delete | `DELETE FROM t [USING other o] [WHERE condition]` |
@@ -692,8 +714,8 @@ SELECT count(*) AS n FROM kid;
 |---|---|
 | Begin | `BEGIN [TRANSACTION \| WORK] [ISOLATION LEVEL …] [READ ONLY \| READ WRITE]`, `START TRANSACTION`, SQL Server's `BEGIN TRAN [name]` (the name labels nothing) |
 | Set the level | `SET TRANSACTION ISOLATION LEVEL READ COMMITTED \| REPEATABLE READ`, before the first statement; `SET SESSION CHARACTERISTICS AS TRANSACTION …` for the session |
-| Commit | `COMMIT`, `END`, `COMMIT TRAN [name]` |
-| Roll back | `ROLLBACK`, `ABORT`, `ROLLBACK TRAN` |
+| Commit | `COMMIT`, `END`, `COMMIT TRAN [name]`; `COMMIT AND CHAIN` begins the next transaction at once, at the same level and access mode |
+| Roll back | `ROLLBACK`, `ABORT`, `ROLLBACK TRAN`; `ROLLBACK AND CHAIN` begins the next |
 | Savepoint | `SAVEPOINT name`, `RELEASE [SAVEPOINT] name`, `ROLLBACK [WORK \| TRANSACTION] TO [SAVEPOINT] name` |
 
 The statements between `BEGIN` and `COMMIT` are one commit, and they read their own writes. A transaction
@@ -721,15 +743,16 @@ one script's (statements sent together over HTTP).
 
 | Statement | Syntax |
 |---|---|
-| Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE 'Asia/Singapore'`. A time zone is a name, in any case, or hours east of Greenwich (`SET TIME ZONE 8`), as Postgres's SET reads a number; an offset written as text (`'+08:00'`) is refused, as Postgres reads it west of Greenwich (POSIX's sign), and so is a zone no name has, at the SET |
+| Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE 'Asia/Singapore'`. A time zone is a name, in any case, or hours east of Greenwich (`SET TIME ZONE 8`), as Postgres's SET reads a number, or an offset after `UTC` or `GMT` by POSIX's sign, as Postgres reads one (`'GMT-08:00'` is eight hours east, which `SHOW TimeZone` calls `Etc/GMT-8` to a Postgres client); an offset with a sign alone (`'+08:00'`) is refused, as Postgres reads it west of Greenwich, and so is a zone no name has, at the SET |
 | Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` (every setting, with what each is now: [`pondra.settings`](/pondra/sql/system-tables/#settings)). `SHOW name` of a node's own setting is its value there (`SHOW cores`), and `SHOW threads` the threads a query runs on, as DuckDB names it |
-| Set back | `RESET name`, `RESET ALL` |
+| Set for a transaction | `SET LOCAL name = value`: until the open transaction ends, whichever way. With none open, it holds to the end of the statements it was sent with (a query of several, a driver's pipeline, a script, the body of a `DO` or of a procedure), and an error among them undoes their plain `SET`s too. Sent alone it changes nothing, with a warning (`25P01`). All as in Postgres |
+| Set back | `RESET name`, `RESET ALL`: to what the session began with, a Postgres client's startup parameters among it |
 | Use a schema or database | `USE s`, `USE db`, `USE db.s`; `USE DATABASE db`, `USE SCHEMA s` when a name is both |
 | Prepare | `PREPARE p [(type, …)] AS statement`, with `$1`, `$2`, … where the values go |
 | Run | `EXECUTE p [(value, …)]` |
 | Forget | `DEALLOCATE [PREPARE] p`, `DEALLOCATE ALL` |
-| Start again | `DISCARD ALL`: the settings, prepared statements, variables, temporary tables, views and functions, sequences' `currval`, and cursors go (refused in a transaction, `25001`) |
-| Drop a part | `DISCARD TEMP` (the temporary tables, views and functions), `DISCARD SEQUENCES` (each sequence's `currval`), `DISCARD PLANS` (accepted: each statement is planned as it runs) |
+| Start again | `DISCARD ALL`: the settings, prepared statements, variables, temporary tables, views and functions, sequences' `currval` and `lastval`, and cursors go (refused in a transaction, `25001`) |
+| Drop a part | `DISCARD TEMP` (the temporary tables, views and functions), `DISCARD SEQUENCES` (each sequence's `currval`, and `lastval`), `DISCARD PLANS` (accepted: each statement is planned as it runs) |
 
 - A `datafusion.*` name is one of [DataFusion's options](https://datafusion.apache.org/user-guide/configs.html)
   (`datafusion.execution.time_zone`, `datafusion.execution.batch_size`,
@@ -739,8 +762,8 @@ one script's (statements sent together over HTTP).
 - `measure_checks` is how a query that likely counts wrong is told in this session: `notice`, `error` (it is refused
   before it runs, `42000`) or `off`. The stricter of it and the role's `MEASURE_CHECKS` holds, so a session tightens what its
   role says and never loosens it; where neither says, `notice`.
-- The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout` and `statement_timeout`
-  (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
+- The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout`, `statement_timeout`,
+  `idle_session_timeout` and `idle_in_transaction_session_timeout` (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
   `default_transaction_isolation`, `client_encoding`, `standard_conforming_strings`, `autocommit`, `role`,
   `timezone`, `threads`, `language`, `measure_checks`. A value not of its kind is refused (`22023`), naming what it takes, and so is
   one Pondra does another way (`SET client_encoding = 'LATIN1'`: text is UTF-8 here). `SET name TO DEFAULT` is as
@@ -750,8 +773,14 @@ one script's (statements sent together over HTTP).
   checked against the type the extension declares (`22023`); a name it doesn't declare is refused (`42704`), naming
   those it does. Its calls read them as the session set them, its queries then run on the session's node, and `SHOW ALL`
   lists them.
-- Any other name without a dot is Postgres's (`extra_float_digits`, `application_name`, …): kept,
-  and shown by `SHOW`, since clients set many as they connect.
+- Any other setting of Postgres 16's that a session may set (`extra_float_digits`, `geqo`, …) is kept and shown by
+  `SHOW`, since clients set many as they connect; most do nothing here. One only a server sets (`shared_buffers`) is
+  refused (`55P02`), and so is a name no setting has (`42704`).
+- A name with a dot that no extension declares is a setting of your own: `SET my.tenant = '7'`, which
+  `current_setting('my.tenant', true)` reads: NULL where the session never set it, and `''` once it is unset
+  (`RESET`, a `ROLLBACK`, the end of a `SET LOCAL`), as in Postgres.
+- A `SET` in a transaction is undone with it: by `ROLLBACK`, by a failed `COMMIT`, and by `ROLLBACK TO` a savepoint
+  taken before it.
 - `ack = 'durable'` answers each of the session's writes once it is in the bucket, where its nodes acknowledge a
   write once 2 of them hold it (`--ack auto` in a cluster of 3 or more, `--ack replicated`); a transaction's at its
   `COMMIT`. It is the one value a session may ask for (`22023` for another); `SHOW ack` says what an ack promises in
@@ -767,8 +796,8 @@ one script's (statements sent together over HTTP).
   table's own, never a session's: `SET file_format` is refused, naming `default_file_format`.
 - A session's settings can be given as it starts. A Postgres client's startup `options`
   (`PGOPTIONS='-c default_file_format=parquet' psql …`, or `options=-c name=value` in its connection string;
-  `--name=value` too) and its `application_name` are set as `SET` sets them, and a value `SET` refuses
-  refuses the connection, with its code. With Python,
+  `--name=value` too) and its other startup parameters (`application_name`, `TimeZone`, `DateStyle`, …) are set as `SET`
+  sets them, and a name or a value `SET` refuses refuses the connection, with its code. With Python,
   `pondra.connect(target, settings={"default_file_format": "parquet"})` sets each as it opens.
 - `datafusion.runtime.*` (memory, spill folder, caches) is the node's, set as it starts with
   `--memory-gb` ([`PONDRA_MEMORY_GB`](/pondra/reference/environment/) and the other settings there),
@@ -788,7 +817,8 @@ one script's (statements sent together over HTTP).
   Another language is refused (`22023`), naming those there are. The node's default is
   [`PONDRA_LANGUAGE`](/pondra/reference/environment/).
   - A request's statements are read in turn, each in the language its session has when it comes to it: after a
-    `SET language` in the same request, the statements that follow are read in that language.
+    `SET language` in the same request, the statements that follow are read in that language, until a `ROLLBACK` undoes it
+    or, for a `SET LOCAL`, its transaction or the request ends. One set inside a `CALL`, a `DO` or a block counts from the next request.
   - Pondra's own statements read as written in any language: `SET`, `SHOW`, `RESET`, `PREPARE`, `DISCARD`, transactions, cursors,
     `CHECKPOINT`, and the statements of their own words (`COPY`, `ATTACH`, `CREATE SEQUENCE`, `CREATE USER`, …).
   - A text Spark's grammar refuses is refused in its words (`42601`), DuckDB's forms (`FROM t SELECT …`) among them.
@@ -973,7 +1003,9 @@ and `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at [, delete_when = '…'])
 each key with its `__start_at` and `__end_at` ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)); without `sequence_by`,
 a version from each commit that changed the key's row ([versions from commits](/pondra/guides/flows/#versions-from-commits)), and with `scd = 0` its first row.
 A temporary table lives in the memory of the node a session talks to, and ends with the session (a
-Postgres connection, or a Python or JavaScript client until `close()`).
+Postgres connection, or a Python or JavaScript client until `close()`). One made `ON COMMIT DELETE ROWS` is emptied as each
+transaction ends, and one made `ON COMMIT DROP` goes with the transaction that made it. Outside `BEGIN … COMMIT` that is the
+end of the statements sent together (a query of several, a script), or of the one sent alone.
 
 ```sql
 CREATE VIEW tea_orders AS SELECT * FROM orders WHERE item = 'tea';
@@ -1385,7 +1417,7 @@ SELECT kind, name, comment FROM pondra.objects WHERE schema = 'public' ORDER BY 
 | Statement | Meaning |
 |---|---|
 | `CHECKPOINT` | tier every table's log into Parquet now, and write the catalog down, so other engines read what is current |
-| `ANALYZE [t]` | taken, and nothing to do: a table's statistics are kept with every write (BI tools send it) |
+| `ANALYZE [t, …]` | taken, and nothing to do: a table's statistics are kept with every write (BI tools send it). A table that isn't there is refused, as in Postgres |
 | `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [t, …]`, `VACUUM (option, …) [t, …]` | taken, with a notice: each table's upkeep (compaction, tiering) runs on its own, and `CHECKPOINT` does it now (`pgbench -i` sends it). Refused in a transaction, as in Postgres |
 
 ```sql
@@ -1568,7 +1600,7 @@ follow this table, as the node lists them.
 | `INSERT OR ABORT` | refused: `Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …` |
 | `INSERT … DEFAULT VALUES` | refused: `Inserts without a source not supported` |
 | `CREATE TEMPORARY SEQUENCE` | refused: `isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` |
-| `CREATE SEQUENCE … OWNED BY t.c` | refused: `an identity column owns its sequence (GENERATED BY DEFAULT AS IDENTITY)` |
+| `CREATE SEQUENCE … OWNED BY t.c` | refused: `an identity column owns its sequence (GENERATED BY DEFAULT AS IDENTITY)`. `ALTER SEQUENCE s OWNED BY t.c`, a Postgres dump's, is taken, and a notice says what differs: `s` is kept when `t` is dropped |
 | `ALTER TYPE … RENAME VALUE` | refused: `rows keep the text they were written with (files are never rewritten); add the new label, UPDATE the rows to it` |
 | `DROP TYPE … CASCADE` while a column uses the type | refused (`2BP01`), as `DROP TYPE` is: `cannot drop type mood because column uses it: tm.m; drop or change them first`. With no column using it, `CASCADE` drops it |
 | `ALTER TABLE t ALTER COLUMN c SET NOT NULL` while a row has NULL in `c` | refused, naming the rows: `column "c" of relation "t" contains null values (1 rows): UPDATE t SET c = … WHERE c IS NULL first` |
@@ -1579,8 +1611,9 @@ follow this table, as the node lists them.
 | `DATABASE()`, `USER()` | MySQL's, refused (`0A000`) naming Pondra's: `current_database()`, `current_user` |
 | `INSERT … OUTPUT inserted.id …`, `… OPTION (MAXRECURSION 10)` | SQL Server's, refused (`0A000`) rather than run without the clause: `RETURNING id`, and nothing (`WITH RECURSIVE` stops when a pass adds no rows) |
 | `LATERAL FLATTEN(INPUT => …)` | Snowflake's, refused (`0A000`) naming Pondra's: `unnest(…)` in the `FROM` |
-| `CREATE TRIGGER`, `LOCK TABLE`, `VACUUM`, `CLOSE ALL` | not implemented over HTTP, the same message. The [Postgres port](/pondra/reference/postgres/) takes `CLOSE` and ignores it |
+| `CREATE TRIGGER`, `VACUUM`, `CLOSE ALL` | not implemented over HTTP, the same message. The [Postgres port](/pondra/reference/postgres/) takes `CLOSE` and ignores it |
 | `ALTER TABLE t SET TBLPROPERTIES (k = v)` with a name not listed | refused, naming it: `k: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by and retention, and other engines' properties (write.delete.mode = 'merge-on-read')` |
+| `LOCK TABLE t`, or one `IN` a mode stronger than `ROW EXCLUSIVE` | refused (`0A000`): nothing locks a whole table. [The three weaker modes](/pondra/guides/change-rows/#lock-table) are taken in a transaction |
 | `COPY … TO` a path on the node's machine | refused unless the program that started the node sends it |
 | `COPY … TO` a folder inside a lake | refused; a lake's files are its own |
 | Python functions and procedures on a node started without `--python` | refused (`0A000`), with the flag to use |
@@ -1608,6 +1641,7 @@ stands in a script. The node lists them with what it takes in
 | `ALTER TOKEN` | `ALTER TOKEN isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old` (`0A000`) |
 | `COMMENT ON DASHBOARD` | `COMMENT ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `COMMENT ON PIPELINE` | `COMMENT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `COMMIT PREPARED 'order-5'` | `COMMIT PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write COMMIT in the session that began it` (`0A000`) |
 | `CREATE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `CREATE DASHBOARD` | `CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `CREATE EXTENSION IF NOT EXISTS pg_trgm` | `CREATE EXTENSION pg_trgm is Postgres's: a Pondra extension is installed from its file, INSTALL pg_trgm FROM 'path or URL', then LOAD pg_trgm` (`0A000`) |
@@ -1658,6 +1692,7 @@ stands in a script. The node lists them with what it takes in
 | `REPLACE INTO orders (id, note) VALUES (1, 'refund')` | `REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
 | `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
 | `REVOKE SELECT ON DASHBOARD sales FROM analyst` | `REVOKE ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `ROLLBACK PREPARED 'order-5'` | `ROLLBACK PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write ROLLBACK in the session that began it` (`0A000`) |
 | `SET @min_amount = 50` | `SET @min_amount is MySQL's for a variable: here a variable is $min_amount = …, and $min_amount reads it` (`0A000`) |
 | `SHOW CREATE DASHBOARD` | `SHOW CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `SHOW CREATE PIPELINE` | `SHOW CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
@@ -1671,7 +1706,6 @@ stands in a script. The node lists them with what it takes in
 | `SHOW TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
 | `SHOW TERSE TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
 | `SHOW VOLUMES IN main.raw` | `SHOW VOLUMES is Databricks': here a volume's files are the lake's own (files/), SELECT * FROM files() lists them, and SELECT * FROM pondra.dropped WHERE kind = 'file' those deleted, with the UNDROP FILE that brings each back` (`0A000`) |
-| `UNLISTEN` | `UNLISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
 | `UPSERT INTO orders VALUES (1, 'new')` | `UPSERT is CockroachDB's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
 {/* /refused:statements */}
 
@@ -1691,6 +1725,7 @@ Each function name here is refused where it is called, with the function to call
 | `parse_json` | `PARSE_JSON is Snowflake's: write JSON is text here: payload->>'a', json_extract(payload, '$.a.b')` (`42883`) |
 | `patindex` | `PATINDEX is SQL Server's: write regexp_instr(s, re), a regular expression in place of LIKE's % and _` (`42883`) |
 | `percentile_approx` | `PERCENTILE_APPROX is Spark's: write approx_percentile_cont(x, p)` (`42883`) |
+| `pg_export_snapshot` | `pg_export_snapshot(): a transaction's snapshot is its session's alone here, so pg_dump runs without --jobs (-j), over one connection` (`0A000`) |
 | `regexp_contains` | `REGEXP_CONTAINS is BigQuery's: write regexp_like(s, re)` (`42883`) |
 | `stuff` | `STUFF is SQL Server's: write overlay(s PLACING x FROM start FOR n)` (`42883`) |
 | `timestamp_add` | `TIMESTAMP_ADD is BigQuery's: write ts + INTERVAL 1 HOUR` (`42883`) |

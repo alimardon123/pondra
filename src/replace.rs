@@ -106,9 +106,11 @@ where
 {
     let lake = &app.lake;
     let read_at = lake.visible(); // (the rows checked, and the rows copied: those of this commit)
-    if crate::ddl::resolve(lake, name).await?.0.is_some() {
+    let (other, local) = crate::ddl::resolve(lake, name).await?;
+    if other.is_some() {
         return Err(crate::codes::coded("0A000", format!("ALTER TABLE {name} ADD PRIMARY KEY: another database's table is changed from a node of that database")));
     }
+    let name = local.as_str(); // (as its lake keeps it: `public.t` is `t`, with any search_path)
     let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? else {
         return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
     };
@@ -213,13 +215,15 @@ async fn keyable(lake: &Lake, name: &str, key: &[String], at: u64) -> Result<()>
     let found = rows(format!("SELECT {} FROM {} WHERE {} LIMIT 1", nulls.join(", "), crate::write::sql_name(name), nulls.join(" OR "))).await?;
     if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
         let first = (0..key.len()).find(|i| b.column(*i).as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>().is_some_and(|n| n.value(0))).unwrap_or(0);
-        return Err(crate::codes::coded("23502", format!("column \"{}\" of relation \"{short}\" contains null values", key[first])));
+        let e = crate::codes::coded("23502", format!("column \"{}\" of relation \"{short}\" contains null values", key[first]));
+        return Err(crate::codes::About::column(name, &key[first]).on(e));
     }
     let cols = key.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
     let found = rows(format!("SELECT {cols} FROM {} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1", crate::write::sql_name(name))).await?;
     if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
         let twice = crate::rules::keys::shown(b.columns(), 0);
-        return Err(crate::codes::coded("23505", format!("could not create unique index \"{short}_pkey\": Key ({})=({twice}) is duplicated", key.join(", "))));
+        let e = crate::codes::coded("23505", format!("could not create unique index \"{short}_pkey\": Key ({})=({twice}) is duplicated", key.join(", ")));
+        return Err(crate::codes::About::constraint(name, &format!("{short}_pkey")).on(e));
     }
     Ok(())
 }
@@ -290,15 +294,21 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
 const REWRITE_SET: usize = 16 << 20;
 
 /// An error of a replace's steps (or a transaction's CREATE TABLE … AS's, `txn::made_as`), said of the table the statement named: the staged name (`t$new-…`) becomes `t`, and its code
-/// stays. An error that doesn't name the staged table goes on as it is.
+/// and what it is about (`codes::About`) stay. An error that doesn't name the staged table goes on as it is.
 pub(crate) fn named(e: anyhow::Error, staged: &str, name: &str) -> anyhow::Error {
-    if !format!("{e:#}").contains(staged) {
-        return e;
-    }
-    let text = format!("{e:#}").replace(staged, name);
-    match crate::codes::of(&e) {
-        "XX000" => anyhow::anyhow!(text),
-        code => crate::codes::coded(code, text),
+    // (by the names' last parts, so that a key's name, which has no schema, is said of the table too: `t$new-…_pkey`)
+    let [staged, name] = [staged, name].map(|n| crate::text::split(n).1);
+    let said = |text: &str| text.replace(staged, name);
+    let about = crate::codes::about(&e).map(|a| crate::codes::About { table: said(&a.table), column: a.column.clone(), constraint: a.constraint.as_deref().map(said) });
+    let text = format!("{e:#}");
+    let e = match (text.contains(staged), crate::codes::of(&e)) {
+        (false, _) => e,
+        (true, "XX000") => anyhow::anyhow!(said(&text)),
+        (true, code) => crate::codes::coded(code, said(&text)),
+    };
+    match about {
+        Some(about) => about.on(e),
+        None => e,
     }
 }
 
@@ -473,9 +483,10 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         }
     }
     gone.retain(|k| !puts.iter().any(|(p, _)| p == k));
-    lake.cat.commit(puts, &gone).await?;
+    let swaps = crate::seq::again(lake, &[name], &mut puts, &gone).await?; // (its identity takes the old one's sequence's name)
+    crate::seq::commit(lake, puts, &gone, &swaps).await?;
     if let (false, Some(m)) = (kept, &old) {
-        crate::seq::drop_owned(lake, m).await?; // (after the commit: the new table's identity sequences are its own now)
+        crate::seq::drop_owned(lake, m, &swaps).await?; // (after the commit: the new table's identity sequences are its own now)
     }
     // After the commit each step is logged, not returned: the replace has happened.
     dropped.delete(lake).await;
@@ -554,5 +565,17 @@ mod tests {
         old.object_id = crate::store::ObjectId("its-id".into());
         assert_eq!(carried(&old).map(|id| id.0), Some("its-id".into()), "its own, where it has one");
         assert!(carried(&TableMeta::default()).is_none(), "neither (made before 12-01): the write gives one");
+    }
+
+    /// A staged table's error is said of the table the statement named, and so is what it is about (`codes::About`): its key's
+    /// name has no schema. One that names no staged table goes on as it is.
+    #[test]
+    fn a_staged_tables_error_is_about_the_table_it_is_for() {
+        use crate::codes::{about, coded, of, About};
+        let (staged, key) = ("s.t$new-0a1b2c3d", "t$new-0a1b2c3d_pkey");
+        let e = named(About::constraint(staged, key).on(coded("23505", format!("\"{key}\" is given twice"))), staged, "s.t");
+        assert_eq!((of(&e), about(&e), format!("{e:#}")), ("23505", Some(&About::constraint("s.t", "t_pkey")), "\"t_pkey\" is given twice".to_string()));
+        let e = named(About::column("s.u", "id").on(coded("23502", "no value for id")), staged, "s.t");
+        assert_eq!((of(&e), about(&e), format!("{e:#}")), ("23502", Some(&About::column("s.u", "id")), "no value for id".to_string()));
     }
 }

@@ -17,7 +17,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    under the lake's lock: the conflict check (40001), then `change::appends` for every table, one
    `change::submit`. Its default is READ COMMITTED: each statement reads the newest commit, and its
    writes take row locks on the leader (ADR-067, invariants 322–325); REPEATABLE READ is the
-   snapshot of its first statement. `tools/harness.py begin`; `tools/bench/pgbench.py`.
+   snapshot of its first statement. A statement writes in its own transaction alone (`txn::its_own`): the one it began in,
+   or one the statements sent with it began since. One begun outside it, or stopped, is refused where it comes to write
+   (`with_own`) and where it keeps its rows (`still`); a new thing a transaction keeps asks the same.
+   The rows its INSERTs keep in memory have a COPY's room (`insert_room`, `copy_room`): a quarter of the node's memory for
+   queries, refused past it (53200).
+   `tools/harness.py begin`; `tools/bench/pgbench.py`; `a_statement_keeps_nothing_in_a_transaction_that_isnt_its_own`.
 188. **A session's settings are checked as they are set, and travel with its queries only**
    (`set.rs`, round 31): `SET datafusion.*` is validated against DataFusion's options and
    applied in `query::session_for` (and `write::declared`); a session that has any runs its queries
@@ -30,8 +35,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    with none, and a transaction's locks go once its commit is visible on the leader. COMMIT still
    checks under the lake's lock that every row it changed is at the version it read, so a lost or
    lapsed lock, or a writer that takes none (a loading door, a UNIQUE table's write), makes a COMMIT
-   refuse 40001 and never loses an update. Waits are first come, first served; a wait that would
-   close a loop is 40P01 at once; `lock_timeout` is 55P03. `harness.py waits`.
+   refuse 40001 and never loses an update. Each row is held to the commit its own statement read it at
+   (`txn::note`), locked or not: another session's change that a later statement saw is no conflict. Waits are first
+   come, first served; a wait that would close a loop is 40P01 at once; `lock_timeout` is 55P03. `harness.py waits`,
+   `cargo test --lib a_row_read_after_another_sessions_change`.
 323. **READ COMMITTED reads the newest commit at each statement, and a write that waited is worked
    out again at its grant** (`txn::next`, `locks::passes`, ADR-067 §1–3): a write locks the rows it
    would change and runs again from the commit its locks were granted at, for as long as a pass
@@ -58,6 +65,21 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    it stay to the end; after `PONDRA_TXN_IDLE_SECS` (600) without a statement (or the session's shorter
    `idle_in_transaction_session_timeout`, by SET or startup option) the kept writes and the locks go, and every statement but BEGIN, COMMIT and ROLLBACK is refused 25P03 (a COMMIT too,
    saying nothing was committed). `harness.py begin`, `waits`.
+508. **Statements sent as one to the Postgres door are written together or not at all, and one sent alone opens no
+   transaction** (`txn::together`, `land`, `apart`; `pg/messages.rs`; ADR-087). The transaction their first write begins is
+   its implicit block's (`Implicit`): none to its client (`at_begun`), and gone with the block's end, whatever ended it. A
+   statement that can't be held in it (`write::held_together`) goes through `apart` before it writes, never refused for what
+   it was sent with; so a new kind of write is held, or asks `apart`. `cargo test --lib node::run::tests::a_querys_statements`,
+   `a_pipelines_statements`, `what_no_transaction_holds`, `a_statement_sent_alone`.
+523. **A FOREIGN KEY to a table only its transaction has is kept in the transaction, with its parent by the lake's name**
+   (`txn::Renamed::links`, `KeptLink`, `link_kept`). The hidden entries never hold it before COMMIT, so ROLLBACK TO forgets
+   it with the rest of `Kept`; its statements read it through `Kept::named` alone, which gives each parent the name the
+   transaction has for it, so no hidden name is ever said. COMMIT writes the keys first (`write_links`), before the rows whose
+   counts go by their ids, and its renames name the parents (`ddl::follow`), so the entries are those the same statements
+   make outside one. No leader that would drop them unread is sent one (`links_sent`), and a CREATE TABLE … AS, which the
+   leader writes whole, takes none by a name only the transaction has (`parents_there`: the entry would keep that name).
+   `cargo test --lib node::tests::a_foreign_key_to_a_table_made_in_the_same_transaction`, `a_transactions_`;
+   `clients_check.py`, "a migration's transaction".
 500. **A session its node lost is refused, never replaced by an empty one** (`temp::of`, `statement::WAS_HELD`,
    ADR-084). A client told `x-pondra-session: held` says so with each request (`x-pondra-held`), and a node that doesn't
    keep that session any more answers 08006 before anything runs: run without it, half a transaction was committed and an

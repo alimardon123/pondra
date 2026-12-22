@@ -88,7 +88,9 @@ use std::time::Duration;
 /// from before refuses whole (`AUTHORS`).
 /// 35: a materialized view that keeps a percentile's sketch (S2-4: `approx_percentile_accumulate`, merged by
 /// `approx_percentile_combine`), which a node from before can't plan, and refuses at each change (`QUANTILES`).
-pub const FORMAT: u32 = 35;
+/// 36: a session's time zone on each slice of its query, and its settings on a change a follower sends its leader (ADR-086):
+/// a node from before plans the slice in UTC without a word, and refuses the change whole (`ZONES`).
+pub const FORMAT: u32 = ZONES;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -263,6 +265,14 @@ pub const AUTHORS: u32 = 34;
 /// (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
 pub const QUANTILES: u32 = 35;
 
+/// The format whose every node plans a query's slice in the time zone it says (`spmd::Slice::zone`) and a change by the
+/// settings it says (`write::ChangeBody::set`, the zone among them; ADR-086). A node from before ignores a slice's zone, so its
+/// share of a GROUP BY is by UTC's days, and refuses a change that says any: so a zoned session's queries spread
+/// (`spmd::keeps_session`), and a change says its settings (`write::change_for`), only once the lake is here. Not `AUTHORS`,
+/// which builds of main had before either was said. A lake moves to it by itself, as to `AUTHORS`, and a new lake starts there.
+/// (Main's FORMAT + 1 when it rides: this one number, with tools/upgrade_check.py's ZONES and tools/forms_check.py's FIRST.)
+pub const ZONES: u32 = 36;
+
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
 /// opens, a moment after a program's or a page's first CREATE TABLE may come.
@@ -300,6 +310,13 @@ pub struct Stamp {
 
 /// The lake's format (0: made before there was one).
 pub async fn of(cat: &Catalog) -> Result<Stamp> { Ok(cat.get::<Stamp>(KEY).await?.unwrap_or_default()) }
+
+/// Is the lake at `AUTHORS`, whose every node reads who asked for a request? No when its format can't be read.
+pub async fn at_authors(cat: &Catalog) -> bool { of(cat).await.is_ok_and(|s| s.format >= AUTHORS) }
+
+/// Is the lake at `ZONES`, whose every node reads the time zone of a slice's session, and a change's with its other settings?
+/// No when its format can't be read.
+pub async fn at_zones(cat: &Catalog) -> bool { of(cat).await.is_ok_and(|s| s.format >= ZONES) }
 
 /// A lake written by a newer Pondra than this one.
 #[derive(Debug)]
@@ -559,12 +576,13 @@ pub fn raise(lake: Arc<Lake>, members: Arc<dyn Members>) {
 /// before the lists).
 fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
 
-/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `AUTHORS` once every node
-/// knows it, `OBJECT_IDS` once they know that, `TOLD` once they know that, `STAMPS` once they know that, else `BOUNDS` at most. The
-/// formats between move only by `require`, when something needs one, unless `STAMPS`, `TOLD`, `OBJECT_IDS` or `AUTHORS` takes the
-/// lake past them (`AUTHORS` takes it past `SKETCHES` too): then every node knows them too.
+/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `ZONES` once every node knows
+/// it, `AUTHORS` once they know that, `OBJECT_IDS` once they know that, `TOLD` once they know that, `STAMPS` once they know that,
+/// else `BOUNDS` at most. The formats between move only by `require`, when something needs one, unless one of these takes the
+/// lake past them (`AUTHORS` takes it past `SKETCHES`, `ZONES` past `QUANTILES`): then every node knows them too.
 fn by_itself(ready: u32) -> u32 {
     match ready {
+        r if r >= ZONES => ZONES,
         r if r >= AUTHORS => AUTHORS,
         r if r >= OBJECT_IDS => OBJECT_IDS,
         r if r >= TOLD => TOLD,
@@ -638,11 +656,11 @@ mod tests {
         }
     }
 
-    /// A lake moves by itself to `AUTHORS` once every node knows it, `OBJECT_IDS` once they know only that much, and a new lake
-    /// starts where its commits name their rows' makers (`by_itself`).
+    /// A lake moves by itself to `ZONES` once every node knows it, `AUTHORS` or `OBJECT_IDS` once they know only that much: a node
+    /// built from main, which knows `AUTHORS` and reads no slice's zone, holds the lake below `ZONES` (`by_itself`).
     #[test]
-    fn a_lake_moves_to_authors_once_every_node_knows_it() {
-        assert_eq!((by_itself(OBJECT_IDS), by_itself(SKETCHES), by_itself(AUTHORS), by_itself(QUANTILES)), (OBJECT_IDS, OBJECT_IDS, AUTHORS, AUTHORS));
+    fn a_lake_moves_to_the_newest_format_every_node_knows() {
+        assert_eq!((by_itself(OBJECT_IDS), by_itself(SKETCHES), by_itself(AUTHORS), by_itself(QUANTILES), by_itself(ZONES)), (OBJECT_IDS, OBJECT_IDS, AUTHORS, AUTHORS, ZONES));
     }
 
 }

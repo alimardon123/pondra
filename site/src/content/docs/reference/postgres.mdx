@@ -32,7 +32,20 @@ pondra serve lake --pg 127.0.0.1:5432
 
 GSSAPI encryption (`gssencmode=require`) isn't offered: it fails on the client. A cancel request (psql's
 Ctrl-C, a driver's `cancel()`) stops the statement that is running, with `57014`, and the connection goes
-on. In a transaction, the cancelled statement fails the transaction, as any failed statement does.
+on. In a transaction, the cancelled statement fails the transaction, as any failed statement does. As
+in Postgres, `57014` means that nothing of the statement was written: a cancel or a timeout that comes
+while a write is being committed waits for its answer, and the statement ends as the commit did.
+
+Each connection has a number of its own, which `pg_backend_pid()` says. `pg_stat_activity` lists a node's
+connections by it, with what each is doing: its state, its last statement and when that began. As in
+Postgres, only a superuser and the connection's own user see those. They may also stop its statement
+with `pg_cancel_backend(pid)`, or end the connection with `pg_terminate_backend(pid)`. Each node of a
+cluster lists and stops its own connections.
+
+A node serves `max_connections` clients at once, a quarter of the files its process may open unless
+[`PONDRA_MAX_CONNECTIONS`](/pondra/reference/environment/) says another number. One more is refused with `53300`
+(`sorry, too many clients already`), and the last 3 places are kept for superusers, as in Postgres. The files are the
+operating system's limit (`ulimit -n`, often 1,024 in a shell or a container, so 256 clients): raise it to serve more.
 
 The roles are the same as for [HTTP](/pondra/reference/http/#roles): `reader` may query, `writer` may
 also insert, update, delete and copy in, and `admin` may also create tables and other objects.
@@ -77,6 +90,40 @@ Postgres. The connection's status says when a transaction is open, as drivers ex
 waits and the errors are in [Transactions](/pondra/guides/change-rows/#transactions). `autocommit=True`
 makes every statement its own commit.
 
+### Several statements sent as one
+
+Several statements in one query string, and a pipeline up to its Sync, are written together or not at all, as
+in Postgres, with no `BEGIN`. If one fails, nothing of the others is written:
+
+```python
+import psycopg
+
+with psycopg.connect("host=localhost port=5432 user=admin dbname=lake", autocommit=True) as conn:
+    try:
+        conn.execute("INSERT INTO orders (id, item) VALUES (3, 'jam'); SELECT 1/0")
+    except psycopg.Error as e:
+        print(e.sqlstate)
+    print(conn.execute("SELECT count(*) FROM orders WHERE item = 'jam'").fetchone())
+```
+
+```text
+22012
+(0,)
+```
+
+A `BEGIN` among them makes what came before it part of that transaction. A `COMMIT` lands it, and a
+`ROLLBACK` undoes it. A syntax error anywhere in a query string is found before its first statement runs.
+
+A few statements can't wait for the others: they commit by themselves, and what came before them is
+committed first. An error that follows says in its `DETAIL` what stays written. They are:
+
+- `UPDATE`, `DELETE` and `MERGE` of a table without a `PRIMARY KEY` or with a `UNIQUE`, or of more than 10,000 rows
+- `INSERT … SELECT` into a table without a key
+- `COPY … FROM STDIN`, `CALL` and `DO`
+- `CREATE TABLE … AS` after another write, and views and other DDL that a transaction runs at once
+
+Over HTTP, MCP and Flight SQL each statement of a script is its own commit. Send `BEGIN; …; COMMIT` there.
+
 ## What runs
 
 | You send | Result |
@@ -85,21 +132,26 @@ makes every statement its own commit.
 | `CREATE`, `ALTER`, `DROP`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY … TO 'url'` | the same as over HTTP, answered with a command tag such as `INSERT 0 2` |
 | `CALL p(…)` | the procedure's rows, or `CALL`. What it prints comes as `NOTICE` messages, which psql shows |
 | `DO LANGUAGE python \| sql $$ … $$` | the block's rows, or the tag `DO`. What Python prints comes as `NOTICE` messages. It needs an admin, and Python needs a node started with `--python` |
-| `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` | a transaction: its statements one commit |
+| `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` | a transaction: its statements one commit. `DEFERRABLE` is taken, and changes nothing; `PREPARE TRANSACTION` is refused (`0A000`) |
 | `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | savepoints, as Postgres has them. The connection stays in its transaction, so psycopg's nested `conn.transaction()` works. See [Transactions](/pondra/guides/change-rows/#savepoints) |
-| `SET`, `RESET`, `SHOW` | the connection's [settings](/pondra/sql/statements/#settings-and-prepared-statements): DataFusion's `datafusion.*` options checked and used by its queries, Postgres's names kept and shown |
+| `LOCK TABLE t IN ACCESS SHARE MODE` | taken in a transaction, and `ROW SHARE` and `ROW EXCLUSIVE` too; it holds nothing. See [Lock table](/pondra/guides/change-rows/#lock-table) |
+| `SET`, `RESET`, `SHOW` | the connection's [settings](/pondra/sql/statements/#settings-and-prepared-statements): DataFusion's `datafusion.*` options checked and used by its queries, Postgres's names kept and shown, one of your own with a dot (`my.tenant`) too, and a name no setting has refused (`42704`). `SET LOCAL` lasts until its transaction ends, and a `SET` is undone by a `ROLLBACK` |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | the connection's prepared statements (`DEALLOCATE name` and `DEALLOCATE ALL` drop the statements the protocol prepared too, as Postgres's) |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` | cursors: a query's rows a part at a time. See [Cursors](#cursors) |
-| `DISCARD ALL` | the connection starts again, as a pooler expects before it hands it on (PgBouncer's reset): its settings (its [language](/pondra/sql/statements/#settings-and-prepared-statements) too), prepared statements, variables, temporary tables, views and functions, sequences' `currval` and cursors go. Refused in a transaction (`25001`). Statements the protocol prepared (a Parse's) and their portals go too |
+| `DISCARD ALL` | the connection starts again, as a pooler expects before it hands it on (PgBouncer's reset): its settings (its [language](/pondra/sql/statements/#settings-and-prepared-statements) too), prepared statements, variables, temporary tables, views and functions, sequences' `currval` and cursors go. Refused in a transaction, and among several statements sent as one, as `VACUUM` is (`25001`). Statements the protocol prepared (a Parse's) and their portals go too |
 | `DISCARD TEMP`, `DISCARD SEQUENCES`, `DISCARD PLANS` | as Postgres's: the temporary tables, views and functions go; each sequence's `currval` goes; nothing to drop, as each statement is planned as it runs |
 | `SHOW server_version`, `standard_conforming_strings`, `client_encoding` | a fixed answer, unless the connection set it. `SHOW transaction_isolation` says the level a transaction runs at |
 | `SHOW TABLES` | the current schema's tables and views, by name; `SHOW ALL TABLES`: every schema's, with their columns |
 | `DESCRIBE t` | its columns and types, each by its one name, Postgres's (`bigint`, `text`, `double precision`), as every door names it |
-| `EXPLAIN query` | the plan in Postgres's text shape: one `QUERY PLAN` column, a row a line, the physical plan first, its top line ending `(cost=0.00..R rows=R width=W)`. R is the rows that step expects (1000 where nothing is known), and the cost is R too, as Pondra has no costs of its own; W is a row's bytes by its columns' types (32 a text). postgres_fdw's `use_remote_estimate` reads that line. The logical plan follows, as `logical_plan: …`. `EXPLAIN VERBOSE`, `ANALYZE` and `FORMAT` answer as over HTTP, in `plan_type` and `plan` |
+| `EXPLAIN query` | the plan in Postgres's text shape: one `QUERY PLAN` column, a row a line, the physical plan first, its top line ending `(cost=0.00..R rows=R width=W)`. R is the rows that step expects (1000 where nothing is known), and the cost is R too, as Pondra has no costs of its own; W is a row's bytes by its columns' types (32 a text). postgres_fdw's `use_remote_estimate` reads that line. The logical plan follows, as `logical_plan: …`. `EXPLAIN VERBOSE`, `ANALYZE` and DataFusion's own formats (`FORMAT tree`) answer as over HTTP, in `plan_type` and `plan` |
+| `EXPLAIN (FORMAT JSON) query` | the plan in Postgres's JSON, one row of type `json`: each step's `Node Type`, `Plan Rows`, `Total Cost`, `Output` and `Plans`, and a join's `Join Type`, as plan viewers and sqlx's `query!` read them. Postgres's other options are taken beside a `FORMAT` of `JSON` or `TEXT`, and say nothing where a plan here has nothing to say; `ANALYZE` with `JSON`, and `XML` and `YAML`, are refused (`0A000`) |
+| `EXPLAIN EXECUTE p(1)` | the plan of the statement a `PREPARE`, or a driver's Parse, gave the name. A value that is `NULL` is planned as a parameter in the JSON plan, as in Postgres's generic plan |
 
 A connection is a session: `CREATE TEMP TABLE`, temporary views, settings, prepared statements and
-cursors are the connection's own, and end when it closes. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
-them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order.
+cursors are the connection's own, and end when it closes. Its startup parameters are its settings from the first statement, and what `RESET`
+goes back to; `client_encoding`, `TimeZone`, `DateStyle` and the others Postgres reports are reported to the client as they change. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
+them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order, as [one transaction](#several-statements-sent-as-one).
+Text is UTF-8: a client that would ask for another encoding, as `psql` does in a LATIN1 or WIN1252 locale, connects with `PGCLIENTENCODING=UTF8`, or `client_encoding=UTF8` in its connection string.
 
 ```bash
 psql "postgresql://admin@localhost:5432/lake" -c "SHOW TABLES" -c "DESCRIBE orders"
@@ -187,30 +239,45 @@ A column comes to the client as the Postgres type closest to its type in the lak
 | `TIME` | `time` |
 | `TIMESTAMP` | `timestamp`, in microseconds, without a time zone |
 | `TIMESTAMPTZ` | `timestamptz`: an instant, sent in UTC |
+| `INTERVAL`, and the difference of two timestamps | `interval` |
 | `BYTEA`, `BINARY`, `VARBINARY`, `BLOB` | `bytea` |
-| a list (`VARCHAR[]`, `INT[]`, `FLOAT[]`) | a Postgres array, in text and binary format: a `VARCHAR[]` column is `text[]` |
+| a list (`VARCHAR[]`, `INT[]`, `DATE[]`, `DECIMAL(p, s)[]`) | the Postgres array of its items' type, in text and binary format, its NULLs included: a `VARCHAR[]` column is `text[]` |
+| a list of `VECTOR(n)`s or other lists of one length (`array_agg` of a `VECTOR(3)` column) | an array of two dimensions: `real[]`. One with a NULL vector in it is refused (2202E): leave it out with `FILTER (WHERE v IS NOT NULL)` |
 | `VARCHAR`, `TEXT`, `VARIANT` | `text` |
 | `VARCHAR(n)` | `varchar`, with its length (typmod `n + 4`), so a driver reads `n` |
 | `UUID`, `JSON`, `JSONB` | `uuid`, `json`, `jsonb` |
 | a column of an enum type (`CREATE TYPE … AS ENUM`) | that type, by the oid `pg_type` lists for it; its values are its labels' text |
-| a struct, and any other type with no Postgres equal | `varchar`, as text |
+| a struct, a map, a list of either, a list of lists of any length (`INT[][]`) | `varchar`: the text `::text` gives, such as `{'a': 1}` or `[[1, NULL], [2]]` |
+| any other type with no Postgres equal | `varchar`, as text |
 
 A table's `VARCHAR(n)` column, and an enum type's, keep their type through a view, a CTE, a `UNION` of the
 same type and `coalesce` of them, as Postgres's do. An expression over one (`upper(v)`, `m::text`, a
 `coalesce` with a string) is `text`, and so is a column written as `ENUM('a', 'b')`, which has no type of
-its own. A struct reaches the client as its text. Cast in the query if a driver needs another type.
+its own. A Describe, `pg_typeof` and the catalog (`pg_attribute`, `information_schema.columns`) all say the type
+a column is sent as. Cast in the query if a driver needs another type.
+
+A column that is a table's or a view's own, read through a subquery or a CTE too, goes with its table and its
+place there, as `pg_class` and `pg_attribute` number them: pgjdbc's updatable `ResultSet` and
+`getTableName`, and PHP's `getColumnMeta`, read it. A `NUMERIC(p, s)` one goes with its precision and scale.
 
 ## COPY
 
 `COPY … TO STDOUT` sends a table or a query, in text, CSV or binary. `COPY table FROM STDIN` loads
-text or CSV into a table, one batch at a time, through the log. `psql`'s `\copy` and psycopg's
-`cursor.copy` both work.
+the same three into a table, one batch at a time, through the log. `psql`'s `\copy`, psycopg's
+`cursor.copy` (with `set_types` too) and Npgsql's binary importer all work.
 
 | | `COPY … TO STDOUT` | `COPY … FROM STDIN` |
 |---|---|---|
-| source or target | a table, columns of it, or `(query)` | a table, with a column list if you like |
-| `FORMAT` | `text` (default), `csv`, `binary` | `text` (default), `csv` |
-| options | `HEADER`, `DELIMITER`, `NULL` | `HEADER`, `DELIMITER`, `NULL` |
+| source or target | a table, columns of it, or `(query)` | a table, your session's temporary table too, with a column list if you like |
+| `FORMAT` | `text` (default), `csv`, `binary` | `text` (default), `csv`, `binary` |
+| options | `HEADER`, `DELIMITER`, `NULL` | `HEADER`, `HEADER MATCH`, `DELIMITER`, `NULL` |
+| CSV's own | `QUOTE`, `ESCAPE`, `FORCE_QUOTE` | `QUOTE`, `ESCAPE`, `FORCE_NOT_NULL`, `FORCE_NULL` |
+
+The options do what they do in Postgres 16, in either spelling (`WITH (FORMAT csv, HEADER)` or `CSV HEADER`).
+In CSV, an empty field is `NULL` and `""` is an empty string. A binary value is read as its column's type, as
+Postgres reads it: an `int8` sent for an `INT` column is refused (`22P03`), and one sent for a `BIGINT` is taken. A
+`VECTOR(n)` column takes pgvector's `vector` or a `real[]`. Three things Postgres's `COPY … FROM STDIN` takes are
+refused by name (`0A000`): `DEFAULT`, `WHERE`, and an `ENCODING` other than UTF-8.
 
 A `COPY … FROM STDIN` commits each 32 MB of its data as it arrives. One of up to 32 MB is written
 whole or not at all, as in Postgres. A longer one that is refused partway (a value that doesn't
@@ -218,7 +285,7 @@ fit, a row your grant doesn't let you write) keeps the rows before that chunk, a
 detail says how many.
 
 The default `NULL` is `\N` in text and empty in CSV. `COPY` into a lake you attached is refused:
-`INSERT INTO` it instead. A column you leave out is null. `COPY … TO 'url'` (with a quoted URL, not
+`INSERT INTO` it instead. A column you leave out takes its default. `COPY … TO 'url'` (with a quoted URL, not
 `STDOUT`) is not this: it is the [files statement](/pondra/sql/statements/#files-and-secrets).
 
 ```bash
@@ -321,6 +388,8 @@ lake's tables, views, schemas, functions and keys. It also has the enum types (`
 (`pg_sequence`), `CHECK` constraints and identity columns, so a tool shows them as it would for Postgres.
 `pg_proc` and `information_schema.routines` list the built-in functions too, under `pg_catalog`, so psql's
 `\dfS` and a tool's function list show every function a query can call.
+A foreign key is said as Postgres 16 can read it, `FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID`: rows
+that break it may be there, as only the child's writes are checked.
 That is what psql's backslash commands, SQLAlchemy, JDBC, ODBC and dbt read:
 
 ```bash
@@ -387,6 +456,11 @@ Errors carry Postgres's codes (SQLSTATE), so a driver can tell them apart. The s
 every door: HTTP's `x-pondra-sqlstate` header, Flight SQL's metadata, `PondraError.sqlstate` in
 Python and `err.sqlstate` in JavaScript.
 
+An error that breaks a constraint or a `NOT NULL` also says which, in Postgres's own fields, so a
+driver gives an application the name (psycopg's `e.diag.constraint_name`, node-postgres's
+`err.constraint`): the schema, the table, and the constraint or the column, with what broke it as the
+error's detail (`Key (id)=(1) already exists.`).
+
 | Code | When |
 |---|---|
 | `23514` | a row breaks a `CHECK`, or a view's expectation that fails writes |
@@ -400,6 +474,7 @@ Python and `err.sqlstate` in JavaScript.
 | `25006` | a write in a `READ ONLY` transaction |
 | `25P01`, `3B001` | a savepoint statement outside a transaction; a `ROLLBACK TO` of a savepoint that doesn't exist |
 | `57014` | a statement cancelled by its client, or past a timeout |
+| `40003` | the write may have been committed, or is committed but not yet known to be in the bucket: the message says which. Look before sending it again |
 | `42P01`, `42703`, `42883` | no such table, column, function |
 | `42601` | a syntax error |
 | `42501` | a user's grants don't allow it |

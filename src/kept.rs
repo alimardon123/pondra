@@ -8,9 +8,9 @@
 //! The names kept free for later (`HALFVEC(n)` and the other AI types) are refused here too, by name, and only a
 //! statement that spells one of them is tokenised. `CREATE TABLE … USING x` is refused by name too, except for `USING iceberg`
 //! and `USING pondra` (taken: layout.rs), and `USING delta` is refused naming 1.1. The list also holds what Postgres has and Pondra doesn't yet: advisory
-//! locks, and LISTEN, UNLISTEN and NOTIFY. Migration tools send those first, so the answer says what to write instead. A
+//! locks, and LISTEN and NOTIFY. Migration tools send those first, so the answer says what to write instead. A
 //! function is looked for anywhere in a statement, but only one that spells `advisory`, `pg_notify` or a name of `FUNCTIONS`
-//! is tokenised. `FUNCTIONS` are names kept free for 1.1 (`ai_agent`): refused where one is called or made, and as the name
+//! is tokenised. `FUNCTIONS` are names kept free for 1.1 (`ai_agent`), and Postgres's `pg_export_snapshot`: refused where one is called or made, and as the name
 //! of a function a Flight server runs (`POST /functions/<name>`).
 
 use crate::refusals::{Named, Refused, RefusedName, Refusals, Says};
@@ -45,6 +45,12 @@ static FUNCTIONS: &[RefusedName] = &[
         "ai_agent",
         "ai_agent(…): comes with models in 1.1; until then, a task calls ai_complete(…) on a SCHEDULE, and an agent outside works through the MCP server",
     ),
+    // (what `pg_dump --jobs` asks, to give its other connections the first one's)
+    kept_name(
+        Named::Function,
+        "pg_export_snapshot",
+        "pg_export_snapshot(): a transaction's snapshot is its session's alone here: run pg_dump without --jobs (-j), over one connection",
+    ),
     #[cfg(not(feature = "spark"))]
     spark_absent("spark_sql", "spark_sql(…) runs Spark SQL, which this lean build leaves out (built without the spark feature): use the standard pondra program, which has it and opens the same lake and settings as they are"),
     #[cfg(not(feature = "spark"))]
@@ -78,7 +84,7 @@ const GRANT_EXECUTE: &str = "GRANT EXECUTE comes in 1.1, with pipelines; until t
 /// What a Postgres advisory-lock function says; `{}` is its name. Migration tools take one first (Rails, Prisma Migrate,
 /// Flyway, golang-migrate), so the answer says what locks a row instead.
 const ADVISORY: &str = "{}: advisory locks aren't built yet (planned for 1.1); until then, a transaction locks a row: SELECT … FROM a lock table WHERE … FOR UPDATE, held until its COMMIT";
-/// What LISTEN, UNLISTEN, NOTIFY and `pg_notify` say; `{}` is the statement's words or the function's name. Migration tools
+/// What LISTEN, NOTIFY and `pg_notify` say; `{}` is the statement's words or the function's name. Migration tools
 /// send these first, so the answer says what streams rows instead.
 const LISTEN: &str = "{}: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit";
 
@@ -115,7 +121,6 @@ static REFUSED: &[Refused] = &[
     Refused { words: &["REVOKE"], says: Says::Read(grant_on, "REVOKE SELECT ON DASHBOARD sales FROM analyst"), code: "0A000", extension: EXTENSION },
     Refused { words: &["EXECUTE", "PIPELINE"], says: Says::Read(execute_pipeline, "EXECUTE PIPELINE nightly"), code: "0A000", extension: EXTENSION },
     kept(&["LISTEN"], LISTEN),
-    kept(&["UNLISTEN"], LISTEN),
     kept(&["NOTIFY"], LISTEN),
 ];
 
@@ -193,7 +198,7 @@ fn type_kept(sql: &str, head: &str) -> Option<String> {
 }
 
 /// What a function named in `sql` says, when it is one Postgres has and Pondra doesn't yet: `pg_notify`, or an advisory
-/// lock (`pg_advisory_lock`, `pg_try_advisory_xact_lock`, `pg_advisory_unlock_all`…); or one kept free (`FUNCTIONS`),
+/// lock (`pg_advisory_lock`, `pg_try_advisory_xact_lock`…); or one kept free (`FUNCTIONS`),
 /// called or made. Read anywhere in a statement, since a call can sit in a SELECT's list, a WHERE or a CALL. Only a
 /// statement that spells one of them is tokenised, so the rest pay nothing; a string or a column named so is no call,
 /// and the tokens show it.
@@ -214,7 +219,7 @@ fn function_kept(sql: &str) -> Option<String> {
                 Some(says.to_string())
             } else if name == "pg_notify" {
                 Some(LISTEN.replace("{}", &name))
-            } else if name.starts_with("pg_") && name.contains("advisory") {
+            } else if name.starts_with("pg_") && name.contains("advisory") && name != "pg_advisory_unlock_all" { // (letting go of every lock lets go of none: a pool's reset sends it)
                 Some(ADVISORY.replace("{}", &name))
             } else {
                 None
@@ -610,14 +615,16 @@ mod tests {
         let advisory = |name: &str| ADVISORY.replace("{}", name);
         assert_eq!(refusal("SELECT pg_advisory_lock(1)"), Some(advisory("pg_advisory_lock")));
         assert_eq!(refusal("select pg_try_advisory_xact_lock(42)"), Some(advisory("pg_try_advisory_xact_lock")));
-        assert_eq!(refusal("SELECT pg_advisory_unlock_all()"), Some(advisory("pg_advisory_unlock_all")));
+        assert_eq!(refusal("SELECT pg_advisory_unlock(1)"), Some(advisory("pg_advisory_unlock")));
         assert_eq!(refusal("LISTEN jobs"), Some(LISTEN.replace("{}", "LISTEN")));
         assert_eq!(refusal("notify jobs, 'x'"), Some(LISTEN.replace("{}", "NOTIFY")));
-        assert_eq!(refusal("UNLISTEN *"), Some(LISTEN.replace("{}", "UNLISTEN")));
         assert_eq!(refusal("SELECT pg_notify('c', 'p')"), Some(LISTEN.replace("{}", "pg_notify")));
+        let export = refusal("SELECT pg_catalog.pg_export_snapshot()").unwrap(); // (`pg_dump --jobs`)
+        assert!(export.starts_with("pg_export_snapshot()") && export.contains("without --jobs"), "{export}");
         assert!(refusal("LISTEN jobs").unwrap().starts_with("LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1)"));
         assert!(refusal("SELECT pg_advisory_lock(1)").unwrap().contains("a transaction locks a row"));
-        for sql in ["SELECT 'pg_advisory_lock(1)'", "SELECT advisory FROM t", "SELECT * FROM listen_log", "SELECT \"pg_advisory_lock\" FROM t"] {
+        // (what a pool sends to reset a connection is done: there is nothing to let go of)
+        for sql in ["SELECT pg_advisory_unlock_all()", "UNLISTEN *", "SELECT 'pg_advisory_lock(1)'", "SELECT advisory FROM t", "SELECT * FROM listen_log", "SELECT \"pg_advisory_lock\" FROM t"] {
             assert_eq!(refusal(sql), None, "{sql}");
         }
     }

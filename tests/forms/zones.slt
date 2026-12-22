@@ -127,3 +127,464 @@ SELECT TIMESTAMP '2024-03-10 12:00:00' AT TIME ZONE 'Mars/Base'
 
 statement error 22023
 SELECT TIMESTAMP '2024-03-10 12:00:00' AT TIME ZONE '+05:00'
+
+# A TIMESTAMPTZ is read and written in the session's time zone, whatever type or text meets it (zones.rs, invariant 507):
+# each answer below is Postgres 16.15's in the same session. What a statement writes:
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement ok
+CREATE TABLE z (k BIGINT PRIMARY KEY, tz TIMESTAMPTZ DEFAULT '2024-03-05 00:00', ts TIMESTAMP, d DATE)
+
+statement ok
+INSERT INTO z VALUES (1, '2024-03-01 00:00', '2024-03-01 00:00', '2024-03-01'), (2, '2024-03-01 00:00:00+00', '2024-03-01 05:00', '2024-03-02'), (3, '2024-02-29 20:00:00Z', '2024-03-01 02:00', '2024-02-29')
+
+query II
+SELECT k, CAST(extract(epoch FROM tz) AS BIGINT) FROM z ORDER BY k
+----
+1 1709233200
+2 1709251200
+3 1709236800
+
+# a TIMESTAMPTZ as text, a date and a time is the session's clock, its offset with it
+query ITTT
+SELECT k, CAST(tz AS VARCHAR), CAST(CAST(tz AS DATE) AS VARCHAR), CAST(CAST(tz AS TIME) AS VARCHAR) FROM z ORDER BY k
+----
+1 2024-03-01 00:00:00+05 2024-03-01 00:00:00
+2 2024-03-01 05:00:00+05 2024-03-01 05:00:00
+3 2024-03-01 01:00:00+05 2024-03-01 01:00:00
+
+# compared with a text, a DATE and a TIMESTAMP, each is the instant the session's clock reads it at
+query I
+SELECT k FROM z WHERE tz >= '2024-03-01 00:00' ORDER BY k
+----
+1
+2
+3
+
+query I
+SELECT k FROM z WHERE tz >= DATE '2024-03-01' ORDER BY k
+----
+1
+2
+3
+
+query I
+SELECT k FROM z WHERE tz = ts ORDER BY k
+----
+1
+2
+
+query I
+SELECT k FROM z WHERE tz BETWEEN '2024-03-01 00:00' AND '2024-03-01 03:00' ORDER BY k
+----
+1
+3
+
+query I
+SELECT k FROM z WHERE tz IN ('2024-03-01 00:00', '2024-03-01 05:00') ORDER BY k
+----
+1
+2
+
+query II
+SELECT a.k, b.k FROM z a JOIN z b ON a.tz = b.ts ORDER BY 1, 2
+----
+1 1
+2 2
+
+query II
+SELECT a.k, b.k FROM z a JOIN z b ON a.tz >= b.d ORDER BY 1, 2
+----
+1 1
+1 3
+2 1
+2 3
+3 1
+3 3
+
+# a function reads the session's clock
+query TII
+SELECT CAST(date_trunc('day', tz) AS VARCHAR), CAST(extract(hour FROM tz) AS BIGINT), CAST(date_part('day', tz) AS BIGINT) FROM z ORDER BY k
+----
+2024-03-01 00:00:00+05 0 1
+2024-03-01 00:00:00+05 5 1
+2024-03-01 00:00:00+05 1 1
+
+query T
+SELECT to_char(tz, 'YYYY-MM-DD HH24:MI') FROM z ORDER BY k
+----
+2024-03-01 00:00
+2024-03-01 05:00
+2024-03-01 01:00
+
+# with the clock's own offset and name; a DATE is its midnight there, and a TIMESTAMP has no zone
+query TTT
+SELECT to_char(TIMESTAMPTZ '2024-03-01 00:00', 'YYYY-MM-DD HH24:MI OF TZH:TZM TZ tz'), to_char(DATE '2024-03-01', 'HH24 OF'), to_char(TIMESTAMP '2024-03-01 00:00', 'HH24 OF TZH:TZM')
+----
+2024-03-01 00:00 +05 +05:00 PKT pkt 00 +05 00 +00 +00:00
+
+# (1 mon 2 days on UTC's calendar)
+query II
+SELECT CAST(extract(month FROM age(x, y)) AS BIGINT), CAST(extract(day FROM age(x, y)) AS BIGINT) FROM (SELECT TIMESTAMPTZ '2024-03-31 22:00:00Z' AS x, TIMESTAMPTZ '2024-02-29 22:00:00Z' AS y) AS q
+----
+1 0
+
+query TII
+SELECT CAST(make_timestamptz(2024, 3, 1, 0, 0, 0) AS VARCHAR), CAST(extract(epoch FROM make_timestamptz(2024, 3, 1, 0, 0, 0)) AS BIGINT), CAST(extract(epoch FROM make_timestamptz(2024, 3, 1, 0, 0, 0, 'UTC')) AS BIGINT)
+----
+2024-03-01 00:00:00+05 1709233200 1709251200
+
+query TT
+SELECT CAST(CAST(ts AS TIMESTAMPTZ) AS VARCHAR), CAST(CAST(d AS TIMESTAMPTZ) AS VARCHAR) FROM z ORDER BY k
+----
+2024-03-01 00:00:00+05 2024-03-01 00:00:00+05
+2024-03-01 05:00:00+05 2024-03-02 00:00:00+05
+2024-03-01 02:00:00+05 2024-02-29 00:00:00+05
+
+query T
+SELECT CAST(coalesce(CAST(NULL AS TIMESTAMPTZ), ts) AS VARCHAR) FROM z ORDER BY k
+----
+2024-03-01 00:00:00+05
+2024-03-01 05:00:00+05
+2024-03-01 02:00:00+05
+
+query II
+SELECT CAST(extract(epoch FROM to_timestamp(0)) AS BIGINT), CAST(extract(epoch FROM to_timestamp('2024-03-01', 'YYYY-MM-DD')) AS BIGINT)
+----
+0 1709233200
+
+query T
+SELECT CAST(to_timestamp(0) AS VARCHAR)
+----
+1970-01-01 05:00:00+05
+
+# an UPDATE's value, an upsert's, a MERGE's and a query's rows are read as the INSERT's were
+statement ok
+UPDATE z SET tz = '2024-03-02 00:00' WHERE k = 1
+
+statement ok
+UPDATE z SET tz = DATE '2024-03-03' WHERE k = 2
+
+statement ok
+INSERT INTO z (k, tz) VALUES (3, '2024-04-01 00:00') ON CONFLICT (k) DO UPDATE SET tz = excluded.tz
+
+query T
+SELECT CAST(tz AS VARCHAR) FROM z ORDER BY k
+----
+2024-03-02 00:00:00+05
+2024-03-03 00:00:00+05
+2024-04-01 00:00:00+05
+
+statement ok
+INSERT INTO z (k, tz) VALUES (3, '2024-04-01 00:00') ON CONFLICT (k) DO UPDATE SET tz = '2024-04-02 00:00'
+
+statement ok
+MERGE INTO z USING (VALUES (1), (4)) AS s (k) ON z.k = s.k WHEN MATCHED THEN UPDATE SET tz = '2024-05-01 00:00' WHEN NOT MATCHED THEN INSERT (k, tz) VALUES (s.k, '2024-06-01 00:00')
+
+statement ok
+INSERT INTO z (k, tz) SELECT 5, '2024-07-01 00:00'
+
+statement ok
+INSERT INTO z (k, tz) SELECT 6, TIMESTAMP '2024-08-01 00:00'
+
+statement ok
+INSERT INTO z (k, ts) VALUES (7, TIMESTAMPTZ '2024-02-29 20:00:00Z')
+
+query ITT
+SELECT k, CAST(tz AS VARCHAR), CAST(ts AS VARCHAR) FROM z WHERE k > 2 ORDER BY k
+----
+3 2024-04-02 00:00:00+05 2024-03-01 02:00:00
+4 2024-06-01 00:00:00+05 NULL
+5 2024-07-01 00:00:00+05 NULL
+6 2024-08-01 00:00:00+05 NULL
+7 2024-03-05 00:00:00+05 2024-03-01 01:00:00
+
+statement ok
+DELETE FROM z WHERE tz >= '2024-06-01 00:00' AND tz < '2024-08-01 00:00'
+
+query I
+SELECT k FROM z ORDER BY k
+----
+1
+2
+3
+6
+7
+
+# the time a DEFAULT writes is its maker's, whoever's row takes it
+statement ok
+SET TIME ZONE 'UTC'
+
+statement ok
+INSERT INTO z (k) VALUES (8)
+
+statement ok
+UPDATE z SET tz = DEFAULT WHERE k = 1
+
+query T
+SELECT CAST(tz AS VARCHAR) FROM z WHERE k IN (1, 7, 8) ORDER BY k
+----
+2024-03-04 19:00:00+00
+2024-03-04 19:00:00+00
+2024-03-04 19:00:00+00
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement ok
+ALTER TABLE z ALTER COLUMN tz SET DEFAULT '2024-03-06 00:00'
+
+statement ok
+INSERT INTO z (k) VALUES (9)
+
+statement ok
+SET TIME ZONE 'UTC'
+
+statement ok
+INSERT INTO z (k) VALUES (10)
+
+statement ok
+INSERT INTO z (k, tz) VALUES (9, '2024-01-01 00:00') ON CONFLICT (k) DO UPDATE SET tz = DEFAULT
+
+query T
+SELECT CAST(tz AS VARCHAR) FROM z WHERE k IN (9, 10) ORDER BY k
+----
+2024-03-05 19:00:00+00
+2024-03-05 19:00:00+00
+
+# a key that is a TIMESTAMPTZ: one row is looked up as it was written
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement ok
+CREATE TABLE zk (moment TIMESTAMPTZ PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO zk VALUES ('2024-03-01 00:00', 1), ('2024-03-01 05:00', 2)
+
+query I
+SELECT n FROM zk WHERE moment = '2024-03-01 00:00'
+----
+1
+
+statement ok
+UPDATE zk SET n = 3 WHERE moment = '2024-03-01 00:00'
+
+statement ok
+INSERT INTO zk VALUES ('2024-03-01 05:00', 4) ON CONFLICT (moment) DO UPDATE SET n = excluded.n
+
+query IT
+SELECT n, CAST(moment AS VARCHAR) FROM zk ORDER BY moment
+----
+3 2024-03-01 00:00:00+05
+4 2024-03-01 05:00:00+05
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query I
+SELECT n FROM zk WHERE moment = '2024-03-01 00:00'
+----
+4
+
+# a plain view is read in its reader's zone
+statement ok
+CREATE VIEW zv AS SELECT k, CAST(CAST(tz AS DATE) AS VARCHAR) AS day FROM z WHERE k = 10
+
+query T
+SELECT day FROM zv
+----
+2024-03-05
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+query T
+SELECT day FROM zv
+----
+2024-03-06
+
+# a day added over a clock change is a day on the clock, 24 hours are not; a time the clock skips takes the offset before it,
+# one it reads twice the later instant
+statement ok
+SET TIME ZONE 'America/New_York'
+
+query TT
+SELECT CAST(TIMESTAMPTZ '2024-03-09 12:00' + INTERVAL '1 day' AS VARCHAR), CAST(TIMESTAMPTZ '2024-03-09 12:00' + INTERVAL '24 hours' AS VARCHAR)
+----
+2024-03-10 12:00:00-04 2024-03-10 13:00:00-04
+
+query TT
+SELECT CAST(TIMESTAMPTZ '2024-03-09 02:30' + INTERVAL '1 day' AS VARCHAR), CAST(TIMESTAMPTZ '2024-11-02 01:30' + INTERVAL '1 day' AS VARCHAR)
+----
+2024-03-10 03:30:00-04 2024-11-03 01:30:00-05
+
+query T
+SELECT CAST(TIMESTAMPTZ '2024-11-04 01:30' - INTERVAL '1 day' AS VARCHAR)
+----
+2024-11-03 01:30:00-05
+
+statement ok
+CREATE TABLE zc (k INT, tz TIMESTAMPTZ)
+
+statement ok
+INSERT INTO zc VALUES (1, '2024-03-10 02:30'), (2, '2024-11-03 01:30'), (3, '2024-11-03 05:30:00Z')
+
+query ITT
+SELECT k, CAST(tz AS VARCHAR), CAST(date_trunc('hour', tz) AS VARCHAR) FROM zc ORDER BY k
+----
+1 2024-03-10 03:30:00-04 2024-03-10 03:00:00-04
+2 2024-11-03 01:30:00-05 2024-11-03 01:00:00-05
+3 2024-11-03 01:30:00-04 2024-11-03 01:00:00-04
+
+query IT
+SELECT k, CAST(tz + INTERVAL '1 month' AS VARCHAR) FROM zc ORDER BY k
+----
+1 2024-04-10 03:30:00-04
+2 2024-12-03 01:30:00-05
+3 2024-12-03 01:30:00-05
+
+query TT
+SELECT to_char(TIMESTAMPTZ '2024-07-01 00:00', 'HH24 OF FMOF TZH:TZM TZ'), to_char(TIMESTAMPTZ '2024-01-01 00:00', 'HH24 OF FMOF TZH:TZM TZ')
+----
+00 -04 -4 -04:00 EDT 00 -05 -5 -05:00 EST
+
+# a series steps on the session's clock too (Postgres gives these rows from its set-returning generate_series)
+query T
+SELECT CAST(unnest(generate_series(TIMESTAMPTZ '2024-03-09 12:00', TIMESTAMPTZ '2024-03-11 12:00', INTERVAL '1 day')) AS VARCHAR)
+----
+2024-03-09 12:00:00-05
+2024-03-10 12:00:00-04
+2024-03-11 12:00:00-04
+
+statement ok
+SET TIME ZONE 'UTC'
+
+# A TIMESTAMPTZ's time of day in the session's zone (UTC+5) picks its rows, whatever the file's first and last times are
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement ok
+CREATE TABLE zd (k INT, tz TIMESTAMPTZ)
+
+statement ok
+INSERT INTO zd VALUES (1, '2024-03-01 09:00'), (2, '2024-03-01 10:00'), (3, '2024-03-02 08:00')
+
+query I
+SELECT k FROM zd WHERE tz::time = '10:00'
+----
+2
+
+query I
+SELECT k FROM zd WHERE tz::time >= '09:00' ORDER BY k
+----
+1
+2
+
+statement ok
+SET TIME ZONE 'UTC'
+
+# A file's times that name their zone are a TIMESTAMPTZ, the same instants in every session; those that name none are a
+# TIMESTAMP, the session's clock where it becomes a TIMESTAMPTZ; a column of both is text, each read on its own
+put moments.csv
+k,at,plain,both
+1,2024-03-01T00:00:00Z,2024-03-01 00:00:00,2024-03-01T00:00:00Z
+2,2024-03-01 00:00:00+02,2024-03-01 00:00:00,2024-03-01 00:00:00
+
+query TTT
+SELECT DISTINCT typeof(at), typeof(plain), typeof(both) FROM 'moments.csv'
+----
+TIMESTAMP WITH TIME ZONE TIMESTAMP_S VARCHAR
+
+query II
+SELECT k, CAST(extract(epoch FROM at) AS BIGINT) FROM 'moments.csv' ORDER BY k
+----
+1 1709251200
+2 1709244000
+
+statement ok
+CREATE TABLE zf (k INT, at TIMESTAMPTZ, plain TIMESTAMPTZ, both TIMESTAMPTZ)
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+query II
+SELECT k, CAST(extract(epoch FROM at) AS BIGINT) FROM 'moments.csv' ORDER BY k
+----
+1 1709251200
+2 1709244000
+
+statement ok
+INSERT INTO zf SELECT * FROM read_csv('moments.csv')
+
+query IIII
+SELECT k, CAST(extract(epoch FROM at) AS BIGINT), CAST(extract(epoch FROM plain) AS BIGINT), CAST(extract(epoch FROM both) AS BIGINT) FROM zf ORDER BY k
+----
+1 1709251200 1709233200 1709251200
+2 1709244000 1709233200 1709233200
+
+statement ok
+SET TIME ZONE 'UTC'
+
+# a time in a view's query is its maker's: the same rows whatever zone it is read in (Postgres 16.15 keeps the instant)
+statement ok
+CREATE TABLE zk (k INT, at TIMESTAMPTZ, d DATE)
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement ok
+INSERT INTO zk VALUES (1, '2024-03-01 02:00', '2024-03-01'), (2, '2024-02-29 22:00', '2024-02-29')
+
+statement ok
+CREATE VIEW zkv AS SELECT k FROM zk WHERE at >= '2024-03-01' AND d = '2024-03-01'
+
+statement ok
+CREATE TEMP VIEW zkt AS SELECT k FROM zk WHERE at >= '2024-03-01'
+
+statement ok
+SET TIME ZONE 'America/New_York'
+
+query I
+SELECT k FROM zkv
+----
+1
+
+query I
+SELECT k FROM zkt
+----
+1
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query I
+SELECT k FROM zkv
+----
+1
+
+query I
+SELECT k FROM zkt
+----
+1
+
+# a FROM's function reads its arguments on the session's clock
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+query T
+SELECT CAST(s AS VARCHAR) FROM generate_series(date_trunc('day', TIMESTAMPTZ '2024-03-01 10:00')::timestamp, (TIMESTAMPTZ '2024-03-02 10:00')::timestamp, INTERVAL '1 day') AS g(s) ORDER BY 1
+----
+2024-03-01 00:00:00
+2024-03-02 00:00:00
+
+query T
+SELECT CAST(s AS VARCHAR) FROM generate_series((TIMESTAMPTZ '2024-03-01 20:00Z')::date::timestamp, TIMESTAMP '2024-03-03', INTERVAL '1 day') AS g(s) ORDER BY 1
+----
+2024-03-02 00:00:00
+2024-03-03 00:00:00
+
+statement ok
+SET TIME ZONE 'UTC'

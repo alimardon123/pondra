@@ -15,7 +15,8 @@
 //!
 //! What is not a literal (any other function, arithmetic, a column, a placeholder, a cast that fails, two
 //! types in one column, a session with DataFusion settings of its own, a query that is more than a
-//! `VALUES`) is planned as before: `literal_rows` (and `literal_rows_of`, for rows already parsed) says None.
+//! `VALUES`; in a session with a time zone of its own, a TIMESTAMPTZ or the statement's time, which read
+//! its clock) is planned as before: `literal_rows` (and `literal_rows_of`, for rows already parsed) says None.
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -37,6 +38,7 @@ pub fn literal_rows(sql: &str, target: &Schema) -> Option<RecordBatch> { literal
 
 /// `literal_rows` for a `VALUES`' rows already parsed (`value_rows`'s, or a statement's own trees: an upsert's proposed rows,
 /// `change::proposed_rows`). Each row must have the same width, and that width one or more; None otherwise, as for a text.
+/// In a session whose zone isn't UTC its fields say so (`zones::given`): a text for a TIMESTAMPTZ column is read there.
 pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<RecordBatch> {
     let width = rows.first()?.len();
     if width == 0 || rows.iter().any(|r| r.len() != width) {
@@ -51,7 +53,10 @@ pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<Rec
     if options.sql_parser.dialect != Dialect::Generic {
         return None;
     }
-    let provider = Literals { options, functions: statement_functions(options) };
+    // (every connection of pgjdbc's has a zone: its rows of numbers and texts read alike in any)
+    let zone = crate::set::zone();
+    let zoned = zone.is_some();
+    let provider = Literals { options, functions: if zoned { vec![] } else { statement_functions(options) } };
     let asked = crate::column_sql::Asked(&provider); // (the planner built once for every session of ours: `Asked`)
     let planner = SqlToRel::new_with_options(&asked, ParserOptions::from(&options.sql_parser));
     // (the statement's time is taken once, here: every row's now() is this one, as in a planned query)
@@ -59,8 +64,10 @@ pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<Rec
         .with_config_options(Arc::clone(options))
         .with_query_execution_start_time(Some(chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64).unwrap_or_default()))
         .build();
-    let values = rows.into_iter().map(|row| row.into_iter().map(|v| plan(&planner, v, &ctx)).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
-    columns(typed(values, target)?)
+    let values = rows.into_iter().map(|row| row.into_iter().map(|v| plan(&planner, v, &ctx, zoned)).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
+    let rows = columns(typed(values, target)?)?;
+    let zone = zone.or_else(|| options.execution.time_zone.clone()).filter(|z| !crate::zones::is_utc(Some(z)));
+    crate::zones::given(rows, zone.as_deref()).ok()
 }
 
 /// One value as DataFusion's planner reads it alone (`sql_to_expr`, knowing no table or function), when that is a literal:
@@ -117,29 +124,31 @@ fn value_rows(sql: &str) -> Option<Vec<Vec<ast::Expr>>> {
 }
 
 /// One value as DataFusion's planner reads it, folded to a constant. None: not a constant (or it fails to plan).
-fn plan(planner: &SqlToRel<'_, crate::column_sql::Asked<'_>>, value: ast::Expr, ctx: &SimplifyContext) -> Option<ScalarValue> {
+fn plan(planner: &SqlToRel<'_, crate::column_sql::Asked<'_>>, value: ast::Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
     let expr = planner.sql_to_expr(value, &DFSchema::empty(), &mut PlannerContext::new()).ok()?;
-    fold(&expr, ctx)
+    fold(&expr, ctx, zoned)
 }
 
 /// A planned value as the constant it is: a literal, a cast of one (cast as DataFusion casts constants), or
 /// a function of the statement's time with no arguments, simplified as the planner simplifies it. Anything
-/// else (another function, a column, a CASE, TRY_CAST, arithmetic) is None.
-fn fold(e: &Expr, ctx: &SimplifyContext) -> Option<ScalarValue> {
+/// else (another function, a column, a CASE, TRY_CAST, arithmetic) is None, and so, `zoned`, is a cast to TIMESTAMPTZ,
+/// which reads the session's clock.
+fn fold(e: &Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
     match e {
         // (a number with an exponent is the whole number it stands for, as `WholeLiterals` makes it in a planned query:
         // the planner's decimal of a negative scale casts to a float a little short of 1e15 (invariant 415))
         Expr::Literal(v, _) => Some(crate::optimize::whole(v).unwrap_or_else(|| v.clone())),
         // (a function called by an alias, `CURRENT_TIMESTAMP` for `now`, is planned under the alias's name; a
         // VALUES row can't name its own, so the wrapper is only that)
-        Expr::Alias(a) => fold(&a.expr, ctx),
+        Expr::Alias(a) => fold(&a.expr, ctx, zoned),
         // (`Literals` offers the statement's three functions only, and each takes no arguments; `now(1)` is planned)
         Expr::ScalarFunction(f) if f.args.is_empty() => match f.func.simplify(vec![], ctx) {
             Ok(ExprSimplifyResult::Simplified(Expr::Literal(v, _))) => Some(v),
             _ => None,
         },
+        Expr::Cast(c) if zoned && matches!(c.field.data_type(), DataType::Timestamp(_, Some(_))) => None,
         Expr::Cast(c) => {
-            let v = fold(&c.expr, ctx)?;
+            let v = fold(&c.expr, ctx, zoned)?;
             // (as the planned path's `casts::Rounds` reads it; a cast that fails is the planned path's error to report)
             let cast = crate::leaves::cast_as(&v.to_array().ok()?, c.field.data_type(), false).ok()?;
             ScalarValue::try_from_array(&cast, 0).ok()
@@ -462,6 +471,28 @@ mod tests {
             ("VALUES (CAST(now() AS DATE))", date),
         ] {
             statement_time_case(columns, sql).await;
+        }
+    }
+
+    /// In a session with a time zone, rows of numbers, texts, dates and plain times are literals still, the same as in UTC;
+    /// a TIMESTAMPTZ and the statement's time, which read its clock, are planned.
+    #[tokio::test]
+    async fn a_zones_literals_are_those_that_read_no_clock() {
+        let table = [("n", "Int64"), ("s", "Utf8"), ("d", "Date32"), ("ts", "Timestamp(Microsecond, None)"), ("tz", "Timestamp(Microsecond, Some(\"+00:00\"))")];
+        let target = meta(&table).schema().unwrap();
+        let read = |sql: &'static str| {
+            let target = target.clone();
+            crate::set::in_zone(Some("Asia/Karachi".into()), async move { literal_rows(sql, &target) })
+        };
+        let plain = "VALUES (1, 'x', DATE '2026-10-13', TIMESTAMP '2026-10-13 10:30', '2026-10-13 10:30:00+02')";
+        let (there, here) = (read(plain).await.expect("literals"), literal_rows(plain, &target).expect("literals"));
+        assert_eq!(there.columns(), here.columns());
+        // (its texts and times say whose clock reads them where they go into a TIMESTAMPTZ; in UTC nothing is said)
+        let told = |b: &RecordBatch| b.schema().fields().iter().map(|f| f.metadata().get(crate::zones::GIVEN_IN).cloned().unwrap_or_default()).collect::<Vec<_>>();
+        assert_eq!(told(&there), ["", "Asia/Karachi", "Asia/Karachi", "Asia/Karachi", "Asia/Karachi"]);
+        assert_eq!(told(&here), ["", "", "", "", ""]);
+        for sql in ["VALUES (TIMESTAMPTZ '2026-10-13 10:30')", "VALUES (CAST(TIMESTAMPTZ '2026-10-13 22:30:00Z' AS DATE))", "VALUES (now())", "VALUES (current_date)"] {
+            assert!(literal_rows(sql, &target).is_some() && read(sql).await.is_none(), "{sql}");
         }
     }
 
