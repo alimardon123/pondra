@@ -1919,7 +1919,7 @@ pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str,
         crate::users::across(lake, &other, db, scope).await?;
         crate::users::named_there(db, &name, &[crate::rights::Action::Insert], scope)?;
         let meta = other.cat.meta(&table_key(&name)).await?.with_context(none)?;
-        return whole_rows_of(lake, table, &crate::seq::attached(db, &meta)?, names, query, None, scope).await;
+        return whole_rows_of(lake, table, crate::seq::attached(db, &meta)?.as_ref(), names, query, None, scope).await;
     }
     let meta = match crate::txn::own_in(lake, &name) {
         Some(own) => own.with_context(none)?, // (a table this session's transaction made, or dropped)
@@ -4842,7 +4842,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
     match (meta, stmt) {
         (Some(m), _) if log => {
             let sql = match named {
-                Some(n) => rows_sql(&crate::seq::attached(n.split('.').next().unwrap_or(n), &m)?, stmt)?, // (another database's: its DEFAULTs' numbers are its own)
+                Some(n) => rows_sql(crate::seq::attached(n.split('.').next().unwrap_or(n), &m)?.as_ref(), stmt)?, // (another database's: its DEFAULTs' numbers are its own)
                 None => rows_sql(&m, stmt)?,
             };
             let rules = stored.as_ref().expect("a table").rules()?;
