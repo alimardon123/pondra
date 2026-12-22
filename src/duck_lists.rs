@@ -732,11 +732,6 @@ impl ScalarUDFImpl for Lists {
                 Kind::HasAll | Kind::HasAny => self.has(alike(args, false)?)?,
                 Kind::Shared => self.shared(alike(args, true)?)?,
                 Kind::Resized => self.resized(args)?,
-                // (Postgres's array_length(a, n): NULL for a dimension the array hasn't, and an empty one has none. DuckDB's, of the
-                // list alone, is 0)
-                Kind::Big if types.len() == 2 && self.name == "array_length" => {
-                    Arc::new(self.narrowed(args, DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|n| n.filter(|n| *n != 0)).collect::<Int64Array>())
-                }
                 Kind::Big => self.narrowed(args, DataType::Int64)?,
                 Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
                 Kind::Contains if self.ours(&types) => self.contains(alike(args, false)?)?,
