@@ -1021,9 +1021,9 @@ mod tests {
     fn with_ordinality_numbers_the_list_beside_its_elements() {
         let elements = rewritten("SELECT * FROM jsonb_array_elements('[1,2]') WITH ORDINALITY AS e").unwrap();
         assert!(elements.contains("AS ordinality FROM (SELECT pondra_jsonb_array_elements('[1,2]') AS l) AS __l"), "{elements}");
-        assert!(elements.contains("unnest(generate_series(1, CAST(cardinality(l) AS BIGINT))) AS ordinality"), "{elements}");
+        assert!(elements.contains("unnest(generate_series(1, CAST(array_length(l) AS BIGINT))) AS ordinality"), "{elements}");
         let each = rewritten("SELECT * FROM jsonb_each('{\"a\":1}') WITH ORDINALITY AS kv(k, v, n)").unwrap();
-        assert!(each.contains(", o AS ordinality FROM (SELECT unnest(l) AS s, unnest(generate_series(1, CAST(cardinality(l) AS BIGINT))) AS o FROM"), "{each}");
+        assert!(each.contains(", o AS ordinality FROM (SELECT unnest(l) AS s, unnest(generate_series(1, CAST(array_length(l) AS BIGINT))) AS o FROM"), "{each}");
         let record = refusal("SELECT * FROM jsonb_to_recordset('[]') WITH ORDINALITY AS x(a int)");
         assert!(record.contains("WITH ORDINALITY cannot be used with a column definition list"), "{record}");
         assert!(refusal("SELECT * FROM jsonb_to_recordset('[]') WITH ORDINALITY AS x").contains("a column definition list is required"));

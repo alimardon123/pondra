@@ -7,6 +7,8 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike, Weekday};
 enum Out {
     /// A number, zero-padded to the width (0: not padded); FM strips the padding.
     Num(i64, usize),
+    /// A number zero-padded to the width with its sign in it (an interval's days), which FM strips too.
+    Signed(i64, usize),
     /// A fraction of a second's digits, padded to the width whatever FM says.
     Fraction(i64, usize),
     /// Y,YYY: the year with its comma. Its suffix is the whole year's.
@@ -17,16 +19,30 @@ enum Out {
     Name(String, usize),
 }
 
+/// A length of time: its months, days and microseconds, each with its own sign.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Span {
+    pub months: i32,
+    pub days: i32,
+    pub micros: i64,
+}
+
 /// The text of one pattern for `t`.
-pub(super) fn pattern(t: &NaiveDateTime, p: &Pat) -> Result<String, String> {
-    Ok(match value(t, p)? {
+pub(super) fn pattern(t: &NaiveDateTime, p: &Pat) -> Result<String, String> { Ok(text(value(t, p)?, p)) }
+
+/// The text of one pattern for a length of time.
+pub(super) fn span(s: Span, p: &Pat) -> Result<String, String> { Ok(text(span_value(s, p)?, p)) }
+
+fn text(out: Out, p: &Pat) -> String {
+    match out {
         Out::Num(v, width) => number(v, width, p),
+        Out::Signed(v, width) => with_suffix(if p.fm { v.to_string() } else { format!("{v:0width$}") }, v, p),
         Out::Fraction(v, width) => with_suffix(format!("{v:0width$}"), v, p),
         Out::Grouped(v) => with_suffix(format!("{},{:03}", v / 1000, v % 1000), v, p),
         Out::Text(s) => s,
         Out::Name(s, _) if p.fm => s,
         Out::Name(s, width) => format!("{s:<width$}"),
-    })
+    }
 }
 
 /// A number with a minus sign for a BC century (the digits are the magnitude's), zero-padded
@@ -65,14 +81,69 @@ fn ordinal(v: i64) -> &'static str {
     }
 }
 
+/// The value an hour's, a minute's or a second's pattern prints for `micros` of time, past a day or below zero too; None for
+/// any other pattern.
+fn clock(micros: i64, p: &Pat) -> Option<Out> {
+    let (seconds, micro) = (micros / 1_000_000, micros % 1_000_000);
+    let h = seconds / 3600;
+    Some(match p.kw.to_uppercase().as_str() {
+        "HH" | "HH12" => Out::Num(if h % 12 == 0 { 12 } else { h % 12 }, 2),
+        "HH24" => Out::Num(h, 2),
+        "MI" => Out::Num(seconds / 60 % 60, 2),
+        "SS" => Out::Num(seconds % 60, 2),
+        "SSSS" | "SSSSS" => Out::Num(seconds, 0),
+        "MS" => Out::Fraction(micro / 1000, 3),
+        "US" => Out::Fraction(micro, 6),
+        "FF1" => Out::Fraction(micro / 100_000, 1),
+        "FF2" => Out::Fraction(micro / 10_000, 2),
+        "FF3" => Out::Fraction(micro / 1000, 3),
+        "FF4" => Out::Fraction(micro / 100, 4),
+        "FF5" => Out::Fraction(micro / 10, 5),
+        "FF6" => Out::Fraction(micro, 6),
+        "AM" | "A.M." | "PM" | "P.M." => Out::Text(marker(p.kw, if h % 24 >= 12 { "PM" } else { "AM" })),
+        _ => return None,
+    })
+}
+
+/// The value a pattern prints for a length of time: twelve months are a year, and nothing else carries.
+fn span_value(s: Span, p: &Pat) -> Result<Out, String> {
+    if let Some(out) = clock(s.micros, p) {
+        return Ok(out);
+    }
+    let (year, month, day) = (i64::from(s.months / 12), i64::from(s.months % 12), i64::from(s.days));
+    let of_year = i64::from(s.months) * 30 + day; // (Postgres's day of the year here: thirty days a month)
+    Ok(match p.kw.to_uppercase().as_str() {
+        "Y,YYY" => Out::Grouped(year),
+        "YYYY" => Out::Num(year, 4),
+        "YYY" => Out::Num(year % 1000, 3),
+        "YY" => Out::Num(year % 100, 2),
+        "Y" => Out::Num(year % 10, 1),
+        "CC" => Out::Num(year / 100, 2),
+        "Q" if month == 0 => Out::Text(String::new()),
+        "Q" => Out::Num((month - 1) / 3 + 1, 1),
+        "MM" => Out::Num(month, 2),
+        "RM" if s.months == 0 => Out::Text(String::new()),
+        // (as Postgres reads its list of numerals, which runs from XII down: a whole number of years is XII, or I before zero)
+        "RM" => {
+            let at = if month > 0 { month - 1 } else if month < 0 { 12 + month } else if year >= 0 { 11 } else { 0 };
+            Out::Name(cased(p.kw, ROMAN[at as usize]), 4)
+        }
+        "WW" => Out::Signed((of_year - 1) / 7 + 1, 2),
+        "W" => Out::Signed((day - 1) / 7 + 1, 1),
+        "DDD" => Out::Signed(of_year, 3),
+        "DD" => Out::Signed(day, 2),
+        _ => return Err("invalid format specification for an interval value: an interval isn't tied to a calendar's dates".to_string()),
+    })
+}
+
 /// The value a pattern prints for `t`, or an error when the pattern isn't supported.
 fn value(t: &NaiveDateTime, p: &Pat) -> Result<Out, String> {
     let kw = p.kw;
     let d = t.date();
-    let h = i64::from(t.hour());
-    let mi = i64::from(t.minute());
-    let s = i64::from(t.second());
-    let micro = i64::from(t.nanosecond().min(999_999_999) / 1000);
+    let of_day = i64::from(t.num_seconds_from_midnight()) * 1_000_000 + i64::from(t.nanosecond().min(999_999_999) / 1000);
+    if let Some(out) = clock(of_day, p) {
+        return Ok(out);
+    }
     let iso = d.iso_week();
     let year = pg_year(d.year());
     let iso_year = pg_year(iso.year());
@@ -84,22 +155,6 @@ fn value(t: &NaiveDateTime, p: &Pat) -> Result<Out, String> {
     let month_name = MONTHS[(month - 1) as usize];
     let day_name = DAYS[(sunday_based - 1) as usize];
     Ok(match kw.to_uppercase().as_str() {
-        "HH" | "HH12" => Out::Num(if h % 12 == 0 { 12 } else { h % 12 }, 2),
-        "HH24" => Out::Num(h, 2),
-        "MI" => Out::Num(mi, 2),
-        "SS" => Out::Num(s, 2),
-        "SSSS" | "SSSSS" => Out::Num(h * 3600 + mi * 60 + s, 0),
-        "MS" => Out::Fraction(micro / 1000, 3),
-        "US" => Out::Fraction(micro, 6),
-        "FF1" => Out::Fraction(micro / 100_000, 1),
-        "FF2" => Out::Fraction(micro / 10_000, 2),
-        "FF3" => Out::Fraction(micro / 1000, 3),
-        "FF4" => Out::Fraction(micro / 100, 4),
-        "FF5" => Out::Fraction(micro / 10, 5),
-        "FF6" => Out::Fraction(micro, 6),
-        "AM" | "A.M." | "PM" | "P.M." => {
-            Out::Text(marker(kw, if h >= 12 { "PM" } else { "AM" }))
-        }
         "BC" | "B.C." | "AD" | "A.D." => {
             Out::Text(marker(kw, if d.year() <= 0 { "BC" } else { "AD" }))
         }

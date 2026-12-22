@@ -591,11 +591,18 @@ impl ExprPlanner for Substrings {
     }
 
     /// DuckDB's `'hello'[1]` and `'hello'[2:3]`: a string's characters by place, as a list's are, from 1 (from the end
-    /// where negative), both ends in; a JSON column's subscripts are `pg_json`'s, a list's DataFusion's.
+    /// where negative), both ends in; a JSON column's subscripts are `pg_json`'s, a list's and a map's DataFusion's, but for
+    /// those `duck_lists::subscript` and `duck_structs::subscript` take.
     fn plan_field_access(&self, e: RawFieldAccessExpr, schema: &DFSchema) -> Result<PlannerResult<RawFieldAccessExpr>> {
         use datafusion::functions::unicode::expr_fn::character_length;
         use datafusion::logical_expr::{lit, when, GetFieldAccess};
-        let text = e.expr.to_field(schema).is_ok_and(|(_, f)| {
+        let field = e.expr.to_field(schema).map(|(_, f)| f);
+        match field.as_ref().map(|f| f.data_type()) {
+            Ok(DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => return Ok(crate::duck_lists::subscript(e)),
+            Ok(DataType::Map(entries, _)) => return Ok(crate::duck_structs::subscript(e, entries, schema)),
+            _ => {}
+        }
+        let text = field.is_ok_and(|f| {
             matches!(f.data_type(), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
                 && !f.metadata().get(crate::column_types::MARK).is_some_and(|m| matches!(m.as_str(), "json" | "jsonb"))
         });

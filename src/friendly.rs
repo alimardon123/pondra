@@ -4284,6 +4284,42 @@ fn expand_columns(s: &mut Select, cols: &[Column]) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a name that a `*`'s EXCLUDE, EXCEPT, REPLACE or RENAME writes and that no column it reaches has (42703), in the words
+/// DataFusion's refusal of it has: a join's `*` answers every column when it is written so, where DuckDB refuses it.
+fn unknown_options(s: &Select, cols: &[Column]) -> Result<()> {
+    let of_name = |n: &ObjectName| n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone());
+    for item in &s.projection {
+        let (o, table) = match item {
+            SelectItem::Wildcard(o) => (o, None),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
+            _ => continue,
+        };
+        let reach: Vec<&Column> = cols.iter().filter(|c| table.as_ref().is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)))).collect();
+        let mut written: Vec<String> = Vec::new();
+        match &o.opt_exclude {
+            Some(ExcludeSelectItem::Single(n)) => written.extend(of_name(n)),
+            Some(ExcludeSelectItem::Multiple(ns)) => written.extend(ns.iter().filter_map(of_name)),
+            None => {}
+        }
+        if let Some(e) = &o.opt_except {
+            written.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.clone()));
+        }
+        written.extend(o.opt_replace.iter().flat_map(|r| r.items.iter().map(|i| i.column_name.value.clone())));
+        match &o.opt_rename {
+            Some(RenameSelectItem::Single(r)) => written.push(r.ident.value.clone()),
+            Some(RenameSelectItem::Multiple(rs)) => written.extend(rs.iter().map(|r| r.ident.value.clone())),
+            None => {}
+        }
+        for n in &written {
+            if !reach.iter().any(|c| c.name.eq_ignore_ascii_case(n)) {
+                let valid: Vec<&str> = reach.iter().map(|c| c.name.as_str()).collect();
+                bail!(crate::codes::coded("42703", format!("No field named {n}. Valid fields are {}.", valid.join(", "))));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn renames(s: &Select) -> bool {
     s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if o.opt_rename.is_some()))
 }
@@ -4291,6 +4327,7 @@ fn renames(s: &Select) -> bool {
 /// `* RENAME (a AS b)`: the columns `*` gives, in their order, the renamed ones under their new
 /// names (and EXCLUDE, EXCEPT, REPLACE with it, as they are).
 fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
+    unknown_options(s, cols)?;
     if !renames(s) {
         return Ok(());
     }

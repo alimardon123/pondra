@@ -7,9 +7,10 @@ use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsAr
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type};
-use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
+use datafusion::common::{exec_err, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::planner::{PlannerResult, RawFieldAccessExpr};
+use datafusion::logical_expr::{ColumnarValue, ExprSchemable, GetFieldAccess, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
 use std::sync::Arc;
@@ -43,6 +44,39 @@ pub fn register(ctx: &SessionContext) {
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
 
+/// The position of the field `name` names: the one of its exact name, else the one equal to it without its case (DuckDB's field
+/// names are not case-sensitive, and a struct's `A` is its `a`).
+fn named(fields: &[FieldRef], name: &str) -> Option<usize> {
+    fields.iter().position(|f| f.name() == name).or_else(|| fields.iter().position(|f| f.name().eq_ignore_ascii_case(name)))
+}
+
+/// `v` cast to `to`, with each value that the cast changes (2.5 to an integer is 2) NULL: no value of `to` is what it was, so it
+/// matches nothing. None where the types don't cast.
+fn exact(v: &ArrayRef, to: &DataType) -> Option<ArrayRef> {
+    if v.data_type() == to {
+        return Some(v.clone());
+    }
+    let there = cast(v, to).ok()?;
+    let back = cast(&there, v.data_type()).ok()?;
+    let rows: Vec<u32> = (0..v.len() as u32).collect();
+    let kept = pondra_base::pg_arrays::same(v, &back, &rows).ok()?;
+    masked(&there, Some(&NullBuffer::new(kept.values().clone()))).ok()
+}
+
+/// A map's `m[k]` for a number that isn't of the keys' type: `map_extract_value`, as DataFusion's reads the 2 of a 2.5.
+pub fn subscript(e: RawFieldAccessExpr, entries: &FieldRef, schema: &DFSchema) -> PlannerResult<RawFieldAccessExpr> {
+    let keys = match entries.data_type() {
+        DataType::Struct(kv) => kv[0].data_type().clone(),
+        _ => DataType::Null,
+    };
+    match e {
+        RawFieldAccessExpr { expr, field_access: GetFieldAccess::ListIndex { key } } if keys.is_integer() && key.get_type(schema).is_ok_and(|t| t.is_numeric() && !t.is_integer()) => {
+            PlannerResult::Planned(ScalarUDF::new_from_impl(MapGet { value: true, signature: Signature::any(2, Volatility::Immutable) }).call(vec![expr, *key]))
+        }
+        e => PlannerResult::Original(e),
+    }
+}
+
 /// `child` with the NULLs of its struct's `parent` too: a field of a NULL struct is NULL.
 fn masked(child: &ArrayRef, parent: Option<&NullBuffer>) -> Result<ArrayRef> {
     let nulls = NullBuffer::union(child.nulls(), parent);
@@ -54,13 +88,13 @@ fn masked(child: &ArrayRef, parent: Option<&NullBuffer>) -> Result<ArrayRef> {
 fn field_at(fields: &Fields, key: Option<&ScalarValue>, by_name: bool) -> Result<usize> {
     match (by_name, key) {
         (true, Some(ScalarValue::Utf8(Some(n)) | ScalarValue::Utf8View(Some(n)) | ScalarValue::LargeUtf8(Some(n)))) => {
-            fields.iter().position(|f| f.name() == n).ok_or_else(|| refused("42703", format!("no field {n} in the struct")))
+            named(fields, n).ok_or_else(|| refused("42703", format!("no field {n} in the struct")))
         }
         (false, Some(k)) => match k.cast_to(&DataType::Int64)? {
             ScalarValue::Int64(Some(i)) if (1..=fields.len() as i64).contains(&i) => Ok(i as usize - 1),
             _ => Err(refused("22003", format!("the struct has {} field{}", fields.len(), if fields.len() == 1 { "" } else { "s" }))),
         },
-        _ => plan_err!("struct_extract(s, 'name') and struct_extract_at(s, i) take the field written in the call"),
+        _ => Err(refused("22023", "struct_extract(s, 'name') and struct_extract_at(s, i) take the field written in the call".into())),
     }
 }
 
@@ -77,15 +111,15 @@ impl ScalarUDFImpl for Extract {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { exec_err!("{}'s type is its field's", self.name()) }
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let Some(DataType::Struct(fields)) = args.arg_fields.first().map(|f| f.data_type()) else {
-            return plan_err!("{}(s, …) takes a STRUCT", self.name());
+            return Err(refused("42883", format!("{}(s, …) takes a STRUCT", self.name())));
         };
         let at = field_at(fields, args.scalar_arguments.get(1).copied().flatten(), self.by_name)?;
         Ok(Arc::new(Field::new(self.name(), fields[at].data_type().clone(), true)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         columnar::answered(args, |args| {
-            let DataType::Struct(fields) = args.arg_fields[0].data_type() else { return exec_err!("{} takes a STRUCT", self.name()) };
-            let ColumnarValue::Scalar(key) = &args.args[1] else { return exec_err!("{}'s field is written in the call", self.name()) };
+            let DataType::Struct(fields) = args.arg_fields[0].data_type() else { return Err(refused("42883", format!("{} takes a STRUCT", self.name()))) };
+            let ColumnarValue::Scalar(key) = &args.args[1] else { return Err(refused("22023", format!("{}'s field is written in the call", self.name()))) };
             let at = field_at(fields, Some(key), self.by_name)?;
             let s = columnar::arrays(&args)?;
             let s = s[0].as_struct();
@@ -103,14 +137,15 @@ impl ScalarUDFImpl for Keys {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
-            [DataType::Struct(_)] => Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))),
-            _ => plan_err!("struct_keys takes a STRUCT"),
+            [DataType::Struct(_) | DataType::Null] => Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))),
+            _ => Err(refused("42883", "struct_keys takes a STRUCT".into())),
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         columnar::answered(args, |args| {
             let columns = columnar::arrays(&args)?;
-            let s = columns[0].as_struct();
+            // (a NULL, typed as NULL, is a NULL list)
+            let Some(s) = columns[0].as_struct_opt() else { return Ok(new_null_array(&self.return_type(&[DataType::Null])?, columns[0].len())) };
             let mut out = ListBuilder::new(StringBuilder::new());
             for row in 0..s.len() {
                 if s.is_valid(row) {
@@ -133,7 +168,7 @@ impl ScalarUDFImpl for Values {
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
             [DataType::Struct(f)] => Ok(DataType::Struct(f.iter().enumerate().map(|(i, x)| Arc::new(Field::new((i + 1).to_string(), x.data_type().clone(), true))).collect())),
-            _ => plan_err!("struct_values takes a STRUCT"),
+            _ => Err(refused("42883", "struct_values takes a STRUCT".into())),
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -156,14 +191,24 @@ impl ScalarUDFImpl for Concat {
     fn name(&self) -> &str { "struct_concat" }
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        let structs = args
+            .iter()
+            .map(|t| match t {
+                DataType::Struct(f) => Ok(f),
+                t => Err(refused("42883", format!("struct_concat takes STRUCTs, not a {t}"))),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // (a struct whose fields are numbered as DataFusion's row numbers them, c0, c1, … is unnamed; when every one is, the fields
+        // are numbered anew, as DuckDB's tuples are, and none can be named alike)
+        let unnamed = structs.iter().all(|f| f.iter().enumerate().all(|(i, x)| x.name() == &format!("c{i}")));
         let mut fields: Vec<FieldRef> = Vec::new();
-        for t in args {
-            let DataType::Struct(f) = t else { return plan_err!("struct_concat takes STRUCTs, not a {t}") };
+        for f in structs {
             for x in f.iter() {
-                if fields.iter().any(|y| y.name() == x.name()) {
+                if !unnamed && fields.iter().any(|y| y.name() == x.name()) {
                     return Err(refused("42701", format!("the field {} is in two of struct_concat's structs", x.name())));
                 }
-                fields.push(Arc::new(x.as_ref().clone().with_nullable(true))); // (a field of a NULL struct is NULL)
+                let name = if unnamed { (fields.len() + 1).to_string() } else { x.name().clone() };
+                fields.push(Arc::new(x.as_ref().clone().with_name(name).with_nullable(true))); // (a field of a NULL struct is NULL)
             }
         }
         Ok(DataType::Struct(fields.into()))
@@ -194,18 +239,18 @@ impl ScalarUDFImpl for Update {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { exec_err!("struct_update's type is its fields'") }
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let Some(DataType::Struct(old)) = args.arg_fields.first().map(|f| f.data_type()) else {
-            return plan_err!("struct_update(s, name := value, …): s is a STRUCT");
+            return Err(refused("42883", "struct_update(s, name := value, …): s is a STRUCT".into()));
         };
         if args.arg_fields.len() < 3 || args.arg_fields.len() % 2 == 0 {
-            return plan_err!("struct_update(s, name := value, …): each field a name and a value");
+            return Err(refused("42883", "struct_update(s, name := value, …): each field a name and a value".into()));
         }
         let mut fields: Vec<FieldRef> = old.iter().cloned().collect();
         for i in (1..args.arg_fields.len()).step_by(2) {
             let Some(Some(ScalarValue::Utf8(Some(n)) | ScalarValue::Utf8View(Some(n)) | ScalarValue::LargeUtf8(Some(n)))) = args.scalar_arguments.get(i) else {
-                return plan_err!("struct_update(s, name := value, …): a field's name is written in the call");
+                return Err(refused("22023", "struct_update(s, name := value, …): a field's name is written in the call".into()));
             };
             let field = Arc::new(Field::new(n, args.arg_fields[i + 1].data_type().clone(), true));
-            match fields.iter().position(|f| f.name() == n) {
+            match named(&fields, n) {
                 Some(at) => fields[at] = field,
                 None => fields.push(field),
             }
@@ -221,7 +266,7 @@ impl ScalarUDFImpl for Update {
                 .step_by(2)
                 .map(|i| match &args.args[i] {
                     ColumnarValue::Scalar(ScalarValue::Utf8(Some(n)) | ScalarValue::Utf8View(Some(n)) | ScalarValue::LargeUtf8(Some(n))) => Ok((n.as_str(), columns[i + 1].clone())),
-                    _ => exec_err!("struct_update's names are written in the call"),
+                    _ => Err(refused("22023", "struct_update's names are written in the call".into())),
                 })
                 .collect::<Result<Vec<_>>>()?;
             let mut children = Vec::with_capacity(fields.len());
@@ -238,7 +283,7 @@ impl ScalarUDFImpl for Update {
 
 /// `struct_contains(s, v)` (`struct_has`) and `struct_position(s, v)` (`struct_indexof`): whether a field's value is `v`, and the
 /// 1-based position of the first such field, NULL when there is none. `v` is cast to each field's type, and a field it doesn't
-/// cast to is no match.
+/// cast to, or casts to a value that is not `v`, is no match.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Find {
     position: bool,
@@ -249,14 +294,14 @@ impl ScalarUDFImpl for Find {
     fn name(&self) -> &str { if self.position { "struct_position" } else { "struct_contains" } }
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let DataType::Struct(_) = &args[0] else { return plan_err!("{}(s, v) takes a STRUCT", self.name()) };
+        let DataType::Struct(_) = &args[0] else { return Err(refused("42883", format!("{}(s, v) takes a STRUCT", self.name()))) };
         Ok(if self.position { DataType::Int64 } else { DataType::Boolean })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         columnar::answered(args, |args| {
             let columns = columnar::arrays(&args)?;
             let (s, v) = (columns[0].as_struct(), &columns[1]);
-            let typed: Vec<Option<ArrayRef>> = s.columns().iter().map(|c| cast(v, c.data_type()).ok()).collect();
+            let typed: Vec<Option<ArrayRef>> = s.columns().iter().map(|c| exact(v, c.data_type())).collect();
             let mut found: Vec<Option<Option<usize>>> = Vec::with_capacity(s.len());
             let nulls = v.logical_nulls();
             for row in 0..s.len() {
@@ -302,21 +347,24 @@ impl ScalarUDFImpl for MapGet {
     fn name(&self) -> &str { if self.value { "map_extract_value" } else { "map_contains" } }
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let DataType::Map(entries, _) = &args[0] else { return plan_err!("{}(m, k) takes a MAP", self.name()) };
-        let DataType::Struct(kv) = entries.data_type() else { return plan_err!("{}(m, k) takes a MAP", self.name()) };
+        let DataType::Map(entries, _) = &args[0] else { return Err(refused("42883", format!("{}(m, k) takes a MAP", self.name()))) };
+        let DataType::Struct(kv) = entries.data_type() else { return Err(refused("42883", format!("{}(m, k) takes a MAP", self.name()))) };
         Ok(if self.value { kv[1].data_type().clone() } else { DataType::Boolean })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         columnar::answered(args, |args| {
             let columns = columnar::arrays(&args)?;
             let m = columns[0].as_map();
-            let key = cast(&columns[1], m.keys().data_type())?;
+            let given = columns[1].logical_nulls();
+            // (a key the cast changes is no key of the map, so it is found nowhere)
+            let key = exact(&columns[1], m.keys().data_type()).unwrap_or_else(|| new_null_array(m.keys().data_type(), m.len()));
             let mut found: Vec<Option<Option<u32>>> = Vec::with_capacity(m.len());
             for row in 0..m.len() {
-                let k = ScalarValue::try_from_array(&key, row)?;
-                found.push(match m.is_valid(row) && !k.is_null() {
-                    true => Some(entry(m, row, &k)?),
-                    false => None,
+                let null = m.is_null(row) || given.as_ref().is_some_and(|n| n.is_null(row));
+                found.push(match null {
+                    true => None,
+                    false if key.is_null(row) => Some(None),
+                    false => Some(entry(m, row, &ScalarValue::try_from_array(&key, row)?)?),
                 });
             }
             let out: ArrayRef = match self.value {
@@ -354,6 +402,10 @@ impl ScalarUDFImpl for Cross {
                 if x.len() != 3 || y.len() != 3 {
                     return Err(refused("22023", format!("array_cross_product takes lists of 3 numbers, not of {} and {}", x.len(), y.len())));
                 }
+                if x.null_count() > 0 || y.null_count() > 0 {
+                    let side = if x.null_count() > 0 { "left" } else { "right" };
+                    return Err(refused("22004", format!("array_cross_product: {side} argument can not contain NULL values")));
+                }
                 let (u, v) = ([x.value(0), x.value(1), x.value(2)], [y.value(0), y.value(1), y.value(2)]);
                 out.values().append_slice(&[u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]);
                 out.append(true);
@@ -380,7 +432,7 @@ fn list_type(t: &DataType) -> Result<DataType> {
     match t {
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Ok(DataType::List(f.clone())),
         DataType::Null => Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Null, true)))),
-        t => plan_err!("list_zip takes lists, not {t}"),
+        t => Err(refused("42883", format!("list_zip takes lists, not {t}"))),
     }
 }
 
@@ -446,7 +498,7 @@ impl ScalarUDFImpl for ListZip {
             let truncate = match (flagged, args.args.last()) {
                 (false, _) => false,
                 (true, Some(ColumnarValue::Scalar(ScalarValue::Boolean(b)))) => b.unwrap_or(false),
-                _ => return exec_err!("list_zip's truncate is one value for the whole call"),
+                _ => return Err(refused("22023", "list_zip's truncate is one value for the whole call".into())),
             };
             let n = args.number_rows;
             let mut arrays: Vec<ArrayRef> = Vec::with_capacity(lists);

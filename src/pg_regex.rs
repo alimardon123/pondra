@@ -1,27 +1,27 @@
-//! Postgres's regular expressions (ARE) where the `regex` crate refuses their escapes: `\m` and `\M` (a word's start and
-//! end), `\y` and `\Y` (a word boundary and not one) and `\Z` (the text's end), and `[[:<:]]` and `[[:>:]]` (the same as
-//! `\m` and `\M`, which the crate reads as a class of `:` and `<` or `>`). `PgRegex`, an analyzer rule, writes each literal
-//! pattern in the crate's syntax (`~`, `~*`, `!~`, `!~*` and the pattern of each `regexp_*` function). Only refused escapes
-//! are translated: `\b` and `\B` stay (Postgres reads backspace and backslash, DuckDB users a word boundary, and both parse).
-//! A pattern that is not a literal (`x ~ col`) is not translated and errors as before. `substring(x FROM p)` is planned in
-//! engine.rs to `pondra_substring` (`substring`): the first group of the first match, else the whole match, and NULL where
-//! nothing matches or the group took no part.
+//! Postgres's regular expressions where they are not compiled by `pg_matches`: the operators `~`, `~*`, `!~` and `!~*`, and the
+//! functions `regexp_extract_all` and `string_split_regex` (`PATTERN_AT_1`). Their patterns are translated by `pg_patterns`
+//! (Postgres's escapes, classes and brackets, in the `regex` crate's syntax), and `.` matches a newline as in Postgres: an
+//! operator's literal pattern is written translated with `(?s)` in front where it has a `.`, and any other pattern becomes
+//! `regexp_like(x, p)`, which `pg_matches` compiles. `PgRegex`, an analyzer rule, makes these. `substring(x FROM p)` is
+//! planned in engine.rs to `pondra_substring` (`substring`): the first group of the first match, else the whole match, and
+//! NULL where nothing matches or the group took no part.
 use datafusion::arrow::array::{Array, AsArray, StringBuilder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::expr::{BinaryExpr, ScalarFunction};
-use datafusion::logical_expr::{ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{lit, ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
-use pondra_base::columnar;
+use pondra_base::{columnar, pg_matches, pg_patterns};
 use std::sync::Arc;
 
-/// The functions whose second argument (index 1) is a pattern.
-const PATTERN_AT_1: &[&str] = &["regexp_like", "regexp_match", "regexp_replace", "regexp_count", "regexp_instr", "regexp_substr", "regexp_extract_all", "regexp_split_to_array", "string_split_regex", "pondra_substring"];
+/// The functions whose second argument (index 1) is a pattern and that `pg_matches` and `pondra_substring` don't compile.
+const PATTERN_AT_1: &[&str] = &["regexp_extract_all", "string_split_regex"];
 
-/// `pondra_substring(x, p)`: Postgres's `substring(x FROM p)` with a text `p`, a regular expression (engine.rs's
+/// `pondra_substring(x, p)`: Postgres's `substring(x FROM p)` with a text `p`, a regular expression compiled as `pg_matches`
+/// compiles one (engine.rs's
 /// `plan_substring` plans to it, and `engine::own` registers it): the text of the first match's first group, or of the whole
 /// match when `p` has no group; NULL where nothing matches or the group took no part (`substring('b' FROM '(a)?(b)')` is
 /// NULL, as in Postgres 16), and where either argument is NULL.
@@ -59,7 +59,7 @@ impl ScalarUDFImpl for Substring {
                 let pattern = p.value(i);
                 let re = match compiled.take() {
                     Some((at, re)) if at == pattern => re,
-                    _ => regex::Regex::new(pattern).map_err(|e| crate::codes::for_datafusion(crate::codes::coded("2201B", format!("invalid regular expression: {e}"))))?,
+                    _ => pg_matches::default_regex(pattern)?,
                 };
                 let group = usize::from(re.captures_len() > 1); // (group 1 where there is one, else the whole match)
                 out.append_option(re.captures(s.value(i)).and_then(|c| c.get(group)).map(|m| m.as_str()));
@@ -68,93 +68,6 @@ impl ScalarUDFImpl for Substring {
             Ok(Arc::new(out.finish()))
         })
     }
-}
-
-/// A Postgres pattern (ARE) in the `regex` crate's syntax, where it has an escape that crate refuses or misreads (its own
-/// reading otherwise): `\m` and `[[:<:]]` a word's start, `\M` and `[[:>:]]` a word's end, `\y` a word boundary, `\Y` not one,
-/// `\Z` the text's end. None when it has none (the pattern is the crate's as it is). Inside a bracket expression nothing
-/// is changed; `\\` is one escaped backslash.
-pub(crate) fn escapes(p: &str) -> Option<String> {
-    let mut out = String::with_capacity(p.len() + 8);
-    let mut changed = false;
-    let mut i = 0;
-    while i < p.len() {
-        let rest = &p[i..];
-        let c = rest.chars().next().unwrap_or_default(); // (i is at a character's start)
-        if c == '\\' {
-            match rest[1..].chars().next() {
-                None => {
-                    out.push('\\'); // (a trailing lone backslash: copied)
-                    i += 1;
-                }
-                Some(e) => {
-                    let mapped = match e {
-                        'm' => Some(r"\b{start}"),
-                        'M' => Some(r"\b{end}"),
-                        'y' => Some(r"\b"),
-                        'Y' => Some(r"\B"),
-                        'Z' => Some(r"\z"),
-                        _ => None,
-                    };
-                    match mapped {
-                        Some(m) => {
-                            out.push_str(m);
-                            changed = true;
-                        }
-                        None => {
-                            out.push('\\');
-                            out.push(e);
-                        }
-                    }
-                    i += 1 + e.len_utf8();
-                }
-            }
-        } else if rest.starts_with("[[:<:]]") {
-            out.push_str(r"\b{start}");
-            changed = true;
-            i += 7;
-        } else if rest.starts_with("[[:>:]]") {
-            out.push_str(r"\b{end}");
-            changed = true;
-            i += 7;
-        } else if c == '[' {
-            let n = bracket_len(rest);
-            out.push_str(&rest[..n]);
-            i += n;
-        } else {
-            out.push(c);
-            i += c.len_utf8();
-        }
-    }
-    changed.then_some(out)
-}
-
-/// The byte length of the bracket expression that starts `s` (at its `[`): through its closing `]`, or all of `s` when it
-/// is unclosed. Inside it nothing is an escape: `\c` pairs are copied whole, and `[:…:]`, `[.….]` and `[=…=]` too.
-fn bracket_len(s: &str) -> usize {
-    let b = s.as_bytes();
-    let mut i = 1;
-    if b.get(i) == Some(&b'^') {
-        i += 1;
-    }
-    if b.get(i) == Some(&b']') {
-        i += 1;
-    }
-    while i < b.len() {
-        match b[i] {
-            b'\\' => i += 2,
-            b']' => return i + 1,
-            b'[' if matches!(b.get(i + 1), Some(b':' | b'.' | b'=')) => {
-                let closer = format!("{}]", b[i + 1] as char);
-                match s[i + 2..].find(&closer) {
-                    Some(k) => i += 2 + k + 2,
-                    None => return s.len(),
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    s.len()
 }
 
 /// The text of a string literal (any of the three string types).
@@ -173,10 +86,10 @@ fn is_pattern_fn(f: &ScalarFunction) -> bool {
     PATTERN_AT_1.contains(&f.func.name())
 }
 
-/// The literal `e` with its text translated, keeping its ScalarValue kind and metadata; None when it is no literal to translate.
-fn translated_literal(e: &Expr) -> Option<Expr> {
+/// The literal `e` with its text `pattern` gives (None where it gives none), keeping its ScalarValue kind and metadata.
+fn translated_literal(e: &Expr, pattern: fn(&str) -> Option<String>) -> Option<Expr> {
     let Expr::Literal(v, meta) = e else { return None };
-    let out = escapes(text_of(e)?)?;
+    let out = pattern(text_of(e)?)?;
     let v = match v {
         ScalarValue::LargeUtf8(_) => ScalarValue::LargeUtf8(Some(out)),
         ScalarValue::Utf8View(_) => ScalarValue::Utf8View(Some(out)),
@@ -185,18 +98,44 @@ fn translated_literal(e: &Expr) -> Option<Expr> {
     Some(Expr::Literal(v, meta.clone()))
 }
 
-/// What `PgRegex` rewrites in `e`: a regular expression written as a literal with an escape `escapes` translates (the
-/// pattern of `~`, `~*`, `!~`, `!~*` and of each function in `PATTERN_AT_1`).
-fn rewrites(e: &Expr) -> bool {
-    let pattern = match e {
-        Expr::BinaryExpr(BinaryExpr { op, right, .. }) if is_regex_op(*op) => Some(&**right),
-        Expr::ScalarFunction(f) if is_pattern_fn(f) => f.args.get(1),
-        _ => None,
-    };
-    pattern.and_then(translated_literal).is_some()
+/// The pattern of an operator in the crate's syntax: translated, and `(?s)` in front where it has a `.` (Postgres's `.`
+/// matches a newline). None when there is nothing to change, and for `.*` alone, which DataFusion reads as "is not NULL".
+fn operator_pattern(p: &str) -> Option<String> {
+    let t = pg_patterns::translated(p);
+    let dot = p != ".*" && !p.starts_with("(?s)") && pg_patterns::has_dot(p);
+    if t.is_none() && !dot {
+        return None;
+    }
+    let body = t.unwrap_or_else(|| p.to_string());
+    Some(if dot { format!("(?s){body}") } else { body })
 }
 
-/// The regular expressions written as literals with Postgres's escapes (`rewrites`), in the crate's syntax.
+/// What `PgRegex` rewrites in `e`: an operator whose literal pattern `operator_pattern` changes, an operator with a pattern
+/// that is not a literal, and a function of `PATTERN_AT_1` whose literal pattern translates.
+fn rewrites(e: &Expr) -> bool {
+    match e {
+        Expr::BinaryExpr(BinaryExpr { op, right, .. }) if is_regex_op(*op) => match text_of(right) {
+            Some(p) => operator_pattern(p).is_some(),
+            None => true, // (a pattern from a column or an expression: `regexp_like`)
+        },
+        Expr::ScalarFunction(f) if is_pattern_fn(f) => f.args.get(1).and_then(|a| translated_literal(a, pg_patterns::translated)).is_some(),
+        _ => false,
+    }
+}
+
+/// `s ~ p` (`~*`, `!~`, `!~*`) over a pattern that is not a literal, as `regexp_like(s, p)`, with 'i' for `~*` and `!~*`, and
+/// under NOT for `!~` and `!~*`: `pg_matches` compiles the pattern, translated.
+fn like_call(b: BinaryExpr) -> Expr {
+    let op = b.op;
+    let mut args = vec![*b.left, *b.right];
+    if matches!(op, Operator::RegexIMatch | Operator::RegexNotIMatch) {
+        args.push(lit("i"));
+    }
+    let matched = pg_matches::regexp_like().call(args);
+    if matches!(op, Operator::RegexNotMatch | Operator::RegexNotIMatch) { Expr::Not(Box::new(matched)) } else { matched }
+}
+
+/// The regular expressions `PgRegex` writes (`rewrites`), in the crate's syntax.
 #[derive(Debug)]
 pub struct PgRegex;
 
@@ -219,20 +158,26 @@ impl AnalyzerRule for PgRegex {
             }
             let t = named_exprs(plan, &mut |e| {
                 expr_up(e, &mut |e| match e {
-                    Expr::BinaryExpr(mut b) if is_regex_op(b.op) => match translated_literal(&b.right) {
-                        Some(lit) => {
-                            b.right = Box::new(lit);
-                            Ok(Transformed::yes(Expr::BinaryExpr(b)))
+                    Expr::BinaryExpr(mut b) if is_regex_op(b.op) => {
+                        let literal = text_of(&b.right).is_some();
+                        match translated_literal(&b.right, operator_pattern) {
+                            Some(lit) => {
+                                b.right = Box::new(lit);
+                                Ok(Transformed::yes(Expr::BinaryExpr(b)))
+                            }
+                            None if literal => Ok(Transformed::no(Expr::BinaryExpr(b))),
+                            None => Ok(Transformed::yes(like_call(b))),
                         }
-                        None => Ok(Transformed::no(Expr::BinaryExpr(b))),
-                    },
-                    Expr::ScalarFunction(mut f) if is_pattern_fn(&f) => match f.args.get(1).and_then(translated_literal) {
-                        Some(lit) => {
-                            f.args[1] = lit;
-                            Ok(Transformed::yes(Expr::ScalarFunction(f)))
+                    }
+                    Expr::ScalarFunction(mut f) if is_pattern_fn(&f) => {
+                        match f.args.get(1).and_then(|a| translated_literal(a, pg_patterns::translated)) {
+                            Some(lit) => {
+                                f.args[1] = lit;
+                                Ok(Transformed::yes(Expr::ScalarFunction(f)))
+                            }
+                            None => Ok(Transformed::no(Expr::ScalarFunction(f))),
                         }
-                        None => Ok(Transformed::no(Expr::ScalarFunction(f))),
-                    },
+                    }
                     e => Ok(Transformed::no(e)),
                 })
             })?;
@@ -248,30 +193,6 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::prelude::SessionConfig;
     use std::sync::Arc;
-
-    #[test]
-    fn escapes_translate_only_what_the_crate_refuses() {
-        let cases: &[(&str, Option<&str>)] = &[
-            (r"\mfoo\M", Some(r"\b{start}foo\b{end}")),
-            (r"\yx\Y", Some(r"\bx\B")),
-            (r"c\Z", Some(r"c\z")),
-            (r"[[:<:]]a[[:>:]]", Some(r"\b{start}a\b{end}")),
-            (r"a\d+", None),
-            (r"\\m", None),
-            (r"[\m]", None),
-            (r"[]m]\m", Some(r"[]m]\b{start}")),
-            (r"[[:alpha:]]\M", Some(r"[[:alpha:]]\b{end}")),
-            (r"[[:alpha:", None),
-            (r"\b", None),
-            (r"abc\", None),
-        ];
-        for (p, want) in cases {
-            assert_eq!(escapes(p).as_deref(), *want, "pattern {p:?}");
-            if let Some(out) = escapes(p) {
-                regex::Regex::new(&out).unwrap_or_else(|e| panic!("{out:?} from {p:?}: {e}"));
-            }
-        }
-    }
 
     fn session() -> datafusion::prelude::SessionContext {
         crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()))

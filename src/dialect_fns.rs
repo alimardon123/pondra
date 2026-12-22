@@ -131,7 +131,7 @@ pub const NAMES: &[&str] = &[
     "countif", "count_if", "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
     "list_aggr", "array_aggregate", "array_aggr", "aggregate", "list_count", "json_group_structure", "list_unique",
     "array_unique", "list_reverse_sort", "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape",
-    "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_last", "list_string_agg",
+    "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_first", "list_last", "array_push_front", "list_string_agg",
     "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "age",
     "date", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date",
     "format_timestamp", "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "grouping_id",
@@ -141,6 +141,20 @@ pub const NAMES: &[&str] = &[
     "array_sort", "to_base64", "base64", "from_base64", "monthname", "timezone", "num_nulls",
     "num_nonnulls",
 ];
+
+/// The items of an array written in the call, each as its text: of an `ARRAY[2, 3]`, or of a `'{2,3}'` whose items are whole
+/// numbers, cast or not. None for anything else.
+fn items_written(e: &Expr) -> Option<Vec<String>> {
+    match e {
+        Expr::Array(d) => Some(d.elem.iter().map(|e| e.to_string()).collect()),
+        Expr::Nested(e) | Expr::Cast { expr: e, .. } => items_written(e),
+        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => {
+            let items = s.trim().strip_prefix('{')?.strip_suffix('}')?;
+            items.split(',').map(|i| i.trim().parse::<i64>().ok().map(|i| i.to_string())).collect()
+        }
+        _ => None,
+    }
+}
 
 /// The text `name(args)` is, or None: not one of these, or not with these arguments.
 pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
@@ -244,7 +258,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (a NULL map is NULL; a key's value is compared as IS NOT DISTINCT FROM, so a NULL value matches a NULL one)
         ("map_contains_value", 2) => format!("array_has(map_values({}), {})", t[0], t[1]),
         ("map_contains_entry", 3) => format!(
-            "CASE WHEN {0} IS NULL THEN NULL ELSE cardinality(map_extract({0}, {1})) > 0 AND array_element(map_extract({0}, {1}), 1) IS NOT DISTINCT FROM {2} END",
+            "CASE WHEN {0} IS NULL THEN NULL ELSE map_contains({0}, {1}) AND array_element(map_extract({0}, {1}), 1) IS NOT DISTINCT FROM {2} END",
             t[0], t[1], t[2]
         ),
         // (NULL matches NULL in DECODE, as Snowflake and Oracle have it)
@@ -255,10 +269,16 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         ("array_construct", _) => format!("make_array({})", list(a)),
         // (Postgres's array of an array's dimensions, each an argument: how deep the answer nests is in the call)
-        ("array_fill", 2) => match a[1] {
-            Expr::Array(d) if !d.elem.is_empty() => format!("pondra_array_fill({}, {})", t[0], list(&d.elem.iter().collect::<Vec<_>>())),
-            _ => format!("pondra_array_fill({}, {})", t[0], t[1]),
-        },
+        ("array_fill", 2 | 3) => {
+            // (where its places begin, the third argument: every array here begins at 1)
+            if a.get(2).is_some_and(|from| !items_written(from).is_some_and(|b| b.iter().all(|b| b == "1"))) {
+                return Err(crate::codes::coded("0A000", "array_fill's lower bounds are all 1 here, written in the call: leave them out"));
+            }
+            match items_written(a[1]).filter(|d| !d.is_empty()) {
+                Some(d) => format!("pondra_array_fill({}, {})", t[0], d.join(", ")),
+                None => format!("pondra_array_fill({}, {})", t[0], t[1]),
+            }
+        }
         ("array_size", 1) => format!("array_length({})", t[0]),
         // (a pair whose value is NULL is left out, as Snowflake leaves it)
         ("object_construct", n) if n % 2 == 0 => format!("json_strip_nulls(json_build_object({}))", list(a)),
@@ -273,12 +293,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("num_nulls" | "num_nonnulls", 1..) => {
             let is = if name == "num_nulls" { "IS NULL" } else { "IS NOT NULL" };
             format!("({})", t.iter().map(|x| format!("CAST(({x}) {is} AS INT)")).collect::<Vec<_>>().join(" + "))
-        }
-        // (a decade, a century or a millennium of a moment, which DataFusion hasn't: its year less the years since that began. A
-        // century and a millennium begin at a year 1, as Postgres has them; DuckDB's begin a year earlier)
-        ("date_trunc" | "datetrunc", 2) if string(a[0]).is_some_and(|p| years_in(p).is_some()) => {
-            let (n, from) = string(a[0]).and_then(years_in).unwrap_or((1, 0));
-            format!("(date_trunc('year', {0}) - ((CAST(date_part('year', {0}) AS BIGINT) - {from}) % {n} + {n}) % {n} * INTERVAL '1 year')", t[1])
         }
         // (a unit in the plural, as Postgres and DuckDB read it)
         ("date_trunc" | "datetrunc", 2) if string(a[0]).is_some_and(|p| plural(p).is_some()) => format!("date_trunc({}, {})", quote(string(a[0]).and_then(plural).unwrap_or_default()), t[1]),
@@ -461,6 +475,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("array_slice" | "list_slice", 4) => format!("({})[{}:{}:{}]", t[0], t[1], t[2], t[3]),
         // (DuckDB's list_last, which takes the last item as it is, NULL or not, and list_string_agg, which takes no separator)
         ("list_last", 1) => format!("array_element({}, -1)", t[0]),
+        // (DuckDB's list_first of one argument is its first item, as list_last's is its last; DuckDB's array_push_front takes the list
+        // first, where array_prepend takes the element first)
+        ("list_first", 1) => format!("array_element({}, 1)", t[0]),
+        ("array_push_front", 2) => format!("array_prepend({}, {})", t[1], t[0]),
         ("list_string_agg", 1) => joined(t[0].as_str(), "','"),
         // (DuckDB's list_select(list, indices): the list's items at the indices, a NULL where an index is outside the list
         // (0, or a negative one, which `[i]` would count from the end) and NULL where the list is NULL; a NULL index is NULL)
@@ -623,17 +641,6 @@ fn dated(e: &Expr) -> bool {
     }
 }
 
-
-/// The years in a part longer than one, and the year the first of it began: a decade from year 0, a century and a millennium
-/// from year 1.
-fn years_in(part: &str) -> Option<(i64, i64)> {
-    match part.trim().to_lowercase().as_str() {
-        "decade" | "decades" => Some((10, 0)),
-        "century" | "centuries" => Some((100, 1)),
-        "millennium" | "millennia" => Some((1000, 1)),
-        _ => None,
-    }
-}
 
 /// A part `date_trunc` takes, of its name in the plural.
 fn plural(part: &str) -> Option<&'static str> {

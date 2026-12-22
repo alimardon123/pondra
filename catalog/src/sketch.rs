@@ -116,7 +116,7 @@ pub fn span(lo: &ScalarValue, hi: &ScalarValue) -> Option<u64> {
         _ => None,
     };
     let (lo, hi) = (whole(lo)?, whole(hi)?);
-    (hi >= lo).then(|| hi.abs_diff(lo) + 1)
+    (hi >= lo).then(|| hi.abs_diff(lo).saturating_add(1)) // (a BIGINT column may hold its least and its greatest value)
 }
 
 /// How many different values a column holds, as the planner may take it: the smallest of its sketch's count and what its

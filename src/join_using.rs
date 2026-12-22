@@ -16,7 +16,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "join_using.forms", order: 33, words: vec!["using", "natural"], marks: vec![], literals: false, run: crate::passes::Run::Wants(|sql| [["using", "natural"], ["right", "full"]].iter().all(|of| crate::text::has_word_ci(sql, of))) }
 }
 
-pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "join_using.rewrite", order: 57, looks: &["join_using.forms"], run: tree } }
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "join_using.rewrite", order: 54, looks: &["join_using.forms"], run: tree } }
 
 fn tree<'a>(host: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
     Box::pin(async move {
@@ -370,7 +370,7 @@ mod tests {
             ("SELECT * FROM a FULL JOIN b USING (id) FULL JOIN c USING (id)", "SELECT coalesce(a.id, b.id, c.id) AS id, a.x, b.y, c.z FROM a FULL JOIN b ON a.id = b.id FULL JOIN c ON coalesce(a.id, b.id) = c.id"),
             ("SELECT id FROM a RIGHT JOIN b USING (id) LEFT JOIN c USING (id)", "SELECT b.id AS id FROM a RIGHT JOIN b ON a.id = b.id LEFT JOIN c ON b.id = c.id"),
             ("SELECT id FROM a FULL JOIN (b JOIN c USING (id)) USING (id)", "SELECT coalesce(a.id, b.id) AS id FROM a FULL JOIN (b JOIN c ON b.id = c.id) ON a.id = b.id"),
-            ("SELECT * FROM a FULL JOIN b USING (id) JOIN c ON id = z", "SELECT coalesce(a.id, b.id) AS id, a.x, b.y, c.id, c.z FROM a FULL JOIN b ON a.id = b.id JOIN c ON id = z"),
+            ("SELECT * FROM a FULL JOIN b USING (id) JOIN c ON id = z", "SELECT coalesce(a.id, b.id) AS id, a.x, b.y, c.id AS id, c.z FROM a FULL JOIN b ON a.id = b.id JOIN c ON id = z"),
             ("SELECT * FROM a FULL JOIN b USING (id) SEMI JOIN c USING (id)", "SELECT coalesce(a.id, b.id) AS id, a.x, b.y FROM a FULL JOIN b ON a.id = b.id SEMI JOIN c ON coalesce(a.id, b.id) = c.id"),
         ] {
             assert_eq!(out(sql, three).unwrap(), want, "{sql}");

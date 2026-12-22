@@ -277,3 +277,69 @@ SELECT year((SELECT max(d) FROM some_lists)) AS y FROM some_lists s JOIN some_li
 
 statement ok
 DROP TABLE some_lists;
+
+# An array with an empty item at some depth has no dimensions, so its ndims, dims and length are NULL
+query TTT
+SELECT array_ndims(ARRAY[ARRAY[]::int[]])::text, array_dims(ARRAY[ARRAY[]::int[]])::text, array_length(ARRAY[ARRAY[]::int[]], 1)::text
+----
+NULL NULL NULL
+
+# A count or a bound is a whole number: a fraction is refused, not rounded, and a text literal reads as a number
+statement error 42883 does not exist
+SELECT trim_array(ARRAY[1, 2, 3], 1.5)
+
+statement error 42883 does not exist
+SELECT array_length(ARRAY[1, 2], 1.5)
+
+query T
+SELECT trim_array(ARRAY[1, 2, 3], '1')::text
+----
+[1, 2]
+
+# A list resize to a negative size is refused
+statement error 22003 must not be negative
+SELECT list_resize([1, 2, 3], -1)
+
+# A list is searched by its items' own `=`: a NULL finds a NULL, a day a day of 24 hours, a whole number a DOUBLE, -0 a 0 and NaN a NaN.
+query IIIII
+SELECT array_position(ARRAY[1.5, 2.5]::float8[], 2.5), array_position(ARRAY['a', NULL, 'b'], NULL), array_position(ARRAY[INTERVAL '2 days', INTERVAL '1 day'], INTERVAL '24 hours'), array_position(ARRAY['NaN', 1]::float8[], 'NaN'), array_position(ARRAY[1, 2], 3)
+----
+2 2 2 1 NULL
+
+query IIIBBT
+SELECT array_position(ARRAY[1, 2, 3, 2], 2, 3), array_position(ARRAY[1, 2, 3, 2], 2, -5), array_position(ARRAY[1, 2], 1, 9), array_positions(ARRAY[1, 2, 1], 1) = ARRAY[1, 3], array_positions(ARRAY[1, 2], 7) = '{}', array_positions(NULL::int[], 1)
+----
+4 2 NULL true true NULL
+
+query BB
+SELECT array_remove(ARRAY[INTERVAL '1 day', INTERVAL '3 days'], INTERVAL '24 hours') = ARRAY[INTERVAL '3 days'], array_replace(ARRAY[1, NULL, 3], NULL, 0) = ARRAY[1, 0, 3]
+----
+true true
+
+statement error 22004 must not be null
+SELECT array_position(ARRAY[1, 2], 1, NULL)
+
+statement error 0A000 multidimensional
+SELECT array_position(ARRAY[[1, 2], [3, 4]], 1)
+
+# A place is any whole number, a text of one too, and past the list there is nothing.
+query IIIII
+SELECT (ARRAY[10, 20, 30])['2'], (ARRAY[10, 20, 30])[0], (ARRAY[10, 20, 30])[4], (ARRAY[10, 20, 30])[2::smallint], (ARRAY[10, 20, 30])[NULL]
+----
+20 NULL NULL 20 NULL
+
+query BBB
+SELECT array_cat(NULL, ARRAY[1, 2]) = ARRAY[1, 2], array_cat(ARRAY[1, 2], NULL) = ARRAY[1, 2], array_cat(ARRAY[1], ARRAY[2, 3]) = ARRAY[1, 2, 3]
+----
+true true true
+
+query BBB
+SELECT array_fill(7, '{2,3}') = ARRAY[[7, 7, 7], [7, 7, 7]], array_fill(7, ARRAY[3], ARRAY[1]) = ARRAY[7, 7, 7], array_fill('x'::text, ARRAY[2]) = ARRAY['x', 'x']
+----
+true true true
+
+# A map is read by a key equal to one of its own: 2.5 isn't the key 2.
+query TTT
+SELECT MAP {2: 'a', 3: 'b'}[2.5], MAP {2: 'a', 3: 'b'}[3], MAP {2: 'a'}[NULL]
+----
+NULL b NULL

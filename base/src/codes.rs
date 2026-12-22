@@ -251,6 +251,9 @@ pub const IN_THE_STANDARD_BUILD: &str = "use the standard pondra program, which 
 /// `code`: an error with that SQLSTATE.
 pub fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error { anyhow::Error::new(Coded(code, message.into())) }
 
+/// `coded`, as a function of the engine's says it.
+pub fn refused(code: &'static str, message: impl Into<String>) -> datafusion::error::DataFusionError { for_datafusion(coded(code, message)) }
+
 /// A row an expectation or a table's CHECK refuses (Postgres's `check_violation`, 23514), or a value
 /// its column's enum doesn't list (22P02): its words, and its SQLSTATE.
 #[derive(Debug)]
@@ -549,6 +552,8 @@ fn by_words(text: &str) -> &'static str {
         _ if has("sql error: parsererror") || has("syntax error") || has("expected: ") && has("found: ") => "42601", // syntax_error
         _ if has("inconsistent data length across values list") => "42601", // (a VALUES whose rows differ in width: Postgres says syntax_error too)
         _ if has("must appear in the group by clause") => "42803", // grouping_error (a column beside a GROUP BY: `dialect_fns::hinted`)
+        _ if has("aggregate functions are not allowed in the where clause") => "42803", // grouping_error (an aggregate in a WHERE: Postgres's own code)
+        _ if has("order by column out of bounds") => "42P10", // invalid_column_reference (`ORDER BY 5` past the select list's columns, as Postgres has it)
         _ if has("the window ") && has(" is not defined") => "42704", // undefined_object (`OVER w` with no WINDOW clause)
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
         _ if has("no field named") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
@@ -566,6 +571,9 @@ fn by_words(text: &str) -> &'static str {
         _ if has("multiple primary keys") => "42P16",                                          // invalid_table_definition
         _ if has("divide by zero") || has("division by zero") => "22012",                       // division_by_zero
         _ if has("field position must not be zero") => "22023",                                // invalid_parameter_value (split_part's field 0, Postgres's code)
+        _ if has("unsupported date_trunc granularity") => "22023", // invalid_parameter_value (a unit date_trunc doesn't know; before the words a unit's own quoted text may carry)
+        _ if has("invalid escape character in similar to") => "22025", // invalid_escape_sequence (`SIMILAR TO … ESCAPE` with more than one character)
+        _ if has("invalid regex") || has("invalid regular expression") || has("did not compile") => "2201B", // invalid_regular_expression (a pattern the regex engine can't read: `~`, SIMILAR TO, regexp_*)
         _ if has("overflow") || has("out of range") => "22003",                                 // numeric_value_out_of_range
         _ if has("can't cast value") || has("too large to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
         _ if has("csv error") => "22P04", // bad_copy_file_format (a file read as CSV is malformed: Arrow's words, e.g. a line with more fields than the schema has)
@@ -591,6 +599,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("not supported") || has("isn't supported") || has("not implemented") || has("not yet supported") => "0A000", // feature_not_supported
         _ if has("would have no value for it") || has(" column: it stays") || has("takes its type alone") || has("one table at a time") || has("'s last column (drop table") => "0A000", // (a node's ALTER TABLE: a column filled over rows already there, or a key, partition, TTL or order column dropped)
         _ if has("read-only") || has("read only") => "25006",                                   // read_only_sql_transaction
+        _ if has("names given") => "42P10", // invalid_column_reference (a derived table's names that don't match its columns, `AS d(x, y, z)`; last, as a name of a column or table is the user's own text)
         _ => "XX000",                                                                          // internal_error
     }
 }
@@ -940,6 +949,17 @@ mod tests {
         assert_eq!(of("currval of sequence \"s\" is not yet defined in this session"), "55000");
         assert_eq!(of("relation \"s\" does not exist"), "42P01");
         assert_eq!(of("something else"), "XX000");
+        assert_eq!(of("Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead"), "42803");
+        assert_eq!(of("Order by column out of bounds, specified: 5, max: 2"), "42P10");
+        assert_eq!(of("Source table contains 2 columns but only 3 names given as column alias"), "42P10");
+        assert_eq!(of("Source table contains 2 columns but only 1 names given as column alias"), "42P10");
+        assert_eq!(of("table 'names given' not found"), "42P01"); // (a name of the user's own is no word for a code)
+        assert_eq!(of("Invalid regex: unclosed group"), "2201B");
+        assert_eq!(of("invalid regular expression: unclosed character class"), "2201B");
+        assert_eq!(of("Unsupported date_trunc granularity: 'foo'. Supported values are: microsecond, millisecond, second, minute, hour, day, week, month, quarter, year"), "22023");
+        assert_eq!(of("Unsupported date_trunc granularity: 'not supported'. Supported values are: day"), "22023"); // (the user's text is no word for a code)
+        assert_eq!(of("Invalid escape character in SIMILAR TO expression. Expected a single character wrapped with single quotes, got '##'"), "22025");
+        assert_eq!(of("Invalid escape character in SIMILAR TO expression. Expected a single character wrapped with single quotes, got 'not supported'"), "22025");
         // Arrow's words for a number that doesn't fit are 22003; a text that isn't a number is still 22P02
         assert_eq!(of("Cast error: Can't cast value 99999999999 to type Int32"), "22003");
         let short = anyhow::anyhow!("Arrow error: Cast error: Cannot cast to FixedSizeList(3): value at index 0 has length 2");
