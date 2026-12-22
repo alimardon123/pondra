@@ -252,6 +252,7 @@ fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
         let runs = |reads: &[String], timed: bool| match (r.moves.words(None), r.moves.cron.is_some()) {
             (Some(w), true) => format!("at each tick of {w}, if {} changed since its last run{}", reads.join(", "), if timed { " (or as time passes: now(), another lake's table)" } else { "" }),
             (Some(w), false) => format!("once each task it follows has ended well in a run of their graph ({w}), never on a commit alone"),
+            (None, _) if reads.is_empty() && !timed => "once, as it is made: what it reads is as it was at a fixed moment".into(),
             (None, _) => format!("after a commit to {}{}", reads.join(", "), if timed { ", and as time passes (now(), another lake's table)" } else { "" }),
         };
         match &r.full {
@@ -352,10 +353,14 @@ mod tests {
             ("SELECT p.id, c.amount FROM paid p JOIN orders AT (OFFSET => 0) AS c ON c.id = p.id", "orders AT (OFFSET => 0)"),
             // (a query read at a moment, whose alias is no table: the tables are its own)
             ("SELECT id FROM (SELECT id FROM orders) AT (VERSION => 3) AS paid", "(SELECT id FROM orders) AT (VERSION => 3)"),
+            // (a moment a query works out moves with what that reads)
+            ("SELECT o.id FROM orders AT (VERSION => (SELECT max(p.id) FROM paid p)) AS o", "orders AT (VERSION => (SELECT max(p.id) FROM paid p))"),
         ] {
             let feed = said(&format!("CREATE MATERIALIZED VIEW feed AS {query}"), false).await?;
-            let runs = &get(&feed, "runs")[0]; // (a commit to any table it reads)
-            assert!(runs.starts_with("after a commit to ") && runs.contains("orders") && runs.contains("paid") == query.contains("paid p"), "{query}: {feed:?}");
+            let runs = &get(&feed, "runs")[0]; // (a commit to any table it reads; none where all it reads stands still, 12-22 audit L10)
+            let once = query.contains("VERSION => 3");
+            assert_eq!(runs.starts_with("once, as it is made"), once, "{query}: {feed:?}");
+            assert!(once || runs.starts_with("after a commit to ") && runs.contains("orders") && runs.contains("paid") == query.contains("paid p"), "{query}: {feed:?}");
             assert_eq!(get(&feed, "kept"), [format!("run whole: it reads {read}, not a table's rows as they come: the whole query is run again")], "{query}: {feed:?}");
         }
         let then = said("CREATE MATERIALIZED VIEW feed AS SELECT p.id, c.amount FROM paid p JOIN orders AT (VERSION => 3) AS c ON c.id = p.id", false).await?;

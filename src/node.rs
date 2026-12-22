@@ -3639,7 +3639,8 @@ mod tests {
 
     /// A table's own `_changed_by` or `_change_type` shadows the feed's column of that name (ADR-080): its changes read,
     /// through `changes()` and as `/watch` and MCP's `changes` take them (`change::feed`), with one column of each name,
-    /// holding the table's values. (Two of one name was a scan schema DataFusion refuses.)
+    /// holding the table's values. (Two of one name was a scan schema DataFusion refuses.) Once renamed or dropped, the name is
+    /// the feed's again (12-22 audit L11).
     #[test]
     fn a_tables_own_column_shadows_the_feeds_of_that_name() {
         on_big_stack(own_feed_names_steps);
@@ -3650,7 +3651,7 @@ mod tests {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
-            // (v's column renamed keeps its stored name, and w's dropped one stays in its list: both still hold the name)
+            // (v's column renamed keeps its stored name, and w's dropped one stays in its list)
             for sql in ["CREATE TABLE t (id BIGINT, _changed_by TEXT)", "INSERT INTO t VALUES (1, 'mine')", "CREATE TABLE u (id BIGINT, _change_type TEXT)", "INSERT INTO u VALUES (2, 'kept')",
                         "CREATE TABLE v (id BIGINT, _changed_by TEXT)", "ALTER TABLE v RENAME COLUMN _changed_by TO who", "INSERT INTO v VALUES (3, 'w')",
                         "CREATE TABLE w (id BIGINT, _change_type TEXT, _changed_by TEXT)", "ALTER TABLE w DROP COLUMN _change_type", "ALTER TABLE w DROP COLUMN _changed_by", "INSERT INTO w VALUES (4)"] {
@@ -3659,7 +3660,8 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT id, _changed_by, _change_type FROM changes(t)").await.unwrap(), "1 mine insert");
             assert_eq!(run_sql(&app, &node, "SELECT id, _change_type FROM changes(u)").await.unwrap(), "2 kept");
             assert_eq!(run_sql(&app, &node, "SELECT id, who, _change_type FROM changes(v)").await.unwrap(), "3 w insert");
-            assert_eq!(run_sql(&app, &node, "SELECT id FROM changes(w)").await.unwrap(), "4");
+            assert_eq!(run_sql(&app, &node, "SELECT id, who, _changed_by IS NULL OR _changed_by <> who AS feeds FROM changes(v)").await.unwrap(), "3 w true");
+            assert_eq!(run_sql(&app, &node, "SELECT id, _change_type, count(_changed_by) >= 0 AS there FROM changes(w) GROUP BY 1, 2").await.unwrap(), "4 insert true");
             for t in ["t", "u", "v", "w"] {
                 let rows = crate::change::feed(&lake, t, 0, None).await.unwrap();
                 let mut names: Vec<String> = rows[0].schema().fields().iter().map(|f| f.name().to_string()).collect();

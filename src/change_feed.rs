@@ -111,9 +111,7 @@ mod node {
     }
 
     /// The feed's columns: the table's, its system columns, `_change_type` and `_changed_by`, under the names SQL knows (`change::feed`).
-    fn shape(meta: &TableMeta) -> Result<SchemaRef> {
-        Ok(meta.to_logical(&RecordBatch::new_empty(crate::change::feed_schema(meta)?))?.schema())
-    }
+    fn shape(meta: &TableMeta) -> Result<SchemaRef> { crate::change::feed_schema(meta) }
 
     /// A table's changes, read when the query runs. It holds its lake weakly: a plan kept for later holds no lake.
     #[derive(Debug)]

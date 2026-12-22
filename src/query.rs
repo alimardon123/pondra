@@ -59,7 +59,7 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
     Ok(tail_segments(lake, table, after, upto, ord, sys, filed, false).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
 }
 
-/// `tail_of` with the system columns, as the change feed reads them, and with `by` who made each row (`_changed_by`): a
+/// `tail_of` with the system columns, as the change feed reads them, and with `by` who made each row (`WHO`): a
 /// log row's is its segment's author of its part, a file commit's row is its `Filed::by`.
 pub(crate) async fn tail_by(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: bool, by: bool) -> Result<Vec<RecordBatch>> {
     Ok(tail_segments(lake, table, after, upto, false, true, filed, by).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
@@ -74,13 +74,17 @@ fn with_column(b: &RecordBatch, f: Field, c: ArrayRef) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
 }
 
-/// The change feed's `_changed_by`: a nullable string, the user whose statement made the row's change (NULL: none said).
-pub(crate) fn changed_by_field() -> Field { Field::new(crate::text::CHANGED_BY, DataType::Utf8, true) }
+/// The change feed's `_changed_by` as `name`: a nullable string, the user whose statement made the row's change (NULL: none said).
+pub(crate) fn changed_by_field(name: &str) -> Field { Field::new(name, DataType::Utf8, true) }
 
-/// `b` with `_changed_by` at its end: each row's user, `None` where none said.
+/// The name `_changed_by` goes by beside a table's rows under their stored names, one no stored column has: a table's own
+/// `_changed_by`, renamed or dropped since, keeps that name there.
+pub(crate) const WHO: &str = "\u{1}changed_by";
+
+/// `b` with who changed each row at its end (`WHO`): each row's user, `None` where none said.
 pub(crate) fn with_changed_by<'a>(b: &RecordBatch, users: impl IntoIterator<Item = Option<&'a str>>) -> Result<RecordBatch> {
     let users: StringArray = users.into_iter().collect();
-    with_column(b, changed_by_field(), Arc::new(users))
+    with_column(b, changed_by_field(WHO), Arc::new(users))
 }
 
 /// `tail_of`'s rows a segment at a time, and the newest segment the scan saw, of any table: the

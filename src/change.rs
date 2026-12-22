@@ -1763,18 +1763,21 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
     let (new, old) = (keys(&rows), keys(&gone));
     let out = sys::with_sys(&meta).schema()?;
     let s = feed_schema(&meta)?;
+    let own = out.fields().len();
     let with_by = {
         let mut fields = out.fields().to_vec();
         if by {
-            fields.push(Arc::new(crate::query::changed_by_field()));
+            fields.push(Arc::new(crate::query::changed_by_field(crate::query::WHO)));
         }
         Arc::new(Schema::new(fields))
     };
     let label = |b: &RecordBatch, says: &dyn Fn(usize) -> &'static str| -> Result<(i64, RecordBatch)> {
-        let mut cols = crate::query::conform(b, &with_by)?.columns().to_vec();
+        let all = crate::query::conform(b, &with_by)?;
+        let mut cols = meta.to_logical(&all.project(&(0..own).collect::<Vec<_>>())?)?.columns().to_vec(); // (under the names SQL knows, the dropped ones gone)
         if kinds {
-            cols.insert(out.fields().len(), Arc::new(StringArray::from_iter_values((0..b.num_rows()).map(says))));
+            cols.push(Arc::new(StringArray::from_iter_values((0..b.num_rows()).map(says))));
         }
+        cols.extend_from_slice(&all.columns()[own..]);
         Ok((key(b, 0).1, RecordBatch::try_new(s.clone(), cols)?))
     };
     let deleted = |b: &RecordBatch, i: usize| b.column_by_name("_deleted").is_some_and(|c| c.as_boolean_opt().is_some_and(|c| c.is_valid(i) && c.value(i)));
@@ -1792,21 +1795,21 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
         all.push((label(b, &kind)?, 1));
     }
     all.sort_by_key(|((version, _), side)| (*version, *side)); // (stable: each side's own order kept)
-    all.into_iter().map(|((_, b), _)| meta.to_logical(&b)).collect() // (under the names SQL knows)
+    Ok(all.into_iter().map(|((_, b), _)| b).collect())
 }
 
-/// The change feed's columns, under their stored names: the table's, its system columns, `_change_type` (not null) and
+/// The change feed's columns, under the names SQL knows: the table's, its system columns, `_change_type` (not null) and
 /// `_changed_by` (who made the change), each of those two only where the table has no column of that name (`feeds_own`).
 /// `feed` and `change_feed::shape` both read it.
 pub(crate) fn feed_schema(meta: &TableMeta) -> Result<SchemaRef> {
-    let out = sys::with_sys(meta).schema()?;
+    let out = meta.to_logical(&RecordBatch::new_empty(sys::with_sys(meta).schema()?))?.schema();
     let (kind, by) = feeds_own(meta);
     let mut fields = out.fields().to_vec();
     if kind {
         fields.push(Arc::new(Field::new(CHANGE_TYPE, DataType::Utf8, false)));
     }
     if by {
-        fields.push(Arc::new(crate::query::changed_by_field()));
+        fields.push(Arc::new(crate::query::changed_by_field(crate::text::CHANGED_BY)));
     }
     Ok(Arc::new(Schema::new(fields)))
 }
@@ -1816,10 +1819,10 @@ const CHANGE_TYPE: &str = "_change_type";
 
 /// Which of the feed's own two columns, `_change_type` and `_changed_by`, it adds to `meta`'s: a table's own column of
 /// that name shadows the feed's, as ADR-080 says (two of one name is a schema DataFusion refuses, and a reader can't
-/// tell apart). A column holds the name as SQL knows it, or as it is stored, a dropped one's too: the feed is read under
-/// stored names, and `to_logical` renames and drops by them (a renamed column keeps its stored name).
+/// tell apart). One renamed or dropped since doesn't, though its rows are stored under that name: the feed's two are put
+/// beside the table's once those have the names SQL knows.
 fn feeds_own(meta: &TableMeta) -> (bool, bool) {
-    let free = |name: &str| meta.stored(name).is_none() && meta.columns().all(|(stored, _)| stored != name);
+    let free = |name: &str| meta.stored(name).is_none();
     (free(CHANGE_TYPE), free(crate::text::CHANGED_BY))
 }
 
@@ -1832,7 +1835,7 @@ pub fn taken_out<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u6
     Box::pin(taken_out_body(lake, table, after, upto, false))
 }
 
-/// `taken_out` for the change feed: with who made each change (`_changed_by`: the file commit's `Filed::by`) when `by`.
+/// `taken_out` for the change feed: with who made each change (`query::WHO`: the file commit's `Filed::by`) when `by`.
 /// (Boxed where it is made, as `taken_out` is.)
 pub(crate) fn taken_out_by<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u64>, by: bool) -> futures::future::BoxFuture<'a, Result<Vec<RecordBatch>>> {
     Box::pin(taken_out_body(lake, table, after, upto, by))

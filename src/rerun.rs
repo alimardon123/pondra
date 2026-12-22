@@ -1236,7 +1236,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             (keys, joins, None, why)
         }
         Rule::Whole => {
-            let (reads, timed) = reads(lake, sql, source).await?;
+            let (reads, timed) = moving_reads(lake, sql, source).await?;
             let timed = timed || changing(plan).is_some();
             (group_keys(plan), vec![], Some(Full { reads, timed }), why)
         }
@@ -1302,8 +1302,14 @@ pub async fn joins(lake: &Lake, plan: &LogicalPlan, sql: &str, source: &str, sco
 /// The tables of this lake a view's query reads (through stored views too), and whether it reads
 /// anything else (another lake's table, a file, a system table). From the statement's names, not
 /// its plan, where a keyed table is a query of its own.
-pub(crate) async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<String>, bool)> {
-    let Some(walked) = read_through(lake, sql).await? else { return Ok((vec![source.to_string()], true)) };
+pub(crate) async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<String>, bool)> { of_here(lake, read_through(lake, sql).await?, source).await }
+
+/// `reads`, without what the query reads as it was at a fixed moment (`t AT (VERSION => 3)`): no commit to it changes the answer,
+/// and no time does, so a view run whole doesn't run again for it (12-22 audit L10).
+async fn moving_reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<String>, bool)> { of_here(lake, walk(lake, sql, true).await?, source).await }
+
+async fn of_here(lake: &Lake, walked: Option<ReadThrough>, source: &str) -> Result<(Vec<String>, bool)> {
+    let Some(walked) = walked else { return Ok((vec![source.to_string()], true)) };
     let (mut here, mut elsewhere) = (vec![], walked.unread);
     for (other, local) in walked.objects {
         match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some_and(|m| m.kept_by().is_none()) {
@@ -1327,11 +1333,17 @@ pub(crate) struct ReadThrough {
 
 /// `ReadThrough` of `sql`; None when its names can't be read. The one walk from a view to its tables: a view's reruns
 /// (`reads`) and `pondra.describe`'s `reads` rows take it (12-02 audit L10).
-pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadThrough>> {
+pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadThrough>> { walk(lake, sql, false).await }
+
+/// `read_through`; `moving`: only what can change, so not what it reads as it was at a fixed moment.
+async fn walk(lake: &Lake, sql: &str, moving: bool) -> Result<Option<ReadThrough>> {
     let Some(mut names) = crate::spmd::tables(sql) else { return Ok(None) };
     let (mut objects, mut unread, mut views, mut seen) = (vec![], false, false, std::collections::BTreeSet::new());
     while let Some(n) = names.pop() {
         if let Some(a) = crate::views::apart(&n) {
+            if moving && !a.moves {
+                continue;
+            }
             names.extend(a.tables); // (a table's changes, or its rows as they were: read, and not as its rows are)
             unread = true;
             continue;

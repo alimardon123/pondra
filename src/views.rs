@@ -883,11 +883,16 @@ pub(crate) fn apart(name: &str) -> Option<Apart> {
     }
     let spec = crate::past_names::Spec::of(name.starts_with("at:").then_some(name)?).ok()?;
     let said = crate::past_names::spelled(&format!("\"{name}\""));
-    let tables = match &spec.query {
+    let mut tables = match &spec.query {
         Some(q) => crate::spmd::tables(q).unwrap_or_default(), // (its `table` is its alias)
         None => vec![spec.table],
     };
-    Some(Apart { tables, moves: crate::app::moves(&said), said })
+    // (a moment that a query works out as this one runs, `AT (VERSION => (SELECT max(_version) FROM t))`, moves with what it reads)
+    let asked = crate::text::contains_ci(&spec.expr, "select");
+    if asked {
+        tables.extend(crate::spmd::tables(&format!("SELECT {}", spec.expr)).unwrap_or_default());
+    }
+    Some(Apart { tables, moves: asked || crate::app::moves(&said), said })
 }
 
 /// Why no write's rows say what the query `sql` gives next: it follows a table's changes, or a table as it was, not its
