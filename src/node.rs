@@ -15381,7 +15381,7 @@ mod tests {
                 assert_eq!(meta.past_from.is_some(), data, "one with no data begins its own at its first round");
             }
             let dir = std::env::temp_dir().join(format!("pondra-past-{}", uuid::Uuid::new_v4().simple()));
-            run_sql(&app, &node, &format!("BACKUP DATABASE TO '{}'", dir.display())).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("BACKUP DATABASE TO '{}'", dir.display()))).await.unwrap();
             for f in &past {
                 assert!(dir.join(f).exists(), "the backup holds {f}");
             }
