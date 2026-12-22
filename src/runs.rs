@@ -1511,17 +1511,31 @@ pub fn next_after(e: &Every, t: u64) -> u64 {
             for _ in 0..10_000 { // (a day a turn when the day isn't one: 25 years; February 29th's gap is 8)
                 let local = tz.timestamp_millis_opt(at as i64).single().expect("a moment is one local time");
                 let (h, m) = (local.hour() as u64, local.minute() as u64);
-                at += if !c.day(&local) {
-                    (24 * 60 - (h * 60 + m)) * 60_000 // (to the next day)
+                at = if !c.day(&local) {
+                    next_day(tz, at)
                 } else if c.hours >> h & 1 == 0 {
-                    (60 - m) * 60_000
+                    at + (60 - m) * 60_000
                 } else if c.minutes >> m & 1 == 0 {
-                    60_000
+                    at + 60_000
                 } else {
                     return at;
                 };
             }
             u64::MAX // (never: February 30th)
+        }
+    }
+}
+
+/// The first moment of the local day after the one `at` (ms) is in: its midnight, or where midnight doesn't exist (a zone
+/// that moves its clocks at midnight), the first moment after the gap. A day is not 24 h long: a day of the clocks' change
+/// is 23 or 25 hours, and a jump of 24 h from its start would miss the next midnight.
+fn next_day(tz: &chrono_tz::Tz, at: u64) -> u64 {
+    let local = tz.timestamp_millis_opt(at as i64).single().expect("a moment is one local time");
+    let mut naive = local.date_naive().succ_opt().expect("a day after").and_hms_opt(0, 0, 0).expect("midnight");
+    loop {
+        match tz.from_local_datetime(&naive).earliest() {
+            Some(t) => return t.timestamp_millis() as u64,
+            None => naive += chrono::Duration::hours(1),
         }
     }
 }
@@ -1844,6 +1858,40 @@ mod tests {
         // (the schedule text refuses what it doesn't know: room for event triggers, kept free)
         assert!(every("on files drop/").is_err());
         assert!(every("on change raw.orders").is_err());
+    }
+
+    /// The first tick of each year 2024-2030, in three zones: a day of the clocks' change (29 March, Berlin and New York) and
+    /// Havana, whose clocks change at midnight. Then a daily `0 0` cron against a count minute by minute, over each year.
+    #[test]
+    fn cron_follows_the_clocks_across_a_day_of_23_or_25_hours() {
+        let ms = |t: &str| chrono::DateTime::parse_from_rfc3339(t).expect("a time").timestamp_millis() as u64;
+        let zones = ["Europe/Berlin", "America/New_York", "America/Havana"];
+        for zone in zones {
+            let tz: chrono_tz::Tz = zone.parse().expect("a zone");
+            for y in 2024..=2030 {
+                let start = ms(&format!("{y}-01-01T00:00:00Z"));
+                let end = ms(&format!("{}-01-01T00:00:00Z", y + 1));
+                // (29 March's midnight, asked from the first of the year: the day before it is 28th's, 23 hours or 24)
+                let march = every(&format!("cron 0 0 29 3 * {zone}")).expect("a cron");
+                let want = tz.with_ymd_and_hms(y, 3, 29, 0, 0, 0).earliest().expect("29 March has a midnight").timestamp_millis() as u64;
+                assert_eq!(next_after(&march, start), want, "{zone} {y}");
+                // (a daily `0 0`: every midnight that is, found by the cron, and by a minute-by-minute count)
+                let daily = every(&format!("cron 0 0 * * * {zone}")).expect("a cron");
+                let (mut ticks, mut t) = (vec![], start - 60_000);
+                loop {
+                    t = next_after(&daily, t);
+                    if t >= end {
+                        break;
+                    }
+                    ticks.push(t);
+                }
+                let counted: Vec<u64> = (start..end).step_by(60_000).filter(|m| {
+                    let local = tz.timestamp_millis_opt(*m as i64).single().expect("a moment is one local time");
+                    local.hour() == 0 && local.minute() == 0
+                }).collect();
+                assert_eq!(ticks, counted, "{zone} {y}");
+            }
+        }
     }
 
     #[test]

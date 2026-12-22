@@ -34,7 +34,8 @@ SHOW TASKS;
 ```
 
 - **A schedule** is `'5 minutes'`, `'every 30 seconds'` or `'1 HOUR'`, or a cron line with an optional
-  time zone: `'cron 0 2 * * * Europe/Berlin'`.
+  time zone: `'cron 0 2 * * * Europe/Berlin'`. On the day the clocks change, a time that doesn't come is skipped,
+  and one that comes twice runs twice.
 - **Missed ticks.** Ticks missed while no node led run once, as the latest of them.
 - **Who runs it.** A scheduled task's statement runs as an admin.
 - **A tick holds no session.** Each statement of its block commits on its own, and a transaction or a `SET` in it is
