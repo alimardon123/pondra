@@ -62,6 +62,8 @@ pub mod named_windows;
 pub mod row_values;
 // How a function over whole columns meets DataFusion: every Postgres function is made with it.
 pub mod udf;
+// Postgres's number templates (`to_char`, `to_number`) and `to_hex`, as Postgres 16 formats and reads them.
+pub mod pg_numbers;
 // `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
 pub mod array_query;
 pub mod ext_spec;
