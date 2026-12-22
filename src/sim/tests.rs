@@ -2477,6 +2477,41 @@ async fn a_followers_changes_are_planned_in_its_sessions_time_zone() {
     }
 }
 
+/// A change a follower sends its leader is planned with its session's settings that change what it writes (`set::sent`), not only
+/// its time zone: where NULLs sort first, an UPDATE and an upsert from the follower take the row they take from the leader.
+/// Planned by the leader's own, the follower's took the other, silently.
+#[tokio::test(start_paused = true)]
+async fn a_followers_changes_are_planned_with_its_sessions_settings() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        for m in 0..2 {
+            c.start(m).await.unwrap();
+        }
+        c.sql(0, "CREATE TABLE g (k BIGINT, v BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO g VALUES (1, 5), (2, NULL)").await.unwrap();
+        for m in 0..2 {
+            c.sql(0, &format!("CREATE TABLE f{m} (k BIGINT, x BIGINT)")).await.unwrap();
+            c.sql(0, &format!("CREATE TABLE u{m} (k BIGINT PRIMARY KEY, x BIGINT, email TEXT UNIQUE)")).await.unwrap();
+            c.sql(0, &format!("INSERT INTO f{m} VALUES (1, 0)")).await.unwrap();
+        }
+        crate::format::set(&c.lake(0).unwrap(), crate::format::AUTHORS).await.unwrap(); // (whose every leader reads the settings)
+        let ready = || async { c.known(0).await == 2 && count(&c, 1, "f1").await == Some(1) && crate::format::at_authors(&c.lake(1).unwrap().cat).await };
+        c.until("the follower sees the rows and the format", Duration::from_secs(30), ready).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for m in 0..2 {
+            for sql in [
+                "SET datafusion.sql_parser.default_null_ordering = 'nulls_min'".to_string(),
+                format!("UPDATE f{m} SET x = (SELECT k FROM g ORDER BY v LIMIT 1)"),
+                format!("INSERT INTO u{m} SELECT 1, k, 'a' FROM (SELECT k FROM g ORDER BY v LIMIT 1) AS s ON CONFLICT DO NOTHING"),
+            ] {
+                assert_eq!(c.code_in(m, &format!("a-session-with-settings-{m}"), &sql).await, "ok", "seed {seed}, member {m}: {sql}");
+            }
+            for t in ["f", "u"] {
+                assert_eq!(c.sql(0, &format!("SELECT x FROM {t}{m}")).await.unwrap(), serde_json::json!([{"x": 2}]), "seed {seed}, member {m}: {t}, as the session's query answers");
+            }
+        }
+    }
+}
+
 /// What a user's statement on a follower drops is kept as theirs, as on the leader (`pondra.dropped`'s `dropped_by`): a table, a
 /// view, what a CREATE OR REPLACE set aside, what SET USING gave out, and a transaction's DROP made at once before DDL it doesn't
 /// keep (`txn::made_at_once`). The follower tells its leader who asked (`write::DdlBody`); each said `admin` before, the nodes'

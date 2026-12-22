@@ -3939,8 +3939,8 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
 // ---------------------------------------------------------------- what the leader records
 
 /// A change's body as a leader reads it (`/cluster/change`, the inbox's "change"): `[sql, job, sent]`, then who made its rows
-/// (W1) and the time zone of the session it was asked in, which serde reads or leaves None. A leader from before reads three
-/// and refuses a fourth.
+/// (W1) and what the leader plans it by of the session it was asked in (`set::sent`: its time zone among them), which serde
+/// reads or leaves none. A leader from before reads three and refuses a fourth.
 #[derive(Deserialize)]
 pub struct ChangeBody {
     pub sql: String,
@@ -3949,7 +3949,7 @@ pub struct ChangeBody {
     #[serde(default)]
     pub by: Option<crate::log::By>,
     #[serde(default)]
-    pub zone: Option<String>,
+    pub set: crate::temp::Settings,
 }
 
 /// A DDL's body as a leader reads it where it says more than the DDL (`/cluster/ddl/once`, the inbox's "ddl-once"):
@@ -3969,7 +3969,7 @@ pub enum Request {
     Flush(Bytes), // the body of POST /cluster/commit
     Table(String, String),
     Ddl(crate::ddl::Ddl, Option<String>, Option<String>), // (the job it was sent with, if any: `once_mark`; and who asked for it, where a node tells its leader: `ddl_for`)
-    Change(String, String, crate::change::Sent, Option<crate::log::By>, Option<String>), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`): SQL, job, the rows it reads that the leader can't, who made its rows (W1), and its session's time zone (`change_for`)
+    Change(String, String, crate::change::Sent, Option<crate::log::By>, crate::temp::Settings), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`): SQL, job, the rows it reads that the leader can't, who made its rows (W1), and its session's settings (`change_for`)
     Iceberg(Vec<crate::adopt::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
     Pointer(Vec<crate::adopt::Pointer>), // own tables' metadata pointers moved (I9d; several: a REST transaction's): checked and committed by the leader
     Txn(crate::txn::Commit),              // a transaction's writes, one commit (ADR-036 §5)
@@ -3985,9 +3985,9 @@ impl Request {
             Request::Ddl(d, None, None) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
             Request::Ddl(d, Some(job), None) => ("/cluster/ddl/once".into(), serde_json::to_vec(&(job, d))?),
             Request::Ddl(d, job, by) => ("/cluster/ddl/once".into(), serde_json::to_vec(&(job, d, by))?),
-            Request::Change(sql, job, sent, None, None) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?), // (as before W1: an older leader reads it)
-            Request::Change(sql, job, sent, by, None) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent, by))?),
-            Request::Change(sql, job, sent, by, zone) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent, by, zone))?),
+            Request::Change(sql, job, sent, None, set) if set.is_empty() => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?), // (as before W1: an older leader reads it)
+            Request::Change(sql, job, sent, by, set) if set.is_empty() => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent, by))?),
+            Request::Change(sql, job, sent, by, set) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent, by, set))?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
             Request::Pointer(p) => ("/cluster/pointer".into(), serde_json::to_vec(p)?),
             Request::Txn(c) => {
@@ -4028,7 +4028,7 @@ impl Request {
             "txn" | "txn-kept" => Request::Txn(crate::txn::Commit::sent(&body)?),
             "change" => {
                 let b: ChangeBody = serde_json::from_slice(&body)?;
-                Request::Change(b.sql, b.job, b.sent, b.by, b.zone)
+                Request::Change(b.sql, b.job, b.sent, b.by, b.set)
             }
             "table" => {
                 let (name, spec): (String, String) = serde_json::from_slice(&body)?;
@@ -4081,11 +4081,11 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
             };
             ddl_here(lake, seq, lock, d, by, job.as_deref()).await
         }
-        Request::Change(sql, job, sent, author, zone) => {
+        Request::Change(sql, job, sent, author, set) => {
             let _guard = lock.lock().await;
             let run = crate::query::SENT.scope(Arc::new(crate::change::unpack(&sent)?), crate::change::run(lake, seq, &sql, None, &job, &by.scope, author.as_ref()));
-            // (in the asker's session's zone: this process may lead for a moment within a session of its own)
-            crate::seq::telling(crate::set::in_zone(zone, run)).await
+            // (as the asker's session would plan it: this process may lead for a moment within a session of its own)
+            crate::seq::telling(set, run).await
         }
         Request::Txn(c) => crate::txn::commit_here(lake, seq, lock, c).await, // (it takes the lock)
         Request::Iceberg(c) => {
@@ -4589,17 +4589,32 @@ pub(crate) async fn to_leader(lake: &Lake, by: Option<crate::log::By>) -> Option
     by.filter(|_| at)
 }
 
-/// The change `sql` for `target`'s leader, which plans it as this session would: with who made its rows, and the time zone the
-/// session set, where it isn't the node's own (`set::zone`). `DELETE FROM t WHERE at < '2024-01-02 00:00'` planned in UTC
-/// removes other rows than a session in Karachi means. A leader from before `format::AUTHORS` refuses a body that says either
-/// (`to_leader`) and plans in UTC: there a change that may read the zone is refused, and any other goes as it always did.
+/// The change `sql` for `target`'s leader, which plans it as this session would: with who made its rows, and what the session
+/// set that can change what it writes (`set::sent`). `DELETE FROM t WHERE at < '2024-01-02 00:00'` planned in UTC removes other
+/// rows than a session in Karachi means, and `ORDER BY v LIMIT 1` picks another row where NULLs come last. A leader from before
+/// `format::AUTHORS` refuses a body that says any of it (`to_leader`), and would plan the change by none of it: there a change
+/// that a setting may read otherwise is refused, and any other goes as it always did. Where nobody leads the lake, this
+/// build does for the moment (`deliver`), which reads it all.
 pub(crate) async fn change_for(target: &Lake, sql: String, job: &str, sent: crate::change::Sent, by: Option<crate::log::By>) -> Result<Request> {
-    let (zone, told) = (crate::set::zone(), crate::format::at_authors(&target.cat).await);
-    if zone.is_some() && !told && may_read_the_zone(target, &sql).await? {
-        let zone = zone.map(crate::zones::shown).unwrap_or_default();
-        return Err(crate::codes::coded("0A000", format!("this change may read a time in its session's time zone, {zone}, which its leader can be told once every node of {} runs this release: until then run it on the leader, or after SET TimeZone = 'UTC' with each time's zone written in it", crate::ddl::lake_name(target))));
+    let set = crate::set::sent(target).await?;
+    if crate::format::at_authors(&target.cat).await {
+        return Ok(Request::Change(sql, job.into(), sent, by, set));
     }
-    Ok(Request::Change(sql, job.into(), sent, by.filter(|_| told), zone.filter(|_| told)))
+    let other = set.keys().find(|k| *k != crate::set::ZONE); // (each can change any statement: only the zone is looked for in this one)
+    if set.is_empty() || (other.is_none() && !may_read_the_zone(target, &sql).await?) {
+        return Ok(Request::Change(sql, job.into(), sent, None, Default::default()));
+    }
+    if !matches!(holder(&target.store, Some(target.node.at(&target.url))).await?, Holder::Led(_)) {
+        return Ok(Request::Change(sql, job.into(), sent, None, set));
+    }
+    let (how, or) = match other {
+        Some(k) => (format!("is planned with its session's {k}"), format!("after RESET {k}")),
+        None => {
+            let zone = set.get(crate::set::ZONE).cloned().map(crate::zones::shown).unwrap_or_default();
+            (format!("may read a time in its session's time zone, {zone}"), "after SET TimeZone = 'UTC' with each time's zone written in it".into())
+        }
+    };
+    Err(crate::codes::coded("0A000", format!("this change {how}, which its leader can be told once every node of {} runs this release: until then run it on the leader, or {or}", crate::ddl::lake_name(target))))
 }
 
 /// May what the change `sql` does depend on the time zone it is planned in? It may where it, or a default of a table it names,
@@ -4883,16 +4898,16 @@ mod tests {
 
     /// A request names who made its rows only once it has one (W1): a change's body is the three parts a leader from before
     /// reads, with a fourth when it names its author, which that leader refuses whole (so `to_leader` gates it), and a fifth
-    /// when its session has a time zone (`change_for`). A file's record names its author when it has one, and no key at all
+    /// when its session set what its leader plans it by (`change_for`). A file's record names its author when it has one, and no key at all
     /// when it doesn't.
     #[test]
     fn a_request_names_who_made_its_rows_only_when_it_has_one() -> Result<()> {
         let by = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };
         let sent: crate::change::Sent = vec![("t".into(), "x".into())];
-        let plain = Request::Change("UPDATE t SET x = 1".into(), "j".into(), sent.clone(), None, None);
+        let plain = Request::Change("UPDATE t SET x = 1".into(), "j".into(), sent.clone(), None, Default::default());
         let (_, body) = plain.http()?;
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&body)?.as_array().map(Vec::len), Some(3), "as before W1");
-        let named = Request::Change("UPDATE t SET x = 1".into(), "j".into(), sent.clone(), Some(by.clone()), None);
+        let named = Request::Change("UPDATE t SET x = 1".into(), "j".into(), sent.clone(), Some(by.clone()), Default::default());
         let (_, body) = named.http()?;
         let four: serde_json::Value = serde_json::from_slice(&body)?;
         assert_eq!(four.as_array().map(Vec::len), Some(4));
@@ -4904,15 +4919,16 @@ mod tests {
         let Request::Change(_, _, _, got, _) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
         assert_eq!(got, Some(by.clone()), "the inbox keeps it");
         let (kind, body) = plain.inbox()?;
-        let Request::Change(_, _, _, got, zone) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
-        assert_eq!((got, zone), (None, None));
+        let Request::Change(_, _, _, got, set) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
+        assert_eq!((got, set), (None, Default::default()));
+        let zone = crate::temp::Settings::from([(crate::set::ZONE.to_string(), "Asia/Karachi".to_string())]);
         for by in [None, Some(by.clone())] {
-            let zoned = Request::Change("UPDATE t SET x = 1".into(), "j".into(), sent.clone(), by.clone(), Some("Asia/Karachi".into()));
+            let zoned = Request::Change("UPDATE t SET x = 1".into(), "j".into(), sent.clone(), by.clone(), zone.clone());
             let five: serde_json::Value = serde_json::from_slice(&zoned.http()?.1)?;
-            assert_eq!((five.as_array().map(Vec::len), five[4].as_str()), (Some(5), Some("Asia/Karachi")));
+            assert_eq!((five.as_array().map(Vec::len), five[4][crate::set::ZONE].as_str()), (Some(5), Some("Asia/Karachi")));
             let (kind, body) = zoned.inbox()?;
-            let Request::Change(_, _, _, got, zone) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
-            assert_eq!((got, zone.as_deref()), (by, Some("Asia/Karachi")), "the inbox keeps both");
+            let Request::Change(_, _, _, got, set) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
+            assert_eq!((got, &set), (by, &zone), "the inbox keeps both");
         }
         // (a DDL's: the two parts a leader from before reads, and who asked for it third, `ddl_for`)
         let asks = |job: Option<&str>, by: Option<&str>| Request::Ddl(crate::ddl::Ddl::RefreshView { name: "v".into() }, job.map(str::to_string), by.map(str::to_string));

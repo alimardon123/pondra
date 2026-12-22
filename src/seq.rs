@@ -576,9 +576,10 @@ impl Moved {
 const MOVED: &str = "moved";
 
 /// `change`, another node's run here at its leader: its answer with the sequences it moved, for the session that asked it there.
-/// It runs in a session of its own (`temp::Named::sent`), which keeps them till it ends.
-pub async fn telling(change: impl std::future::Future<Output = Result<Value>>) -> Result<Value> {
-    let session = crate::temp::Named::sent();
+/// It runs in a session of its own (`temp::Named::sent`), which has the settings `set` of that one (`write::ChangeBody`) and
+/// keeps them till it ends.
+pub async fn telling(set: crate::temp::Settings, change: impl std::future::Future<Output = Result<Value>>) -> Result<Value> {
+    let session = crate::temp::Named::sent(set);
     let mut out = crate::temp::SESSION.scope(Some(session.clone()), change).await?;
     let moved = session.at.peek(&session.name, |x| Some(x.moved.clone())).unwrap_or_default();
     if let (false, Some(o)) = (moved.is_empty(), out.as_object_mut()) {
@@ -910,7 +911,7 @@ mod tests {
             super::Moved { sequence: "s".into(), id: Default::default(), value: 3 }.kept(&here);
             Ok(serde_json::json!({"rows": 1}))
         };
-        let said = super::telling(change).await?;
+        let said = super::telling(Default::default(), change).await?;
         assert_eq!(said, serde_json::json!({"rows": 1, "moved": [{"sequence": "s", "value": 3}]}));
         assert!(!woken.has_changed()?, "the node's sessions changed");
         let _ = std::fs::remove_dir_all(&dir);

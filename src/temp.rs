@@ -191,10 +191,13 @@ pub struct Named {
 }
 
 impl Named {
-    /// A session for one change another node sent (`seq::telling`), alone in a map of its own: the node's sessions aren't
-    /// locked for it, woken by it (`changes`) or given a reaper, and it is gone with its last handle, a change dropped half way too.
-    pub fn sent() -> Named {
-        let all = Mutex::new([(SENT.to_string(), Session::default())].into_iter().collect());
+    /// A session for one change another node sent (`seq::telling`), with the settings `settings` of the one it was asked in
+    /// there (`set::sent`), alone in a map of its own: the node's sessions aren't locked for it, woken by it (`changes`) or given
+    /// a reaper, and it is gone with its last handle, a change dropped half way too.
+    pub fn sent(settings: Settings) -> Named {
+        let mut x = Session { settings, tuned: true, ..Default::default() }; // (a name with a dot among them is an extension's)
+        (x.pinned, x.zone) = (crate::set::pins(&x), crate::set::zone_of(&x));
+        let all = Mutex::new([(SENT.to_string(), x)].into_iter().collect());
         Named { name: SENT.into(), at: Arc::new(Sessions { all, ..Default::default() }) }
     }
 }

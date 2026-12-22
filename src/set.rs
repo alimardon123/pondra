@@ -4,8 +4,8 @@
 //!
 //! - A `datafusion.*` name is one of DataFusion's options (`datafusion.execution.time_zone`,
 //!   `datafusion.execution.batch_size`, …), checked as it is set. The session's queries use it,
-//!   so they run on its node and aren't answered from the result cache (`pins`). `datafusion.runtime.*` is
-//!   the node's (its memory), not a session's.
+//!   so they run on its node and aren't answered from the result cache (`pins`), and a change it sends the leader says
+//!   those that can change what it writes (`sent`). `datafusion.runtime.*` is the node's (its memory), not a session's.
 //! - The time zone is one of them that keeps neither to itself, since drivers send one on every connection: a query's
 //!   parts carry it to the other nodes (`spmd::Slice::zone`), and an answer is remembered under it (`zone`).
 //! - A session's own settings Pondra reads (`search_path`, `lock_timeout`, …: `SESSION`) and the node's a session may set
@@ -374,7 +374,7 @@ fn tuned(session: &str) -> Result<()> { crate::temp::with(session, false, |x| Ok
 /// calls read (`pondra:settings`, `ext_host::functions`).
 #[cfg(feature = "wasm-host")]
 pub fn of_extension(of: &str) -> Vec<(String, String)> {
-    let Some(s) = crate::temp::current() else { return vec![] };
+    let Some(s) = planning() else { return vec![] };
     let prefix = format!("{of}.");
     crate::temp::peek(&s, |x| Some(x.settings.iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect())).unwrap_or_default()
 }
@@ -973,18 +973,26 @@ pub fn zone_of(x: &Session) -> Option<String> {
 /// them (an extension's calls read them as the query is planned: `ext_host::functions`), and aren't answered from what
 /// another query found.
 pub fn any() -> bool {
-    crate::temp::current().is_some_and(|s| crate::temp::with(&s, false, |s| Ok(s.pinned)).unwrap_or(false))
+    planning().is_some_and(|s| crate::temp::with(&s, false, |s| Ok(s.pinned)).unwrap_or(false))
 }
 
 tokio::task_local! {
     /// The time zone what runs here is planned in, whatever session it runs in (`in_zone`; None: the node's own).
     static IN_ZONE: Option<String>;
+    /// Set while the node's own work runs in a writer's task (`of_node`).
+    static OF_NODE: ();
 }
 
+/// The session whose settings what is planned here follows: the current one, but in the node's own work (`of_node`), none.
+fn planning() -> Option<String> { crate::temp::current().filter(|_| OF_NODE.try_with(|_| ()).is_err()) }
+
 /// `work` planned in time zone `zone`: a part of a spread query in the zone of the session it was sent from
-/// (`spmd::Slice::zone`), on its own node and every other alike, and a view's rows in the node's (None), whoever's write
-/// brings them.
+/// (`spmd::Slice::zone`), on its own node and every other alike.
 pub fn in_zone<F: std::future::Future>(zone: Option<String>, work: F) -> impl std::future::Future<Output = F::Output> { IN_ZONE.scope(zone, work) }
+
+/// `work` planned as the node's own, by none of the session's settings and in the node's time zone: a view's rows, whoever's
+/// write brings them.
+pub fn of_node<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> { OF_NODE.scope((), in_zone(None, work)) }
 
 /// The time zone the current session's queries are planned in, where it isn't the node's own (`zone_of`). What an answer is
 /// kept under and a query's parts carry; None in no session.
@@ -997,7 +1005,7 @@ pub fn zone() -> Option<String> {
 /// functions and casts turned as it arrives: `sparksql.rs`, `statement::in_language`.)
 pub async fn apply(ctx: SessionContext) -> Result<SessionContext> {
     let own = |x: &Session| x.settings.iter().filter(|(k, _)| k.starts_with("datafusion.") && *k != ZONE).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
-    let kept = crate::temp::current().map(|s| crate::temp::with(&s, false, |x| Ok((if x.pinned { own(x) } else { vec![] }, x.zone.clone()))));
+    let kept = planning().map(|s| crate::temp::with(&s, false, |x| Ok((if x.pinned { own(x) } else { vec![] }, x.zone.clone()))));
     let (own, zone) = kept.transpose()?.unwrap_or_default(); // (one look at the session for both: every query's)
     let zone = IN_ZONE.try_with(Clone::clone).unwrap_or(zone).map(|z| (ZONE.to_string(), z));
     for (variable, value) in own.into_iter().chain(zone) {
@@ -1006,8 +1014,42 @@ pub async fn apply(ctx: SessionContext) -> Result<SessionContext> {
     Ok(ctx)
 }
 
+/// What a change for the leader of `lake` says of the session it was asked in, so that the leader plans it as the session would
+/// (`write::change_for`): each option of DataFusion's it set that can change what a statement writes (`writes`), each setting
+/// of an extension installed there, and its time zone (`zone`) by its option's name. A session with none of them set says
+/// nothing, for one look at it. A setting of the client's own (`my.tenant`) stays here: no change reads one there.
+pub async fn sent(lake: &Lake) -> Result<Settings> {
+    let own = planning().and_then(|s| crate::temp::peek(&s, |x| x.pinned.then(|| x.settings.clone()))).unwrap_or_default();
+    let (mut sent, mut others): (Settings, Settings) = own.into_iter().partition(|(k, _)| k.starts_with("datafusion."));
+    sent.retain(|k, _| writes(k));
+    others.retain(|k, _| custom(k));
+    if !others.is_empty() {
+        let installed = crate::extension::listed(lake).await?;
+        others.retain(|k, _| k.split_once('.').is_some_and(|(of, n)| installed.iter().any(|(x, r)| x == of && r.settings.iter().any(|s| s.name == n))));
+        sent.append(&mut others);
+    }
+    sent.extend(zone().map(|z| (ZONE.to_string(), z)));
+    Ok(sent)
+}
+
+/// The options of `execution` that change more than how a statement runs (`writes`).
+const RUN_AND_WRITE: [&str; 7] = ["enable_ansi_mode", "enable_recursive_ctes", "listing_table_ignore_subdirectory", "listing_table_factory_infer_partitions", "parquet.binary_as_string", "parquet.coerce_int96", "parquet.coerce_int96_tz"];
+
+/// Can DataFusion's option `k` change what a statement writes, and not only how it runs (`optimizer`, most of `execution`) or
+/// is shown (`explain`, `format`)? How names, literals and the order of NULLs are read, what a function answers, and which rows
+/// and values a file's read gives. Not the time zone, which `zone` says, nor the dialect: a change's text is Pondra's own
+/// print, read as that at its leader (`query::for_printed`).
+fn writes(k: &str) -> bool {
+    match k.strip_prefix("datafusion.").and_then(|k| k.split_once('.')) {
+        Some(("sql_parser", _)) => k != DIALECT,
+        Some(("catalog" | "spark", _)) => true,
+        Some(("execution", n)) => RUN_AND_WRITE.contains(&n),
+        _ => false,
+    }
+}
+
 /// DataFusion's option Postgres's `timezone` is kept as.
-const ZONE: &str = "datafusion.execution.time_zone";
+pub const ZONE: &str = "datafusion.execution.time_zone";
 
 const DIALECT: &str = "datafusion.sql_parser.dialect";
 
@@ -1028,7 +1070,7 @@ pub fn dialect() -> Option<Box<dyn datafusion::sql::sqlparser::dialect::Dialect>
 
 /// The name of `dialect`'s: the session's setting, else the node's, unless it names a language.
 fn dialect_name() -> Option<String> {
-    let session = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned()));
+    let session = planning().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned()));
     session.or_else(node_dialect).filter(|d| crate::languages::get().named(d).is_none())
 }
 
@@ -1559,7 +1601,8 @@ mod tests {
     }
 
     /// The zone a query is planned in is its session's, or the one it was sent with (`in_zone`: a spread query's part, on a
-    /// member that has no such session), its functions told of it; and a view's rows are the node's, whoever writes them.
+    /// member that has no such session), its functions told of it; and a view's rows are the node's, whoever writes them, by none
+    /// of the writer's other settings either (`of_node`).
     #[tokio::test]
     async fn a_query_is_planned_in_its_sessions_zone_or_the_one_it_was_sent_with() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
@@ -1575,8 +1618,34 @@ mod tests {
         let here = Some(crate::temp::Named { name: s.clone(), at: at.clone() });
         crate::temp::SESSION.sync_scope(here.clone(), || set(&s, "TimeZone", "Asia/Karachi".into(), false)).unwrap();
         assert_eq!(crate::temp::SESSION.scope(here.clone(), day()).await, karachi, "the session's own");
-        assert_eq!(crate::temp::SESSION.scope(here, in_zone(None, day())).await, utc, "a view's rows its write brings");
+        assert_eq!(crate::temp::SESSION.scope(here.clone(), of_node(day())).await, utc, "a view's rows its write brings");
+        let nulls = || async { (any(), apply(crate::engine::session(Default::default(), Default::default())).await.unwrap().copied_config().options().sql_parser.default_null_ordering.clone()) };
+        let nodes = nulls().await;
+        crate::temp::SESSION.sync_scope(here.clone(), || set(&s, "datafusion.sql_parser.default_null_ordering", "nulls_min".into(), false)).unwrap();
+        assert_eq!(crate::temp::SESSION.scope(here.clone(), nulls()).await, (true, "nulls_min".to_string()), "the session's own");
+        assert_eq!(crate::temp::SESSION.scope(here, of_node(nulls())).await, nodes, "a view's rows its write brings");
         at.end(&s);
+    }
+
+    /// Every option of DataFusion's is one that can change what a statement writes, which a change says to its leader (`sent`), or
+    /// one of how it runs or is shown, which stays: these are the first, by name, and a section DataFusion adds is looked at here.
+    #[test]
+    fn only_the_options_that_change_what_a_statement_writes_go_with_a_change() {
+        let all: Vec<String> = datafusion::config::ConfigOptions::new().entries().into_iter().map(|e| e.key).collect();
+        for k in &all {
+            let of = k.split('.').nth(1).unwrap_or_default();
+            assert!(["catalog", "execution", "optimizer", "sql_parser", "explain", "format", "spark"].contains(&of), "{k}: a section this doesn't know (`writes`)");
+        }
+        for n in RUN_AND_WRITE {
+            let k = format!("datafusion.execution.{n}");
+            assert!(writes(&k) && all.contains(&k), "{k}: DataFusion has no such option now");
+        }
+        for k in ["datafusion.sql_parser.default_null_ordering", "datafusion.sql_parser.parse_float_as_decimal", "datafusion.catalog.default_schema", "datafusion.spark.map_key_dedup_policy"] {
+            assert!(writes(k) && all.iter().any(|a| a == k), "{k}");
+        }
+        for k in [ZONE, DIALECT, "datafusion.execution.batch_size", "datafusion.optimizer.prefer_hash_join"] {
+            assert!(!writes(k) && all.iter().any(|a| a == k), "{k}");
+        }
     }
 
     /// What a setting is now: what the session set, else the node's for one a session may set over it, else its default;

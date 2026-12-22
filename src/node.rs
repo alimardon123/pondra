@@ -3777,10 +3777,66 @@ mod tests {
         .await
     }
 
-    /// A change for the leader says its session's time zone once the lake is at `format::AUTHORS` (`write::change_for`). Before,
-    /// where the leader would plan it in UTC, one that may read the zone is refused (0A000): by its words, a TIMESTAMPTZ column
-    /// or a default of its table, or a relation that isn't a table. Any other goes as it always did, and so does every change
-    /// of a session in the node's own zone.
+    /// `lake` led from now on by a node elsewhere, as its bucket says (`terms::holder`): what a change for its leader asks.
+    async fn led_elsewhere(lake: &crate::store::Lake) {
+        let n = crate::terms::latest(&lake.store).await.unwrap().map_or(1, |t| t.n + 1);
+        crate::terms::claim(&lake.store, n, "10.0.0.1:9000", lake.node.at(&lake.url)).await.unwrap().expect("the next term");
+    }
+
+    /// What `write::change_for` says of its session in a change for `lake`'s leader, `sets` each set there by `set_config`: the
+    /// settings of the request, or the refusal's SQLSTATE and words.
+    async fn change_says(lake: &crate::store::Lake, sets: &[(&str, &str)], sql: &str) -> Result<Vec<(String, String)>, (String, String)> {
+        let session = crate::temp::Named { name: "asks".into(), at: Default::default() };
+        let asked = async {
+            for (n, v) in sets {
+                crate::set::config(n, Some(v.to_string()), false).unwrap();
+            }
+            crate::write::change_for(lake, sql.into(), "j", vec![], None).await
+        };
+        match crate::temp::SESSION.scope(Some(session), asked).await {
+            Ok(crate::write::Request::Change(.., set)) => Ok(set.into_iter().collect()),
+            Ok(_) => panic!("a change"),
+            Err(e) => Err((crate::codes::of(&e).to_string(), format!("{e:#}"))),
+        }
+    }
+
+    /// A change for the leader says the session's settings that can change what it writes, DataFusion's and an installed
+    /// extension's, once the lake is at `format::AUTHORS` (`set::sent`); before, it is refused (0A000) while a node of an
+    /// earlier release may lead the lake, and says them where nobody does, as this build leads it for the moment. What a
+    /// session sets of how its queries run, of its dialect or of its own (`my.tenant`) says nothing, and is never refused.
+    #[tokio::test]
+    async fn a_change_says_its_sessions_settings_or_is_refused_before_the_leader_can_read_them() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            run_sql(&app, &crate::auth::Principal::node(), "CREATE TABLE plain (k BIGINT, note TEXT)").await.unwrap();
+            let grid = serde_json::json!({"version": "1.0.0", "sha256": "", "bytes": 0, "from": "", "by": "", "at_ms": 0, "settings": [{"name": "size", "type": "int"}]});
+            lake.cat.commit(vec![("xt/grid".into(), serde_json::to_vec(&grid).unwrap())], &[]).await.unwrap();
+            let says = [("datafusion.sql_parser.default_null_ordering", "nulls_min"), ("grid.size", "9")];
+            let not = [("datafusion.execution.batch_size", "100"), ("datafusion.optimizer.max_passes", "2"), ("datafusion.sql_parser.dialect", "duckdb"), ("my.tenant", "7"), ("search_path", "public")];
+            let (both, sql) = ([&says[..], &not[..]].concat(), "UPDATE plain SET note = 'x' WHERE k = 1");
+            let as_set = |sets: &[(&str, &str)]| Ok(sets.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>());
+            assert_eq!(change_says(&lake, &both, sql).await, as_set(&says), "nobody leads the lake: this build will");
+            led_elsewhere(&lake).await;
+            assert_eq!(change_says(&lake, &[], sql).await, as_set(&[]));
+            assert_eq!(change_says(&lake, &not, sql).await, as_set(&[]), "none of them changes what it writes");
+            for set in says {
+                let (code, words) = change_says(&lake, &[set], sql).await.unwrap_err();
+                assert!(code == "0A000" && words.contains(&format!("or after RESET {}", set.0)), "{}: {code} {words}", set.0);
+            }
+            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
+            assert_eq!(change_says(&lake, &both, sql).await, as_set(&says));
+            assert_eq!(change_says(&lake, &not, sql).await, as_set(&[]));
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// A change for the leader says its session's time zone once the lake is at `format::AUTHORS` (`write::change_for`), or where
+    /// nobody leads it. Before, where the leader would plan it in UTC, one that may read the zone is refused (0A000): by its
+    /// words, a TIMESTAMPTZ column or a default of its table, or a relation that isn't a table. Any other goes as it always
+    /// did, and so does every change of a session in the node's own zone.
     #[tokio::test]
     async fn a_change_says_its_sessions_time_zone_or_is_refused_before_the_leader_can_read_it() {
         crate::auth::as_node(async {
@@ -3798,7 +3854,7 @@ mod tests {
                 let (lake, zone, sql) = (lake.clone(), zone.map(str::to_string), sql.to_string());
                 async move {
                     match crate::set::in_zone(zone, crate::write::change_for(&lake, sql, "j", vec![], None)).await {
-                        Ok(crate::write::Request::Change(.., zone)) => zone.unwrap_or_else(|| "none".into()),
+                        Ok(crate::write::Request::Change(.., set)) => set.get(crate::set::ZONE).cloned().unwrap_or_else(|| "none".into()),
                         Ok(_) => panic!("a change"),
                         Err(e) => crate::codes::of(&e).to_string(),
                     }
@@ -3813,6 +3869,10 @@ mod tests {
                 "UPDATE plain SET note = 'x' WHERE k IN (SELECT k FROM seen)",
             ];
             let not = "UPDATE plain SET note = 'x' WHERE k = 1";
+            for sql in reads {
+                assert_eq!(told(karachi, sql).await, "Asia/Karachi", "{sql}: nobody leads the lake, so this build will");
+            }
+            led_elsewhere(&lake).await;
             for sql in reads {
                 assert_eq!(told(karachi, sql).await, "0A000", "{sql}");
                 assert_eq!(told(None, sql).await, "none", "{sql}: in the node's own zone");
