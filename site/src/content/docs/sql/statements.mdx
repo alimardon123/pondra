@@ -480,7 +480,8 @@ and a notice says how many; they stay, and the rows written from then on are cou
 constraint references a table, `DROP TABLE` of it, and `DROP COLUMN` or `ALTER COLUMN … TYPE` of a
 column it names, are refused (`2BP01`, naming the constraint); `DROP TABLE … CASCADE` drops the
 constraints and keeps the tables that held them. `RENAME TO` and `RENAME COLUMN` of the parent carry
-the constraints with it (outside a transaction: inside one, `0A000`). A `FOREIGN KEY` made by a
+the constraints with it (inside a transaction, only those the transaction made: with any other, the
+rename is `0A000`). A `FOREIGN KEY` made by a
 release before these checks stays a fact (`pondra.checks` lists it as `unchecked`): drop it and add
 it again to check it. A view's `FOREIGN KEY` is always a fact.
 

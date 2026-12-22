@@ -322,7 +322,59 @@ def psycopg_check(pg):
         c.cancel()
         t.join(60)
         checks["psycopg: conn.cancel() stops a running statement (57014), and the connection carries on"] = out.get("sqlstate") == "57014" and c.execute("SELECT 1").fetchone() == (1,)
-    return checks, {}
+    said = {}
+    for how, cursor in (("extended", psycopg.Cursor), ("simple", psycopg.ClientCursor)):  # (a ClientCursor writes its values in the text and sends one Query)
+        label = f"psycopg, {how}: a migration's transaction makes tables with FOREIGN KEYs between them, checks its rows and lists the keys; ROLLBACK leaves none, COMMIT all"
+        try:
+            checks[label] = (got := migration_check(url, cursor)) == MIGRATED
+            if not checks[label]:
+                said[label] = got
+        except Exception as e:  # noqa: BLE001 (reported)
+            checks[label] = False
+            said[label] = str(e)[:800]
+    return checks, said
+
+
+# What SQLAlchemy's create_all, an Alembic revision and a Django migration send in one transaction, with the NOT ENFORCED that a
+# FOREIGN KEY says here: the parent, a child that names it in its CREATE, and two tables that name each other by ADD CONSTRAINT.
+MIGRATION = ["CREATE TABLE mig_teams (id BIGSERIAL NOT NULL, name VARCHAR(80) NOT NULL, lead BIGINT, PRIMARY KEY (id), UNIQUE (name))",
+             "CREATE TABLE mig_people (id BIGINT NOT NULL, team VARCHAR(80), PRIMARY KEY (id), FOREIGN KEY(team) REFERENCES mig_teams (name) NOT ENFORCED ON VIOLATION FAIL)",
+             "CREATE TABLE mig_notes (id BIGINT, team_id BIGINT)",
+             "ALTER TABLE mig_teams ADD CONSTRAINT mig_teams_lead_fk FOREIGN KEY (lead) REFERENCES mig_people (id) NOT ENFORCED ON VIOLATION FAIL",
+             "ALTER TABLE mig_notes ADD CONSTRAINT mig_notes_team_fk FOREIGN KEY (team_id) REFERENCES mig_teams (id) NOT ENFORCED ON VIOLATION FAIL"]
+MIGRATED_KEYS = [("mig_notes_team_fk", "mig_notes", "mig_teams"), ("mig_people_team_fkey", "mig_people", "mig_teams"), ("mig_teams_lead_fk", "mig_teams", "mig_people")]
+MIGRATED = [(end, "23503", MIGRATED_KEYS, after, tables) for end, after, tables in (("rollback", [], 0), ("commit", MIGRATED_KEYS, 3))]
+
+
+def migration_check(url, cursor):
+    """MIGRATION in a transaction that rolls back, then in one that commits: for each the code of a row that no parent has, and the
+    FOREIGN KEYs listed inside the transaction and after it, by another connection, with how many of its tables are there."""
+    import psycopg
+    keys = """SELECT c.conname, t.relname, f.relname FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
+              JOIN pg_catalog.pg_class f ON f.oid = c.confrelid WHERE c.contype = 'f' AND t.relname LIKE 'mig%%' AND c.conname <> %s ORDER BY 1"""
+    got = []
+    with psycopg.connect(url, cursor_factory=cursor) as c, psycopg.connect(url, autocommit=True) as other:
+        for end in ("rollback", "commit"):
+            for sql in MIGRATION:
+                c.execute(sql, binary=cursor is psycopg.Cursor)  # (psycopg sends one without a parameter as a Query, unless it asks for binary results)
+            c.execute("INSERT INTO mig_teams (id, name) VALUES (%s, %s)", (1, "red"))
+            c.execute("INSERT INTO mig_people VALUES (%s, %s), (%s, %s)", (7, "red", 8, None))
+            c.execute("UPDATE mig_teams SET lead = %s WHERE id = %s", (7, 1))
+            c.execute("INSERT INTO mig_notes VALUES (%s, %s)", (1, 1))
+            code = None
+            try:
+                with c.transaction():  # (a savepoint: a transaction is open)
+                    c.execute("INSERT INTO mig_people VALUES (%s, %s)", (9, "blue"))
+            except psycopg.errors.ForeignKeyViolation as e:
+                code = e.sqlstate
+            within = c.execute(keys, ("",)).fetchall()
+            getattr(c, end)()
+            after = other.execute(keys, ("",)).fetchall()
+            tables = other.execute("SELECT count(*) FROM pg_catalog.pg_class WHERE relkind = 'r' AND relname LIKE 'mig%'").fetchone()[0]
+            got.append((end, code, within, after, tables))
+        for t in ("mig_teams CASCADE", "mig_people", "mig_notes"):
+            other.execute(f"DROP TABLE {t}")
+    return got
 
 
 CURSORS_JAVA = r"""

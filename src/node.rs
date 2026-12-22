@@ -14254,7 +14254,7 @@ mod tests {
                     in_session(&app, "txn-1", "BEGIN").await.unwrap();
                 }
                 let made = |by: &'static str| {
-                    let stmt = crate::write::parse(&format!("CREATE TABLE by_{by} (id BIGINT PRIMARY KEY, p BIGINT REFERENCES parent (id))")).unwrap();
+                    let stmt = crate::write::parse(&format!("CREATE TABLE by_{by} (id BIGINT PRIMARY KEY, p BIGINT REFERENCES parent (id) NOT ENFORCED)")).unwrap();
                     let (app, who) = (&app, if by == "blind" { &blind } else { &node });
                     crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("txn-1".into())), crate::write::on_node(app, stmt, None, who))
                 };
@@ -14264,6 +14264,287 @@ mod tests {
                 made("node").await.unwrap_or_else(|e| panic!("begun: {begun}: {e:#}"));
                 run_sql(&app, &node, "DROP TABLE IF EXISTS by_node").await.unwrap();
             }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The FOREIGN KEYs session `s` lists, as `pg_constraint` gives them: each its name, its table, its parent and its words.
+    async fn listed_links(app: &crate::app::App, s: &str) -> Vec<String> {
+        let sql = "SELECT c.conname, t.relname, f.relname AS parent, pg_catalog.pg_get_constraintdef(c.oid, true) AS def FROM pg_catalog.pg_constraint c \
+                   JOIN pg_catalog.pg_class t ON t.oid = c.conrelid JOIN pg_catalog.pg_class f ON f.oid = c.confrelid WHERE c.contype = 'f' ORDER BY 1, 2";
+        let node = crate::auth::Principal::node();
+        let run = crate::pg_catalog::over_http(&app.lake, sql, &node.scope);
+        texts(crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(s.into())), run).await.unwrap())
+    }
+
+    /// Table `name`'s constraints as its entry has them, but for each one's id, which is its own. None: no table.
+    async fn kept_constraints(app: &crate::app::App, name: &str) -> Option<serde_json::Value> {
+        let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap()?;
+        let mut all = serde_json::to_value(&m.constraints).unwrap();
+        for c in all.as_array_mut().unwrap() {
+            c.as_object_mut().unwrap().remove("id");
+        }
+        Some(all)
+    }
+
+    /// The lake's tables hold none a transaction left under a hidden name (each goes just after the transaction's end).
+    async fn no_staged_table(app: &crate::app::App) {
+        for _ in 0..100 {
+            let all = app.lake.cat.scan_raw("t/", "t0").await.unwrap();
+            if !all.keys().any(|k| k.contains("$new-")) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("a hidden table is left");
+    }
+
+    /// A FOREIGN KEY between tables of one transaction (`txn::Renamed::links`), whichever is made first and however it is said:
+    /// its statements check rows against it and list it by its tables' names, a row whose parent went in before it is held and
+    /// one with none is 23503 there, and once committed the entries are the ones the same statements make outside one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_foreign_key_to_a_table_made_in_the_same_transaction() {
+        let node = crate::auth::Principal::node();
+        async {
+            for (form, made, held, orphan) in [
+                (
+                    "in the CREATE",
+                    &["CREATE TABLE p (id BIGINT PRIMARY KEY)", "CREATE TABLE c (a BIGINT PRIMARY KEY, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL)"][..],
+                    &["INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1, 1), (2, NULL)"][..],
+                    "INSERT INTO c VALUES (3, 9)",
+                ),
+                (
+                    "added to a plain table, its rows there",
+                    &["CREATE TABLE c (a BIGINT, p BIGINT)", "CREATE TABLE p (id BIGINT PRIMARY KEY)", "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1, 1)", "ALTER TABLE c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL"],
+                    &["INSERT INTO c VALUES (2, 1)"],
+                    "INSERT INTO c VALUES (3, 9)",
+                ),
+                (
+                    "to a UNIQUE of two columns, among other constraints",
+                    &[
+                        "CREATE TABLE p (x BIGINT, y TEXT, UNIQUE (x, y))",
+                        "CREATE TABLE c (a BIGINT, y TEXT, p BIGINT, CONSTRAINT c_a UNIQUE (a), CONSTRAINT c_p FOREIGN KEY (p, y) REFERENCES p (x, y) NOT ENFORCED ON VIOLATION FAIL, CONSTRAINT c_p2 UNIQUE (p, a))",
+                    ],
+                    &["INSERT INTO p VALUES (1, 'k')", "INSERT INTO c VALUES (1, 'k', 1)"],
+                    "INSERT INTO c VALUES (3, 'z', 1)",
+                ),
+                (
+                    "to each other",
+                    &[
+                        "CREATE TABLE p (id BIGINT PRIMARY KEY, c BIGINT)",
+                        "CREATE TABLE c (a BIGINT PRIMARY KEY, p BIGINT)",
+                        "ALTER TABLE p ADD CONSTRAINT p_c FOREIGN KEY (c) REFERENCES c (a) NOT ENFORCED ON VIOLATION FAIL",
+                        "ALTER TABLE c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL",
+                    ],
+                    &["INSERT INTO p VALUES (1, NULL)", "INSERT INTO c VALUES (1, 1)", "UPDATE p SET c = 1 WHERE id = 1"],
+                    "INSERT INTO c VALUES (3, 9)",
+                ),
+                (
+                    "to itself, and to another",
+                    &["CREATE TABLE p (id BIGINT PRIMARY KEY)", "CREATE TABLE c (a BIGINT PRIMARY KEY, p BIGINT REFERENCES c NOT ENFORCED ON VIOLATION FAIL, q BIGINT REFERENCES p NOT ENFORCED)"],
+                    &["INSERT INTO c VALUES (1, NULL, NULL)", "INSERT INTO c VALUES (2, 1, NULL)"],
+                    "INSERT INTO c VALUES (3, 9, NULL)",
+                ),
+                (
+                    "to itself alone",
+                    &["CREATE TABLE p (id BIGINT PRIMARY KEY)", "CREATE TABLE c (a BIGINT PRIMARY KEY, p BIGINT REFERENCES c NOT ENFORCED ON VIOLATION FAIL)"],
+                    &["INSERT INTO c VALUES (1, NULL)", "INSERT INTO c VALUES (2, 1)"],
+                    "INSERT INTO c VALUES (3, 9)",
+                ),
+            ] {
+                let mut kept = vec![];
+                for begun in [false, true] {
+                    let (app, marks) = lake_app().await;
+                    let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+                    if begun {
+                        run("BEGIN").await.unwrap();
+                    }
+                    for sql in made.iter().chain(held).copied() {
+                        run(sql).await.unwrap_or_else(|e| panic!("{form}, begun: {begun}: {e:#}"));
+                    }
+                    let within = listed_links(&app, "t").await;
+                    if begun {
+                        run("SAVEPOINT s").await.unwrap();
+                    }
+                    let e = run(orphan).await.expect_err(form);
+                    assert_eq!(crate::codes::of(&e), "23503", "{form}, begun: {begun}: {e:#}");
+                    assert!(format!("{e:#}").contains("is not present in table") && !format!("{e:#}").contains('$'), "{form}, begun: {begun}: {e:#}");
+                    if begun {
+                        run("ROLLBACK TO s").await.unwrap();
+                        assert!(kept_constraints(&app, "p").await.is_none() && kept_constraints(&app, "c").await.is_none(), "{form}: the transaction's own until COMMIT");
+                        assert!(listed_links(&app, "other").await.is_empty(), "{form}: no other session lists it");
+                        run("COMMIT").await.unwrap_or_else(|e| panic!("{form}: {e:#}"));
+                        no_staged_table(&app).await;
+                    }
+                    let after = listed_links(&app, "other").await;
+                    assert_eq!(within, after, "{form}, begun: {begun}: listed in the transaction as after it");
+                    let rows = run_sql(&app, &node, "SELECT a FROM c ORDER BY a").await.unwrap();
+                    let e = run(orphan).await.expect_err(form);
+                    assert_eq!(crate::codes::of(&e), "23503", "{form}, begun: {begun}, committed: {e:#}");
+                    kept.push((kept_constraints(&app, "p").await, kept_constraints(&app, "c").await, after, rows));
+                    marks.abort();
+                }
+                assert!(!kept[0].2.is_empty(), "{form}: a FOREIGN KEY is listed");
+                assert_eq!(kept[0], kept[1], "{form}: the entries, the list and the rows as outside a transaction");
+            }
+        }
+        .await
+    }
+
+    /// What undoes a transaction's FOREIGN KEY leaves nothing of it: ROLLBACK, ROLLBACK TO a savepoint before the parent, the child
+    /// or the key alone, and a COMMIT refused, as another session made a table of the name or dropped a parent that was there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_foreign_key_undone_leaves_nothing() {
+        let node = crate::auth::Principal::node();
+        async {
+            let (app, marks) = lake_app().await;
+            let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+            const P: &str = "CREATE TABLE p (id BIGINT PRIMARY KEY)";
+            const C: &str = "CREATE TABLE c (a BIGINT PRIMARY KEY, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL)";
+            const ADD: &str = "ALTER TABLE c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES p NOT ENFORCED ON VIOLATION FAIL";
+            for (undo, all) in [
+                ("ROLLBACK", &["BEGIN", P, C, "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1, 1)", "ROLLBACK"][..]),
+                ("before both", &["BEGIN", "SAVEPOINT s", P, C, "ROLLBACK TO s", "COMMIT"]),
+                ("before both, then ROLLBACK", &["BEGIN", "SAVEPOINT s", P, "CREATE TABLE c (a BIGINT, p BIGINT)", ADD, "ROLLBACK TO s", P, C, "ROLLBACK"]),
+            ] {
+                for sql in all.iter().copied() {
+                    run(sql).await.unwrap_or_else(|e| panic!("{undo}: {e:#}"));
+                }
+                no_staged_table(&app).await;
+                for t in ["p", "c"] {
+                    assert!(kept_constraints(&app, t).await.is_none(), "{undo}: no table {t}");
+                }
+                assert!(listed_links(&app, "t").await.is_empty(), "{undo}");
+            }
+            // (to before the child: the parent stays, with nothing in the way of its DROP; to before the key: both, unlinked)
+            for (undo, child, add) in [("before the child", None, C), ("before the key", Some("CREATE TABLE c (a BIGINT PRIMARY KEY, p BIGINT)"), ADD), ("before the key of a plain table", Some("CREATE TABLE c (a BIGINT, p BIGINT)"), ADD)] {
+                for sql in ["BEGIN", P].into_iter().chain(child).chain(["SAVEPOINT s", add, "ROLLBACK TO s"]) {
+                    run(sql).await.unwrap_or_else(|e| panic!("{undo}: {e:#}"));
+                }
+                assert!(listed_links(&app, "t").await.is_empty(), "{undo}: none in the transaction");
+                if child.is_some() {
+                    run("INSERT INTO c VALUES (3, 9)").await.unwrap_or_else(|e| panic!("{undo}: no key to break: {e:#}"));
+                }
+                run("COMMIT").await.unwrap_or_else(|e| panic!("{undo}: {e:#}"));
+                no_staged_table(&app).await;
+                assert_eq!(kept_constraints(&app, "c").await, child.map(|_| serde_json::json!([])), "{undo}");
+                for sql in ["DROP TABLE p", "DROP TABLE IF EXISTS c"] {
+                    run(sql).await.unwrap_or_else(|e| panic!("{undo}: {e:#}"));
+                }
+            }
+            // (a COMMIT refused: another session's table of the name, and a parent another session dropped)
+            for sql in ["BEGIN", P, C, "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1, 1)"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            run_sql(&app, &node, "CREATE TABLE p (other BIGINT)").await.unwrap();
+            let e = run("COMMIT").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42P07", "{e:#}");
+            assert!(!format!("{e:#}").contains('$'), "{e:#}");
+            no_staged_table(&app).await;
+            assert!(kept_constraints(&app, "c").await.is_none(), "no child");
+            assert_eq!(kept_constraints(&app, "p").await, Some(serde_json::json!([])), "the other's p as it was");
+            for sql in ["DROP TABLE p", P, "BEGIN", C, "INSERT INTO c VALUES (1, NULL)"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            run_sql(&app, &node, "DROP TABLE p").await.unwrap();
+            let e = run("COMMIT").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert!(format!("{e:#}").contains("p, which its FOREIGN KEY c_p_fkey names") && !format!("{e:#}").contains('$'), "{e:#}");
+            no_staged_table(&app).await;
+            assert!(kept_constraints(&app, "c").await.is_none(), "no child of a table that is gone");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// DDL after a FOREIGN KEY its transaction made, as once both tables are there: a DROP of the parent alone is 2BP01, its
+    /// CASCADE drops the key, both go together, and a RENAME of either, one that was there too, takes the key along; and what
+    /// runs at once names the tables with the key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_foreign_key_follows_its_tables() {
+        use serde_json::json as j;
+        async {
+            let (app, marks) = lake_app().await;
+            let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+            let link = |name: &str, parent: &str| j!({"name": name, "kind": "foreign_key", "columns": ["p"], "references": [parent, ["id"]], "on": "fail"});
+            const P: &str = "CREATE TABLE p (id BIGINT PRIMARY KEY)";
+            const C: &str = "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL)";
+            for sql in ["BEGIN", P, C, "SAVEPOINT s"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            let e = run("DROP TABLE p").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "2BP01", "{e:#}");
+            assert!(format!("{e:#}").contains("constraint c_p_fkey on table c") && !format!("{e:#}").contains('$'), "{e:#}");
+            for sql in ["ROLLBACK TO s", "ALTER TABLE c DROP CONSTRAINT c_p_fkey", "INSERT INTO c VALUES (1, 9)", "DROP TABLE p", "ROLLBACK TO s", "DROP TABLE p, c", "ROLLBACK TO s", "ALTER TABLE p RENAME TO q", "ALTER TABLE c RENAME TO d", "INSERT INTO q VALUES (1)", "INSERT INTO d VALUES (1, 1)", "SAVEPOINT u"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            let e = run("INSERT INTO d VALUES (2, 9)").await.unwrap_err();
+            assert!(format!("{e:#}").contains("on table \"d\" violates foreign key constraint \"c_p_fkey\": Key (p)=(9) is not present in table \"q\""), "{e:#}");
+            for sql in ["ROLLBACK TO u", "COMMIT"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            assert_eq!(kept_constraints(&app, "d").await, Some(j!([link("c_p_fkey", "q")])), "renamed with its parent");
+            run("INSERT INTO d VALUES (3, 1)").await.unwrap();
+            // (the parent dropped with CASCADE, in the transaction: the child stays, its key gone)
+            for sql in ["BEGIN", P, C, "DROP TABLE p CASCADE", "INSERT INTO c VALUES (1, 9)", "COMMIT"] {
+                run(sql).await.unwrap_or_else(|e| panic!("CASCADE: {e:#}"));
+            }
+            assert_eq!((kept_constraints(&app, "p").await, kept_constraints(&app, "c").await), (None, Some(j!([]))), "the parent and the key are gone");
+            // (a parent that was there, renamed before the key is made and after; one dropped here is no parent)
+            for sql in ["DROP TABLE c", P, "INSERT INTO p VALUES (1)", "BEGIN", "ALTER TABLE p RENAME TO p1", "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p1 NOT ENFORCED ON VIOLATION FAIL)", "INSERT INTO c VALUES (1, 1)", "COMMIT"] {
+                run(sql).await.unwrap_or_else(|e| panic!("renamed before: {e:#}"));
+            }
+            assert_eq!(kept_constraints(&app, "c").await, Some(j!([link("c_p_fkey", "p1")])), "by the name it was given");
+            for sql in ["DROP TABLE c", "BEGIN", "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p1 NOT ENFORCED ON VIOLATION FAIL)", "ALTER TABLE p1 RENAME TO p2", "INSERT INTO c VALUES (1, 1)", "COMMIT"] {
+                run(sql).await.unwrap_or_else(|e| panic!("renamed after: {e:#}"));
+            }
+            assert_eq!(kept_constraints(&app, "c").await, Some(j!([link("c_p_fkey", "p2")])), "by the name it has now");
+            for sql in ["DROP TABLE c", "BEGIN", "DROP TABLE p2"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            let e = run("CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p2 NOT ENFORCED)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            run("ROLLBACK").await.unwrap();
+            // (DDL that runs at once, a view's, makes the tables first, with the key; ROLLBACK leaves them, as its notice says)
+            for sql in ["BEGIN", P, C, "CREATE VIEW v AS SELECT 1 AS a", "ROLLBACK"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            assert_eq!(kept_constraints(&app, "c").await, Some(j!([link("c_p_fkey", "p")])), "made at once with its key");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A transaction's FOREIGN KEY added over rows it wrote counts those that break it, as over rows that were there: refused
+    /// (23503) with ON VIOLATION FAIL, added otherwise; and the rows written since that break one are counted, or left out, once
+    /// committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_foreign_key_counts_the_rows_that_break_it() {
+        let node = crate::auth::Principal::node();
+        async {
+            let (app, marks) = lake_app().await;
+            let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+            for sql in ["BEGIN", "CREATE TABLE p (id BIGINT PRIMARY KEY)", "CREATE TABLE c (a BIGINT, p BIGINT)", "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1, 1), (2, 9)", "SAVEPOINT s"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            let e = run("ALTER TABLE c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES p NOT ENFORCED ON VIOLATION FAIL").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("1 row already there has a key no row of \"p\" holds"), "{e:#}");
+            for sql in [
+                "ROLLBACK TO s",
+                "ALTER TABLE c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES p NOT ENFORCED",
+                "INSERT INTO c VALUES (3, 8), (4, 1)",
+                "CREATE TABLE d (a BIGINT, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION DROP ROW)",
+                "INSERT INTO d VALUES (1, 1), (2, 7)",
+                "COMMIT",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM c ORDER BY a").await.unwrap(), "1\n2\n3\n4", "counted, and kept");
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM d ORDER BY a").await.unwrap(), "1", "left out");
+            assert_eq!(run_sql(&app, &node, "SELECT rule, failed_rows FROM pondra.checks WHERE object IN ('c', 'd') ORDER BY rule").await.unwrap(), "c_p 1\nd_p_fkey 1");
+            assert_eq!(run_sql(&app, &node, "SELECT object, rule, reason FROM pondra.rejects").await.unwrap(), "d d_p_fkey FOREIGN KEY (p) REFERENCES p(id)", "the row left out, by its tables' names");
             marks.abort();
         }
         .await
@@ -14329,7 +14610,6 @@ mod tests {
             for sql in ["BEGIN", "CREATE TABLE t (a BIGINT, EXPECT (a < 100))", "INSERT INTO t VALUES (5), (500)", "COMMIT"] {
                 in_session(&app, "txn-1", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            // (its counts are under the name it was made under in the transaction, and its rule's id, which `pondra.checks` reads)
             assert_eq!(findings(&app, "t").await.0, j!([{"a": 5}, {"a": 500}]), "both rows kept");
             in_session(&app, "s", "CREATE TABLE u (a BIGINT, b BIGINT, EXPECT (b < 100))").await.unwrap();
             for sql in ["BEGIN", "INSERT INTO u VALUES (1, 500)", "ALTER TABLE u DROP COLUMN b", "COMMIT"] {

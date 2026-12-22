@@ -342,7 +342,8 @@ pub(crate) async fn links_format(lake: &Lake) -> Result<()> {
 /// is kept: its parent found by its lake name (`ddl::resolve`, invariant 49), the parent's PRIMARY KEY taken where no
 /// columns are named, and checked as Postgres checks it (L6's rules 4 and 5); an id given where it has none (as
 /// `Expect::id`). `table` is the child's lake name and `own` its entry (a self-reference's parent). A fact (`on` None)
-/// is left as it is.
+/// is left as it is. In a transaction's own statement (`txn::link_kept`) the parent is the table as the transaction has it
+/// (`txn::own_in`): one it made, altered or renamed is found, and one it dropped is not.
 pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut Constraint) -> Result<()> {
     use crate::codes::coded;
     if c.kind != Kind::ForeignKey || c.on.is_none() {
@@ -354,31 +355,29 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
         return Err(coded("0A000", format!("cross-database references are not implemented: \"{written}\"; name a table of this database in REFERENCES")));
     }
     let short = parent.rsplit('.').next().unwrap_or(&parent).to_string();
-    let found: Option<TableMeta>;
+    let found: Option<Arc<TableMeta>>;
     let p: &TableMeta = match parent == table {
         true => own,
         false => {
-            if crate::facts::is_view(lake, &parent).await? {
-                return Err(coded("42809", format!("referenced relation \"{short}\" is not a table")));
-            }
-            found = lake.cat.get::<TableMeta>(&crate::store::table_key(&parent)).await?.filter(|_| !crate::sys::hidden(&parent));
-            found.as_ref().ok_or_else(|| coded("42P01", format!("relation \"{written}\" does not exist (made in this transaction? COMMIT it first)")))?
+            found = match crate::txn::own_in(lake, &parent) {
+                Some(here) => here,
+                None if crate::facts::is_view(lake, &parent).await? => return Err(coded("42809", format!("referenced relation \"{short}\" is not a table"))),
+                None => lake.cat.get::<TableMeta>(&crate::store::table_key(&parent)).await?.filter(|_| !crate::sys::hidden(&parent)).map(Arc::new),
+            };
+            found.as_deref().ok_or_else(|| coded("42P01", format!("relation \"{written}\" does not exist")))?
         }
     };
     let (p, child) = (p.logical_ref(), own.logical_ref()); // (SQL's names)
-    let pk: Vec<String> = match p.key.is_empty() {
-        false => p.key.clone(),
-        true => p.constraints.iter().find(|k| k.kind == Kind::PrimaryKey).map(|k| k.columns.clone()).unwrap_or_default(),
-    };
     let keys = match keys.is_empty() {
-        true if pk.is_empty() => return Err(coded("42704", format!("there is no primary key for referenced table \"{short}\""))),
-        true => pk.clone(),
+        true => match primary_key(&p) {
+            [] => return Err(coded("42704", format!("there is no primary key for referenced table \"{short}\""))),
+            pk => pk.to_vec(),
+        },
         false => {
             if let Some(k) = keys.iter().find(|k| !p.columns().any(|(n, _)| n == k.as_str())) {
                 return Err(coded("42703", format!("column \"{k}\" referenced in foreign key constraint does not exist")));
             }
-            let same = |set: &[String]| set.len() == keys.len() && keys.iter().all(|k| set.contains(k));
-            if !(same(pk.as_slice()) || p.constraints.iter().any(|k| matches!(k.kind, Kind::Unique | Kind::PrimaryKey) && same(k.columns.as_slice()))) {
+            if !keyed_by(&p, &keys) {
                 return Err(coded("42830", format!("there is no unique constraint matching given keys for referenced table \"{short}\"")));
             }
             keys
@@ -400,6 +399,35 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
         c.id = uuid::Uuid::new_v4().to_string(); // (dropped and added again, it counts from 0)
     }
     Ok(())
+}
+
+/// Table `p`'s PRIMARY KEY, its key's columns or a fact's (`p` by SQL's names); none is empty.
+fn primary_key(p: &TableMeta) -> &[String] {
+    match p.key.is_empty() {
+        false => p.key.as_slice(),
+        true => p.constraints.iter().find(|k| k.kind == Kind::PrimaryKey).map_or(&[][..], |k| k.columns.as_slice()),
+    }
+}
+
+/// Are `keys` what a FOREIGN KEY may name of table `p` (by SQL's names): its PRIMARY KEY's columns or a UNIQUE's, in any order?
+fn keyed_by(p: &TableMeta, keys: &[String]) -> bool {
+    let same = |set: &[String]| set.len() == keys.len() && keys.iter().all(|k| set.contains(k));
+    same(primary_key(p)) || p.constraints.iter().any(|k| matches!(k.kind, Kind::Unique | Kind::PrimaryKey) && same(&k.columns))
+}
+
+/// Is link `c`'s parent in the catalog still, with the key it names? What a transaction's COMMIT asks of one that another
+/// session may have dropped, renamed or changed since `link_to` found it (`txn::write_links`).
+pub(crate) async fn still_there(lake: &Lake, c: &Constraint) -> Result<bool> {
+    let Some((parent, keys)) = &c.references else { return Ok(true) };
+    Ok(lake.cat.get::<TableMeta>(&crate::store::table_key(parent)).await?.is_some_and(|p| keyed_by(&p.logical_ref(), keys)))
+}
+
+/// The refusal of a FOREIGN KEY said ON VIOLATION FAIL, `name` on `table` to `parent`, whose `n` rows already there break it
+/// (`apply`, and a transaction's, `txn::link_kept`).
+pub(crate) fn broken_already(table: &str, name: &str, parent: &str, n: u64) -> anyhow::Error {
+    let (rows, have) = if n == 1 { ("row", "has") } else { ("rows", "have") };
+    let e = crate::codes::Violation(format!("insert or update on table \"{table}\" violates foreign key constraint \"{name}\": {n} {rows} already there {have} a key no row of \"{parent}\" holds (delete or fix them first, or add it without ON VIOLATION FAIL, which counts them)"), "23503");
+    About::constraint(table, name).on(e.into())
 }
 
 /// A FOREIGN KEY kept as a link (`on` set) reads every row of its parent (`rules::links`): its writes' refusals and counts,
@@ -531,11 +559,8 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                     return Ok(serde_json::json!({"table": table, "constraint": name}));
                 }
                 lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?; // (under the lock: nothing else rewrote the entry)
-                let n = found?.unwrap_or_default();
-                let (rows, have) = if n == 1 { ("row", "has") } else { ("rows", "have") };
                 let parent = c.references.as_ref().map(|(p, _)| p.as_str()).unwrap_or_default();
-                let e = crate::codes::Violation(format!("insert or update on table \"{table}\" violates foreign key constraint \"{name}\": {n} {rows} already there {have} a key no row of \"{parent}\" holds (delete or fix them first, or add it without ON VIOLATION FAIL, which counts them)"), "23503");
-                return Err(About::constraint(table, &name).on(e.into()));
+                return Err(broken_already(table, &name, parent, found?.unwrap_or_default()));
             }
             if c.enforced {
                 // Kept first, so every write from here on is checked (or refused, from a node
@@ -603,7 +628,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
 }
 
 /// Is `n` the name of one of a table's constraints or checks.
-fn taken(m: &TableMeta, n: &str) -> bool {
+pub(crate) fn taken(m: &TableMeta, n: &str) -> bool {
     m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n) || m.expect.iter().any(|e| e.name == n)
 }
 

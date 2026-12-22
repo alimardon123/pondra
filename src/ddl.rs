@@ -2847,8 +2847,9 @@ pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str
     Ok((puts, gone, carried.labels, carried.producers))
 }
 
-/// `m`'s links follow renames: each one whose parent is a renamed table (`renames`: from, to) names its `to`.
-fn follow(m: &mut TableMeta, renames: &[(&str, &str)]) {
+/// `m`'s links follow renames: each one whose parent is a renamed table (`renames`: from, to) names its `to`. (A
+/// transaction's reads its tables' links so too, until its COMMIT: `txn::Kept::named`.)
+pub(crate) fn follow(m: &mut TableMeta, renames: &[(&str, &str)]) {
     for c in m.constraints.iter_mut().filter(|c| c.is_link()) {
         if let Some((parent, _)) = c.references.as_mut() {
             if let Some((_, to)) = renames.iter().find(|(from, _)| *from == parent.as_str()) {

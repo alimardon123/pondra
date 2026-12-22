@@ -71,6 +71,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    statement that can't be held in it (`write::held_together`) goes through `apart` before it writes, never refused for what
    it was sent with; so a new kind of write is held, or asks `apart`. `cargo test --lib node::run::tests::a_querys_statements`,
    `a_pipelines_statements`, `what_no_transaction_holds`, `a_statement_sent_alone`.
+509. **A FOREIGN KEY to a table only its transaction has is kept in the transaction, with its parent by the lake's name**
+   (`txn::Renamed::links`, `KeptLink`, `link_kept`). The hidden entries never hold it before COMMIT, so ROLLBACK TO forgets
+   it with the rest of `Kept`; its statements read it through `Kept::named` alone, which gives each parent the name the
+   transaction has for it, so no hidden name is ever said. COMMIT writes the keys first (`write_links`), before the rows whose
+   counts go by their ids, and its renames name the parents (`ddl::follow`), so the entries are those the same statements
+   make outside one. No leader that would drop them unread is sent one (`links_sent`). `cargo test --lib
+   node::tests::a_foreign_key_to_a_table_made_in_the_same_transaction`, `a_transactions_foreign_key`; `clients_check.py`,
+   "a migration's transaction".
 500. **A session its node lost is refused, never replaced by an empty one** (`temp::of`, `statement::WAS_HELD`,
    ADR-084). A client told `x-pondra-session: held` says so with each request (`x-pondra-held`), and a node that doesn't
    keep that session any more answers 08006 before anything runs: run without it, half a transaction was committed and an
