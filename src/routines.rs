@@ -1667,7 +1667,11 @@ async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Opt
     let Some(local) = crate::ddl::local(lake, &crate::text::object(name)) else { return Ok(None) }; // (another lake's: its own path)
     let readers = match function {
         true => crate::ddl::callers(lake, &local).await?,
-        false => crate::ddl::refusing_readers(lake, &local).await?,
+        false => {
+            let mut readers = crate::ddl::refusing_readers(lake, &local).await?;
+            readers.extend(crate::txn::links_to(&local).iter().map(|(child, link)| crate::ddl::link_label(link, child))); // (its transaction's own, which the catalog hasn't)
+            readers
+        }
     };
     let mut out = vec![];
     views_reading(lake, &local, readers, if function { "calls" } else { "reads" }, 0, &mut out).await?;

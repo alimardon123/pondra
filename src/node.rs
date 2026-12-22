@@ -14251,7 +14251,7 @@ mod tests {
                     in_session(&app, "txn-1", "BEGIN").await.unwrap();
                 }
                 let made = |by: &'static str| {
-                    let stmt = crate::write::parse(&format!("CREATE TABLE by_{by} (id BIGINT PRIMARY KEY, p BIGINT REFERENCES parent (id))")).unwrap();
+                    let stmt = crate::write::parse(&format!("CREATE TABLE by_{by} (id BIGINT PRIMARY KEY, p BIGINT REFERENCES parent (id) NOT ENFORCED)")).unwrap();
                     let (app, who) = (&app, if by == "blind" { &blind } else { &node });
                     crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("txn-1".into())), crate::write::on_node(app, stmt, None, who))
                 };

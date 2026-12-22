@@ -119,7 +119,12 @@ impl crate::rules::Host for Node<'_> {
     /// own rows over the table, so a parent it inserted earlier is held.
     async fn held(&self, parent: &str, keys: &[String], values: datafusion::arrow::record_batch::RecordBatch) -> Result<datafusion::arrow::array::BooleanArray> {
         // (a parent that is gone (a child undropped after it went: `ddl::undrop`), or has no such column (dropped or renamed, before 2d), holds nothing: every value is an orphan)
-        let there = self.lake.cat.meta(&crate::store::table_key(parent)).await?.filter(|m| keys.iter().all(|k| m.logical_columns().iter().any(|(n, _)| n == k)));
+        // (as this session's transaction has it: one it made, altered or renamed is held by its own entry, one it dropped by none)
+        let there = match crate::txn::own_in(self.lake, parent) {
+            Some(own) => own,
+            None => self.lake.cat.meta(&crate::store::table_key(parent)).await?,
+        };
+        let there = there.filter(|m| keys.iter().all(|k| m.logical_columns().iter().any(|(n, _)| n == k)));
         let Some(m) = there else { return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; values.num_rows()])) };
         match crate::txn::snapshot() {
             Some(at) => crate::constraints::held_of(self.lake, parent, &values, keys, at, false).await, // (its own rows laid over the table's)
