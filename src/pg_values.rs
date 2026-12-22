@@ -241,6 +241,7 @@ pub(crate) fn sample(t: &Type) -> Option<&'static str> {
         Type::TIMESTAMP | Type::TIMESTAMPTZ => "2000-01-01 00:00:00",
         Type::INTERVAL => "1 day",
         Type::BYTEA => "",
+        Type::INET => "0.0.0.0", // (its bytes are no text: an answer told as one couldn't be sent)
         _ if matches!(t.kind(), Kind::Array(_)) => "{}",
         _ => return None,
     })
@@ -994,6 +995,7 @@ mod tests {
         assert_eq!((null(Type::INT4), null(Type::DATE), null(Type::TEXT)), ("CAST(NULL AS INT)".into(), "CAST(NULL AS DATE)".into(), "NULL".into()));
         assert_eq!(shown(&exact(&Type::NUMERIC, serde_json::json!({"sql": "1.5"}))), "1.5", "a point says its scale");
         assert_eq!((exactly(Type::INTERVAL), null(Type::INTERVAL)), ("INTERVAL '0 months 1 days 0 microseconds'".into(), "CAST(NULL AS INTERVAL)".into()));
+        assert_eq!((exactly(Type::INET), null(Type::INET)), ("CAST('0.0.0.0' AS INET)".into(), "CAST(NULL AS INET)".into()));
         let list = exact(&Type::NUMERIC_ARRAY, param(&Type::NUMERIC_ARRAY, Some(b"{1,NULL,2.5}"), false).unwrap());
         assert_eq!(list, serde_json::json!([{"sql": "CAST(1 AS DECIMAL(1, 0))"}, null, {"sql": "2.5"}]));
     }

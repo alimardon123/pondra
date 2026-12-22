@@ -1374,6 +1374,25 @@ mod tests {
         wire.close();
     }
 
+    /// An address given as an inet is one where it is itself an answer's column, in a query and in a write's RETURNING, a NULL
+    /// too: told a text, its bytes could not be sent as one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_inet_answered_is_told_an_inet() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE hosts (id INT, ip INET)").await;
+        let (int4, inet, address) = (23, 869, Some(b"10.0.0.1".to_vec()));
+        assert_eq!(wire.described("one", "SELECT $1", &[inet]).await, (vec!["inet".to_string()], vec!["inet".to_string()]));
+        assert_eq!(wire.run("one", 0, &[Some(b"10.0.0.1")], 0).await, Ok(vec![vec![address.clone()]]));
+        assert_eq!(wire.run("one", 0, &[Some(b"10.0.0.1")], 1).await, Ok(vec![vec![Some(vec![2, 32, 0, 4, 10, 0, 0, 1])]]), "as `inet_send` has it");
+        assert_eq!(wire.run("one", 0, &[None], 0).await, Ok(vec![vec![None]]));
+        assert_eq!(wire.described("new", "INSERT INTO hosts (id, ip) VALUES ($1, $2) RETURNING id, $2", &[int4, inet]).await.1, ["int4", "inet"]);
+        assert_eq!(wire.run("new", 0, &[Some(b"1"), Some(b"10.0.0.1")], 0).await, Ok(vec![vec![Some(b"1".to_vec()), address]]));
+        assert_eq!(wire.run("new", 0, &[Some(b"2"), None], 0).await, Ok(vec![vec![Some(b"2".to_vec()), None]]));
+        assert_eq!(wire.sql("SELECT ip FROM hosts ORDER BY id").await, ["10.0.0.1", ""]);
+        wire.close();
+    }
+
     /// A WITH that writes and answers other columns than its client was told is refused before it writes, and the parts whose
     /// rows only its next part reads are asked nothing.
     #[cfg(unix)]
