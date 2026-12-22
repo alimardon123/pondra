@@ -350,7 +350,7 @@ struct Kept {
 }
 
 /// The name a table's kept copy says dropped it (`ddl::Dropped::by`), of who did, `by`: the node's own (`auth::user_named`) for none.
-fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or("pondra", |b| b.user.as_str()) }
+fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or(crate::auth::NODE_USER, |b| b.user.as_str()) }
 
 impl Txn {
     /// Takes out of its kept DDL, and every savepoint's, what `forget` takes (`made_at_once`: what ran at once is kept no more).
@@ -597,8 +597,8 @@ impl Drop for Staged {
             return; // (no runtime: the node is gone, and the stale sweep lets it go)
         }
         let (name, job, node) = (std::mem::take(&mut self.name), std::mem::take(&mut self.job), app.lake.node.clone());
-        // (at once: the session may have begun another transaction meanwhile, which this is none of; carried, as `write::Undo`'s
-        // drop is: the session's caller, or the node's own work at the idle end)
+        // (at once: the session may have begun another transaction meanwhile, which this is none of; as `by` and in its session,
+        // as `write::Undo`'s drop is)
         node.tasks.spawn_as(crate::auth::caller(), async move {
             if let Err(e) = Box::pin(at_once(crate::write::drop_made(&app, &name, &job, &by))).await {
                 eprintln!("left {name} as it is, the table a transaction's CREATE TABLE made: its drop after the transaction ended didn't answer: {e:#}");

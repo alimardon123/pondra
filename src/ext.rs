@@ -2197,15 +2197,12 @@ mod tests {
         Ok(())
     }
 
-    /// `said` names no caller, so it words an error as for one not shown code, whoever the task runs as: a routine's
-    /// quoted line is cut even for an admin's task (S27, M8). A door that knows its caller words it with `codes::told`.
-    #[tokio::test]
-    async fn said_fails_closed_whoever_the_task_runs_as() {
-        let e = || anyhow::anyhow!("ZeroDivisionError: division by zero\n  line 2: total = rate / 0");
-        let admin = crate::auth::Principal::of(crate::auth::Role::Admin);
-        assert!(admin.scope.shows_code(), "an admin is shown code");
-        assert_eq!(crate::auth::WHO.scope(admin, async { said(&e()) }).await, "ZeroDivisionError: division by zero\n  line 2");
-        assert_eq!(said(&e()), "ZeroDivisionError: division by zero\n  line 2");
+    /// `said` names no caller, so it words an error as for one not shown code: a routine's quoted line is cut (S27, M8). A
+    /// door that knows its caller words it with `codes::told`.
+    #[test]
+    fn said_fails_closed() {
+        let e = anyhow::anyhow!("ZeroDivisionError: division by zero\n  line 2: total = rate / 0");
+        assert_eq!(said(&e), "ZeroDivisionError: division by zero\n  line 2");
     }
 
     /// A bucket's KMS key (`KMS_KEY_ID`, DuckDB's name, beside `REGION`) encrypts each object written with it: the
@@ -2423,17 +2420,13 @@ mod tests {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let stage = format!("{}/stage", lake.url.trim_end_matches('/'));
         let ali = crate::auth::Principal { name: "ali".into(), role: crate::auth::Role::Write, scope: crate::rights::Scope::everything(), door: "http", from: None, client_name: None, operator: false, epoch: 0, until: None, reads: false, provider: None }.asking();
-        let scope = ali.scope.clone();
+        let scope = ali.scope;
         assert!(!own_stage(&lake, &format!("{stage}/616c69/j1/*.parquet"), &crate::rights::Scope::nothing()), "with no sign-in, none");
-        crate::auth::WHO
-            .scope(ali, async {
-                assert!(own_stage(&lake, &format!("{stage}/616c69/j1/*.parquet"), &scope), "the caller's own staged rows");
-                assert!(!own_stage(&lake, &format!("{stage}/626f62/j1/*.parquet"), &scope), "another user's slug");
-                assert!(!own_stage(&lake, &format!("{stage}/616c69/%2E%2E/%2E%2E/files/x.parquet"), &scope), "an escaped .. reaches past the slug");
-                assert!(!own_stage(&lake, &format!("{stage}/616c69/../../files/x.parquet"), &scope), "a plain .. reaches past the slug");
-                assert!(!own_file(&lake, &format!("{stage}/616c69/j1/*.parquet")), "not the lake's files");
-            })
-            .await;
+        assert!(own_stage(&lake, &format!("{stage}/616c69/j1/*.parquet"), &scope), "the caller's own staged rows");
+        assert!(!own_stage(&lake, &format!("{stage}/626f62/j1/*.parquet"), &scope), "another user's slug");
+        assert!(!own_stage(&lake, &format!("{stage}/616c69/%2E%2E/%2E%2E/files/x.parquet"), &scope), "an escaped .. reaches past the slug");
+        assert!(!own_stage(&lake, &format!("{stage}/616c69/../../files/x.parquet"), &scope), "a plain .. reaches past the slug");
+        assert!(!own_file(&lake, &format!("{stage}/616c69/j1/*.parquet")), "not the lake's files");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

@@ -7,8 +7,8 @@
 //! With no tokens set and no user who signs in, everyone may do everything (a lake behind your own
 //! network, as before).
 //!
-//! Every door (HTTP, Postgres, Kafka, Flight) works out a `Principal` and runs the request inside
-//! `WHO.scope(…)`, so one check (`rights::may`, the query's tables in `query.rs`) sees it.
+//! Every door (HTTP, Postgres, Kafka, Flight) works out a `Principal` and passes it, or its `scope`, to what it asks for, so one
+//! check (`rights::may`, the query's tables in `query.rs`) sees it. Nothing reads who asks from the task it runs in.
 use anyhow::{bail, ensure, Result};
 /// What a principal may reach, as a door passes it along (step 13-10's gate: a door names it here, not in `rights`).
 pub use crate::rights::Scope;
@@ -70,11 +70,12 @@ impl Principal {
         self
     }
 
-    /// Asked at a door that reads only (`auth::reading`): marked `reads`, and its scope told so, since planning reads the scope
-    /// (`Scope::reads_only_door`), not the task's caller.
+    /// Asked at a door that reads only (MCP's query tool, a Flight ticket): marked `reads`, and its scope told so, since planning
+    /// reads the scope (`Scope::reads_only_door`), so nothing it runs moves a sequence, wherever the call is (11-09 audit H1: the
+    /// door's own look at the text finds no `nextval` a view's query or a macro holds).
     pub fn reading(self) -> Principal { Principal { reads: true, ..self }.asking() }
 
-    /// The node's own work's (`as_node`: what no request asked for, a task's tick, a view's refresh, the history's
+    /// The node's own work's (what no request asked for: a task's tick, a view's refresh, the history's
     /// writer): an admin's, over everything, but not whoever runs the nodes (`operator`). Whoever made the task or the
     /// view may be anyone, so another database that signs in on its own opens nothing to it (`users::across`; 11-10
     /// audit H1). With a token's and a superuser's sign-in, the only whole scope.
@@ -150,56 +151,31 @@ impl Principal {
     }
 }
 
-tokio::task_local! {
-    /// The principal of the request being served.
-    pub static WHO: Principal;
-}
-
-/// `f` as the node's own work (`Principal::node`): with no principal set, `rights::may` decides what it asks as an admin
-/// token's, and `rights::scope` is whole. Work with neither is refused and sees nothing, so work a request starts and loses
-/// its caller (spawned without `carried`) gets no rights. Each loop of the node's says so where it starts: a spawned task
-/// keeps no task-local (`tools/scope_check.py` counts them).
-pub fn as_node<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> { crate::spawns::as_node(f) }
-
-/// Is this the node's own work (`as_node`)?
-pub fn node_work() -> bool { crate::spawns::node_work() }
-
 /// Who `name`, come in by `door`, is as `current_user` says it and a write's author or a drop's is stamped (`Principal::user`,
 /// `Scope::user`): the name, or `pondra` for the node's own work and the program's (door "node") and for no one, so a
 /// task's rows and its `current_user` don't read as a person named admin.
-pub fn user_named(name: &str, door: &str) -> String { if door == "node" || name.is_empty() { "pondra".into() } else { name.into() } }
+pub fn user_named(name: &str, door: &str) -> String { if door == "node" || name.is_empty() { NODE_USER.into() } else { name.into() } }
 
-/// The principal of the request being served (None: no door set one: this process's own work).
-pub fn current() -> Option<Principal> { WHO.try_with(|p| p.clone()).ok() }
+/// The user the node's own work is (`user_named`), where no principal is at hand to ask.
+pub const NODE_USER: &str = "pondra";
 
-/// `f` as the request that makes it, for work it starts and doesn't wait for (`pondra.start`): the
-/// same user (its grants) and session. A spawned task keeps no task-local, and with no principal a
-/// started procedure ran with its role's every right, past the user's grants.
+/// `f` as the request that makes it, for work it starts and doesn't wait for (`pondra.start`): in its session, its reads in
+/// its run's record. A spawned task keeps no task-local.
 pub fn carried<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> { caller().wrap(f) }
 
-/// The request being served, as work it starts and doesn't wait for carries it (`spawns::Tasks::spawn_as`): its
-/// principal, whether it is the node's own work, and its session, as [`carried`] keeps them.
+/// The request being served, as work it starts and doesn't wait for carries it (`spawns::Tasks::spawn_as`): its session, and
+/// its run's recorder where a run is made. Who it asks as goes with the work itself, as everywhere (a `Principal` or a `Scope`).
 pub struct Carried {
-    who: Option<Principal>,
-    node: bool,
     session: Option<crate::temp::Named>,
-    reads: Option<std::sync::Arc<std::sync::Mutex<crate::query::Reads>>>, // the run's recorder, where a run is made (`query::reading`)
+    reads: Option<std::sync::Arc<std::sync::Mutex<crate::query::Reads>>>, // (`query::reading`)
 }
 
 /// The caller now, to carry into work it starts ([`Carried`]).
-pub fn caller() -> Carried { Carried { who: current(), node: node_work(), session: crate::temp::here(), reads: crate::query::READS.try_with(std::sync::Arc::clone).ok() } }
+pub fn caller() -> Carried { Carried { session: crate::temp::here(), reads: crate::query::READS.try_with(std::sync::Arc::clone).ok() } }
 
 impl Carried {
-    /// `f` as this caller: its principal (or the node's own work), its session and its run's recorder. (not an `async` fn: one that awaits the future it is given holds it twice, `spawns::leaving`)
-    fn wrap<F: std::future::Future>(self, f: F) -> impl std::future::Future<Output = F::Output> {
-        use futures::future::Either;
-        let f = crate::query::with_reads(self.reads, crate::temp::SESSION.scope(self.session, f));
-        match self.who {
-            Some(p) => Either::Left(WHO.scope(p, f)),
-            None if self.node => Either::Right(Either::Left(as_node(f))),
-            None => Either::Right(Either::Right(f)),
-        }
-    }
+    /// `f` in this caller's session, its reads in its run's record. (not an `async` fn: one that awaits the future it is given holds it twice, `spawns::leaving`)
+    fn wrap<F: std::future::Future>(self, f: F) -> impl std::future::Future<Output = F::Output> { crate::query::with_reads(self.reads, crate::temp::SESSION.scope(self.session, f)) }
 }
 
 impl crate::spawns::Carry for Carried {
@@ -211,8 +187,8 @@ impl crate::spawns::Carry for Carried {
     }
 }
 
-/// A door's connection, as a task it starts (`spawns::Tasks::spawn_as`): no principal of its own, since each request
-/// on it sets the one it signed in as (`WHO`), and work outside one sees nothing.
+/// A door's connection, as a task it starts (`spawns::Tasks::spawn_as`): in no session of its own, since each request on it
+/// says whom it is for and which session it is in.
 #[derive(Clone, Copy)]
 pub struct Door;
 
@@ -225,15 +201,9 @@ impl crate::spawns::Carry for Door {
     }
 }
 
-/// `f` as asked at a door that reads only (MCP's query tool, a Flight ticket): its caller marked `reads`, so nothing it
-/// runs moves a sequence, wherever the call is (11-09 audit H1: the door's own look at the text finds no `nextval` a
-/// view's query or a macro holds). Work it hands on keeps the mark, as it keeps its caller (`carried`).
-pub async fn reading<F: std::future::Future>(f: F) -> F::Output {
-    match current() {
-        Some(p) => WHO.scope(p.reading(), f).await,
-        None => f.await, // (no caller: nothing moves a sequence anyway, `seq::may_move`, but the node's own work, which no door asks)
-    }
-}
+/// `f`: what the unit tests wrapped as the node's own work, when who asks was read from the task (being taken out of them).
+#[cfg(test)]
+pub fn as_node<F: std::future::Future>(f: F) -> F { f }
 
 /// Does node `node` take tokens? (Then nothing it serves is open, attached lakes included.)
 pub fn tokens_on(node: &crate::node_state::NodeState) -> bool { node.tokens.load(std::sync::atomic::Ordering::Relaxed) }
@@ -300,8 +270,8 @@ const RECORDS: [&str; 4] = ["pondra$audit", "pondra$history", "pondra$runs", cra
 /// never moves a sequence or a branch's row ids, and never names an object the lake would one day
 /// delete as its own: a segment outside `log/`, a file outside its table's folder; nor adds to the
 /// lake's own records.
-pub fn flush_from_writer(f: &crate::log::Flush) -> Result<()> {
-    if !writer()? {
+pub fn flush_from_writer(who: Option<&Principal>, f: &crate::log::Flush) -> Result<()> {
+    if !writer(who)? {
         return Ok(());
     }
     // (a reserve past one is a branch's REFRESH skipping the numbers its base took: the leader's own, never a writer's)
@@ -316,8 +286,8 @@ pub fn flush_from_writer(f: &crate::log::Flush) -> Result<()> {
 
 /// The same for a bulk INSERT's files: into a table that is there (`folder`: its folder under `data/`), each in that folder,
 /// and never the lake's own records.
-pub fn files_from_writer(table: &str, folder: Option<&str>, files: &[String]) -> Result<()> {
-    if !writer()? {
+pub fn files_from_writer(who: Option<&Principal>, table: &str, folder: Option<&str>, files: &[String]) -> Result<()> {
+    if !writer(who)? {
         return Ok(());
     }
     ensure!(!RECORDS.contains(&table), "{table} is written by Pondra alone"); // (as a flush's rows are)
@@ -335,8 +305,8 @@ pub fn slug(p: &Principal) -> Option<String> { (!p.operator && !p.name.is_empty(
 /// own staged rows, `stage/<slug>/<job>/<n>.parquet`, where `<slug>` is the caller's own (`slug`: another's is refused, and a
 /// caller with none stages nothing), `<job>` is `[A-Za-z0-9-]{1,64}` and `<n>` is at most six digits. The node's INSERT reads
 /// those files and then deletes them (`writer::insert_staged`).
-pub fn page_creates(key: &str) -> bool {
-    let Some(me) = current().and_then(|p| slug(&p)) else { return false };
+pub fn page_creates(who: Option<&Principal>, key: &str) -> bool {
+    let Some(me) = who.and_then(slug) else { return false };
     let mut parts = key.split('/');
     let (Some("stage"), Some(who), Some(job), Some(file), None) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
     let n = file.strip_suffix(".parquet").unwrap_or_default();
@@ -346,9 +316,9 @@ pub fn page_creates(key: &str) -> bool {
 /// A job name a staged INSERT takes: letters, digits and hyphens, 64 at most (it is a folder's name in `stage/`).
 pub fn staged_job(job: &str) -> bool { !job.is_empty() && job.len() <= 64 && job.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') }
 
-/// Is the request being served a writer's that isn't an admin (refused if it is a user's)?
-fn writer() -> Result<bool> {
-    let Some(p) = current().filter(|p| p.role < Role::Admin) else { return Ok(false) };
+/// Is `who`, whom a request to the nodes' own routes is for, a writer that isn't an admin (refused if it is a user)?
+fn writer(who: Option<&Principal>) -> Result<bool> {
+    let Some(p) = who.filter(|p| p.role < Role::Admin) else { return Ok(false) };
     ensure!(p.scope.whole(), "a user's rows go in through SQL (POST /sql, the Postgres port), where its grants are checked: this route is the nodes' own");
     Ok(true)
 }
@@ -894,19 +864,18 @@ mod tests {
         };
         let mine = ["data/orders/a.parquet".to_string()];
         let other = ["data/hr/a.parquet".to_string()];
-        futures::executor::block_on(WHO.scope(Principal::of(Role::Write), async {
-            assert!(flush_from_writer(&flush("log/a1.seg", None)).is_ok());
-            assert!(flush_from_writer(&flush("data/t/x.seg", None)).is_err(), "a segment outside the log");
-            assert!(flush_from_writer(&flush("", Some("pondra$audit"))).is_err(), "the lake's records");
-            assert!(flush_from_writer(&Flush { reserve: 1, ..Default::default() }).is_ok(), "a bulk INSERT's stamp takes one number");
-            assert!(flush_from_writer(&Flush { reserve: 2, ..Default::default() }).is_err(), "more than one is the leader's own");
-            assert!(files_from_writer("orders", Some("orders"), &mine).is_ok());
-            assert!(files_from_writer("orders", Some("orders"), &other).is_err(), "a file outside the table's folder");
-            assert!(files_from_writer("orders", None, &mine).is_err(), "a table that isn't there");
-            assert!(files_from_writer("pondra$audit", Some("pondra$audit"), &["data/pondra$audit/a.parquet".to_string()]).is_err(), "the lake's records");
-        }));
-        assert!(flush_from_writer(&flush("data/t/x.seg", None)).is_ok(), "the nodes' own, with no sign-in: unchanged");
-        assert!(files_from_writer("orders", Some("orders"), &other).is_ok(), "the nodes' own, unchanged");
+        let writer = &Principal::of(Role::Write);
+        assert!(flush_from_writer(Some(writer), &flush("log/a1.seg", None)).is_ok());
+        assert!(flush_from_writer(Some(writer), &flush("data/t/x.seg", None)).is_err(), "a segment outside the log");
+        assert!(flush_from_writer(Some(writer), &flush("", Some("pondra$audit"))).is_err(), "the lake's records");
+        assert!(flush_from_writer(Some(writer), &Flush { reserve: 1, ..Default::default() }).is_ok(), "a bulk INSERT's stamp takes one number");
+        assert!(flush_from_writer(Some(writer), &Flush { reserve: 2, ..Default::default() }).is_err(), "more than one is the leader's own");
+        assert!(files_from_writer(Some(writer), "orders", Some("orders"), &mine).is_ok());
+        assert!(files_from_writer(Some(writer), "orders", Some("orders"), &other).is_err(), "a file outside the table's folder");
+        assert!(files_from_writer(Some(writer), "orders", None, &mine).is_err(), "a table that isn't there");
+        assert!(files_from_writer(Some(writer), "pondra$audit", Some("pondra$audit"), &["data/pondra$audit/a.parquet".to_string()]).is_err(), "the lake's records");
+        assert!(flush_from_writer(None, &flush("data/t/x.seg", None)).is_ok(), "the nodes' own, with no sign-in: unchanged");
+        assert!(files_from_writer(None, "orders", Some("orders"), &other).is_ok(), "the nodes' own, unchanged");
     }
 
     /// What a joined page stages (`page_creates`): Parquet in its own slug's folder, `stage/<slug>/<job>/<n>.parquet`, for the
@@ -918,18 +887,17 @@ mod tests {
         assert_eq!(slug(&user("ali")).as_deref(), Some("616c69"), "a user's slug is its name in hex");
         assert!(slug(&Principal::token(Role::Admin)).is_none(), "a token has no slug");
         let long = format!("stage/616c69/{}/0.parquet", "j".repeat(65));
-        futures::executor::block_on(WHO.scope(user("ali"), async {
-            for key in ["stage/616c69/j1/0.parquet", "stage/616c69/auto-3f2a/123456.parquet", "stage/616c69/a-b-C9/7.parquet"] {
-                assert!(page_creates(key), "{key}");
-            }
-            for key in ["stage/626f62/j1/0.parquet", "stage/616c69/j_1/0.parquet", "stage/616c69/j.1/0.parquet", "stage/616c69//0.parquet",
-                        "stage/616c69/j1/1234567.parquet", "stage/616c69/j1/.parquet", "stage/616c69/j1/a.csv", "stage/616c69/j1/0.parquet/x",
-                        "stage/616c69/j1", "stage/616c69/j1/0.parquet/", "data/orders/3f2a.parquet", "log/0a1b.seg", "stage/616c69/j1/../0.parquet", long.as_str()] {
-                assert!(!page_creates(key), "{key}");
-            }
-        }));
-        assert!(!futures::executor::block_on(WHO.scope(user(""), async { page_creates("stage/616c69/j1/0.parquet") })), "a caller with no name stages nothing");
-        assert!(!page_creates("stage/616c69/j1/0.parquet"), "no sign-in: nothing is staged");
+        let ali = user("ali");
+        for key in ["stage/616c69/j1/0.parquet", "stage/616c69/auto-3f2a/123456.parquet", "stage/616c69/a-b-C9/7.parquet"] {
+            assert!(page_creates(Some(&ali), key), "{key}");
+        }
+        for key in ["stage/626f62/j1/0.parquet", "stage/616c69/j_1/0.parquet", "stage/616c69/j.1/0.parquet", "stage/616c69//0.parquet",
+                    "stage/616c69/j1/1234567.parquet", "stage/616c69/j1/.parquet", "stage/616c69/j1/a.csv", "stage/616c69/j1/0.parquet/x",
+                    "stage/616c69/j1", "stage/616c69/j1/0.parquet/", "data/orders/3f2a.parquet", "log/0a1b.seg", "stage/616c69/j1/../0.parquet", long.as_str()] {
+            assert!(!page_creates(Some(&ali), key), "{key}");
+        }
+        assert!(!page_creates(Some(&user("")), "stage/616c69/j1/0.parquet"), "a caller with no name stages nothing");
+        assert!(!page_creates(None, "stage/616c69/j1/0.parquet"), "no sign-in: nothing is staged");
     }
 
     #[test]
@@ -1039,14 +1007,5 @@ mod tests {
             assert!(runs_as_code(path), "{path}");
         }
         assert!(!runs_as_code("/files/a/job.sql"));
-    }
-
-    /// `reading` marks its caller (`Principal::reading`, which the scope learns too), and makes no caller of none: nothing a
-    /// door that reads only runs moves a sequence, for whoever asks there (11-09 audit H1).
-    #[tokio::test]
-    async fn reading_marks_its_caller() {
-        let admin = Principal::token(Role::Admin).at("test", None);
-        assert!(WHO.scope(admin.clone(), reading(async { current().is_some_and(|p| p.reads && p.scope.reads_only_door()) })).await, "reading marks its caller and its scope");
-        assert!(reading(async { current().is_none() }).await, "and makes no caller of none");
     }
 }
