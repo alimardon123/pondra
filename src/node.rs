@@ -6424,6 +6424,15 @@ mod tests {
             let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
             let csv = answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat();
             assert_eq!(csv, std::fs::read(format!("{at}/a.csv")).unwrap(), "the CSV answer and a.csv");
+            // (an INTERVAL and an INET are Parquet's text, and read back as their types; the parquet answer's bytes read back too)
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip, iv FROM c ORDER BY k) TO '{at}/a.parquet'"))).await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT k, ip, iv FROM read_parquet('{at}/a.parquet') WHERE k = 1")).await.unwrap(), "1 10.0.0.1 1 mon 2 days 00:00:03");
+            let req = crate::routines::Request { sql: "SELECT ip FROM c WHERE k = 1".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("parquet"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            std::fs::write(format!("{at}/b.parquet"), answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT ip FROM read_parquet('{at}/b.parquet')")).await.unwrap(), "10.0.0.1");
             // (a folder of partitions by k reads back as the rows)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip FROM c WHERE k < 3) TO '{at}/p/' (FORMAT csv, PARTITION_BY (k))")))
                 .await

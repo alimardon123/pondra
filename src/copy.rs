@@ -258,6 +258,7 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
     let out = match t.format.as_str() {
         "parquet" => {
             let write = DataFrameWriteOptions::new().with_single_file_output(!t.folder()).with_partition_by(t.partition.clone());
+            let df = as_parquet(df)?;
             let mut parquet = own(datafusion::common::config::TableParquetOptions::default(), "parquet", options)?;
             if let Some(c) = options.get("compression") {
                 let level = regex::Regex::new(r"^(zstd|gzip|brotli)\(\d+\)$").expect("a regex");
@@ -318,6 +319,24 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
     };
     use datafusion::arrow::array::AsArray;
     Ok(out.iter().map(|b| b.column(0).as_primitive::<datafusion::arrow::datatypes::UInt64Type>().iter().flatten().sum::<u64>()).sum())
+}
+
+/// `df` with each column a Parquet file can't say as its text: an interval (`answer::storable_type`), and a type whose storage isn't text (an
+/// INET's 17 bytes, which no other reader knows). Nearly every query has none, and is as it was.
+fn as_parquet(df: DataFrame) -> Result<DataFrame> {
+    use datafusion::prelude::{cast, Expr};
+    let kept = |f: &datafusion::arrow::datatypes::FieldRef| match crate::column_types::show_of(f).is_some() && !f.data_type().is_nested() {
+        true => DataType::Utf8,
+        false => crate::answer::storable_type(f.data_type()),
+    };
+    if df.schema().fields().iter().all(|f| kept(f) == *f.data_type()) {
+        return Ok(df);
+    }
+    let columns: Vec<Expr> = df.schema().iter().map(|(table, f)| match kept(f) {
+        t if t == *f.data_type() => Expr::from((table, f)),
+        t => cast(Expr::from((table, f)), t).alias(f.name()),
+    }).collect();
+    Ok(df.select(columns)?)
 }
 
 /// A query's rows written to `to` in a format a session makes (an installed extension's: `ext_names::file_format`, made for

@@ -714,7 +714,7 @@ impl Shown {
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
 /// answer (`json`) writes as JSON itself, a struct (FILE's object). A batch with no field metadata, nearly every one, is as
 /// it was.
-fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use std::borrow::Cow;
     if b.schema_ref().fields().iter().all(|f| f.metadata().is_empty()) {
         return Ok(Cow::Borrowed(b));
@@ -1069,7 +1069,7 @@ fn hex(c: &ArrayRef) -> Result<ArrayRef> {
 
 /// A Parquet file of the rows (intervals as text: `storable`).
 fn parquet(batches: &[RecordBatch]) -> Result<Vec<u8>> {
-    let batches = batches.iter().map(storable).collect::<Result<Vec<_>>>()?;
+    let batches = batches.iter().map(|b| storable(as_text(b, true)?.as_ref())).collect::<Result<Vec<_>>>()?; // (an INET's text; a FILE stays a struct)
     let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
     let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(Vec::new(), schema, None)?;
     for b in &batches {
@@ -1685,29 +1685,33 @@ pub fn stored(t: &DataType) -> DataType {
     }
 }
 
+/// `t` as Parquet keeps it (`storable`): an interval as its text, at any depth.
+pub fn storable_type(t: &DataType) -> DataType {
+    use datafusion::arrow::datatypes::{Field, IntervalUnit};
+    let item = |f: &std::sync::Arc<Field>| std::sync::Arc::new(f.as_ref().clone().with_data_type(storable_type(f.data_type())));
+    match t {
+        DataType::Interval(IntervalUnit::MonthDayNano) => DataType::Utf8,
+        DataType::List(f) => DataType::List(item(f)),
+        DataType::LargeList(f) => DataType::LargeList(item(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
+        DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
+        DataType::Map(f, sorted) => DataType::Map(item(f), *sorted),
+        t => t.clone(),
+    }
+}
+
 /// `batch` as Parquet can hold it. Parquet has no type for Arrow's intervals of months, days and
 /// nanoseconds (its own `INTERVAL` keeps milliseconds), so such a column is written as its text
 /// (`1 mons -2 days 3.000000004 secs`), which reads cast back to the table's type exactly. Written
 /// as it was, a table with an `INTERVAL` column never left the log, and its failing round stopped
 /// every other table's too.
 pub fn storable(batch: &RecordBatch) -> Result<RecordBatch> {
-    use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, Schema};
-    fn stored(t: &DataType) -> DataType {
-        let item = |f: &std::sync::Arc<Field>| std::sync::Arc::new(f.as_ref().clone().with_data_type(stored(f.data_type())));
-        match t {
-            DataType::Interval(IntervalUnit::MonthDayNano) => DataType::Utf8,
-            DataType::List(f) => DataType::List(item(f)),
-            DataType::LargeList(f) => DataType::LargeList(item(f)),
-            DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
-            DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
-            t => t.clone(),
-        }
-    }
+    use datafusion::arrow::datatypes::{Field, Schema};
     let schema = batch.schema();
-    if schema.fields().iter().all(|f| stored(f.data_type()) == *f.data_type()) {
+    if schema.fields().iter().all(|f| storable_type(f.data_type()) == *f.data_type()) {
         return Ok(batch.clone());
     }
-    let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone().with_data_type(stored(f.data_type()))).collect();
+    let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone().with_data_type(storable_type(f.data_type()))).collect();
     let columns = batch.columns().iter().zip(&fields).map(|(c, f)| datafusion::arrow::compute::cast(c, f.data_type())).collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(RecordBatch::try_new(std::sync::Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?)
 }
