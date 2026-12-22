@@ -15,6 +15,16 @@ pub const ALREADY: &str = "there is already a transaction in progress";
 /// A COMMIT's or a ROLLBACK's warning when no transaction is open.
 pub const NONE_OPEN: &str = "there is no transaction in progress";
 
+/// A transaction word's warning, with the code Postgres gives it.
+pub fn warning(text: String) -> crate::answer::Notice {
+    let code = match text.as_str() {
+        NONE_OPEN => "25P01",
+        ALREADY => "25001",
+        _ => "01000",
+    };
+    crate::answer::Notice { code, ..crate::answer::Notice::warning(text) }
+}
+
 /// READ COMMITTED or REPEATABLE READ (ADR-067 §1). READ UNCOMMITTED is READ COMMITTED, as in Postgres.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -119,7 +129,6 @@ pub fn ddl_pending(name: &str) -> anyhow::Error {
     crate::codes::coded("0A000", format!("{name} has writes pending in this transaction: DDL on it would change the shape they were written against. COMMIT first, then run the DDL"))
 }
 
-/// The notice DDL in a transaction sends once it has run (ADR-067 §8): it ran as a commit of its own.
 /// The notice for a transaction's write to `table`, a table it renamed (`txn::renamed_first`): what it ran at once first (`ran`,
 /// "the RENAME of a to b, …").
 pub fn ran_before_write(table: &str, ran: &str) -> String {
@@ -132,6 +141,7 @@ pub fn ran_before_alter(table: &str, ran: &str) -> String {
     format!("{ran} ran at once before this ALTER of {table}, which this transaction made and wrote: ROLLBACK won't undo it")
 }
 
+/// The notice DDL in a transaction sends once it has run (ADR-067 §8): it ran as a commit of its own.
 pub fn ran_at_once(word: &str) -> String {
     format!("{word} ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it")
 }

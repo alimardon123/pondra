@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(texts("select  i from t where i = $1"), ["select  i from t where i = $1"], "as sent");
         assert_eq!(texts("INSERT INTO t (a, b) VALUES ($1, DEFAULT) RETURNING a"), ["INSERT INTO t (a, b) VALUES ($1, NULL)"]);
         assert_eq!(texts("INSERT INTO t AS x (a) VALUES ($1) ON CONFLICT (a) DO UPDATE SET b = x.b + $2, c = 1 WHERE x.c < $3 RETURNING a + $4"),
-            ["INSERT INTO t (a) VALUES ($1)", "SELECT x.b = (coalesce(x.b, $2, NULL)) FROM t AS x, t AS excluded WHERE x.c < $3", "SELECT coalesce(a, $4, NULL) FROM t AS x"]);
+            ["INSERT INTO t (a) VALUES ($1)", "SELECT t.b = (coalesce(t.b, $2, NULL)) FROM t, t AS excluded WHERE t.c < $3", "SELECT coalesce(a, $4, NULL) FROM t"]);
         assert_eq!(texts("UPDATE s.t SET a = $1, (b, c) = ($2, 3), d = DEFAULT FROM u WHERE t.id = u.id"), ["SELECT t.a = ($1), t.b = ($2) FROM s.t, u"]);
         assert_eq!(texts("DELETE FROM t AS x USING u WHERE x.id = u.id AND u.n = $1"), ["SELECT 1 FROM t AS x, u WHERE x.id = u.id AND u.n = $1"]);
         assert_eq!(texts("WITH a AS (SELECT 1 AS id) UPDATE t SET b = $1 FROM a WHERE t.id = a.id"), ["WITH a AS (SELECT 1 AS id) SELECT t.b = ($1) FROM t, a"]);

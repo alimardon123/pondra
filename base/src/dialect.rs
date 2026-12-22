@@ -162,7 +162,7 @@ impl<'p, 'd> Rest<'p, 'd> {
     /// The tokens `from..to` as the text has them, with what stands between them.
     pub fn text(&self, from: usize, to: usize) -> String {
         match (self.solid.get(from), to.checked_sub(1).and_then(|last| self.solid.get(last))) {
-            (Some(&a), Some(&b)) if from < to => (a..=b).map(|at| self.p.token_at(at).token.to_string()).collect(),
+            (Some(&a), Some(&b)) if from < to => (a..=b).map(|at| written(&self.p.token_at(at).token)).collect(),
             _ => String::new(),
         }
     }
@@ -175,6 +175,18 @@ impl<'p, 'd> Rest<'p, 'd> {
             Piece::Same(a, b) => Part::Same(place(a)..place(b)),
         });
         Splice { from: place(from), to: place(to), with: with.collect(), end: self.end }
+    }
+}
+
+/// A token as the text has it: sqlparser prints a string's and a quoted name's own quotes once, where the text doubles them.
+fn written(t: &Token) -> String {
+    match t {
+        Token::SingleQuotedString(s) => format!("'{}'", s.replace('\'', "''")),
+        Token::NationalStringLiteral(s) => format!("N'{}'", s.replace('\'', "''")),
+        Token::EscapedStringLiteral(s) => crate::text::literal(s),
+        Token::Word(w) if w.quote_style == Some('"') => crate::text::quoted(&w.value),
+        Token::Word(w) if w.quote_style == Some('`') => format!("`{}`", w.value.replace('`', "``")),
+        t => t.to_string(),
     }
 }
 
@@ -201,12 +213,12 @@ enum Part {
 /// The statement at `p`'s place read with `d` from its tokens with `edits` made, so its other hooks read in it too; None
 /// when there are none, and `p` is left where it was. The tokens kept keep their places in the text, and those put in
 /// take the place of what they replace, so an error or a span still points into the text. `p` is then past the
-/// statement. (Edits inside one made already are left out.)
+/// statement. (Words put in where another edit starts stand before it; edits inside one made already are left out.)
 pub fn spliced(d: &dyn Dialect, p: &mut Parser, mut edits: Vec<Splice>) -> Option<Result<Statement, ParserError>> {
     if edits.is_empty() {
         return None;
     }
-    edits.sort_by_key(|e| e.from);
+    edits.sort_by_key(|e| (e.from, e.to > e.from));
     let (mut toks, mut at) = (Vec::new(), p.index());
     for e in &edits {
         if e.from < at {

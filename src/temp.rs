@@ -511,8 +511,9 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             // (in an open transaction it runs at once too, as DDL does: `txn::temp_at_once` refuses REPEATABLE READ and says so)
             let note = crate::txn::temp_at_once()?;
             let out = create(app, &session.context(NO_SESSION)?, c, files, &by.scope).await?;
-            if let (Some(n), false) = (note, out["unchanged"] == true) {
-                crate::routines::heard(crate::answer::Notice::notice(n)); // (IF NOT EXISTS left it as it was: nothing ran)
+            // (nothing to say where IF NOT EXISTS left it as it was, or where a ROLLBACK drops it as a COMMIT does)
+            if let (Some(n), false) = (note, out["unchanged"] == true || c.on_commit == Some(ast::OnCommit::Drop)) {
+                crate::routines::heard(crate::answer::Notice::notice(n));
             }
             return Ok(Some(out));
         }

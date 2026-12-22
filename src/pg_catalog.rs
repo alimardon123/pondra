@@ -2248,6 +2248,7 @@ pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
             *t = name;
         }
     }
+    crate::grouping::printable(&mut stmts); // (read in Postgres's dialect, and the print is read in Pondra's own)
     stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join("; ")
 }
 

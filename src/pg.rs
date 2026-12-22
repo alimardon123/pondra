@@ -1824,8 +1824,8 @@ fn encode<E: Encoder>(row: &mut E, c: &ArrayRef, at: std::ops::Range<usize>, t: 
         DataType::Int32 => each!(c.as_primitive::<Int32Type>(), |a, i| a.value(i)),
         DataType::Int64 => each!(c.as_primitive::<Int64Type>(), |a, i| a.value(i)),
         DataType::UInt32 => each!(c.as_primitive::<datafusion::arrow::datatypes::UInt32Type>(), |a, i| a.value(i)),
-        DataType::Float32 => each!(c.as_primitive::<Float32Type>(), |a, i| a.value(i)),
-        DataType::Float64 => each!(c.as_primitive::<Float64Type>(), |a, i| a.value(i)),
+        DataType::Float32 => each!(c.as_primitive::<Float32Type>(), |a, i| PgFloat(a.value(i))),
+        DataType::Float64 => each!(c.as_primitive::<Float64Type>(), |a, i| PgFloat(a.value(i))),
         DataType::Date32 => each!(c.as_primitive::<Date32Type>(), |a, i| a.value_as_date(i)),
         DataType::Time64(_) => each!(c.as_primitive::<Time64MicrosecondType>(), |a, i| PgTime(a.value(i))),
         DataType::Interval(_) => each!(c.as_primitive::<IntervalMonthDayNanoType>(), |a, i| PgInterval::of(a.value(i))),
@@ -1961,6 +1961,38 @@ impl Encoder for Items<'_> {
         self.at += 1;
         self.braces(b"}");
         Ok(())
+    }
+}
+
+/// A REAL or a DOUBLE as Postgres's float4 or float8: its bytes, or its shortest digits in Postgres's notation (`1`, `1e+15`,
+/// `Infinity`), where the codec writes `1.0`, `1e15` and `inf`, which JavaScript's drivers read as NaN.
+#[derive(Debug)]
+struct PgFloat<T>(T);
+
+impl<T: postgres_types::ToSql> postgres_types::ToSql for PgFloat<T> {
+    fn to_sql(&self, t: &Type, out: &mut bytes::BytesMut) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> { self.0.to_sql(t, out) }
+    fn accepts(t: &Type) -> bool { T::accepts(t) }
+    postgres_types::to_sql_checked!();
+}
+
+impl<T: pgwire::types::ToSqlText + Copy + Into<f64> + std::fmt::LowerExp> pgwire::types::ToSqlText for PgFloat<T> {
+    fn to_sql_text(&self, t: &Type, out: &mut bytes::BytesMut, o: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let v: f64 = self.0.into();
+        let whole = if size_of::<T>() == 4 { 6 } else { 15 }; // (how many digits before its point are written plainly)
+        match v {
+            0.0 => out.extend_from_slice(if v.is_sign_negative() { b"-0" } else { b"0" }),
+            f64::INFINITY => out.extend_from_slice(b"Infinity"),
+            f64::NEG_INFINITY => out.extend_from_slice(b"-Infinity"),
+            // (nearly every value: the codec's own digits, plain here too, but for the `.0` of a whole one)
+            _ if (1e-4..10f64.powi(whole)).contains(&v.abs()) || v.is_nan() => {
+                self.0.to_sql_text(t, out, o)?;
+                if out.ends_with(b".0") {
+                    out.truncate(out.len() - 2);
+                }
+            }
+            _ => out.extend_from_slice(crate::pg_json_make::float_text(&format!("{:e}", self.0), whole).as_bytes()),
+        }
+        Ok(postgres_types::IsNull::No)
     }
 }
 
