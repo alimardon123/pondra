@@ -1513,6 +1513,47 @@ mod tests {
         .await
     }
 
+    /// A statement its client sends again with its job, when the first sending didn't end as done: a plain CREATE MATERIALIZED
+    /// VIEW that a row refused left nothing, no mark either, so it is refused again and, the row mended, made; and a TRUNCATE …
+    /// RESTART IDENTITY that did its work leaves the ids given since.
+    #[tokio::test]
+    async fn a_statement_sent_again_is_answered_by_what_stands() {
+        crate::auth::as_node(async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let sent = async |sql: &str, job: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await;
+            let count = async |t: &str| crate::write::on_node(&app, crate::write::parse(&format!("DELETE FROM {t} WHERE id = 1")).unwrap(), None, &node).await.unwrap()["rows"].clone();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, v TEXT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, '7'), (2, 'x')").await.unwrap();
+            for made in ["CREATE MATERIALIZED VIEW m AS SELECT id, CAST(v AS INT) AS v FROM t", "CREATE MATERIALIZED VIEW IF NOT EXISTS m AS SELECT id, CAST(v AS INT) AS v FROM t"] {
+                run_sql(&app, &node, "UPDATE t SET v = 'x' WHERE id = 2").await.unwrap();
+                let job = &made[..32];
+                for _ in 0..2 {
+                    let e = sent(made, job).await.expect_err("a row refuses it");
+                    assert!(format!("{e:#}").contains("m isn't made"), "{e:#}");
+                    assert!(run_sql(&app, &node, "SELECT id FROM m").await.is_err());
+                }
+                run_sql(&app, &node, "UPDATE t SET v = '8' WHERE id = 2").await.unwrap();
+                sent(made, job).await.unwrap();
+                run_sql(&app, &node, "SELECT id FROM m").await.unwrap();
+                assert_eq!(sent(made, job).await.unwrap()["duplicate"], true);
+                run_sql(&app, &node, "DROP MATERIALIZED VIEW m").await.unwrap();
+            }
+            for (tables, job) in [("n", "j-one"), ("n, t", "j-two")] {
+                run_sql(&app, &node, "DROP TABLE IF EXISTS n").await.unwrap();
+                run_sql(&app, &node, "CREATE TABLE n (id BIGINT GENERATED ALWAYS AS IDENTITY, v INT)").await.unwrap();
+                run_sql(&app, &node, "INSERT INTO n (v) VALUES (1), (2)").await.unwrap();
+                let truncate = format!("TRUNCATE {tables} RESTART IDENTITY");
+                sent(&truncate, job).await.unwrap();
+                run_sql(&app, &node, "INSERT INTO n (v) VALUES (3)").await.unwrap(); // (id 1 again)
+                assert_eq!(sent(&truncate, job).await.unwrap()["duplicate"], true, "{truncate}");
+                run_sql(&app, &node, "INSERT INTO n (v) VALUES (4)").await.unwrap(); // (id 2)
+                assert_eq!(count("n").await, 1, "{truncate}: one row has id 1");
+            }
+        })
+        .await
+    }
+
     /// J6: a job's input is read from the commits that wrote it, each row once over two runs: what the first two commits
     /// added; then an UPDATE's new version and the old one it replaced, and a DELETE's row. None of the other rows the
     /// table's tiered file holds is read beside them, and the rows a streaming task takes have no system columns.

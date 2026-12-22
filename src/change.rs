@@ -964,7 +964,9 @@ async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)
     }
     let sql = format!("SELECT {} {rest}", items.join(", "));
     let ctx = session(lake, &sql, upto, scope).await?;
-    let batches = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?.collect().await?;
+    let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
+    draws_apart(planned.logical_plan())?;
+    let batches = planned.collect().await?;
     let Some(first) = batches.first() else { return Ok((vec![], vec![])) };
     let all = concat_batches(&first.schema(), &batches)?;
     let old = if insert.is_none() { vec![part(&all, meta, "__o_", true)?] } else { vec![] };
@@ -1185,6 +1187,29 @@ fn drawn(plan: &datafusion::logical_expr::LogicalPlan) -> Result<bool> {
     Ok(found)
 }
 
+/// The query of a `SET (a, b) = (SELECT x, y …)` is read once a column (`said::ONE_OF`), so a value drawn under its items
+/// (`random()` in a subquery, a view, a function's body) would be another one in each: refused. One that an item draws itself
+/// is that column's alone.
+fn draws_apart(plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::logical_expr::{Expr, LogicalPlan};
+    let mut found = false;
+    let one_of = |p: &LogicalPlan| matches!(&p.schema().fields()[..], [f] if f.name() == crate::rules::said::ONE_OF);
+    plan.apply_with_subqueries(|p| {
+        p.apply_expressions(|e| e.apply(|e| {
+            if let Expr::ScalarSubquery(q) = e {
+                found |= one_of(&q.subquery) && match q.subquery.as_ref() {
+                    LogicalPlan::Projection(p) => drawn(&p.input).unwrap_or(true),
+                    p => drawn(p).unwrap_or(true),
+                };
+            }
+            Ok(TreeNodeRecursion::Continue)
+        }))
+    })?;
+    ensure!(!found, crate::codes::coded("0A000", "SET (a, b) = (SELECT …): the query is read once a column, and draws a value (random()) under them that would be another in each: write UPDATE t SET a = s.a, b = s.b FROM (SELECT …) AS s"));
+    Ok(())
+}
+
 /// A MERGE's ON and WHENs, refused when one may answer differently each time it is worked out (`random() < 0.5`): each
 /// column's CASE and each clause's query work a condition out again, so a row could take two clauses, or one clause with
 /// another's values, or none (11-29 and 11-30 audit M1). A function is known by its name, as the session registers it.
@@ -1361,6 +1386,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     if drawn_again {
         return Err(unsteady(what, "a WHEN"));
     }
+    draws_apart(planned.logical_plan())?;
     let mut answer = planned.execute_stream().await?;
     let (mut old, mut new_rows) = (vec![vec![]; writes.len()], vec![vec![]; writes.len()]);
     let mut seen = std::collections::HashSet::new();

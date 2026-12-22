@@ -694,10 +694,13 @@ where
             return Ok(None); // (sent again, and run one by one the first time: each finds its own mark, where run as one the first would miss what it dropped)
         }
     }
-    match WHOLE.scope((), as_one(app, job, body)).await {
-        Err(e) if e.chain().any(|c| c.is::<NotKept>()) => Ok(None),
-        out => out.map(Some),
+    // (what its steps say is said once they stand: one by one, they say it again)
+    let (out, said) = crate::routines::with_notices(WHOLE.scope((), as_one(app, job, body))).await;
+    if out.as_ref().is_err_and(|e| e.chain().any(|c| c.is::<NotKept>())) {
+        return Ok(None);
     }
+    said.into_iter().for_each(crate::routines::heard);
+    out.map(Some)
 }
 
 /// Ended transactions are kept this long, so their sessions get the refusal (25P03) and not a new transaction.

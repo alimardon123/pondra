@@ -64,6 +64,29 @@ SELECT id, v, w, x FROM a ORDER BY id
 5 7 51 9
 6 NULL NULL 0
 
+# A value drawn under its items would be another in each column: refused, wherever it is drawn. One that an item draws is
+# that column's alone.
+statement error write UPDATE t SET a = s.a
+UPDATE a SET (v, w) = (SELECT r, r * 2 FROM (SELECT CAST(random() * 1000 AS INT) AS r) d)
+
+statement error write UPDATE t SET a = s.a
+UPDATE a SET (v, w) = (SELECT v, w FROM seen ORDER BY random() LIMIT 1)
+
+statement ok
+CREATE VIEW drawn AS SELECT CAST(random() * 1000 AS INT) AS r
+
+statement error write UPDATE t SET a = s.a
+UPDATE a SET (v, w) = (SELECT r, r * 2 FROM drawn)
+
+statement error write UPDATE t SET a = s.a
+MERGE INTO a USING seen s ON a.id = s.id AND s.at = 1 WHEN MATCHED THEN UPDATE SET (v, w) = (SELECT r, r * 2 FROM drawn)
+
+statement ok
+DROP VIEW drawn
+
+statement count 1
+UPDATE a SET (v, w) = (SELECT CAST(random() AS INT) * 0 + 7, 51) WHERE id = 3
+
 statement count 4
 UPDATE a SET (v, w) = (SELECT max(at), min(v) FROM seen)
 
@@ -134,6 +157,9 @@ DELETE FROM a JOIN k ON a.id = k.id
 
 statement error write DELETE FROM a WHERE
 TRUNCATE TABLE a PARTITION (id = 3)
+
+statement error write TRUNCATE a
+TRUNCATE TABLE a ON CLUSTER c
 
 statement error UPDATE OR
 UPDATE OR REPLACE a SET v = 0
