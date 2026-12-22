@@ -242,7 +242,7 @@ SELECT recent, m FROM stamped_changed
 ----
 true 20
 
-# each key's newest row where one commit wrote two of a key: the one written later, from a change and from a fill alike
+# each key's newest row where one commit wrote two of a key: the one inserted later, from a change and from a fill alike
 statement ok
 CREATE TABLE twice (k INT, v TEXT)
 
@@ -280,3 +280,90 @@ SELECT k, v FROM twice_last
 1 d
 2 h
 3 i
+
+# a table's own column whose name begins as the hidden one does is only a column: the newest is the one it says
+statement ok
+CREATE TABLE own_changed (k INT, v TEXT, __changed_at INT)
+
+statement ok
+INSERT INTO own_changed VALUES (1, 'new', 20)
+
+statement ok
+CREATE MATERIALIZED VIEW own_changed_last AS SELECT k, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY __changed_at DESC) AS r FROM own_changed) WHERE r = 1
+
+statement ok
+INSERT INTO own_changed VALUES (1, 'old', 10)
+
+statement ok
+REFRESH MATERIALIZED VIEW own_changed_last
+
+query IT
+SELECT k, v FROM own_changed_last
+----
+1 new
+
+# a table read at a moment still to come, and at one of the clock in another database's words: what is written until then shows
+statement ok
+CREATE TABLE ahead (id INT)
+
+statement ok
+INSERT INTO ahead VALUES (1)
+
+statement ok
+CREATE MATERIALIZED VIEW ahead_far AS SELECT id FROM ahead AT (TIMESTAMP => '2999-01-01')
+
+statement ok
+CREATE MATERIALIZED VIEW ahead_clock AS SELECT id FROM ahead AT (TIMESTAMP => DATEADD(hour, 1, GETDATE()))
+
+statement ok
+INSERT INTO ahead VALUES (2)
+
+statement ok
+REFRESH MATERIALIZED VIEW ahead_far
+
+statement ok
+REFRESH MATERIALIZED VIEW ahead_clock
+
+query TI rowsort
+SELECT 'far', id FROM ahead_far UNION ALL SELECT 'clock', id FROM ahead_clock
+----
+clock 1
+clock 2
+far 1
+far 2
+
+# by when a row last changed under the keys, beside an unnested column too: whole. Over them, a key's rows are read again: by key
+statement ok
+CREATE TABLE tagged (k INT, v INT, tags INT[])
+
+statement ok
+INSERT INTO tagged VALUES (1, 10, [1, 2]), (2, 20, [3])
+
+statement ok
+CREATE MATERIALIZED VIEW tagged_under AS SELECT k, median(v) AS m FROM (SELECT k, v, _updated_at AS at, unnest(tags) AS tag FROM tagged) AS s WHERE tag > 0 AND at > TIMESTAMP '2000-01-01' GROUP BY k
+
+statement ok
+CREATE MATERIALIZED VIEW tagged_over AS SELECT k, v FROM (SELECT k, v, _updated_at AS at, row_number() OVER (PARTITION BY k ORDER BY v DESC) AS r FROM tagged) AS s WHERE r = 1 AND at > TIMESTAMP '2000-01-01'
+
+query TT rowsort
+SELECT name, refresh FROM pondra.flows WHERE name LIKE 'tagged%'
+----
+tagged_over by key
+tagged_under full
+
+statement ok
+UPDATE tagged SET v = 30 WHERE k = 1
+
+statement ok
+REFRESH MATERIALIZED VIEW tagged_under
+
+statement ok
+REFRESH MATERIALIZED VIEW tagged_over
+
+query TIR rowsort
+SELECT 'under', k, m FROM tagged_under UNION ALL SELECT 'over', k, v FROM tagged_over
+----
+over 1 30
+over 2 20
+under 1 30
+under 2 20

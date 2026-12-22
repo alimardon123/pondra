@@ -257,13 +257,13 @@ fn ranked(top: &LogicalPlan) -> Option<Top> {
     };
     let by = wf.params.partition_by.iter().map(column).collect::<Option<Vec<_>>>()?;
     // (newest first by the commit that changed each row: one of each key, the column not kept)
-    let hidden = |s: &datafusion::logical_expr::SortExpr, name: &str| match &s.expr {
-        Expr::Column(c) if c.name.starts_with(name) && !s.asc && column(&s.expr).is_none() => win.input.schema().index_of_column(c).ok(),
+    let hidden = |s: &datafusion::logical_expr::SortExpr, own: fn(&str) -> bool| match &s.expr {
+        Expr::Column(c) if own(&c.name) && !s.asc && column(&s.expr).is_none() => win.input.schema().index_of_column(c).ok(),
         _ => None,
     };
     if let (true, [s, id @ ..]) = (n == 1 && rank == Rank::Row && !by.is_empty(), &wf.params.order_by[..]) {
-        if let (Some(at), [] | [_]) = (hidden(s, crate::rerun::CHANGED), id) {
-            let id = id.first().map(|s| hidden(s, crate::rerun::PLACED));
+        if let (Some(at), [] | [_]) = (hidden(s, |c| c == crate::rerun::CHANGED), id) {
+            let id = id.first().map(|s| hidden(s, |c| c.starts_with(crate::rerun::PLACED)));
             if id != Some(None) {
                 return Some(Top { by, order: vec![], n, rank, ranked: shown(top, w, width), commit: Some((at, id.flatten())) });
             }

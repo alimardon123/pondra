@@ -250,9 +250,9 @@ fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
         // (when it runs: at its ticks or after its tasks, as its CREATE says (M17), else after a commit to what it reads,
         // at most once a lag: the guide's "When it moves")
         let runs = |reads: &[String], timed: bool| match (r.moves.words(None), r.moves.cron.is_some()) {
+            (None, _) | (Some(_), true) if reads.is_empty() && !timed => "once, as it is made: what it reads is as it was at a moment gone by".into(),
             (Some(w), true) => format!("at each tick of {w}, if {} changed since its last run{}", reads.join(", "), if timed { " (or as time passes: now(), another lake's table)" } else { "" }),
             (Some(w), false) => format!("once each task it follows has ended well in a run of their graph ({w}), never on a commit alone"),
-            (None, _) if reads.is_empty() && !timed => "once, as it is made: what it reads is as it was at a fixed moment".into(),
             (None, _) => format!("after a commit to {}{}", reads.join(", "), if timed { ", and as time passes (now(), another lake's table)" } else { "" }),
         };
         match &r.full {
@@ -343,6 +343,9 @@ mod tests {
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;
         assert!(get(&median, "kept")[0].starts_with("by key: ") && get(&median, "key")[0].starts_with("region"), "{median:?}");
         assert!(get(&median, "node").contains(&"aggregate: by key, median() needs every row of a group; per changed row, its key's rows read again".to_string()), "{median:?}");
+        for i in 0..3 {
+            crate::write::create_table(&lake, &format!("later{i}"), r#"{"columns": [["id", "Int64"]]}"#).await?; // (version 3 has gone by)
+        }
         // (a table's changes, or its past, by itself or beside a table's rows: no write's rows say what that gives next. A
         // moment that stands still beside them does nothing to that)
         for (query, read) in [
@@ -353,12 +356,14 @@ mod tests {
             ("SELECT p.id, c.amount FROM paid p JOIN orders AT (OFFSET => 0) AS c ON c.id = p.id", "orders AT (OFFSET => 0)"),
             // (a query read at a moment, whose alias is no table: the tables are its own)
             ("SELECT id FROM (SELECT id FROM orders) AT (VERSION => 3) AS paid", "(SELECT id FROM orders) AT (VERSION => 3)"),
-            // (a moment a query works out moves with what that reads)
-            ("SELECT o.id FROM orders AT (VERSION => (SELECT max(p.id) FROM paid p)) AS o", "orders AT (VERSION => (SELECT max(p.id) FROM paid p))"),
+            // (a moment still to come, and one of the clock in another database's words, move)
+            ("SELECT id, amount FROM orders AT (VERSION => 1000000)", "orders AT (VERSION => 1000000)"),
+            ("SELECT p.id, c.amount FROM paid p JOIN orders AT (TIMESTAMP => '2999-01-01') AS c ON c.id = p.id", "orders AT (TIMESTAMP => '2999-01-01')"),
+            ("SELECT p.id, c.amount FROM paid p JOIN orders AT (TIMESTAMP => GETDATE()) AS c ON c.id = p.id", "orders AT (TIMESTAMP => GETDATE())"),
         ] {
             let feed = said(&format!("CREATE MATERIALIZED VIEW feed AS {query}"), false).await?;
             let runs = &get(&feed, "runs")[0]; // (a commit to any table it reads; none where all it reads stands still, 12-22 audit L10)
-            let once = query.contains("VERSION => 3");
+            let once = query.contains("VERSION => 3)");
             assert_eq!(runs.starts_with("once, as it is made"), once, "{query}: {feed:?}");
             assert!(once || runs.starts_with("after a commit to ") && runs.contains("orders") && runs.contains("paid") == query.contains("paid p"), "{query}: {feed:?}");
             assert_eq!(get(&feed, "kept"), [format!("run whole: it reads {read}, not a table's rows as they come: the whole query is run again")], "{query}: {feed:?}");

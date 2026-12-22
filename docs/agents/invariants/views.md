@@ -188,10 +188,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    query is: by key, and while rows are only added its newest rows kept from the change (`top.rs`); over tables joined
    on the key, by key too (`rerun::under` sees past the ranking's projection: each table's writes work out their keys),
    over any other join, whole.
-   Newest by `sequence_by`, else by the commit that changed the row, and of one commit's rows the one written later:
+   Newest by `sequence_by`, else by the commit that changed the row, and of one commit's rows the one inserted later:
    `rerun::with_changed` adds `__changed`, the greatest `_version` of the tables in its FROM, and `__row_1`, … (each
    one's `_row_id`), which `top.rs` reads as commit order (a row the change added is newer than any kept) and the view
-   never keeps. So a view filled again answers as the one kept from each change. `delete_when` (a column, not kept, or a condition) ends a key whose newest row it holds
+   never keeps. So a view filled again answers as the one kept
+   from each change (rows that one source row gave, `unnest`, tie: say which is newest with `sequence_by`). `delete_when` (a column, not kept, or a condition) ends a key whose newest row it holds
    for. SHOW CREATE gives back the key and options. `cargo test --lib a_keyed_view_keeps a_rows_commit_is`
 493. **A view with a key and scd = 2 (no sequence_by) or scd = 0 keeps versions of that newest row** (`versions.rs`,
    M10b). Its `sql` is type 1's answer; `Rerun::versions` makes its runs fold the answer into stored versions instead of

@@ -110,7 +110,7 @@ pub struct Newest {
 /// row (the greatest `_version` of the rows it was made of), carried under the window and never kept.
 pub const CHANGED: &str = "__changed";
 /// Beside `CHANGED`, the `_row_id` of the row each table gave, with the table's place in the FROM (from 1): of two rows of
-/// one key that one commit wrote, the one written later is the newest.
+/// one key that one commit wrote, the one inserted later is the newest.
 pub const PLACED: &str = "__row_";
 
 /// The rank a view of each key's newest row keeps the first of.
@@ -616,22 +616,29 @@ fn to_base(p: &LogicalPlan, e: &Expr) -> Option<Expr> {
     }
 }
 
-/// Whether a filter, a join, or a key that `plan` groups or cuts its windows by reads a system column that a change can't
-/// give as it was: a row taken away comes with the version and time of the commit that took it, never its own
-/// (`jobs::change`), and a GROUP BY over joins reads its change without any (`moved_rows`). So the change can't say which
-/// keys such a view must work out again. (`_row_id` and `_created_at` are a row's own from its first version on.)
+/// Whether what gives the keys a change touches (the lowest key node's keys, and the filters and joins under it:
+/// `Keyed::low`) reads a system column that a change can't give as it was: a row taken away comes with the version and time
+/// of the commit that took it, never its own (`jobs::change`), and a GROUP BY over joins reads its change without any
+/// (`moved_rows`). So the change can't say which keys such a view must work out again. (`_row_id` and `_created_at` are a row's own from its first version on.)
 pub(crate) fn picks_by_system_columns(plan: &LogicalPlan) -> bool {
     let unknown: &[&str] = if over_joins(plan) { &crate::text::NAMES } else { &[VERSION, crate::text::UPDATED] };
-    let reads = |input: &LogicalPlan, e: &Expr| to_base(input, e).is_some_and(|e| e.column_refs().iter().any(|c| unknown.contains(&c.name.as_str())));
-    plan.exists(|p| {
-        Ok(match p {
-            LogicalPlan::Filter(f) => reads(&f.input, &f.predicate),
-            LogicalPlan::Aggregate(a) => a.group_expr.iter().any(|e| reads(&a.input, e)),
-            LogicalPlan::Window(w) => w.window_expr.iter().any(|e| matches!(e.clone().unalias_nested().data, Expr::WindowFunction(f) if f.params.partition_by.iter().any(|e| reads(&w.input, e)))),
-            LogicalPlan::Join(j) => j.on.iter().any(|(l, r)| reads(&j.left, l) || reads(&j.right, r)) || j.filter.iter().any(|f| f.column_refs().iter().any(|c| unknown.contains(&c.name.as_str()))),
-            _ => false,
-        })
-    }).unwrap_or(true)
+    let is = |e: &Expr| e.column_refs().iter().any(|c| unknown.contains(&c.name.as_str()));
+    // (each column on its own: an unnested one beside a system column doesn't hide it)
+    let reads = |input: &LogicalPlan, e: &Expr| e.column_refs().into_iter().any(|c| to_base(input, &Expr::Column(c.clone())).is_some_and(|e| is(&e)));
+    let Ok(k) = keyed(plan) else {
+        // (windows over a join: the change gives the keys alone, `touched_in`)
+        return window(plan).and_then(partitioned).is_some_and(|(by, input)| by.into_iter().any(|c| reads(input, &Expr::Column(c))));
+    };
+    // (what is over the lowest key node reads a key's rows as they are, worked out again)
+    k.low_by.iter().any(|e| reads(&k.low, e))
+        || k.low.exists(|p| {
+            Ok(match p {
+                LogicalPlan::Filter(f) => reads(&f.input, &f.predicate),
+                LogicalPlan::Unnest(u) => u.exec_columns.iter().any(|c| reads(&u.input, &Expr::Column(c.clone()))),
+                LogicalPlan::Join(j) => j.on.iter().any(|(l, r)| reads(&j.left, l) || reads(&j.right, r)) || j.filter.iter().any(is),
+                _ => false,
+            })
+        }).unwrap_or(true)
 }
 
 /// `e` with each column of `schema` replaced by what `f` gives its place; None if one has nothing.
@@ -1261,7 +1268,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             (keys, joins, None, why)
         }
         Rule::Whole => {
-            let (reads, timed) = moving_reads(lake, sql, source).await?;
+            let (reads, timed) = moving_reads(lake, sql, source, scope).await?;
             let timed = timed || changing(plan).is_some();
             (group_keys(plan), vec![], Some(Full { reads, timed }), why)
         }
@@ -1329,15 +1336,29 @@ pub async fn joins(lake: &Lake, plan: &LogicalPlan, sql: &str, source: &str, sco
 /// its plan, where a keyed table is a query of its own.
 pub(crate) async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<String>, bool)> { of_here(lake, read_through(lake, sql).await?, source).await }
 
-/// `reads`, without what the query reads as it was at a fixed moment (`t AT (VERSION => 3)`): no commit to it changes the answer,
-/// and no time does, so a view run whole doesn't run again for it (12-22 audit L10).
-async fn moving_reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<String>, bool)> { of_here(lake, walk(lake, sql, true).await?, source).await }
+/// `reads`, without the tables of this lake that the query reads as they were at a moment gone by (`t AT (VERSION => 3)`): no
+/// commit changes that, and no time does, so a view run whole doesn't run again for it (12-22 audit L10).
+async fn moving_reads(lake: &Lake, sql: &str, source: &str, scope: &crate::rights::Scope) -> Result<(Vec<String>, bool)> { of_here(lake, walk(lake, sql, Some(scope)).await?, source).await }
+
+/// Whether `local` is a table of this lake whose commits are its own (not a stored view, nor one another catalog keeps).
+async fn own_table(lake: &Lake, local: &str) -> Result<bool> { Ok(lake.cat.get::<TableMeta>(&table_key(local)).await?.is_some_and(|m| m.kept_by().is_none())) }
+
+/// Whether `a` gives the same rows whatever comes: tables of this lake, at a moment gone by.
+async fn stands_still(lake: &Lake, a: &crate::views::Apart, scope: &crate::rights::Scope) -> Result<bool> {
+    for t in &a.tables {
+        match crate::ddl::resolve(lake, t).await {
+            Ok((None, local)) if own_table(lake, &local).await? => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(!a.moves(lake, scope).await)
+}
 
 async fn of_here(lake: &Lake, walked: Option<ReadThrough>, source: &str) -> Result<(Vec<String>, bool)> {
     let Some(walked) = walked else { return Ok((vec![source.to_string()], true)) };
     let (mut here, mut elsewhere) = (vec![], walked.unread);
     for (other, local) in walked.objects {
-        match other.is_none() && lake.cat.get::<TableMeta>(&table_key(&local)).await?.is_some_and(|m| m.kept_by().is_none()) {
+        match other.is_none() && own_table(lake, &local).await? {
             true => here.push(local),
             false => elsewhere = true,
         }
@@ -1358,16 +1379,18 @@ pub(crate) struct ReadThrough {
 
 /// `ReadThrough` of `sql`; None when its names can't be read. The one walk from a view to its tables: a view's reruns
 /// (`reads`) and `pondra.describe`'s `reads` rows take it (12-02 audit L10).
-pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadThrough>> { walk(lake, sql, false).await }
+pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadThrough>> { walk(lake, sql, None).await }
 
-/// `read_through`; `moving`: only what can change, so not what it reads as it was at a fixed moment.
-async fn walk(lake: &Lake, sql: &str, moving: bool) -> Result<Option<ReadThrough>> {
+/// `read_through`; `moving`: only what can change for a view made in this scope, so not what stands still (`stands_still`).
+async fn walk(lake: &Lake, sql: &str, moving: Option<&crate::rights::Scope>) -> Result<Option<ReadThrough>> {
     let Some(mut names) = crate::spmd::tables(sql) else { return Ok(None) };
     let (mut objects, mut unread, mut views, mut seen) = (vec![], false, false, std::collections::BTreeSet::new());
     while let Some(n) = names.pop() {
         if let Some(a) = crate::views::apart(&n) {
-            if moving && !a.moves {
-                continue;
+            if let Some(scope) = moving {
+                if stands_still(lake, &a, scope).await? {
+                    continue;
+                }
             }
             names.extend(a.tables); // (a table's changes, or its rows as they were: read, and not as its rows are)
             unread = true;
@@ -1805,8 +1828,6 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
     Ok(())
 }
 
-/// Whether a run of `view` is going here: taken by `run_all` and not yet ended (a test that counts what a later write
-/// leaves to its next run waits for it: a run works out the commits up to the one visible as it starts).
 /// As a new leader has it: the run of the tasks `view` follows that it last moved for, forgotten (`after_tick`).
 #[cfg(test)]
 pub(crate) fn led_anew(lake: &Lake, view: &str) {
@@ -1816,6 +1837,8 @@ pub(crate) fn led_anew(lake: &Lake, view: &str) {
     crate::jobs::ask(lake, LOOK);
 }
 
+/// Whether a run of `view` is going here: taken by `run_all` and not yet ended (a test that counts what a later write
+/// leaves to its next run waits for it: a run works out the commits up to the one visible as it starts).
 #[cfg(test)]
 pub(crate) fn running(lake: &Lake, view: &str) -> bool {
     lake.state::<Kept>().is_ok_and(|k| k.pace.with(view, |runs| runs.running).unwrap_or(false))

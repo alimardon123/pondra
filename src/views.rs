@@ -872,35 +872,46 @@ pub(crate) struct Apart {
     /// The tables it reads, by their names there (each may be read apart too: a query read at a moment, of a table's changes).
     pub tables: Vec<String>,
     said: String,
-    /// Whether what it gives may change with no row of the table the view follows.
-    moves: bool,
+    /// What it was read at; None for a table's changes.
+    at: Option<crate::past_names::Spec>,
+}
+
+impl Apart {
+    /// Whether what it gives may change with no row of the table the view follows: a table's changes, a moment worked out from the
+    /// clock, or one still to come.
+    pub(crate) async fn moves(&self, lake: &Lake, scope: &crate::rights::Scope) -> bool {
+        match &self.at {
+            None => true,
+            Some(at) => crate::app::moves(&self.said) || crate::past::ahead(lake, at, scope).await,
+        }
+    }
 }
 
 /// `name` as the front names `changes(t)`, `t AT (…)` and `(SELECT …) AT (…)`: None for a table read as it is.
 pub(crate) fn apart(name: &str) -> Option<Apart> {
     if let Some(t) = name.strip_prefix(crate::change_feed::PREFIX) {
-        return Some(Apart { tables: vec![t.into()], said: format!("changes({t})"), moves: true });
+        return Some(Apart { tables: vec![t.into()], said: format!("changes({t})"), at: None });
     }
     let spec = crate::past_names::Spec::of(name.starts_with("at:").then_some(name)?).ok()?;
     let said = crate::past_names::spelled(&format!("\"{name}\""));
-    let mut tables = match &spec.query {
+    let tables = match &spec.query {
         Some(q) => crate::spmd::tables(q).unwrap_or_default(), // (its `table` is its alias)
-        None => vec![spec.table],
+        None => vec![spec.table.clone()],
     };
-    // (a moment that a query works out as this one runs, `AT (VERSION => (SELECT max(_version) FROM t))`, moves with what it reads)
-    let asked = crate::text::contains_ci(&spec.expr, "select");
-    if asked {
-        tables.extend(crate::spmd::tables(&format!("SELECT {}", spec.expr)).unwrap_or_default());
-    }
-    Some(Apart { tables, moves: asked || crate::app::moves(&said), said })
+    Some(Apart { tables, said, at: Some(spec) })
 }
 
 /// Why no write's rows say what the query `sql` gives next: it follows a table's changes, or a table as it was, not its
 /// rows as they come, or reads such beside them whose rows move (a join of `changes(t)`, of `t AT (OFFSET => …)`).
-fn reads_apart(sql: &str) -> Option<String> {
+async fn reads_apart(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Option<String> {
     let first = first_table(sql).ok()?;
-    let read = crate::spmd::tables(sql)?.into_iter().filter_map(|n| apart(&n).filter(|a| a.moves || n == first)).next()?;
-    Some(format!("it reads {}, not a table's rows as they come", read.said))
+    for n in crate::spmd::tables(sql)? {
+        let Some(a) = apart(&n) else { continue };
+        if n == first || a.moves(lake, scope).await {
+            return Some(format!("it reads {}, not a table's rows as they come", a.said));
+        }
+    }
+    None
 }
 
 /// A view's feed (ADR-026): the record a materialized view over another Kafka cluster's topic keeps beside its table
@@ -1065,7 +1076,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     }
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), "table {name} already exists");
     crate::ddl::unclaimed(lake, name).await?;
-    let (source, apart) = (source(lake, sql).await?, reads_apart(sql));
+    let (source, apart) = (source(lake, sql).await?, reads_apart(lake, sql, scope).await);
     if let Some(what) = apart.as_ref().filter(|_| sessions.is_some() || join.is_some()) {
         return Err(coded("0A000", format!("{what}, which a view that cuts sessions or joins streams needs: make {name} from the table itself, or without them")));
     }

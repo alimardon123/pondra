@@ -1899,6 +1899,13 @@ mod tests {
         assert_eq!(said("current_localtimestamp()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
         assert_eq!(said("getdate()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
         assert_eq!(said("statement_timestamp()").unwrap(), "now()");
+        // (each name of the clock's is one that makes an answer move, `app::moves`, where it stands as written: `t AT (…)`)
+        #[cfg(feature = "lake")]
+        for call in super::NAMES.iter().map(|n| format!("{n}()")).chain(["ago(d)".to_string()]) {
+            if try_said(&call).ok().flatten().is_some_and(|s| s.contains("now()") || s.contains("current_")) {
+                assert!(crate::app::moves(&call), "{call}");
+            }
+        }
         assert_eq!(said("age(d)").unwrap(), "age(CAST(current_date AS TIMESTAMP(6)), d)");
         assert_eq!(said("make_timestamptz(n)").unwrap(), "CAST(to_timestamp_micros(n) AS TIMESTAMP(6) WITH TIME ZONE)");
         assert_eq!(said("aggregate(l, 0, (acc, x) -> acc + x)"), None); // (Spark's: left as written)

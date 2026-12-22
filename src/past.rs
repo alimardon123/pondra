@@ -517,6 +517,17 @@ async fn when(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Result<
     })
 }
 
+/// Whether the moment `spec` asks for is still to come, so that commits to its table change what it gives: a version not
+/// committed yet, or a time that a commit may still come before (a minute, as the nodes' clocks differ). One that can't be
+/// worked out counts as such: its query says why.
+pub(crate) async fn ahead(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> bool {
+    match when(lake, spec, scope).await {
+        Ok(At::Version(v)) => v > lake.visible() as i64,
+        Ok(At::Time(us)) => us > crate::log::now_ms() as i64 * 1000 - 60_000_000,
+        Err(_) => true,
+    }
+}
+
 /// `RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF …`, Delta's words): t's rows as they
 /// were then, by one MERGE from `t AT (…)`. A row changed since gets its old values back (its
 /// `_row_id` kept), a row made since goes, a row deleted since comes back as a new row. A keyed
