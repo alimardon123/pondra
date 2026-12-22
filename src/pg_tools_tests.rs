@@ -330,6 +330,16 @@ mod tests {
                 assert_eq!(rows(app, takes, &[]).await, ["public.feel|public.tickets|n"]);
             })
             .await;
+            // (a function after what it reads and what its parameters' defaults call, and a view after the functions it calls: Postgres 16 lists
+            // these but `counted`'s, whose body it keeps as a string, unread)
+            for sql in ["CREATE FUNCTION all_of() RETURNS BIGINT RETURN (SELECT count(*) FROM orders)", "CREATE FUNCTION counted(n BIGINT) RETURNS TABLE (id BIGINT) LANGUAGE sql AS 'select id from big_orders where plus1(id) > n'",
+                "CREATE FUNCTION another(x BIGINT DEFAULT plus1(1)) RETURNS BIGINT LANGUAGE sql AS 'select x'", "CREATE VIEW a_count AS SELECT c.id, another(c.id) AS n, nextval('tickets') AS t FROM counted(0) AS c"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let of = |sides: &str| format!("SELECT x.name, y.name FROM pg_depend d JOIN (SELECT oid, proname AS name FROM pg_proc UNION ALL SELECT w.oid, v.relname FROM pg_rewrite w JOIN pg_class v ON v.oid = w.ev_class) x ON x.oid = d.objid
+                JOIN (SELECT oid, proname AS name FROM pg_proc UNION ALL SELECT oid, relname FROM pg_class) y ON y.oid = d.refobjid WHERE d.deptype = 'n' AND {sides} ORDER BY 1, 2");
+            assert_eq!(rows(app, &of("d.classid = 'pg_proc'::regclass"), &[]).await, ["all_of|orders", "another|plus1", "counted|big_orders", "counted|plus1"]);
+            assert_eq!(rows(app, &of("x.name = 'a_count'"), &[]).await, ["a_count|another", "a_count|counted", "a_count|tickets"]);
         })
         .await
     }

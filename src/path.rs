@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use datafusion::sql::sqlparser::ast::{self, CommentObject, CopySource, CreateTableLikeKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GrantObjects, ObjectName, ObjectNamePart, ObjectType, Query, Statement, TableFactor, TableObject, Value, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 
@@ -44,7 +44,7 @@ impl Path {
 
 /// What a name names. Tables, views, sequences and indexes share one namespace, as in Postgres.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Fam {
+pub(crate) enum Fam {
     Relation,
     Routine,
     Type,
@@ -298,6 +298,19 @@ impl<'a> Whole<'a> {
             _ => sql.to_string(),
         }
     }
+}
+
+/// What a stored query names, each once, as it is stored: its relations and its functions, the engine's own among them, but no WITH's
+/// name and nothing of this session's. `pg_depend` says by it what a view and a function read (`pg_catalog::depends`).
+pub(crate) fn names(sql: &str) -> BTreeSet<(Fam, String)> {
+    let Some((mut stmts, _)) = parse_text(sql) else { return BTreeSet::new() };
+    let (path, skip, scope) = (Path::plain(""), HashSet::new(), Scope::nothing());
+    let mut walk = Walk::new(&path, &skip, None, &scope);
+    walk.no_session();
+    for s in stmts.iter_mut() {
+        let _ = crate::walk::visit_mut(s, &mut walk);
+    }
+    walk.wanted.into_iter().map(|(fam, parts)| (fam, parts.join("."))).collect()
 }
 
 /// Stored SQL (a view's query) with its `current_*` as the reader's session has them: its path, else
@@ -656,7 +669,7 @@ fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement], scope: 
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
-    let mut wanted = walk.wanted;
+    let mut wanted: Vec<(Fam, String)> = walk.wanted.iter().flat_map(|(fam, parts)| one_name(*fam, parts)).collect();
     wanted.sort();
     wanted.dedup();
     wanted
@@ -730,7 +743,7 @@ struct Walk<'a> {
     ctes: Vec<With>,          // the CTEs of the queries around: `WITH t AS …` makes no table `t`
     temp: Vec<String>,        // the session's temporary tables and views, and the tables sent with the request
     temp_routines: Vec<String>, // the session's temporary functions
-    wanted: Vec<(Fam, String)>,
+    wanted: Vec<(Fam, Vec<String>)>, // (each name met, in its parts)
     changed: bool,
     view: bool,               // inside a stored view's query: its current_* stay, worked out as each reader reads it (`currents`)
     whole: bool,              // this lake's public is written too, which a name is otherwise without (`Whole`)
@@ -759,6 +772,12 @@ impl<'a> Walk<'a> {
         let sent = crate::query::SENT.try_with(|t| t.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let temp = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).chain(sent).collect();
         Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false, whole: false }
+    }
+
+    /// For what a session didn't write, which reads nothing of the session's own.
+    fn no_session(&mut self) {
+        self.temp.clear();
+        self.temp_routines.clear();
     }
 
     /// The parts to write in front of a name (`resolve`), if any.
@@ -792,7 +811,7 @@ impl<'a> Walk<'a> {
             return false;
         }
         let Some(w) = self.world else {
-            self.wanted.extend(one_name(fam, &parts));
+            self.wanted.push((fam, parts));
             return false;
         };
         let Some(prefix) = self.prefix(w, fam, &parts, creating) else { return false };
@@ -862,7 +881,7 @@ impl<'a> Walk<'a> {
             return;
         }
         match self.world {
-            None => self.wanted.extend(one_name(Fam::Relation, &parts)),
+            None => self.wanted.push((Fam::Relation, parts)),
             Some(w) => {
                 if let Some(prefix) = self.prefix(w, Fam::Relation, &parts, false) {
                     let full = format!("{}.{s}", qualified(&prefix));
@@ -1315,6 +1334,21 @@ mod tests {
             ("SELECT nextval('s'::regclass), currval('s')", "SELECT nextval('crm.s'::REGCLASS), currval('crm.s')"),
         ] {
             assert_eq!(rewrite(&crm, &has, sql), said);
+        }
+    }
+
+    /// What a stored text names, as `pg_depend` lists it: the tables behind a WITH of their name among them, and functions in a FROM.
+    #[test]
+    fn a_stored_texts_names_are_its_tables_and_functions() {
+        for (sql, named) in [
+            ("SELECT twice(id) FROM t JOIN crm.u AS u ON u.id = t.id, bigs(3)", "Relation crm.u, Relation t, Routine bigs, Routine twice"),
+            ("WITH t AS (SELECT * FROM t) SELECT id FROM t", "Relation t"),
+            ("WITH big AS (SELECT id FROM t) SELECT id FROM big", "Relation t"),
+            ("SELECT nextval('s'::regclass) + currval('crm.s')", "Relation crm.s, Relation s"),
+            ("INSERT INTO t SELECT * FROM u; UPDATE v SET a = 1", "Relation t, Relation u, Relation v"),
+            ("return x + 1", ""),
+        ] {
+            assert_eq!(names(sql).iter().map(|(fam, name)| format!("{fam:?} {name}")).collect::<Vec<_>>().join(", "), named, "{sql}");
         }
     }
 
