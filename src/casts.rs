@@ -39,6 +39,7 @@ use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
 use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
+use crate::type_names::INET_BYTES;
 use crate::united::items;
 use std::sync::{Arc, LazyLock};
 
@@ -602,7 +603,7 @@ fn short_offset(mut text: String) -> String {
 }
 
 /// Row `i` of a leaf array (`f`, its formatter) as its text: `leaf_text`'s, or an interval's as Postgres writes it
-/// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`).
+/// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`), or an INET's address.
 fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
     use datafusion::arrow::datatypes::{IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType};
     let interval = match a.data_type() {
@@ -614,6 +615,7 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
         }
         // (the difference of two timestamps: the interval Postgres and DuckDB make of it)
         DataType::Duration(_) => crate::interval_math::of_duration(&a.slice(i, 1))?.as_primitive::<IntervalMonthDayNanoType>().value(0),
+        DataType::FixedSizeBinary(INET_BYTES) => return Ok(crate::column_types::inet::text(a.as_fixed_size_binary().value(i))),
         _ => return Ok(leaf_text(a, f.value(i).try_to_string()?)),
     };
     Ok(crate::interval_text::write(interval))
@@ -807,7 +809,7 @@ pub fn register(ctx: &SessionContext) {
 /// adds round too. `arrow_cast(x, 'Int64')` becomes the cast it stands for here (`called`; the optimizer's
 /// simplifier would make it one later, past this rule). A list, a struct or a map cast to text is a cast of its
 /// `pondra_nested_text` (`listed`), and a text cast to an INTERVAL, a DATE, a TIME or a timestamp is read as Postgres reads
-/// it (`leaves::spelled`). A cast to a list, a struct or a map is one of its `pondra_leaves` where a leaf needs it (`leaves::read`), a decimal's to fewer places and a
+/// it (`leaves::spelled`), as one cast to an INET is (`column_sql::read`). A cast to a list, a struct or a map is one of its `pondra_leaves` where a leaf needs it (`leaves::read`), a decimal's to fewer places and a
 /// timestamp's to a TIME its `pondra_narrowed` (`narrowed::rounded`), and a number's to a BOOLEAN is `number <> 0` (`truth`).
 #[derive(Debug)]
 pub struct Rounds;
@@ -815,7 +817,7 @@ pub struct Rounds;
 /// Whether an expression casts to an integer, to text, to an INTERVAL, a DATE, a TIME or a timestamp, to a decimal,
 /// to a BOOLEAN or to a nested type, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
+    to_integer(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || crate::column_sql::typed_cast(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
 }
 
 impl Looks for Rounds {
@@ -836,7 +838,7 @@ impl AnalyzerRule for Rounds {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
-            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| called(e)?.transform_data(|e| rounded(e, &schema))?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
+            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| called(e)?.transform_data(|e| rounded(e, &schema))?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::column_sql::read(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
         })
         .data()
     }
@@ -908,9 +910,9 @@ impl AnalyzerRule for TextCasts {
     }
 }
 
-/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval or a Duration), not by Arrow's cast.
+/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval, a Duration or an INET), not by Arrow's cast.
 pub(crate) fn leaf_written(t: &DataType) -> bool {
-    matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_) | DataType::Duration(_))
+    matches!(t, DataType::FixedSizeBinary(INET_BYTES) | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_) | DataType::Duration(_))
 }
 
 /// Whether a value of type `t` has a text of its own (`texts`), not Arrow's: a leaf `leaf_written` says, a list, a struct or a map.
@@ -924,12 +926,12 @@ pub(crate) fn texts(a: &ArrayRef) -> Result<ArrayRef> {
 /// What the lists of `t` hold, at the bottom of them; None where it's no list.
 fn in_lists(t: &DataType) -> Option<&DataType> { items(t).map(|f| in_lists(f.data_type()).unwrap_or(f.data_type())) }
 
-/// Does `e` join the texts of what it is given (`x || y`, `concat(x, …)`, `array_to_string(list, ',')`, `string_agg(x, ',')`), or
-/// quote one (`quote_literal(x)`)?
+/// Does `e` join the texts of what it is given (`x || y`, `concat(x, …)`, `array_to_string(list, ',')`, `string_agg(x, ',')`,
+/// `format('%s', x)`), or quote one (`quote_literal(x)`)?
 fn joins(e: &Expr) -> bool {
     match e {
         Expr::BinaryExpr(b) => b.op == Operator::StringConcat,
-        Expr::ScalarFunction(f) => matches!(f.func.name(), "concat" | "concat_ws" | "array_to_string" | "quote_literal" | "quote_nullable"),
+        Expr::ScalarFunction(f) => matches!(f.func.name(), "concat" | "concat_ws" | "array_to_string" | "format" | "quote_literal" | "quote_nullable"),
         Expr::AggregateFunction(f) => f.func.name() == "string_agg",
         _ => false,
     }

@@ -1851,9 +1851,9 @@ fn length(t: &Type) -> i16 {
 /// isn't its text (FILE's struct, as its object) shown as its type shows it (`column_types::show_of`), by its field in `fields`.
 fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: impl FnMut(&[ArrayRef], usize) -> PgWireResult<T>) -> Vec<PgWireResult<T>> {
     let sent = |(c, (f, t)): (&ArrayRef, (&FieldRef, &DataType))| match crate::column_types::show_of(f) {
-        Some(show) if *t == DataType::Utf8 => show(c),
         // (a struct, a map, and a list Postgres has no array for, as `::text` writes them: `type_names::pg_of`)
-        _ if *t == DataType::Utf8 && crate::casts::nested(c.data_type()) => crate::casts::nested_text(c).map_err(Into::into),
+        _ if *t == DataType::Utf8 && crate::casts::nested(c.data_type()) && crate::column_types::of(f).is_none() => crate::casts::nested_text(c).map_err(Into::into),
+        Some(show) if *t == DataType::Utf8 => show(c),
         _ if matches!(t, DataType::Interval(_) | DataType::List(_)) && apart(c.data_type()) => days_apart(c).map_err(Into::into),
         // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
         // as written, not cut here alone. 12-11 audit L6)
@@ -1963,6 +1963,7 @@ fn sent_from(t: &DataType) -> DataType {
         DataType::Interval(_) | DataType::Duration(_) => DataType::Interval(IntervalUnit::MonthDayNano), // (`PgInterval`: Postgres's text and binary)
         DataType::Timestamp(_, Some(_)) => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())), // (an instant: sent in UTC)
         DataType::Timestamp(..) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::FixedSizeBinary(crate::type_names::INET_BYTES) => t.clone(), // (an INET: `PgInet`)
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => DataType::Binary,
         // Lists as Postgres's arrays (drivers give them as lists), of what has one; the rest, and all else, as text.
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) if crate::type_names::pg_of(t).0 != Type::VARCHAR.oid() => {
@@ -2009,7 +2010,7 @@ fn encode<E: Encoder>(row: &mut E, c: &ArrayRef, at: std::ops::Range<usize>, t: 
         DataType::Interval(_) => each!(c.as_primitive::<IntervalMonthDayNanoType>(), |a, i| PgInterval::of(a.value(i))),
         DataType::Timestamp(_, zone) => each!(c.as_primitive::<TimestampMicrosecondType>(), |a, i| a.value_as_datetime(i).map(|at| PgStamp { at, zoned: zone.is_some() })),
         DataType::Binary => each!(c.as_binary::<i32>(), |a, i| a.value(i)),
-        DataType::FixedSizeBinary(_) => each!(c.as_fixed_size_binary(), |a, i| PgInet(a.value(i).to_vec())), // (an INET's: every other goes as Binary)
+        DataType::FixedSizeBinary(_) => each!(c.as_fixed_size_binary(), |a, i| PgInet(a.value(i).to_vec())), // (an INET's: any other goes as Binary)
         DataType::Decimal128(..) => each!(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>(), |a, i| Numeric(a.value_as_string(i))),
         DataType::Decimal256(..) => each!(c.as_primitive::<datafusion::arrow::datatypes::Decimal256Type>(), |a, i| Numeric(a.value_as_string(i))),
         DataType::List(_) => each!(c.as_list::<i32>(), |a, i| PgArray::of(a.value(i))?),

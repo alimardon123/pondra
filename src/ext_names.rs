@@ -583,8 +583,13 @@ pub async fn schema_of(state: &SessionState, spec: &Spec, found: &[Found]) -> Re
     inferred(format.as_ref(), state, &store, &first).await.with_context(|| format!("reading {}", spec.urls.join(", ")))
 }
 
-/// The files' columns (a CSV's by `csv_schema`); files whose notes differ (pandas' metadata, each file's own) merged without them.
+/// The files' columns (`column_types::outside`), as `noted` reads them.
 pub async fn inferred(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> Result<SchemaRef> {
+    Ok(crate::column_types::outside(noted(format, state, store, files).await?))
+}
+
+/// The files' columns; files whose notes differ (pandas' metadata, each file's own) merged without them.
+async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> Result<SchemaRef> {
     if let Some(csv) = format.downcast_ref::<CsvFormat>() {
         return Ok(csv_schema(csv, state, store, files).await?);
     }

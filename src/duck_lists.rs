@@ -29,6 +29,7 @@ use datafusion::logical_expr::{
     ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, ValueOrLambda,
 };
 use crate::codes::refused;
+use crate::column_types::own;
 use pondra_base::columnar;
 use pondra_base::pg_arrays::normal;
 use std::sync::Arc;
@@ -40,6 +41,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(named(chars.clone(), Kind::Items, "character_length", vec!["char_length".into()]));
     ctx.register_udf(named(chars, Kind::Items, "length", vec![]));
     ctx.register_udf(wrapped(datafusion::functions::string::concat().as_ref().clone(), Kind::Joined));
+    ctx.register_udf(wrapped(datafusion::functions::string::concat_ws().as_ref().clone(), Kind::Written));
     let distinct = datafusion::functions_nested::set_ops::array_distinct_udf();
     ctx.register_udf(named(distinct.clone(), Kind::Same, "array_distinct", vec![]));
     ctx.register_udf(named(distinct, Kind::NoNulls, "list_distinct", vec![]));
@@ -89,6 +91,25 @@ pub fn operators() -> Operators {
 }
 
 impl ExprPlanner for Operators {
+    /// `ARRAY[a, NULL]` of a bytea or an INET, and `ARRAY[ip, '10.0.0.1']`: items DataFusion finds no one type for, cast to the
+    /// one they unite as, a quoted text read as it.
+    fn plan_array_literal(&self, mut items: Vec<Expr>, schema: &DFSchema) -> Result<PlannerResult<Vec<Expr>>> {
+        let types = items.iter().map(|e| e.get_type(schema)).collect::<Result<Vec<_>>>()?;
+        if !types.is_empty() && coerced(datafusion::functions_nested::make_array::make_array_udf().as_ref(), &types).is_err() {
+            let quoted = |e: &Expr| matches!(e, Expr::Literal(v, _) if v.try_as_str().is_some());
+            let known: Vec<DataType> = items.iter().zip(&types).filter(|(e, _)| !quoted(e)).map(|(_, t)| t.clone()).collect();
+            if let Some(one) = united(&known) {
+                for (e, _) in items.iter_mut().zip(&types).filter(|(_, t)| **t != one) {
+                    *e = match e {
+                        Expr::Literal(v, _) if v.is_null() => Expr::Literal(ScalarValue::try_from(&one)?, None),
+                        e => datafusion::logical_expr::cast(std::mem::take(e), one.clone()),
+                    };
+                }
+            }
+        }
+        Ok(PlannerResult::Original(items))
+    }
+
     fn plan_binary_op(&self, e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
         use datafusion::sql::sqlparser::ast::BinaryOperator as B;
         if !matches!(e.op, B::AtArrow | B::ArrowAt | B::PGOverlap | B::StringConcat) {
@@ -107,6 +128,11 @@ impl ExprPlanner for Operators {
             B::StringConcat if either && a.is_null() => e.right,
             B::StringConcat if flat(&a) && !listed(&b) => self.append.call(vec![e.left, e.right]),
             B::StringConcat if flat(&b) && !listed(&a) => self.prepend.call(vec![e.left, e.right]),
+            // (`ip || ' is up'`: an address beside a text is its text)
+            B::StringConcat if own(&a).is_some() && texted(&b) || own(&b).is_some() && texted(&a) => {
+                let (left, right) = (crate::column_sql::own_as_text(e.left, &a), crate::column_sql::own_as_text(e.right, &b));
+                return Ok(PlannerResult::Original(RawBinaryExpr { op: e.op, left, right }));
+            }
             _ => return Ok(PlannerResult::Original(e)),
         }))
     }
@@ -196,6 +222,8 @@ enum Kind {
     /// Postgres's concat when a list is an argument: each argument's text joined in order, a list's as its array text
     /// (`{1,2}`), a NULL argument left out; never NULL itself.
     Joined,
+    /// `inner`'s answer over the texts of what it is given (`concat_ws`; `casts::joined` writes them before type coercion).
+    Written,
     /// `inner`'s answer without its NULL items.
     NoNulls,
     /// `inner`'s answer.
@@ -277,7 +305,7 @@ impl Lists {
             Kind::Hex => types.first().is_some_and(|t| texted(t) || t.is_integer() || matches!(t, DataType::Binary)),
             Kind::Cat => types.iter().any(|t| t.is_null()) && types.iter().any(listed),
             Kind::Series => types.iter().any(DataType::is_decimal),
-            Kind::NoNulls | Kind::Same | Kind::Sized | Kind::Has | Kind::Slice => false,
+            Kind::NoNulls | Kind::Same | Kind::Written | Kind::Sized | Kind::Has | Kind::Slice => false,
         }
     }
     /// `inner`'s argument types for these types: where it looks for an item or for another list's (`Has`, `HasAll`,
@@ -285,6 +313,8 @@ impl Lists {
     fn inner_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         let met = match (self.kind, types) {
             (Kind::Has, [list, item]) if !item.is_null() => crate::united::listed(list, item).map(|t| t.to_vec()),
+            // (an INET is given as its text, which DataFusion finds no way to)
+            (Kind::Joined | Kind::Written, _) if types.iter().any(|t| own(t).is_some()) => Some(types.iter().map(|t| if own(t).is_some() { DataType::Utf8 } else { t.clone() }).collect()),
             (Kind::HasAll | Kind::Holds | Kind::HasAny, [a, b]) => united(types).filter(|_| listed(a) && listed(b)).map(|t| vec![t; 2]),
             _ => None,
         };

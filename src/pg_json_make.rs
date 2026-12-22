@@ -372,6 +372,7 @@ fn value(out: &mut String, a: &ArrayRef, i: usize, json: bool) -> Result<()> {
         DataType::Binary => bytea(out, a.as_binary::<i32>().value(i)),
         DataType::LargeBinary => bytea(out, a.as_binary::<i64>().value(i)),
         DataType::BinaryView => bytea(out, a.as_binary_view().value(i)),
+        DataType::FixedSizeBinary(crate::type_names::INET_BYTES) => json_string(out, &crate::column_types::inet::text(a.as_fixed_size_binary().value(i))),
         DataType::FixedSizeBinary(_) => bytea(out, a.as_fixed_size_binary().value(i)),
         DataType::List(item) => list(out, &a.as_list::<i32>().value(i), item)?,
         DataType::LargeList(item) => list(out, &a.as_list::<i64>().value(i), item)?,

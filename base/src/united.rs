@@ -7,8 +7,15 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use std::sync::Arc;
 
-/// The type `types` unite as, None where they don't.
-pub fn united(types: &[DataType]) -> Option<DataType> { type_union_resolution(types).map(|t| widest(&t, &types.iter().collect::<Vec<_>>())) }
+/// The type `types` unite as, None where they don't. (Values of one type and untyped NULLs are of that type: DataFusion finds
+/// none for a bytea and a NULL.)
+pub fn united(types: &[DataType]) -> Option<DataType> {
+    let mut known = types.iter().filter(|t| !t.is_null());
+    match known.next() {
+        Some(one) if known.all(|t| t == one) => Some(one.clone()),
+        _ => type_union_resolution(types).map(|t| widest(&t, &types.iter().collect::<Vec<_>>())),
+    }
+}
 
 /// The type `types` unite as where it isn't DataFusion's own.
 pub fn won(types: &[DataType]) -> Option<DataType> {
