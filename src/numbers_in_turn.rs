@@ -16,12 +16,12 @@
 //!   taken in the order the rows came in, and for the rows a LIMIT then dropped too. A sort by the numbers themselves stays.
 //!   `numbers_in_order.rs` keeps the rows in that order till they're numbered.
 
-use crate::optimize::{wants, Looks};
+use crate::optimize::{any_step, expr_up, exprs_mapped, plans_told, wants, Looks};
 use datafusion::arrow::array::{AsArray, ListArray, UInt64Array};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{internal_err, Column, DFSchema, Result, TableReference};
 use datafusion::functions_nested::{extract::array_element_udf, make_array::make_array};
 use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
@@ -274,7 +274,7 @@ fn in_turn(plan: LogicalPlan, step: usize) -> Result<LogicalPlan> {
     }
     let names = NamePreserver::new(&plan);
     let (all, mut taken) = (counted(&plan.expressions())?, Taken::default());
-    plan.map_expressions(|e| {
+    exprs_mapped(plan, &mut |e| {
         let name = names.save(&e);
         Ok(Transformed::yes(name.restore(numbered(e, &mut taken, Some((&all, step)))?)))
     })
@@ -324,7 +324,7 @@ fn sorted_first(s: &Sort) -> Result<Option<LogicalPlan>> {
         above.push(match later {
             false => Expr::Column(column),
             true => {
-                let e = e.clone().unalias().transform(|e| match e {
+                let e = expr_up(e.clone().unalias(), &mut |e| match e {
                     Expr::Column(c) => {
                         let at = read.iter().position(|r| *r == c).unwrap_or_else(|| {
                             read.push(c);
@@ -362,16 +362,11 @@ impl AnalyzerRule for NumbersInTurn {
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         // (a plan with no such call is handed back as it came, never rebuilt)
-        let mut any = false;
-        plan.apply_with_subqueries(|p| {
-            any = wants(self, p, config);
-            Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })?;
-        if !any {
+        if !any_step(&plan, &mut |p| wants(self, p, config)) {
             return Ok(plan);
         }
         let mut step = 0;
-        plan.transform_up_with_subqueries(|plan| {
+        plans_told(plan, &mut |plan| {
             if let LogicalPlan::Sort(s) = &plan {
                 if let Some(plan) = sorted_first(s)? {
                     return Ok(Transformed::yes(plan));
