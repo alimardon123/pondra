@@ -554,8 +554,9 @@ fn names(ctx: &SessionContext) -> u64 {
 }
 
 /// Another database a session reads by name: a lake attached, one attached as it was at a moment (`ATTACH … AT`), a
-/// catalog attached. `information_schema` lists its schemas, tables, views and columns under its name, as the SQL door's
-/// listing always did; Postgres's own catalog (`pg_class`, `pg_attribute`) keeps to the connection's database.
+/// catalog attached. `information_schema` lists its schemas, tables, views and columns under its name at the SQL door, as
+/// that door's listing always did (`EVERY_DATABASE`); Postgres's own catalog (`pg_class`, `pg_attribute`), and all of it
+/// for a request that speaks Postgres, keeps to the connection's database.
 struct Other {
     name: String,
     schemas: Vec<String>,
@@ -2874,7 +2875,8 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         _ => (lakes(lake, user, columns, counts, texts, &scope, None).await?, None),
     };
     crate::query::mark("catalog's relations listed");
-    if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
+    let every = POSTGRES.try_with(|_| ()).is_err() || words.contains(EVERY_DATABASE);
+    if every && words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
         l.others = others(lake, &l.database, user, columns, texts, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
     if ["pg_proc", "pondra_regproc", "pondra_regprocedure", "to_regproc", "to_regprocedure"].iter().any(|w| words.contains(w)) || (words.contains(PG_INFO) && ["routines", "parameters"].iter().any(|t| words.contains(t))) {
@@ -3086,6 +3088,12 @@ async fn functions_body(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<
 
 /// The tables of `information_schema` that list the other databases a session reads by name too (`Other`): what names them.
 const OTHERS_LISTED: [&str; 4] = ["schemata", "tables", "columns", "views"];
+
+/// The alias a statement gives one of them to be told of every database whichever door it came by, as `SHOW DATABASES` and
+/// `SHOW SCHEMAS` are. Without it a request that speaks Postgres (`POSTGRES`) is told of the database it is in alone, as
+/// Postgres tells it: a migration that asks whether a table is there found another database's, and a tool that lists a
+/// table's columns had each once a database.
+pub(crate) const EVERY_DATABASE: &str = "every_database";
 
 /// The tables `information_schema.tables` lists in each database's `information_schema`: Postgres's (`INFO_TABLES`) and the one
 /// only DataFusion has (a statement naming it reads DataFusion's own).

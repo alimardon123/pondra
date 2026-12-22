@@ -964,4 +964,33 @@ mod tests {
         })
         .await
     }
+
+    /// `information_schema` is the connection's database's for a client that speaks Postgres, as Postgres's is and as `pg_class`
+    /// is here: a table that another database has too is there once, and each of its columns once. The SQL door lists every
+    /// database by its name, and `SHOW DATABASES` and `SHOW SCHEMAS` do whichever door they come by.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn information_schema_is_of_the_connections_database_for_a_client_of_postgres() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            run(app, &format!("ATTACH memory AS nov1 AT (VERSION => {})", app.lake.visible())).await.unwrap();
+            let listed = [
+                ("SELECT DISTINCT catalog_name FROM information_schema.schemata", vec!["memory"], vec!["memory", "nov1"]),
+                ("SELECT table_catalog FROM information_schema.tables WHERE table_name = 'orders'", vec!["memory"], vec!["memory", "nov1"]),
+                ("SELECT table_catalog FROM information_schema.views WHERE table_name = 'big_orders'", vec!["memory"], vec!["memory", "nov1"]),
+                ("SELECT column_name FROM information_schema.columns WHERE table_schema = 'crm' AND table_name = 'notes'", vec!["body", "id"], vec!["body", "body", "id", "id"]),
+            ];
+            for (sql, postgres, every) in listed {
+                let sql = format!("{sql} ORDER BY 1");
+                assert_eq!(rows(app, &sql, &[]).await, postgres, "a client of Postgres's: {sql}");
+                assert_eq!(texts(&crate::pg_catalog::speaking(true, run(app, &sql)).await.unwrap(), &[]), postgres, "?catalog=postgres: {sql}");
+                assert_eq!(texts(&run(app, &sql).await.unwrap(), &[]), every, "the SQL door: {sql}");
+            }
+            for (sql, every) in [("SHOW DATABASES", vec!["memory", "nov1"]), ("SHOW DATABASES LIKE 'nov%'", vec!["nov1"]), ("SHOW SCHEMAS LIKE 'crm'", vec!["memory|crm", "nov1|crm"])] {
+                let port = crate::pg_catalog::speaking_as("ann", false, run(app, sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert_eq!(texts(&port, &[]), every, "{sql}");
+                assert_eq!(texts(&run(app, sql).await.unwrap(), &[]), every, "{sql} at the SQL door");
+            }
+        })
+        .await
+    }
 }

@@ -1151,9 +1151,10 @@ pub(crate) fn show(sql: &str) -> Option<String> {
     let what = m[1].split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ");
     let named = match what.as_str() { "schemas" => "schema_name", "databases" => "catalog_name", "grants" => "grantee", "functions" => "function_name", _ => "name" };
     let like = m.get(2).map(|l| format!(" AND {named} LIKE {}", l.as_str())).unwrap_or_default();
+    let every = crate::pg_catalog::EVERY_DATABASE; // (at the Postgres door too)
     Some(match what.as_str() {
-        "schemas" => format!("SELECT catalog_name AS lake, schema_name AS name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema', 'pg_catalog') AND schema_name NOT LIKE 'pg_temp%'{like} ORDER BY 1, 2"),
-        "databases" => format!("SELECT DISTINCT catalog_name AS name FROM information_schema.schemata WHERE true{like} ORDER BY 1"),
+        "schemas" => format!("SELECT catalog_name AS lake, schema_name AS name FROM information_schema.schemata AS {every} WHERE schema_name NOT IN ('information_schema', 'pg_catalog') AND schema_name NOT LIKE 'pg_temp%'{like} ORDER BY 1, 2"),
+        "databases" => format!("SELECT DISTINCT catalog_name AS name FROM information_schema.schemata AS {every} WHERE true{like} ORDER BY 1"),
         "secrets" => format!("SELECT * FROM secrets() WHERE true{like} ORDER BY name"),
         "extensions" => format!("SELECT * FROM extensions() WHERE true{like} ORDER BY name"),
         "users" => format!("SELECT * FROM pondra.users WHERE kind <> 'role'{like} ORDER BY name"),
