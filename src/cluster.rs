@@ -938,6 +938,55 @@ async fn still_there(store: &Store, leader: &Term, ear: &mut Option<Ear>, since:
 
 #[cfg(test)]
 mod tests {
+    /// A leader started again at its own address leads a newer term there. A member's stream ends at that term's first frame,
+    /// none of it taken (it numbers commits and row ids over again), and wakes the loop that looks for the term. An attached
+    /// lake's, which no such loop keeps, goes on with it.
+    #[tokio::test]
+    async fn a_members_stream_ends_at_a_newer_term_and_an_attached_lakes_goes_on() {
+        use super::{Call, Duration, Frame};
+        use crate::calls::{Dial, Reply};
+        use crate::node_state::{Given, NodeState};
+        use futures::{future::BoxFuture, StreamExt};
+        /// The leader's commit stream, a connection at a time: term 1's, then term 2's, then none.
+        struct Twice(std::sync::atomic::AtomicU64);
+        impl Dial for Twice {
+            fn url(&self, to: &str) -> String { to.into() }
+            fn unreached(&self, _: &anyhow::Error) -> bool { true }
+            fn unsent(&self, _: &anyhow::Error) -> bool { true }
+            fn call<'a>(&'a self, _: &'a NodeState, _: &'a str, _: Call) -> BoxFuture<'a, anyhow::Result<Reply>> {
+                let term = 1 + self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    anyhow::ensure!(term <= 2, "the leader is gone");
+                    let sent = [Frame::Start { term, replicated: false }, Frame::Committed(10 * term)].map(|f| anyhow::Ok(f.encode()));
+                    Ok(Reply::new(200, None, None, futures::stream::iter(sent).boxed()))
+                })
+            }
+        }
+        for follows in [Some(1), None] {
+            let given = Given { dial: Some(std::sync::Arc::new(Twice(Default::default()))), ..Default::default() };
+            let node = NodeState::claiming(crate::lifecycle::unhosted(), crate::settings::Values::now(), Default::default(), &given);
+            let lake = crate::store::Lake::open(&format!("memory://mirror-{}", uuid::Uuid::new_v4().simple()), true, false, node).await.unwrap();
+            let tasks = super::mirror(lake.clone(), "leader".into(), follows, "me".into(), None, Default::default());
+            // (the frames it took are relayed; a stream's first Start is not)
+            let took = || lake.cat.subscribe().0.iter().map(|f| match f {
+                Frame::Start { term, .. } => format!("term {term}"),
+                Frame::Committed(n) => format!("up to {n}"),
+                _ => "another".into(),
+            }).collect::<Vec<_>>();
+            let wait = Duration::from_secs(20);
+            if follows.is_some() {
+                tokio::time::timeout(wait, lake.log.untaken.notified()).await.expect("the loop that looks for the term is woken");
+                tokio::time::timeout(wait, async { while !tasks[1].is_finished() { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("its stream has ended");
+                assert_eq!(took(), ["up to 10"]);
+            } else {
+                tokio::time::timeout(wait, async { while took().len() < 3 { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("the new term's stream is taken");
+                assert_eq!(took(), ["up to 10", "term 2", "up to 20"]);
+                assert!(!tasks[1].is_finished(), "it asks again");
+            }
+            tasks.iter().for_each(|t| t.abort());
+        }
+    }
+
     /// A leader followers can't reach but that answers its bell keeps its term; one that answered once and then hung is
     /// passed about `HEARD` after its last answer, not at `THERE` (12-02 audit L2: one mark after the first ring kept it
     /// for 60 s).
