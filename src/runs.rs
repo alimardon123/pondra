@@ -309,6 +309,18 @@ pub struct Kept {
     ticking: crate::jobs::Turns<()>, // (by task, `task:{name}`: a tick running on this leader; a dropped task's goes at a look after its tick, `ticks`)
 }
 
+/// A task's result as its record keeps it: the SQL the next task's text is given (`results`), e.g. `arrow_cast('6', 'Int64')`.
+/// The column shows the value itself: `6`, a text unquoted (its doubled quotes made one), NULL as NULL. Anything else as it is.
+fn shown_result(sql: &str) -> Option<String> {
+    let Some(inner) = sql.strip_prefix("arrow_cast(").and_then(|s| s.strip_suffix(')')) else { return Some(sql.to_string()) };
+    let Some((value, _)) = inner.rsplit_once(", '").filter(|(_, ty)| ty.ends_with('\'')) else { return Some(sql.to_string()) }; // (the type it is cast to is not shown)
+    match value {
+        "NULL" => None,
+        v if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') => Some(v[1..v.len() - 1].replace("''", "'")),
+        v => Some(v.to_string()),
+    }
+}
+
 #[cfg(test)]
 impl Kept {
     pub(crate) fn ticking(&self) -> &crate::jobs::Turns<()> { &self.ticking }
@@ -1716,7 +1728,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         ("state", t(&|_, (_, x)| Some(if x.suspended { "suspended" } else { "started" }.into()))),
         ("last_tick", at(&|i, _| ticks[i].as_ref().map(|t| t.at))),
         ("last_status", t(&|i, _| ticks[i].as_ref().map(|t| if t.done { t.status.clone().unwrap_or_else(|| "ok".into()) } else { "running".into() }))),
-        ("last_result", t(&|i, _| ticks[i].as_ref().and_then(|t| t.result.clone()))),
+        ("last_result", t(&|i, _| ticks[i].as_ref().and_then(|t| t.result.as_deref().and_then(shown_result)))),
         ("next_tick", at(&|i, x| next(i, x))),
     ])?;
     let mem = |b: RecordBatch| -> Result<Arc<dyn datafusion::catalog::TableProvider>> { Ok(Arc::new(MemTable::try_new(b.schema(), vec![vec![b]])?)) };
@@ -2136,6 +2148,16 @@ mod tests {
             assert_eq!(task.owner.is_some() && tick.owner.is_some(), by_owner, "{name}: another's UNDROP keeps no mark");
         }
         Ok(())
+    }
+
+    /// `last_result` shows the value its record keeps as SQL (`arrow_cast('6', 'Int64')`), not the cast; NULL is NULL.
+    #[test]
+    fn a_results_column_shows_the_value_not_its_cast() {
+        assert_eq!(shown_result("arrow_cast('6', 'Int64')").as_deref(), Some("6"));
+        assert_eq!(shown_result("arrow_cast('it''s', 'Utf8')").as_deref(), Some("it's"));
+        assert_eq!(shown_result("arrow_cast(NULL, 'Int64')"), None);
+        assert_eq!(shown_result("arrow_cast('2026-12-22T10:00:00', 'Timestamp(Microsecond, None)')").as_deref(), Some("2026-12-22T10:00:00"));
+        assert_eq!(shown_result("make_array(1, 2)").as_deref(), Some("make_array(1, 2)"), "other calls as they are");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

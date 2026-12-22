@@ -119,3 +119,33 @@ SELECT revenue FROM mp_paid
 
 statement error 0A000
 CREATE VIEW mp_rec AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n, count(*) AS MEASURE c FROM r
+
+# A procedure's IF whose condition starts with a parenthesis is a statement when its THEN follows (script.rs `called`):
+# the block closes at END IF, so the DELETE after it is in the block and runs only when called, not when made.
+statement ok
+CREATE TABLE ifp_h (x INT)
+
+statement ok
+CREATE TABLE ifp_orders (x INT)
+
+statement ok
+INSERT INTO ifp_orders VALUES (1), (2)
+
+statement ok
+CREATE PROCEDURE ifp_clear() AS BEGIN IF (SELECT count(*) FROM ifp_h) > 0 THEN DELETE FROM ifp_orders WHERE x = 1; END IF; DELETE FROM ifp_orders; END
+
+query I
+SELECT count(*) FROM ifp_orders
+----
+2
+
+statement ok
+INSERT INTO ifp_h VALUES (1)
+
+statement ok
+CALL ifp_clear()
+
+query I
+SELECT count(*) FROM ifp_orders
+----
+0
