@@ -182,6 +182,9 @@ impl Pg {
         let by = Instant::now() + SIGN_IN_WITHIN;
         let Ok(Ok(Some(client))) = tokio::time::timeout_at(by, negotiate_tls(socket, tls)).await else { return }; // (gone, too slow, or asking for a TLS this door hasn't)
         let was = client.into_parts();
+        if matches!(was.io, MaybeTls::Tls(_)) && !was.read_buf.is_empty() {
+            return; // (what came in the clear behind the request for TLS is anyone's on the way, never the client's own words: as Postgres, CVE-2021-23214)
+        }
         let mut parts = FramedParts::new(Socket::new(was.io), was.codec);
         (parts.read_buf, parts.write_buf) = (was.read_buf, was.write_buf);
         self.serve(Framed::from_parts(parts), by).await;

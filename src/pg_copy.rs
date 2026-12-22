@@ -100,7 +100,7 @@ pub(crate) fn options(p: &mut Parser, to: bool) -> anyhow::Result<(String, Lines
                 return Err(coded("42601", format!("cannot specify {name} in BINARY mode")));
             }
             if header != Header::No {
-                return Err(coded("0A000", "cannot specify HEADER in BINARY mode"));
+                return Err(coded("0A000", "cannot specify HEADER in BINARY mode")); // (Postgres's own words)
             }
         }
         _ => return Err(coded("22023", format!("COPY format \"{format}\" not recognized"))),

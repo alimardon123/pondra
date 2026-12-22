@@ -16973,6 +16973,7 @@ def safety():
             s.close()
     start = lambda: (lambda b: struct.pack(">i", len(b) + 4) + b)(struct.pack(">i", 196608) + b"user\0admin\0database\0lake\0\0")
     pg_tls = raw(P + 10, [start()], wrap=True, first=struct.pack(">ii", 8, 80877103))
+    pg_ahead = raw(P + 10, [], wrap=True, first=struct.pack(">ii", 8, 80877103) + start())  # (a sign-in in the clear, sent ahead of the TLS it asks for: anyone's on the way)
     pg_away = raw(P + 10, [start()], source=away) if away else b""
     versions = struct.pack(">hhi", 18, 0, 7) + struct.pack(">h", 1) + b"t"
     kafka_tls = raw(P + 20, [struct.pack(">i", len(versions)) + versions], wrap=True)
@@ -16980,10 +16981,12 @@ def safety():
     client = fl.connect(f"grpc+tls://127.0.0.1:{P + 30}", tls_root_certs=open(ca, "rb").read())
     flight_tls = client.do_get(fl.Ticket(json.dumps({"sql": "SELECT 1 AS x"}).encode())).read_all().to_pylist()
     flight_away = raw(P + 30, [b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes(9)], source=away) if away else b""
-    info["doors"] = {"pg away": pg_away[:120], "kafka away": kafka_away[:40], "flight away": flight_away[:40]}
+    info["doors"] = {"pg away": pg_away[:120], "pg ahead of its TLS": pg_ahead[:40], "kafka away": kafka_away[:40], "flight away": flight_away[:40]}
     checks["Postgres (sslmode=verify-full), Kafka (SSL) and Flight (grpc+tls) take TLS; plain from another machine refused"] = pg_ssl and b"Z\x00\x00\x00\x05I" in pg_tls \
         and kafka_tls[4:8] == struct.pack(">i", 7) and flight_tls == [{"x": 1}] \
         and (not away or (b"28000" in pg_away and b"takes TLS" in pg_away and kafka_away[:4] != struct.pack(">i", len(kafka_away) - 4) and not flight_away.startswith(b"\x00\x00")))
+
+    checks["what comes in the clear behind Postgres's request for TLS is never read as the client's own words"] = b"R\x00\x00" not in pg_ahead and b"Z\x00" not in pg_ahead and pg_ahead != b"no TLS"
 
     # Under PONDRA_TLS=optional a plain connection from another machine is taken, and carries a token, never a
     # password (S29): HTTP Basic and POST /login 403, Kafka's SASL/PLAIN refused saying so; over TLS, or from

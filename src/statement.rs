@@ -500,8 +500,8 @@ impl Reading {
             return;
         }
         match crate::text::control(one) {
-            Some("COMMIT") => (self.now, self.began) = (self.kept, self.kept),
-            Some("ROLLBACK") => (self.now, self.kept) = (self.began, self.began),
+            Some("COMMIT" | "COMMIT AND CHAIN") => (self.now, self.began) = (self.kept, self.kept),
+            Some("ROLLBACK" | "ROLLBACK AND CHAIN") => (self.now, self.kept) = (self.began, self.began),
             Some(control @ ("SAVEPOINT" | "RELEASE" | "ROLLBACK TO")) => {
                 let Ok(name) = crate::rules::txn::savepoint_name(one) else { return }; // (refused as it runs)
                 if control == "SAVEPOINT" {
@@ -1925,7 +1925,7 @@ mod tests {
         // `SELECT 7 / 2`, read as Spark SQL where the answer has an S, as Pondra's where it has a P)
         for (sql, want) in [
             ("?; SET LOCAL language = 'spark'; ?; ?", "PSS"), ("BEGIN; SET LOCAL language = 'spark'; ?; COMMIT; ?", "SP"), ("BEGIN; SET LOCAL language = 'spark'; ?; END; ?", "SP"),
-            ("BEGIN; SET language = 'spark'; ?; COMMIT; ?; ROLLBACK; ?", "SSS"), ("BEGIN; SET language = 'spark'; ?; ROLLBACK; ?", "SP"), ("SET language = 'spark'; ROLLBACK; ?", "P"),
+            ("BEGIN; SET language = 'spark'; ?; COMMIT; ?; ROLLBACK; ?", "SSS"), ("BEGIN; SET LOCAL language = 'spark'; ?; COMMIT AND CHAIN; ?; COMMIT", "SP"), ("BEGIN; SET language = 'spark'; ?; ROLLBACK; ?", "SP"), ("SET language = 'spark'; ROLLBACK; ?", "P"),
             ("SET language = 'spark'; SET LOCAL language = 'pondra'; ?; COMMIT; ?", "PS"), ("SET language = 'spark'; ?; SET language = DEFAULT; ?", "SP"),
             ("BEGIN; SAVEPOINT a; SET language = 'spark'; ?; ROLLBACK TO a; ?; COMMIT; ?", "SPP"), ("BEGIN; SAVEPOINT a; SET language = 'spark'; SAVEPOINT a; ?; RELEASE a; ROLLBACK TO a; ?", "SP"),
         ] {

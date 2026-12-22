@@ -290,7 +290,7 @@ fn startup_settings(sent: &std::collections::HashMap<String, String>) -> anyhow:
         match crate::settings::on(value) {
             Some(false) => {}
             None if value != "database" => return Err(crate::codes::coded("22023", format!("invalid value for parameter \"replication\": \"{value}\""))),
-            _ => return Err(crate::codes::coded("0A000", format!("replication = '{value}': a replication connection isn't built here"))),
+            _ => return Err(crate::codes::coded("0A000", format!("replication = '{value}': there is no replication connection here: read a table's changes with SELECT * FROM changes(t)"))),
         }
     }
     Ok(settings)
@@ -3739,6 +3739,7 @@ mod tests {
             Some(Forget::One(n)) => n,
             Some(Forget::All) => "(all)".into(),
             Some(Forget::Everything) => "(everything)".into(),
+            Some(Forget::Portals(n)) => format!("(portals {n})"),
             None => "-".into(),
         };
         let cases = [("DISCARD ALL", "(everything)"), ("/* a pooler's */ discard all;", "(everything)"), ("DEALLOCATE ALL", "(all)"),
