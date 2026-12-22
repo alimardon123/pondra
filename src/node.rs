@@ -5993,14 +5993,15 @@ mod tests {
     /// it hasn't (42703).
     #[test]
     fn an_added_primary_key_writes_the_table_again_under_it() {
-        // (its steps are statements run inside the ALTER's own (`rewritten_on_node`), as a CREATE OR REPLACE's are: in a debug
-        // build two statements' frames pass the 8 MiB a node's thread has, as `page.rs`'s joined steps do)
-        std::thread::Builder::new()
-            .stack_size(32 << 20)
-            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(added_primary_key_steps()))
-            .unwrap()
-            .join()
-            .unwrap();
+        on_a_deep_stack(added_primary_key_steps)
+    }
+
+    /// Runs `steps` of an ALTER that makes its table again, on a stack of 32 MiB: its steps are statements run inside the ALTER's
+    /// own (`rewritten_on_node`), as a CREATE OR REPLACE's are, and in a debug build two statements' frames pass the 8 MiB a
+    /// node's thread has, as `page.rs`'s joined steps do.
+    fn on_a_deep_stack<F: std::future::Future<Output = ()> + 'static>(steps: fn() -> F) {
+        let run = move || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(steps());
+        std::thread::Builder::new().stack_size(32 << 20).spawn(run).unwrap().join().unwrap();
     }
 
     async fn added_primary_key_steps() {
@@ -6066,12 +6067,7 @@ mod tests {
     /// again under its job adds nothing.
     #[test]
     fn an_added_column_gives_the_rows_there_its_value() {
-        std::thread::Builder::new()
-            .stack_size(32 << 20) // (as `an_added_primary_key_writes_the_table_again_under_it`'s)
-            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(added_column_steps()))
-            .unwrap()
-            .join()
-            .unwrap();
+        on_a_deep_stack(added_column_steps)
     }
 
     async fn added_column_steps() {
@@ -6225,6 +6221,128 @@ mod tests {
             steps(&["BEGIN", "ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 8", "INSERT INTO t (id) VALUES (2)", "CREATE TABLE made (id BIGINT)", "ALTER TABLE made ADD COLUMN c INT NOT NULL DEFAULT 4", "INSERT INTO made (id) VALUES (1)", "COMMIT"]).await;
             assert_eq!(run("SELECT * FROM t").await, "2 7 8");
             assert_eq!(run("SELECT * FROM made").await, "1 4");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An ALTER that writes its table again is refused for a row that came while it copied, though the log let that row's
+    /// segment go meanwhile (a minute after its rows are in files, which a big table's copy outlasts), and not for a table nobody
+    /// wrote (`replace::written_since`, invariant 535).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_written_during_a_long_copy_is_seen_once_the_log_let_it_go() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let since = |table: &'static str, at: u64| {
+                let lake = app.lake.clone();
+                async move {
+                    let m = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await.unwrap().unwrap();
+                    crate::replace::written_since(&lake, table, &m, at).await.unwrap()
+                }
+            };
+            for sql in ["CREATE TABLE t (id BIGINT)", "CREATE TABLE quiet (id BIGINT)", "INSERT INTO t VALUES (1)", "INSERT INTO quiet VALUES (1)", "CHECKPOINT"] {
+                run(sql).await;
+            }
+            let at = app.lake.visible(); // (the copy's rows: those of this commit)
+            assert!(!since("t", at).await && !since("quiet", at).await);
+            run("INSERT INTO t VALUES (2)").await;
+            assert!(since("t", at).await && !since("quiet", at).await, "in the log");
+            run("CHECKPOINT").await;
+            for _ in 0..3 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await; // (a floor counts once it has held for the grace: here none)
+                crate::tier::expire(&app.lake, 0).await.unwrap();
+            }
+            assert!(app.lake.segments_after(at).await.unwrap().is_empty(), "the log let it go");
+            assert!(since("t", at).await, "its row 2 is in none of the copy's");
+            assert!(!since("quiet", at).await);
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An ALTER that writes its table again copies the lake's rows, not those of the session's temporary view or table of the
+    /// name, which would take their place for good (`temp::aside`); and one of a table renamed since its identity was made, its
+    /// column too, goes on by the same sequence.
+    #[test]
+    fn a_table_made_again_keeps_its_own_rows_and_numbers() {
+        on_a_deep_stack(own_rows_steps)
+    }
+
+    async fn own_rows_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            for sql in ["CREATE TABLE t (n BIGINT)", "INSERT INTO t VALUES (1), (2)", "CREATE TABLE u (n BIGINT)", "INSERT INTO u VALUES (1), (2)"] {
+                run(sql).await;
+            }
+            for sql in ["CREATE TEMP VIEW t AS SELECT 9 AS n", "CREATE TEMP TABLE u (n BIGINT)", "ALTER TABLE public.t ADD COLUMN c INT NOT NULL DEFAULT 7", "ALTER TABLE public.t ADD PRIMARY KEY (n)", "ALTER TABLE public.u ADD COLUMN c INT NOT NULL DEFAULT 7"] {
+                in_session(&app, "temps-1", sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            assert_eq!(run("SELECT n, c FROM t ORDER BY n").await, "1 7\n2 7");
+            assert_eq!(run("SELECT n, c FROM u ORDER BY n").await, "1 7\n2 7", "the session's u is empty, the lake's isn't");
+
+            for sql in ["CREATE TABLE a (id BIGINT GENERATED ALWAYS AS IDENTITY, v INT)", "INSERT INTO a (v) VALUES (1), (2)", "ALTER TABLE a RENAME TO b", "ALTER TABLE b RENAME COLUMN id TO k", "ALTER TABLE b ADD COLUMN c INT NOT NULL DEFAULT 7", "INSERT INTO b (v) VALUES (3)"] {
+                run(sql).await;
+            }
+            assert_eq!(run("SELECT k, v, c FROM b ORDER BY v").await, "1 1 7\n2 2 7\n3 3 7");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An ALTER that writes its table again, refused at its last step ("try again") and sent again under its job, copies every row
+    /// again (`replace::run_of`, invariant 535): the rows its first run wrote went with the table it staged. Sent once more, it is
+    /// done already.
+    #[test]
+    fn an_alter_sent_again_after_its_copy_keeps_every_row() {
+        on_a_deep_stack(sent_again_steps)
+    }
+
+    async fn sent_again_steps() {
+        use crate::write::Stmt;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (n BIGINT)", "INSERT INTO t VALUES (1), (2)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for (sql, job) in [("ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 7", "adds"), ("ALTER TABLE t ADD PRIMARY KEY (n)", "keys")] {
+                let stmt = crate::write::parse(sql).unwrap();
+                let first = crate::replace::run_of(job);
+                let (on, by, at_job) = (app.clone(), node.clone(), first.clone());
+                let refusing = move |s: Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
+                    let (on, by, at_job) = (on.clone(), by.clone(), at_job.clone());
+                    Box::pin(async move {
+                        if matches!(&s, Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::ReplaceTable { .. }])) {
+                            return Err(crate::codes::coded("40001", "a write came while it ran (try again)"));
+                        }
+                        crate::write::on_node(&on, s, Some(at_job), &by).await
+                    })
+                };
+                let mut armed = |_: &str| {};
+                let out = match &stmt {
+                    Stmt::AddKey(table, key) => Box::pin(crate::replace::add_key(&refusing, &app, table, key, &first, &mut armed, &node)).await,
+                    Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&refusing, &app, table, f, identity.as_ref(), *if_not_exists, &first, &mut armed, &node)).await,
+                    _ => unreachable!("{sql}"),
+                };
+                let e = out.expect_err("refused once its rows were copied");
+                assert_eq!(crate::codes::of(&e), "40001", "{sql}: {e:#}");
+
+                let sent = || crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.to_string()), &node);
+                sent().await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert_eq!(run_sql(&app, &node, "SELECT n, c FROM t ORDER BY n").await.unwrap(), "1 7\n2 7", "{sql}");
+                let again = sent().await.unwrap();
+                assert_eq!(again["duplicate"], true, "{sql}: {again}");
+            }
             marks.abort();
         }
         .await

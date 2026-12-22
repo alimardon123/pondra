@@ -28,7 +28,10 @@ engines that read the table's Delta and Iceberg copies.
 4. **`NOT NULL` with no `DEFAULT` is refused while a row is there** (23502, in Postgres's words).
 5. **No row shaped before the column lands after it** (invariant 535). The entry keeps the id of its last such `ADD COLUMN`
    (`TableMeta::filled`), one of the ids a write's rows are held to, beside its EXPECTs' and links'. A write on its way
-   through the ALTER is shaped again, or refused with 40001.
+   through the ALTER is shaped again, or refused with 40001. So is another engine's commit whose files were read before it.
+   And no row is lost: a row that came while a table was copied refuses the ALTER (`replace::written_since`), whether the
+   log still has it or not, and an ALTER sent again under its job copies every row again (`replace::run_of`). The rows are
+   the lake's, never those of a session's temporary table or view of the name (`temp::aside`).
 6. **`ADD COLUMN c type` alone changes the entry and nothing else**, as before.
 7. A project's apply adds a column as the project says it, with its `NOT NULL`, `DEFAULT` or identity. It left them out.
 
@@ -36,7 +39,10 @@ engines that read the table's Delta and Iceberg copies.
 
 - A table with rows takes as long as it is big, for a constant too, and its rows have new `_row_id`s and `_created_at`s,
   as after `ADD PRIMARY KEY`. The table as it was stays readable with `AT`, as long as its past is kept.
-- It takes no lock: a write to the table meanwhile refuses the ALTER (40001) where Postgres has the write wait.
+- It takes no lock: a write to the table meanwhile refuses the ALTER (40001) where Postgres has the write wait. One that
+  runs longer than the log keeps its segments (a minute) may also be refused, once, for rows written shortly before it.
+- What reads a table's changes goes on from the new table: a feed or a Kafka consumer that hadn't read the changes from
+  before the ALTER doesn't see them, as after `ADD PRIMARY KEY`.
 - In a transaction, one of a table with rows runs at once, with the notice that says so, and so does one with an identity,
   whose sequence is made at once. It is refused where the transaction wrote the table.
 - Several actions in one ALTER of a table with rows run one after another, a rewrite each. What is wrong with a column's
@@ -49,7 +55,8 @@ engines that read the table's Delta and Iceberg copies.
 ## Consequences
 
 - The entry has one new field, written only once a table has such a column, so no other lake changes. While nodes of two
-  releases run on one lake: a leader from before refuses the statement; a node from before writes nothing to such a table
-  (40001) until it is upgraded; and one that writes the entry again drops the id, so that a row on its way through the ALTER
-  just then may land without the value.
+  releases run on one lake: a leader from before refuses the statement for a table with no rows, and takes it for one with
+  rows, without the id; a node from before writes nothing to a table that has the id (40001) until it is upgraded; and one
+  that writes the entry again drops the id. Where the id is not there, a row on its way through the ALTER may land without
+  the value. So: upgrade every node, then add such columns.
 - Keeping a constant beside the table, so a big one takes it at once, can come later without changing what a statement says.
