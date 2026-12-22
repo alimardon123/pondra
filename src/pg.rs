@@ -1573,7 +1573,9 @@ impl Backend {
             // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
             // table's each replacing its key's: `txn::copied`)
             (Some(writer), Some(id)) => {
-                let shaped = writer.shape(rows).await.map_err(|r| err(r.into()))?;
+                // (shaped in the session, whose transaction may count an identity of its own, `txn::own_counter`, and holds the
+                // parents its rows name)
+                let shaped = crate::temp::SESSION.scope(self.named(), writer.shape(rows)).await.map_err(|r| err(r.into()))?;
                 let n = shaped.rows().num_rows() as u64;
                 let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &table, shaped, writer.rules(), id, &mut p.kept_bytes, &author));
                 crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
