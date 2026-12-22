@@ -326,7 +326,16 @@ impl Cluster {
                 }
                 let beat = said().into_iter().fold(Call::post(format!("/cluster/beat?from={}", self.addr), bytes::Bytes::new()), |c, (k, at)| c.header(k, at.to_string())).header(crate::format::OFFERS_HEADER, crate::format::offers_header(&self.node.reported()));
                 let sent = Instant::now();
-                let answer = crate::calls::call(&self.node, &self.leader.addr, beat.timeout(Duration::from_secs(2))).await;
+                // (a leader started again at its own address claims the next term at once, and answers nothing until it has its
+                // members' copies (`replica::recover`): while a beat after a missed one waits there, that term is looked for, so
+                // this member follows it while that leader opens the lake, not once its lease is out)
+                let answer = tokio::select! {
+                    answer = crate::calls::call(&self.node, &self.leader.addr, beat.timeout(Duration::from_secs(2))) => answer,
+                    t = self.next(&store), if missed && self.may_lead && self.leader_ok() => {
+                        self.before_following(Some(&t), &said).await;
+                        self.node.life.restart(&format!("term {} has a newer leader", t.n), &[])
+                    }
+                };
                 missed = !answer.as_ref().is_ok_and(|r| r.ok() || r.headers.contains_key(CUT_OFF_HEADER)); // (a leader cut off answers: its branch below keeps its pace)
                 // (refused at once: nothing listens at the leader's address. Answered with an error, or not in time: a
                 // process may be there, slow to reach)
@@ -418,6 +427,19 @@ impl Cluster {
                 }
             }
         });
+    }
+
+    /// The term after our leader's, once one is claimed: looked for every quarter of a second, a request each.
+    async fn next(&self, store: &Store) -> Term {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if !crate::terms::claimed(store, self.leader.n + 1).await {
+                continue;
+            }
+            if let Some(t) = latest(store).await.ok().flatten().filter(|t| t.n > self.leader.n) {
+                return t;
+            }
+        }
     }
 
     /// Read-only nodes: no heartbeat, no vote, no takeover. They only notice when leadership
@@ -1024,6 +1046,63 @@ mod tests {
             assert_eq!((c.leader.n, c.leader.addr.as_str(), dial.0.load(SeqCst)), (1, "10.0.0.3:8080", asked), "found: {found}");
         }
         leads.claims.clear();
+    }
+
+    /// A leader killed and started again at its own address claims the next term and answers no beat until it has its
+    /// members' copies. A follower whose beat waits there finds that term and follows it, long before its lease on the old
+    /// one is out.
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_finds_the_next_term_while_its_beat_waits() {
+        use super::{Call, Duration, Term};
+        use crate::calls::{Dial, Reply};
+        use crate::lifecycle::{Beside, Lifecycle, Unhosted};
+        use crate::node_state::{Given, NodeState};
+        use futures::future::BoxFuture;
+        use std::sync::{atomic::AtomicUsize, atomic::Ordering::SeqCst, Arc};
+        /// Refused once (the leader was killed), then never answered (it starts again).
+        #[derive(Default)]
+        struct Starts(AtomicUsize);
+        impl Dial for Starts {
+            fn url(&self, to: &str) -> String { to.into() }
+            fn unreached(&self, _: &anyhow::Error) -> bool { true }
+            fn unsent(&self, _: &anyhow::Error) -> bool { true }
+            fn call<'a>(&'a self, _: &'a NodeState, _: &'a str, _: Call) -> BoxFuture<'a, anyhow::Result<Reply>> {
+                let refused = self.0.fetch_add(1, SeqCst) == 0;
+                Box::pin(async move {
+                    if !refused {
+                        std::future::pending::<()>().await;
+                    }
+                    anyhow::bail!("refused")
+                })
+            }
+        }
+        /// A host that starts a node beside, and says which.
+        struct Hosts(tokio::sync::mpsc::UnboundedSender<Beside>);
+        impl Lifecycle for Hosts {
+            fn stop(&self, why: String) { Unhosted.stop(why) }
+            fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! { Unhosted.restart(why, carried) }
+            fn say(&self, line: &str) { Unhosted.say(line) }
+            fn one_off(&self) -> bool { false }
+            fn owns_process(&self) -> bool { true }
+            fn program(&self) -> anyhow::Result<std::path::PathBuf> { Unhosted.program() }
+            fn lead_elsewhere<'a>(&'a self, dir: &'a str, reaches: &'a crate::reaches::Reaches) -> BoxFuture<'a, anyhow::Result<()>> { Unhosted.lead_elsewhere(dir, reaches) }
+            fn hand_over(&self, _: &str, beside: Beside) -> bool { self.0.send(beside).is_ok() }
+        }
+        let store: super::Store = Arc::new(object_store::memory::InMemory::new());
+        let (again, at) = (NodeState::unhosted(), "10.0.0.1:8080");
+        super::mark_alive(&store, 9_121).await.unwrap(); // (the old term's mark is fresh: only the next term says it is over)
+        super::claim(&store, 9_122, at, again.at("memory://next")).await.unwrap().expect("the next term");
+        let (tx, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let given = Given { dial: Some(Arc::new(Starts::default())), ..Default::default() };
+        let node = NodeState::claiming(Arc::new(Hosts(tx)), crate::settings::Values::now(), Default::default(), &given);
+        let old = Term { n: 9_121, addr: at.into(), lock: String::new(), bell: false };
+        let c = super::made("10.0.0.2:8080", old, false, true, false, (false, false), node.clone());
+        let t0 = tokio::time::Instant::now();
+        c.follow(store, "memory://next", Default::default(), Box::new(|_| {}), Arc::new(|| None), &node);
+        let beside = tokio::time::timeout(Duration::from_secs(60), told.recv()).await.expect("it follows");
+        assert_eq!(beside, Some(Beside::Follow));
+        assert!(t0.elapsed() < Duration::from_secs(2), "a beat, then a quarter of a second into the next: {:?}", t0.elapsed());
+        again.claims.clear();
     }
 
     /// A leader followers can't reach but that answers its bell keeps its term; one that answered once and then hung is

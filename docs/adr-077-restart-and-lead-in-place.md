@@ -71,7 +71,9 @@ it → the old node retires (`Node::retire`): its running requests and spread pa
 - **Without asking its leader first** (2026-12-22). A new leader first asks each member for its copies of what the bucket may
   lack (`replica::recover`). The node beside a member gave them only once it had started, and that start asked first
   whether the leader answers: each waited for the other, for seconds on a slow bucket. It now follows the term its old node
-  found, as it is (`Cluster::join`, `found`; invariant 517).
+  found, as it is (`Cluster::join`, `found`; invariant 517). A leader started again at its own address answers no beat
+  before that either: a member whose beat waits there looks for the next term meanwhile (`Cluster::next`), and follows it
+  while that leader still opens the lake, not once its lease on the old one is out.
 - A start beside that fails gives the term's lock back (the claims say it is coming back), and the start in place after
   it takes the term back: a failure costs what a claim costs now (`PONDRA_TEST_FAIL_BESIDE` makes one for a test). A
   follower's failed start beside halts its old node at once, cutting its statements where today they'd drain, and then it
