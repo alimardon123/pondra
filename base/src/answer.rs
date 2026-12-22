@@ -1612,7 +1612,7 @@ mod tests {
     /// all short enough to be in their views; its values are the same, NULLs too.
     #[test]
     fn a_batch_names_each_buffer_of_its_strings_once() {
-        use datafusion::arrow::array::{AsArray, ListArray, StructArray};
+        use datafusion::arrow::array::{Array, AsArray, ListArray, StructArray};
         use datafusion::arrow::buffer::OffsetBuffer;
         let batch = |texts: Vec<Option<String>>| RecordBatch::try_from_iter_with_nullable([("s", Arc::new(StringViewArray::from(texts)) as ArrayRef, true)]).unwrap();
         let buffers = |b: &RecordBatch| b.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().data_buffers().len();
