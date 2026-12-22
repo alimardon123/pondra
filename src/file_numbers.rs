@@ -128,26 +128,30 @@ fn power(text: &str) -> Option<i64> {
     Some(if text.starts_with('-') { -n } else { n })
 }
 
-/// DataFusion's JSON format (a row a line), its files read by `JsonText`.
+/// DataFusion's JSON format (a row a line), its files read by `JsonText`. `guessed`: its columns come from a sample of its
+/// first rows, not from what the query or the table declares, so a key the sample lacked is refused when every column is read.
 #[derive(Debug)]
-pub struct Json(pub JsonFormat);
+pub struct Json {
+    pub format: JsonFormat,
+    pub guessed: bool,
+}
 
 #[async_trait::async_trait]
 impl FileFormat for Json {
-    fn get_ext(&self) -> String { self.0.get_ext() }
+    fn get_ext(&self) -> String { self.format.get_ext() }
 
-    fn get_ext_with_compression(&self, c: &FileCompressionType) -> Result<String> { self.0.get_ext_with_compression(c) }
+    fn get_ext_with_compression(&self, c: &FileCompressionType) -> Result<String> { self.format.get_ext_with_compression(c) }
 
-    fn compression_type(&self) -> Option<FileCompressionType> { self.0.compression_type() }
+    fn compression_type(&self) -> Option<FileCompressionType> { self.format.compression_type() }
 
-    async fn infer_schema(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> Result<SchemaRef> { self.0.infer_schema(state, store, objects).await }
+    async fn infer_schema(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> Result<SchemaRef> { self.format.infer_schema(state, store, objects).await }
 
-    async fn infer_stats(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, schema: SchemaRef, object: &ObjectMeta) -> Result<Statistics> { self.0.infer_stats(state, store, schema, object).await }
+    async fn infer_stats(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, schema: SchemaRef, object: &ObjectMeta) -> Result<Statistics> { self.format.infer_stats(state, store, schema, object).await }
 
-    async fn create_physical_plan(&self, state: &dyn Session, conf: FileScanConfig) -> Result<Arc<dyn ExecutionPlan>> { self.0.create_physical_plan(state, conf).await }
+    async fn create_physical_plan(&self, state: &dyn Session, conf: FileScanConfig) -> Result<Arc<dyn ExecutionPlan>> { self.format.create_physical_plan(state, conf).await }
 
     fn file_source(&self, table: TableSchema) -> Arc<dyn FileSource> {
-        Arc::new(JsonText { projection: SplitProjection::unprojected(&table), table, rows: 8192, metrics: ExecutionPlanMetricsSet::new() })
+        Arc::new(JsonText { projection: SplitProjection::unprojected(&table), table, rows: 8192, metrics: ExecutionPlanMetricsSet::new(), guessed: self.guessed })
     }
 }
 
@@ -158,13 +162,18 @@ struct JsonText {
     projection: SplitProjection,
     rows: usize,
     metrics: ExecutionPlanMetricsSet,
+    guessed: bool,
 }
 
 impl FileSource for JsonText {
     fn create_file_opener(&self, store: Arc<dyn ObjectStore>, conf: &FileScanConfig, _: usize) -> Result<Arc<dyn FileOpener>> {
-        let columns = Arc::new(self.table.file_schema().project(&self.projection.file_indices)?);
-        let opener = Arc::new(Opener { store, columns, rows: self.rows, compression: conf.file_compression_type });
-        ProjectionOpener::try_new(self.projection.clone(), opener, self.table.file_schema())
+        let file = self.table.file_schema();
+        // (Arrow refuses a key no column has, at any depth, so only when every column is read: a query that names some of them
+        // is never refused for a key it doesn't read, and a declared table leaves out what it leaves out on purpose)
+        let strict = self.guessed && !file.fields().is_empty() && self.projection.file_indices.len() == file.fields().len();
+        let columns = Arc::new(file.project(&self.projection.file_indices)?);
+        let opener = Arc::new(Opener { store, columns, rows: self.rows, compression: conf.file_compression_type, strict });
+        ProjectionOpener::try_new(self.projection.clone(), opener, file)
     }
 
     fn table_schema(&self) -> &TableSchema { &self.table }
@@ -192,13 +201,14 @@ struct Opener {
     columns: SchemaRef,
     rows: usize,
     compression: FileCompressionType,
+    strict: bool,
 }
 
 impl FileOpener for Opener {
     /// A file, or the lines that start in a range of its bytes.
     fn open(&self, file: PartitionedFile) -> Result<FileOpenFuture> {
         let (store, compression) = (self.store.clone(), self.compression);
-        let reader = ReaderBuilder::new(self.columns.clone()).with_coerce_primitive(true).with_batch_size(self.rows);
+        let reader = ReaderBuilder::new(self.columns.clone()).with_coerce_primitive(true).with_strict_mode(self.strict).with_batch_size(self.rows);
         Ok(Box::pin(async move {
             let (at, size) = (file.object_meta.location, file.object_meta.size);
             let bytes = match file.range {
@@ -209,9 +219,28 @@ impl FileOpener for Opener {
                 },
             };
             let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?.fuse();
-            Ok(deserialize_stream(bytes, DecoderDeserializer::new(JsonDecoder::new(reader.build_decoder()?))).map_err(DataFusionError::from).boxed())
+            Ok(deserialize_stream(bytes, DecoderDeserializer::new(JsonDecoder::new(reader.build_decoder()?))).map_err(late_key).boxed())
         }))
     }
+}
+
+/// A key no column has, which the strict reader refuses (`column 'k' missing from schema`, with `whilst decoding field 'o': `
+/// before it for each object it is in): named, with the way out, as a query reads it. The sample is the first rows, so a key
+/// that comes later is the file's, not a fault of the query. Any other error as it is.
+fn late_key(e: ArrowError) -> DataFusionError {
+    let ArrowError::JsonError(text) = &e else { return e.into() };
+    let (mut rest, mut objects) = (text.as_str(), vec![]);
+    while let Some(after) = rest.strip_prefix("whilst decoding field '") {
+        let Some((field, tail)) = after.split_once("': ") else { return e.into() };
+        objects.push(field);
+        rest = tail;
+    }
+    let Some(key) = rest.strip_prefix("column '").and_then(|r| r.strip_suffix("' missing from schema")) else { return e.into() };
+    let words = match objects.first() {
+        None => format!("{key}: a key the first rows don't have: name it, read_json(…, types => {{'{key}': 'VARCHAR'}}), or every column you want, columns => {{…}}"),
+        Some(top) => format!("{}.{key}: a key the first rows don't have: name {top}'s type, read_json(…, types => {{'{top}': 'STRUCT(…)'}}), or every column you want, columns => {{…}}", objects.join(".")),
+    };
+    DataFusionError::External(Box::new(crate::codes::Violation(words, "22P02")))
 }
 
 /// A file read 4 MB at a time.
@@ -261,6 +290,52 @@ mod tests {
         for (text, p, s) in [("123456789.5", 10, 2), ("999.5", 3, 0), ("1e400", 38, 0), ("100000000000000000000000000000000000000", 38, 0)] {
             assert!(read(text, p, s).unwrap_err().contains(&format!("parse decimal overflow ({text})")), "{text}");
         }
+    }
+
+    /// The rows Arrow's reader reads of `text` with `schema`, strict or not: the error it gives as it gives it.
+    fn decode(schema: SchemaRef, strict: bool, text: &str) -> Result<usize, ArrowError> {
+        let reader = ReaderBuilder::new(schema).with_strict_mode(strict).build(text.as_bytes())?;
+        Ok(reader.collect::<Result<Vec<_>, ArrowError>>()?.iter().map(|b| b.num_rows()).sum())
+    }
+
+    #[test]
+    fn a_key_no_column_has_is_refused_by_name_when_every_column_is_read() {
+        use datafusion::arrow::datatypes::{Field, Schema};
+        let id = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let late = "{\"id\": 1, \"late\": 2}\n{\"id\": 2}\n";
+        // (the whole file's columns, `id` alone: the strict reader refuses `late`; with `strict` off it is left out, as a partial read has it)
+        assert_eq!(decode(id.clone(), false, late).ok(), Some(2));
+        let Err(e) = decode(id.clone(), true, late) else { panic!("a key no column has is read") };
+        assert_eq!(e.to_string(), "Json error: column 'late' missing from schema");
+        let DataFusionError::External(v) = late_key(e) else { panic!("refused as a value, not as a read") };
+        let v = v.downcast_ref::<crate::codes::Violation>().expect("a violation");
+        assert_eq!((v.0.as_str(), v.1), ("late: a key the first rows don't have: name it, read_json(…, types => {'late': 'VARCHAR'}), or every column you want, columns => {…}", "22P02"));
+        // (a key the schema has is read, so a whole file's keys that all have a column are fine)
+        assert_eq!(decode(Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("late", DataType::Int64, true)])), true, late).ok(), Some(2));
+    }
+
+    #[test]
+    fn a_nested_key_no_column_has_is_named_by_its_object() {
+        use datafusion::arrow::datatypes::{Field, Schema};
+        let o = |fields: Vec<Field>| Field::new_struct("o", fields, true);
+        let whole = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), o(vec![Field::new("a", DataType::Int64, true)])]));
+        let text = "{\"id\": 1, \"o\": {\"a\": 1, \"b\": 2}}\n";
+        let Err(e) = decode(whole.clone(), true, text) else { panic!("a nested key no column has is read") };
+        assert_eq!(e.to_string(), "Json error: whilst decoding field 'o': column 'b' missing from schema");
+        let DataFusionError::External(v) = late_key(e) else { panic!("refused as a value, not as a read") };
+        let v = v.downcast_ref::<crate::codes::Violation>().expect("a violation");
+        assert_eq!(v.1, "22P02");
+        assert!(v.0.starts_with("o.b: a key the first rows don't have: name o's type, read_json(…, types => {'o': 'STRUCT(…)'}), or every column you want"), "{}", v.0);
+        // (every key of the object has a field: read)
+        let all = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), o(vec![Field::new("a", DataType::Int64, true), Field::new("b", DataType::Int64, true)])]));
+        assert_eq!(decode(all, true, text).ok(), Some(1));
+    }
+
+    #[test]
+    fn any_other_reader_error_is_as_it_was() {
+        let e = late_key(ArrowError::JsonError("expected string got 1".to_string()));
+        assert!(!matches!(e, DataFusionError::External(_)), "{e}");
+        assert!(!matches!(late_key(ArrowError::ParseError("x".to_string())), DataFusionError::External(_)));
     }
 
     #[test]
