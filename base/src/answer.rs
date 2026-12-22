@@ -1492,29 +1492,32 @@ pub fn stored(t: &DataType) -> DataType {
     }
 }
 
+/// The type `storable` writes a column of type `t` as.
+pub fn storable_type(t: &DataType) -> DataType {
+    use datafusion::arrow::datatypes::IntervalUnit;
+    let item = |f: &std::sync::Arc<Field>| std::sync::Arc::new(f.as_ref().clone().with_data_type(storable_type(f.data_type())));
+    match t {
+        DataType::Interval(IntervalUnit::MonthDayNano) => DataType::Utf8,
+        DataType::List(f) => DataType::List(item(f)),
+        DataType::LargeList(f) => DataType::LargeList(item(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
+        DataType::Map(f, sorted) => DataType::Map(item(f), *sorted),
+        DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
+        t => t.clone(),
+    }
+}
+
 /// `batch` as Parquet can hold it. Parquet has no type for Arrow's intervals of months, days and
 /// nanoseconds (its own `INTERVAL` keeps milliseconds), so such a column is written as its text
 /// (`1 mons -2 days 3.000000004 secs`), which reads cast back to the table's type exactly. Written
 /// as it was, a table with an `INTERVAL` column never left the log, and its failing round stopped
 /// every other table's too.
 pub fn storable(batch: &RecordBatch) -> Result<RecordBatch> {
-    use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, Schema};
-    fn stored(t: &DataType) -> DataType {
-        let item = |f: &std::sync::Arc<Field>| std::sync::Arc::new(f.as_ref().clone().with_data_type(stored(f.data_type())));
-        match t {
-            DataType::Interval(IntervalUnit::MonthDayNano) => DataType::Utf8,
-            DataType::List(f) => DataType::List(item(f)),
-            DataType::LargeList(f) => DataType::LargeList(item(f)),
-            DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
-            DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
-            t => t.clone(),
-        }
-    }
     let schema = batch.schema();
-    if schema.fields().iter().all(|f| stored(f.data_type()) == *f.data_type()) {
+    if schema.fields().iter().all(|f| storable_type(f.data_type()) == *f.data_type()) {
         return Ok(batch.clone());
     }
-    let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone().with_data_type(stored(f.data_type()))).collect();
+    let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone().with_data_type(storable_type(f.data_type()))).collect();
     let columns = batch.columns().iter().zip(&fields).map(|(c, f)| datafusion::arrow::compute::cast(c, f.data_type())).collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(RecordBatch::try_new(std::sync::Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?)
 }
@@ -1951,5 +1954,24 @@ mod tests {
             assert_eq!(back, unmarked(&t), "{t}");
             assert!(!type_name(&t).contains("metadata"), "{}", type_name(&t));
         }
+    }
+
+    /// A map of intervals is written as text, its values as `storable` writes an interval, and reads back as the map.
+    #[test]
+    fn a_map_of_intervals_is_stored_as_text() {
+        use datafusion::arrow::array::{IntervalMonthDayNanoBuilder, MapBuilder, StringBuilder};
+        use datafusion::arrow::datatypes::IntervalMonthDayNano;
+        let mut m = MapBuilder::new(None, StringBuilder::new(), IntervalMonthDayNanoBuilder::new());
+        m.keys().append_value("a");
+        m.values().append_value(IntervalMonthDayNano::new(14, -2, 3_000_000_004));
+        m.append(true).unwrap();
+        m.append(false).unwrap(); // (a NULL map)
+        let original = m.finish();
+        let original_type = original.data_type().clone();
+        let b = RecordBatch::try_from_iter(vec![("m", std::sync::Arc::new(original) as ArrayRef)]).unwrap();
+        let s = storable(&b).unwrap();
+        assert_eq!(s.column(0).data_type(), &storable_type(&original_type));
+        assert_ne!(s.column(0).data_type(), &original_type);
+        assert_eq!(cast(s.column(0), &original_type).unwrap().to_data(), b.column(0).to_data());
     }
 }
