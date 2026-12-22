@@ -106,6 +106,7 @@ pub(super) fn add(ctx: SessionContext) -> SessionContext {
     ctx.register_udf(ScalarUDF::new_from_impl(super::SparkSqlText::new())); // (spark_sql_text: a write's text, in the zone)
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::SparkHash::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::hash::RegexpExtractAll::new()));
+    ctx.register_udf(super::hash::replacement());
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkBround::new()));
     ctx.register_udf(ScalarUDF::new_from_impl(super::round::SparkFormatNumber::new()));
     super::aes::SparkAes::all().into_iter().for_each(|f| ctx.register_udf(ScalarUDF::new_from_impl(f)));
@@ -314,6 +315,9 @@ impl ScalarUDFImpl for IntArg {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        if types.is_empty() {
+            return Err(crate::codes::refused("42883", format!("{} takes a value", self.name()))); // (`space()` was a panic)
+        }
         Ok(types.iter().map(|t| if t.is_integer() { DataType::Int32 } else { t.clone() }).collect())
     }
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {

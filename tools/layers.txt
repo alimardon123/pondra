@@ -186,6 +186,18 @@ host engine
 hot engine
 in_task engine
 in_turn engine
+array_query engine
+asks engine
+columnar base
+interval_math base
+join_using engine
+meant engine
+pg_arrays engine
+pg_matches engine
+pg_patterns engine
+date_trunc engine
+pg_numbers engine
+row_values engine
 shown engine
 one_report engine
 index engine
@@ -273,6 +285,7 @@ statements engine
 core_statements engine
 connections catalog
 string_agg engine
+ordered_aggs engine
 sys engine
 signin engine
 similar_to engine

@@ -28,7 +28,7 @@ use datafusion::arrow::compute::{is_null, nullif};
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{exec_err, plan_err, Column, Result, ScalarValue};
+use datafusion::common::{exec_err, plan_err, Column, Result};
 use datafusion::functions_aggregate::expr_fn::{first_value, sum};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -37,6 +37,7 @@ use datafusion::common::DFSchemaRef;
 use datafusion::logical_expr::{lit, when, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
+use pondra_base::columnar;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -86,14 +87,14 @@ impl AnalyzerRule for OneRow {
         if !any {
             return Ok(plan);
         }
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             let names = NamePreserver::new(&plan);
             let scope: Vec<DFSchemaRef> = plan.inputs().iter().map(|i| Arc::clone(i.schema())).collect(); // (what the step's expressions read)
-            plan.map_expressions(|e| {
+            crate::optimize::exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
                 let e = inlined(e, &scope, NESTED)?;
                 let e = e.transform_data(|e| {
-                    e.transform_up(|e| match e {
+                    crate::optimize::expr_up(e, &mut |e| match e {
                         Expr::ScalarSubquery(s) => match shape(&s) {
                             Some(Shape::Many) => Ok(Transformed::yes(counted(s)?)),
                             Some(Shape::First) => Ok(Transformed::yes(first(s)?)),
@@ -191,7 +192,7 @@ fn reads_outer(e: &Expr) -> bool {
 /// looked at again, `depth` more times: a FROM-less subquery inside its expression reads the outer row too, and its
 /// columns are in scope now.
 fn inlined(e: Expr, scope: &[DFSchemaRef], depth: usize) -> Result<Transformed<Expr>> {
-    e.transform_up(|e| {
+    crate::optimize::expr_up(e, &mut |e| {
         let Some((v, p)) = outer_fromless(&e) else { return Ok(Transformed::no(e)) };
         let mut own = vec![]; // (its own outer columns: those of a subquery inside it are that one's)
         for x in std::iter::once(&v).chain(p.as_ref()) {
@@ -205,7 +206,7 @@ fn inlined(e: Expr, scope: &[DFSchemaRef], depth: usize) -> Result<Transformed<E
         if !own.iter().all(|c| scope.iter().any(|s| s.has_column(c))) {
             return Ok(Transformed::no(e));
         }
-        let here = |x: Expr| x.transform_up(|x| match x {
+        let here = |x: Expr| crate::optimize::expr_up(x, &mut |x| match x {
             Expr::OuterReferenceColumn(_, c) => Ok(Transformed::yes(Expr::Column(c))),
             x => Ok(Transformed::no(x)),
         }).data();
@@ -285,7 +286,7 @@ const FIRST: &str = "__pondra_one_row_first";
 /// `e` with each column `by` names written as what `by` gives for it: an expression over a projection's (or an alias's)
 /// output, written over its input. Bottom up, so what replaces a column is not read again.
 fn written_in(e: Expr, by: &HashMap<Column, Expr>) -> Result<Expr> {
-    e.transform_up(|e| match &e {
+    crate::optimize::expr_up(e, &mut |e| match &e {
         Expr::Column(c) => Ok(by.get(c).map_or(Transformed::no(e.clone()), |w| Transformed::yes(w.clone()))),
         _ => Ok(Transformed::no(e)),
     })
@@ -317,20 +318,18 @@ impl ScalarUDFImpl for Pick {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = matches!(args.args[0], ColumnarValue::Scalar(_));
-        let a = args.args[0].to_array(args.number_rows)?;
-        let s = a.as_struct();
-        let n = s.column(0).as_primitive::<Int64Type>();
-        if (0..s.len()).any(|i| s.is_valid(i) && n.is_valid(i) && n.value(i) > 1) {
-            return exec_err!("{MANY}");
-        }
-        let v = match s.null_count() {
-            0 => s.column(1).clone(),
-            _ => nullif(s.column(1), &is_null(&a)?)?,
-        };
-        Ok(match scalar {
-            true => ColumnarValue::Scalar(ScalarValue::try_from_array(&v, 0)?),
-            false => ColumnarValue::Array(v),
+        columnar::answered(args, |args| {
+            let a = args.args[0].to_array(args.number_rows)?;
+            let s = a.as_struct();
+            let n = s.column(0).as_primitive::<Int64Type>();
+            if (0..s.len()).any(|i| s.is_valid(i) && n.is_valid(i) && n.value(i) > 1) {
+                return exec_err!("{MANY}");
+            }
+            let v = match s.null_count() {
+                0 => s.column(1).clone(),
+                _ => nullif(s.column(1), &is_null(&a)?)?,
+            };
+            Ok(v)
         })
     }
 }

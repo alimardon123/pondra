@@ -25,7 +25,7 @@ use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch, Strin
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableFunctionImpl, TableProvider};
 use datafusion::common::{plan_err, ScalarValue};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::{provider_as_source, MemTable, TableType};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::execution::memory_pool::MemoryConsumer;
@@ -420,13 +420,13 @@ fn swapped(plan: LogicalPlan, held: &[Held]) -> Result<LogicalPlan> {
         return Ok(plan);
     }
     let LogicalPlan::SubqueryAlias(top) = plan else { return Ok(plan) };
-    let input = Arc::unwrap_or_clone(top.input.clone()).transform_down_with_subqueries(|p| match held.iter().find(|h| matches!(p, LogicalPlan::SubqueryAlias(_)) && h.step == p) {
+    let input = crate::optimize::plans_down(Arc::unwrap_or_clone(top.input.clone()), &mut |p| match held.iter().find(|h| matches!(p, LogicalPlan::SubqueryAlias(_)) && h.step == p) {
         Some(h) => Ok(Transformed::new(h.rows.clone(), true, TreeNodeRecursion::Jump)),
         None => Ok(Transformed::no(p)),
     })?;
     // (the nodes above a held step's rows take their columns as the rows have them)
     let input = match input.transformed {
-        true => input.data.transform_up_with_subqueries(|p| Ok(Transformed::yes(p.recompute_schema()?))).data()?,
+        true => crate::optimize::plans_up(input.data, &mut |p| Ok(Transformed::yes(p.recompute_schema()?)))?,
         false => input.data,
     };
     Ok(LogicalPlanBuilder::from(input).alias(top.alias.clone())?.build()?)
