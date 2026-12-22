@@ -1300,18 +1300,25 @@ impl Backend {
         let schema = Arc::new(Schema::new(given.iter().map(|c| rules.schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>().map_err(|e| err(e.into()))?)); // (SQL's names: ADR-022)
         // each chunk as text columns, read as its format says (`pg_copy::Chunk`); `pg_copy::typed` makes them the table's types
         let data = crate::pg_copy::Chunk { text, how: &p.copy.lines, first: p.lines == 0, cr: p.ends.cr };
-        let columns = data.columns(&given).map_err(|r| {
-            let line = r.context(&table, p.lines);
+        let before = p.lines;
+        let refused = |r: crate::pg_copy::Refused| {
+            let line = r.context(&table, before);
             in_line(err(r.error), line)
-        })?;
+        };
+        let columns = data.columns(&given).map_err(refused)?;
         if !all {
-            p.lines += crate::pg_copy::lines_in(&chunk);
+            p.lines += data.lines(columns.first().map_or(0, |c| c.len()));
         }
         if columns.first().is_none_or(|c| c.is_empty()) {
             return Ok(()); // (a header alone is nothing to load)
         }
-        let b = crate::pg_copy::typed(columns, &schema).map_err(&err)?;
-        let b = crate::rules::typed::spelled(&rules, b, true).map_err(&err)?; // (`'A0EE…'` in a uuid column as Postgres reads it)
+        let read = |columns: &[ArrayRef], schema: &Arc<Schema>| crate::rules::typed::spelled(&rules, crate::pg_copy::typed(columns, schema)?, true); // (`'A0EE…'` in a uuid column as Postgres reads it)
+        let b = read(&columns, &schema).map_err(|e| {
+            // (which value it was is asked only now: the columns are read whole)
+            let one = |c: usize, values: ArrayRef| read(&[values], &Arc::new(schema.project(&[c])?)).map(|_| ());
+            data.misread(&columns, &given, one).map_or_else(|| err(e), refused)
+        })?;
+        drop(columns); // (their text, up to 32 MB, isn't kept while the rows are written)
         let left_out = crate::rules::left_out(&rules, &given); // (the columns not given take their DEFAULT, or are null)
         let rows = crate::rules::Rows::Named(b, left_out);
         // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's

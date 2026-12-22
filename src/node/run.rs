@@ -1386,6 +1386,25 @@ mod tests {
         wire.close();
     }
 
+    /// A refused COPY … FROM STDIN says which line of its data was wrong, and which value, in its CONTEXT: each is Postgres
+    /// 16's answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_copy_says_where_as_postgres_does() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT, b TEXT, u UUID)").await;
+        for (copy, rows, code, context) in [
+            ("COPY t (a, b) FROM STDIN CSV", "1,a\n2,\"x\ny\",z\n", "22P04", "COPY t, line 3: \"2,\"x\ny\",z\""),
+            ("COPY t (a, b) FROM STDIN", "1\ta\\\nb\nz\tb\n", "22P02", "COPY t, line 2, column a: \"z\""),
+            ("COPY t (a, u) FROM STDIN CSV HEADER", "a,u\n1,\n2,abc\nz,\n", "22P02", "COPY t, line 3, column u: \"abc\""),
+        ] {
+            let said = wire.ask(&[query(copy), data(rows), DONE]).await;
+            let error = &said.last().unwrap().1;
+            assert_eq!((field(error, "C").as_str(), field(error, "W").as_str()), (code, context), "{copy}");
+        }
+        wire.close();
+    }
+
     /// A COPY … TO STDOUT's tag counts its rows, whatever else its messages hold: a header line, a binary COPY's own.
     #[cfg(unix)]
     #[tokio::test]
