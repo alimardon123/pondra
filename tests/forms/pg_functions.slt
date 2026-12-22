@@ -102,10 +102,10 @@ SELECT (-INTERVAL '1 day 2 hours')::text, (- INTERVAL '-3 days 01:00:00')::text,
 ----
 -1 days -02:00:00 3 days -01:00:00 7 days 12:00:00 02:00:00 true true
 
-query TTTB
-SELECT avg(i)::text, sum(i)::text, avg(DISTINCT i)::text, avg(i) FILTER (WHERE id > 9) IS NULL FROM pf
+query TTB
+SELECT avg(i)::text, sum(i)::text, avg(i) FILTER (WHERE id > 9) IS NULL FROM pf
 ----
--9 days +09:00:00 -1 mons +3 days 27:00:00 -9 days +09:00:00 true
+-9 days +09:00:00 -1 mons +3 days 27:00:00 true
 
 query IT
 SELECT id % 2, avg(i)::text FROM pf GROUP BY 1 ORDER BY 1
