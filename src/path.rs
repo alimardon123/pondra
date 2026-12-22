@@ -1024,7 +1024,7 @@ impl VisitorMut for Walk<'_> {
             return ControlFlow::Continue(());
         }
         match e {
-            Expr::Function(f) if matches!(one_part(&f.name).as_deref(), Some("nextval" | "currval" | "setval")) => self.sequence_arg(f),
+            Expr::Function(f) if of_a_sequence(&f.name) => self.sequence_arg(f),
             Expr::Function(f) => {
                 self.name(&mut f.name, Fam::Routine, false);
             }
@@ -1194,6 +1194,16 @@ fn one_part(name: &ObjectName) -> Option<String> {
         [p] => p.as_ident().map(crate::text::ident),
         _ => None,
     }
+}
+
+/// Is it `nextval`, `currval` or `setval`, `pg_catalog.` said or not (a dump sets its sequences by `pg_catalog.setval`)?
+fn of_a_sequence(name: &ObjectName) -> bool {
+    let own = match name.0.as_slice() {
+        [own] => own,
+        [schema, own] if schema.as_ident().is_some_and(|s| crate::text::ident(s) == "pg_catalog") => own,
+        _ => return false,
+    };
+    own.as_ident().is_some_and(|f| matches!(crate::text::ident(f).as_str(), "nextval" | "currval" | "setval"))
 }
 
 /// The text a call names a relation by: `'s'`, or `'s'::regclass`, as Postgres writes a sequence.
@@ -1453,6 +1463,7 @@ mod tests {
             ("SELECT * FROM bigs(3) AS b, others(1, 2)", "SELECT * FROM crm.bigs(3) AS b, others(1, 2)"),
             ("SELECT * FROM t WHERE a IN (SELECT id FROM bigs(3))", "SELECT * FROM crm.t WHERE a IN (SELECT id FROM crm.bigs(3))"),
             ("SELECT nextval('s'::regclass), currval('s')", "SELECT nextval('crm.s'::REGCLASS), currval('crm.s')"),
+            ("SELECT pg_catalog.setval('s', 3, true)", "SELECT pg_catalog.setval('crm.s', 3, true)"), // (as a dump says it)
             ("SELECT id FROM changes(t), changes('u'), changes(public.t)", "SELECT id FROM changes(crm.t), changes('crm.u'), changes(public.t)"),
         ] {
             assert_eq!(rewrite(&crm, &has, sql), said);
