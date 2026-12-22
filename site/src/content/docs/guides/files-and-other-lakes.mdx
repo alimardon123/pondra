@@ -222,7 +222,8 @@ SELECT * FROM read_json('https://example.com/feed.ndjson');
 
 Delta Lake and Iceberg tables written by Spark, Databricks, delta-rs, PyIceberg or Trino are read as
 they are, including deletion vectors, column mapping, checkpoints, and Iceberg's position and equality
-deletes. A feature Pondra doesn't read is refused by name, never read wrongly.
+deletes. An Iceberg table brought from Hive, whose files lack its partition columns or its field ids, reads
+with the values and names its metadata gives. A feature Pondra doesn't read is refused by name, never read wrongly.
 
 ```bash
 pondra files <<'SQL'
