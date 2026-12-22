@@ -27,7 +27,6 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{Projection, Unnest};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
@@ -136,11 +135,7 @@ fn fix(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 /// `e`'s own expressions, each fixed (`fix`), its names kept.
 fn exprs_fixed(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let schema = datafusion::logical_expr::utils::merge_schema(&p.inputs()); // (each column's type, from the inputs)
-    let names = NamePreserver::new(&p); // (a column keeps the name its expression gave it)
-    p.map_expressions(|e| {
-        let name = names.save(&e);
-        Ok(crate::optimize::expr_up(e, &mut |e| fix(e, &schema))?.update_data(|e| name.restore(e)))
-    })
+    crate::optimize::named_exprs(p, &mut |e| crate::optimize::expr_up(e, &mut |e| fix(e, &schema)))
 }
 
 /// An Unnest whose input has a NULL-able struct column it reads, with a field that can't be NULL, over a Projection that

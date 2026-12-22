@@ -875,12 +875,7 @@ impl AnalyzerRule for Rounds {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
-            let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
-                let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema)))?;
-                Ok(e.update_data(|e| name.restore(e)))
-            })
+            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
         })
         .data()
     }
@@ -952,17 +947,14 @@ impl AnalyzerRule for TextCasts {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
-            let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
-                let name = names.save(&e);
-                let e = e.transform_up(|e| {
+            crate::optimize::named_exprs(plan, &mut |e| {
+                e.transform_up(|e| {
                     let e = match &wall {
                         Some(w) => wall_cast(e, &schema, w)?,
                         None => Transformed::no(e),
                     };
                     self.0.iter().try_fold(e.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema)))
-                })?;
-                Ok(e.update_data(|e| name.restore(e)))
+                })
             })
         })
         .data()

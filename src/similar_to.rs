@@ -9,7 +9,6 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{exec_err, Result};
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, Like, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
@@ -70,19 +69,16 @@ impl AnalyzerRule for SimilarTo {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        use crate::optimize::{expr_up, exprs_mapped, plans_up, wants};
+        use crate::optimize::{expr_up, named_exprs, plans_up, wants};
         plans_up(plan, &mut |plan| {
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no SIMILAR TO in it)
             }
-            let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-            let t = exprs_mapped(plan, &mut |e| {
-                let name = names.save(&e);
-                let e = expr_up(e, &mut |e| match e {
+            let t = named_exprs(plan, &mut |e| {
+                expr_up(e, &mut |e| match e {
                     Expr::SimilarTo(like) => Ok(Transformed::yes(rewritten(like))),
                     e => Ok(Transformed::no(e)),
-                })?;
-                Ok(e.update_data(|e| name.restore(e)))
+                })
             })?;
             if t.transformed { t.map_data(crate::optimize::settled) } else { Ok(t) } // (a node above reads the types its columns have now)
         })

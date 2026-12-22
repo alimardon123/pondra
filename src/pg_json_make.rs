@@ -26,7 +26,6 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{DFSchema, DFSchemaRef, Result};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::{Cast, TryCast};
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::prelude::SessionContext;
@@ -189,12 +188,7 @@ impl AnalyzerRule for AsText {
                 return Ok(Transformed::no(plan));
             }
             let schema = input_schema(&plan);
-            let names = NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
-                let name = names.save(&e);
-                let e = e.transform_up(|e| Ok(unmarked(e, &schema)))?;
-                Ok(e.update_data(|e| name.restore(e)))
-            })
+            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| Ok(unmarked(e, &schema))))
         })
         .data()
     }

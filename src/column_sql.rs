@@ -14,7 +14,6 @@ use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_err, DFSchema, DFSchemaRef, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::planner::{ContextProvider, ExprPlanner, PlannerResult, RawBinaryExpr, TypePlanner};
 use datafusion::logical_expr::{
     AggregateUDF, ColumnarValue, Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
@@ -280,12 +279,7 @@ impl AnalyzerRule for Casts {
         }
         plan.transform_up_with_subqueries(|plan| {
             let schema = input_schema(&plan);
-            let names = NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
-                let name = names.save(&e);
-                let e = e.transform_up(|e| rewrite(e, &schema))?;
-                Ok(e.update_data(|e| name.restore(e)))
-            })
+            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| rewrite(e, &schema)))
         })
         .data()
     }

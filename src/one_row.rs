@@ -31,7 +31,6 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{exec_err, plan_err, Column, Result};
 use datafusion::functions_aggregate::expr_fn::{first_value, sum};
 use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{FetchType, SkipType};
 use datafusion::common::DFSchemaRef;
 use datafusion::logical_expr::{lit, when, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
@@ -88,12 +87,10 @@ impl AnalyzerRule for OneRow {
             return Ok(plan);
         }
         plan.transform_up_with_subqueries(|plan| {
-            let names = NamePreserver::new(&plan);
             let scope: Vec<DFSchemaRef> = plan.inputs().iter().map(|i| Arc::clone(i.schema())).collect(); // (what the step's expressions read)
-            plan.map_expressions(|e| {
-                let name = names.save(&e);
+            crate::optimize::named_exprs(plan, &mut |e| {
                 let e = inlined(e, &scope, NESTED)?;
-                let e = e.transform_data(|e| {
+                e.transform_data(|e| {
                     e.transform_up(|e| match e {
                         Expr::ScalarSubquery(s) => match shape(&s) {
                             Some(Shape::Many) => Ok(Transformed::yes(counted(s)?)),
@@ -102,8 +99,7 @@ impl AnalyzerRule for OneRow {
                         },
                         e => Ok(Transformed::no(e)),
                     })
-                })?;
-                Ok(e.update_data(|e| name.restore(e)))
+                })
             })
         })
         .data()

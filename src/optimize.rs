@@ -448,10 +448,8 @@ impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
         let t = match has {
             false => Transformed::no(plan), // (nearly every step: no function of a literal's cast)
             true => {
-                let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-                plan.map_expressions(|e| {
-                    let name = names.save(&e);
-                    let e = e.transform_up(|e| match e {
+                named_exprs(plan, &mut |e| {
+                    e.transform_up(|e| match e {
                         Expr::ScalarFunction(mut f) if f.args.iter().any(|a| folded(a).is_some()) => {
                             for a in f.args.iter_mut() {
                                 if let Some(v) = folded(a) {
@@ -461,8 +459,7 @@ impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
                             Ok(Transformed::yes(Expr::ScalarFunction(f)))
                         }
                         e => Ok(Transformed::no(e)),
-                    })?;
-                    Ok(e.update_data(|e| name.restore(e)))
+                    })
                 })?
             }
         };
@@ -533,17 +530,14 @@ impl AnalyzerRule for Runnable {
                 schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?);
             }
             let info = SimplifyContext::builder().with_schema(Arc::new(schema)).with_config_options(options.clone()).build();
-            let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
-                let name = names.save(&e);
-                let e = e.transform_up(|e| match e {
+            named_exprs(plan, &mut |e| {
+                e.transform_up(|e| match e {
                     Expr::ScalarFunction(f) => Ok(match f.func.simplify(f.args, &info)? {
                         ExprSimplifyResult::Simplified(e) => Transformed::yes(e),
                         ExprSimplifyResult::Original(args) => Transformed::no(Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction { func: f.func, args })),
                     }),
                     e => Ok(Transformed::no(e)),
-                })?;
-                Ok(e.update_data(|e| name.restore(e)))
+                })
             })
         })
         .data()
@@ -581,11 +575,7 @@ impl AnalyzerRule for WholeLiterals {
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no number with an exponent in it)
             }
-            let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-            let t = plan.map_expressions(|e| {
-                let name = names.save(&e);
-                Ok(Transformed::yes(name.restore(whole_literals(e)?))) // (`has`: this node holds a whole literal, so it changes)
-            })?;
+            let t = named_exprs(plan, &mut |e| Ok(Transformed::yes(whole_literals(e)?)))?; // (this node holds a whole literal, so it changes)
             if t.transformed { t.map_data(settled) } else { Ok(t) } // (a node above reads the types its columns have now)
         })
         .data()
@@ -612,6 +602,23 @@ pub(crate) fn plans_told(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transfor
 /// Each of `plan`'s own expressions (not its inputs') given to `f`.
 pub(crate) fn exprs_mapped(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transformed<LogicalPlan>> {
     plan.map_expressions(f)
+}
+
+/// `exprs_mapped`, each expression under the name it had, which the step above reads its column by. A grouping set's children keep
+/// theirs, and the set has none (as DataFusion's simplifier leaves it): under a name, it would be one column and no set. A
+/// VALUES' have none either: its columns have names of their own.
+pub(crate) fn named_exprs(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transformed<LogicalPlan>> {
+    if let LogicalPlan::Values(_) = plan {
+        return exprs_mapped(plan, f);
+    }
+    let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
+    exprs_mapped(plan, &mut |e| {
+        let mut named = |e: Expr| {
+            let name = names.save(&e);
+            Ok(f(e)?.update_data(|e| name.restore(e)))
+        };
+        if let Expr::GroupingSet(_) = &e { e.map_children(named) } else { named(e) }
+    })
 }
 
 /// `e` rewritten bottom-up by `f`.
@@ -812,8 +819,7 @@ fn map_keys_apart(e: &Expr, schema: &DFSchema) -> Option<Expr> {
 /// One pass of a rule that rewrites expressions by their types (`ScaledLiterals`, `MapKeys`, `multiply::Products`):
 /// where `looks` finds an expression the rule may change, `rewrite` gives its new form, given the schema
 /// its columns have (the plan's inputs', or a scan's own table's for its filters: the copy a pushed
-/// filter leaves in a scan is rewritten too). An expression keeps its name (`NamePreserver`); a grouping
-/// set's children are named, the set is not (as DataFusion's simplifier names them). The plan's schema
+/// filter leaves in a scan is rewritten too). An expression keeps its name (`named_exprs`). The plan's schema
 /// is worked out again when something changed, since a node above reads the types its columns have now.
 pub(crate) fn rewrite_typed(plan: LogicalPlan, looks: fn(&Expr) -> bool, rewrite: fn(&Expr, &DFSchema) -> Option<Expr>) -> Result<Transformed<LogicalPlan>> {
     let mut has = false;
@@ -828,17 +834,11 @@ pub(crate) fn rewrite_typed(plan: LogicalPlan, looks: fn(&Expr) -> bool, rewrite
         LogicalPlan::TableScan(ts) => DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?, // (its filters name its own columns)
         _ => datafusion::logical_expr::utils::merge_schema(&plan.inputs()), // (each column's type, from the inputs)
     };
-    let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-    let t = plan.map_expressions(|e| {
-        let mut rewrite_one = |e: Expr| -> Result<Transformed<Expr>> {
-            let name = names.save(&e);
-            Ok(e.transform_up(|e| match rewrite(&e, &schema) {
-                Some(new) => Ok(Transformed::yes(new)),
-                None => Ok(Transformed::no(e)),
-            })?
-            .update_data(|e| name.restore(e)))
-        };
-        if let Expr::GroupingSet(_) = &e { e.map_children(&mut rewrite_one) } else { rewrite_one(e) } // (a set's aliasing stays: its children are named)
+    let t = named_exprs(plan, &mut |e| {
+        expr_up(e, &mut |e| match rewrite(&e, &schema) {
+            Some(new) => Ok(Transformed::yes(new)),
+            None => Ok(Transformed::no(e)),
+        })
     })?;
     if t.transformed { t.map_data(|p| p.recompute_schema()) } else { Ok(t) }
 }
@@ -956,11 +956,7 @@ impl Looks for WiderWins {
                 if let LogicalPlan::TableScan(ts) = &plan {
                     schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?);
                 }
-                let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-                let t = exprs_mapped(plan, &mut |e| {
-                    let name = names.save(&e);
-                    Ok(expr_up(e, &mut |e| expr_widest(e, &schema))?.update_data(|e| name.restore(e)))
-                })?;
+                let t = named_exprs(plan, &mut |e| expr_up(e, &mut |e| expr_widest(e, &schema)))?;
                 if t.transformed { t.map_data(settled) } else { Ok(t) } // (a node above reads the types its columns have now)
             })?;
             retyped |= plan.transformed;
@@ -1081,8 +1077,6 @@ fn cast_each(es: Vec<&mut Expr>, types: &[Option<DataType>], to: impl Fn(&DataTy
 /// A VALUES list whose column has a float in one row and a DECIMAL in another, or a TIMESTAMP and a DATE: the column is of
 /// the one that wins (`widest`), as in Postgres and DuckDB. DataFusion cast each row to its own type; a row is read through that cast.
 fn values_widest(v: Values) -> Result<Transformed<LogicalPlan>> {
-    // (a value's name is nobody's: a rule before this one kept `1e14`'s)
-    let v = Values { schema: v.schema, values: v.values.into_iter().map(|row| row.into_iter().map(Expr::unalias).collect()).collect() };
     let width = v.schema.fields().len();
     let empty = DFSchema::empty();
     let column = |j: usize| v.schema.field(j).data_type().clone();
@@ -1651,9 +1645,7 @@ impl OptimizerRule for InListOfRows {
     }
 
     fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-        plan.map_expressions(|e| {
-            let name = names.save(&e);
+        named_exprs(plan, &mut |e| {
             e.transform_up(|e| match e {
                 Expr::InList(i) if !i.list.is_empty() && !i.list.iter().all(value) => {
                     let op = if i.negated { Operator::NotEq } else { Operator::Eq };
@@ -1662,7 +1654,6 @@ impl OptimizerRule for InListOfRows {
                 }
                 e => Ok(Transformed::no(e)),
             })
-            .map(|t| t.update_data(|e| name.restore(e)))
         })
     }
 }

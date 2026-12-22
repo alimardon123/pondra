@@ -16,7 +16,6 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{exec_err, not_impl_err, Result, ScalarValue};
 use datafusion::logical_expr::expr::WindowFunction;
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::function::{AccumulatorArgs, PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{AggregateUDF, ColumnarValue, Expr, LogicalPlan, PartitionEvaluator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFunctionDefinition, WindowUDF, WindowUDFImpl};
@@ -75,19 +74,16 @@ impl AnalyzerRule for Excluded {
     fn name(&self) -> &str { "pondra_window_exclude" }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        use crate::optimize::{expr_up, exprs_mapped, plans_up, settled, wants};
+        use crate::optimize::{expr_up, named_exprs, plans_up, settled, wants};
         plans_up(plan, &mut |plan| {
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every plan: no marker in it)
             }
-            let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-            let t = exprs_mapped(plan, &mut |e| {
-                let name = names.save(&e);
-                let e = expr_up(e, &mut |e| match e {
+            let t = named_exprs(plan, &mut |e| {
+                expr_up(e, &mut |e| match e {
                     Expr::WindowFunction(w) if marked(&w) => Ok(Transformed::yes(Expr::WindowFunction(Box::new(excluding(*w)?)))),
                     e => Ok(Transformed::no(e)),
-                })?;
-                Ok(e.update_data(|e| name.restore(e)))
+                })
             })?;
             if t.transformed { t.map_data(settled) } else { Ok(t) } // (a node above reads the types its columns have now)
         })

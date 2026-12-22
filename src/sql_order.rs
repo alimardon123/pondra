@@ -16,7 +16,7 @@
 //! Not done: a ROLLUP, CUBE or GROUPING SETS over an interval, and `list(DISTINCT x)` of one, group by its fields.
 
 use pondra_base::nested::holds;
-use crate::optimize::{any_expr, expr_up, exprs_mapped, plans_told, wants, Looks};
+use crate::optimize::{any_expr, expr_up, named_exprs, plans_told, wants, Looks};
 use crate::casts::external;
 use crate::order_keys::keyed;
 use datafusion::arrow::datatypes::{DataType, IntervalUnit};
@@ -373,11 +373,6 @@ impl Looks for SqlOrder {
                 return Ok(Transformed::no(plan)); // (most steps of most queries)
             }
             let schema = read_by(&plan)?;
-            let names = NamePreserver::new(&plan);
-            let named = |e: Expr| {
-                let name = names.save(&e);
-                rewritten(e, &schema).map(|t| if t.transformed { t.update_data(|e| name.restore(e)) } else { t })
-            };
             Ok(Transformed::yes(match plan {
                 // (a sort's keys are no columns, so they need no name)
                 LogicalPlan::Sort(mut s) => {
@@ -388,7 +383,8 @@ impl Looks for SqlOrder {
                     LogicalPlan::Sort(s)
                 }
                 LogicalPlan::Distinct(Distinct::On(mut d)) => {
-                    d.select_expr = d.select_expr.into_iter().map(|e| named(e).map(|t| t.data)).collect::<Result<_>>()?;
+                    let names = NamePreserver::new_for_projection();
+                    d.select_expr = d.select_expr.into_iter().map(|e| Ok(names.save(&e).restore(rewritten(e, &schema)?.data))).collect::<Result<_>>()?;
                     d.on_expr = d.on_expr.into_iter().map(|e| rewritten(e, &schema).map(|t| sort_key(&t.data, &schema).unwrap_or(t.data))).collect::<Result<_>>()?;
                     for k in d.sort_expr.iter_mut().flatten() {
                         k.expr = rewritten(std::mem::take(&mut k.expr), &schema)?.data;
@@ -402,7 +398,7 @@ impl Looks for SqlOrder {
                     regrouped(Aggregate::try_new(input, columns, vec![])?)?
                 }
                 LogicalPlan::Join(_) => {
-                    let LogicalPlan::Join(mut j) = exprs_mapped(plan, &mut |e| named(e))?.data else { return internal_err!("a join stays one") };
+                    let LogicalPlan::Join(mut j) = named_exprs(plan, &mut |e| rewritten(e, &schema))?.data else { return internal_err!("a join stays one") };
                     for (l, r) in &mut j.on {
                         if l.get_type(j.left.schema()).is_ok_and(|t| split(&t) && r.get_type(j.right.schema()).is_ok_and(|u| alike(&t, &u))) {
                             (*l, *r) = (key(std::mem::take(l)), key(std::mem::take(r)));
@@ -410,7 +406,7 @@ impl Looks for SqlOrder {
                     }
                     LogicalPlan::Join(j)
                 }
-                plan => match exprs_mapped(plan, &mut |e| named(e))?.data {
+                plan => match named_exprs(plan, &mut |e| rewritten(e, &schema))?.data {
                     LogicalPlan::Aggregate(a) if a.group_expr.iter().any(|g| groups_by_key(g, a.input.schema())) => {
                         regroups = true;
                         regrouped(a)?
@@ -471,10 +467,8 @@ impl Looks for Peers {
                 return Ok(Transformed::no(plan));
             }
             let schema = read_by(&plan)?;
-            let names = NamePreserver::new(&plan);
-            exprs_mapped(plan, &mut |e| {
-                let name = names.save(&e);
-                let e = expr_up(e, &mut |e| match e {
+            named_exprs(plan, &mut |e| {
+                expr_up(e, &mut |e| match e {
                     e if !unranged(&e, &schema) => match (day_bounds(&e, &schema), e) {
                         (Some([start, end]), Expr::WindowFunction(mut w)) => {
                             w.params.window_frame = WindowFrame::new_bounds(WindowFrameUnits::Range, start, end);
@@ -492,8 +486,7 @@ impl Looks for Peers {
                         Ok(Transformed::yes(Expr::WindowFunction(w)))
                     }
                     e => Ok(Transformed::no(e)),
-                })?;
-                Ok(if e.transformed { e.update_data(|e| name.restore(e)) } else { e })
+                })
             })
         })
     }
