@@ -74,6 +74,7 @@ kv catalog
 lake_files catalog
 lake_scan catalog
 lake_lock catalog
+landing catalog
 log catalog
 manifest catalog
 members catalog

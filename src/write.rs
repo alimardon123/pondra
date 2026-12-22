@@ -2960,12 +2960,19 @@ async fn create_on_node(app: &crate::app::App, c: &ast::CreateTable, job: &str, 
     let (app_run, job_run, by_run) = (app.clone(), job.to_string(), by.clone());
     let run = move |s: Stmt| -> futures::future::BoxFuture<'static, Result<Value>> {
         let (app, job, by) = (app_run.clone(), job_run.clone(), by_run.clone());
-        Box::pin(async move { on_node_as(&app, s, Some(job), files, &by).await })
+        Box::pin(async move { step(&app, s, job, files, &by).await })
     };
     let mut undo = Undo(None);
     let out = create_as(run, &app.lake, c, job, files, &mut |table: &str| undo.0 = Some((app.clone(), table.to_string(), job.to_string(), by.clone())), &by.scope, Some((app, by))).await;
     undo.0 = None; // (answered, or refused: whatever it made is dropped by now, or is the statement's answer)
     out
+}
+
+/// One step of a statement that takes several (a table made, then filled): `on_node_as`, where a stop that waited for the commit
+/// of the step before it stops the statement (`landing`), whose `Undo` drops what it made.
+async fn step(app: &crate::app::App, s: Stmt, job: String, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    crate::landing::goes_on().await;
+    on_node_as(app, s, Some(job), files, by).await
 }
 
 /// A CREATE TABLE … AS in a transaction (step 10, T8: `txn::made_as`): `create_on_node`'s steps, with the table made under
@@ -2975,7 +2982,7 @@ pub(crate) async fn create_staged(app: &crate::app::App, c: &ast::CreateTable, s
     let (app_run, job_run, by_run) = (app.clone(), job.to_string(), by.clone());
     let run = move |s: Stmt| -> futures::future::BoxFuture<'static, Result<Value>> {
         let (app, job, by) = (app_run.clone(), job_run.clone(), by_run.clone());
-        Box::pin(async move { on_node_as(&app, s, Some(job), files, &by).await })
+        Box::pin(async move { step(&app, s, job, files, &by).await })
     };
     let mut undo = Undo(None);
     let out = ctas(&run, &app.lake, c, staged, job, files, &mut |table: &str| undo.0 = Some((app.clone(), table.to_string(), job.to_string(), by.clone())), &by.scope, Some((app, by))).await;
@@ -2995,7 +3002,7 @@ async fn add_key_on_node(app: &crate::app::App, table: &str, key: &[String], job
     let (app_run, job_run, by_run) = (app.clone(), job.to_string(), by.clone());
     let run = move |s: Stmt| -> futures::future::BoxFuture<'static, Result<Value>> {
         let (app, job, by) = (app_run.clone(), job_run.clone(), by_run.clone());
-        Box::pin(async move { on_node_as(&app, s, Some(job), false, &by).await })
+        Box::pin(async move { step(&app, s, job, false, &by).await })
     };
     seen_here(app).await; // (a follower reads the table as its leader has it: a write landed elsewhere is in the rows copied, not a 40001)
     let mut undo = Undo(None);
@@ -4707,7 +4714,7 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     if let Some(user) = user {
         call = call.as_user(user);
     }
-    let res = crate::calls::call(node, addr, call).await?;
+    let res = crate::landing::post(node, addr, call).await?;
     if res.status == 401 {
         bail!("the leader at {addr} asks for a sign-in: set PONDRA_TOKEN to one of the lake's tokens ({})", res.text().await?);
     }

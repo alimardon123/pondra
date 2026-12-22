@@ -1538,12 +1538,12 @@ pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// `submit_defining`'s flush, packed and queued in the log: its outcome is to be waited for (a transaction's commit in its turn
 /// of the lake's lock, `txn::write_changes`).
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], beside: Beside<'a>) -> futures::future::BoxFuture<'a, Result<tokio::sync::oneshot::Receiver<Outcome>>> {
+pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], beside: Beside<'a>) -> futures::future::BoxFuture<'a, Result<crate::landing::Answer<Outcome>>> {
     Box::pin(queue_defining_body(lake, seq, pending, defined, beside))
 }
 
 /// `queue_defining`'s body, as its box polls it.
-async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], (puts, deletes, swaps): Beside<'_>) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
+async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], (puts, deletes, swaps): Beside<'_>) -> Result<crate::landing::Answer<Outcome>> {
     // (its rows met the UNIQUE constraints: `appends`. A write to a table GROUP BY views join holds their sources' appends
     // before it is packed, M18b2)
     let hold = crate::views::holding(lake, seq, pending).await?;

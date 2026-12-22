@@ -255,3 +255,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+502. **What stops a statement never says "canceled" of what was written** (`landing`). From a commit handed over (queued in the
+   log or for the sequencer, in the catalog's order, posted to the leader, put as another engine's next file) until its answer
+   is in, a cancel request and a timeout wait, and the statement answers what the commit does, as in Postgres. Whatever hands a
+   commit over holds a `landing::UnderWay` (`landing::post` to a leader, `landing::commit` for one made in one call), a new way
+   to stop a statement goes through `landing::unless`, a task a statement waits for is `landing::carried`, and a statement that
+   goes on to another commit says so first (`landing::goes_on`): there a stop that waited stops it. A leader stops a post its
+   sender's statement was stopped in (`/cluster/stop/{name}`) by the same rule. A client that saw 57014 wrote its row again
+   (H7). `cargo test -p pondra-catalog landing::`, `cargo test --lib a_write_its_timeout_stopped_was_never_written` (the sim's
+   leader and follower), `a_stop_while_a_commit_is_on_its_way_hears_what_it_answers` (the Postgres port's).

@@ -1614,7 +1614,7 @@ enum Takes {
     Rows { patience: fn() -> std::time::Duration },
 }
 
-/// How long a format's part waits for its door: a client that stops reading would hold the query's turn and its memory.
+/// How long a format's part waits for its door: a client that stops reading would hold the query's memory.
 const FORMAT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Lets the query a request runs send its answer in pieces, until it is dropped (`arm`).
@@ -2082,13 +2082,26 @@ impl Maker {
 }
 
 /// Gives the door one part, or says why it can't: its client went, or took no part for `patience` (a client that stops
-/// reading would hold the query's turn and its memory for ever).
+/// reading would hold the query's memory for ever). A query whose door has two parts to read already waits here, the one
+/// place it does, and rests meanwhile: another takes its turn (`app::rests`), its timeout waits where its client fetches rows
+/// (`audit::rests`), and it stands in line for a turn before its plan is asked for more. What it holds then is bounded: those
+/// two parts, this one, what its plan's own channels take before they are full, and the memory its plan reserved.
 async fn give(tx: &Feed, piece: Result<crate::answer::Part>, patience: std::time::Duration) -> Result<()> {
-    match tokio::time::timeout(patience, tx.send(piece)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(gone()),
-        Err(_) if patience == FORMAT_PATIENCE => Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
-        Err(_) => Err(crate::codes::coded("57014", format!("the client took no piece of the answer for {} s", patience.as_secs()))),
+    use tokio::sync::mpsc::error::TrySendError;
+    let piece = match tx.try_send(piece) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Closed(_)) => return Err(gone()),
+        Err(TrySendError::Full(piece)) => piece,
+    };
+    match crate::audit::rests(tokio::time::timeout(patience, crate::app::rests(tx.send(piece)))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(gone()),
+        Err(_) if patience == FORMAT_PATIENCE => return Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
+        Err(_) => return Err(crate::codes::coded("57014", format!("the client took no piece of the answer for {} s", patience.as_secs()))),
+    }
+    tokio::select! {
+        on = crate::app::goes_on() => on,
+        () = tx.closed() => Err(gone()), // (it leaves the line with its client)
     }
 }
 

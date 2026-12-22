@@ -52,6 +52,7 @@ pub struct Parts {
     pub tables: Arc<tokio::sync::Mutex<crate::tier::Tables>>, // what this node knows of each table: for the leader's tiering rounds and /metrics (`tier::refresh`)
     pub log_pass: Arc<tokio::sync::Mutex<crate::tier::LogPass>>, // the log as far as the leader's last round read it (`tier::LogPass`)
     pub merging: Arc<tokio::sync::Mutex<()>>, // held by a compaction step's merges, run outside the lake's lock: one step's at a time (`App::compact_step`)
+    pub turns: &'static Turns,       // what its queries wait for (`turns`)
 }
 
 /// Recent query results. By default a result is reused only while what it was made from is as it was (`KeptBy`: the
@@ -148,8 +149,8 @@ impl App {
 }
 
 tokio::task_local! {
-    /// Set while this task holds one of the node's query turns (`App::query_listed`).
-    static TURN: ();
+    /// The query turn of the statement this task runs (`App::query_listed`).
+    static TURN: Turn;
     /// Set around the query whose answer a door sends back (`answering`).
     static ANSWERING: ();
 }
@@ -174,26 +175,79 @@ pub fn cut(batches: Vec<RecordBatch>, cap: Option<u64>) -> anyhow::Result<(Vec<R
 /// they asked, and a query that waits `PONDRA_QUEUE_SECS` (60) for one is refused (53300). Without
 /// them a burst of clients ran at once, and the memory they used was DataFusion's to count only in
 /// part (see `query::collect`), so the node could run out of it.
-struct Turns {
+pub struct Turns {
     turns: tokio::sync::Semaphore,
     most: usize,
     wait: Duration,
 }
 
-static TURNS: std::sync::LazyLock<Turns> = std::sync::LazyLock::new(|| {
-    let most = crate::env::value::<usize>("PONDRA_QUERIES").max(1);
-    Turns { turns: tokio::sync::Semaphore::new(most), most, wait: crate::env::secs("PONDRA_QUEUE_SECS") }
-});
+static TURNS: std::sync::LazyLock<Turns> = std::sync::LazyLock::new(|| Turns::new(crate::env::value("PONDRA_QUERIES")));
 
-/// A turn for one query, once it is its turn (in line, counted as waiting), or 53300.
-async fn turn() -> anyhow::Result<(tokio::sync::SemaphorePermit<'static>, crate::metrics::Now)> {
-    let waiting = crate::metrics::Now::new(&crate::metrics::WAITING);
-    let got = tokio::time::timeout(TURNS.wait, TURNS.turns.acquire()).await;
-    drop(waiting);
-    match got {
-        Ok(Ok(permit)) => Ok((permit, crate::metrics::Now::new(&crate::metrics::RUNNING))),
-        _ => Err(crate::codes::coded("53300", format!("this node is running {} queries, its most at once (PONDRA_QUERIES): try again, or ask another node", TURNS.most))),
+/// The turns `node`'s queries take: its process's, whose nodes share the memory they use.
+#[cfg_attr(not(test), allow(unused_variables))]
+pub fn turns(node: &crate::node_state::NodeState) -> &'static Turns {
+    #[cfg(test)] // (a test's node told how many has its own: a test that takes them all would hold up the others in its process)
+    if let Some(most) = node.settings.parse("PONDRA_QUERIES") {
+        return Box::leak(Box::new(Turns::new(most)));
     }
+    &TURNS
+}
+
+/// A turn taken: its place among those that run, and in the gauge that counts them.
+type Taken = (tokio::sync::SemaphorePermit<'static>, crate::metrics::Now);
+
+impl Turns {
+    fn new(most: usize) -> Turns {
+        let most = most.max(1);
+        Turns { turns: tokio::sync::Semaphore::new(most), most, wait: crate::env::secs("PONDRA_QUEUE_SECS") }
+    }
+
+    /// A turn for one query, once it is its turn (in line, counted as waiting), or 53300.
+    async fn turn(&'static self) -> anyhow::Result<Taken> {
+        let waiting = crate::metrics::Now::new(&crate::metrics::WAITING);
+        let got = tokio::time::timeout(self.wait, self.turns.acquire()).await;
+        drop(waiting);
+        match got {
+            Ok(Ok(permit)) => Ok((permit, crate::metrics::Now::new(&crate::metrics::RUNNING))),
+            _ => Err(crate::codes::coded("53300", format!("this node is running {} queries, its most at once (PONDRA_QUERIES): try again, or ask another node", self.most))),
+        }
+    }
+}
+
+/// One query's turn, from its start until its answer is handed over whole. It is let go of while nobody takes that answer
+/// (`rests`: a portal read in part, a client that stopped reading), for the query runs nothing then: sixteen such portals
+/// kept every other client of a node waiting.
+struct Turn {
+    of: &'static Turns,
+    taken: std::sync::Mutex<Option<Taken>>, // (None: it rests)
+}
+
+impl Turn {
+    fn taken(&self) -> std::sync::MutexGuard<'_, Option<Taken>> { self.taken.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+/// How long a door may take none of an answer before its query's turn goes to the next in line: longer than a client that
+/// reads is between two pieces, so its query stands in line once.
+const RESTS_AFTER: Duration = Duration::from_secs(1);
+
+/// `wait`, for its door to take more of the answer of the query this task runs: past `RESTS_AFTER` with its turn let go of.
+pub async fn rests<T>(wait: impl std::future::Future<Output = T>) -> T {
+    let mut wait = std::pin::pin!(wait);
+    if let Ok(taken) = tokio::time::timeout(RESTS_AFTER, wait.as_mut()).await {
+        return taken;
+    }
+    let _ = TURN.try_with(|t| t.taken().take());
+    wait.await
+}
+
+/// Takes a turn again for the query this task runs, where it let go of its own (`rests`): in line as any other, before more
+/// of its plan runs.
+pub async fn goes_on() -> anyhow::Result<()> {
+    if let Ok(Some(turns)) = TURN.try_with(|t| t.taken().is_none().then_some(t.of)) {
+        let taken = turns.turn().await?;
+        TURN.with(|t| *t.taken() = Some(taken));
+    }
+    Ok(())
 }
 
 /// Each table's job, four at a time: the answers of those that worked, and a line for `failed`
@@ -409,15 +463,15 @@ impl App {
         said.unwrap_or_else(|e| crate::guard::Choice::here(crate::guard::Why::Failed(format!("{e:#}"))))
     }
 
-    /// A query on one of the node's turns (`TURNS`): a query run inside another one this task runs
+    /// A query on one of the node's turns (`Turns`): a query run inside another one this task runs
     /// (a procedure's, a view's) is served by the turn its caller holds, never waiting for one.
     /// `tree`: `query`'s parse, when the caller has it (`query_front`); `params`: its placeholders' values (`engine::bound`).
     async fn query_listed(&self, query: &str, tree: Option<&crate::context::Parsed>, params: &crate::engine::Params, spread: Option<&str>, files: bool, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
         if TURN.try_with(|_| ()).is_ok() {
             return self.run_query(query, tree, params, spread, files, false, scope).await; // (a query inside another one: never the door's answer)
         }
-        let _turn = turn().await?; // (held until the answer is made)
-        TURN.scope((), self.run_query(query, tree, params, spread, files, true, scope)).await
+        let taken = std::sync::Mutex::new(Some(self.turns.turn().await?));
+        TURN.scope(Turn { of: self.turns, taken }, self.run_query(query, tree, params, spread, files, true, scope)).await
     }
 
     /// `top`: the query a door sent (it took a turn), whose answer may go to the door in pieces (`query::collect_or_send`).
@@ -562,7 +616,7 @@ impl App {
     /// Record an INSERT's files: here on the leader, or forwarded to it.
     pub async fn record_files(&self, f: crate::write::Files) -> anyhow::Result<Value> {
         let Some(seq) = &self.seq else {
-            let r = crate::calls::call(&self.lake.node, &self.members.leader().addr, crate::calls::Call::json("/cluster/files", &f)?).await?;
+            let r = crate::landing::post(&self.lake.node, &self.members.leader().addr, crate::calls::Call::json("/cluster/files", &f)?).await?;
             anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
             return Ok(r.json().await?);
         };

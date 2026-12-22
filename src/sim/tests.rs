@@ -1419,6 +1419,50 @@ async fn a_followers_change_says_its_sessions_numbers() {
     }
 }
 
+/// A `statement_timeout` that comes at any moment of a write, sent to its leader or to a member that follows it: 57014 is said
+/// only of what was never written, and what is there said it went in. Each bucket call and each call between the members
+/// takes its time, so the timeouts fall before the commits, in them and after them; a follower's change is worked out by its
+/// leader, which its timeout stops there (`landing::post`).
+#[tokio::test(start_paused = true)]
+async fn a_write_its_timeout_stopped_was_never_written() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.sql(0, "CREATE TABLE u (k BIGINT, v BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO u SELECT i, 0 FROM generate_series(0, 89) AS s(i)").await.unwrap();
+        c.start(1).await.unwrap();
+        c.until("the follower reads the rows", Duration::from_secs(30), || async { count(&c, 1, "u").await == Some(90) }).await.unwrap();
+        for m in 0..2 {
+            c.faults(m).far(Duration::from_millis(15));
+            c.faults(m).set(super::faults::Op::Call, Odds { slow: Duration::from_millis(40), ..Default::default() });
+        }
+        let mut said = vec![];
+        for n in 0..90 {
+            let (m, session) = (n % 2, format!("the-timed-session-{n:02}"));
+            let (before, write) = match n % 3 {
+                0 => ("SELECT 1".to_string(), format!("INSERT INTO t VALUES ({n})")),
+                1 => ("SELECT 1".to_string(), format!("UPDATE u SET v = v + 1 WHERE k = {n}")),
+                _ => (format!("BEGIN; INSERT INTO t VALUES ({n})"), "COMMIT".to_string()),
+            };
+            for sql in [before, format!("SET statement_timeout = '{}ms'", 1 + n * 37 % 300)] {
+                assert_eq!(c.code_in(m, &session, &sql).await, "ok", "seed {seed}: {sql}\n{}", c.met());
+            }
+            said.push((n, c.code_in(m, &session, &write).await));
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await; // (what a stopped write left on its way would be in by now)
+        let there = c.sql(0, "SELECT k FROM t UNION ALL SELECT k FROM u WHERE v = 1").await.unwrap();
+        let there: std::collections::BTreeSet<i64> = rows(&there).iter().map(|r| r["k"].as_i64().unwrap()).collect();
+        for (n, code) in &said {
+            let kind = ["INSERT", "UPDATE", "COMMIT"][n % 3];
+            assert!(["ok", "57014"].contains(&code.as_str()), "seed {seed}: {kind} {n} said {code}\n{}", c.met());
+            assert_eq!(there.contains(&(*n as i64)), code == "ok", "seed {seed}: {kind} {n} on member {} said {code}\n{}", n % 2 + 1, c.met());
+        }
+        let stopped = said.iter().filter(|(_, code)| code == "57014").count();
+        assert!((1..said.len()).contains(&stopped), "seed {seed}: {stopped} of {} stopped: the timeouts fall on both sides", said.len());
+    }
+}
+
 /// The harness's `waits` through a follower, on paused time: a row lock held from m2 makes a waiter on m3 time out
 /// (55P03, then 25P02 until it ends), keeps through the holder's idle minutes (its follower renews it), and goes to a
 /// waiter within a lease once the holder's follower is killed.

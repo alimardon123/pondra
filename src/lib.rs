@@ -295,6 +295,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "doors")] mod dbserver;
 #[cfg(feature = "lake")] mod drain;
 #[cfg(feature = "lake")] mod idle;
+#[cfg(feature = "lake")] use pondra_catalog::landing;
 #[cfg(feature = "lake")] use pondra_catalog::log;
 #[cfg(feature = "lake")] use pondra_catalog::manifest;
 #[cfg(feature = "lake")] pub mod memory;

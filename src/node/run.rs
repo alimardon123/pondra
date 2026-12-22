@@ -891,9 +891,15 @@ mod tests {
 
     #[cfg(unix)]
     impl Wire {
-        async fn open() -> Wire {
+        async fn open() -> Wire { Wire::on(crate::node::native(true)).await }
+
+        /// `open`, its node starting with these settings of its own.
+        async fn with(settings: &[(&'static str, &str)]) -> Wire {
+            Wire::on(crate::node::native_with(true, crate::settings::Values::of(settings), None, &Default::default())).await
+        }
+
+        async fn on(node: Arc<crate::node_state::NodeState>) -> Wire {
             let url = format!("memory://pg-wire-{}", uuid::Uuid::new_v4().simple());
-            let node = crate::node::native(true);
             let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
             let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
             let app = crate::node::start_app(lake, alone, None, &crate::node::Start::default()).await.unwrap();
@@ -2077,6 +2083,142 @@ mod tests {
         let rest = wire.heard('Z').await;
         assert!(rest.ends_with(", E 57014, Z E"), "{}", &rest[rest.len().saturating_sub(100)..]);
         wire.holds([(vec![query("ROLLBACK")], "C ROLLBACK, Z I")]).await;
+        wire.close();
+    }
+
+    /// A cancel request or a timeout that comes while a write's commit is on its way, an INSERT's or a transaction's, hears what
+    /// the commit answers, as Postgres's does: "canceled" of a row that is in had its client write it again (H7). One that comes
+    /// before the commit stops it, with nothing written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_while_a_commit_is_on_its_way_hears_what_it_answers() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        let app = wire.door.app().clone();
+        let seq = app.seq.clone().expect("it leads its lake");
+        let moment = || tokio::time::sleep(Duration::from_millis(300));
+        for n in 0..4 {
+            let (sql, said) = match n % 2 {
+                0 => (format!("INSERT INTO t VALUES ({n})"), "C INSERT 0 1, Z I"),
+                _ => (format!("BEGIN; INSERT INTO t VALUES ({n}); COMMIT"), "C BEGIN, C INSERT 0 1, C COMMIT, Z I"),
+            };
+            wire.sql(if n < 2 { "SET statement_timeout = 0" } else { "SET statement_timeout = '100ms'" }).await;
+            let held = seq.hold(&["t".to_string()]).await.unwrap(); // (its rows wait at the sequencer until this goes)
+            wire.send(&[query(&sql)]).await;
+            moment().await;
+            if n < 2 {
+                wire.cancel().await;
+                moment().await;
+            }
+            drop(held);
+            assert_eq!(wire.heard('Z').await, said, "{sql}");
+        }
+        wire.sql("SET statement_timeout = 0; BEGIN; INSERT INTO t VALUES (9)").await;
+        let busy = app.lock.lock().await; // (the COMMIT waits for the lake's lock, its commit not made yet)
+        wire.send(&[query("COMMIT")]).await;
+        moment().await;
+        wire.cancel().await;
+        assert!(wire.heard('Z').await.starts_with("E 57014, Z "));
+        drop(busy);
+        moment().await;
+        wire.ask(&[query("ROLLBACK")]).await;
+        assert_eq!(wire.sql("SELECT a FROM t ORDER BY a").await, ["0", "1", "2", "3"]);
+        wire.close();
+    }
+
+    /// A query whose answer goes in more pieces than its door has room for, so that one read in part waits for its client.
+    #[cfg(unix)]
+    const LONG: &str = "SELECT repeat('x', 100) FROM generate_series(1, 200000)";
+
+    /// Reads `LONG`'s first ten rows in a transaction, and leaves its portal there.
+    #[cfg(unix)]
+    async fn half_read(wire: &mut Wire) {
+        wire.send(&[query("BEGIN"), parse("", LONG, &[]), bind("p", ""), execute("p", 10), SYNC]).await;
+        assert_eq!(wire.heard('Z').await, "C BEGIN, Z T");
+        let read = wire.until('Z').await;
+        assert_eq!((refused(&read), rows_in(&read)), (None, 10));
+    }
+
+    /// The rows left of the portal `half_read` left.
+    #[cfg(unix)]
+    async fn rest_of(wire: &mut Wire) -> (Option<String>, usize) {
+        wire.send(&[execute("p", 0), SYNC]).await;
+        let read = wire.until('Z').await;
+        (refused(&read), rows_in(&read))
+    }
+
+    #[cfg(unix)]
+    fn rows_in(said: &[Message]) -> usize { said.iter().filter(|(kind, _)| *kind == 'D').count() }
+
+    /// Portals read in part on every turn their node has give their turns to who waits, a third client; read on, they take one
+    /// again, one after another where there is one, and go on to their last row (H6).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_read_in_part_gives_its_turn_to_who_waits() {
+        for turns in ["2", "1"] {
+            let mut wire = Wire::with(&[("PONDRA_QUERIES", turns)]).await;
+            let (mut one, mut other) = (wire.beside("u").await, wire.beside("u").await);
+            half_read(&mut one).await;
+            half_read(&mut other).await;
+            assert_eq!(wire.sql("SELECT count(*) FROM generate_series(1, 10)").await, ["10"]);
+            let left = futures::join!(rest_of(&mut one), rest_of(&mut other));
+            assert_eq!(left, ((None, 199_990), (None, 199_990)));
+            wire.close();
+        }
+    }
+
+    /// A `statement_timeout` counts what its statement runs, not what a client that reads its portal in parts does between two
+    /// of them, as Postgres's does (it said 57014 of a portal left for longer than that). One that runs on past it is stopped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_read_in_parts_times_out_only_by_what_it_runs() {
+        let mut wire = Wire::open().await;
+        wire.sql("SET statement_timeout = '2s'").await;
+        half_read(&mut wire).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(rest_of(&mut wire).await, (None, 199_990));
+        wire.holds([
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (vec![parse("", "SELECT pg_sleep(60)", &[]), bind("", ""), execute("", 1), SYNC], "1, 2, E 57014, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A client that goes while its query runs stops it, whatever it said on its way out (a driver says goodbye), and its turn is
+    /// another's: it held it until it had a row to write. One that goes while its write runs leaves that to its end, as
+    /// Postgres does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_that_went_stops_its_read_and_not_its_write() {
+        let mut wire = Wire::with(&[("PONDRA_QUERIES", "1")]).await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        let moment = || tokio::time::sleep(Duration::from_millis(300));
+        let slow = "SELECT pg_sleep(60)";
+        for asks in [vec![query(slow)], vec![parse("", slow, &[]), bind("", ""), execute("", 0), SYNC]] {
+            let mut gone = wire.beside("u").await;
+            gone.send(&asks).await;
+            moment().await;
+            gone.send(&[('X', vec![])]).await;
+            drop(gone);
+            assert_eq!(wire.sql("SELECT count(*) FROM generate_series(1, 10)").await, ["10"]);
+        }
+        let mut gone = wire.beside("u").await;
+        gone.send(&[query("BEGIN; INSERT INTO t VALUES (1)")]).await;
+        assert_eq!(gone.heard('Z').await, "C BEGIN, C INSERT 0 1, Z T");
+        let app = wire.door.app().clone();
+        let busy = app.lock.lock().await; // (the COMMIT waits for the lake's lock, its commit not made yet)
+        gone.send(&[query("COMMIT")]).await;
+        moment().await;
+        drop(gone);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        drop(busy);
+        for _ in 0..50 {
+            if wire.sql("SELECT a FROM t").await == ["1"] {
+                break;
+            }
+            moment().await;
+        }
+        assert_eq!(wire.sql("SELECT a FROM t").await, ["1"]);
         wire.close();
     }
 

@@ -10,9 +10,9 @@ use crate::server::{cluster_call, error_response, scope_of, signed_of, to_leader
 use crate::statement::App;
 use crate::store::*;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -29,7 +29,25 @@ pub static PEERS: crate::registry::BuiltIn = crate::registry::BuiltIn {
     register: |r| r.section_mut::<crate::statement::Routes>().add("peers", routes),
 };
 
+/// The commits other nodes posted here (`landing::post`) that this node still works out, by the name each came with, and what is
+/// told when its statement is to be stopped.
+#[derive(Clone, Default)]
+struct Posted(Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>);
+
+impl Posted {
+    fn all(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<tokio::sync::Notify>>> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+/// One of them, forgotten once it is answered or its sender went.
+struct Here(Posted, String);
+
+impl Drop for Here {
+    fn drop(&mut self) { self.0.all().remove(&self.1); }
+}
+
 fn routes(app: &App) -> Router<App> {
+    let posted = Posted::default();
+    let stoppable = middleware::from_fn_with_state(posted.clone(), named);
     let leader_only = Router::new()
         .route("/cluster/ddl", post(ddl))
         .route("/cluster/ddl/once", post(ddl_once)) // (a statement's DDL with its job: carried out once for it, `write::apply_once`)
@@ -47,11 +65,12 @@ fn routes(app: &App) -> Router<App> {
         }))
         .route("/cluster/iceberg", post(|State(app): State<App>, Json(c): Json<Vec<crate::adopt::Commit>>| async move { Ok::<_, E>(Json(app.record_iceberg(c).await?)) }))
         .route("/cluster/pointer", post(|State(app): State<App>, Json(ps): Json<Vec<crate::adopt::Pointer>>| async move { Ok::<_, E>(Json(app.record_pointers(ps).await?)) })) // (an own table's pointer move, I9d: the nodes' alone; auth::needed gives it Admin)
+        .route_layer(stoppable.clone())
+        .route("/cluster/stop/{name}", post(move |Path(name): Path<String>| async move { Json(stop(&posted, &name)) }))
         .route_layer(middleware::from_fn_with_state(app.clone(), to_leader));
     Router::new()
         .merge(leader_only)
-        .route("/cluster/files", post(files))
-        .route("/cluster/commit", post(commit))
+        .merge(Router::new().route("/cluster/files", post(files)).route("/cluster/commit", post(commit)).route_layer(stoppable))
         .route("/cluster/log", get(feed))
         .route("/cluster/kv", get(kv))
         .route("/cluster/records", post(records).layer(axum::extract::DefaultBodyLimit::max(1 << 20))) // (a joined page's own statements: 256 lines, a 1 MB body)
@@ -185,6 +204,21 @@ async fn beat(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum
 async fn said(State(app): State<App>, Query(p): Query<BeatParams>, headers: axum::http::HeaderMap) -> Result<(), E> {
     Ok(crate::readings::heard(&app.lake, &p.from, &headers)?)
 }
+
+/// A commit another node posted with a name, which it may be stopped by until it is handed over (`stop`): then it answers 57014,
+/// and nothing of it was written. A post with none (a node from before, or a statement nobody stops) runs as it is.
+async fn named(State(posted): State<Posted>, req: Request, next: Next) -> Response {
+    let Some(name) = req.headers().get(crate::landing::NAMED).and_then(|v| v.to_str().ok()).map(str::to_string) else { return next.run(req).await };
+    let told = Arc::new(tokio::sync::Notify::new());
+    posted.all().insert(name.clone(), told.clone());
+    let _here = Here(posted, name);
+    let answer = crate::landing::unless(Arc::default(), next.run(req), async move { told.notified().await }).await;
+    answer.unwrap_or_else(|| error_response(None, &crate::codes::coded("57014", "canceling statement: the node it was asked of stopped it")))
+}
+
+/// `POST /cluster/stop/{name}`: the statement of the commit posted under `name` is to be stopped. False: no such post is being
+/// worked out here; it hasn't come yet, or its answer went.
+fn stop(posted: &Posted, name: &str) -> bool { posted.all().get(name).map(|told| told.notify_one()).is_some() }
 
 /// A follower's flush, to be sequenced (leader only). A node that doesn't lead refuses it as misdirected (421) before any
 /// sequencer sees it, so its follower knows it was never taken and asks again once it follows the leader there is

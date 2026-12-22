@@ -7,6 +7,7 @@
 //! its timeout or a cancel request ends (`Pg::quiet`). What a cancel request says is heard in one place too, across the
 //! messages a COPY takes (`cancel`, in `Pg::messages`).
 use super::*;
+use crate::landing::Landing;
 use bytes::BytesMut;
 use futures::channel::oneshot::Receiver;
 use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
@@ -36,18 +37,39 @@ const UNSIGNED: usize = 256 << 10;
 
 /// A client's socket, which reads no more than `left` until it has signed in (None: it has).
 pub(super) struct Socket {
-    io: MaybeTls,
+    io: Shared,
     left: Option<usize>,
 }
 
+/// The socket itself, which whoever looks whether its client went (`closed`) holds too, while a statement that writes to it
+/// has it. One task does both, so nothing waits for this lock.
+type Shared = Arc<std::sync::Mutex<MaybeTls>>;
+
+fn held(io: &Shared) -> std::sync::MutexGuard<'_, MaybeTls> { io.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// Did the client close it? As the runtime was told when it did, so a look asks the system nothing, and knows it whatever
+/// the client sent before that and nobody read yet: a driver says goodbye first.
+fn closed(io: &Shared) -> bool {
+    use futures::FutureExt;
+    use tokio::io::Interest;
+    let now = match &*held(io) {
+        MaybeTls::Plain(socket) => socket.ready(Interest::READABLE).now_or_never(),
+        MaybeTls::Tls(socket) => socket.get_ref().0.ready(Interest::READABLE).now_or_never(),
+        #[cfg(unix)]
+        MaybeTls::Unix(socket) => socket.ready(Interest::READABLE).now_or_never(),
+        _ => None,
+    };
+    matches!(now, Some(Ok(now)) if now.is_read_closed())
+}
+
 impl Socket {
-    fn new(io: MaybeTls) -> Self { Socket { io, left: Some(UNSIGNED) } }
+    fn new(io: MaybeTls) -> Self { Socket { io: Arc::new(std::sync::Mutex::new(io)), left: Some(UNSIGNED) } }
 }
 
 impl AsyncRead for Socket {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
-        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        let read = Pin::new(&mut *held(&self.io)).poll_read(cx, buf);
         if let Some(left) = &mut self.left {
             let too_long = || io::Error::new(io::ErrorKind::InvalidData, "a client that hasn't signed in may send 256 KB");
             *left = left.checked_sub(buf.filled().len() - before).ok_or_else(too_long)?;
@@ -57,9 +79,9 @@ impl AsyncRead for Socket {
 }
 
 impl AsyncWrite for Socket {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut self.io).poll_write(cx, buf) }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.io).poll_flush(cx) }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.io).poll_shutdown(cx) }
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut *held(&self.io)).poll_write(cx, buf) }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *held(&self.io)).poll_flush(cx) }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut *held(&self.io)).poll_shutdown(cx) }
 }
 
 /// The statements of a simple Query, and which of them runs next: kept here while one of them, a COPY … FROM STDIN, waits for
@@ -162,18 +184,25 @@ async fn asked(cancel: &mut Option<Receiver<()>>) {
     std::future::pending().await
 }
 
+/// How often the client of a statement that still runs is looked for (`Backend::gone`): first once it has run this long.
+const LOOKS: Duration = Duration::from_secs(1);
+
 /// `run`, unless a cancel request came (`cancel`): one that is there already, before anything of it runs, or one that comes
-/// while it does, which drops it.
-async fn unless<T>(cancel: &mut Option<Receiver<()>>, run: impl Future<Output = PgWireResult<T>>) -> PgWireResult<T> {
+/// while it does, which drops it, but not while a commit of it is on its way: then it answers what the commit does
+/// (`crate::landing`; `mark`: its connection's, `Backend::landing`). `gone`, its client's going, stops it as a request does.
+async fn unless<T>(mark: &std::sync::Mutex<Arc<Landing>>, cancel: &mut Option<Receiver<()>>, gone: impl Future<Output = ()>, run: impl Future<Output = PgWireResult<T>>) -> PgWireResult<T> {
     use futures::FutureExt;
     if asked(cancel).now_or_never().is_some() {
         return Err(PgWireError::QueryCanceled);
     }
-    tokio::select! {
-        biased; // (what ran to its end before it was told to stop did so)
-        ran = run => ran,
-        () = asked(cancel) => Err(PgWireError::QueryCanceled),
-    }
+    let mark = Landing::next(&mut mark.lock().unwrap());
+    let stop = async {
+        tokio::select! {
+            () = asked(cancel) => {}
+            () = gone => {}
+        }
+    };
+    crate::landing::unless(mark, run, stop).await.unwrap_or(Err(PgWireError::QueryCanceled))
 }
 
 impl Pg {
@@ -319,7 +348,8 @@ impl Pg {
                     M::Describe(d) => backend.on_describe(client, d).await?,
                     M::Execute(e) => {
                         *cancel = cancel_of(client).await;
-                        unless(cancel, backend.on_execute(client, e)).await? // (to its last row: one read in parts too, whose rows go with it)
+                        let gone = backend.gone(client.get_ref().io.clone());
+                        unless(&backend.landing, cancel, gone, backend.on_execute(client, e)).await? // (to its last row: one read in parts too, whose rows go with it)
                     }
                     M::Close(c) => backend.on_close(client, c).await?,
                     M::Flush(f) => backend.on_flush(client, f).await?,
@@ -379,6 +409,7 @@ impl Backend {
             b.end(true); // (before the client is told: a SET LOCAL that goes back here is no change to it)
         }
         self.report(client).await?;
+        *self.text.lock().unwrap() = Arc::default(); // (a long one isn't kept while its client thinks of the next)
         client.set_state(State::ReadyForQuery);
         client.send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(status))).await?;
         Ok(())
@@ -411,8 +442,9 @@ impl Backend {
         let _talking = crate::txn::talking(self.named());
         let rest = self.rest.lock().unwrap().take();
         if let Some(mut rest) = rest.filter(|r| r.next < r.statements.len()) { // (nothing is left to stop once a last COPY's rows are in)
+            let gone = self.gone(client.get_ref().io.clone());
             let run = Box::pin(self.each(client, &mut rest));
-            if unless(cancel, run).await? {
+            if unless(&self.landing, cancel, gone, run).await? {
                 *self.rest.lock().unwrap() = Some(rest);
                 return Ok(());
             }
@@ -477,6 +509,21 @@ impl Backend {
         Ok(false)
     }
 
+    /// Ends once the client whose statement runs went (`io`: its socket), where that statement only reads (a COPY … TO STDOUT
+    /// too): nobody is there for its answer, and it held its turn and its memory until it had some of it to write. What writes
+    /// runs to its end, as in Postgres. Of a statement that ends within a second (`LOOKS`) nothing is asked.
+    async fn gone(&self, io: Shared) {
+        loop {
+            tokio::time::sleep(LOOKS).await;
+            if closed(&io) {
+                let text = self.text.lock().unwrap().clone();
+                if matches!(Copy::of(&text), Some(Ok(c)) if c.to) || !crate::statement::is_write(&text) {
+                    return;
+                }
+            }
+        }
+    }
+
     /// What ends a COPY … FROM STDIN that waits for its client's rows: a cancel request (`cancel`), or its timeout.
     async fn copy_stops(&self, cancel: &mut Option<Receiver<()>>) -> PgWireError {
         let late = async {
@@ -499,23 +546,34 @@ impl Backend {
 mod tests {
     use super::*;
     use futures::channel::oneshot::channel;
+    use std::future::pending;
 
     /// What a cancel request came before doesn't start: a Query's next statement, where it came as the COPY ahead of it wrote
-    /// its last rows. What ran to its end isn't told it was stopped, nor what no request was made of.
+    /// its last rows. What ran to its end isn't told it was stopped, nor what no request was made of, nor what commits as it comes.
     #[tokio::test]
     async fn a_cancel_that_is_there_already_stops_what_would_start() {
         let (asks, heard) = channel();
+        let mark = Default::default();
         asks.send(()).unwrap();
-        assert!(matches!(unless(&mut Some(heard), async { Ok(1) }).await, Err(PgWireError::QueryCanceled)));
+        assert!(matches!(unless(&mark, &mut Some(heard), pending(), async { Ok(1) }).await, Err(PgWireError::QueryCanceled)));
         let (asks, heard) = channel();
         let run = async move {
             asks.send(()).unwrap();
             Ok(2)
         };
-        assert!(matches!(unless(&mut Some(heard), run).await, Ok(2)));
+        assert!(matches!(unless(&mark, &mut Some(heard), pending(), run).await, Ok(2)));
         let (another, heard) = channel();
         drop(another);
-        assert!(matches!(unless(&mut Some(heard), async { Ok(3) }).await, Ok(3)));
-        assert!(matches!(unless(&mut None, async { Ok(4) }).await, Ok(4)));
+        assert!(matches!(unless(&mark, &mut Some(heard), pending(), async { Ok(3) }).await, Ok(3)));
+        assert!(matches!(unless(&mark, &mut None, pending(), async { Ok(4) }).await, Ok(4)));
+        let (asks, heard) = channel();
+        let run = async move {
+            let way = crate::landing::under_way().unwrap();
+            asks.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            way.landed();
+            Ok(5)
+        };
+        assert!(matches!(unless(&mark, &mut Some(heard), pending(), run).await, Ok(5)), "its commit was on its way");
     }
 }
