@@ -4,7 +4,10 @@ statement ok
 CREATE TABLE nl ("Id, x" INT, "Order Date" DATE, "a""b" INT, "Reg,ion (EU)" TEXT, v INT) PARTITION BY ("Reg,ion (EU)", bucket(2, "Id, x")) CLUSTER BY ("Order Date", "a""b")
 
 statement ok
-INSERT INTO nl VALUES (1, '2024-01-01', 1, 'eu', 5), (1, '2024-01-02', 2, 'us', 6), (2, '2024-01-01', 3, 'eu', 7)
+INSERT INTO nl VALUES (1, '2024-01-01', 1, 'eu', 5), (2, '2024-01-01', 3, 'eu', 7)
+
+statement ok
+INSERT INTO nl VALUES (1, '2024-01-02', 2, 'us', 6)
 
 statement ok
 CREATE TABLE nl_options ("Id, x" INT, "a""b" INT, v INT) WITH (partition_by = '"Id, x"', cluster_by = '"a""b", v')
