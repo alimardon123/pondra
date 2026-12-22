@@ -284,7 +284,9 @@ pub(crate) fn listing_url(u: &str) -> Result<ListingTableUrl> {
     let Some(at) = glob_at(u).filter(|_| u.split_once("://").is_some_and(|(s, _)| s != "file")) else { return Ok(ListingTableUrl::parse(u)?) };
     let cut = u[..at].rfind('/').map_or(0, |j| j + 1);
     let (prefix, glob) = u.split_at(cut);
-    Ok(ListingTableUrl::try_new(url::Url::parse(prefix)?, Some(glob::Pattern::new(glob)?))?)
+    // (the folder is read as a URL's path, escapes decoded; the glob is too, so `a%20b*` matches the names `a b…`)
+    let glob = percent_encoding::percent_decode_str(glob).decode_utf8_lossy();
+    Ok(ListingTableUrl::try_new(url::Url::parse(prefix)?, Some(glob::Pattern::new(&glob)?))?)
 }
 
 /// Does `sql` name a table of files (`names`)? (A cheap test, before anything is parsed.)
@@ -915,6 +917,20 @@ mod tests {
         let spec = Spec { urls: vec!["mem:///n/*.csv".to_string()], format: "csv".to_string(), options: BTreeMap::new() };
         let rows: usize = read_all(&ctx, &spec).await.unwrap().iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 6);
+    }
+
+    /// A glob's `%20` is a space, as the folder's is (`listing_url`): the glob is read as the path is.
+    #[tokio::test]
+    async fn a_glob_is_decoded_as_its_folder_is() {
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for key in ["g/a b1.csv", "g/ab2.csv"] {
+            store.put(&Path::parse(key).unwrap(), PutPayload::from(bytes::Bytes::from("id\n1\n"))).await.unwrap();
+        }
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let spec = Spec { urls: vec!["mem:///g/a%20b*.csv".to_string()], format: "csv".to_string(), options: BTreeMap::new() };
+        let rows: usize = read_all(&ctx, &spec).await.unwrap().iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 1);
     }
 
     #[tokio::test]
