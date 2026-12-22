@@ -1336,6 +1336,7 @@ fn may_write(sql: &str) -> bool {
 fn read_in(theirs: &dyn datafusion::sql::sqlparser::dialect::Dialect, sql: &str) -> Result<Vec<Statement>> {
     use datafusion::sql::sqlparser::tokenizer::Tokenizer;
     let mut tokens = Tokenizer::new(theirs, sql).tokenize_with_location()?;
+    crate::dialect::without_only(&mut tokens); // (a dialect of sqlparser's reads a table named `only`, Postgres's own too)
     for t in &mut tokens {
         let name = match &t.token {
             Token::Word(w) if w.quote_style.is_none() && w.value.starts_with('$') => w.value.clone(),
@@ -2010,14 +2011,14 @@ mod tests {
 
     /// A write with placeholders is taken where the session's dialect begins a name with `$` (MySQL, Hive), as in one that
     /// doesn't (`read_in`): refused with words about its quotes before, though it has none. What those dialects do read
-    /// otherwise beside one is refused still.
+    /// otherwise beside one is refused still. Postgres's ONLY before the table is no table named `only` in any of them.
     #[tokio::test]
     async fn a_write_s_placeholders_are_placeholders_in_every_dialect() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             for d in ["mysql", "hive", "postgresql"] {
                 set(&s, DIALECT, d.into(), false).unwrap();
-                for sql in ["DELETE FROM t WHERE name = $1", "UPDATE t SET name = $1 WHERE name IN ($2, 'a')", "INSERT INTO t VALUES ($1, 'a')", "DELETE FROM t WHERE name < $top"] {
+                for sql in ["DELETE FROM t WHERE name = $1", "UPDATE t SET name = $1 WHERE name IN ($2, 'a')", "INSERT INTO t VALUES ($1, 'a')", "DELETE FROM t WHERE name < $top", "UPDATE ONLY t SET name = $1", "DELETE FROM ONLY (t) WHERE name = 'a'"] {
                     written_as_read(sql).unwrap_or_else(|e| panic!("{d}, {sql}: {e:#}"));
                 }
             }

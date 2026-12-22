@@ -611,11 +611,13 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 return Err(crate::codes::coded("42704", format!("constraint \"{name}\" for table \"{short}\" does not exist")));
             }
             ensure!(!taken(table, &m, &to), name_taken(table, &to, index_named(table, &m, &name) && index_named(table, &m, &to)));
+            // (one takes the new name, the key first: a table from before CREATE TABLE refused a name given twice may have two of
+            // one name, and this is how they are told apart)
             if is_key(table, &m, &name) {
                 m.key_name = to.clone();
+            } else if let Some(n) = m.constraints.iter_mut().map(|c| &mut c.name).chain(m.checks.iter_mut().map(|(n, _)| n)).chain(m.expect.iter_mut().map(|e| &mut e.name)).find(|n| **n == name) {
+                *n = to.clone();
             }
-            let others = m.constraints.iter_mut().map(|c| &mut c.name).chain(m.checks.iter_mut().map(|(n, _)| n)).chain(m.expect.iter_mut().map(|e| &mut e.name));
-            others.filter(|n| **n == name).for_each(|n| *n = to.clone());
             serde_json::json!({"table": table, "constraint": name, "renamed": to})
         }
         Change::Drop { name, if_exists } => {
@@ -1085,6 +1087,28 @@ mod tests {
         assert_eq!(value.as_array().map(Vec::len), Some(2));
         let (_, _, _, _, rules) = decode(body.into())?;
         assert_eq!(rules, None);
+        Ok(())
+    }
+
+    /// A table from before a CREATE refused a name given twice: RENAME CONSTRAINT gives one of the two the new name, the key
+    /// before another, so each has its own after it (both took it before, and stayed one name).
+    #[tokio::test]
+    async fn two_constraints_of_one_name_are_told_apart_by_a_rename() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut m = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Int64".into())]);
+        m.key = vec!["id".into()];
+        m.checks = vec![("t_pkey".into(), "id > 0".into()), ("x".into(), "v > 0".into())];
+        m.constraints = vec![Constraint { name: "x".into(), kind: Kind::Unique, columns: vec!["v".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new() }];
+        let key = crate::store::table_key("t");
+        lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await?;
+        for (name, to) in [("t_pkey", "k"), ("x", "u")] {
+            apply(&lake, "t", Change::Rename { name: name.into(), to: to.into() }).await?;
+        }
+        let m: TableMeta = lake.cat.get(&key).await?.expect("the table is there");
+        assert_eq!((m.key_called("t").as_str(), m.constraints[0].name.as_str()), ("k", "u"));
+        assert_eq!(m.checks.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["t_pkey", "x"]);
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

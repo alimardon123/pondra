@@ -94,6 +94,25 @@ SELECT id FROM ol_seen ORDER BY id
 11
 12
 
+# a function's body is read where it is called, not by the front: it read a table named `only`
+statement ok
+CREATE FUNCTION ol_ids(lo INT) RETURNS TABLE (id INT) LANGUAGE sql AS $$ SELECT id FROM ONLY ol WHERE id > lo $$
+
+statement ok
+CREATE FUNCTION ol_last() RETURNS INT LANGUAGE sql AS $$ SELECT max(id) FROM ONLY (ol) $$
+
+query II
+SELECT id, ol_last() FROM ol_ids(3) ORDER BY id
+----
+11 12
+12 12
+
+statement ok
+DROP FUNCTION ol_ids
+
+statement ok
+DROP FUNCTION ol_last
+
 statement ok
 MERGE INTO ONLY ol t USING ONLY ol_more s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.w WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.w)
 

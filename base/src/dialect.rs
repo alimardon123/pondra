@@ -451,7 +451,7 @@ fn mysql_index(r: &Rest, i: usize) -> bool {
 pub fn only(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
     let t: Vec<&Token> = (0..r.len()).map(|i| r.token(i)).collect();
-    let mut gone: Vec<usize> = (0..t.len()).filter_map(|i| only_table(&t, i)).flatten().collect();
+    let mut gone = only_tables(&t);
     let written = match word(&t, 0) {
         Keyword::UPDATE => Some(1),
         Keyword::DELETE if word(&t, 1) == Keyword::FROM => Some(2),
@@ -463,53 +463,74 @@ pub fn only(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserE
 }
 
 /// Whether a text's tokens (those that are no whitespace or comment) have an ONLY before a table.
-pub(crate) fn names_only(t: &[&Token]) -> bool { (0..t.len()).any(|i| only_table(t, i).is_some()) }
+pub(crate) fn names_only(t: &[&Token]) -> bool { !only_tables(t).is_empty() }
 
-/// Where the word at `i` is Postgres's ONLY before a table's name, the places of the tokens that say no more than the name does:
-/// its own, and the brackets of `ONLY (t)`. It is one where a statement reads a table: after FROM, JOIN, USING, UPDATE and
-/// MERGE INTO, or a comma of such a list. (`TRUNCATE ONLY t` and `LOCK TABLE ONLY t` sqlparser reads itself, but for the
-/// brackets.) Elsewhere it is a name like another: a column's, an alias, a function's.
-fn only_table(t: &[&Token], i: usize) -> Option<Vec<usize>> {
-    if word(t, i) != Keyword::ONLY {
-        return None;
+/// A text's tokens without its ONLYs before a table: for a text read with no hook (`parsed::query`, a session's own dialect).
+pub fn without_only(toks: &mut Vec<TokenWithSpan>) {
+    if !toks.iter().any(|t| matches!(&t.token, Token::Word(w) if w.keyword == Keyword::ONLY)) {
+        return;
     }
-    let before = i.checked_sub(1)?;
-    let bracket = t.get(i + 1) == Some(&&Token::LParen);
-    let end = table_end(t, i + 1 + usize::from(bracket))?;
-    let next = t.get(end).copied();
-    if (bracket && next != Some(&Token::RParen)) || matches!(next, Some(Token::LParen | Token::Mul)) {
-        return None; // (`only(a, b)`, and `ONLY f(x)` and `ONLY t *`, which Postgres refuses)
-    }
-    let after = |j: usize, k: Keyword| j > 0 && word(t, j - 1) == k;
-    let reads_a_table = |j: usize| match word(t, j) {
-        Keyword::FROM => !after(j, Keyword::DISTINCT), // (`a IS DISTINCT FROM only`: a column)
-        Keyword::JOIN | Keyword::USING | Keyword::UPDATE => true,
-        Keyword::INTO => after(j, Keyword::MERGE),
-        Keyword::TRUNCATE | Keyword::LOCK => bracket,
-        Keyword::TABLE => bracket && (after(j, Keyword::TRUNCATE) || after(j, Keyword::LOCK)),
-        _ => false,
-    };
-    let taken = match t[before] {
-        Token::Comma => list_of(t, before).any(reads_a_table),
-        _ => reads_a_table(before),
-    };
-    taken.then(|| if bracket { vec![i, i + 1, end] } else { vec![i] })
+    let solid: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let gone = only_tables(&solid.iter().map(|&i| &toks[i].token).collect::<Vec<_>>());
+    let mut gone = gone.into_iter().map(|i| solid[i]).peekable(); // (in order, as the tokens are)
+    let mut at = 0;
+    toks.retain(|_| {
+        at += 1;
+        gone.next_if_eq(&(at - 1)).is_none()
+    });
 }
 
-/// The places before a comma at its own bracket depth, back to the clause whose list it is in where that reads no table.
-fn list_of<'t>(t: &'t [&'t Token], comma: usize) -> impl Iterator<Item = usize> + 't {
+/// Where Postgres's ONLYs before a table's name are, in order: the places of the tokens that say no more than the name does, each
+/// ONLY's own and the brackets of `ONLY (t)`. It is one where a statement reads a table: after FROM, JOIN, USING, UPDATE and
+/// MERGE INTO, or a comma of such a list. (`TRUNCATE ONLY t` and `LOCK TABLE ONLY t` sqlparser reads itself, but for the
+/// brackets.) Elsewhere it is a name like another: a column's, an alias, a function's. One pass, which keeps what each open
+/// bracket's list reads: a client may send a list of any length.
+fn only_tables(t: &[&Token]) -> Vec<usize> {
     const OTHERS: [Keyword; 8] = [Keyword::SELECT, Keyword::WHERE, Keyword::BY, Keyword::HAVING, Keyword::WINDOW, Keyword::SET, Keyword::VALUES, Keyword::RETURNING];
-    let mut depth = 0usize;
-    (0..comma).rev().map_while(move |j| {
-        match t[j] {
-            Token::RParen => depth += 1,
-            Token::LParen => depth = depth.checked_sub(1)?,
-            Token::SemiColon => return None,
-            _ if depth == 0 && OTHERS.contains(&word(t, j)) => return None,
-            _ => {}
+    let (mut gone, mut list, mut outer) = (vec![], None, vec![]); // (what the open list reads, and those around its bracket)
+    for i in 0..t.len() {
+        if word(t, i) == Keyword::ONLY {
+            let reads = match i.checked_sub(1).map(|b| t[b]) {
+                Some(Token::Comma) => list,
+                Some(_) => reads_a_table(t, i - 1),
+                None => None,
+            };
+            let bracket = t.get(i + 1) == Some(&&Token::LParen);
+            let end = table_end(t, i + 1 + usize::from(bracket));
+            let next = end.and_then(|end| t.get(end)).copied();
+            // (`only(a, b)`, and `ONLY f(x)` and `ONLY t *`, which Postgres refuses, stay)
+            match (reads, end) {
+                (Some(_), Some(end)) if bracket && next == Some(&Token::RParen) => gone.extend([i, i + 1, end]),
+                (Some(true), Some(_)) if !bracket && !matches!(next, Some(Token::LParen | Token::Mul)) => gone.push(i),
+                _ => {}
+            }
         }
-        Some((depth == 0).then_some(j))
-    }).flatten()
+        match t[i] {
+            Token::LParen => outer.push(list.take()),
+            Token::RParen => list = outer.pop().flatten(),
+            Token::SemiColon => (list, outer) = (None, vec![]),
+            _ => match reads_a_table(t, i) {
+                Some(any) => list = Some(any || list == Some(true)),
+                None if OTHERS.contains(&word(t, i)) => list = None,
+                None => {}
+            },
+        }
+    }
+    gone
+}
+
+/// Whether a statement reads a table after the word at `i`: Some(true) where an ONLY before it is ours to read, Some(false) where
+/// sqlparser reads one itself, but for its brackets.
+fn reads_a_table(t: &[&Token], i: usize) -> Option<bool> {
+    let after = |k: Keyword| i > 0 && word(t, i - 1) == k;
+    match word(t, i) {
+        Keyword::FROM if !after(Keyword::DISTINCT) => Some(true), // (`a IS DISTINCT FROM only`: a column)
+        Keyword::JOIN | Keyword::USING | Keyword::UPDATE => Some(true),
+        Keyword::INTO if after(Keyword::MERGE) => Some(true),
+        Keyword::TRUNCATE | Keyword::LOCK => Some(false),
+        Keyword::TABLE if after(Keyword::TRUNCATE) || after(Keyword::LOCK) => Some(false),
+        _ => None,
+    }
 }
 
 /// Where a table's name that starts at `at` ends (`s.t`, `"T"`): None where none does, at a word Postgres keeps, one that
@@ -707,6 +728,15 @@ mod tests {
         ] {
             assert_eq!(read(sql), generic(sql), "{sql}");
             assert_eq!(crate::parsed::refuses(sql), generic(sql).is_err(), "{sql}");
+        }
+        // (a function's body, read with no hook, had a table named `only` for each)
+        assert_eq!(crate::parsed::query("SELECT x FROM ONLY t a, only (s.u) /* all */ WHERE a.y > 0"), crate::parsed::query("SELECT x FROM t a, s.u WHERE a.y > 0"));
+        assert_eq!(crate::parsed::query("SELECT only, a FROM only").unwrap().to_string(), "SELECT only, a FROM only");
+        // (a list of any length is looked at once: from each of its commas back to the clause, each took 60 billion steps)
+        for (sql, n) in [("only a, ".repeat(200_000), 0), (format!("FROM {}", "only a, ".repeat(200_000)), 200_000)] {
+            let toks = Tokenizer::new(&GenericDialect {}, &sql).tokenize().unwrap();
+            let solid: Vec<&Token> = toks.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
+            assert_eq!(only_tables(&solid).len(), n);
         }
     }
 }
