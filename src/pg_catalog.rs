@@ -3123,15 +3123,44 @@ fn reads_nothing(select: &ast::Select) -> bool {
     }))
 }
 
-/// A scalar subquery DataFusion can't decorrelate as Postgres writes it, said another way: NULL if it reads what gives no row
-/// (0 where it counts them); its conditions on the outer row alone taken out of it
-/// (`(SELECT … WHERE d.x = a.x AND a.flag)` → `CASE WHEN a.flag THEN (SELECT … WHERE d.x = a.x) ELSE NULL END`).
+/// Does a subquery read the catalog's tables, and none of the lake's: what its FROM and its derived tables' name?
+fn over_catalog(q: &ast::Query) -> bool {
+    fn within(t: &ast::TableWithJoins, found: &mut Vec<bool>) {
+        for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+            match f {
+                ast::TableFactor::Table { name, args: None, .. } => found.push(catalog_table(name).is_some()),
+                ast::TableFactor::Derived { subquery, .. } => read(&subquery.body, found),
+                ast::TableFactor::NestedJoin { table_with_joins, .. } => within(table_with_joins, found),
+                _ => {} // (a function's rows, beside what it is joined to)
+            }
+        }
+    }
+    fn read(body: &ast::SetExpr, found: &mut Vec<bool>) {
+        match body {
+            ast::SetExpr::Select(select) => select.from.iter().for_each(|t| within(t, found)),
+            ast::SetExpr::SetOperation { left, right, .. } => [left, right].into_iter().for_each(|side| read(side, found)),
+            ast::SetExpr::Query(q) => read(&q.body, found),
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    read(&q.body, &mut found);
+    !found.is_empty() && found.iter().all(|theirs| *theirs)
+}
+
+/// A scalar subquery over the catalog that DataFusion can't decorrelate as Postgres writes it, said another way: its conditions on
+/// the outer row alone taken out of it (`(SELECT … WHERE d.x = a.x AND a.flag)` → `CASE WHEN a.flag THEN (SELECT … WHERE d.x = a.x)
+/// ELSE NULL END`). And one that reads what gives no row (`reads_nothing`), over any table: NULL, or 0 where it counts them.
 fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
+    let theirs = over_catalog(q);
     let ast::SetExpr::Select(sel) = q.body.as_mut() else { return None };
     let counts = matches!(sel.projection.as_slice(), [ast::SelectItem::UnnamedExpr(ast::Expr::Function(f)) | ast::SelectItem::ExprWithAlias { expr: ast::Expr::Function(f), .. }] if last_name(&f.name) == "count");
     let none = if counts { "0" } else { "NULL" };
     if reads_nothing(sel) {
         return expr(none);
+    }
+    if !theirs {
+        return None; // (the user's own, planned as every other is: `one_row`)
     }
     let mut inner: Vec<String> = vec![]; // (the names its own FROM gives)
     for f in sel.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
@@ -3666,7 +3695,8 @@ impl VisitorMut for Rewriter<'_> {
                 }
             }
             // A scalar subquery Postgres takes as one row (psql's, over the catalog): DataFusion takes
-            // it once it's aggregated, and here it holds one row or none.
+            // it once it's aggregated, and here it holds one row or none. One over the user's own tables
+            // may hold several, which Postgres refuses (21000): it is left as written (`over_catalog`).
             ast::Expr::Subquery(q) => {
                 // (its column's type, which `max` and `settle`'s CASE drop: `marked`)
                 let kind = match q.body.as_ref() {
@@ -3680,7 +3710,8 @@ impl VisitorMut for Rewriter<'_> {
                     *e = kind.and_then(|kind| marked(&replacement, kind)).unwrap_or(replacement);
                     return ControlFlow::Continue(());
                 }
-                if let ast::SetExpr::Select(sel) = q.body.as_mut() {
+                let theirs = over_catalog(q);
+                if let (true, ast::SetExpr::Select(sel)) = (theirs, q.body.as_mut()) {
                     let grouped = !matches!(&sel.group_by, ast::GroupByExpr::Expressions(g, _) if g.is_empty());
                     if sel.projection.len() == 1 && !grouped && q.limit_clause.is_none() {
                         if let ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. } = &mut sel.projection[0] {
@@ -3803,6 +3834,23 @@ mod tests {
             "SELECT 0, CAST(make_array() AS VARCHAR[]) FROM pg_catalog.pg_class c");
         for sql in ["SELECT x FROM pg_class c, unnest(c.reloptions) x", "SELECT polname AS x FROM pg_policy", "SELECT polname AS x FROM pg_catalog.pg_policy"] {
             assert_eq!(empty_answer(sql), Some(vec!["x".to_string()]), "{sql}");
+        }
+    }
+
+    /// A scalar subquery over the user's own tables is planned as it is written, so one that finds several rows is refused
+    /// (21000) and never gives the largest; the catalog's, one row or none, is aggregated for DataFusion.
+    #[test]
+    fn a_users_own_subquery_is_left_as_written() {
+        let r = |s: &str| rewrite(s, "ann", "public");
+        for subquery in ["(SELECT c.name FROM customers c WHERE c.region = o.region)", "(SELECT c.name FROM customers c WHERE c.region = o.region AND o.open)", "(SELECT name FROM crm.pg_class)",
+            "(SELECT c.name FROM customers c JOIN pg_catalog.pg_roles r ON r.rolname = c.owner)", "(SELECT x.name FROM (SELECT name FROM customers) AS x)", "(SELECT o.id + 1)"] {
+            assert_eq!(r(&format!("SELECT {subquery} FROM orders o WHERE o.owner = current_user")), format!("SELECT {subquery} FROM orders o WHERE o.owner = 'ann'"));
+        }
+        for (subquery, said) in [("(SELECT relname FROM pg_class)", "(SELECT max(relname) FROM pg_catalog.pg_class)"),
+            ("(SELECT t.table_name FROM information_schema.tables t)", "(SELECT max(t.table_name) FROM pg_information_schema.tables t)"),
+            ("(SELECT x.relname FROM (SELECT relname FROM pg_class) AS x)", "(SELECT max(x.relname) FROM (SELECT relname FROM pg_catalog.pg_class) AS x)"),
+            ("(SELECT a.attname FROM unnest(o.keys) k JOIN pg_attribute a ON a.attnum = k)", "(SELECT max(a.attname) FROM UNNEST(o.keys) k JOIN pg_catalog.pg_attribute a ON a.attnum = k)")] {
+            assert_eq!(r(&format!("SELECT {subquery} FROM orders o")), format!("SELECT {said} FROM orders o"));
         }
     }
 

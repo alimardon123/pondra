@@ -343,7 +343,8 @@ mod tests {
     }
 
     /// A statement over the user's own tables that says one thing of Postgres's (`current_user`, a name with `pg_` in it) answers
-    /// as Postgres answers it: a list column named as the catalog's are named is read.
+    /// as Postgres answers it: a list column named as the catalog's are named is read, and a scalar subquery that finds several rows
+    /// is refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_users_own_tables_answer_beside_the_catalogs_words() {
         over_the_lake(|app| async move {
@@ -355,6 +356,10 @@ mod tests {
             assert_eq!(rows(app, lists, &[]).await, ["1|2|[ABC, DEF]", "2|0|[]"]);
             let refused = "SELECT o::int FROM products p, unnest(p.options) o WHERE p.owner = current_user AND p.owner <> 'pg_nobody'";
             assert!(asked(app, refused).await.is_err(), "a run's error is never an answer of no rows");
+            let of = |owner: &str| format!("SELECT b.id, (SELECT p.id FROM products p WHERE p.owner = b.owner) FROM products b WHERE b.owner {owner} current_user");
+            assert_eq!(rows(app, &of("<>"), &[]).await, ["3|3"]);
+            let e = asked(app, &of("=")).await.expect_err("ann has two");
+            assert_eq!(crate::codes::of(&e), "21000", "{e:#}");
         })
         .await
     }
