@@ -279,7 +279,8 @@ fn kinds_of(names: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
 /// (`oom::trim_line`, `store::memory_limit`), and the queries' line is the whole line either way. A grow past what the
 /// caches leave takes what they give back: the caches give way to the queries, and what the reservations don't count
 /// (`array_agg` and the like) has the room between the trim line and the stop line. A spilling operator the caches didn't
-/// make room for (a reader holds them, or a scan holds its hot columns) spills at once, on either line: grown on beside
+/// make room for (a reader holds them, or a scan holds its hot columns) spills at once, past the little it merges its runs in
+/// (`works_in`), on either line: grown on beside
 /// them, an aggregation of 8 GB passed a 16 GB node's line beside 6 GB of hot columns, and was stopped (11-08 audit H3).
 /// So the budgets don't add up past the machine's memory, and a query grows into what the caches hold rather than
 /// spilling beside them or the watch stopping it there. What the caches hold is read at the watch's looks (`note`) and lowered by what each grow takes back, so a grow
@@ -394,6 +395,12 @@ impl Ledger {
     }
 
     fn now(&self) -> u64 { self.born.elapsed().as_millis() as u64 }
+
+    /// What a spiller may hold though the caches keep the rest of the whole line: 16 MB, or a 64th of a small line. One that
+    /// has spilled still works in memory: an aggregate or a sort merges its runs a few batches at a time, and has nothing
+    /// left to spill then, so refused that it failed its query. (A 1.5 GB node full of hot columns, which the query's own
+    /// scans held: TPC-H q10's aggregate held 42 KB, asked for 2 MB, and the query was refused, about once in 30 runs.)
+    fn works_in(&self) -> usize { (16 << 20).min(self.line / 64) }
 
     /// What every lake's queries hold now.
     pub fn reserved(&self) -> usize { self.reserved.load(Relaxed) }
@@ -867,10 +874,10 @@ impl MemoryPool for LakePool {
                     return Err(self.refused(r, additional, available, room));
                 }
             }
-            if short && r.consumer().can_spill() && r.size() > 0 {
-                // A spiller spills at once rather than wait on a reader, or grow on beside what the caches keep. One that
-                // holds nothing yet has nothing to spill (a sort's first batch would fail its query: "Not enough memory to
-                // continue external sort"), and what can't spill (a hash join's build side) would fail its query for a
+            if short && r.consumer().can_spill() && r.size() > 0 && r.size().saturating_add(additional) > self.ledger.works_in() {
+                // A spiller spills at once rather than wait on a reader, or grow on beside what the caches keep, once it
+                // holds more than it works in (`works_in`). One that holds nothing yet has nothing to spill (a sort's first
+                // batch would fail its query: "Not enough memory to continue external sort"), and what can't spill (a hash join's build side) would fail its query for a
                 // reader's moment in a cache, so both are held to their share alone, as before, with the memory watch
                 // behind them, and take back what the caches give.
                 return Err(self.refused(r, additional, 0, self.room(&p, true, true)));
@@ -1515,6 +1522,25 @@ mod tests {
         sort.free();
         sort.try_grow(20).expect("and grows again from nothing");
         assert_eq!(ledger.reserved(), 20);
+    }
+
+    /// A spiller has what it merges its runs in (`Ledger::works_in`) beside caches that keep the whole line, and no more; a
+    /// small line's is a 64th of it.
+    #[test]
+    fn a_spiller_has_what_it_works_in_beside_caches_that_keep_the_line() {
+        const MB: usize = 1 << 20;
+        for (line, works_in) in [(1536 * MB, 16 * MB), (256 * MB, 4 * MB)] {
+            let ledger = Ledger::new(line, line);
+            let kept: Arc<dyn Charged> = Arc::new(Kept(line));
+            ledger.charge("hot", Arc::downgrade(&kept));
+            ledger.note();
+            let merge = consumer(&ledger.pool(), "merge", true);
+            merge.try_grow(42 << 10).expect("nothing held yet");
+            merge.try_grow(2 * MB).expect("a batch of each run, though the caches give nothing back");
+            merge.try_resize(works_in).expect("up to what it works in");
+            assert!(merge.try_grow(1).is_err(), "past it, it spills");
+            assert_eq!(ledger.reserved(), works_in);
+        }
     }
 
     /// A hot load's decode holds its estimate on the line while it runs (`Hot::load`, 11-07 audit L6): a grow meanwhile
