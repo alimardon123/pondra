@@ -1491,10 +1491,11 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             let rettype = match r.kind { Kind::Procedure => 2278, Kind::Table => 2249, Kind::Macro => r.returns.as_deref().map_or(25, |t| sql_oid(l, t)) };
             let args: Vec<ScalarValue> = r.params.iter().map(|p| o(p.ty.as_deref().map_or(25, |t| sql_oid(l, t)))).collect();
             let names: Vec<String> = r.params.iter().map(|p| p.named().unwrap_or_default().to_string()).collect();
+            let names = if names.iter().any(|name| !name.is_empty()) { texts(&names) } else { n() }; // (NULL where none has one, as in Postgres: pgjdbc says `$1` then)
             let volatility = match r.with.volatility.as_deref() { Some("immutable") => "i", Some("stable") => "s", _ => "v" };
             vec![o(*oid), s(name.clone()), o(schema_oid(schema)), o(owner), o(lang), f4(100.0), f4(if r.kind == Kind::Table { 1000.0 } else { 0.0 }), o(0), s("-"), s(kind), b(false), b(false), b(r.with.strict),
                 b(r.kind == Kind::Table), s(volatility), s("u"), i2(r.params.len() as i16), i2(r.params.iter().filter(|p| p.default.is_some()).count() as i16), o(rettype),
-                ScalarValue::List(ScalarValue::new_list_nullable(&args, &OID)), n(), n(), texts(&names), n(), n(), if l.code { s(r.body.clone()) } else { n() }, n(), n(), n(), n()]
+                ScalarValue::List(ScalarValue::new_list_nullable(&args, &OID)), n(), n(), names, n(), n(), if l.code { s(r.body.clone()) } else { n() }, n(), n(), n(), n()]
         }).chain(type_functions().into_iter().map(|f| vec![o(oid("tf", &f)), s(f.clone()), o(11), o(10), o(12), f4(1.0), f4(0.0), o(0), s("-"), s("f"), b(false), b(false), b(true),
             b(false), s("i"), s("s"), i2(1), i2(0), o(0), ScalarValue::List(ScalarValue::new_list_nullable(&[o(0)], &OID)), n(), n(), n(), n(), n(), s(f), n(), n(), n(), n()])).collect())?;
         let names = l.routines.iter().map(|(_, _, name, _)| name.clone()).collect();
