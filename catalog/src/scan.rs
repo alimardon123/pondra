@@ -318,6 +318,10 @@ pub fn cut(mut files: Files, of: &[&crate::data_file::DataFile], cuts: &std::col
     files
 }
 
+/// On a file `Files` scans: a float column's range here, where it has one, was worked out from its rows (`manifest::Seen`),
+/// so a NaN in it shows. A footer's leaves NaN out.
+pub struct RangesOfRows;
+
 /// A member's splits of the files `read` lists (step 11.9: `table_formats::Split`), by each file's path: the byte ranges
 /// it reads of each, the rest of the file another member's. In a scan's session, given by `query::Pruned`, which refuses
 /// the plan when no `read` took them (`read`: another reader would read the files whole, each split on every member).
@@ -882,7 +886,7 @@ impl Files {
                 e_tag: None,
                 version: None,
             })
-            .with_partition_values(f.partition.clone());
+            .with_partition_values(f.partition.clone()).with_extension(RangesOfRows);
             if f.partition.iter().all(|v| !v.is_null()) {
                 pf = pf.with_statistics(f.stats.clone()); // (a NULL folder's value would be taken for one without NULLs)
             }
