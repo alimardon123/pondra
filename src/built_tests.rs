@@ -640,6 +640,7 @@ mod passes {
                 (Phase::Wants, "pg_casts.names_a_type"),
                 (Phase::Wants, "lateral.implicit"), // (DuckDB's LATERAL without the word: a FROM's subquery reading an earlier item)
                 (Phase::Wants, "grouping.regroups"),
+                (Phase::Parse, "view_clauses.read"), // (first: the other hooks then read in a statement the parser takes)
                 (Phase::Parse, "friendly.from_first"),
                 (Phase::Parse, "friendly.asof"),
                 (Phase::Parse, "friendly.sample"),
