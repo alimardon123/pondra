@@ -1338,7 +1338,7 @@ pub(crate) async fn reads(lake: &Lake, sql: &str, source: &str) -> Result<(Vec<S
 
 /// `reads`, without the tables of this lake that the query reads as they were at a moment gone by (`t AT (VERSION => 3)`): no
 /// commit changes that, and no time does, so a view run whole doesn't run again for it (12-22 audit L10).
-async fn moving_reads(lake: &Lake, sql: &str, source: &str, scope: &crate::rights::Scope) -> Result<(Vec<String>, bool)> { of_here(lake, walk(lake, sql, Some(scope)).await?, source).await }
+pub(crate) async fn moving_reads(lake: &Lake, sql: &str, source: &str, scope: &crate::rights::Scope) -> Result<(Vec<String>, bool)> { of_here(lake, walk(lake, sql, Some(scope)).await?, source).await }
 
 /// Whether `local` is a table of this lake whose commits are its own (not a stored view, nor one another catalog keeps).
 async fn own_table(lake: &Lake, local: &str) -> Result<bool> { Ok(lake.cat.get::<TableMeta>(&table_key(local)).await?.is_some_and(|m| m.kept_by().is_none())) }

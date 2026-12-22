@@ -169,8 +169,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    change of its source, or a write to a table it joins, works the source rows it touches out again in its commit
    (`rework_rows`: `rerun::after_writes` keyed by `_row_id`, the ids carried through the query): the rows it holds of
    them go to `{view}$deleted` by the versions read from its table, never a version guessed from the source's, and
-   their rows now take their place. A row view of it carries those ids on. A subquery keeps the lookup as each write
-   arrives (ADR-059 §2). An outer join follows writes to either side (M18d, F2): the written rows' matches, and the other
+   their rows now take their place. A row view of it carries those ids on. A view that reads a table it can't follow (in a
+   subquery, a view, …) runs whole (`Source::unfollowed`, ADR-088). An outer join follows writes to either side (M18d, F2): the written rows' matches, and the other
    side's rows whose matches came or went, NULL-padded (`rules_of_change::delta`), several tables' writes taken one at a
    time; a view whose source an outer join pads with NULLs runs whole (a GROUP BY one too: its padded groups come and go
    with its source's rows, and working them out in each write's commit read the source for every small write: 70 ms

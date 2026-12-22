@@ -588,3 +588,202 @@ SHOW CREATE MATERIALIZED VIEW no_such_view
 
 statement error 0A000 INSERT OVERWRITE
 INSERT OVERWRITE TABLE bool_is VALUES (true, 1)
+
+# (a view that reads another table beside its source (a subquery, a SEMI JOIN, a derived table of GROUP BY) runs whole:
+# a write to that other table reaches its rows after REFRESH. Before, it stayed as it was, incremental (views-1.py, 12-22))
+statement ok
+CREATE TABLE sho (id INT, k INT, amt INT)
+
+statement ok
+CREATE TABLE shp (k INT, w INT)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_in AS SELECT id, amt FROM sho WHERE k IN (SELECT k FROM shp)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_notin AS SELECT id FROM sho WHERE k NOT IN (SELECT k FROM shp)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_exists AS SELECT id FROM sho WHERE EXISTS (SELECT 1 FROM shp WHERE shp.k = sho.k)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_join AS SELECT sho.id, d.s FROM sho JOIN (SELECT k, sum(w) AS s FROM shp GROUP BY k) AS d ON sho.k = d.k
+
+statement ok
+CREATE MATERIALIZED VIEW sh_plain AS SELECT sho.id, shp.w FROM sho JOIN shp ON sho.k = shp.k
+
+statement ok
+CREATE TABLE ashb (id INT, c INT, t INT)
+
+statement ok
+CREATE TABLE asht (c INT, since INT, tier TEXT)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_asof AS SELECT ashb.id, asht.tier FROM ashb ASOF JOIN asht MATCH_CONDITION (ashb.t >= asht.since) ON ashb.c = asht.c
+
+statement ok
+INSERT INTO sho VALUES (1, 1, 10), (2, 2, 20)
+
+statement ok
+INSERT INTO shp VALUES (1, 5)
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_in
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_notin
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_exists
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_join
+
+query TI rowsort
+SELECT 'exists', id FROM sh_exists UNION ALL SELECT 'in', id FROM sh_in UNION ALL SELECT 'join', id FROM sh_join UNION ALL SELECT 'notin', id FROM sh_notin UNION ALL SELECT 'plain', id FROM sh_plain
+----
+exists 1
+in 1
+join 1
+notin 2
+plain 1
+
+statement ok
+INSERT INTO shp VALUES (2, 7)
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_in
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_notin
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_exists
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_join
+
+query TI rowsort
+SELECT 'exists', id FROM sh_exists UNION ALL SELECT 'in', id FROM sh_in UNION ALL SELECT 'join', id FROM sh_join UNION ALL SELECT 'notin', id FROM sh_notin UNION ALL SELECT 'plain', id FROM sh_plain
+----
+exists 1
+exists 2
+in 1
+in 2
+join 1
+join 2
+plain 1
+plain 2
+
+statement ok
+DELETE FROM shp WHERE k = 1
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_in
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_notin
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_exists
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_join
+
+query TI rowsort
+SELECT 'exists', id FROM sh_exists UNION ALL SELECT 'in', id FROM sh_in UNION ALL SELECT 'join', id FROM sh_join UNION ALL SELECT 'notin', id FROM sh_notin UNION ALL SELECT 'plain', id FROM sh_plain
+----
+exists 2
+in 2
+join 2
+notin 1
+plain 2
+
+statement ok
+UPDATE shp SET k = 3 WHERE k = 2
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_in
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_notin
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_exists
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_join
+
+query TI rowsort
+SELECT 'exists', id FROM sh_exists UNION ALL SELECT 'in', id FROM sh_in UNION ALL SELECT 'join', id FROM sh_join UNION ALL SELECT 'notin', id FROM sh_notin UNION ALL SELECT 'plain', id FROM sh_plain
+----
+notin 1
+notin 2
+
+# (a joined materialized view is a view the join reads: the joined rows follow it after its own REFRESH)
+statement ok
+CREATE TABLE mo (id INT, k INT)
+
+statement ok
+CREATE TABLE mp (k INT, w INT)
+
+statement ok
+CREATE MATERIALIZED VIEW mvp AS SELECT k, w FROM mp WHERE w > 1
+
+statement ok
+CREATE MATERIALIZED VIEW mvj AS SELECT mo.id, m.w FROM mo JOIN mvp AS m ON mo.k = m.k
+
+statement ok
+INSERT INTO mo VALUES (1, 1), (2, 2)
+
+statement ok
+INSERT INTO mp VALUES (1, 5)
+
+statement ok
+REFRESH MATERIALIZED VIEW mvj
+
+query II rowsort
+SELECT id, w FROM mvj
+----
+1 5
+
+statement ok
+INSERT INTO mp VALUES (2, 7)
+
+statement ok
+REFRESH MATERIALIZED VIEW mvp
+
+statement ok
+REFRESH MATERIALIZED VIEW mvj
+
+query II rowsort
+SELECT id, w FROM mvj
+----
+1 5
+2 7
+
+statement ok
+DELETE FROM mp WHERE k = 1
+
+statement ok
+REFRESH MATERIALIZED VIEW mvp
+
+statement ok
+REFRESH MATERIALIZED VIEW mvj
+
+query II rowsort
+SELECT id, w FROM mvj
+----
+2 7
+
+# (how each is kept: the shapes that run whole, the joins of plain tables and the ASOF JOIN that stay incremental)
+query TT rowsort
+SELECT name, refresh FROM pondra.flows WHERE name LIKE 'sh%' OR name = 'mvj'
+----
+mvj full
+sh_asof incremental
+sh_exists full
+sh_in full
+sh_join full
+sh_notin full
+sh_plain incremental

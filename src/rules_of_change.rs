@@ -416,6 +416,10 @@ pub struct Source {
     /// Why no write's rows say what its query gives next, if they don't: it reads a table's changes, or a table as it was
     /// (`views::reads_apart`).
     pub apart: Option<String>,
+    /// Why a table the view reads beside its source can't be followed, if one can't: a subquery over it, or a view or a table
+    /// no write's rows are matched in (`views::unfollowed`). Asked last in `chosen`, so only a view that no other rule runs
+    /// whole runs whole for it.
+    pub unfollowed: Option<String>,
     /// What the view's table keeps as rows come (`views::finished`, then `views::merges`): the plan it keeps (its partial
     /// query's, when reads finish it) and how each aggregate column merges; or why it can't, as made words it (a reason
     /// takes the words to their first colon).
@@ -633,6 +637,11 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
     if let Some(f) = crate::rerun::deciding(kept) {
         let what = format!("{f}() answers otherwise as time passes");
         return whole(what.clone(), Step::Across, what);
+    }
+    // (a table it reads beside its source that no write's rows reach: a change of that table says nothing of the rows it
+    // changes here, so the query runs whole; asked last, so every choice above stays as it was)
+    if let Some(why) = &source.unfollowed {
+        return whole(why.clone(), Step::Across, why.clone());
     }
     (if merge.is_empty() { Rule::OnChange } else { Rule::AddsUp }, None, None, None)
 }
@@ -1112,7 +1121,7 @@ mod tests {
         let doubling = BuiltIn { name: "doubling", requires: &["engine"], register: |r| r.section_mut::<ChangeRules>().add_node(&NodeRule { kind: "Doubled", rule: Rule::OnChange, words: "doubled rows", extension: "doubling" }) };
         let (bare, with) = (Registry::build(&[&engine]), Registry::build(&[&engine, &doubling]));
         let plan = LogicalPlan::Extension(datafusion::logical_expr::Extension { node: Arc::new(Doubled { input: planned("SELECT id, g FROM o").await? }) });
-        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, apart: None, kept: Ok((plan.clone(), BTreeMap::new())) };
+        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, apart: None, unfollowed: None, kept: Ok((plan.clone(), BTreeMap::new())) };
 
         let way = way_in(bare.section::<ChangeRules>(), &plan, &source);
         assert_eq!((way.refresh(), way.reason.as_deref()), ("full", Some("Doubled over o looks across its rows: the whole query is run again")));
@@ -1152,7 +1161,13 @@ mod tests {
         }.await.map_err(|e| e.to_string());
         // (made's own `can` and `checks`: the test shapes carry no options, so only what the lake says stops one)
         let can = !partial && meta.finish.is_none() && meta.history.is_none() && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids);
-        let source = Source { name, meta, upstream, replaced_by, joins, ticks: false, apart: None, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        let mut source = Source { name, meta, upstream, replaced_by, joins, ticks: false, apart: None, unfollowed: None, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        // (made fills `unfollowed` the same way, for a view that `way` keeps from each change: its plain shape, no schedule)
+        if way(&plan, &source).step.is_none() {
+            if let Ok((_, planned, merge)) = &kept {
+                source.unfollowed = crate::views::unfollowed(lake, None, &sql, planned, &source.name, merge, can, false, scope, &plan).await?;
+            }
+        }
         // (made reads what it looks up only once `way` keeps the view from each change: a view run again, a keyed one's
         // wrapped query among them, may read what no plan of its tables holds)
         let changes = matches!(way(&plan, &source).view, Rule::OnChange | Rule::AddsUp | Rule::Join);
@@ -1245,7 +1260,8 @@ mod tests {
             ("running_renamed", "SELECT id, total, sum(total) OVER (ORDER BY id) AS running FROM ro", "full", w("a window function over ro looks across its rows")),
             ("sizes", "SELECT n, count(*) AS groups FROM (SELECT g, count(*) AS n FROM o GROUP BY g) AS s GROUP BY n", "full", w("a GROUP BY under it over o looks across its rows")),
             ("above_avg", "SELECT id, amount FROM o WHERE amount > (SELECT avg(amount) FROM o)", "full", w("it reads o twice")),
-            ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "incremental", None),
+            // (a subquery over another table: a change of m says nothing of the rows it changes here, so it runs whole, V1)
+            ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "full", w("m is read in a subquery, or is a view or a table no write's rows can be matched in, so a change of it says nothing of the rows it changes here")),
             ("top_groups", "SELECT g, count(*) AS n FROM o GROUP BY g HAVING count(*) > 2 ORDER BY n DESC LIMIT 3", "incremental", None),
             ("recent_med", "SELECT g, median(amount) AS med FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("median() needs every row of a group, and now() answers otherwise as time passes")),
             ("keyed_med", "SELECT g, median(v) AS med FROM k GROUP BY g", "full", w("median() needs every row of a group, and k is keyed (a new row says nothing of the group its key's old row was in)")),

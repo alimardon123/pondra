@@ -1194,7 +1194,26 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     if let Some(words) = moves.words(lag_secs).filter(|_| waits) {
         crate::routines::heard(crate::answer::Notice::notice(format!("{name} reads more than one table: it is worked out by key at each tick ({words}) once every node runs a release that knows the lake's format {}; until then its whole query runs again at each tick. Make it again then to work it out by key", crate::format::JOINED_KEYS)));
     }
-    let way = crate::rules_of_change::way(&plan, &seen);
+    let mut way = crate::rules_of_change::way(&plan, &seen);
+    // (a view kept from each change that reads a table beside its source no write's rows reach runs whole (`Source::unfollowed`),
+    // and `way` is asked again with that. Only for a plain view that isn't a newest-row one (`looks_up_of` mustn't plan its
+    // query) and isn't scheduled: a view with history, checks, EMIT FINAL or windows looks such a table up as each row
+    // arrives, which the view says once)
+    let can = !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids) && emit.is_none() && keep.is_none() && history.is_none();
+    if way.step.is_none() && newest.is_none() && moves.words(lag_secs).is_none() {
+        if let Ok((_, planned, _, _, _, merge)) = &kept {
+            if plain {
+                if let Some(why) = crate::views::unfollowed(lake, Some(name), written, planned, &source, merge, can, !expect.is_empty(), scope, &plan).await? {
+                    seen.unfollowed = Some(why);
+                    way = crate::rules_of_change::way(&plan, &seen);
+                }
+            } else {
+                for t in crate::views::unread_beside(lake, Some(name), written, planned, &source, merge, can, !expect.is_empty(), scope, &plan).await? {
+                    crate::routines::heard(crate::answer::Notice::notice(format!("{name} looks {t} up as each row of {source} arrives: a later change of {t} doesn't reach the rows it has")));
+                }
+            }
+        }
+    }
     let how: Vec<String> = way.nodes.iter().map(crate::rules_of_change::Node::said).collect(); // (G1f: its nodes' rules, as pondra.flows and EXPLAIN say them)
     // (a schedule on a view kept from each change: by key where it can be, else whole; made asks for it below, before `plan` is shadowed)
     let scheduled = moves.words(lag_secs).filter(|_| way.step.is_none()).map(|w| (w, crate::rules_of_change::fits_by_key(&plan, &seen), crate::rules_of_change::said(&plan, &source)));
@@ -1307,7 +1326,6 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     }
     // (the tables it looks up as writes arrive, once `way` keeps it from each change: a row view of joins and a GROUP BY
     // view of any joins, M18b, M18c, F2. Never read before: a view run again may read what no plan of its tables holds)
-    let can = !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids) && emit.is_none() && keep.is_none() && meta.history.is_none();
     let (rows, looks_up) = looks_up_of(lake, Some(name), written, &planned, &source, &meta.merge, can, !expect.is_empty(), scope).await?;
     if !looks_up.is_empty() {
         crate::format::require(lake, crate::format::RESETS, "a view that joins tables").await?;
@@ -1419,6 +1437,44 @@ pub(crate) async fn followable_tables(lake: &Lake, sql: &str, source: &str, name
         }
     }
     Ok(joined)
+}
+
+/// The tables a view reads beside its source that no write's rows reach, so a change of one says nothing of the rows it
+/// changes here (`Source::unfollowed`): this lake's tables it reads (`rerun::moving_reads`, through stored views, and not at a
+/// moment gone by), less the source, the view itself, the tables `looks_up_of` follows, and those read only under the right
+/// side of an as-of join (`asof_only`).
+pub(crate) async fn unread_beside(lake: &Lake, name: Option<&str>, written: &str, planned: &str, source: &str, merge: &BTreeMap<String, String>, can: bool, checks: bool, scope: &crate::rights::Scope, plan: &LogicalPlan) -> Result<Vec<String>> {
+    let (read, _) = crate::rerun::moving_reads(lake, written, source, scope).await?;
+    let (_, looks_up) = looks_up_of(lake, name, written, planned, source, merge, can, checks, scope).await?;
+    Ok(read.into_iter().filter(|t| t != source && Some(t.as_str()) != name && !looks_up.contains(t) && !asof_only(plan, t)).collect())
+}
+
+/// Why a view kept from each change can't follow a table it reads beside its source (`Source::unfollowed`): the first one
+/// `unread_beside` finds, in words that say what it is. None when every table it reads is followed.
+pub(crate) async fn unfollowed(lake: &Lake, name: Option<&str>, written: &str, planned: &str, source: &str, merge: &BTreeMap<String, String>, can: bool, checks: bool, scope: &crate::rights::Scope, plan: &LogicalPlan) -> Result<Option<String>> {
+    let left = unread_beside(lake, name, written, planned, source, merge, can, checks, scope, plan).await?;
+    Ok(left.first().map(|t| format!("{t} is read in a subquery, or is a view or a table no write's rows can be matched in, so a change of it says nothing of the rows it changes here")))
+}
+
+/// Whether `plan` reads table `t` only under the right side of an as-of join (`asof::marked`), and in no subquery: such rows
+/// are looked up as they are, which the docs say (the late quotes an as-of join counts), so `t` is not left to run whole for.
+fn asof_only(plan: &LogicalPlan, t: &str) -> bool {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::logical_expr::EmptyRelation;
+    let of = crate::query::table_ref(t);
+    let reads = |p: &LogicalPlan| crate::optimize::any_step(p, &mut |x| crate::rerun::names(x, &of));
+    // (the plan with each as-of join's right side emptied: what is left reads `t` outside those sides, or not at all)
+    let Ok(outside) = crate::optimize::plans_up(plan.clone(), &mut |p| {
+        Ok(match p {
+            LogicalPlan::Join(mut j) if crate::asof::marked(&j) => {
+                let schema = j.right.schema().clone();
+                j.right = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row: false, schema }));
+                Transformed::yes(LogicalPlan::Join(j))
+            }
+            p => Transformed::no(p),
+        })
+    }) else { return false };
+    reads(plan) && !reads(&outside)
 }
 
 /// The entries of the tables view `name` joined (`View::looks_up`) that no other view joins, and of the keyed table it followed
