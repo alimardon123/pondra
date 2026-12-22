@@ -408,12 +408,15 @@ pub struct Block {
     stays: AtomicU64,    // how many of them, from the first, are past undoing: what they wrote is written (`Opened::written`)
 }
 
-/// The mark of a transaction that block `.0`'s statements began (`together`): the block says `open` while this lives, whatever
+/// The mark of a transaction that `block`'s statements began (`together`): the block says `open` while this lives, whatever
 /// ends the transaction. Its door looks at that alone, so a statement sent by itself pays a load for it.
-struct Implicit(Arc<Block>);
+struct Implicit {
+    block: Arc<Block>,
+    held: usize, // the bytes of the rows its statements wrote, which wait in memory (`together`)
+}
 
 impl Drop for Implicit {
-    fn drop(&mut self) { self.0.open.store(false, Ordering::SeqCst); }
+    fn drop(&mut self) { self.block.open.store(false, Ordering::SeqCst); }
 }
 
 impl Block {
@@ -423,7 +426,7 @@ impl Block {
             return None;
         }
         let mut book = at.book.lock().unwrap();
-        let ours = book.txns.get(s).and_then(|t| t.implicit.as_ref()).is_some_and(|i| Arc::ptr_eq(&i.0, self));
+        let ours = book.txns.get(s).and_then(|t| t.implicit.as_ref()).is_some_and(|i| Arc::ptr_eq(&i.block, self));
         if ours { book.txns.remove(s) } else { None }
     }
 
@@ -2215,9 +2218,9 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     // (said `open` before `begins` is read, as `Opened::end` ends `begins` before it reads `open`: one of the two sees the other)
     let implicit = implicit.map(|b| {
         b.open.store(true, Ordering::SeqCst);
-        Implicit(b.clone())
+        Implicit { block: b.clone(), held: 0 }
     });
-    if implicit.as_ref().is_some_and(|i| !i.0.begins.load(Ordering::SeqCst)) {
+    if implicit.as_ref().is_some_and(|i| !i.block.begins.load(Ordering::SeqCst)) {
         return false;
     }
     let id = uuid::Uuid::new_v4().simple().to_string(); // (fresh each time: a leader refuses locks to an id that ended)
@@ -2355,12 +2358,25 @@ pub fn sent_together() -> bool {
 
 /// Puts the write that comes next in the transaction of the statements sent with it (`sent_together`), begun here if it is the
 /// first, at the session's level and access mode, as Postgres begins an implicit one. Its rows are kept there as any
-/// transaction's are, and land with the rest (`land`).
-pub fn together(app: &crate::app::App) -> Result<()> {
+/// transaction's are, and land with the rest (`land`); but once they hold a quarter of the node's memory for queries, as many
+/// rows as a COPY may (`copy_room`), what is held lands first, and this one begins another: a pipeline of a million INSERTs
+/// ran without holding them all, and still does.
+pub async fn together(app: &crate::app::App) -> Result<()> {
     let n = crate::temp::here().context(NO_SESSION)?;
-    let Some(b) = n.block.as_ref().filter(|b| !b.open.load(Ordering::SeqCst)) else {
-        return ended(&n.name).map_or(Ok(()), |idle| Err(idle.ended())); // (its node's stop ended it since: never written by itself after)
-    };
+    let b = n.block.as_ref().context(NO_SESSION)?;
+    if b.open.load(Ordering::SeqCst) {
+        if let Some(idle) = ended(&n.name) {
+            return Err(idle.ended()); // (its node's stop ended it since: never written by itself after)
+        }
+        if !with_txn(|t| t.implicit.as_ref().is_some_and(|i| i.held > crate::store::memory_limit() / 4)).unwrap_or(false) {
+            return Ok(());
+        }
+        land(app).await?;
+        b.stays.store(b.nth.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+        if !b.begins.load(Ordering::SeqCst) {
+            return Ok(()); // (the last of them: by itself)
+        }
+    }
     if !start(app, &n.name, default_level().unwrap_or(Level::Committed), default_read_only(), None, false, Some(b)) {
         return Err(crate::codes::coded("57014", "canceling statement due to user request")); // (the statements ended while this one ran: nobody waits for it)
     }
@@ -3489,6 +3505,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
+    with_txn(|t| if let Some(i) = &mut t.implicit { i.held += old.iter().chain(&new).map(RecordBatch::get_array_memory_size).sum::<usize>() });
     keep(&name, &meta.key, old, new, writer.rules(), at, keys, &id)?;
     Ok(Some(out))
 }

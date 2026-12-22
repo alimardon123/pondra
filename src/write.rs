@@ -2029,7 +2029,7 @@ fn values(query: &str) -> bool { first_word(query).get(..6).is_some_and(|w| w.eq
 fn together<'a>(app: &'a crate::app::App, stmt: &'a Stmt, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<()>> {
     Box::pin(async move {
         match held_together(app, stmt, by).await? {
-            Some(true) => crate::txn::together(app),
+            Some(true) => crate::txn::together(app).await,
             Some(false) => crate::txn::apart(app).await,
             None => Ok(()),
         }
