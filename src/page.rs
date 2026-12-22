@@ -1227,7 +1227,7 @@ fn named(state: &SessionState, statement: &DfStatement, held: &dyn Fn(&str) -> b
 
 /// The statement parsed as the session `state` parses it (its dialect and identifier rules).
 fn parsed(state: &SessionState, expanded: &str) -> anyhow::Result<DfStatement> {
-    Ok(state.sql_to_statement(expanded, &state.config().options().sql_parser.dialect)?)
+    Ok(crate::engine::statement_of(state, expanded)?)
 }
 
 /// A table's name as the planner reads it: its identifiers normalized as the session normalizes them.

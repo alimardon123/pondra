@@ -186,7 +186,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 r.returns = Some(p.parse_data_type()?.to_string());
             }
         } else if !procedure && p.parse_keyword(Keyword::RETURN) {
-            (body, expression) = (Some(crate::text::print(&p.parse_expr()?)), true);
+            (body, expression) = (Some(crate::text::print(&crate::parsed::next_expression(p)?)), true);
         } else if p.parse_keyword(Keyword::AS) {
             body = match text_of(p)? {
                 Some(t) => Some(t),
@@ -197,11 +197,11 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 }
                 None if p.parse_keyword(Keyword::TABLE) => {
                     r.kind = Kind::Table; // (DuckDB's: CREATE FUNCTION f(x) AS TABLE SELECT …)
-                    Some(crate::text::print(&p.parse_query()?))
+                    Some(crate::text::print(&crate::parsed::next_query(p)?))
                 }
                 None => {
                     expression = true; // (DuckDB's: CREATE FUNCTION f(x) AS x + 1)
-                    Some(crate::text::print(&p.parse_expr()?))
+                    Some(crate::text::print(&crate::parsed::next_expression(p)?))
                 }
             };
         } else if let Some(k) = p.parse_one_of_keywords(&[Keyword::IMMUTABLE, Keyword::STABLE, Keyword::VOLATILE]) {
@@ -1610,7 +1610,7 @@ pub fn several(sql: &str) -> bool {
     if !takes_apart(sql) {
         return false;
     }
-    match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
+    match crate::parsed::once(sql).as_deref() {
         Ok([Statement::AlterTable(a)]) => a.operations.len() > 1,
         Ok([Statement::Drop { cascade, .. }]) => *cascade,
         Ok([Statement::DropFunction(f)]) => f.drop_behavior == Some(ast::DropBehavior::Cascade),
@@ -1621,7 +1621,7 @@ pub fn several(sql: &str) -> bool {
 
 /// `ALTER TABLE t a1, a2, …` as one statement per action, when there is more than one.
 fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
-    let Ok(mut stmts) = Parser::parse_sql(&GenericDialect {}, sql) else { return None };
+    let Ok(mut stmts) = crate::parsed::once(sql) else { return None };
     let [Statement::AlterTable(a)] = &mut stmts[..] else { return None };
     if a.operations.len() < 2 {
         return None;
@@ -1638,7 +1638,7 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
 /// PROCEDURE): the views that read or call the dropped object, each after the views that read them (Postgres's order), then the
 /// object itself. A task that reads or calls it can't be dropped by this statement, and says so before anything runs.
 async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Option<String>)>>> {
-    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, sql) else { return Ok(None) };
+    let Ok(stmts) = crate::parsed::once(sql) else { return Ok(None) };
     if let [Statement::Drop { object_type: ast::ObjectType::Schema, if_exists, names, cascade: true, .. }] = &stmts[..] {
         let [name] = &names[..] else { return Ok(None) };
         return schema_steps(lake, name, *if_exists).await;
@@ -1699,7 +1699,7 @@ async fn schema_steps(lake: &Lake, name: &ast::ObjectName, if_exists: bool) -> R
 
 /// Whether `sql` is a DROP SCHEMA … CASCADE, the statement `schema_steps` ends its plan with (`steps`).
 fn schema_cascade(sql: &str) -> bool {
-    matches!(Parser::parse_sql(&GenericDialect {}, sql).as_deref(), Ok([Statement::Drop { object_type: ast::ObjectType::Schema, cascade: true, .. }]))
+    matches!(crate::parsed::once(sql).as_deref(), Ok([Statement::Drop { object_type: ast::ObjectType::Schema, cascade: true, .. }]))
 }
 
 /// `EXPLAIN DROP … CASCADE` (M13b): the drops it would make, in their order (`cascade_steps`: the readers, deepest first,
@@ -1819,7 +1819,7 @@ pub fn call_of(sql: &str) -> Option<(String, Vec<FunctionArg>)> {
     if !crate::text::first_word(sql).get(..4)?.eq_ignore_ascii_case("call") {
         return None;
     }
-    match Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop()? {
+    match crate::parsed::once(sql).ok()?.pop()? {
         Statement::Call(f) => Some((object(&f.name), match f.args {
             FunctionArguments::List(l) => l.args,
             _ => vec![],
@@ -1840,7 +1840,7 @@ pub fn start_of(sql: &str) -> Option<(String, Vec<FunctionArg>, String)> {
     if !sql.to_lowercase().contains("pondra.start") {
         return None;
     }
-    let Statement::Query(q) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop()? else { return None };
+    let Statement::Query(q) = crate::parsed::once(sql).ok()?.pop()? else { return None };
     let ast::SetExpr::Select(s) = &*q.body else { return None };
     let (f, column) = match &s.projection[..] {
         [ast::SelectItem::UnnamedExpr(Expr::Function(f))] => (f, "run".to_string()),

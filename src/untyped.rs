@@ -595,11 +595,16 @@ mod tests {
     use super::*;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
-    fn session(zone: &str) -> SessionContext {
-        crate::engine::session(SessionConfig::new().set_str("datafusion.execution.time_zone", zone), Default::default())
+    /// A session in `zone`, set as a SET sets it, which tells the functions that read it.
+    async fn session(zone: &str) -> SessionContext {
+        let ctx = crate::engine::session(SessionConfig::new(), Default::default());
+        ctx.sql(&format!("SET datafusion.execution.time_zone = '{zone}'")).await.unwrap().collect().await.unwrap();
+        ctx
     }
 
-    /// The rows of `sql`, each as its columns' text joined by `|` (nothing for a NULL); or its refusal, its SQLSTATE first.
+    /// The rows of `sql`, each as its columns' text joined by `|` (nothing for a NULL); or its refusal, its SQLSTATE first. The
+    /// engine's own reading, with no front before it: a cast's column beside the ORDER BY's has a name of its own, and an
+    /// INTERVAL's text is in the parser's words.
     async fn answer(ctx: &SessionContext, sql: &str) -> Result<Vec<String>, String> {
         let found = async { anyhow::Ok(crate::engine::sql(ctx, sql).await?.collect().await?) }.await;
         let found = found.map_err(|e| format!("{} {}", crate::codes::of(&e), crate::codes::words(&e)))?;
@@ -651,10 +656,10 @@ mod tests {
             ("unnest(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05']::timestamptz[])", &["2024-01-01 10:00:00+00", "2024-01-02 06:30:00+00"]),
             ("unnest(ARRAY['1 day', '03:04']::interval[])", &["1 day", "03:04:00"]),
         ];
-        agree(&session("+00:00"), &cases.iter().map(|(item, rows)| (from(item), *rows)).collect::<Vec<_>>()).await;
+        agree(&session("+00:00").await, &cases.iter().map(|(item, rows)| (from(item), *rows)).collect::<Vec<_>>()).await;
         // (Postgres's is a series of TIMESTAMPTZs over DATEs: ours is of TIMESTAMPs)
         let dates = from("generate_series(DATE '2024-01-01', '2024-01-02 12:00', '12 hours')");
-        agree(&session("+00:00"), &[(dates, &["2024-01-01 00:00:00", "2024-01-01 12:00:00", "2024-01-02 00:00:00", "2024-01-02 12:00:00"])]).await;
+        agree(&session("+00:00").await, &[(dates, &["2024-01-01 00:00:00", "2024-01-01 12:00:00", "2024-01-02 00:00:00", "2024-01-02 12:00:00"])]).await;
     }
 
     #[tokio::test]
@@ -669,18 +674,18 @@ mod tests {
             ("unnest(ARRAY['2024-07-01 10:00', '2024-07-01 10:00+05']::timestamptz[])", &["2024-07-01 10:00:00-04", "2024-07-01 01:00:00-04"]),
             ("unnest(ARRAY['2024-07-01 10:00', '2024-07-01 10:00+05']::timestamp[])", &["2024-07-01 10:00:00", "2024-07-01 10:00:00"]),
         ];
-        agree(&session("America/New_York"), &cases.iter().map(|(item, rows)| (from(item), *rows)).collect::<Vec<_>>()).await;
+        agree(&session("America/New_York").await, &cases.iter().map(|(item, rows)| (from(item), *rows)).collect::<Vec<_>>()).await;
         let days = from("generate_series(date_trunc('day', TIMESTAMPTZ '2024-03-01 10:00:00')::timestamp, (TIMESTAMPTZ '2024-03-02 10:00:00')::timestamp, INTERVAL '1 day')");
         for zone in ["Asia/Karachi", "America/New_York", "+00:00"] {
-            agree(&session(zone), &[(days.clone(), &["2024-03-01 00:00:00", "2024-03-02 00:00:00"])]).await;
+            agree(&session(zone).await, &[(days.clone(), &["2024-03-01 00:00:00", "2024-03-02 00:00:00"])]).await;
         }
         // (and numbers go by the column's own name)
-        agree(&session("Asia/Karachi"), &[("SELECT count(*), max(value) FROM generate_series(1, 5)".into(), &["5|5"])]).await;
+        agree(&session("Asia/Karachi").await, &[("SELECT count(*), max(value) FROM generate_series(1, 5)".into(), &["5|5"])]).await;
     }
 
     #[tokio::test]
     async fn a_series_postgres_refuses_is_refused() {
-        let ctx = session("+00:00");
+        let ctx = session("+00:00").await;
         for (item, code, words) in [
             ("generate_series(1, 4, 0)", "22023", "step size cannot equal zero"),
             ("generate_series(1.5, 4, 0)", "22023", "step size cannot equal zero"),
@@ -696,7 +701,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_values_bare_text_takes_its_columns_type() {
-        let ctx = session("+00:00");
+        let ctx = session("+00:00").await;
         let one: &[(&str, &[&str])] = &[
             ("(TIMESTAMPTZ '2024-07-02 10:00:00+00'), ('2024-07-01 10:30+05')", &["2024-07-02 10:00:00+00", "2024-07-01 05:30:00+00"]),
             ("('2024-07-01'), (TIMESTAMPTZ '2024-07-02 10:00:00+00')", &["2024-07-01 00:00:00+00", "2024-07-02 10:00:00+00"]),
@@ -728,7 +733,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_values_of_two_types_is_refused_as_postgres_refuses_it() {
-        let ctx = session("+00:00");
+        let ctx = session("+00:00").await;
         for (rows, refused) in [
             ("(DATE '2024-07-01'), ('x'::text)", "42804 VALUES types date and text cannot be matched"),
             ("('x'::text), (DATE '2024-07-01')", "42804 VALUES types text and date cannot be matched"),
@@ -747,12 +752,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_bare_text_is_of_the_type_of_a_cases_other_results_and_a_unions_other_branches() {
-        let ctx = session("+00:00");
+        let ctx = session("+00:00").await;
         let case = |when: &str| format!("SELECT CAST(CASE n {when} END AS VARCHAR) FROM (VALUES (1), (2), (3)) AS x(n) ORDER BY n");
         let union = |of: &str| format!("SELECT CAST(v AS VARCHAR) FROM ({of}) AS x(k, v) ORDER BY k");
         agree(&ctx, &[
             (case("WHEN 1 THEN true WHEN 2 THEN 'f' ELSE NULL"), &["true", "false", ""]),
-            (case("WHEN 1 THEN '1 day' WHEN 2 THEN INTERVAL '02:00'"), &["1 day", "02:00:00", ""]),
+            (case("WHEN 1 THEN '1 day' WHEN 2 THEN INTERVAL '2 hours'"), &["1 day", "02:00:00", ""]),
             (case("WHEN 1 THEN '{1,2}' ELSE ARRAY[3]"), &["[1, 2]", "[3]", "[3]"]),
             (case("WHEN 1 THEN 'a' ELSE 'b'"), &["a", "b", "b"]),
             (case("WHEN 1 THEN DATE '2024-01-01' ELSE '2024-01-02'"), &["2024-01-01", "2024-01-02", "2024-01-02"]),
@@ -764,7 +769,7 @@ mod tests {
             ("SELECT CAST(max(CASE n WHEN 1 THEN 9 ELSE '10' END) AS VARCHAR) FROM (VALUES (1), (2)) AS x(n)".into(), &["10"]),
             ("SELECT CAST(max(CASE n WHEN 1 THEN '10.25' WHEN 2 THEN 9.5 END) AS VARCHAR) FROM (VALUES (1), (2), (3)) AS x(n)".into(), &["10.25"]),
             ("SELECT CAST(CAST(max(CASE n WHEN 1 THEN CAST(9 AS DOUBLE PRECISION) WHEN 2 THEN 8.5 ELSE '1e1' END) AS BIGINT) AS VARCHAR) FROM (VALUES (1), (2), (3)) AS x(n)".into(), &["10"]),
-            ("SELECT CAST(v AS VARCHAR) FROM (SELECT 1 AS v UNION ALL SELECT '10' UNION ALL SELECT 9) AS x ORDER BY x.v".into(), &["1", "9", "10"]),
+            ("SELECT CAST(v AS VARCHAR) AS s FROM (SELECT 1 AS v UNION ALL SELECT '10' UNION ALL SELECT 9) AS x ORDER BY x.v".into(), &["1", "9", "10"]),
             ("SELECT CAST(max(v) AS VARCHAR) FROM (SELECT '10' AS v UNION ALL SELECT 9) AS x".into(), &["10"]),
             // (what reads one that was planned as a text: a UNION over it, a VALUES that holds it, a subquery of its row)
             ("SELECT CAST(max(v) AS VARCHAR) FROM (SELECT CASE WHEN true THEN '10' ELSE 1 END AS v UNION ALL SELECT 9) AS x".into(), &["10"]),
@@ -830,10 +835,10 @@ mod tests {
         }
         let series = "generate_series('2024-07-01 00:00'::timestamp, '2024-07-03 00:00', '1 day') AS g(s)";
         let sql = format!(
-            "SELECT CAST(a.d AS VARCHAR), a.b, count(*) FROM ({days}) AS a JOIN ({days} UNION ALL SELECT 3, '2024-07-03', 't') AS b ON a.k <= b.k JOIN {series} ON g.s = a.d \
+            "SELECT CAST(a.d AS VARCHAR) AS s, a.b, count(*) FROM ({days}) AS a JOIN ({days} UNION ALL SELECT 3, '2024-07-03', 't') AS b ON a.k <= b.k JOIN {series} ON g.s = a.d \
              WHERE a.d IN (SELECT CAST(s AS DATE) FROM {series}) GROUP BY a.d, a.b ORDER BY a.d"
         );
-        agree(&session("+00:00"), &[(sql, &["2024-07-01|false|3", "2024-07-02|true|2"])]).await;
+        agree(&session("+00:00").await, &[(sql, &["2024-07-01|false|3", "2024-07-02|true|2"])]).await;
     }
 
     /// A FROM with no function has no planner of ours to pay for, and every spelling of one that calls a function has it.

@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(texts("WITH a AS (INSERT INTO t (b) VALUES ($1) RETURNING id) SELECT id FROM a"), ["INSERT INTO t (b) VALUES ($1)"]);
         // (a WITH's parts, each under those before it, one that writes as the query of what it returns)
         assert_eq!(texts("WITH a AS (INSERT INTO t AS x (b) VALUES ($1) RETURNING x.id) SELECT id + $2 FROM a"),
-            ["INSERT INTO t (b) VALUES ($1)", "WITH a AS (SELECT x.id FROM t AS x) SELECT coalesce(id, $2, NULL) FROM a"]);
+            ["INSERT INTO t (b) VALUES ($1)", "WITH a AS (SELECT t.id FROM t) SELECT coalesce(id, $2, NULL) FROM a"]);
         assert_eq!(texts("WITH a AS (DELETE FROM t USING u WHERE t.id = u.id RETURNING t.id), n AS (SELECT id FROM a WHERE id > $1), w AS (UPDATE v SET k = 1) INSERT INTO log SELECT id, $2 FROM n"),
             ["WITH a AS (SELECT t.id FROM t, u), n AS (SELECT id FROM a WHERE id > $1) SELECT * FROM n",
              "INSERT INTO log WITH a AS (SELECT t.id FROM t, u), n AS (SELECT id FROM a WHERE id > $1) SELECT id, $2 FROM n"]);

@@ -41,7 +41,6 @@ use datafusion::sql::sqlparser::ast::{
     Expr, GroupByExpr, Ident, LockClause, LockType, NonBlock, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor,
     TransactionMode, Visitor,
 };
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -4544,7 +4543,7 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines
     let scope = &who.scope;
     // (the door's own text: macros expanded, the path written in, Postgres's weaker locks as `FOR UPDATE`)
     let expanded = crate::routines::expand(&app.lake, sql, scope).await?;
-    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, &expanded) else { return Ok(None) }; // (the door reports the error)
+    let Ok(stmts) = crate::parsed::once(&expanded) else { return Ok(None) }; // (the door reports the error)
     for stmt in &stmts {
         // (SKIP LOCKED: refused here, and outside a transaction at the front, `dialect_stmts::skip_locked`)
         let Some((q, lock)) = lock_clause(stmt)? else { continue };
@@ -6015,6 +6014,7 @@ fn unread(got: &Value, again: &Value, at: &str, lost: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 
     /// A commit that makes, drops, alters or renames tables, or holds a keyed COPY's rows, goes by a route and an inbox kind of
     /// its own, which a leader before step 10 doesn't know and refuses (12-04 audit H1); one of rows alone goes as before.
