@@ -240,7 +240,7 @@ impl ScalarUDFImpl for Overlaps {
         let [_, b, _, d] = types else { return plan_err!("(start, end) OVERLAPS (start, end) takes two pairs") };
         let length = |t: &DataType| matches!(t, DataType::Interval(_));
         let ends: Vec<DataType> = types.iter().enumerate().filter(|(i, t)| i % 2 == 0 || !length(t)).map(|(_, t)| if t.is_string() { DataType::Null } else { t.clone() }).collect();
-        let one = match pondra_base::united::united(&ends) {
+        let one = match datafusion::logical_expr::type_coercion::binary::type_union_resolution(&ends) {
             Some(DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Null) => DataType::Timestamp(TimeUnit::Microsecond, None),
             Some(DataType::Time32(_) | DataType::Time64(_)) => DataType::Time64(TimeUnit::Microsecond),
             _ => return Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("(start, end) OVERLAPS (start, end) takes dates, times or timestamps, or a start and an interval, not {}", types.iter().map(crate::answer::type_name).collect::<Vec<_>>().join(", "))))),
