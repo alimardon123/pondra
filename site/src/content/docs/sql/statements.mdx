@@ -30,7 +30,7 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 | `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count |
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
-| `UUID` | | a uuid, kept as text written one way: lower case with hyphens |
+| `UUID` | | a uuid, kept as text written one way: lower case with hyphens; a cast to `UUID[]` reads each item as one (`id = ANY($1::UUID[])`), though no column holds such a list yet |
 | `BOOLEAN` | `LOGICAL` | true or false |
 | `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262). A cast to `TIMESTAMP(0)` to `(5)` rounds to that many digits past the second, as Postgres's does; a column of one keeps the microseconds it is given |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | an instant, kept and shown in UTC with its zone: `2026-09-29T05:00:00Z` |

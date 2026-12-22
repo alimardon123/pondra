@@ -16,3 +16,34 @@ query BBT
 SELECT 1 = ANY (('{1,2}')::int[]), 3 = ANY (('{1,2}')::int[]), encode(('\x00ff')::bytea, 'hex')
 ----
 true false 00ff
+
+# a cast to a list of uuids, jsons or jsonbs reads each item as a cast to its type does (`id = ANY ($1::uuid[])` is how a
+# driver sends a list of ids): each was refused, 0A000
+query T
+SELECT array_to_string('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11,NULL}'::uuid[], ',', 'NULL')
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,NULL
+
+query I rowsort
+SELECT n FROM (VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid), (2, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid)) t(n, id)
+WHERE id = ANY ('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}'::uuid[]) OR id = ANY (CAST(ARRAY['{B0EEBC999C0B4EF8BB6D6BB9BD380A11}'] AS uuid[]))
+----
+1
+2
+
+query T
+SELECT x::text FROM unnest(ARRAY['{"b":1,"a":2}', '1e2']::jsonb[]) u(x) ORDER BY 1
+----
+100
+{"a": 2, "b": 1}
+
+query TI
+SELECT (ARRAY['{"b":1, "a":2}']::json[])[1]::text, cardinality('{}'::uuid[])
+----
+{"b":1, "a":2} 0
+
+statement error 22P02
+SELECT ARRAY['nope']::uuid[]
+
+statement error 22P02
+SELECT '{nope}'::jsonb[]
