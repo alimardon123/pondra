@@ -414,10 +414,11 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapterFactory for ById {
         use datafusion::physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
         let id_of = |f: &Field| field_id(f).or_else(|| self.mapping.get(f.name()).copied());
         let in_file: std::collections::HashMap<i64, &str> = physical.fields().iter().filter_map(|f| Some((id_of(f)?, f.name().as_str()))).collect();
+        let lost: std::collections::HashSet<String> = physical.fields().iter().filter(|f| whole_intervals(f.data_type()) != *f.data_type()).map(|f| f.name().clone()).collect();
         if in_file.is_empty() {
             let push = loosened_in(logical.fields().iter().map(|f| f.as_ref()), &physical);
             let inner = DefaultPhysicalExprAdapterFactory.create(logical, physical)?; // (no ids at all: by name)
-            return Ok(Renamed::over(Default::default(), Default::default(), push, inner));
+            return Ok(Renamed::over(Default::default(), Default::default(), push, lost, inner));
         }
         // The table's columns under the names this file gives their ids; one it lacks, under a
         // name the file can't have (read as NULL).
@@ -446,7 +447,7 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapterFactory for ById {
         }).collect();
         let push = loosened_in(fields.iter(), &physical);
         let inner = DefaultPhysicalExprAdapterFactory.create(Arc::new(Schema::new(fields)), physical)?;
-        Ok(Renamed::over(renames, renest, push, inner))
+        Ok(Renamed::over(renames, renest, push, lost, inner))
     }
 }
 
@@ -473,20 +474,36 @@ fn loosened(file: &DataType, nullable: bool, table: &DataType) -> bool {
     }
 }
 
+/// `t` with a Parquet file's INTERVAL (`DayTime`, as its reader has it) as the INTERVAL it is.
+pub fn whole_intervals(t: &DataType) -> DataType {
+    use datafusion::arrow::datatypes::IntervalUnit;
+    let item = |f: &FieldRef| Arc::new(f.as_ref().clone().with_data_type(whole_intervals(f.data_type())));
+    match t {
+        DataType::Interval(IntervalUnit::DayTime) => DataType::Interval(IntervalUnit::MonthDayNano),
+        DataType::List(f) => DataType::List(item(f)),
+        DataType::LargeList(f) => DataType::LargeList(item(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
+        DataType::Map(f, sorted) => DataType::Map(item(f), *sorted),
+        DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
+        t => t.clone(),
+    }
+}
+
 #[derive(Debug)]
 struct Renamed {
     renames: std::collections::HashMap<String, String>, // table column -> the file's name of it
     renest: std::collections::HashMap<String, FieldRef>, // the file's name of a column -> the table's field, whose nested fields it names otherwise
     push: std::collections::HashSet<String>, // the file's names of the columns whose structs' NULLs are pushed (`loosened`)
+    lost: std::collections::HashSet<String>, // the file's names of its INTERVAL columns, whose months its reader drops
     inner: Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter>,
 }
 
 impl Renamed {
     /// `inner`, with what of these it has to do: `inner` alone where it has nothing.
-    fn over(renames: std::collections::HashMap<String, String>, renest: std::collections::HashMap<String, FieldRef>, push: std::collections::HashSet<String>, inner: Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter>) -> Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter> {
-        match renames.is_empty() && renest.is_empty() && push.is_empty() {
+    fn over(renames: std::collections::HashMap<String, String>, renest: std::collections::HashMap<String, FieldRef>, push: std::collections::HashSet<String>, lost: std::collections::HashSet<String>, inner: Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter>) -> Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter> {
+        match renames.is_empty() && renest.is_empty() && push.is_empty() && lost.is_empty() {
             true => inner,
-            false => Arc::new(Renamed { renames, renest, push, inner }),
+            false => Arc::new(Renamed { renames, renest, push, lost, inner }),
         }
     }
 }
@@ -498,6 +515,9 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapter for Renamed {
         let renamed = expr.transform(|e| Ok(match e.downcast_ref::<Column>() {
             Some(c) => {
                 let name = self.renames.get(c.name()).map_or(c.name(), |n| n.as_str());
+                if self.lost.contains(name) {
+                    return Err(crate::codes::for_datafusion(crate::codes::coded("0A000", format!("column {} holds a Parquet INTERVAL, whose months this version's reader loses: write it as text (CAST(… AS VARCHAR)) in the file", c.name()))));
+                }
                 let column = match name == c.name() {
                     true => e.clone(),
                     false => Arc::new(Column::new(name, c.index())) as _,

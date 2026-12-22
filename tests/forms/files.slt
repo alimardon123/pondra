@@ -78,3 +78,26 @@ query III
 SELECT min(p), max(p), count(*) FROM delta_scan('dv')
 ----
 1 5 3
+
+# A Parquet file's INTERVAL column loses its months in the reader: it is refused by name where it is read, and the
+# file's other columns still read.
+put interval.parquet from tests/fixtures/scan/interval.parquet
+put interval_flat.parquet from tests/fixtures/scan/interval_flat.parquet
+
+query I
+SELECT id FROM read_parquet('interval.parquet') ORDER BY id
+----
+1
+2
+
+statement error 0A000 months
+SELECT iv FROM read_parquet('interval.parquet')
+
+statement error 0A000 months
+SELECT s FROM read_parquet('interval.parquet')
+
+statement error 0A000 months
+CREATE TABLE ivc AS SELECT id, iv FROM read_parquet('interval.parquet')
+
+statement error 0A000 months
+CREATE TABLE ivk AS SELECT * FROM read_parquet('interval_flat.parquet')

@@ -835,7 +835,12 @@ pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec
         Some(types) => retyped(&schema, types)?,
         None => schema,
     };
-    let mut columns = named(declared.as_deref().unwrap_or(&schema.fields()[..]));
+    // (a Parquet INTERVAL is read without its months: typed as the INTERVAL it is, and refused where it is read, `scan::Renamed`)
+    let own: Vec<FieldRef> = schema.fields().iter().map(|f| match spec.format.as_str() {
+        "parquet" => Arc::new(f.as_ref().clone().with_data_type(crate::scan::whole_intervals(f.data_type()))),
+        _ => f.clone(),
+    }).collect();
+    let mut columns = named(declared.as_deref().unwrap_or(&own[..]));
     // (a column read as another type than the file's: its ranges are the file's type's, so none is kept)
     let as_stored: Vec<String> = match &declared {
         Some(d) => d.iter().filter(|f| schema.field_with_name(f.name()).is_ok_and(|g| g.data_type() == f.data_type())).map(|f| f.name().clone()).collect(),

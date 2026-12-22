@@ -104,6 +104,8 @@ CSV takes `delim => ';'` and `header => false` (the first line is the header by 
 `comment => '#'` to skip lines that start with it. Named arguments use `=>`. Files added to a folder, or
 changed under their name, are read as they are by the next statement: nothing is cached from before.
 
+A Parquet file's `INTERVAL` column is refused when it is read, since its months would be lost: write it as text in the file, and cast it back. The file's other columns read as usual.
+
 To choose the columns and their types, say so with `columns`: a CSV's are matched by position, JSON's and
 Parquet's by name. `hive_types` does the same for the `key=value` folders, and turns on
 `hive_partitioning`:
