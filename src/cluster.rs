@@ -96,8 +96,9 @@ impl Cluster {
     /// Follow a live leader; lead if nobody leads (or the latest term is ours, and we're coming back
     /// from our own restart: `coming_back`). `may_lead` false: our store is another node's (`pondra://`),
     /// which leads its lake; we follow it, and wait for it, and never claim a term (invariant 299). `serves_store`
-    /// is the node's own `--serve-store` (`served.rs`), kept for `cut_off`.
-    pub async fn join(store: &Store, lake: &str, addr: &str, reader: bool, may_lead: bool, serves_store: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
+    /// is the node's own `--serve-store` (`served.rs`), kept for `cut_off`. `found`: the start is beside a node that found a
+    /// newer term led elsewhere, and follows it (`Beside::Follow`).
+    pub async fn join(store: &Store, lake: &str, addr: &str, reader: bool, may_lead: bool, serves_store: bool, mut found: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
         let (mut said, mut taken_back, mut after_a_node) = (false, false, false);
         let leader = loop {
             let now = match holder(store, Some(node.at(lake))).await {
@@ -139,7 +140,10 @@ impl Cluster {
                 // (a leader elsewhere that doesn't answer from here, and didn't mark itself when we rang, is gone: the next
                 // term, once it looks dead. Following it would wait for it instead)
                 Holder::Led(t) => {
-                    if answers(&t, &node).await || !deaf(store, &t, Some(node.at(lake))).await {
+                    // (one just found is followed as it is. It answers once it has its members' copies (`replica::recover`), and
+                    // this node gives its own once it has started: asked first, each waited for the other, and writes for both,
+                    // 11 s for a leader started again on a slow bucket instead of 6. One that is gone, `follow` passes)
+                    if std::mem::take(&mut found) || answers(&t, &node).await || !deaf(store, &t, Some(node.at(lake))).await {
                         break t;
                     }
                 }
@@ -322,7 +326,16 @@ impl Cluster {
                 }
                 let beat = said().into_iter().fold(Call::post(format!("/cluster/beat?from={}", self.addr), bytes::Bytes::new()), |c, (k, at)| c.header(k, at.to_string())).header(crate::format::OFFERS_HEADER, crate::format::offers_header(&self.node.reported()));
                 let sent = Instant::now();
-                let answer = crate::calls::call(&self.node, &self.leader.addr, beat.timeout(Duration::from_secs(2))).await;
+                // (a leader started again at its own address claims the next term at once, and answers nothing until it has its
+                // members' copies (`replica::recover`): while a beat after a missed one waits there, that term is looked for, so
+                // this member follows it while that leader opens the lake, not once its lease is out)
+                let answer = tokio::select! {
+                    answer = crate::calls::call(&self.node, &self.leader.addr, beat.timeout(Duration::from_secs(2))) => answer,
+                    t = self.next(&store), if missed && self.may_lead && self.leader_ok() => {
+                        self.before_following(Some(&t), &said).await;
+                        self.node.life.restart(&format!("term {} has a newer leader", t.n), &[])
+                    }
+                };
                 missed = !answer.as_ref().is_ok_and(|r| r.ok() || r.headers.contains_key(CUT_OFF_HEADER)); // (a leader cut off answers: its branch below keeps its pace)
                 // (refused at once: nothing listens at the leader's address. Answered with an error, or not in time: a
                 // process may be there, slow to reach)
@@ -363,6 +376,7 @@ impl Cluster {
                         let offers = crate::format::offers_of(&r.headers);
                         let (term, nodes): (u64, Vec<String>) = r.json().await.unwrap_or_default();
                         if term != self.leader.n {
+                            self.before_following(latest(&store).await.ok().flatten().as_ref(), &said).await;
                             self.node.life.restart("a new leader answers at the leader's address", &[]);
                         }
                         // (a holder away past the lease may hold another lake now: a lake in memory started
@@ -413,6 +427,19 @@ impl Cluster {
                 }
             }
         });
+    }
+
+    /// The term after our leader's, once one is claimed: looked for every quarter of a second, a request each.
+    async fn next(&self, store: &Store) -> Term {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if !crate::terms::claimed(store, self.leader.n + 1).await {
+                continue;
+            }
+            if let Some(t) = latest(store).await.ok().flatten().filter(|t| t.n > self.leader.n) {
+                return t;
+            }
+        }
     }
 
     /// Read-only nodes: no heartbeat, no vote, no takeover. They only notice when leadership
@@ -488,10 +515,9 @@ impl Cluster {
         let _ = crate::calls::call(&self.node, to, told.timeout(Duration::from_secs(2))).await; // (missed: said again next second)
     }
 
-    /// Term `t` is newer than ours and another node leads it, at an address other than our leader's: this node follows it
-    /// (`before_following`). (A new leader at our leader's address gets this node's commit stream and flushes, which still go
-    /// there: then it restarts at once, as before.)
-    fn led_elsewhere(&self, t: &Term) -> bool { t.n > self.leader.n && !t.addr.is_empty() && t.addr != self.addr && t.addr != self.leader.addr }
+    /// Term `t` is newer than ours and another node leads it: this node follows it (`before_following`). At our leader's own
+    /// address too, where it started again: none of its commit stream is taken for our term's (`mirror`).
+    fn led_elsewhere(&self, t: &Term) -> bool { t.n > self.leader.n && !t.addr.is_empty() && t.addr != self.addr }
 
     /// This node follows its leader no more: its job runner starts no new turn (`Drain::follows`), new requests are turned away
     /// (`Drain::begin`), and its view is emptied, so no shard and no new spread part is placed here (`before_following`, `won`).
@@ -785,8 +811,11 @@ fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
 /// reconnect; meanwhile reads stay where the stream was, just a little behind. A follower
 /// (`replica`) of a leader that replicates commits also keeps every change on local disk and
 /// says so: that is what lets the leader acknowledge a write before the bucket has it. `down` says whether the leader's
-/// commit stream is down (`watch_leader` reads it: a read-only node then looks for a new leader).
-pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<ReplicaLog>>, down: Arc<std::sync::atomic::AtomicBool>) -> Vec<tokio::task::JoinHandle<()>> {
+/// commit stream is down (`watch_leader` reads it: a read-only node then looks for a new leader). `follows` is the term this
+/// node follows at `leader`. A newer one's leader there (this node's leader, started again) numbers its commits and row ids
+/// over again, so none of its stream is taken: the stream ends, and the follow loop looks for the new term at once. None for
+/// an attached lake, which no follow loop keeps: its stream goes on with whoever leads there (`members::follow`).
+pub fn mirror(lake: Arc<Lake>, leader: String, follows: Option<u64>, me: String, replica: Option<Arc<ReplicaLog>>, down: Arc<std::sync::atomic::AtomicBool>) -> Vec<tokio::task::JoinHandle<()>> {
     // Acks, coalesced: however many changes arrive meanwhile, one request says "up to here".
     let (held, mut to_ack) = tokio::sync::watch::channel((0u64, 0u64, 0u64)); // term, first, last
     let l = leader.clone();
@@ -801,23 +830,30 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
     // The stream is read by `members::follow`, which a joined page reads the same way. What is this node's alone (its replica
     // log, and the acks that say what it holds) rides on each frame, before the lake takes it.
     let mut term = None; // the leader's term, when its commits are replicated (`Frame::Start`)
-    let frame = move |f: &Frame, lake: &Lake| match (f, &replica) {
-        (Frame::Start { term: t, replicated }, log) => {
-            term = replicated.then_some(*t);
-            log.iter().for_each(|log| log.start(*t));
-        }
-        (Frame::Change(d), log) => {
-            if let (Some(log), Some(t)) = (log, term) {
-                match log.hold(t, d) {
-                    Ok(Some((first, upto))) => drop(held.send_replace((t, first, upto))),
-                    Ok(None) => {} // a newer leader exists: never ack this one again
-                    Err(e) => eprintln!("keeping a replica: {e}"),
+    let frame = move |f: &Frame, lake: &Lake| {
+        match (f, &replica) {
+            (Frame::Start { term: t, .. }, _) if follows.is_some_and(|n| n != *t) => {
+                lake.log.untaken.notify_one(); // (its follow loop looks now)
+                return Err(if Some(*t) > follows { members::Open::Stop } else { members::Open::Retry }); // (an older one: that leader's node, on its way out)
+            }
+            (Frame::Start { term: t, replicated }, log) => {
+                term = replicated.then_some(*t);
+                log.iter().for_each(|log| log.start(*t));
+            }
+            (Frame::Change(d), log) => {
+                if let (Some(log), Some(t)) = (log, term) {
+                    match log.hold(t, d) {
+                        Ok(Some((first, upto))) => drop(held.send_replace((t, first, upto))),
+                        Ok(None) => {} // a newer leader exists: never ack this one again
+                        Err(e) => eprintln!("keeping a replica: {e}"),
+                    }
                 }
             }
+            (Frame::Durable(upto), log) => log.iter().for_each(|log| log.prune(*upto)),
+            (Frame::Published(at), _) => lake.cat.heard(Some(*at)),
+            (Frame::Committed(_), _) => {}
         }
-        (Frame::Durable(upto), log) => log.iter().for_each(|log| log.prune(*upto)),
-        (Frame::Published(at), _) => lake.cat.heard(Some(*at)),
-        (Frame::Committed(_), _) => {}
+        Ok(())
     };
     let down_open = down.clone(); // (the stream's: `open` says it is up)
     let node_open = lake.node.clone();
@@ -928,6 +964,147 @@ async fn still_there(store: &Store, leader: &Term, ear: &mut Option<Ear>, since:
 
 #[cfg(test)]
 mod tests {
+    /// A leader started again at its own address leads a newer term there. A member's stream ends at that term's first frame,
+    /// none of it taken (it numbers commits and row ids over again), and wakes the loop that looks for the term. An attached
+    /// lake's, which no such loop keeps, goes on with it.
+    #[tokio::test]
+    async fn a_members_stream_ends_at_a_newer_term_and_an_attached_lakes_goes_on() {
+        use super::{Call, Duration, Frame};
+        use crate::calls::{Dial, Reply};
+        use crate::node_state::{Given, NodeState};
+        use futures::{future::BoxFuture, StreamExt};
+        /// The leader's commit stream, a connection at a time: term 1's, then term 2's, then none.
+        struct Twice(std::sync::atomic::AtomicU64);
+        impl Dial for Twice {
+            fn url(&self, to: &str) -> String { to.into() }
+            fn unreached(&self, _: &anyhow::Error) -> bool { true }
+            fn unsent(&self, _: &anyhow::Error) -> bool { true }
+            fn call<'a>(&'a self, _: &'a NodeState, _: &'a str, _: Call) -> BoxFuture<'a, anyhow::Result<Reply>> {
+                let term = 1 + self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    anyhow::ensure!(term <= 2, "the leader is gone");
+                    let sent = [Frame::Start { term, replicated: false }, Frame::Committed(10 * term)].map(|f| anyhow::Ok(f.encode()));
+                    Ok(Reply::new(200, None, None, futures::stream::iter(sent).boxed()))
+                })
+            }
+        }
+        for follows in [Some(1), None] {
+            let given = Given { dial: Some(std::sync::Arc::new(Twice(Default::default()))), ..Default::default() };
+            let node = NodeState::claiming(crate::lifecycle::unhosted(), crate::settings::Values::now(), Default::default(), &given);
+            let lake = crate::store::Lake::open(&format!("memory://mirror-{}", uuid::Uuid::new_v4().simple()), true, false, node).await.unwrap();
+            let tasks = super::mirror(lake.clone(), "leader".into(), follows, "me".into(), None, Default::default());
+            // (the frames it took are relayed; a stream's first Start is not)
+            let took = || lake.cat.subscribe().0.iter().map(|f| match f {
+                Frame::Start { term, .. } => format!("term {term}"),
+                Frame::Committed(n) => format!("up to {n}"),
+                _ => "another".into(),
+            }).collect::<Vec<_>>();
+            let wait = Duration::from_secs(20);
+            if follows.is_some() {
+                tokio::time::timeout(wait, lake.log.untaken.notified()).await.expect("the loop that looks for the term is woken");
+                tokio::time::timeout(wait, async { while !tasks[1].is_finished() { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("its stream has ended");
+                assert_eq!(took(), ["up to 10"]);
+            } else {
+                tokio::time::timeout(wait, async { while took().len() < 3 { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("the new term's stream is taken");
+                assert_eq!(took(), ["up to 10", "term 2", "up to 20"]);
+                assert!(!tasks[1].is_finished(), "it asks again");
+            }
+            tasks.iter().for_each(|t| t.abort());
+        }
+    }
+
+    /// A node started beside one that found a newer term led elsewhere (`found`) follows that term without asking its leader
+    /// first: the leader answers once it has its members' copies (`replica::recover`), this node's too, which this node gives
+    /// once it has started. Any other start asks.
+    #[tokio::test]
+    async fn a_node_beside_follows_the_term_found_and_asks_nothing() {
+        use super::Call;
+        use crate::calls::{Dial, Reply};
+        use crate::node_state::{Given, NodeState};
+        use futures::future::BoxFuture;
+        use std::sync::{atomic::AtomicUsize, atomic::Ordering::SeqCst, Arc};
+        /// A leader that doesn't answer yet: how often it was asked.
+        #[derive(Default)]
+        struct Asked(AtomicUsize);
+        impl Dial for Asked {
+            fn url(&self, to: &str) -> String { to.into() }
+            fn unreached(&self, _: &anyhow::Error) -> bool { true }
+            fn unsent(&self, _: &anyhow::Error) -> bool { true }
+            fn call<'a>(&'a self, _: &'a NodeState, _: &'a str, _: Call) -> BoxFuture<'a, anyhow::Result<Reply>> {
+                self.0.fetch_add(1, SeqCst);
+                Box::pin(async { anyhow::bail!("not there yet") })
+            }
+        }
+        let store: super::Store = Arc::new(object_store::memory::InMemory::new());
+        let leads = NodeState::unhosted();
+        super::claim(&store, 1, "10.0.0.3:8080", leads.at("memory://found")).await.unwrap().expect("the first term");
+        for (found, asked) in [(true, 0), (false, 1)] {
+            let dial = Arc::new(Asked::default());
+            let given = Given { dial: Some(dial.clone()), ..Default::default() };
+            let node = NodeState::claiming(crate::lifecycle::unhosted(), crate::settings::Values::now(), Default::default(), &given);
+            let c = super::Cluster::join(&store, "memory://found", "10.0.0.2:8080", false, true, false, found, node).await.unwrap();
+            assert_eq!((c.leader.n, c.leader.addr.as_str(), dial.0.load(SeqCst)), (1, "10.0.0.3:8080", asked), "found: {found}");
+        }
+        leads.claims.clear();
+    }
+
+    /// A leader killed and started again at its own address claims the next term and answers no beat until it has its
+    /// members' copies. A follower whose beat waits there finds that term and follows it, long before its lease on the old
+    /// one is out.
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_finds_the_next_term_while_its_beat_waits() {
+        use super::{Call, Duration, Term};
+        use crate::calls::{Dial, Reply};
+        use crate::lifecycle::{Beside, Lifecycle, Unhosted};
+        use crate::node_state::{Given, NodeState};
+        use futures::future::BoxFuture;
+        use std::sync::{atomic::AtomicUsize, atomic::Ordering::SeqCst, Arc};
+        /// Refused once (the leader was killed), then never answered (it starts again).
+        #[derive(Default)]
+        struct Starts(AtomicUsize);
+        impl Dial for Starts {
+            fn url(&self, to: &str) -> String { to.into() }
+            fn unreached(&self, _: &anyhow::Error) -> bool { true }
+            fn unsent(&self, _: &anyhow::Error) -> bool { true }
+            fn call<'a>(&'a self, _: &'a NodeState, _: &'a str, _: Call) -> BoxFuture<'a, anyhow::Result<Reply>> {
+                let refused = self.0.fetch_add(1, SeqCst) == 0;
+                Box::pin(async move {
+                    if !refused {
+                        std::future::pending::<()>().await;
+                    }
+                    anyhow::bail!("refused")
+                })
+            }
+        }
+        /// A host that starts a node beside, and says which.
+        struct Hosts(tokio::sync::mpsc::UnboundedSender<Beside>);
+        impl Lifecycle for Hosts {
+            fn stop(&self, why: String) { Unhosted.stop(why) }
+            fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! { Unhosted.restart(why, carried) }
+            fn say(&self, line: &str) { Unhosted.say(line) }
+            fn one_off(&self) -> bool { false }
+            fn owns_process(&self) -> bool { true }
+            fn program(&self) -> anyhow::Result<std::path::PathBuf> { Unhosted.program() }
+            fn lead_elsewhere<'a>(&'a self, dir: &'a str, reaches: &'a crate::reaches::Reaches) -> BoxFuture<'a, anyhow::Result<()>> { Unhosted.lead_elsewhere(dir, reaches) }
+            fn hand_over(&self, _: &str, beside: Beside) -> bool { self.0.send(beside).is_ok() }
+        }
+        let store: super::Store = Arc::new(object_store::memory::InMemory::new());
+        let (again, at) = (NodeState::unhosted(), "10.0.0.1:8080");
+        super::mark_alive(&store, 9_121).await.unwrap(); // (the old term's mark is fresh: only the next term says it is over)
+        super::claim(&store, 9_122, at, again.at("memory://next")).await.unwrap().expect("the next term");
+        let (tx, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let given = Given { dial: Some(Arc::new(Starts::default())), ..Default::default() };
+        let node = NodeState::claiming(Arc::new(Hosts(tx)), crate::settings::Values::now(), Default::default(), &given);
+        let old = Term { n: 9_121, addr: at.into(), lock: String::new(), bell: false };
+        let c = super::made("10.0.0.2:8080", old, false, true, false, (false, false), node.clone());
+        let t0 = tokio::time::Instant::now();
+        c.follow(store, "memory://next", Default::default(), Box::new(|_| {}), Arc::new(|| None), &node);
+        let beside = tokio::time::timeout(Duration::from_secs(60), told.recv()).await.expect("it follows");
+        assert_eq!(beside, Some(Beside::Follow));
+        assert!(t0.elapsed() < Duration::from_secs(2), "a beat, then a quarter of a second into the next: {:?}", t0.elapsed());
+        again.claims.clear();
+    }
+
     /// A leader followers can't reach but that answers its bell keeps its term; one that answered once and then hung is
     /// passed about `HEARD` after its last answer, not at `THERE` (12-02 audit L2: one mark after the first ring kept it
     /// for 60 s).
