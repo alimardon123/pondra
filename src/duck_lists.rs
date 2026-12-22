@@ -98,9 +98,9 @@ impl ExprPlanner for Operators {
             let known: Vec<DataType> = items.iter().zip(&types).filter(|(e, _)| !quoted(e)).map(|(_, t)| t.clone()).collect();
             if let Some(one) = united(&known) {
                 for (e, _) in items.iter_mut().zip(&types).filter(|(_, t)| **t != one) {
-                    *e = match e {
+                    *e = match std::mem::take(e) {
                         Expr::Literal(v, _) if v.is_null() => Expr::Literal(ScalarValue::try_from(&one)?, None),
-                        e => datafusion::logical_expr::cast(std::mem::take(e), one.clone()),
+                        e => datafusion::logical_expr::cast(e, one.clone()),
                     };
                 }
             }
