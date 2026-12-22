@@ -62,7 +62,7 @@ impl AnalyzerRule for Lateral {
             stray_outer(&plan)?;
             return Ok(plan);
         }
-        let plan = plan.transform_up_with_subqueries(|plan| {
+        let plan = crate::optimize::plans_told(plan, &mut |plan| {
             let ours = ours_at(&plan)?;
             if !ours {
                 return Ok(Transformed::no(plan)); // (every other lateral is DataFusion's, as before)
@@ -313,7 +313,7 @@ fn rebuild(plan: &LogicalPlan, bottom: &LogicalPlan, left: &DFSchema, nulls: Nul
 
 /// An expression with each outer reference to the left side read from its position's column.
 fn unouter(e: Expr, left: &DFSchema) -> Result<Expr> {
-    e.transform(|e| match e {
+    crate::optimize::expr_up(e, &mut |e| match e {
         Expr::OuterReferenceColumn(_, c) => {
             let i = left.index_of_column(&c)?;
             Ok(Transformed::yes(Expr::Column(Column::from_name(left_name(i)))))
