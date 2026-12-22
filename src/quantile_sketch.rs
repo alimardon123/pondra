@@ -21,7 +21,9 @@
 //!   the index as an unsigned LEB128 varint of (index - previous index, the previous starting at 0), then the count as an
 //!   unsigned LEB128 varint.
 //!
-//! `decode` refuses every other byte string, so every state it accepts is the one `encode` writes.
+//! `decode` refuses every other byte string, so every state it accepts is the one `encode` writes. A state that is only read or
+//! passed on (`quantile_in`, `check`) costs a few of its bytes, not all: its form and its size are checked and the values that
+//! are read, not the order of the others, so a view's groups are answered at the cost of a group each.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -29,10 +31,11 @@ use std::mem::size_of;
 
 use std::sync::Arc;
 
+use crate::held_states::{Held, Merged};
 use crate::hll::{doc, filter_to_nulls, for_counted, valid_at, Adds, Bytes, To};
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, BinaryBuilder, BooleanArray, Float64Array, RecordBatch};
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, BinaryViewArray, BinaryViewBuilder, BooleanArray, Float64Array, RecordBatch};
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{cast, interleave};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Schema};
 use datafusion::common::types::{logical_float64, NativeType};
 use datafusion::common::{exec_err, internal_err, not_impl_err, plan_err, DataFusionError, Result as DfResult, ScalarValue};
@@ -119,17 +122,17 @@ impl Quantiles {
     /// Merges `other` into this sketch: the union of the two multisets.
     pub fn merge(&mut self, other: &Quantiles) {
         match &other.kind {
-            Kind::Exact { values, .. } => {
+            Kind::Exact { values, sorted: theirs_sorted } => {
                 if let Kind::Exact { values: mine, sorted } = &mut self.kind {
                     if mine.len() + values.len() <= EXACT_MAX {
-                        mine.extend(values.iter().map(|&x| normal(x)));
-                        *sorted = false;
+                        *sorted = mine.is_empty() && *theirs_sorted;
+                        mine.extend_from_slice(values);
                         return;
                     }
                 }
                 let b = self.buckets();
                 for &x in values {
-                    b.add(normal(x));
+                    b.add(x);
                 }
             }
             Kind::Buckets(theirs) => self.buckets().merge(theirs),
@@ -152,22 +155,38 @@ impl Quantiles {
     /// The `p`-quantile at `rank`'s position among the values: None when `count()` is 0. `p` is clamped to [0, 1]; a NaN
     /// `p` gives NaN. Sorts the exact values when they are unsorted, hence `&mut self`.
     pub fn quantile_by(&mut self, p: f64, rank: Rank) -> Option<f64> {
-        let n = self.count();
-        if n == 0 {
-            return None;
-        }
-        if p.is_nan() {
-            return Some(f64::NAN);
-        }
-        let p = p.clamp(0.0, 1.0);
-        Some(match &mut self.kind {
+        match &mut self.kind {
             Kind::Exact { values, sorted } => {
                 sort(values, sorted);
-                let v = values.as_slice();
-                answer(n, rank.of(p, n), |k, next| (v[k as usize], if next { v[k as usize + 1] } else { 0.0 }))
+                quantile_at(values.len() as u64, p, rank, |k, next| (values[k as usize], if next { values[k as usize + 1] } else { 0.0 }))
             }
-            Kind::Buckets(b) => answer(n, rank.of(p, n), |k, next| b.kth_pair(k, next)),
-        })
+            Kind::Buckets(b) => quantile_at(b.n, p, rank, |k, next| b.kth_pair(k, next)),
+        }
+    }
+
+    /// The `p`-quantile of the sketch that `bytes` encode, as `decode` and then `quantile` answer it: an exact sketch's one or
+    /// two values are read where they lie, and refused if `encode` never writes them there.
+    pub fn quantile_in(bytes: &[u8], p: f64) -> Result<Option<f64>, String> {
+        let Some((&EXACT, body)) = bytes.split_first() else {
+            return Ok(Self::decode(bytes)?.quantile(p));
+        };
+        let values = sized(body)?;
+        let mut fits = true;
+        let answer = quantile_at(values.len() as u64, p, Rank::Cont, |k, next| {
+            let read = &values[k as usize..][..1 + next as usize];
+            fits = written(read);
+            (f64::from_le_bytes(read[0]), read.get(1).map_or(0.0, |v| f64::from_le_bytes(*v)))
+        });
+        if fits { Ok(answer) } else { misfit(values) }
+    }
+
+    /// Refuses bytes that are no sketch by their form or their size: what an exact one costs is the same however many values
+    /// it holds. Their order is `decode`'s to check, which every merge goes through.
+    pub fn check(bytes: &[u8]) -> Result<(), String> {
+        match bytes.split_first() {
+            Some((&EXACT, body)) => sized(body).map(|_| ()),
+            _ => Self::decode(bytes).map(|_| ()),
+        }
     }
 
     /// Appends the sketch's stable bytes (the module doc's encoding) to `out`.
@@ -177,8 +196,10 @@ impl Quantiles {
                 sort(values, sorted);
                 out.push(EXACT);
                 out.extend_from_slice(&(values.len() as u32).to_le_bytes());
-                for &v in values.iter() {
-                    out.extend_from_slice(&v.to_bits().to_le_bytes());
+                let at = out.len();
+                out.resize(at + size_of_val(values.as_slice()), 0);
+                for (to, v) in out[at..].as_chunks_mut().0.iter_mut().zip(values) {
+                    *to = v.to_le_bytes();
                 }
             }
             Kind::Buckets(b) => {
@@ -194,27 +215,16 @@ impl Quantiles {
         let Some((&form, body)) = bytes.split_first() else {
             return refuse("no bytes (a sketch has at least its form byte)");
         };
-        let mut r = Reader { bytes: body, at: 0 };
         let kind = match form {
-            EXACT => {
-                let n = r.word32()? as usize;
-                if n > EXACT_MAX {
-                    return refuse(format!("an exact sketch holds up to {EXACT_MAX} values, not {n}"));
-                }
-                let mut values: Vec<f64> = Vec::with_capacity(n);
-                for _ in 0..n {
-                    let x = r.float()?;
-                    if values.last().is_some_and(|p| p.total_cmp(&x).is_gt()) {
-                        return refuse("exact values are not in ascending order");
-                    }
-                    values.push(x);
-                }
-                Kind::Exact { values, sorted: true }
+            EXACT => Kind::Exact { values: exact(body)?.iter().map(|v| f64::from_le_bytes(*v)).collect(), sorted: true },
+            BUCKETS => {
+                let mut r = Reader { bytes: body, at: 0 };
+                let b = Buckets::read(&mut r)?;
+                r.end()?;
+                Kind::Buckets(Box::new(b))
             }
-            BUCKETS => Kind::Buckets(Box::new(Buckets::read(&mut r)?)),
             f => return refuse(format!("its first byte is {f}, neither {EXACT} (exact) nor {BUCKETS} (buckets)")),
         };
-        r.end()?;
         Ok(Quantiles { kind })
     }
 
@@ -254,12 +264,74 @@ fn normal(x: f64) -> f64 {
     }
 }
 
-/// Sorts the exact values by `total_cmp` (equal by it means equal bits, once normalized), unless they are sorted.
+/// Sorts the exact values by `total_cmp` (equal by it means equal bits, once normalized), unless they are sorted. The
+/// stable sort: it merges the runs that merged sketches leave, where the unstable one starts over.
 fn sort(values: &mut [f64], sorted: &mut bool) {
     if !*sorted {
-        values.sort_unstable_by(f64::total_cmp);
+        values.sort_by(f64::total_cmp);
         *sorted = true;
     }
+}
+
+/// The values of an exact sketch, in ascending order, from its bytes after the form byte: refused unless `encode` wrote
+/// them.
+fn exact(body: &[u8]) -> Result<&[[u8; 8]], String> {
+    let values = sized(body)?;
+    if written(values) { Ok(values) } else { misfit(values) }
+}
+
+/// The values of an exact sketch from its bytes after the form byte: refused unless there are as many as it says. What they
+/// are isn't looked at (`written`).
+fn sized(body: &[u8]) -> Result<&[[u8; 8]], String> {
+    let mut r = Reader { bytes: body, at: 0 };
+    let n = r.word32()? as usize;
+    if n > EXACT_MAX {
+        return refuse(format!("an exact sketch holds up to {EXACT_MAX} values, not {n}"));
+    }
+    let values = r.take(n * 8)?.as_chunks().0;
+    r.end()?;
+    Ok(values)
+}
+
+/// Whether `encode` writes these values one after another: each canonical, in ascending order. One pass with no way out of it,
+/// which the compiler does several values at a time; `misfit` then says what is wrong.
+fn written(values: &[[u8; 8]]) -> bool {
+    let place = |v: &[u8; 8]| place(u64::from_le_bytes(*v));
+    let (least, most, nan, minus_zero) = (place(&f64::NEG_INFINITY.to_le_bytes()), place(&f64::INFINITY.to_le_bytes()), place(&f64::NAN.to_le_bytes()), place(&(-0.0f64).to_le_bytes()));
+    let canonical = values.iter().map(place).fold(true, |ok, k| ok & (((k >= least) & (k <= most) & (k != minus_zero)) | (k == nan)));
+    canonical & values.iter().zip(values.iter().skip(1)).fold(true, |ok, (a, b)| ok & (place(a) <= place(b)))
+}
+
+/// Where a value's bits stand in `total_cmp`'s order.
+fn place(bits: u64) -> i64 {
+    let bits = bits as i64;
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+/// The refusal of values that `encode` doesn't write: the first of them.
+#[cold]
+fn misfit<T>(values: &[[u8; 8]]) -> Result<T, String> {
+    let mut last = f64::from_bits(u64::MAX); // (the first in `total_cmp`'s order)
+    for v in values {
+        let x = canonical(u64::from_le_bytes(*v))?;
+        if last.total_cmp(&x).is_gt() {
+            break;
+        }
+        last = x;
+    }
+    refuse("exact values are not in ascending order")
+}
+
+/// An f64 by its bits, refused unless canonical: encode never writes -0.0, or a NaN other than `f64::NAN`'s bits.
+fn canonical(bits: u64) -> Result<f64, String> {
+    if bits == (-0.0f64).to_bits() {
+        return refuse("a value is -0.0 (encode writes 0.0)");
+    }
+    let x = f64::from_bits(bits);
+    if x.is_nan() && bits != f64::NAN.to_bits() {
+        return refuse("a NaN is not f64::NAN's bits");
+    }
+    Ok(x)
 }
 
 /// Where the `p`-quantile of n values sits among them (0-based, between two neighbours when it has a fraction).
@@ -283,9 +355,20 @@ impl Rank {
     }
 }
 
+/// The `p`-quantile at `rank`'s position among n values (`quantile_by` says how p is read), by `answer`'s `pair`.
+fn quantile_at(n: u64, p: f64, rank: Rank, pair: impl FnOnce(u64, bool) -> (f64, f64)) -> Option<f64> {
+    if n == 0 {
+        return None;
+    }
+    if p.is_nan() {
+        return Some(f64::NAN);
+    }
+    Some(answer(n, rank.of(p.clamp(0.0, 1.0), n), pair))
+}
+
 /// The value at rank `r` (0 <= r <= n - 1) of n order statistics, between two neighbours by r's fraction: `pair(k, next)` is
 /// the k-th smallest (0-based) and, when `next`, the (k+1)-th. Equal neighbours answer themselves; a NaN answer is `f64::NAN`.
-fn answer(n: u64, r: f64, pair: impl Fn(u64, bool) -> (f64, f64)) -> f64 {
+fn answer(n: u64, r: f64, pair: impl FnOnce(u64, bool) -> (f64, f64)) -> f64 {
     let k = r.floor() as u64;
     let f = r - k as f64;
     let v = if f == 0.0 || k.saturating_add(1) >= n {
@@ -699,17 +782,8 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
-    /// An f64 by its bits, refused unless canonical: encode never writes -0.0, or a NaN other than `f64::NAN`'s bits.
     fn float(&mut self) -> Result<f64, String> {
-        let bits = self.word64()?;
-        if bits == (-0.0f64).to_bits() {
-            return refuse("a value is -0.0 (encode writes 0.0)");
-        }
-        let x = f64::from_bits(bits);
-        if x.is_nan() && bits != f64::NAN.to_bits() {
-            return refuse("a NaN is not f64::NAN's bits");
-        }
-        Ok(x)
+        canonical(self.word64()?)
     }
 
     /// A LEB128 varint of at most `max` bytes: no bits past 64, and no overlong form (a zero last byte after the first).
@@ -780,17 +854,14 @@ fn coded_error(code: &'static str, message: impl Into<String>) -> DataFusionErro
     crate::codes::for_datafusion(crate::codes::coded(code, message))
 }
 
-/// A state's bytes read as a sketch: decode's refusal, as an execution error.
-fn read(bytes: &[u8]) -> DfResult<Quantiles> {
-    match Quantiles::decode(bytes) {
-        Ok(q) => Ok(q),
-        Err(why) => exec_err!("{why}"),
-    }
+/// What a state's bytes gave, a refusal as an execution error.
+fn read<T>(from: Result<T, String>) -> DfResult<T> {
+    from.or_else(|why| exec_err!("{why}"))
 }
 
 /// Merges one state's bytes into `q`; returns the change in `q`'s heap bytes.
 fn merge_bytes(q: &mut Quantiles, bytes: &[u8]) -> DfResult<isize> {
-    let other = read(bytes)?;
+    let other = read(Quantiles::decode(bytes))?;
     // every count in either sketch is at most its total, so a sum that fits keeps every count in range
     if q.count().checked_add(other.count()).is_none() {
         return exec_err!("two sketches hold {} and {} values: more than 2^64 together", q.count(), other.count());
@@ -818,16 +889,22 @@ pub(crate) fn merge_states(q: &mut Quantiles, states: &dyn Array) -> DfResult<()
     Ok(())
 }
 
-/// The sketches of a batch of groups, as one BINARY column (one sketch per group).
-fn sketch_array(groups: &mut [Quantiles]) -> ArrayRef {
-    let mut builder = BinaryBuilder::new();
-    let mut scratch = Vec::new();
-    for g in groups.iter_mut() {
-        scratch.clear();
-        g.encode(&mut scratch);
-        builder.append_value(&scratch);
+impl Merged for Quantiles {
+    fn is_empty(&self) -> bool {
+        self.count() == 0
     }
-    Arc::new(builder.finish())
+
+    fn merge_state(&mut self, state: &[u8]) -> DfResult<isize> {
+        merge_bytes(self, state)
+    }
+
+    fn check_state(state: &[u8]) -> DfResult<()> {
+        read(Quantiles::check(state))
+    }
+
+    fn write_state(&mut self, out: &mut Vec<u8>) {
+        self.encode(out);
+    }
 }
 
 /// A literal argument's value, evaluated against no rows (as DataFusion's `get_scalar_value` does).
@@ -999,14 +1076,14 @@ impl AggregateUDFImpl for Percentile {
                 Some(x) => Ok(x.clone()),
                 None => plan_err!("approx_median takes a value"),
             },
-            Mode::Accumulate | Mode::Combine => Ok(DataType::Binary),
+            Mode::Accumulate | Mode::Combine => Ok(DataType::BinaryView),
         }
     }
 
     fn default_value(&self, data_type: &DataType) -> DfResult<ScalarValue> {
         Ok(match self.mode {
             Mode::Percent | Mode::Median => ScalarValue::try_from(data_type)?,
-            Mode::Accumulate | Mode::Combine => ScalarValue::Binary(Some(encoded(&mut Quantiles::new()))),
+            Mode::Accumulate | Mode::Combine => ScalarValue::BinaryView(Some(encoded(&mut Quantiles::new()))),
         })
     }
 
@@ -1015,7 +1092,7 @@ impl AggregateUDFImpl for Percentile {
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> DfResult<Vec<FieldRef>> {
-        Ok(vec![Arc::new(Field::new(format_state_name(args.name, "sketch"), DataType::Binary, false))])
+        Ok(vec![Arc::new(Field::new(format_state_name(args.name, "sketch"), DataType::BinaryView, false))])
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> DfResult<Box<dyn Accumulator>> {
@@ -1059,6 +1136,8 @@ struct Sketches {
     adds: Adds,
     gives: Gives,
     groups: Vec<Quantiles>,
+    /// The one state that a group had, held as it came: its `groups` entry is empty.
+    held: Held,
     /// Heap bytes of `groups` (each group's `size()` less the struct's own), kept as they change.
     allocated: usize,
     /// Reused workspace: one batch's valid values of one group.
@@ -1067,7 +1146,7 @@ struct Sketches {
 
 impl Sketches {
     fn new(adds: Adds, gives: Gives) -> Self {
-        Self { adds, gives, groups: Vec::new(), allocated: 0, values: Vec::new() }
+        Self { adds, gives, groups: Vec::new(), held: Held::default(), allocated: 0, values: Vec::new() }
     }
 
     fn ensure(&mut self, total: usize) {
@@ -1081,19 +1160,21 @@ impl Sketches {
     }
 
     fn size(&self) -> usize {
-        self.groups.capacity() * size_of::<Quantiles>() + self.allocated + self.values.capacity() * size_of::<f64>()
+        self.groups.capacity() * size_of::<Quantiles>() + self.held.size() + self.allocated + self.values.capacity() * size_of::<f64>()
     }
 
     /// The counted rows of `values[0]` (a number, read as Float64) added, each into the group `to` gives its row.
     fn update(&mut self, values: &[ArrayRef], to: To, filter: Option<&BooleanArray>, total: usize) -> DfResult<()> {
         match self.adds {
             Adds::Values => self.add_values(values, to, filter, total),
-            Adds::States => self.merge(values, to, filter, total),
+            Adds::States => self.merge(values, to, filter, total, true),
         }
     }
 
     fn add_values(&mut self, values: &[ArrayRef], to: To, filter: Option<&BooleanArray>, total: usize) -> DfResult<()> {
         self.ensure(total);
+        let settled = self.held.settle(&mut self.groups)?;
+        self.apply(settled);
         let filter_nulls = filter.map(filter_to_nulls);
         let x = cast(values[0].as_ref(), &DataType::Float64)?;
         let xs = x.as_primitive::<Float64Type>();
@@ -1130,23 +1211,25 @@ impl Sketches {
     }
 
     /// The states of `values[0]` merged, each into the group `to` gives its row; a NULL state, or one the filter drops, is
-    /// skipped.
-    fn merge(&mut self, values: &[ArrayRef], to: To, filter: Option<&BooleanArray>, total: usize) -> DfResult<()> {
+    /// skipped. `raw`: they are a column's, not an aggregate's own, so each is checked.
+    fn merge(&mut self, values: &[ArrayRef], to: To, filter: Option<&BooleanArray>, total: usize, raw: bool) -> DfResult<()> {
         self.ensure(total);
         let filter_nulls = filter.map(filter_to_nulls);
         let arr = values[0].as_ref();
-        let states = Bytes::of(arr, "percentile")?;
         let valid = NullBuffer::union(filter_nulls.as_ref(), arr.logical_nulls().as_ref());
-        let mut delta = 0;
-        for_counted!(arr.len(), valid.as_ref(), row => {
-            if let Some(state) = states.get(row) {
-                let g = match to {
-                    To::One => 0,
-                    To::Groups(gi) => gi[row],
-                };
-                delta += merge_bytes(&mut self.groups[g], state)?;
+        let delta = match to {
+            To::Groups(gi) => self.held.add(&mut self.groups, arr, gi, valid.as_ref(), raw)?,
+            To::One => {
+                let states = Bytes::of(arr, "percentile")?;
+                let mut delta = 0;
+                for_counted!(arr.len(), valid.as_ref(), row => {
+                    if let Some(state) = states.get(row) {
+                        delta += merge_bytes(&mut self.groups[0], state)?;
+                    }
+                });
+                delta
             }
-        });
+        };
         self.apply(delta);
         Ok(())
     }
@@ -1158,6 +1241,14 @@ impl Sketches {
         self.apply(-(freed as isize));
         groups
     }
+
+    /// The states of the groups `emit_to` takes.
+    fn states(&mut self, emit_to: EmitTo) -> DfResult<ArrayRef> {
+        let mut groups = self.take(emit_to);
+        let states = self.held.states(&mut groups)?;
+        self.held.let_go(emit_to);
+        Ok(states)
+    }
 }
 
 impl GroupsAccumulator for Sketches {
@@ -1166,24 +1257,28 @@ impl GroupsAccumulator for Sketches {
     }
 
     fn merge_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], total_num_groups: usize) -> DfResult<()> {
-        self.merge(values, To::Groups(group_indices), None, total_num_groups)
+        self.merge(values, To::Groups(group_indices), None, total_num_groups, false)
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> DfResult<ArrayRef> {
+        let Gives::Percentile { p, ty } = self.gives.clone() else {
+            return self.states(emit_to);
+        };
         let mut groups = self.take(emit_to);
-        match &self.gives {
-            Gives::Percentile { ty: DataType::Null, .. } => Ok(new_null_array(&DataType::Null, groups.len())),
-            Gives::Percentile { p, ty } => {
-                let answers: Float64Array = groups.iter_mut().map(|g| g.quantile(*p)).collect();
-                Ok(cast(&answers, ty)?)
-            }
-            Gives::Sketch => Ok(sketch_array(&mut groups)),
+        if ty == DataType::Null {
+            return Ok(new_null_array(&ty, groups.len()));
         }
+        let answer = |(g, merged): (usize, &mut Quantiles)| match self.held.state(g) {
+            Some(state) => read(Quantiles::quantile_in(state, p)),
+            None => Ok(merged.quantile(p)),
+        };
+        let answers: Float64Array = groups.iter_mut().enumerate().map(answer).collect::<DfResult<_>>()?;
+        self.held.let_go(emit_to);
+        Ok(cast(&answers, &ty)?)
     }
 
     fn state(&mut self, emit_to: EmitTo) -> DfResult<Vec<ArrayRef>> {
-        let mut groups = self.take(emit_to);
-        Ok(vec![sketch_array(&mut groups)])
+        Ok(vec![self.states(emit_to)?])
     }
 
     /// One state per row: the one-value sketch of a counted row (through `add`, so -0.0 and NaN normalize), the state itself
@@ -1192,9 +1287,9 @@ impl GroupsAccumulator for Sketches {
         let arr = values[0].as_ref();
         let filter_nulls = opt_filter.map(filter_to_nulls);
         let empty = encoded(&mut Quantiles::new());
-        let mut builder = BinaryBuilder::new();
-        match self.adds {
+        Ok(vec![match self.adds {
             Adds::Values => {
+                let mut builder = BinaryViewBuilder::with_capacity(arr.len());
                 let x = cast(arr, &DataType::Float64)?;
                 let xs = x.as_primitive::<Float64Type>();
                 let valid = NullBuffer::union(filter_nulls.as_ref(), xs.logical_nulls().as_ref());
@@ -1207,22 +1302,24 @@ impl GroupsAccumulator for Sketches {
                         builder.append_value(&empty);
                     }
                 }
+                Arc::new(builder.finish())
             }
             Adds::States => {
-                let states = Bytes::of(arr, "percentile")?;
-                let valid = NullBuffer::union(filter_nulls.as_ref(), arr.logical_nulls().as_ref());
-                for row in 0..arr.len() {
-                    match (valid_at(&valid, row), states.get(row)) {
-                        (true, Some(state)) => {
-                            read(state)?;
-                            builder.append_value(state);
-                        }
-                        _ => builder.append_value(&empty),
-                    }
+                let views = cast(arr, &DataType::BinaryView)?;
+                let states = views.as_binary_view();
+                let valid = NullBuffer::union(filter_nulls.as_ref(), states.nulls());
+                for_counted!(states.len(), valid.as_ref(), row => {
+                    read(Quantiles::check(states.value(row)))?;
+                });
+                if valid.as_ref().is_none_or(|n| n.null_count() == 0) {
+                    views
+                } else {
+                    let empty = BinaryViewArray::from(vec![empty.as_slice()]);
+                    let rows: Vec<(usize, usize)> = (0..states.len()).map(|row| if valid_at(&valid, row) { (0, row) } else { (1, 0) }).collect();
+                    interleave(&[states, &empty], &rows)?
                 }
             }
-        }
-        Ok(vec![Arc::new(builder.finish())])
+        }])
     }
 
     fn size(&self) -> usize {
@@ -1257,13 +1354,13 @@ impl Accumulator for One {
         Ok(match gives {
             Gives::Percentile { ty: DataType::Null, .. } => ScalarValue::Null,
             Gives::Percentile { p, ty } => ScalarValue::Float64(g.quantile(*p)).cast_to(ty)?,
-            Gives::Sketch => ScalarValue::Binary(Some(encoded(g))),
+            Gives::Sketch => ScalarValue::BinaryView(Some(encoded(g))),
         })
     }
 
     fn state(&mut self) -> DfResult<Vec<ScalarValue>> {
         self.0.ensure(1);
-        Ok(vec![ScalarValue::Binary(Some(encoded(&mut self.0.groups[0])))])
+        Ok(vec![ScalarValue::BinaryView(Some(encoded(&mut self.0.groups[0])))])
     }
 
     fn size(&self) -> usize {
@@ -1307,7 +1404,7 @@ impl ScalarUDFImpl for Estimate {
         Ok(DataType::Float64)
     }
 
-    /// Decodes a scalar sketch once; an array's sketches as their rows are read.
+    /// Decodes a scalar sketch once; reads an array's sketches where they lie, row by row.
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let n = args.number_rows;
         let ps_arr = args.args[1].to_array(n)?;
@@ -1322,13 +1419,7 @@ impl ScalarUDFImpl for Estimate {
             return Ok(ColumnarValue::Array(Arc::new(Float64Array::new_null(n))));
         }
         let states = Bytes::of(states_arr.as_ref(), "percentile")?;
-        let decoded = |bytes: Option<&[u8]>| -> DfResult<Option<Quantiles>> {
-            match bytes {
-                Some(b) => Ok(Some(read(b)?)),
-                None => Ok(None),
-            }
-        };
-        let mut once = if scalar { Some(decoded(states.get(0))?) } else { None };
+        let mut once = if scalar { Some(states.get(0).map(|b| read(Quantiles::decode(b))).transpose()?) } else { None };
         let mut out: Vec<Option<f64>> = Vec::with_capacity(n);
         for row in 0..n {
             if ps.is_null(row) {
@@ -1339,15 +1430,13 @@ impl ScalarUDFImpl for Estimate {
             if !(0.0..=1.0).contains(&p) {
                 return Err(coded_error("22003", format!("approx_percentile_estimate's percentile is a number from 0 to 1: not {p}")));
             }
-            let mut fresh: Option<Quantiles>;
-            let q = match once.as_mut() {
-                Some(q) => q.as_mut(),
-                None => {
-                    fresh = decoded(states.get(row))?;
-                    fresh.as_mut()
-                }
-            };
-            out.push(q.and_then(|q| q.quantile(p)));
+            out.push(match once.as_mut() {
+                Some(q) => q.as_mut().and_then(|q| q.quantile(p)),
+                None => match states.get(row) {
+                    Some(state) => read(Quantiles::quantile_in(state, p))?,
+                    None => None,
+                },
+            });
         }
         Ok(ColumnarValue::Array(Arc::new(Float64Array::from(out))))
     }
@@ -1502,11 +1591,19 @@ mod tests {
         let _ = bytes_of(&mut merged);
     }
 
-    /// decode refuses `bytes`, and the refusal says `why` in the Pondra prefix.
+    /// decode refuses `bytes`, and the refusal says `why` in the Pondra prefix; so does the median that doesn't decode, and
+    /// `check`, unless the fault is in the values of an exact sketch, which it doesn't look at.
     fn refused(bytes: &[u8], why: &str) {
         match Quantiles::decode(bytes) {
             Ok(_) => panic!("accepted, should be refused ({why}): {bytes:02x?}"),
-            Err(e) => assert!(e.starts_with("not a Pondra percentile sketch: ") && e.contains(why), "{why}: {e}"),
+            Err(e) => {
+                assert!(e.starts_with("not a Pondra percentile sketch: ") && e.contains(why), "{why}: {e}");
+                assert_eq!(Quantiles::quantile_in(bytes, 0.5).unwrap_err(), e);
+                match bytes.split_first() {
+                    Some((&EXACT, body)) if sized(body).is_ok() => assert_eq!(Quantiles::check(bytes), Ok(())),
+                    _ => assert_eq!(Quantiles::check(bytes).unwrap_err(), e),
+                }
+            }
         }
     }
 
@@ -1528,6 +1625,10 @@ mod tests {
         let b = bytes_of(&mut q);
         let mut back = Quantiles::decode(&b).unwrap();
         assert_eq!(bytes_of(&mut back), b);
+        Quantiles::check(&b).unwrap();
+        for p in [0.0, 0.01, 0.5, 0.73, 1.0, f64::NAN] {
+            assert_eq!(Quantiles::quantile_in(&b, p).unwrap().map(f64::to_bits), q.quantile(p).map(f64::to_bits), "at {p}");
+        }
     }
 
     /// A small sketch answers as percentile_cont, bit for bit.
@@ -1741,6 +1842,21 @@ mod tests {
         unsorted.extend(2.0f64.to_bits().to_le_bytes());
         unsorted.extend(1.0f64.to_bits().to_le_bytes());
         refused(&unsorted, "ascending");
+        // (each in a later place too, past where a pass reads several values at once)
+        for bad in [(-0.0f64).to_bits(), 0x7FF8_0000_0000_0001, 0xFFF8_0000_0000_0000, 8.5f64.to_bits()] {
+            for i in 0..12 {
+                let mut values: Vec<u64> = (0..12).map(|v| if v == 11 { f64::NAN.to_bits() } else { (v as f64 * 0.25).to_bits() }).collect();
+                values[i] = bad;
+                let fits = bad == 8.5f64.to_bits() && i >= 10; // (the last but one before the NaN, or in its place)
+                let bytes = [vec![EXACT], u32_le(12), values.iter().flat_map(|v| v.to_le_bytes()).collect()].concat();
+                assert_eq!(Quantiles::decode(&bytes).is_ok(), fits, "{bad:x} at {i}");
+                assert!(Quantiles::check(&bytes).is_ok(), "{bad:x} at {i}: its size is right");
+                // (a percentile that reads the bad value and the one after it is refused; one that reads others is answered)
+                assert_eq!(Quantiles::quantile_in(&bytes, (i as f64 + 0.5) / 11.0).is_ok(), fits || i == 11 && bad == 8.5f64.to_bits(), "{bad:x} at {i}");
+                let far = (i + 5) % 11;
+                assert!(Quantiles::quantile_in(&bytes, (far as f64 + 0.5) / 11.0).is_ok(), "{bad:x} at {i}, read at {far}");
+            }
+        }
 
         // BUCKETS: n not above EXACT_MAX; min or max NaN with values; min above max; min set with every value NaN
         let stores = [u32_le(0), u32_le(0)].concat();
@@ -2132,7 +2248,7 @@ mod tests {
                             let med = q.quantile(0.5).unwrap();
                             assert_eq!(b.column(1).as_primitive::<Float64Type>().value(r).to_bits(), p90.to_bits(), "k {k} p90");
                             assert_eq!(b.column(2).as_primitive::<Float64Type>().value(r).to_bits(), med.to_bits(), "k {k} median");
-                            assert_eq!(b.column(3).as_binary::<i32>().value(r), bytes_of(&mut q).as_slice(), "k {k} bytes");
+                            assert_eq!(b.column(3).as_binary_view().value(r), bytes_of(&mut q).as_slice(), "k {k} bytes");
                             let over: Vec<f64> = vals.iter().copied().filter(|&x| x > 500_000.0).collect();
                             let half = by_add(&over).quantile(0.5).unwrap();
                             assert_eq!(b.column(4).as_primitive::<Float64Type>().value(r).to_bits(), half.to_bits(), "k {k} filtered median");
@@ -2193,6 +2309,13 @@ mod tests {
         let per_key = run(&ctx, "SELECT k, approx_percentile_estimate(s, 0.9) FROM (SELECT k, approx_percentile_accumulate(x) AS s FROM t GROUP BY k) AS u ORDER BY k").await.unwrap();
         let want = run(&ctx, "SELECT k, approx_percentile_cont(x, 0.9) FROM t GROUP BY k ORDER BY k").await.unwrap();
         assert_eq!(cells(&per_key), cells(&want));
+
+        // (a group with one row of sketches, one with several and one of a NULL alone, by the two percentiles a view reads)
+        let kept = "SELECT k + 10 * (k % 2 * i) AS k, CASE WHEN k <> 3 THEN s END AS s FROM (SELECT k, approx_percentile_accumulate(x) AS s FROM t GROUP BY k) AS u CROSS JOIN generate_series(0, 1) AS g(i)";
+        let read = run(&ctx, &format!("SELECT k, approx_percentile_estimate(approx_percentile_combine(s), 0.9), approx_percentile_estimate(approx_percentile_combine(s), 0.1) FROM ({kept}) AS v GROUP BY k ORDER BY k")).await.unwrap();
+        let want = run(&ctx, "SELECT k + 10 * (k % 2 * i) AS k, approx_percentile_cont(CASE WHEN k <> 3 THEN x END, 0.9), approx_percentile_cont(CASE WHEN k <> 3 THEN x END, 0.1) FROM t CROSS JOIN generate_series(0, 1) AS g(i) GROUP BY 1 ORDER BY 1").await.unwrap();
+        assert_eq!(cells(&read), cells(&want));
+        assert_eq!(refusal(&ctx, "SELECT k, approx_percentile_combine(X'0101') FROM t GROUP BY k").await.to_string(), "Execution error: not a Pondra percentile sketch: the bytes end too soon");
     }
 
     /// An all-NULL column and an empty table: NULL for the percentiles, the empty sketch's bytes for the sketches; NULL
@@ -2202,7 +2325,7 @@ mod tests {
         let ctx = session_with(&[]).await;
         table(&ctx, "nulls", vec![column("x", Arc::new(Float64Array::from(vec![None::<f64>, None])))]);
         table(&ctx, "empty", vec![column("x", Arc::new(Float64Array::from(Vec::<f64>::new())))]);
-        let empty_sketch = ScalarValue::Binary(Some(vec![1, 0, 0, 0, 0]));
+        let empty_sketch = ScalarValue::BinaryView(Some(vec![1, 0, 0, 0, 0]));
         for t in ["nulls", "empty"] {
             assert_eq!(value(&ctx, &format!("SELECT approx_percentile_cont(x, 0.5) FROM {t}")).await, ScalarValue::Float64(None), "{t}");
             assert_eq!(value(&ctx, &format!("SELECT approx_median(x) FROM {t}")).await, ScalarValue::Float64(None), "{t}");
