@@ -100,6 +100,9 @@ pub struct Commit {
     pub(crate) rows: Option<String>,
     #[serde(default)]
     pub(crate) marked: u64,
+    /// The table's last filled column when its files were read (`TableMeta::filled`): they may lack one added since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) filled: Option<String>,
 }
 
 impl Commit {

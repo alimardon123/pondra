@@ -1567,7 +1567,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     let mut stats: Vec<Vec<ScalarValue>> = vec![];
     if want("pg_stat_user_indexes") || want("pg_stat_all_indexes") {
         let row = |table: u32, index: u32, schema: &str, of: &str, name: String| vec![o(table), o(index), s(schema), s(of), s(name), i8(0), n(), i8(0), i8(0)];
-        stats = l.rels.iter().filter(|r| !r.key.is_empty() && r.schema != TEMP).map(|r| row(r.oid, key_index(r), &r.schema, &r.name, format!("{}_pkey", r.name)))
+        stats = l.rels.iter().filter(|r| !r.key.is_empty() && r.schema != TEMP).map(|r| row(r.oid, key_index(r), &r.schema, &r.name, r.key_called()))
             .chain(l.indexes.iter().map(|i| row(i.table, i.oid, &i.schema, &i.table_name, i.name.clone()))).collect();
     }
     let index_stats = [("relid", OID), ("indexrelid", OID), ("schemaname", TEXT), ("relname", TEXT), ("indexrelname", TEXT), ("idx_scan", INT8), ("last_idx_scan", timestamptz()), ("idx_tup_read", INT8), ("idx_tup_fetch", INT8)];
