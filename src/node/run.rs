@@ -2246,6 +2246,43 @@ mod tests {
         holder.close();
     }
 
+    /// A RowDescription says of each column that is a table's own what `pg_attribute` does: the table's oid, the column's number,
+    /// its type, that type's length and its typmod, in a Describe and in a Query alike; of an expression, none of its table.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_column_goes_with_its_table_and_its_number() {
+        let numbers = |said: &[Message]| -> Vec<String> {
+            let Some((_, body)) = said.iter().find(|(kind, _)| *kind == 'T') else { panic!("{}", line(said)) };
+            let (mut rest, mut out) = (&body[2..], vec![]);
+            while !rest.is_empty() {
+                let (_, after) = rest.split_at(rest.iter().position(|b| *b == 0).unwrap() + 1);
+                let small = |at: usize| i16::from_be_bytes([after[at], after[at + 1]]);
+                let large = |at: usize| i32::from_be_bytes(after[at..at + 4].try_into().unwrap());
+                out.push(format!("{} {} {} {} {}", large(0), small(4), large(6), small(10), large(12)));
+                rest = &after[18..];
+            }
+            out
+        };
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TYPE mood AS ENUM ('sad', 'ok')").await;
+        wire.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, n NUMERIC(10,2), v VARCHAR(5), d DATE, ok BOOLEAN, u UUID, ts TIMESTAMP, m mood, i INT[], s TEXT)").await;
+        wire.sql("CREATE VIEW w AS SELECT v AS name, n FROM t").await;
+        let listed = "SELECT attrelid, attnum, atttypid, attlen, atttypmod FROM pg_attribute WHERE attnum > 0 AND attrelid = (SELECT oid FROM pg_class WHERE relname = 't') ORDER BY attnum";
+        let text = |c: Option<Vec<u8>>| String::from_utf8(c.unwrap_or_default()).unwrap();
+        let all: Vec<String> = wire.ask(&[query(listed)]).await.iter().filter(|(kind, _)| *kind == 'D').map(|(_, row)| cells(row).into_iter().map(text).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(all.len(), 10);
+        for sql in ["SELECT * FROM t", "SELECT * FROM t WHERE id = 1", "SELECT x.* FROM (SELECT * FROM t) AS x"] {
+            assert_eq!(numbers(&wire.ask(&[query(sql)]).await), all, "{sql}");
+            assert_eq!(numbers(&wire.ask(&[parse("", sql, &[]), bind("", ""), ('D', b"S\0".to_vec()), ('D', b"P\0".to_vec()), execute("", 0), SYNC]).await), all, "{sql}, described");
+        }
+        let said = numbers(&wire.ask(&[query("SELECT n, n + 1, upper(v), id AS x FROM t")]).await);
+        assert_eq!((&said[0], &said[3]), (&all[1], &all[0]));
+        assert!(said[1].starts_with("0 0 1700 -1 -1") && said[2] == "0 0 25 -1 -1", "{said:?}");
+        let view = numbers(&wire.ask(&[query("SELECT n FROM w")]).await);
+        assert!(view[0].ends_with(" 2 1700 -1 655366") && !all.contains(&view[0]), "the view's own: {view:?}");
+        wire.close();
+    }
+
     /// A Parse of two statements is refused, and neither runs: what is put behind a `;` in a text runs nothing. A lone one's own
     /// `;`, one in a string, and a block's are no second statement.
     #[cfg(unix)]

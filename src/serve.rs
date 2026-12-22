@@ -165,6 +165,7 @@ pub struct Point {
     params: HashMap<String, String>, // a key column a parameter stands for -> its name (`$1`: "1", `$id`: "id")
     schema: datafusion::arrow::datatypes::SchemaRef, // its answer's columns (`shown`), made once here, not per lookup
     read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types
+    places: crate::pg_types::Places, // which of its table's columns each is, as Postgres's catalog numbers them
 }
 
 impl Point {
@@ -178,7 +179,10 @@ impl Point {
             crate::answer::schema(&columns)
         };
         let (schema, read) = (schema_of(&shown)?, schema_of(&names)?);
-        Ok(Point { table, meta, names, shown, key, params, schema, read })
+        let (oid, listed) = (crate::pg_catalog::table_oid(&table), meta.sql_order());
+        let listed: Vec<&String> = listed.iter().filter(|c| !meta.marker(c)).collect();
+        let places = names.iter().map(|n| Some((oid, listed.iter().position(|c| *c == n)? as i16 + 1))).collect();
+        Ok(Point { table, meta, names, shown, key, params, schema, read, places })
     }
 
     /// Its answer's columns.
@@ -191,10 +195,18 @@ impl Point {
             + self.key.iter().map(|k| 24 + k.as_ref().map_or(0, |k| k.len())).sum::<usize>()
             + self.params.iter().map(|(k, v)| text(k) + text(v)).sum::<usize>()
             + self.schema.fields().iter().chain(self.read.fields().iter()).map(|f| 64 + f.name().len()).sum::<usize>()
+            + std::mem::size_of_val(&*self.places)
     }
 
     /// Which types its columns are (`pg_types`: a uuid, json, jsonb, varchar(n) or named enum): its table's own, by name.
     pub fn types(&self) -> Vec<Option<crate::pg_types::Ty>> { self.names.iter().map(|n| self.meta.col(n).and_then(crate::host::held)).collect() }
+
+    /// What its columns are to the Postgres door, as `scope` reads its table: one granted some of its columns alone is told no
+    /// places, since its catalog numbers those (`pg_catalog::relation_oid`).
+    pub fn shape(&self, scope: &crate::rights::Scope) -> crate::pg_types::Shape {
+        let places = if scope.columns(&self.table) == Some(None) { self.places.clone() } else { Default::default() };
+        crate::pg_types::Shape::unnamed(self.types(), places)
+    }
 
     /// Its parameters' types (`$1`…, in order), as the key columns they stand for.
     pub fn parameters(&self, sql: &str) -> Vec<datafusion::arrow::datatypes::DataType> {

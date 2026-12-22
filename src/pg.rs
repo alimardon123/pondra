@@ -10,7 +10,8 @@
 //! role's token. A user with no password sends an identity provider's token as its password, or, when
 //! the provider says `POSTGRES 'oauth'`, through OAUTHBEARER, which psql 18 fetches itself (ADR-074).
 //! Each statement runs as whoever signed in (`Backend::signed`).
-use crate::pg_types::Ty;
+use crate::pg_trace::Place;
+use crate::pg_types::{Places, Ty};
 use crate::answer::Kind;
 use crate::app::App;
 use async_trait::async_trait;
@@ -971,7 +972,7 @@ impl Backend {
         };
         let shape = self.shape_of(sql).await;
         let schema = self.as_told(crate::pg_types::typed(&schema, &shape));
-        let mut answer = rows(&schema, batches, format)?;
+        let mut answer = rows(&schema, &shape.places, batches, format)?;
         if let Some(prefix) = rows_tag(status.kind.as_ref()) {
             answer.command_tag = prefix;
         }
@@ -1017,7 +1018,7 @@ impl Backend {
         let scope = self.scope();
         if !crate::temp::mentioned(&written) {
             if let Ok(Some(p)) = crate::serve::point(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
-                return Arc::new(p.types().into());
+                return Arc::new(p.shape(&scope));
             }
         }
         crate::pg_types::columns_kept(&self.app.lake, &written, &scope).await
@@ -1091,7 +1092,7 @@ impl Backend {
     /// error, an ErrorResponse after them, never as if whole; a suspended portal holds it between Executes.
     fn streamed(&self, answer: crate::answer::Answer, shape: &crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
         let schema = self.as_told(crate::pg_types::typed(&answer.schema, shape));
-        let (info, types) = fields(&schema, &|i| format_of(format, i));
+        let (info, types) = fields(&schema, &shape.places, &|i| format_of(format, i));
         let (each, marked, failed) = (info.clone(), schema.fields().clone(), self.err());
         let ended = crate::answer::Ended::default();
         let rows = futures::StreamExt::flat_map(answer.batches_then(ended.clone()), move |b| {
@@ -1237,7 +1238,7 @@ impl Backend {
         // (typed as RowDescription types an answer, so binary COPY sends a jsonb's version byte and a uuid's 16 bytes)
         let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &ran, &scope).await); // (the text it ran: its names placed, so a table found under the session's search path is typed)
         let binary = c.format == "binary";
-        let (info, types) = fields(&schema, &|_| if binary { FieldFormat::Binary } else { FieldFormat::Text });
+        let (info, types) = fields(&schema, &[], &|_| if binary { FieldFormat::Binary } else { FieldFormat::Text });
         let pg_types: Vec<Type> = info.iter().map(|f| f.datatype().clone()).collect();
         let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
         if let Err(left_out) = c.lines.names(&names) {
@@ -1663,8 +1664,8 @@ fn show_column(sql: &str) -> Option<(String, String)> {
 
 /// Result rows, each column as the Postgres type closest to its Arrow type — encoded a batch at a
 /// time, as the client takes them.
-fn rows(schema: &Schema, batches: Vec<RecordBatch>, format: &Format) -> PgWireResult<QueryResponse> {
-    let (info, types) = fields(schema, &|i| format_of(format, i));
+fn rows(schema: &Schema, places: &[Option<Place>], batches: Vec<RecordBatch>, format: &Format) -> PgWireResult<QueryResponse> {
+    let (info, types) = fields(schema, places, &|i| format_of(format, i));
     let (each, marked) = (info.clone(), schema.fields().clone());
     let rows = batches.into_iter().flat_map(move |b| each_row(&b, &marked, &types, |cols, i| {
         let mut row = DataRowEncoder::new(each.clone());
@@ -1690,17 +1691,36 @@ fn statement_end(out: Result<PgWireResult<Response>, String>) -> anyhow::Result<
     }
 }
 
-/// Columns as Postgres sees them, and the Arrow types their values are sent as.
-fn fields(schema: &Schema, format: &dyn Fn(usize) -> FieldFormat) -> (Arc<Vec<FieldInfo>>, Vec<DataType>) {
+/// Columns as Postgres sees them (`places`: which tables' they are, `pg_types::Shape`), and the Arrow types their values are
+/// sent as.
+fn fields(schema: &Schema, places: &[Option<Place>], format: &dyn Fn(usize) -> FieldFormat) -> (Arc<Vec<FieldInfo>>, Vec<DataType>) {
     let types: Vec<(Type, DataType)> = schema.fields().iter().enumerate().map(|(i, f)| field_type(f, format(i))).collect();
-    let info = schema.fields().iter().zip(&types).enumerate().map(|(i, (f, (t, _)))| info(f, t.clone(), format(i))).collect();
+    let info = schema.fields().iter().zip(&types).enumerate().map(|(i, (f, (t, _)))| info(f, t.clone(), place(schema, places, i), format(i))).collect();
     (Arc::new(info), types.into_iter().map(|(_, a)| a).collect())
 }
 
-/// A column as RowDescription says it, whether a statement's Describe or its run sends it: its name as shown, its type, and
-/// its typmod (`typmod`).
-fn info(f: &datafusion::arrow::datatypes::Field, t: Type, format: FieldFormat) -> FieldInfo {
-    FieldInfo::new(crate::pg_names::shown(f).to_string(), None, None, t, format).with_type_modifier(typmod(f))
+/// Which table's column the `i`th of `schema` is. None is said where `places` isn't one for each: its trace went wrong.
+fn place(schema: &Schema, places: &[Option<Place>], i: usize) -> Option<Place> { places.get(i).copied().flatten().filter(|_| places.len() == schema.fields().len()) }
+
+/// A column as RowDescription says it, whether a statement's Describe or its run sends it: its name as shown, which table's it
+/// is, its type, that type's length, and its typmod (`typmod`).
+fn info(f: &datafusion::arrow::datatypes::Field, t: Type, of: Option<Place>, format: FieldFormat) -> FieldInfo {
+    let length = length(&t);
+    FieldInfo::new(crate::pg_names::shown(f).to_string(), of.map(|(table, _)| table as i32), of.map(|(_, n)| n), t, format)
+        .with_type_modifier(typmod(f, of.is_some())).with_type_size(length)
+}
+
+/// A type's length as `pg_type` says it (`typlen`), -1 for one whose values have lengths of their own.
+fn length(t: &Type) -> i16 {
+    match *t {
+        Type::BOOL | Type::CHAR => 1,
+        Type::INT2 => 2,
+        Type::INT4 | Type::FLOAT4 | Type::DATE | Type::OID => 4,
+        Type::INT8 | Type::FLOAT8 | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ => 8,
+        Type::INTERVAL | Type::UUID => 16,
+        _ if matches!(t.kind(), postgres_types::Kind::Enum(_)) => 4,
+        _ => -1,
+    }
 }
 
 /// `row(columns, i)` for each row of `b`, its columns cast to `types` first: a column of a type sent as text whose storage
@@ -1762,11 +1782,13 @@ fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (
 }
 
 /// A column's typmod as RowDescription sends it: a `varchar(n)`'s `n + 4`, as Postgres keeps it (every value written since
-/// writes cut trailing spaces is at most `n` characters: `rules::typed`); -1 for the rest.
-fn typmod(f: &datafusion::arrow::datatypes::Field) -> i32 {
+/// writes cut trailing spaces is at most `n` characters: `rules::typed`); a table's own numeric's precision and scale
+/// (`own`), which the plan gives an expression too and Postgres doesn't; -1 for the rest.
+fn typmod(f: &datafusion::arrow::datatypes::Field, own: bool) -> i32 {
     // (a varchar(n)'s mark is its held text, `varchar(n)`: read as it is, with no `Ty` made, since each batch asks)
     match f.metadata().get(crate::column_types::MARK).and_then(|m| crate::rules::typed::length(m)) {
         Some(n) => i32::try_from(n).map_or(-1, |n| n.saturating_add(4)),
+        None if own => crate::type_names::pg_of(f.data_type()).1,
         None => -1,
     }
 }
@@ -2512,7 +2534,7 @@ impl Found {
     /// The columns its client was told, if a Describe told it any that are kept.
     fn told(&self) -> Option<Arc<Schema>> {
         match &*self.columns.lock().unwrap() {
-            Columns::Kept(schema) | Columns::Changed(schema) => Some(schema.clone()),
+            Columns::Kept(schema, _) | Columns::Changed(schema) => Some(schema.clone()),
             Columns::Unknown | Columns::None | Columns::Each => None,
         }
     }
@@ -2565,8 +2587,8 @@ enum Columns {
     Unknown,
     /// No rows: a write or a session's command, as its text says.
     None,
-    /// The columns a Describe told the client, which reads the rows by them until it asks again.
-    Kept(Arc<Schema>),
+    /// The columns a Describe told the client, which reads the rows by them until it asks again, and which tables' they are.
+    Kept(Arc<Schema>, Places),
     /// The same, but the statement answers others since (a table altered, another search path), so its runs are refused
     /// (`Backend::answered`) until a Describe of a portal finds those afresh.
     Changed(Arc<Schema>),
@@ -2590,7 +2612,7 @@ impl Prepared {
     fn kept(&self, format: &Format) -> Option<Vec<FieldInfo>> {
         match &*self.found.columns.lock().unwrap() {
             Columns::None => Some(vec![]),
-            Columns::Kept(schema) => Some(described(schema, format)),
+            Columns::Kept(schema, places) => Some(described(schema, places, format)),
             Columns::Unknown | Columns::Changed(_) | Columns::Each => None,
         }
     }
@@ -3229,7 +3251,7 @@ impl Backend {
         if found.varies(&told, &sent, typed_as) || found.varied.get().is_some_and(|known| alike(known, &sent)) || wrote() {
             return Ok(());
         }
-        if holds(&told, &sent) && !matches!(Box::pin(self.said_of(stmt)).await, Ok((.., Columns::Kept(now))) if alike(&now, &sent)) {
+        if holds(&told, &sent) && !matches!(Box::pin(self.said_of(stmt)).await, Ok((.., Columns::Kept(now, _))) if alike(&now, &sent)) {
             let _ = found.varied.set(sent);
             return Ok(());
         }
@@ -3373,9 +3395,11 @@ impl Backend {
         // (a key lookup's columns, unplanned, typed by its table: its plan is kept by its text, whatever values it is sent
         // with (`serve::point`); not where a temporary table may stand for the lake's, as its run asks)
         if !crate::temp::mentioned(sql) {
-            let point = crate::serve::point(&self.app.lake, sql, &self.scope()).await.ok().flatten();
-            if let Some(schema) = point.and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))) {
-                return Ok((described(&schema, format), Columns::Kept(schema)));
+            let scope = self.scope();
+            let point = crate::serve::point(&self.app.lake, sql, &scope).await.ok().flatten();
+            if let Some((schema, shape)) = point.and_then(|p| Some((p.schema().ok()?, p.shape(&scope)))) {
+                let schema = crate::pg_types::typed(&schema, &shape);
+                return Ok((described(&schema, &shape.places, format), Columns::Kept(schema, shape.places)));
             }
         }
         // (a Bind's values written in by the tree (`bound`), or each `$i` as NULL: no plan reads a placeholder)
@@ -3385,7 +3409,7 @@ impl Backend {
         };
         let schema = match crate::statement::described_here(&self.app, &probe, &self.scope()).await.map_err(self.err())? {
             // (FETCH's columns are its cursor's, which a DECLARE may change: asked each time)
-            Described::Cursor(columns) => return Ok((columns.map_or(vec![], |s| described(&s, format)), Columns::Each)),
+            Described::Cursor(columns) => return Ok((columns.map_or(vec![], |s| described(&s, &[], format)), Columns::Each)),
             Described::Count | Described::Nothing | Described::Runs => return Ok((vec![], Columns::None)), // (a transaction's word sends none)
             Described::Said(schema) | Described::Rows(schema) => schema,
             Described::Query(text) => {
@@ -3409,9 +3433,9 @@ impl Backend {
             true => crate::explain::postgres_columns(),
             false => schema,
         };
-        let marks = crate::pg_types::columns_kept(&self.app.lake, &written, &self.scope()).await; // (its uuids, from the statement as written, as `run` has them)
-        let schema = crate::pg_types::typed(&schema, &marks);
-        Ok((described(&schema, format), Columns::Kept(schema)))
+        let shape = crate::pg_types::columns_kept(&self.app.lake, &written, &self.scope()).await; // (its uuids, from the statement as written, as `run` has them)
+        let schema = crate::pg_types::typed(&schema, &shape);
+        Ok((described(&schema, &shape.places, format), Columns::Kept(schema, shape.places.clone())))
     }
 }
 
@@ -3636,9 +3660,9 @@ fn format_of(format: &Format, i: usize) -> FieldFormat {
     }
 }
 
-/// A result's columns as Postgres describes them: each one's type, in the format the client asked for.
-fn described(schema: &Schema, format: &Format) -> Vec<FieldInfo> {
-    schema.fields().iter().enumerate().map(|(i, f)| info(f, field_type(f, format_of(format, i)).0, format_of(format, i))).collect()
+/// A result's columns as Postgres describes them: each one's type, in the format the client asked for, and its table's place.
+fn described(schema: &Schema, places: &[Option<Place>], format: &Format) -> Vec<FieldInfo> {
+    schema.fields().iter().enumerate().map(|(i, f)| info(f, field_type(f, format_of(format, i)).0, place(schema, places, i), format_of(format, i))).collect()
 }
 
 /// `PONDRA_DEBUG_PG=1`: each statement as it runs, on stderr. Read once, as `trace`.
@@ -3718,12 +3742,12 @@ mod tests {
     #[test]
     fn a_varchar_and_an_enum_go_as_their_types() {
         let plain = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true), Field::new("m", DataType::Utf8, true), Field::new("t", DataType::Utf8, true)]));
-        let schema = crate::pg_types::typed(&plain, &vec![Some(Ty::Varchar(3)), Some(Ty::Enum("s.mood".into())), None].into());
+        let schema = crate::pg_types::typed(&plain, &crate::pg_types::Shape::unnamed(vec![Some(Ty::Varchar(3)), Some(Ty::Enum("s.mood".into())), None], Default::default()));
         let said = |f: &FieldInfo| (f.datatype().oid(), f.type_modifier());
         let want = [(1043, 7), (crate::pg_catalog::enum_oid("s.mood"), -1), (25, -1)];
-        let (info, types) = fields(&schema, &|_| FieldFormat::Text);
+        let (info, types) = fields(&schema, &[], &|_| FieldFormat::Text);
         assert_eq!(info.iter().map(said).collect::<Vec<_>>(), want, "a run's RowDescription");
-        assert_eq!(described(&schema, &Format::UnifiedBinary).iter().map(said).collect::<Vec<_>>(), want, "a Describe's");
+        assert_eq!(described(&schema, &[], &Format::UnifiedBinary).iter().map(said).collect::<Vec<_>>(), want, "a Describe's");
         let b = RecordBatch::try_new(schema.clone(), ["ab     ", "ok", "ab     "].iter().map(|v| Arc::new(datafusion::arrow::array::StringArray::from(vec![Some(*v), None])) as ArrayRef).collect()).unwrap();
         let rows: Vec<Vec<Option<String>>> = each_row(&b, schema.fields(), &types, |cols, i| Ok(cols.iter().map(|c| c.is_valid(i).then(|| c.as_string::<i32>().value(i).to_string())).collect()))
             .into_iter().map(|r| r.unwrap()).collect();
@@ -3779,7 +3803,7 @@ mod tests {
         let schema = Schema::new(vec![Field::new("c", c.data_type().clone(), true)]);
         let b = RecordBatch::try_new(Arc::new(schema.clone()), vec![c]).unwrap();
         let cell = |format: FieldFormat| {
-            let (info, types) = fields(&schema, &|_| format);
+            let (info, types) = fields(&schema, &[], &|_| format);
             let rows = each_row(&b, schema.fields(), &types, |cols, i| {
                 let mut row = DataRowEncoder::new(info.clone());
                 encode(&mut row, &cols[0], i..i + 1, info[0].datatype())?;

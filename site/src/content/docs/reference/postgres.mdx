@@ -217,6 +217,10 @@ same type and `coalesce` of them, as Postgres's do. An expression over one (`upp
 its own. A Describe, `pg_typeof` and the catalog (`pg_attribute`, `information_schema.columns`) all say the type
 a column is sent as. Cast in the query if a driver needs another type.
 
+A column that is a table's or a view's own, read through a subquery or a CTE too, goes with its table and its
+place there, as `pg_class` and `pg_attribute` number them: pgjdbc's updatable `ResultSet` and
+`getTableName`, and PHP's `getColumnMeta`, read it. A `NUMERIC(p, s)` one goes with its precision and scale.
+
 ## COPY
 
 `COPY … TO STDOUT` sends a table or a query, in text, CSV or binary. `COPY table FROM STDIN` loads

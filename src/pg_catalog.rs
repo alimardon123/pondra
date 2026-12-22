@@ -465,6 +465,23 @@ fn oid(kind: &str, name: &str) -> u32 {
 /// and the port's for a column of it (`pg::field_type`). Its name's alone, so every node and every restart says the same.
 pub(crate) fn enum_oid(name: &str) -> u32 { oid("ty", name) }
 
+/// The oid `pg_class` lists a table or a view of the lake by, by its name as the lake keeps it.
+pub(crate) fn table_oid(name: &str) -> u32 { oid("r", name) }
+
+/// The oid of the relation a statement names `name`, for RowDescription to say its columns by (`pg_types::placed`): the
+/// session's temporary one, else this lake's. None for one `pg_class` doesn't list so: another lake's, a catalog's own, or
+/// one of which `scope` reads some columns, which `pg_attribute` numbers for it alone.
+pub(crate) async fn relation_oid(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Option<u32> {
+    if crate::temp::columns_of(name).is_some() || crate::temp::views(name).iter().any(|(n, _)| n == name) {
+        return Some(oid("tmp", name));
+    }
+    if columns_of(name).is_some() {
+        return None;
+    }
+    let (None, local) = crate::ddl::resolve(lake, name).await.ok()? else { return None };
+    (scope.columns(&local) == Some(None)).then(|| table_oid(&local))
+}
+
 const TEMP: &str = "pg_temp_1"; // (a session's temporary tables' schema)
 
 /// An enum column's type, as Postgres's catalog has it (`types.rs`): 4 bytes, passed by value.
@@ -610,7 +627,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
             true => l.columns().filter_map(|(c, _)| Some((c.to_string(), notes.get(&format!("{column_notes}{}", m.stored(c)?))?.clone()))).collect(),
             false => BTreeMap::new(),
         };
-        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: table.into(), kind, read_as_view: m.history.is_some(), columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: m.kept_by().is_none().then(|| rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes }); // (another format keeps its rows: unknown)
+        rels.push(Rel { oid: table_oid(name), schema: schema.into(), name: table.into(), kind, read_as_view: m.history.is_some(), columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: m.kept_by().is_none().then(|| rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes }); // (another format keeps its rows: unknown)
     }
     crate::query::mark("catalog's tables listed");
     let views = crate::ddl::QUERIES.all(&lake.cat).await?;
@@ -644,7 +661,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
         };
         let comment = notes.get(&format!("relation/{name}")).cloned();
         let comments = cols.iter().filter_map(|(c, ..)| Some((c.clone(), notes.get(&format!("column/{name}/{c}"))?.clone()))).collect();
-        rels.push(Rel { oid: oid("r", name), schema: schema.into(), name: view.into(), kind: 'v', read_as_view: false, columns: cols, key: vec![], sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), identity: Default::default(), constraints: scope.shows_code().then(|| v.facts.clone()).unwrap_or_default(), checks: vec![], typed: BTreeMap::new(), comment, comments, rows: Some(0), bytes: 0 });
+        rels.push(Rel { oid: table_oid(name), schema: schema.into(), name: view.into(), kind: 'v', read_as_view: false, columns: cols, key: vec![], sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), identity: Default::default(), constraints: scope.shows_code().then(|| v.facts.clone()).unwrap_or_default(), checks: vec![], typed: BTreeMap::new(), comment, comments, rows: Some(0), bytes: 0 });
     }
     crate::query::mark("catalog's views planned");
     // A user granted some tables sees those, and of one granted by columns those columns, by every listing's rule
