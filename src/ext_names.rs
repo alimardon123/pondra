@@ -442,7 +442,12 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
     let byte = |k: &str, v: &str| -> Result<u8> { v.bytes().next().filter(|_| v.len() == 1).with_context(|| format!("{k} is one character, not {v:?}")) };
     Ok(match spec.format.as_str() {
         "parquet" => Arc::new(ParquetFormat::default().with_options(state.default_table_options().parquet)),
-        "json" => Arc::new(crate::file_numbers::Json(JsonFormat::default().with_file_compression_type(compression(spec)?))),
+        // (a guessed JSON: no `columns` declared, no `union_by_name` (COPY INTO's, which leaves a late key out), and no STRUCT in
+        // `types`, which may leave fields out on purpose)
+        "json" => {
+            let guessed = !spec.options.contains_key("columns") && o("union_by_name").is_none_or(|v| v == "false") && o("types").is_none_or(|t| !t.to_uppercase().contains("STRUCT"));
+            Arc::new(crate::file_numbers::Json { format: JsonFormat::default().with_file_compression_type(compression(spec)?), guessed })
+        }
         "arrow" => Arc::new(datafusion::datasource::file_format::arrow::ArrowFormat),
         "csv" => {
             let mut f = CsvFormat::default().with_has_header(o("header").is_none_or(|h| h != "false")).with_file_compression_type(compression(spec)?);

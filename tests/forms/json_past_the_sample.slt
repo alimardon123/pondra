@@ -1,0 +1,93 @@
+# A JSON file's columns are guessed from its first 1,000 rows, so a key first seen at row 1,001 has no column. Read every column, it is
+# refused by name (22P02); read some, or declare the columns, it is left out as before. Each file has one fault, after row 1,000.
+put plain.json from tests/fixtures/json/plain.json
+put late.json from tests/fixtures/json/late.json
+put nested.json from tests/fixtures/json/nested.json
+
+statement error 22P02 late: a key the first rows don't have
+SELECT * FROM 'late.json'
+
+query I
+SELECT id FROM 'late.json' WHERE id = 1001
+----
+1001
+
+query I
+SELECT count(*) FROM 'late.json'
+----
+1001
+
+statement error 22P02 o.b: a key the first rows don't have
+SELECT * FROM 'nested.json'
+
+statement error 22P02 late: a key the first rows don't have
+SELECT * FROM read_json(['plain.json', 'late.json'])
+
+query I
+SELECT count(*) FROM read_json(['plain.json', 'late.json'])
+----
+2002
+
+query I
+SELECT count(*) FROM read_json('late.json', columns => {'id': 'BIGINT', 'v': 'VARCHAR'})
+----
+1001
+
+query IT
+SELECT id, late FROM read_json('late.json', types => {'late': 'VARCHAR'}) WHERE late IS NOT NULL
+----
+1001 zz
+
+query I
+SELECT count(*) FROM read_json('nested.json', types => {'o': 'STRUCT(a INT)'})
+----
+1001
+
+statement ok
+CREATE VIEW late_view AS SELECT * FROM 'late.json'
+
+statement error 22P02 late: a key the first rows don't have
+SELECT * FROM late_view
+
+query I
+SELECT id FROM late_view WHERE id = 1001
+----
+1001
+
+statement ok
+CREATE EXTERNAL TABLE late_ext (id BIGINT, v VARCHAR) STORED AS JSON LOCATION 'late.json'
+
+query I
+SELECT count(*) FROM late_ext
+----
+1001
+
+# A load leaves out a key with no column, and a column with a DEFAULT keeps its default: neither is refused.
+statement ok
+CREATE TABLE late_copy (id BIGINT, v VARCHAR)
+
+statement ok
+COPY INTO late_copy FROM 'late.json'
+
+query I
+SELECT count(*) FROM late_copy
+----
+1001
+
+statement ok
+CREATE TABLE late_default (id BIGINT, v VARCHAR, late VARCHAR DEFAULT 'd')
+
+statement ok
+COPY INTO late_default FROM 'late.json'
+
+query IT
+SELECT count(*), max(late) FROM late_default
+----
+1001 d
+
+# A read that inserts every column is refused with the same words as a SELECT.
+statement ok
+CREATE TABLE late_insert (id BIGINT, v VARCHAR)
+
+statement error 22P02 late: a key the first rows don't have
+INSERT INTO late_insert SELECT * FROM 'late.json'

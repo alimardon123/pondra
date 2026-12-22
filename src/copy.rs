@@ -609,6 +609,10 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
                 Some(f) => (f.to_lowercase(), name_options(&f.to_lowercase(), &p)?),
                 None => format_of(p.trim_end_matches('/'), &[]).context("COPY INTO: which FORMAT? (csv, parquet, json or arrow)")?,
             };
+            // (a JSON key with no column is left out by a load, as its docs say: not refused as a SELECT's read refuses it)
+            if format == "json" {
+                reader.insert("union_by_name".to_string(), "true".to_string());
+            }
             reader.extend(options.iter().filter(|(k, _)| !matches!(k.as_str(), "format" | "force")).map(|(k, v)| (k.clone(), v.clone())));
             let dialect = (format == "csv").then(|| dialect_of(&reader)).flatten();
             let query_of = (format.clone(), reader.clone());
