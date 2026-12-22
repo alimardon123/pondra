@@ -964,6 +964,28 @@ def loads():
         and typed == [{"zip": "007"}, {"zip": "02134"}]
         and "nope" in nope and "zip, n" in nope and "struct" in as_list)
 
+    # Check 16: a client over the network loads a file of the lake's own (PUT /files/…), named by its place in the lake, never by the server's folder
+    for name, text in (("a", "id,amount\n9,90\n"), ("b", "id,nope\n9,90\n")):
+        call(A.port, "PUT", f"/files/dl/{name}.csv", text.encode(), headers={"Authorization": boss_auth})
+    run("CREATE TABLE owned (id INT, amount INT)")
+    own, no = as_user(boss_auth, "COPY INTO owned FROM 'dl/a.csv'"), as_user(boss_auth, "COPY INTO owned FROM 'dl/b.csv'")
+    checks["16. a client loads the lake's own file: its row, the file as files/dl/a.csv in the answer and in pondra.loads; a refusal names no folder of the server's"] = (
+        isinstance(own, dict) and own["rows"] == 1 and own["loaded"][0]["file"] == "files/dl/a.csv"
+        and as_user(boss_auth, "SELECT file FROM pondra.loads WHERE name = 'owned'") == [{"file": "files/dl/a.csv"}]
+        and "files/dl/b.csv" in str(no) and str(lake) not in str(no))
+
+    # Check 17: values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line
+    write("late/a.csv", "id,a\n" + "".join(f"{i},{i if i > 1500 else ''}\n" for i in range(1, 2001)))
+    write("late/a.json", "".join(json.dumps({"id": i, **({"a": i + 0.5} if i > 1500 else {})}) + "\n" for i in range(1, 2001)))
+    write("late/bad.csv", "id,c\n" + "".join(f"{i},1.25\n" for i in range(1, 1501)) + "1501,abc\n")
+    run("CREATE TABLE late (id INT, a DOUBLE, b INT DEFAULT 7)")
+    run("CREATE TABLE cents (id INT, c DECIMAL(10,2))")
+    run(f"COPY INTO late FROM '{d}/late/a.csv' (FORMAT csv, HEADER true)")
+    run(f"COPY INTO late FROM '{d}/late/a.json' (FORMAT json)")
+    late, bad = run("SELECT count(*) AS n, count(a) AS a, sum(b) AS b FROM late"), answer(f"COPY INTO cents FROM '{d}/late/bad.csv' (FORMAT csv, HEADER true)")
+    checks["17. values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line"] = (
+        late == [{"n": 4000, "a": 1000, "b": 28000}] and bad[1] == "22P02" and 'invalid input syntax for type numeric: "abc"' in bad[2] and "bad.csv, line 1502)" in bad[2])
+
     # Check 8: a node that keeps records for two seconds (PONDRA_LOAD_RETENTION_SECS, read once): past
     # it, a load's record goes, and its old file (last changed before the window) isn't loaded again
     lake8 = new_lake()

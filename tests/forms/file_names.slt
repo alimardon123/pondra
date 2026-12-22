@@ -1,0 +1,52 @@
+# A file keeps the name it was put under, `é` and `%` alike: read by name, and as a Hive folder's part (`k=a%20b`), read back
+# with the name's letters and its partition value decoded once (catalog `store::file_place`, `files::Files::scan`).
+put odd/é.csv
+id
+1
+
+put odd/a%20b/x.csv
+id
+2
+
+put odd/50%.csv
+id
+3
+
+query I
+SELECT id FROM 'odd/é.csv'
+----
+1
+
+query I
+SELECT id FROM 'odd/a%20b/x.csv'
+----
+2
+
+query I
+SELECT id FROM 'odd/50%.csv'
+----
+3
+
+put dk/k=a%20b/x.csv
+id
+1
+
+put dk/k=N%2FA/x.csv
+id
+2
+
+put dk/k=é/x.csv
+id
+3
+
+query IT
+SELECT id, replace(k, ' ', '_') FROM read_csv('dk/**/*.csv', hive_partitioning => true) ORDER BY id
+----
+1 a_b
+2 N/A
+3 é
+
+query I
+SELECT id FROM read_csv('dk/**/*.csv', hive_partitioning => true) WHERE k = 'a b'
+----
+1

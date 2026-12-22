@@ -18,7 +18,6 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
 use datafusion::sql::sqlparser::ast::FunctionArg;
 use futures::TryStreamExt;
-use object_store::path::Path;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -322,7 +321,7 @@ fn missing(e: &anyhow::Error) -> bool { matches!(e.downcast_ref::<object_store::
 /// The folder's files (paths relative to it, `/`), the record left out.
 async fn listed(lake: &Lake, folder: &str) -> Result<Vec<String>> {
     let prefix = format!("{folder}/");
-    let all: Vec<object_store::ObjectMeta> = lake.store.list(Some(&Path::from(prefix.as_str()))).try_collect().await?;
+    let all: Vec<object_store::ObjectMeta> = lake.store.list(Some(&crate::store::file_place(&prefix))).try_collect().await?;
     Ok(all.into_iter().filter_map(|o| o.location.to_string().strip_prefix(prefix.as_str()).map(String::from)).filter(|p| p != RECORD).collect())
 }
 

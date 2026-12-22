@@ -1335,7 +1335,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
     let folder = format!("{}/", folder.trim_end_matches('/'));
     let mut files = BTreeMap::new();
     use futures::TryStreamExt;
-    let listed: Vec<object_store::ObjectMeta> = app.lake.store.list(Some(&object_store::path::Path::from(folder.as_str()))).try_collect().await?;
+    let listed: Vec<object_store::ObjectMeta> = app.lake.store.list(Some(&crate::store::file_place(&folder))).try_collect().await?;
     for path in listed.into_iter().map(|o| o.location.to_string()) {
         let rel = path[folder.len()..].to_string();
         if rel.split('/').any(|p| p.starts_with('.')) {

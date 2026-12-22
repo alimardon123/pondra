@@ -234,6 +234,8 @@ A CSV value is read as its column's type, as Postgres's `COPY` reads it. In a `V
 stays `007`, and an integer column takes ` 3 ` and `+1` (as 3 and 1). It refuses `2.5`, `1.0` and `1e3`
 with the code `22P02`, and `99999999999` with `22003`, and the file loads nothing.
 
+A `DECIMAL` keeps every digit and rounds to its scale as Postgres does. A JSON file's numbers are read as their columns' types too. A JSON key that first comes after 1,000 rows is loaded into its column, unless the column has a `DEFAULT` (then the default stays) or the table has no such column (then it is left out): load such a file with `INSERT INTO t SELECT … FROM read_json('…', types => {'late': 'INT'})`.
+
 ```bash
 printf 'zip,n\n007,1\n02134, 3 \n' > codes.csv
 pondra lake <<'SQL'
