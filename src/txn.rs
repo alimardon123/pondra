@@ -330,6 +330,7 @@ struct Txn {
     tables: BTreeMap<String, Changes>,
     by_key: BTreeMap<String, ByKey>, // (a keyed table's kept rows' keys: `ByKey`)
     uniques: BTreeMap<(String, String), Unique>, // (by a table's name and its UNIQUE's: what its statements know of who holds a value)
+    turned: u64,            // how often rows kept before were changed in their places, not added to (`Unique::follow`)
     reads: BTreeMap<String, Reads>,
     marks: Vec<Mark>,       // its savepoints, oldest first (ADR-067 §9)
     kept: Kept,             // the DDL it keeps until COMMIT (`Kept`)
@@ -1802,6 +1803,7 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
                 return Err(renamed_meanwhile(&name));
             }
             if matches!(alter, Alter::Rename { .. } | Alter::Drop { .. } | Alter::Type { .. }) {
+                t.turned += 1;
                 for b in c.new.iter_mut().chain(c.old.iter_mut()).chain(c.loads.iter_mut()) {
                     *b = alter.reshaped(b, to.as_ref())?;
                 }
@@ -2419,6 +2421,7 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
         let keys: BTreeMap<String, Vec<String>> = key_columns_of(t).into_iter().chain(keys).collect(); // (the savepoint's, where both have one)
         t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
         (t.tables, t.reads, t.kept) = (tables, reads, kept);
+        t.turned += 1;
         t.marks.truncate(i + 1);
         t.failed = None;
         // (its settings where it SET any since: the savepoint's, or those before the transaction where no SET came before it)
@@ -2580,7 +2583,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let id = uuid::Uuid::new_v4().simple().to_string(); // (fresh each time: a leader refuses locks to an id that ended)
     let txn = Txn {
         id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: implicit.is_some(), leader: leader_of(app), protocol,
-        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
+        locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
         used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0,
     };
     book.txns.insert(s.to_string(), txn);
@@ -3782,6 +3785,8 @@ struct Unique {
     /// The batches `own` was made of (`Changes::new`, `Changes::old`): these columns of each, by which `follow` knows it again.
     new: Vec<RecordBatch>,
     old: Vec<RecordBatch>,
+    /// `Txn::turned` as they were read.
+    turned: u64,
     /// How many statements asked who holds their values in the table.
     asked: u64,
     /// The table's values by hash, once they were read (`held`), and the commit they are read up to. It may hold more than the table
@@ -3797,9 +3802,15 @@ const VALUES: u64 = 1_000_000;
 
 fn value_hash(text: impl AsRef<str>) -> u64 { std::hash::BuildHasher::hash_one(&datafusion::common::hash_utils::RandomState::with_seed(0), text.as_ref()) }
 
-/// `columns` of `b`.
+/// `columns` of `b`. One it hasn't, which the table got since its rows were kept, is NULL in each.
 fn picked(b: &RecordBatch, columns: &[String]) -> Result<RecordBatch> {
-    Ok(b.project(&columns.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)
+    use datafusion::arrow::datatypes::Field;
+    let of = |c: &String| match b.schema_ref().column_with_name(c) {
+        Some((i, f)) => (f.clone(), b.column(i).clone()),
+        None => (Field::new(c, DataType::Utf8, true), datafusion::arrow::array::new_null_array(&DataType::Utf8, b.num_rows())),
+    };
+    let (fields, values): (Vec<Field>, Vec<ArrayRef>) = columns.iter().map(of).unzip();
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), values)?)
 }
 
 /// The rows of `b` that are NULL in no column.
@@ -3815,11 +3826,17 @@ impl Unique {
     fn on(columns: &[String]) -> Unique { Unique { own: ByKey { key: columns.to_vec(), ..Default::default() }, ..Default::default() } }
 
     /// Makes `own` what `c` is now. A batch it was made of is known by its arrays and not read again: a statement adds one, a change of
-    /// the transaction's own rows puts a smaller one in a batch's place (`drop_rows`), and ROLLBACK TO puts back those there were.
-    fn follow(&mut self, c: &Changes) -> Result<()> {
+    /// the transaction's own rows puts a smaller one in a batch's place (`drop_rows`), and ROLLBACK TO puts back those there were. The
+    /// last two are counted (`turned`: `Txn::turned`): where neither came, only the batches after the last one known are looked at, so a
+    /// transaction of 100,000 INSERTs doesn't compare each statement's batch at each.
+    fn follow(&mut self, c: &Changes, turned: u64) -> Result<()> {
         let columns = self.own.key.clone();
         let same = |was: &RecordBatch, b: &RecordBatch| columns.iter().zip(was.columns()).all(|(k, w)| b.column_by_name(k).is_some_and(|now| Arc::ptr_eq(now, w)));
-        if self.old.len() > c.old.len() || !self.old.iter().zip(&c.old).all(|(was, b)| same(was, b)) {
+        // (the last one is compared all the same: a table dropped and made again under its name begins afresh)
+        let last = |was: &[RecordBatch], now: &[RecordBatch]| was.last().is_none_or(|w| now.get(was.len() - 1).is_some_and(|b| same(w, b)));
+        let grown = self.turned == turned && last(&self.old, &c.old) && last(&self.new, &c.new);
+        self.turned = turned;
+        if !grown && (self.old.len() > c.old.len() || !self.old.iter().zip(&c.old).all(|(was, b)| same(was, b))) {
             (self.old, self.own.gone) = (vec![], HashSet::new());
         }
         for b in &c.old[self.old.len()..] {
@@ -3827,7 +3844,7 @@ impl Unique {
             self.own.taken(&valued(&b)?)?;
             self.old.push(b);
         }
-        for i in 0..self.new.len().max(c.new.len()) {
+        for i in (if grown { self.new.len() } else { 0 })..self.new.len().max(c.new.len()) {
             let (was, now) = (self.new.get(i), c.new.get(i));
             if was.zip(now).is_some_and(|(was, now)| same(was, now)) {
                 continue;
@@ -3916,7 +3933,7 @@ async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: &Stmt,
         let place = (name.to_string(), c.name.clone());
         let known = with_txn(|t| {
             let (mut u, none) = (t.uniques.remove(&place).filter(|u| u.own.key == c.columns).unwrap_or_else(|| Unique::on(&c.columns)), Changes::default());
-            u.follow(t.tables.get(name).unwrap_or(&none)).map(|()| u)
+            u.follow(t.tables.get(name).unwrap_or(&none), t.turned).map(|()| u)
         });
         let Some(mut u) = known.transpose()? else { return Ok(()) };
         let kept: Vec<Option<bool>> = u.own.kept(&texts).into_iter().zip(&texts).map(|(k, t)| if freed.contains(t) { Some(false) } else { k }).collect();
@@ -4325,6 +4342,7 @@ fn keep(table: &str, stored: &TableMeta, old: Vec<RecordBatch>, new: Vec<RecordB
         c.old.push(taken);
     }
     if !mine.is_empty() {
+        t.turned += 1;
         drop_rows(&mut c.new, &mine, by.as_deref_mut())?;
     }
     for b in new {
@@ -6231,26 +6249,35 @@ mod tests {
     fn a_uniques_values_follow_the_rows_kept() -> Result<()> {
         let rows = |ids: &[i64], us: &[Option<i64>]| RecordBatch::try_from_iter([(crate::text::ROW_ID, Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef), ("u", Arc::new(Int64Array::from(us.to_vec())) as ArrayRef)]).expect("a batch");
         let mut u = Unique::on(&["u".to_string()]);
-        let mut known = |c: &Changes| -> Result<[String; 2]> {
-            u.follow(c)?;
+        let mut known = |c: &Changes, turned: u64| -> Result<[String; 2]> {
+            u.follow(c, turned)?;
             let mut said = [u.own.live.iter().map(|(k, n)| format!("{k}x{n}")).collect::<Vec<_>>(), u.own.gone.iter().cloned().collect()];
             said.iter_mut().for_each(|s| s.sort());
             Ok(said.map(|s| s.join(" ")))
         };
         let mut c = Changes { new: vec![rows(&[-1, -2], &[Some(1), None])], ..Default::default() };
-        assert_eq!(known(&c)?, ["1x1", ""]);
+        assert_eq!(known(&c, 0)?, ["1x1", ""]);
         let saved = c.clone();
         c.new.push(rows(&[-3], &[Some(3)]));
         c.old.push(rows(&[7, 8], &[Some(7), None]));
-        assert_eq!(known(&c)?, ["1x1 3x1", "7"]);
+        assert_eq!(known(&c, 0)?, ["1x1 3x1", "7"]);
         drop_rows(&mut c.new, &HashSet::from([-1]), None)?;
         c.new.push(rows(&[-1], &[Some(2)]));
-        assert_eq!(known(&c)?, ["2x1 3x1", "7"], "an UPDATE of its own row");
-        assert_eq!(known(&saved)?, ["1x1", ""], "ROLLBACK TO");
+        assert_eq!(known(&c, 1)?, ["2x1 3x1", "7"], "an UPDATE of its own row");
+        assert_eq!(known(&saved, 2)?, ["1x1", ""], "ROLLBACK TO");
         let mut again = saved.clone();
         again.new.push(rows(&[-4], &[Some(1)]));
-        assert_eq!(known(&again)?, ["1x2", ""]);
-        assert_eq!(known(&Changes::default())?, ["", ""]);
+        assert_eq!(known(&again, 2)?, ["1x2", ""]);
+        // (an INSERT more looks at its own batch alone, however many came before: one changed in its place is seen where that is counted)
+        again.new[0] = rows(&[-1], &[Some(5)]);
+        again.new.push(rows(&[-5], &[Some(4)]));
+        assert_eq!(known(&again, 2)?, ["1x2 4x1", ""]);
+        assert_eq!(known(&again, 3)?, ["1x1 4x1 5x1", ""]);
+        let made_again = Changes { new: vec![rows(&[-6], &[Some(6)]), rows(&[-7], &[Some(7)]), rows(&[-8], &[Some(8)])], ..Default::default() };
+        assert_eq!(known(&made_again, 3)?, ["6x1 7x1 8x1", ""], "a table dropped and made again");
+        let without = RecordBatch::try_from_iter([(crate::text::ROW_ID, Arc::new(Int64Array::from(vec![-9])) as ArrayRef)])?;
+        assert_eq!(known(&Changes { new: vec![without], ..Default::default() }, 3)?, ["", ""], "rows kept before the table had the column");
+        assert_eq!(known(&Changes::default(), 3)?, ["", ""]);
         Ok(())
     }
 
@@ -6377,7 +6404,7 @@ mod tests {
     fn open(at: &crate::temp::Sessions, id: &str) -> Txn {
         Txn {
             id: id.into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
-            protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), reads: BTreeMap::new(),
+            protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
             marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
         }
     }
@@ -6479,7 +6506,7 @@ mod tests {
         let a = std::sync::Arc::new(crate::temp::Sessions::default());
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
-            protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), reads: BTreeMap::new(),
+            protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
             marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
@@ -6557,7 +6584,7 @@ mod tests {
         let at = std::sync::Arc::new(crate::temp::Sessions::default());
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
-            protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), reads: BTreeMap::new(),
+            protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
             marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
