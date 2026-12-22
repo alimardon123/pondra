@@ -972,10 +972,11 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, mut o: Options, scope: &
         o.defined = Some(sql.to_string());
     }
     let sql = kept.as_deref().unwrap_or(sql);
-    let (written_in, from) = writing_in(lake, sql, scope).await?; // (its CTEs and the plain views it reads, as subqueries: a view follows a table)
+    // (planned in the node's time zone, as its rows are worked out: `derive_hook`)
+    let (written_in, from) = crate::set::in_zone(None, Box::pin(writing_in(lake, sql, scope))).await?; // (its CTEs and the plain views it reads, as subqueries: a view follows a table)
     o.from = from.clone(); // (made with what `as_written` sets after it, so the view is whole in its first commit)
     o.written = (written_in != sql).then(|| sql.to_string());
-    made(lake, name, &written_in, sql, o, scope).await?;
+    crate::set::in_zone(None, Box::pin(made(lake, name, &written_in, sql, o, scope))).await?;
     if written_in != sql {
         as_written(lake, name, sql, from).await?;
     }

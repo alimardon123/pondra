@@ -46,7 +46,8 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &s
     let offsets = crate::ddl::feed_offsets(lake, name).await?; // (left by another feed of this name: the new one starts over)
     // Its columns: the query planned over the topic's (no records needed).
     let schema = crate::answer::schema(&crate::kafka_client::columns())?;
-    let (ctx, plan) = over(lake, &feed, datafusion::arrow::record_batch::RecordBatch::new_empty(schema)).await?;
+    // (in the node's time zone, as its records are: its maker's isn't theirs)
+    let (ctx, plan) = crate::set::in_zone(None, Box::pin(over(lake, &feed, datafusion::arrow::record_batch::RecordBatch::new_empty(schema)))).await?;
     let columns: Vec<(String, String)> = crate::query::run_schema(&ctx, plan.logical_plan())?.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect(); // (the types as the query runs)
     let meta = { let mut entry = TableMeta::with_columns(columns); entry.publish = crate::store::default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (feed_key(name), json(&feed))], &offsets).await?;

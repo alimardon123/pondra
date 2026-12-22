@@ -1705,6 +1705,51 @@ mod tests {
         .await;
     }
 
+    /// What a lake keeps doesn't say what time zone its maker's session was in: a table's column types, a view's rows (worked
+    /// out in the node's zone, a rollup's of it among them), and the rows a grant's filter shows, whoever reads them. A query
+    /// in that session reads its own clock, so none is answered from a view of the node's (invariant 503).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_is_kept_is_in_the_nodes_time_zone_whoever_makes_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "SET TIME ZONE 'Asia/Karachi'",
+                "CREATE TABLE ev (id BIGINT PRIMARY KEY, tz TIMESTAMPTZ)",
+                "INSERT INTO ev VALUES (1, '2024-03-02 01:00'), (2, '2024-03-02 06:00')", // (20:00 on the first and 01:00 on the second, in UTC)
+                "CREATE TABLE there AS SELECT id, tz, TIMESTAMPTZ '2024-03-02 01:00' AS made FROM ev",
+                "CREATE MATERIALIZED VIEW days AS SELECT id, CAST(tz AS DATE) AS day FROM ev",
+                "CREATE MATERIALIZED VIEW by_day AS SELECT date_trunc('day', tz) AS day, count(*) AS n FROM ev GROUP BY 1",
+            ] {
+                in_session(&app, "in-karachi", sql).await.unwrap();
+            }
+            run_sql(&app, &node, "CREATE TABLE here AS SELECT id, tz, TIMESTAMPTZ '2024-03-01 20:00:00Z' AS made FROM ev").await.unwrap();
+            while crate::views::filling(&app.lake, "ev").await.unwrap().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let mut types = vec![];
+            for table in ["here", "there"] {
+                let m = app.lake.cat.meta(&crate::store::table_key(table)).await.unwrap().expect(table);
+                types.push(m.columns().map(|(c, t)| format!("{c} {t}")).collect::<Vec<_>>());
+            }
+            assert_eq!(types[0], types[1], "a table's types are the same, whoever makes it");
+            assert!(types[1][1].contains("+00:00"), "{:?}", types[1]);
+            assert_eq!(run_sql(&app, &node, "SELECT id, CAST(day AS VARCHAR) AS day FROM days ORDER BY id").await.unwrap(), "1 2024-03-01\n2 2024-03-02");
+            const BY_DAY: &str = "SELECT count(*) AS n FROM ev GROUP BY date_trunc('day', tz)";
+            assert_eq!(run_sql(&app, &node, BY_DAY).await.unwrap(), "1\n1", "two days of the node's");
+            assert_eq!(in_session_rows(&app, "in-karachi", BY_DAY).await.unwrap(), "2", "one of the session's: not the view's rows");
+            for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON ev TO ann WHERE CAST(tz AS DATE) = DATE '2024-03-01'"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            in_session_as(&app, "anns", &ann, "SET TIME ZONE 'Asia/Karachi'").await.unwrap();
+            let shown = crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("anns".into())), run_sql(&app, &ann, "SELECT id, CAST(CAST(tz AS DATE) AS VARCHAR) AS day FROM ev")).await.unwrap();
+            assert_eq!(shown, "1 2024-03-02", "the filter's day is the node's, the query's its session's");
+            marks.abort();
+        })
+        .await;
+    }
+
     /// An answer whose plan calls a function that moves (`engine::moves`) is never remembered, however its text spells it:
     /// `statement_timestamp()` and `transaction_timestamp()` (planned as `now()`), `pg_sleep` (it waits each time), `random()`;
     /// one whose plan calls only immutable functions is (12-20 audit M2).
