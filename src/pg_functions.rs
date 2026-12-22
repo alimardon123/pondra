@@ -17,7 +17,7 @@ use datafusion::common::{exec_err, Result, ScalarValue, UnnestOptions};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::{MemTable, ViewTable};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;

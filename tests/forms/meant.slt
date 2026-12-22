@@ -547,3 +547,26 @@ DROP TABLE rv
 
 statement ok
 DROP TABLE ru
+
+# A text's length says nothing in a function's types, as in Postgres: it cuts neither an argument nor an answer
+statement ok
+CREATE FUNCTION as_given(s VARCHAR(4)) RETURNS VARCHAR(3) LANGUAGE sql AS $$ SELECT s $$
+
+statement ok
+CREATE FUNCTION rows_given(s CHAR(2)) RETURNS TABLE (a VARCHAR(3), b TEXT) LANGUAGE sql AS $$ SELECT s, s $$
+
+query TTT
+SELECT as_given('abcdef'), as_given('abcdef'::varchar(5)), as_given('ab')
+----
+abcdef abcde ab
+
+query TT
+SELECT * FROM rows_given('abcdef')
+----
+abcdef abcdef
+
+statement ok
+DROP FUNCTION as_given
+
+statement ok
+DROP FUNCTION rows_given

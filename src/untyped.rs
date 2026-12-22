@@ -24,7 +24,6 @@ use datafusion::execution::SessionState;
 use datafusion::logical_expr::expr::{Case, Cast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
-use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, Union, Values};
 use datafusion::optimizer::analyzer::{Analyzer, AnalyzerRule};
 use datafusion::sql::parser::Statement;
@@ -62,7 +61,7 @@ pub(crate) fn peers_type(peers: impl IntoIterator<Item = DataType>) -> Option<Da
     }
     match &types[..] {
         [one] => Some(one.clone()),
-        several => type_union_resolution(several).map(|t| crate::united::floated(&t, &several.iter().collect::<Vec<_>>())),
+        several => crate::united::united(several),
     }
 }
 
