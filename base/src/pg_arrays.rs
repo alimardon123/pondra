@@ -1,19 +1,19 @@
-//! Postgres's array functions that answered wrongly or were missing: `array_remove`, `array_replace`, `array_append`,
-//! `array_prepend`, `array_length`, `array_ndims`, `array_dims`, `trim_array` and `pondra_array_fill` (the engine's `array_fill`).
-//! Each argument is coerced first, as Postgres coerces it: a list's items and the scalar meet at the one type that holds
-//! both (`type_union_resolution`), and a NULL array is a list of that type. A body works on whole columns: one comparison
-//! (`make_comparator`) over every item, a `take` to expand the scalar to the items, then one `zip` or `filter` and new
-//! offsets. Floats and intervals are compared as normalised copies (-0.0 is 0.0, every NaN is one NaN, an interval is its
+//! Postgres's array functions that answered wrongly or were missing: `array_position`, `array_positions`, `array_remove`,
+//! `array_replace`, `array_append`, `array_prepend`, `array_length`, `array_ndims`, `array_dims`, `trim_array` and
+//! `pondra_array_fill` (the engine's `array_fill`). Each argument is coerced first, as Postgres coerces it: a list's items and
+//! the scalar meet at the one type that holds both (`meet`), and a NULL array is a list of that type. A body works on whole
+//! columns: one comparison (`same`) over every item, then one `zip` or `filter` and new offsets. Floats and intervals are compared as normalised copies (-0.0 is 0.0, every NaN is one NaN, an interval is its
 //! total time with 30 days a month), so the items come out as they went in. A sliced list is compacted first (its values
 //! cut at its first offset, its offsets shifted), and a NULL row hides its values, which no function gives out.
 
 use crate::codes::{coded, for_datafusion};
 use crate::columnar;
 use datafusion::arrow::array::{
-    make_comparator, Array, ArrayRef, AsArray, BooleanArray, Int32Array, Int64Array, ListArray, StringBuilder, UInt32Array,
+    make_comparator, Array, ArrayRef, AsArray, BooleanArray, FixedSizeListArray, Int32Array, Int32Builder, Int64Array, ListArray, Scalar, StringBuilder, StructArray, UInt32Array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{filter, is_null, take};
+use datafusion::arrow::compute::kernels::cmp::not_distinct;
+use datafusion::arrow::compute::{filter, take};
 use datafusion::arrow::compute::kernels::zip::zip;
 use datafusion::arrow::datatypes::{
     DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit,
@@ -82,6 +82,8 @@ fn udf(
 /// The functions of this module, for the engine to register.
 pub fn functions() -> Vec<ScalarUDF> {
     vec![
+        udf("array_position", coerce_position, |_| DataType::Int32, |a, _| body_position(a)),
+        udf("array_positions", coerce_positions, |_| DataType::new_list(DataType::Int32, true), |a, _| body_positions(a)),
         udf("array_remove", coerce_remove, first_type, |a, _| body_remove(a)),
         udf("array_replace", coerce_replace, first_type, |a, _| body_replace(a)),
         udf("array_append", coerce_append, first_type, |a, n| body_push(a, n, false)),
@@ -146,6 +148,15 @@ fn union(ts: &[DataType]) -> anyhow::Result<DataType> {
     })
 }
 
+/// The one type an array's items, of type `e`, and what is looked for or put among them meet at. A text beside items of
+/// another type is one of them written out (`array_append(dates, '2024-02-29')`): Postgres gives an untyped text their type.
+fn meet(e: &DataType, xs: &[DataType]) -> anyhow::Result<DataType> {
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let own = !text(e) && !e.is_null() && !is_list(e);
+    let ts: Vec<DataType> = std::iter::once(e).chain(xs.iter().filter(|x| !(own && text(x)))).cloned().collect();
+    union(&ts)
+}
+
 fn arity<const N: usize>(t: &[DataType], name: &str) -> anyhow::Result<[DataType; N]> {
     <[DataType; N]>::try_from(t.to_vec()).map_err(|_| coded("42883", format!("function {name} takes {N} arguments here, not {}", t.len())))
 }
@@ -158,22 +169,46 @@ fn list_type(t: &DataType, name: &str, all: &[DataType]) -> anyhow::Result<DataT
     })
 }
 
+/// The types of an array and the item searched for in it. An array of arrays is searched for an array, as DuckDB's is, and for
+/// nothing else, in Postgres's words (it refuses every array of arrays).
+fn searched(a: &DataType, x: &DataType, name: &str, doing: &str, all: &[DataType]) -> anyhow::Result<Vec<DataType>> {
+    let e = item_of(&list_type(a, name, all)?);
+    if is_list(&e) && !is_list(x) && !x.is_null() {
+        return Err(coded("0A000", format!("{doing} multidimensional arrays is not supported")));
+    }
+    let u = meet(&e, std::slice::from_ref(x))?;
+    Ok(vec![DataType::new_list(u.clone(), true), u])
+}
+
 fn coerce_remove(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     let [a, x] = arity::<2>(t, "array_remove")?;
-    let a = list_type(&a, "array_remove", t)?;
-    let e = item_of(&a);
-    // (Postgres refuses every array of arrays; an inner array is removed whole here)
-    if is_list(&e) && !is_list(&x) && !x.is_null() {
-        return Err(coded("0A000", "removing elements from multidimensional arrays is not supported"));
+    searched(&a, &x, "array_remove", "removing elements from", t)
+}
+
+/// `array_position(a, x[, start])`.
+fn coerce_position(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
+    let (a, x, start) = match t {
+        [a, x] => (a, x, None),
+        [a, x, start] => (a, x, Some(start)),
+        _ => return Err(coded("42883", format!("function array_position takes 2 or 3 arguments, not {}", t.len()))),
+    };
+    let mut out = searched(a, x, "array_position", "searching for elements in", t)?;
+    if let Some(start) = start {
+        whole(start, "array_position", t)?;
+        out.push(DataType::Int64);
     }
-    let u = union(&[e, x])?;
-    Ok(vec![DataType::new_list(u.clone(), true), u])
+    Ok(out)
+}
+
+fn coerce_positions(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
+    let [a, x] = arity::<2>(t, "array_positions")?;
+    searched(&a, &x, "array_positions", "searching for elements in", t)
 }
 
 /// A count or a bound must be a whole number: an integer, or an untyped NULL or text (which reads as one). Anything else
 /// is refused as Postgres refuses a call with no such function (42883), so `1.5` is not rounded to 2.
 fn whole(t: &DataType, name: &str, all: &[DataType]) -> anyhow::Result<()> {
-    if t.is_null() || t == &DataType::Utf8 || t.is_integer() {
+    if t.is_null() || t.is_integer() || matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
         return Ok(());
     }
     let names: Vec<String> = all.iter().map(|t| t.to_string()).collect();
@@ -189,7 +224,7 @@ fn coerce_trim(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
 fn coerce_replace(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     let [a, x, y] = arity::<3>(t, "array_replace")?;
     let a = list_type(&a, "array_replace", t)?;
-    let u = union(&[leaf_of(&a), x, y])?;
+    let u = meet(&leaf_of(&a), &[x, y])?;
     Ok(vec![with_leaf(&a, &u), u.clone(), u])
 }
 
@@ -199,7 +234,7 @@ fn pushed(e: DataType, x: DataType) -> anyhow::Result<DataType> {
     if is_list(&e) && !is_list(&x) && !x.is_null() {
         return Err(coded("22000", "argument must be empty or one-dimensional array"));
     }
-    union(&[e, x])
+    meet(&e, &[x])
 }
 
 fn coerce_append(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
@@ -310,9 +345,13 @@ fn kept_offsets(offsets: &[i32], keep: &BooleanArray) -> Vec<i32> {
 /// `a` with `rows` expanded: the value of each row, once per item of that row.
 fn pick(a: &ArrayRef, rows: &[u32]) -> anyhow::Result<ArrayRef> { Ok(take(a.as_ref(), &UInt32Array::from(rows.to_vec()), None)?) }
 
+/// `f` with `values`' type.
+fn of_type(f: &FieldRef, values: &ArrayRef) -> FieldRef { Arc::new(f.as_ref().clone().with_data_type(values.data_type().clone())) }
+
 /// `a` read as the comparison wants it: a float's -0.0 is 0.0 and every NaN is one NaN; an interval is one number, its
-/// total time in nanoseconds with 30 days a month and 24 hours a day (Postgres's own rule), a Decimal128.
-fn normal(a: &ArrayRef) -> ArrayRef {
+/// total time in nanoseconds with 30 days a month and 24 hours a day (Postgres's own rule), a Decimal128. A list's items and
+/// a struct's fields are read so too. A type with none of these is `a` itself.
+pub fn normal(a: &ArrayRef) -> ArrayRef {
     match a.data_type() {
         DataType::Float64 => Arc::new(a.as_primitive::<Float64Type>().unary::<_, Float64Type>(|x| if x.is_nan() { f64::NAN } else { x + 0.0 })),
         DataType::Float32 => Arc::new(a.as_primitive::<Float32Type>().unary::<_, Float32Type>(|x| if x.is_nan() { f32::NAN } else { x + 0.0 })),
@@ -320,17 +359,97 @@ fn normal(a: &ArrayRef) -> ArrayRef {
             let total = |v: IntervalMonthDayNano| (v.months as i128 * 30 + v.days as i128) * 86_400_000_000_000 + v.nanoseconds as i128;
             Arc::new(a.as_primitive::<IntervalMonthDayNanoType>().unary::<_, Decimal128Type>(total).with_data_type(DataType::Decimal128(38, 0)))
         }
+        DataType::List(f) => {
+            let l = a.as_list::<i32>();
+            let values = normal(l.values());
+            if Arc::ptr_eq(&values, l.values()) {
+                return a.clone();
+            }
+            Arc::new(ListArray::new(of_type(f, &values), l.offsets().clone(), values, l.nulls().cloned()))
+        }
+        DataType::FixedSizeList(f, size) => {
+            let l = a.as_fixed_size_list();
+            let values = normal(l.values());
+            if Arc::ptr_eq(&values, l.values()) {
+                return a.clone();
+            }
+            Arc::new(FixedSizeListArray::new(of_type(f, &values), *size, values, l.nulls().cloned()))
+        }
+        DataType::Struct(fields) => {
+            let s = a.as_struct();
+            let columns: Vec<ArrayRef> = s.columns().iter().map(normal).collect();
+            if columns.iter().zip(s.columns()).all(|(new, old)| Arc::ptr_eq(new, old)) {
+                return a.clone();
+            }
+            let fields: Vec<FieldRef> = fields.iter().zip(&columns).map(|(f, c)| of_type(f, c)).collect();
+            Arc::new(StructArray::new(fields.into(), columns, s.nulls().cloned()))
+        }
         _ => a.clone(),
     }
 }
 
-/// Each item of `vals` equal to its row of `x` (both NULL is equal: IS NOT DISTINCT FROM). Both are the same length.
-fn same(vals: &dyn Array, x: &dyn Array) -> anyhow::Result<BooleanArray> {
-    if vals.data_type() == &DataType::Null {
-        return Ok(is_null(x)?);
+/// Whether each item of `vals` is the value of its row of `x`, `rows[i]` (two NULLs are: IS NOT DISTINCT FROM).
+pub fn same(vals: &ArrayRef, x: &ArrayRef, rows: &[u32]) -> anyhow::Result<BooleanArray> {
+    if vals.is_empty() {
+        return Ok(BooleanArray::from(Vec::<bool>::new()));
     }
-    let cmp = make_comparator(vals, x, SortOptions::default())?;
-    Ok((0..vals.len()).map(|i| Some(cmp(i, i).is_eq())).collect())
+    if vals.data_type().is_null() {
+        let null = x.logical_nulls();
+        return Ok(rows.iter().map(|&r| Some(null.as_ref().is_some_and(|n| n.is_null(r as usize)))).collect());
+    }
+    let (vals, x) = (normal(vals), normal(x));
+    if !vals.data_type().is_nested() {
+        // (one value for every row, as a constant is, is compared as one)
+        let each = make_comparator(&x, &x, SortOptions::default())?;
+        if (1..x.len()).all(|i| each(0, i).is_eq()) {
+            return Ok(not_distinct(&vals, &Scalar::new(x.slice(0, 1)))?);
+        }
+        if x.data_type().is_primitive() {
+            return Ok(not_distinct(&vals, &pick(&x, rows)?)?);
+        }
+    }
+    let cmp = make_comparator(&vals, &x, SortOptions::default())?;
+    Ok(rows.iter().enumerate().map(|(i, &r)| Some(cmp(i, r as usize).is_eq())).collect())
+}
+
+// --- array_position, array_positions -----------------------------------------------------------------------------------
+
+/// Where the item is first, from 1, at `start` or after it (below 1 is 1, and none is past the end); NULL where it isn't.
+fn body_position(args: &[ArrayRef]) -> anyhow::Result<ArrayRef> {
+    let top = compact(list_arg(&args[0])?)?;
+    let found = same(top.values(), &args[1], &rows_of(top.value_offsets()))?;
+    let start = args.get(2).map(|s| s.as_primitive::<Int64Type>());
+    let mut out = Int32Builder::with_capacity(top.len());
+    for (i, w) in top.value_offsets().windows(2).enumerate() {
+        if top.is_null(i) {
+            out.append_null();
+            continue;
+        }
+        let len = i64::from(w[1] - w[0]);
+        let from = match start {
+            Some(s) if s.is_null(i) => return Err(coded("22004", "initial position must not be null")),
+            Some(s) => s.value(i).clamp(1, len + 1) - 1,
+            None => 0,
+        };
+        let rest = found.values().slice(w[0] as usize + from as usize, (len - from) as usize);
+        out.append_option(rest.set_indices().next().map(|k| (from as usize + k + 1) as i32));
+    }
+    Ok(Arc::new(out.finish()))
+}
+
+/// Every place the item is at, from 1.
+fn body_positions(args: &[ArrayRef]) -> anyhow::Result<ArrayRef> {
+    let top = compact(list_arg(&args[0])?)?;
+    let found = same(top.values(), &args[1], &rows_of(top.value_offsets()))?;
+    let mut places = Vec::new();
+    let mut offsets = vec![0i32];
+    for (i, w) in top.value_offsets().windows(2).enumerate() {
+        if top.is_valid(i) {
+            places.extend(found.values().slice(w[0] as usize, (w[1] - w[0]) as usize).set_indices().map(|k| k as i32 + 1));
+        }
+        offsets.push(places.len() as i32);
+    }
+    list_from(offsets, Arc::new(Int32Array::from(places)), top.nulls().cloned())
 }
 
 // --- array_remove, array_replace ---------------------------------------------------------------------------------------
@@ -338,7 +457,7 @@ fn same(vals: &dyn Array, x: &dyn Array) -> anyhow::Result<BooleanArray> {
 fn body_remove(args: &[ArrayRef]) -> anyhow::Result<ArrayRef> {
     let top = compact(list_arg(&args[0])?)?;
     let rows = rows_of(top.value_offsets());
-    let eq = same(normal(top.values()).as_ref(), normal(&pick(&args[1], &rows)?).as_ref())?;
+    let eq = same(top.values(), &args[1], &rows)?;
     // (a NULL row's items go: they are not the row's)
     let keep: BooleanArray = rows.iter().enumerate().map(|(k, &r)| Some(!eq.value(k) && top.is_valid(r as usize))).collect();
     let values = filter(top.values().as_ref(), &keep)?;
@@ -355,8 +474,7 @@ fn replace_values(vals: &ArrayRef, rows: &[u32], x: &ArrayRef, y: &ArrayRef) -> 
         let leaves = replace_values(inner.values(), &leaf_rows, x, y)?;
         return list_from(inner.value_offsets().to_vec(), leaves, inner.nulls().cloned());
     }
-    let xe = pick(&normal(x), rows)?;
-    let eq = same(normal(vals).as_ref(), xe.as_ref())?;
+    let eq = same(vals, x, rows)?;
     let ye = pick(y, rows)?;
     Ok(zip(&eq, &ye, vals)?)
 }
@@ -672,6 +790,30 @@ mod tests {
             _ => None,
         };
         assert!(coded.is_none() || coded == Some(code), "{name}: {code} expected, got {coded:?}");
+    }
+
+    #[test]
+    fn a_search_finds_its_places() {
+        let rows = ints(&[Some(&[Some(9)]), Some(&[Some(1), Some(2), Some(1), None]), None, Some(&[]), Some(&[Some(2), Some(1)])]).slice(1, 4);
+        let null = || Arc::new(Int32Array::from(vec![None::<i32>])) as ArrayRef;
+        check("array_position", vec![rows.clone(), int(1)], &[Some("1"), None, None, Some("2")]);
+        check("array_position", vec![rows.clone(), null()], &[Some("4"), None, None, None]);
+        check("array_positions", vec![rows.clone(), int(1)], &[Some("{1,3}"), None, Some("{}"), Some("{2}")]);
+        // (an item of its own for each row, and a start: below 1 is 1, and past the end finds nothing)
+        let each = Arc::new(Int32Array::from(vec![2, 1, 1, 2])) as ArrayRef;
+        check("array_position", vec![rows.clone(), each.clone()], &[Some("2"), None, None, Some("1")]);
+        check("array_position", vec![rows.clone(), int(1), Arc::new(Int32Array::from(vec![2, 9, 9, -3]))], &[Some("3"), None, None, Some("2")]);
+        refused("array_position", vec![rows.clone(), int(1), null()], "22004", "initial position must not be null");
+        refused("array_position", vec![rows, int(1), Arc::new(Float64Array::from(vec![1.5]))], "42883", "does not exist");
+        // (-0.0 is 0, and one NaN is another; a text is one of the array's numbers written out)
+        let floats = || Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(vec![Some(1.5), Some(-f64::NAN), Some(-0.0)])])) as ArrayRef;
+        check("array_position", vec![floats(), Arc::new(Float64Array::from(vec![0.0]))], &[Some("3")]);
+        check("array_position", vec![floats(), Arc::new(Float64Array::from(vec![f64::NAN]))], &[Some("2")]);
+        check("array_position", vec![floats(), Arc::new(StringArray::from(vec!["1.5"]))], &[Some("1")]);
+        // (an array of arrays is searched for an array only)
+        let deep = || Arc::new(ListArray::new(item_field(&ints(&[Some(&[])])), OffsetBuffer::new(vec![0, 2].into()), ints(&[Some(&[Some(1)]), Some(&[Some(2)])]), None)) as ArrayRef;
+        check("array_position", vec![deep(), ints(&[Some(&[Some(2)])])], &[Some("2")]);
+        refused("array_position", vec![deep(), int(2)], "0A000", "searching for elements in multidimensional arrays is not supported");
     }
 
     #[test]

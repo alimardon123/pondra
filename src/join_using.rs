@@ -16,7 +16,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "join_using.forms", order: 33, words: vec!["using", "natural"], marks: vec![], literals: false, run: crate::passes::Run::Wants(|sql| [["using", "natural"], ["right", "full"]].iter().all(|of| crate::text::has_word_ci(sql, of))) }
 }
 
-pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "join_using.rewrite", order: 57, looks: &["join_using.forms"], run: tree } }
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "join_using.rewrite", order: 54, looks: &["join_using.forms"], run: tree } }
 
 fn tree<'a>(host: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
     Box::pin(async move {

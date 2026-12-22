@@ -22,11 +22,13 @@ use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::logical_expr::planner::{PlannerResult, RawFieldAccessExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Documentation, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
+    lit, ColumnarValue, Documentation, Expr, GetFieldAccess, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
     ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, ValueOrLambda,
 };
 use pondra_base::columnar;
+use pondra_base::pg_arrays::normal;
 use std::sync::Arc;
 
 /// The functions of this module, in a session. `pg_bytea` makes `length` again (Postgres's, over bytea too) after this
@@ -49,9 +51,10 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(named(intersect.clone(), Kind::Shared, "list_intersect", vec![]));
     ctx.register_udf(alone(intersect, "array_intersect"));
     ctx.register_udf(named(datafusion::functions_nested::resize::array_resize_udf(), Kind::Resized, "array_resize", vec!["list_resize".into()]));
-    ctx.register_udf(wrapped(datafusion::functions_nested::position::array_position_udf().as_ref().clone(), Kind::Int));
     ctx.register_udf(wrapped(datafusion::functions_nested::length::array_length_udf().as_ref().clone(), Kind::Big));
-    ctx.register_udf(wrapped(datafusion::functions_nested::extract::array_element_udf().as_ref().clone(), Kind::Element));
+    ctx.register_udf(element());
+    ctx.register_udf(slice());
+    ctx.register_udf(wrapped(datafusion::functions_nested::concat::array_concat_udf().as_ref().clone(), Kind::Cat));
     ctx.register_udf(named(datafusion::functions::string::contains(), Kind::Contains, "contains", vec![]));
     ctx.register_udf(wrapped(datafusion::functions::string::repeat().as_ref().clone(), Kind::Repeated));
     ctx.register_udf(wrapped(datafusion::functions::string::to_hex().as_ref().clone(), Kind::Hex));
@@ -82,6 +85,33 @@ impl HigherOrderUDFImpl for Transformed {
             t => item(t).map_or_else(|| t.clone(), DataType::List),
         };
         Ok(Arc::new(field.as_ref().clone().with_data_type(list)))
+    }
+}
+
+fn element() -> ScalarUDF { wrapped(datafusion::functions_nested::extract::array_element_udf().as_ref().clone(), Kind::Element) }
+
+fn slice() -> ScalarUDF { wrapped(datafusion::functions_nested::extract::array_slice_udf().as_ref().clone(), Kind::Slice) }
+
+/// A list's subscripts where DataFusion's planner, which calls its own functions, would refuse them: a text is the number it
+/// spells, as Postgres reads an untyped one (`a['2']`), and a place that isn't a literal of 4 bytes goes through `element` and
+/// `slice` here (`near`).
+pub fn subscript(e: RawFieldAccessExpr) -> PlannerResult<RawFieldAccessExpr> {
+    let RawFieldAccessExpr { expr, field_access } = e;
+    let number = |k: Expr| crate::pg_regex::text_of(&k).and_then(|t| t.trim().parse::<i64>().ok()).map_or(k, lit);
+    let is_near = |k: &Expr| matches!(k, Expr::Literal(v, _) if v.is_null() || matches!(v.cast_to(&DataType::Int64), Ok(ScalarValue::Int64(Some(n))) if i32::try_from(n).is_ok()));
+    let field_access = match field_access {
+        GetFieldAccess::NamedStructField { name } => match number(Expr::Literal(name.clone(), None)) {
+            k @ Expr::Literal(ScalarValue::Int64(_), _) => GetFieldAccess::ListIndex { key: Box::new(k) },
+            _ => GetFieldAccess::NamedStructField { name },
+        },
+        GetFieldAccess::ListIndex { key } => GetFieldAccess::ListIndex { key: Box::new(number(*key)) },
+        GetFieldAccess::ListRange { start, stop, stride } => GetFieldAccess::ListRange { start: Box::new(number(*start)), stop: Box::new(number(*stop)), stride },
+    };
+    match field_access {
+        // (`array_agg(x)[n]` is DataFusion's nth_value)
+        GetFieldAccess::ListIndex { key } if !is_near(&key) && !matches!(expr, Expr::AggregateFunction(_)) => PlannerResult::Planned(element().call(vec![expr, *key])),
+        GetFieldAccess::ListRange { start, stop, stride } if !(is_near(&start) && is_near(&stop)) => PlannerResult::Planned(slice().call(vec![expr, *start, *stop, *stride])),
+        field_access => PlannerResult::Original(RawFieldAccessExpr { expr, field_access }),
     }
 }
 
@@ -132,12 +162,14 @@ enum Kind {
     Shared,
     /// The first list resized to the size given, a NULL size as 0.
     Resized,
-    /// `inner`'s answer as an INTEGER (a list's item's position, from 1).
-    Int,
     /// `inner`'s answer as a BIGINT (a list's length).
     Big,
-    /// A text's n-th character, from 1 (-1 the last), '' at 0 or past its end; a list's item otherwise.
+    /// A text's n-th character, from 1 (-1 the last), '' at 0 or past its end; a list's item otherwise (`near`).
     Element,
+    /// `inner`'s answer, for bounds of any size (`near`).
+    Slice,
+    /// `inner`'s answer, an untyped NULL being a NULL list of the others' type.
+    Cat,
     /// Whether the first list holds the item, NULL where the list or the item is NULL; a text's `inner`.
     Contains,
     /// The list (or the bytes) given n times, empty for n of 0 or less, NULL where either is NULL; a text's `inner`.
@@ -184,12 +216,13 @@ impl Lists {
     fn ours(&self, types: &[DataType]) -> bool {
         match self.kind {
             Kind::Items | Kind::Joined => types.iter().any(listed),
-            Kind::HasAll | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Int | Kind::Big => true,
+            Kind::HasAll | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Big => true,
             Kind::Element => types.first().is_some_and(texted),
             Kind::Contains => types.first().is_some_and(listed),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
             Kind::Hex => types.first().is_some_and(|t| texted(t) || t.is_integer() || matches!(t, DataType::Binary)),
-            Kind::NoNulls | Kind::Same | Kind::Sized | Kind::Has => false,
+            Kind::Cat => types.iter().any(|t| t.is_null()) && types.iter().any(listed),
+            Kind::NoNulls | Kind::Same | Kind::Sized | Kind::Has | Kind::Slice => false,
         }
     }
     /// `inner`'s argument types for these types.
@@ -260,7 +293,7 @@ impl Lists {
         fits(&self.name, &args.args, n)?;
         self.inner.invoke_with_args(args)?.into_array(n)
     }
-    /// `inner`'s answer as the type given (a position or a length, as DuckDB's INTEGER or BIGINT). `inner` is asked for its
+    /// `inner`'s answer as the type given (a length, as DuckDB's BIGINT). `inner` is asked for its
     /// own type (its UInt64), not this one's: a debug build checks that an answer is of the type its call was told.
     fn narrowed(&self, mut args: ScalarFunctionArgs, to: DataType) -> Result<ArrayRef> {
         let n = args.number_rows;
@@ -468,13 +501,24 @@ impl ScalarUDFImpl for Lists {
     fn aliases(&self) -> &[String] { &self.aliases }
     fn signature(&self) -> &Signature { &self.signature }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
+    // (an item goes by its subscript, `a[1]`, whichever way it was written: DataFusion's array_element does)
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        match self.kind {
+            Kind::Element => self.inner.schema_name(args),
+            _ => Ok(format!("{}({})", self.name, args.iter().map(|a| a.schema_name().to_string()).collect::<Vec<_>>().join(","))),
+        }
+    }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         if !self.ours(types) {
             return self.inner_types(types);
         }
         match self.kind {
             Kind::Items | Kind::Joined => Ok(types.to_vec()),
-            Kind::Int | Kind::Big => self.inner_types(types),
+            Kind::Big => self.inner_types(types),
+            Kind::Cat => {
+                let list = types.iter().find(|t| listed(t)).expect("a list, by `ours`");
+                self.inner_types(&types.iter().map(|t| if t.is_null() { list.clone() } else { t.clone() }).collect::<Vec<_>>())
+            }
             Kind::Element => Ok(vec![DataType::Utf8, DataType::Int64]),
             Kind::Hex => Ok(vec![match &types[0] {
                 t @ (DataType::Int64 | DataType::UInt64) => t.clone(),
@@ -521,7 +565,6 @@ impl ScalarUDFImpl for Lists {
         match self.kind {
             Kind::Items if self.ours(types) => Ok(DataType::Int64),
             Kind::Joined if self.ours(types) => Ok(DataType::Utf8),
-            Kind::Int => Ok(DataType::Int32),
             Kind::Big => Ok(DataType::Int64),
             Kind::Element if self.ours(types) => Ok(DataType::Utf8),
             Kind::Hex if self.ours(types) => Ok(DataType::Utf8),
@@ -561,17 +604,17 @@ impl ScalarUDFImpl for Lists {
             let types: Vec<DataType> = args.args.iter().map(|a| a.data_type()).collect();
             let out: ArrayRef = match self.kind {
                 Kind::NoNulls => {
+                    let args = alike(args, true)?;
                     // (its items' field as the argument's, which `return_type` promised: a DuckDB file calls it `element`)
                     let (n, field) = (args.number_rows, match args.return_field.data_type() { DataType::List(f) => Some(f.clone()), _ => None });
                     without_nulls(&self.inner.invoke_with_args(args)?.into_array(n)?, field)?
                 }
-                Kind::HasAll | Kind::HasAny => self.has(args)?,
-                Kind::Shared => self.shared(args)?,
+                Kind::HasAll | Kind::HasAny => self.has(alike(args, false)?)?,
+                Kind::Shared => self.shared(alike(args, true)?)?,
                 Kind::Resized => self.resized(args)?,
-                Kind::Int => self.narrowed(args, DataType::Int32)?,
                 Kind::Big => self.narrowed(args, DataType::Int64)?,
                 Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
-                Kind::Contains if self.ours(&types) => self.contains(args)?,
+                Kind::Contains if self.ours(&types) => self.contains(alike(args, false)?)?,
                 Kind::Repeated if self.ours(&types) => self.repeated(&args.args, args.number_rows, &types[0])?,
                 Kind::Hex if types[0].is_signed_integer() => pondra_base::pg_numbers::hex(&args.args[0].to_array(args.number_rows)?)?,
                 Kind::Hex if texted(&types[0]) || types[0] == DataType::Binary => hex(&args.args[0].to_array(args.number_rows)?)?,
@@ -588,7 +631,8 @@ impl ScalarUDFImpl for Lists {
                     let n = args.number_rows;
                     self.inner.invoke_with_args(args)?.into_array(n)?
                 }
-                _ => {
+                kind => {
+                    let args = match kind { Kind::Has => alike(args, false)?, Kind::Element | Kind::Slice => near(args), _ => args };
                     let n = args.number_rows;
                     self.inner.invoke_with_args(args)?.into_array(n)?
                 }
@@ -596,6 +640,39 @@ impl ScalarUDFImpl for Lists {
             Ok(out)
         })
     }
+}
+
+/// The arguments as a search compares them (`pg_arrays::normal`: -0.0 is 0, and 24 hours are a day). Where the answer shows
+/// their items (`shown`), items the comparison would give another type, intervals, stay as they are.
+fn alike(mut args: ScalarFunctionArgs, shown: bool) -> Result<ScalarFunctionArgs> {
+    for (arg, field) in args.args.iter_mut().zip(args.arg_fields.iter_mut()) {
+        let made = match &*arg {
+            ColumnarValue::Array(a) => ColumnarValue::Array(normal(a)),
+            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(ScalarValue::try_from_array(&normal(&s.to_array()?), 0)?),
+        };
+        if made.data_type() != arg.data_type() {
+            if shown {
+                continue;
+            }
+            *field = Arc::new(field.as_ref().clone().with_data_type(made.data_type()));
+        }
+        *arg = made;
+    }
+    Ok(args)
+}
+
+/// A place in a list (or a slice's two bounds) cut to what 4 bytes hold, which is past every list's end: DataFusion refuses one
+/// past it, where DuckDB answers as for any other place outside the list.
+fn near(mut args: ScalarFunctionArgs) -> ScalarFunctionArgs {
+    let cut = |k: i64| k.clamp(-i64::from(i32::MAX), i64::from(i32::MAX));
+    for arg in args.args.iter_mut().skip(1).take(2) {
+        match arg {
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(k))) => *k = cut(*k),
+            ColumnarValue::Array(a) if a.data_type() == &DataType::Int64 => *a = Arc::new(a.as_primitive::<Int64Type>().unary::<_, Int64Type>(cut)),
+            _ => {}
+        }
+    }
+    args
 }
 
 /// Postgres's concat over a row's arguments, as text and joined in order, a NULL one left out. A list is its array text

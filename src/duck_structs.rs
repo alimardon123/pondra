@@ -7,9 +7,10 @@ use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsAr
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type};
-use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
+use datafusion::common::{exec_err, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::planner::{PlannerResult, RawFieldAccessExpr};
+use datafusion::logical_expr::{ColumnarValue, ExprSchemable, GetFieldAccess, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
 use std::sync::Arc;
@@ -50,12 +51,30 @@ fn named(fields: &[FieldRef], name: &str) -> Option<usize> {
 }
 
 /// `v` cast to `to`, with each value that the cast changes (2.5 to an integer is 2) NULL: no value of `to` is what it was, so it
-/// matches nothing.
+/// matches nothing. None where the types don't cast.
 fn exact(v: &ArrayRef, to: &DataType) -> Option<ArrayRef> {
+    if v.data_type() == to {
+        return Some(v.clone());
+    }
     let there = cast(v, to).ok()?;
     let back = cast(&there, v.data_type()).ok()?;
-    let same: BooleanArray = (0..v.len()).map(|row| Some(ScalarValue::try_from_array(v, row).ok() == ScalarValue::try_from_array(&back, row).ok())).collect();
-    masked(&there, Some(&NullBuffer::new(same.values().clone()))).ok()
+    let rows: Vec<u32> = (0..v.len() as u32).collect();
+    let kept = pondra_base::pg_arrays::same(v, &back, &rows).ok()?;
+    masked(&there, Some(&NullBuffer::new(kept.values().clone()))).ok()
+}
+
+/// A map's `m[k]` for a number that isn't of the keys' type: `map_extract_value`, as DataFusion's reads the 2 of a 2.5.
+pub fn subscript(e: RawFieldAccessExpr, entries: &FieldRef, schema: &DFSchema) -> PlannerResult<RawFieldAccessExpr> {
+    let keys = match entries.data_type() {
+        DataType::Struct(kv) => kv[0].data_type().clone(),
+        _ => DataType::Null,
+    };
+    match e {
+        RawFieldAccessExpr { expr, field_access: GetFieldAccess::ListIndex { key } } if keys.is_integer() && key.get_type(schema).is_ok_and(|t| t.is_numeric() && !t.is_integer()) => {
+            PlannerResult::Planned(ScalarUDF::new_from_impl(MapGet { value: true, signature: Signature::any(2, Volatility::Immutable) }).call(vec![expr, *key]))
+        }
+        e => PlannerResult::Original(e),
+    }
 }
 
 /// `child` with the NULLs of its struct's `parent` too: a field of a NULL struct is NULL.
@@ -336,17 +355,16 @@ impl ScalarUDFImpl for MapGet {
         columnar::answered(args, |args| {
             let columns = columnar::arrays(&args)?;
             let m = columns[0].as_map();
-            let key = cast(&columns[1], m.keys().data_type())?;
-            // (a key the cast changes is no key of the map: 2.5 is not the 2 it casts to, so it is found nowhere)
-            let back = cast(&key, columns[1].data_type())?;
+            let given = columns[1].logical_nulls();
+            // (a key the cast changes is no key of the map, so it is found nowhere)
+            let key = exact(&columns[1], m.keys().data_type()).unwrap_or_else(|| new_null_array(m.keys().data_type(), m.len()));
             let mut found: Vec<Option<Option<u32>>> = Vec::with_capacity(m.len());
             for row in 0..m.len() {
-                let k = ScalarValue::try_from_array(&key, row)?;
-                let is_exact = ScalarValue::try_from_array(&columns[1], row)? == ScalarValue::try_from_array(&back, row)?;
-                found.push(match m.is_valid(row) && !k.is_null() {
-                    true if is_exact => Some(entry(m, row, &k)?),
-                    true => Some(None),
-                    false => None,
+                let null = m.is_null(row) || given.as_ref().is_some_and(|n| n.is_null(row));
+                found.push(match null {
+                    true => None,
+                    false if key.is_null(row) => Some(None),
+                    false => Some(entry(m, row, &ScalarValue::try_from_array(&key, row)?)?),
                 });
             }
             let out: ArrayRef = match self.value {
