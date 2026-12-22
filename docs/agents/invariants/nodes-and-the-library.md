@@ -195,6 +195,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `lock().unwrap_or_else(PoisonError::into_inner)`, since a restart unwinds through it. A node its host no longer
    runs (halted, or retiring beside the one that leads) ends alone: its late restart or stop tells the host nothing
    (`Native::retired`), since the host runs another node now (`sim::tests::a_halted_nodes_late_trouble_leaves_its_hosts_new_node_alone`).
+   A node only let go of is no such node: its lifecycle, which a fenced `pondra sql` runs again by and a server of many
+   lakes stops by, still does what it says (`node::tests::a_lifecycle_kept_past_its_node_still_restarts_unless_it_was_halted`).
    `tests/node_library.rs`: a node in process follows a leader that is killed, leads beside its old node (never Restarting),
    and its write lands once; `PONDRA_CRASH` in a vital loop is 57P03, then the lake opens again with
    its rows. `tools/per_node_check.py` fails a process mutex read with `.unwrap()`.
