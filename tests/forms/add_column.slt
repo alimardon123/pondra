@@ -235,3 +235,60 @@ query IT
 SELECT * FROM ac5
 ----
 2 x
+
+# A table renamed since its identity was made, and the column too: its rows keep their numbers, and it goes on from there.
+statement ok
+CREATE TABLE ac6 (id INT GENERATED ALWAYS AS IDENTITY, v INT)
+
+statement ok
+INSERT INTO ac6 (v) VALUES (1), (2)
+
+statement ok
+ALTER TABLE ac6 RENAME TO ac7
+
+statement ok
+ALTER TABLE ac7 RENAME COLUMN id TO n
+
+statement ok
+ALTER TABLE ac7 ADD COLUMN c INT NOT NULL DEFAULT 4
+
+statement ok
+INSERT INTO ac7 (v) VALUES (3)
+
+query III
+SELECT n, v, c FROM ac7 ORDER BY v
+----
+1 1 4
+2 2 4
+3 3 4
+
+# Read deep in a query, and as a MERGE's source, the column answers as it does alone.
+statement ok
+CREATE TABLE ac8 (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO ac8 VALUES (1), (2)
+
+statement ok
+ALTER TABLE ac8 ADD COLUMN c INT NOT NULL DEFAULT 5
+
+query II
+WITH a AS (SELECT * FROM ac8), b AS (SELECT id, c FROM (SELECT * FROM a) x WHERE c = 5), d AS (SELECT b.id, b.c + r.c AS c FROM b JOIN ac8 r ON r.id = b.id) SELECT id, (SELECT max(c) FROM ac8) + c FROM d ORDER BY id
+----
+1 15
+2 15
+
+statement ok
+CREATE TABLE ac9 (id INT PRIMARY KEY, c INT)
+
+statement ok
+INSERT INTO ac9 VALUES (1, 0)
+
+statement ok
+MERGE INTO ac9 USING (WITH s AS (SELECT * FROM ac8) SELECT id, c FROM s) s ON ac9.id = s.id WHEN MATCHED THEN UPDATE SET c = s.c WHEN NOT MATCHED THEN INSERT (id, c) VALUES (s.id, s.c)
+
+query II
+SELECT * FROM ac9 ORDER BY id
+----
+1 5
+2 5

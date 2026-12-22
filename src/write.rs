@@ -316,17 +316,18 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 true => lake.cat.get::<TableMeta>(&table_key(owner)).await?,
                 false => None,
             };
-            let folder = match live {
+            let folder = match &live {
                 Some(old) => Some(old.folder(owner).to_string()),
                 None => new_folder(lake, name).await?,
             };
             let mut identity = identity;
             for (c, i) in identity.iter_mut() {
                 if !i.sequence.is_empty() {
-                    // (a rewrite's staged table numbers on by the sequence its table's column owns, `replace::add_key`: its rows keep
-                    // their numbers and the next is that sequence's next. Only a staged table names one, and only that column's)
-                    let its = lake.cat.get::<crate::seq::Sequence>(&crate::seq::key(&i.sequence)).await?.and_then(|s| s.owned);
-                    ensure!(owner != name.as_str() && its.as_deref() == Some(format!("{owner}.{c}").as_str()), "{c}: its sequence {} is not {owner}.{c}'s", i.sequence);
+                    // (a rewrite's staged table numbers on by the sequence its table's column counts in, `replace::add_key`: its rows
+                    // keep their numbers and the next is that sequence's next. Only a staged table names one, and only that column's, by
+                    // the table's entry: the sequence keeps the names its table and column had when it was made, renamed since or not)
+                    let counts = live.as_ref().is_some_and(|m| m.logical_ref().star_cols().any(|k| k.name == *c && k.identity.as_ref().is_some_and(|its| its.sequence == i.sequence)));
+                    ensure!(counts, "{c}: its sequence {} is not {owner}.{c}'s", i.sequence);
                     defaults.insert(c.clone(), crate::rules::create::identity_default(&i.sequence));
                     continue;
                 }
@@ -389,7 +390,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             let mut companion = vec![];
             if new > old {
                 if let Some(c) = columns[old..].iter().map(|(c, _)| c).find(|c| not_null.contains(c) && !key.contains(c) || defaults.contains_key(*c) || identity.contains_key(*c)) {
-                    bail!("{name}.{c}: a column added to a table can't be NOT NULL, an identity or have a DEFAULT, since the rows already there have no value for it (add it, then UPDATE {name} SET {c} = …)");
+                    bail!("{name}.{c}: a definition sent again adds a column of its type alone, no NOT NULL, identity or DEFAULT, since the rows already there have no value for it (ALTER TABLE {name} ADD COLUMN {c} … gives them one)");
                 }
                 companion = added_columns(lake, name, &mut m, &columns[old..], &sql_types, &enums).await?; // (its `$deleted` entry: in the same commit)
             }
