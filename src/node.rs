@@ -3633,7 +3633,7 @@ mod tests {
             assert!(crate::write::to_leader(&lake, Some(by.clone())).await.is_none(), "a lake before AUTHORS names nobody");
             crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
             assert_eq!(crate::write::to_leader(&lake, Some(by.clone())).await, Some(by), "at AUTHORS it does");
-            assert!(crate::write::to_leader(&lake, None).await.is_none());
+            assert!(crate::write::to_leader(&lake, None::<crate::log::By>).await.is_none());
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -13572,6 +13572,58 @@ mod tests {
             let ids: Vec<String> = app.lake.cat.meta(&crate::store::table_key("c")).await.unwrap().unwrap().rule_ids().map(str::to_string).collect();
             commit(sent(1, ids)).await.expect("its row met the link");
             assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 1}]));
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A transaction's UPDATE or DELETE of a table that was made again, or swapped by RENAMEs, while it ran is refused at
+    /// COMMIT, 40001, and nothing of it lands: the rows it took away are another table's (12-22: the new versions landed beside
+    /// the new table's own rows, and the deleted rows stayed). A table altered or written beside it isn't another one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_change_of_a_table_made_again_meanwhile_is_refused_at_commit() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let beside: [(&[&'static str], Option<&'static str>); 5] = [
+                (&["CREATE OR REPLACE TABLE t AS SELECT id, v FROM t WHERE id > 1"], Some("2:2,3:3")),
+                (&["DROP TABLE t", "CREATE TABLE t (id BIGINT, v BIGINT)", "INSERT INTO t VALUES (2, 5)"], Some("2:5")),
+                (&["CREATE TABLE t2 (id BIGINT, v BIGINT)", "INSERT INTO t2 VALUES (2, 6)", "ALTER TABLE t RENAME TO t_old", "ALTER TABLE t2 RENAME TO t"], Some("2:6")),
+                (&["ALTER TABLE t ADD COLUMN w BIGINT"], None),
+                (&["INSERT INTO t VALUES (4, 4)", "CHECKPOINT"], None),
+            ];
+            for (steps, refused) in beside {
+                for change in ["UPDATE t SET v = v + 1000 WHERE id = 2", "DELETE FROM t WHERE id = 2", "MERGE INTO t USING (SELECT 2 AS id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 1002"] {
+                    run("CREATE TABLE t (id BIGINT, v BIGINT)").await;
+                    run("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)").await;
+                    in_session(&app, "txn-1", "BEGIN").await.unwrap();
+                    in_session(&app, "txn-1", change).await.unwrap_or_else(|e| panic!("{change}: {e:#}"));
+                    for sql in steps {
+                        run(sql).await;
+                    }
+                    let ended = in_session(&app, "txn-1", "COMMIT").await;
+                    let rows = run("SELECT string_agg(id || ':' || v, ',' ORDER BY id, v) FROM t").await;
+                    match refused {
+                        Some(left) => {
+                            let e = ended.err().unwrap_or_else(|| panic!("{change}, beside {steps:?}: its COMMIT was taken, and t is {rows}"));
+                            assert_eq!(crate::codes::of(&e), "40001", "{change}, beside {steps:?}: {e:#}");
+                            assert_eq!(rows, left, "{change}, beside {steps:?}");
+                        }
+                        None => {
+                            ended.unwrap_or_else(|e| panic!("{change}, beside {steps:?}: {e:#}"));
+                            assert_eq!(rows.contains("2:1002"), !change.starts_with("DELETE"), "{change}, beside {steps:?}: {rows}");
+                            assert!(!rows.contains("2:2"), "{change}, beside {steps:?}: {rows}");
+                        }
+                    }
+                    for sql in ["DROP TABLE t", "DROP TABLE IF EXISTS t_old"] {
+                        run(sql).await;
+                    }
+                }
+            }
             marks.abort();
         })
         .await

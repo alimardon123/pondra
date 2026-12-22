@@ -4541,13 +4541,13 @@ async fn across(dir: &str, r: &crate::reaches::Reach, req: Option<Request>, node
 
 pub async fn post(node: &NodeState, addr: &str, r: &Request) -> Result<Value> { post_as(node, addr, r, None).await }
 
-/// What a follower's request tells its leader of who made its rows (W1, `log::By`): `by` once the lake is at
-/// `format::AUTHORS`, whose every node's leader reads it; None before (or when the format can't be read), where a leader
-/// from before refuses whole a transaction's commit or a change that names one (`txn::Commit::sent`'s unknown field, a
-/// change's fourth part).
-pub(crate) async fn to_leader(lake: &Lake, by: Option<crate::log::By>) -> Option<crate::log::By> {
-    let at = by.is_some() && crate::format::of(&lake.cat).await.is_ok_and(|s| s.format >= crate::format::AUTHORS);
-    by.filter(|_| at)
+/// What a follower's request tells its leader beside its rows (who made them, W1, `log::By`; the table a transaction read
+/// them of, `txn::Reads::of`): `told` once the lake is at `format::AUTHORS`, whose every node's leader reads it; None before
+/// (or when the format can't be read), where a leader from before refuses whole a transaction's commit or a change that
+/// carries it (`txn::Commit::sent`'s unknown field, a change's fourth part).
+pub(crate) async fn to_leader<T>(lake: &Lake, told: Option<T>) -> Option<T> {
+    let at = told.is_some() && crate::format::of(&lake.cat).await.is_ok_and(|s| s.format >= crate::format::AUTHORS);
+    told.filter(|_| at)
 }
 
 /// `post`, naming the user a change is for to this lake's own leader, which runs it as them
