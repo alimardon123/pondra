@@ -1922,7 +1922,7 @@ pub fn default_publish() -> Vec<String> {
     crate::env::get("PONDRA_PUBLISH").unwrap_or_default().split(',').filter(|f| !f.is_empty()).map(String::from).collect()
 }
 
-const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
+pub const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
 const AHEAD: u64 = 256; // replicated acks: commits acknowledged before the bucket has them, at most
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
 const MANY_UNFLUSHED: u64 = 32; // commits waiting that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)

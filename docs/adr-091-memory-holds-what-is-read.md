@@ -10,7 +10,7 @@ line item's four columns of TPC-H's Q5 are 32 bytes a row with prices in doubles
 items, or 29, for a cache of 16: a materialized view kept from each change read some of them from Parquet again for every ten thousand
 new suppliers, and the node still took 21 GB.
 
-The rows still in the log were worse. Past 128 MB a node keeps none of them, and each read unpacked every column. Three million line
+The rows still in the log were worse. Past 256 MB a node keeps few of them, and each read unpacked every column. Three million line
 items in the log cost each of the view's small changes 0.9 s and 650 MB, for four columns of sixteen.
 
 ## Decision

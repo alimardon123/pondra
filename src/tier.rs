@@ -89,7 +89,7 @@ async fn tier_table_body(lake: &Lake, table: &str, hwm: u64, nodes: &[String], m
         let tiering = match lake.to.get() { Some(crate::log::To::Local(seq)) => Some(seq.tiering()), _ => None };
         _held = Some((guard, tiering)); // (writers paused by backpressure stay paused: `log::Pace`)
         let now = entry().await?;
-        let fits = now.as_ref().is_some_and(|m| folds_as(m) == folds_as(&meta));
+        let fits = now.as_ref().and_then(folds_as).is_some_and(|now| Some(now) == folds_as(&meta));
         match (folded, now) {
             (Ok(Some(f)), Some(m)) if fits => return f.land(lake, table, m).await,
             (Err(e), _) if fits => return Err(e),
@@ -232,8 +232,11 @@ impl Fold {
 /// The objects a file is: its own, and its delete files.
 fn paths(f: &DataFile) -> Vec<String> { std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect() }
 
-/// Deletes objects no table names, 16 at a time: what work that can't land wrote.
-async fn delete_all(lake: &Lake, objects: Vec<String>) { futures::stream::iter(objects).for_each_concurrent(16, |p| async move { lake.delete(&p).await }).await }
+/// Deletes objects no table names, 16 at a time, and lets go of their columns in memory: what work that can't land wrote.
+async fn delete_all(lake: &Lake, objects: Vec<String>) {
+    crate::hot::of(lake).forget(&objects.iter().map(|p| (p.clone(), 0)).collect::<Vec<_>>());
+    futures::stream::iter(objects).for_each_concurrent(16, |p| async move { lake.delete(&p).await }).await
+}
 
 /// Every row of `table`'s log up to `upto` in its files, as a statement that moves its entry or another engine's
 /// commit needs them (`ddl::still`, `iceberg::up_to_date`). Refused (40001: try again) while a view of a keyed

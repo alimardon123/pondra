@@ -471,35 +471,41 @@ impl Hot {
             .collect()
     }
 
-    /// Holds the columns a write kept of the file it wrote at `path`: `columns`' fields, each with its
-    /// arrays in the order written. They are held as `decode` would hold them, so a scan reads the
-    /// file from here at once, and a merge's file takes the replaced files' place (`forget`), rather
-    /// than each new file being read cold twice first. Says how many bytes it holds of them: none when there is no room.
-    fn put(&self, path: &str, fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>, room: usize) -> usize {
-        // The Parquet reader cuts a file into batches of `BATCH` rows, whatever its writes were cut at:
-        // a later `load` of more of its columns must find the same batches, or it gives up.
-        // (a column at a time, each one's copies let go of before the next's are made)
-        let (mut held, mut rows) = (Vec::with_capacity(columns.len()), None::<Vec<usize>>);
-        for (f, arrays) in fields.iter().zip(columns) {
-            let Some(cut) = cut_batches(&arrays) else { return 0 };
-            drop(arrays);
-            let lens: Vec<usize> = cut.iter().map(|a| a.len()).collect();
-            if *rows.get_or_insert_with(|| lens.clone()) != lens {
-                return 0;
-            }
-            held.push(Column::new(f.data_type(), cut));
-        }
-        let Some(rows) = rows else { return 0 };
-        let total: usize = held.iter().map(Column::bytes).sum();
+    /// Holds the columns a write kept of the file at `path`, as `decode` would have them (`made`): how many bytes, or none.
+    #[cfg(test)]
+    fn put(&self, path: &str, fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>, room: usize) -> usize { made(fields, columns).map_or(0, |(rows, columns)| self.take(path, fields, rows, columns, room)) }
+
+    /// Holds a new file's columns, when there is `room` for them: how many bytes they take, or none.
+    fn take(&self, path: &str, fields: &[FieldRef], rows: Vec<usize>, columns: Vec<Column>, room: usize) -> usize {
+        let total = columns.iter().map(Column::bytes).sum();
         let mut s = self.state.lock().unwrap();
         if s.rows.contains_key(path) || !s.room(total, room) {
             return 0;
         }
-        s.hold(path, fields, rows, held);
+        s.hold(path, fields, rows, columns);
         drop(s);
         crate::oom::wake(); // (the columns are in: the watch may need to give some back)
         total
     }
+}
+
+/// The columns a write kept of a file, `fields`' arrays in the order written, as `decode` would have them, and each batch's
+/// rows. None when they can't be cut so.
+fn made(fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>) -> Option<(Vec<usize>, Vec<Column>)> {
+    // The Parquet reader cuts a file into batches of `BATCH` rows, whatever its writes were cut at:
+    // a later `load` of more of its columns must find the same batches, or it gives up.
+    // (a column at a time, each one's copies let go of before the next's are made)
+    let (mut held, mut rows) = (Vec::with_capacity(columns.len()), None::<Vec<usize>>);
+    for (f, arrays) in fields.iter().zip(columns) {
+        let cut = cut_batches(&arrays)?;
+        drop(arrays);
+        let lens: Vec<usize> = cut.iter().map(|a| a.len()).collect();
+        if *rows.get_or_insert_with(|| lens.clone()) != lens {
+            return None;
+        }
+        held.push(Column::new(f.data_type(), cut));
+    }
+    Some((rows?, held))
 }
 
 /// The hot columns a write keeps of the file it is writing, as the table holds them (`Hot::keeping`), which the cache
@@ -545,12 +551,13 @@ impl Keeping {
     }
 
     /// The file is at `path`: the cache holds what was kept of it, when it fits in `room` (`Hot::room_for`, read while
-    /// what it keeps is still counted).
+    /// what it keeps is still counted). So a scan reads the file from here at once, and a merge's file takes the replaced
+    /// files' place (`forget`), rather than each new file being read cold twice first.
     pub fn put(mut self, path: &str, room: usize) {
-        let arrays = std::mem::take(&mut self.arrays);
-        self.let_go(); // (what the cache holds of them takes their place)
         let fields: Vec<FieldRef> = self.columns.iter().map(|(_, f)| f.clone()).collect();
-        let held = self.hot.put(path, &fields, arrays, room);
+        let made = made(&fields, std::mem::take(&mut self.arrays)); // (what was kept is counted still while the columns are made)
+        self.let_go();
+        let held = made.map_or(0, |(rows, columns)| self.hot.take(path, &fields, rows, columns, room));
         if let Some(line) = &self.line {
             line.cache_grew(held); // (the columns are the cache's now, until the watch's next look counts them)
         }

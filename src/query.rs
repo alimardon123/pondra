@@ -113,10 +113,11 @@ struct Listed {
 }
 
 impl Listed {
-    /// About the memory its log rows of `table` take in `s`'s columns: a string's, a list's 32 bytes a row.
+    /// The least memory its log rows of `table` take in `s`'s columns: a string or a list its place (16 bytes) alone.
     fn bytes(&self, table: &str, s: &Schema) -> usize {
         let rows: u64 = self.segs.iter().filter_map(|(_, seg)| seg.parts.get(table)).flatten().map(|p| p.2).sum();
-        rows as usize * s.fields().iter().map(|f| f.data_type().primitive_width().unwrap_or(32)).sum::<usize>()
+        let width = |f: &FieldRef| match f.data_type() { DataType::Boolean => 0, t => t.primitive_width().unwrap_or(16) };
+        rows as usize * s.fields().iter().map(width).sum::<usize>()
     }
 }
 
@@ -215,6 +216,7 @@ pub struct Tail {
 type Form = (bool, bool, datafusion::arrow::datatypes::Fields);
 
 const TAILS: usize = 128 << 20; // tails kept, per node
+const KEPT_WHOLE: usize = crate::store::TAIL_BYTES / TAILS; // the log's decoded segments kept (`Lake::segment_rows`), in `TAILS`
 const TAIL_BATCH: usize = 8192;
 
 impl Tail {
@@ -312,9 +314,10 @@ pub(crate) fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, u
 /// A table's log rows after `after` up to segment `upto` (None: as far as this node's view goes), as its queries read
 /// them, through the table's kept `Tail`, with each whole batch's lazy bounds (`kept_by_bounds`) and the tail they are of
 /// (`LogRows`); none when there are none.
-/// `asked`: the columns of `s` the read takes. Rows past what is kept whole (`TAILS`) are read, and kept, in those alone:
-/// each of a table's small changes during a load, joined to three million line items still in the log for four of their
-/// sixteen columns, had unpacked every column of them, 0.9 s and 650 MB of its 1.3 s. (A tail that is kept is kept whole: one for every query, and the next only adds what is new.)
+/// `asked`: the columns of `s` the read takes. Rows past what the node keeps whole in any way (here, or as the log's
+/// decoded segments: `KEPT_WHOLE`) are read, and kept, in those alone: each of a table's small changes during a load, joined
+/// to three million line items still in the log for four of their sixteen columns, had unpacked every column of them, 0.9 s
+/// and 650 MB of its 1.3 s. Fewer are read whole: once for every query, and the next only adds what is new.
 #[allow(clippy::too_many_arguments)]
 async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef, asked: Option<&[usize]>) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
     if upto.is_some_and(|u| u <= after) {
@@ -339,7 +342,7 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
         }
         let mut t = kept.as_deref().cloned().unwrap_or(Tail { of, through: after, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 0 });
         let listed = listed(lake, table, t.through, upto, false).await?;
-        if let Some(asked) = asked.filter(|a| !only && a.len() < s.fields().len() && t.bytes + listed.bytes(table, &s) > most) {
+        if let Some(asked) = asked.filter(|a| !only && a.len() < s.fields().len() && t.bytes + listed.bytes(table, &s) > KEPT_WHOLE * most) {
             (s, only) = (Arc::new(s.project(asked)?), true);
             continue;
         }
@@ -356,8 +359,8 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
 /// Keeps `t` as its table's tail of its form, in the cache `c` (with its total bytes). A newer
 /// mark wins over what is kept for the form. Nothing is kept while any form of the table has a
 /// newer mark: a slice read at an older one, as its coordinator saw it, keeps none, whichever
-/// form it reads. A kept tail drops the other forms' tails of the table at an older mark, and
-/// past `TAILS` the least recently used tables' go, then the table's other forms. The cache is by
+/// form it reads. A kept tail drops the other forms' tails of the table at an older mark. Past
+/// `TAILS` the table's oldest forms go until it fits alone, then the least recently used tables' tails. The cache is by
 /// table, so a keep looks at its table's few forms, under the lock, not at every table's twice.
 fn keep(c: &mut Tails, table: &str, t: Arc<Tail>) {
     if c.get(table).is_some_and(|forms| forms.iter().any(|o| o.of.0 > t.of.0 || (o.of == t.of && t.through <= o.through))) {
@@ -369,11 +372,8 @@ fn keep(c: &mut Tails, table: &str, t: Arc<Tail>) {
         forms.push(t); // (one past the whole bound is not kept, and pushes nothing out: the tails it replaces go, the rest stay)
     }
     let mut bytes = forms.iter().map(|o| o.bytes).sum::<usize>();
-    if bytes > c.most() {
-        // (the table alone past the bound: every other table goes, and its newest tail alone stays)
-        c.clear();
-        forms.drain(..forms.len() - 1);
-        bytes = forms[0].bytes;
+    while bytes > c.most() {
+        bytes -= forms.remove(0).bytes; // (the table alone past the bound: its oldest forms go)
     }
     if !forms.is_empty() {
         let _ = c.put(table.to_string(), forms, bytes);
@@ -4702,16 +4702,17 @@ mod tests {
     }
 
     #[test]
-    fn past_the_budget_the_least_recent_tables_go_then_the_tables_other_forms() {
+    fn past_the_budget_the_tables_oldest_forms_go_then_the_least_recent_tables() {
         let mut c = cache();
         keep(&mut c, "u", tail("a", 1, 1, TAILS / 2));
         keep(&mut c, "t", tail("a", 5, 9, TAILS / 2));
         keep(&mut c, "t", tail("b", 5, 9, TAILS / 4)); // (over: u is the least recently used table)
         assert!(found(&c, "u", "a").is_none(), "the least recently used table goes");
         assert_eq!(kept(&c), 2, "t's two forms fit");
-        keep(&mut c, "t", tail("c", 5, 9, TAILS / 2)); // (over with one table left: its newest tail alone)
-        assert!(found(&c, "t", "c").is_some() && kept(&c) == 1);
-        assert_eq!(c.bytes(), TAILS / 2);
+        keep(&mut c, "u", tail("a", 1, 1, TAILS / 8));
+        keep(&mut c, "t", tail("c", 5, 9, TAILS / 2)); // (over alone: its oldest form goes, and no other table's tail)
+        assert!(found(&c, "t", "a").is_none() && ["b", "c"].iter().all(|f| found(&c, "t", f).is_some()) && found(&c, "u", "a").is_some());
+        assert_eq!(c.bytes(), TAILS / 8 * 7);
         assert_eq!(c.bytes(), kept_bytes(&c));
     }
 

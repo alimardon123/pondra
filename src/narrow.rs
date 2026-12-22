@@ -127,8 +127,9 @@ fn counted(values: &[f64], places: f64, parts: f64, nulls: Option<&NullBuffer>) 
         return None;
     }
     let (least, most) = values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, m), &v| (l.min(count(v)), m.max(count(v))));
-    // (every sum in `doubles` a whole number a double holds)
-    if least.abs().max(most.abs()) >= TWO_52 || most - least > u32::MAX as f64 {
+    // (past 2^51 `ROUNDS` no longer rounds, and a half would be told as whole; under it, each sum here and in `doubles` is a
+    // whole number a double holds)
+    if least.abs().max(most.abs()) > TWO_52 / 2.0 || most - least > u32::MAX as f64 {
         return None;
     }
     let far = values.iter().map(|&v| (count(v) - least) as u32);
@@ -251,7 +252,7 @@ mod tests {
         assert_eq!(of(&[901.0, 104_949.5, 33_078.94, -12.01]), DataType::UInt32); // (prices)
         assert_eq!(of(&[23.417, 24.001]), DataType::UInt32);
         assert_eq!(of(&[1e15, 1e15 + 3.0]), DataType::UInt8);
-        for wide in [&[0.1234, 1.0][..], &[1.0 / 3.0], &[0.0, -0.0], &[f64::NAN, 1.0], &[f64::INFINITY, 1.0], &[0.0, 1e10], &[1e300, 1e300], &[4_503_599_627_370_496.0; 2], &[0.29000000000000004, 0.29]] {
+        for wide in [&[0.1234, 1.0][..], &[1.0 / 3.0], &[0.0, -0.0], &[f64::NAN, 1.0], &[f64::INFINITY, 1.0], &[0.0, 1e10], &[1e300, 1e300], &[4_503_599_627_370_496.0; 2], &[-2_251_799_813_685_250.0, -2_251_799_813_685_248.5], &[0.29000000000000004, 0.29]] {
             assert_eq!(of(wide), DataType::Float64, "{wide:?}");
         }
         assert_eq!(read(Float64Array::from(vec![None, Some(0.29), None, Some(1.05)])), DataType::UInt16);
