@@ -141,6 +141,7 @@ PROCESS = {
     "optimize.rs:NEXT": COUNTER,
     "origins.rs:ORIGINS": SETTING + " (PONDRA_WEB_ORIGINS)",
     "panics.rs:NEXT": COUNTER,
+    "spawns.rs:POLLING": "whether this thread is in a partition's poll, set and put back within that poll: a thread's moment, no node's state",
     "spawns.rs:R": "the queries' runtime and the memory watch's, one each a process (ADR-061 §4): the node's tasks on the queries' end with the node, the runtimes don't, and the watch is the process's (oom.rs:WATCH)",
     "path.rs:HEADS": "regexes and constants",
     "path.rs:LATE": "regexes and constants",

@@ -38,17 +38,30 @@ pub fn queries() -> &'static tokio::runtime::Runtime {
 
 /// The queries' runtime where there is one, to run a request on apart from its door's (`panics::apart`): None on one loop (a
 /// page's), whose requests run in place.
-pub fn queries_runtime() -> Option<tokio::runtime::Handle> { queries_here(false) }
+pub fn queries_runtime() -> Option<tokio::runtime::Handle> { queries_here().map(|(q, _)| q) }
 
-/// The queries' runtime, where there is one (a page has one loop, and no such runtime); with `off`, only when the caller
-/// runs on another runtime of many threads (`off_node`).
-fn queries_here(off: bool) -> Option<tokio::runtime::Handle> {
+/// The queries' runtime, where there is one (a page has one loop, and no such runtime), and whether the caller runs on it:
+/// None on a runtime of one thread, or on none.
+fn queries_here() -> Option<(tokio::runtime::Handle, Option<bool>)> {
     #[cfg(not(target_arch = "wasm32"))]
-    return Some(queries().handle().clone()).filter(|q| {
-        !off || tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread && h.id() != q.id())
-    });
+    {
+        let queries = queries().handle().clone();
+        let here = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread);
+        let on = here.map(|h| h.id() == queries.id());
+        Some((queries, on))
+    }
     #[cfg(target_arch = "wasm32")]
-    { let _ = off; None }
+    None
+}
+
+/// Where a heavy plan's partition tasks run ([`off_node`]): the queries' runtime, and whether the caller runs on it already.
+/// None where a task stays where it is spawned: a light plan's, on a runtime of one thread, on a page.
+fn partitions_run() -> Option<(tokio::runtime::Handle, bool)> {
+    if is_light() {
+        return None;
+    }
+    let (queries, on) = queries_here()?;
+    Some((queries, on?))
 }
 
 /// A query's partition task (DataFusion's, spawned where its query runs: `oom`'s tracer) run on the queries' runtime when
@@ -61,12 +74,14 @@ fn queries_here(off: bool) -> Option<tokio::runtime::Handle> {
 /// may be paused. A light plan's run ([`light`]) keeps its tasks where they are spawned: its polls are all short, and
 /// the hop woke a parked thread of the queries' runtime on the statement's way, about 0.25 ms of a 4 ms grouped query.
 /// A heavy plan's run starts with the queries' runtime entered ([`starts_on_queries`]), so the tasks its start spawns are
-/// that runtime's own and never come here; what its root spawns later, polled where its request runs, still does.
+/// that runtime's own and stay on it; what its root spawns later, polled where its request runs, is sent there. Either way
+/// each is a [`Handed`] one.
 pub fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) -> futures::future::BoxFuture<'static, T> {
-    if is_light() {
-        return f;
+    let Some((queries, here)) = partitions_run() else { return f };
+    let f = Handed { f, wakers: None };
+    if here {
+        return f.boxed();
     }
-    let Some(queries) = queries_here(true) else { return f };
     struct Ends(tokio::task::AbortHandle); // (the task, ended when its wait is dropped: a stopped query's partitions stop too)
     impl Drop for Ends {
         fn drop(&mut self) { self.0.abort() }
@@ -84,6 +99,58 @@ pub fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) ->
     .boxed()
 }
 
+/// A partition task on the queries' runtime, whose wake hands it to whichever thread is free. A tokio worker keeps the last
+/// task its own poll woke for itself, where no other worker may take it (its LIFO slot), and a partition's poll goes on for
+/// up to its budget's 128 batches. So the partition that finished a hash join's build side woke the three others waiting
+/// for it, probed on, and the last of them started 3 to 9 ms late with a core idle. An empty task spawned after such a wake
+/// takes that place, and the one woken goes to the queue the free workers take from: hot TPC-H q3, q5, q10 and q21 at SF1
+/// on 4 cores take 18 to 26% less, all 22 queries 10% less and none measurably more (12-22).
+struct Handed<T> {
+    f: futures::future::BoxFuture<'static, T>,
+    /// The task's own waker, and the one its future is given ([`HandsOver`]).
+    wakers: Option<(std::task::Waker, std::task::Waker)>,
+}
+
+impl<T> Future for Handed<T> {
+    type Output = T;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<T> {
+        let Handed { f, wakers } = &mut *self;
+        let (_, ours) = match wakers {
+            Some(w) if w.0.will_wake(cx.waker()) => w,
+            _ => wakers.insert((cx.waker().clone(), std::sync::Arc::new(HandsOver(cx.waker().clone())).into())),
+        };
+        let _polling = Polling(POLLING.replace(true));
+        f.as_mut().poll(&mut std::task::Context::from_waker(ours))
+    }
+}
+
+thread_local! {
+    /// Is this thread in a partition's poll ([`Handed`]), so on a worker of the queries' runtime?
+    static POLLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What [`POLLING`] was before a poll, put back as it ends (by a panic too).
+struct Polling(bool);
+
+impl Drop for Polling {
+    fn drop(&mut self) { POLLING.set(self.0) }
+}
+
+/// A [`Handed`] task's waker.
+struct HandsOver(std::task::Waker);
+
+impl std::task::Wake for HandsOver {
+    fn wake(self: std::sync::Arc<Self>) { self.wake_by_ref() }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.wake_by_ref();
+        if POLLING.get() {
+            tokio::spawn(std::future::ready(()));
+        }
+    }
+}
+
 /// `start`, a plan's run starting (`query::gather`), with the queries' runtime entered where [`off_node`] would send its
 /// partition tasks there. DataFusion spawns them where it runs, so started with it entered they are that runtime's tasks
 /// at once, each without a wait for it on the node's runtime: such a wait was a task there whose end woke a parked thread
@@ -93,8 +160,8 @@ pub fn off_node<T: Send + 'static>(f: futures::future::BoxFuture<'static, T>) ->
 /// the request's own state: only its start (`ExecutionPlan::execute`, which spawns) is entered, never across an await.
 /// Where `off_node` keeps a task where it is spawned (a light plan, a runtime of one thread, a page), nothing is entered.
 pub fn starts_on_queries<T>(start: impl FnOnce() -> T) -> T {
-    let queries = queries_here(true).filter(|_| !is_light());
-    let _entered = queries.as_ref().map(|q| q.enter());
+    let queries = partitions_run().filter(|(_, here)| !here);
+    let _entered = queries.as_ref().map(|(q, _)| q.enter());
     start()
 }
 
@@ -437,7 +504,7 @@ impl Tasks {
         let (f, one_runtime) = (who.carry(f), self.one_runtime);
         track(self.started.next(), move |leaves| {
             let f = leaving(f, leaves);
-            match queries_here(false).filter(|_| !one_runtime) {
+            match queries_runtime().filter(|_| !one_runtime) {
                 Some(q) => q.spawn(f),
                 None => tokio::task::spawn(f), // (the sim's member: on its test's runtime; a page: on its one loop)
             }
@@ -555,6 +622,36 @@ mod tests {
         for t in live {
             assert!(tokio::time::timeout(std::time::Duration::from_secs(5), t).await.expect("ended").unwrap_err().is_cancelled(), "abort_all ends the running ones");
         }
+    }
+
+    /// A partition that wakes another and works on doesn't keep it waiting while another worker is free (`Handed`): the one
+    /// woken runs before the waker's poll ends. Spawned from the node's runtime, and from the queries' own.
+    #[test]
+    fn a_woken_partition_starts_while_its_waker_works_on() {
+        use std::time::{Duration, Instant};
+        if queries().metrics().num_workers() < 2 {
+            return; // (one core: nobody else to run it)
+        }
+        async fn late() -> bool {
+            let (tell, told) = tokio::sync::oneshot::channel::<()>();
+            let (ready, waits) = tokio::sync::oneshot::channel::<()>();
+            let woken = tokio::spawn(off_node(async move {
+                ready.send(()).unwrap();
+                told.await.unwrap();
+                Instant::now()
+            }.boxed()));
+            let waker = tokio::spawn(off_node(async move {
+                waits.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await; // (the other waits by now)
+                tell.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(500)); // (one long poll, as a probe's)
+                Instant::now()
+            }.boxed()));
+            woken.await.unwrap() > waker.await.unwrap()
+        }
+        let node = runtime().build().unwrap();
+        assert!(!node.block_on(async { tokio::spawn(late()).await.unwrap() }), "spawned on the node's runtime");
+        assert!(!queries().block_on(async { tokio::spawn(late()).await.unwrap() }), "spawned on the queries' own");
     }
 
     /// Starts on several threads racing the node's end, which ends its shards one after another: each start meets its
