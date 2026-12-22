@@ -78,7 +78,7 @@ mod tests {
     async fn said(app: &App, name: &str) -> String {
         let text = SAID.split("-- @ ").skip(1).find_map(|part| part.split_once('\n').filter(|(n, _)| *n == name)).unwrap_or_else(|| panic!("no statement {name:?}")).1;
         let mut sql = text.trim().trim_end_matches(';').to_string();
-        for relation in ["customers", "orders_by_customer", "orders", "big_orders"] {
+        for relation in ["customers", "orders_by_customer", "orders", "big_orders", "tickets"] {
             let place = format!("{{{relation}}}");
             if sql.contains(&place) {
                 let oid = rows(app, &format!("SELECT '{relation}'::regclass::oid"), &[]).await.concat();
@@ -223,7 +223,10 @@ mod tests {
     async fn pg_dumps_catalog_queries_answer() {
         over_the_lake(|app| async move {
             let app = &app;
-            for none in ["extensions", "extension members", "extensions' keys", "default privileges", "event triggers", "triggers", "policies", "subscriptions", "initial privileges", "labels"] {
+            for none in ["extensions", "extension members", "extensions' keys", "default privileges", "event triggers", "triggers", "policies", "subscriptions", "initial privileges", "labels",
+                "aggregates", "operators", "operator classes", "operator families", "text search parsers", "text search templates", "text search dictionaries", "text search configurations", "foreign-data wrappers",
+                "foreign servers", "collations", "conversions", "casts", "transforms", "inheritance", "partitioned tables", "extended statistics", "publications", "publication tables", "publication schemas",
+                "large objects", "columns with rights", "materialized views' order", "foreign keys of no table"] {
                 assert!(answers(app, &format!("pg_dump {none}"), &[]).await.is_empty(), "{none}");
             }
             let calls: [(&str, &[&str], &[&str]); 6] = [
@@ -236,6 +239,14 @@ mod tests {
             ];
             for (call, columns, said) in calls {
                 assert_eq!(answers(app, &format!("pg_dump {call}"), columns).await, said, "{call}");
+            }
+            assert!(answers(app, "pg_dump roles", &["oid", "rolname"]).await.contains(&"10|ann".to_string()));
+            for (call, said) in [("the search path", "[public]"), ("a sequence's type", "bigint"), ("dumpTableSchema, a view", "SELECT id, amount FROM orders WHERE amount > 10;"),
+                ("dumpSequence", "bigint|100|5|9223372036854775807|1|1|false")] {
+                assert_eq!(answers(app, &format!("pg_dump {call}"), &[]).await, [said], "{call}");
+            }
+            for (picked, oid) in [("-t orders", "'orders'::regclass"), ("--schema=crm", "'crm'::regnamespace")] {
+                assert_eq!(answers(app, &format!("pg_dump {picked}"), &[]).await, rows(app, &format!("SELECT {oid}::oid"), &[]).await, "{picked}");
             }
             // (among others, in the order of their oids)
             let calls: [(&str, &[&str], &[&str]); 5] = [

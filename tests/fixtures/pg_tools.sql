@@ -609,6 +609,116 @@ UNION ALL
 SELECT 'pg_opfamily'::regclass AS classid, amprocfamily AS objid, refclassid, refobjid, deptype FROM pg_depend d, pg_amproc p WHERE deptype NOT IN ('p', 'e', 'i') AND classid = 'pg_amproc'::regclass AND objid = p.oid AND NOT (refclassid = 'pg_opfamily'::regclass AND amprocfamily = refobjid)
 ORDER BY 1,2
 
+-- @ pg_dump roles
+SELECT oid, rolname FROM pg_catalog.pg_roles ORDER BY 1
+
+-- @ pg_dump aggregates
+SELECT p.tableoid, p.oid, p.proname AS aggname, p.pronamespace AS aggnamespace, p.pronargs, p.proargtypes, p.proowner, p.proacl AS aggacl, acldefault('f', p.proowner) AS acldefault FROM pg_proc p LEFT JOIN pg_init_privs pip ON (p.oid = pip.objoid AND pip.classoid = 'pg_proc'::regclass AND pip.objsubid = 0) WHERE p.prokind = 'a' AND (p.pronamespace != (SELECT oid FROM pg_namespace WHERE nspname = 'pg_catalog') OR p.proacl IS DISTINCT FROM pip.initprivs)
+
+-- @ pg_dump operators
+SELECT tableoid, oid, oprname, oprnamespace, oprowner, oprkind, oprleft, oprright, oprcode::oid AS oprcode FROM pg_operator
+
+-- @ pg_dump operator classes
+SELECT tableoid, oid, opcmethod, opcname, opcnamespace, opcowner FROM pg_opclass
+
+-- @ pg_dump operator families
+SELECT tableoid, oid, opfmethod, opfname, opfnamespace, opfowner FROM pg_opfamily
+
+-- @ pg_dump text search parsers
+SELECT tableoid, oid, prsname, prsnamespace, prsstart::oid, prstoken::oid, prsend::oid, prsheadline::oid, prslextype::oid FROM pg_ts_parser
+
+-- @ pg_dump text search templates
+SELECT tableoid, oid, tmplname, tmplnamespace, tmplinit::oid, tmpllexize::oid FROM pg_ts_template
+
+-- @ pg_dump text search dictionaries
+SELECT tableoid, oid, dictname, dictnamespace, dictowner, dicttemplate, dictinitoption FROM pg_ts_dict
+
+-- @ pg_dump text search configurations
+SELECT tableoid, oid, cfgname, cfgnamespace, cfgowner, cfgparser FROM pg_ts_config
+
+-- @ pg_dump foreign-data wrappers
+SELECT tableoid, oid, fdwname, fdwowner, fdwhandler::pg_catalog.regproc, fdwvalidator::pg_catalog.regproc, fdwacl, acldefault('F', fdwowner) AS acldefault, array_to_string(ARRAY(SELECT quote_ident(option_name) || ' ' || quote_literal(option_value) FROM pg_options_to_table(fdwoptions) ORDER BY option_name), E', ') AS fdwoptions FROM pg_foreign_data_wrapper
+
+-- @ pg_dump foreign servers
+SELECT tableoid, oid, srvname, srvowner, srvfdw, srvtype, srvversion, srvacl, acldefault('S', srvowner) AS acldefault, array_to_string(ARRAY(SELECT quote_ident(option_name) || ' ' || quote_literal(option_value) FROM pg_options_to_table(srvoptions) ORDER BY option_name), E', ') AS srvoptions FROM pg_foreign_server
+
+-- @ pg_dump collations
+SELECT tableoid, oid, collname, collnamespace, collowner, collencoding FROM pg_collation
+
+-- @ pg_dump conversions
+SELECT tableoid, oid, conname, connamespace, conowner FROM pg_conversion
+
+-- @ pg_dump casts
+SELECT tableoid, oid, castsource, casttarget, castfunc, castcontext, castmethod FROM pg_cast c WHERE NOT EXISTS ( SELECT 1 FROM pg_range r WHERE c.castsource = r.rngtypid AND c.casttarget = r.rngmultitypid ) ORDER BY 3,4
+
+-- @ pg_dump transforms
+SELECT tableoid, oid, trftype, trflang, trffromsql::oid, trftosql::oid FROM pg_transform ORDER BY 3,4
+
+-- @ pg_dump inheritance
+SELECT inhrelid, inhparent FROM pg_inherits
+
+-- @ pg_dump partitioned tables
+SELECT partrelid FROM pg_partitioned_table WHERE
+(SELECT c.oid FROM pg_opclass c JOIN pg_am a ON c.opcmethod = a.oid
+WHERE opcname = 'enum_ops' AND opcnamespace = 'pg_catalog'::regnamespace AND amname = 'hash') = ANY(partclass)
+
+-- @ pg_dump extended statistics
+SELECT tableoid, oid, stxname, stxnamespace, stxowner, stxrelid, stxstattarget FROM pg_catalog.pg_statistic_ext
+
+-- @ pg_dump publications
+SELECT p.tableoid, p.oid, p.pubname, p.pubowner, p.puballtables, p.pubinsert, p.pubupdate, p.pubdelete, p.pubtruncate, p.pubviaroot FROM pg_publication p
+
+-- @ pg_dump publication tables
+SELECT tableoid, oid, prpubid, prrelid, pg_catalog.pg_get_expr(prqual, prrelid) AS prrelqual, (CASE
+  WHEN pr.prattrs IS NOT NULL THEN
+    (SELECT array_agg(attname)
+       FROM
+         pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,
+         pg_catalog.pg_attribute
+      WHERE attrelid = pr.prrelid AND attnum = prattrs[s])
+  ELSE NULL END) prattrs FROM pg_catalog.pg_publication_rel pr
+
+-- @ pg_dump publication schemas
+SELECT tableoid, oid, pnpubid, pnnspid FROM pg_catalog.pg_publication_namespace
+
+-- @ pg_dump large objects
+SELECT oid, lomowner, lomacl, acldefault('L', lomowner) AS acldefault FROM pg_largeobject_metadata
+
+-- @ pg_dump columns with rights
+SELECT DISTINCT attrelid FROM pg_attribute WHERE attacl IS NOT NULL
+
+-- @ pg_dump the search path
+SELECT pg_catalog.current_schemas(false)
+
+-- @ pg_dump a sequence's type
+SELECT pg_catalog.format_type('20'::pg_catalog.oid, NULL)
+
+-- @ pg_dump dumpTableSchema, a view
+SELECT pg_catalog.pg_get_viewdef('{big_orders}'::pg_catalog.oid) AS viewdef
+
+-- @ pg_dump dumpSequence
+SELECT format_type(seqtypid, NULL), seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle FROM pg_catalog.pg_sequence WHERE seqrelid = '{tickets}'::oid
+
+-- @ pg_dump -t orders
+SELECT c.oid
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n
+     ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+WHERE c.relkind OPERATOR(pg_catalog.=) ANY
+    (array['r', 'S', 'v', 'm', 'f', 'p'])
+  AND c.relname OPERATOR(pg_catalog.~) '^(orders)$' COLLATE pg_catalog.default
+  AND pg_catalog.pg_table_is_visible(c.oid)
+
+-- @ pg_dump --schema=crm
+SELECT oid FROM pg_catalog.pg_namespace n
+WHERE n.nspname OPERATOR(pg_catalog.~) '^(crm)$' COLLATE pg_catalog.default
+
+-- @ pg_dump foreign keys of no table
+SELECT c.tableoid, c.oid, conrelid, conname, confrelid, conindid, pg_catalog.pg_get_constraintdef(c.oid) AS condef
+FROM unnest('{}'::pg_catalog.oid[]) AS src(tbloid)
+JOIN pg_catalog.pg_constraint c ON (src.tbloid = c.conrelid)
+WHERE contype = 'f' AND conparentid = 0 ORDER BY conrelid, conname
+
 -- @ pg_dump initial privileges
 SELECT objoid, classoid, objsubid, privtype, initprivs FROM pg_init_privs
 
