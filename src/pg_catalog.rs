@@ -3862,6 +3862,17 @@ mod tests {
         }
     }
 
+    /// A CHECK's text names a column by a word of it, or as it is quoted where its name is no word: one a reader may not read is
+    /// hidden either way.
+    #[test]
+    fn a_checks_columns_are_found_by_word_or_as_quoted() {
+        let gone = ["secret".to_string(), "card number".to_string()];
+        for text in ["Secret > 5", "\"secret\" > 5", "a > 0 AND \"card number\" <> 'none'"] {
+            assert!(names_any(text, &gone), "{text}");
+        }
+        assert!(!names_any("secrets > 5 AND card <> 'x'", &gone) && !names_any("secret > 5", &[]));
+    }
+
     /// A user's own column or table named as the catalog's are is read, never answered as if it held nothing: only a list the
     /// catalog has, and holds nothing in (`UNSET`), is, by its whole name.
     #[test]
