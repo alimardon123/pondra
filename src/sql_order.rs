@@ -404,9 +404,31 @@ impl Looks for SqlOrder {
 
 /// A window's RANGE frame over a key of a type DataFusion gives no range (an interval, a STRUCT, a BYTEA) as a GROUPS one, which
 /// type coercion lets pass: with no offset the two are one frame, up to the last row that ties. The frame a query leaves out is a
-/// RANGE one, so `rank() OVER (ORDER BY took)` was refused. Done before type coercion.
+/// RANGE one, so `rank() OVER (ORDER BY took)` was refused. And a number of a DATE's RANGE as that many days (`day_bounds`).
+/// Done before type coercion.
 #[derive(Debug)]
 pub struct Peers;
+
+/// `RANGE BETWEEN 2 PRECEDING …` over a DATE, whose number is days, as in DuckDB (Postgres takes an interval alone): each such
+/// bound of `w` as an interval's text. Type coercion read the bare number as an interval of months. None where there is none.
+fn day_bounds(w: &Expr, schema: &DFSchema) -> Option<[WindowFrameBound; 2]> {
+    let Expr::WindowFunction(w) = w else { return None };
+    let (frame, key) = (&w.params.window_frame, w.params.order_by.first()?);
+    let days = |b: &WindowFrameBound| {
+        let text = |v: &ScalarValue| v.try_as_str().flatten().filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())).map(|n| ScalarValue::from(format!("{n} days")));
+        match b {
+            WindowFrameBound::Preceding(v) => text(v).map(WindowFrameBound::Preceding),
+            WindowFrameBound::Following(v) => text(v).map(WindowFrameBound::Following),
+            WindowFrameBound::CurrentRow => None,
+        }
+    };
+    let bounds = [days(&frame.start_bound), days(&frame.end_bound)];
+    if frame.units != WindowFrameUnits::Range || bounds.iter().all(Option::is_none) || !matches!(key.expr.get_type(schema), Ok(DataType::Date32 | DataType::Date64)) {
+        return None;
+    }
+    let [start, end] = bounds;
+    Some([start.unwrap_or_else(|| frame.start_bound.clone()), end.unwrap_or_else(|| frame.end_bound.clone())])
+}
 
 /// Whether `w` is such a window.
 fn unranged(w: &Expr, schema: &DFSchema) -> bool {
@@ -420,7 +442,7 @@ fn unranged(w: &Expr, schema: &DFSchema) -> bool {
 
 impl Looks for Peers {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        matches!(step, LogicalPlan::Window(w) if w.window_expr.iter().any(|e| e.exists(|e| Ok(unranged(e, w.input.schema()))).unwrap_or(true)))
+        matches!(step, LogicalPlan::Window(w) if w.window_expr.iter().any(|e| e.exists(|e| Ok(unranged(e, w.input.schema()) || day_bounds(e, w.input.schema()).is_some())).unwrap_or(true)))
     }
 
     fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
@@ -433,7 +455,13 @@ impl Looks for Peers {
             exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
                 let e = expr_up(e, &mut |e| match e {
-                    e if !unranged(&e, &schema) => Ok(Transformed::no(e)),
+                    e if !unranged(&e, &schema) => match (day_bounds(&e, &schema), e) {
+                        (Some([start, end]), Expr::WindowFunction(mut w)) => {
+                            w.params.window_frame = WindowFrame::new_bounds(WindowFrameUnits::Range, start, end);
+                            Ok(Transformed::yes(Expr::WindowFunction(w)))
+                        }
+                        (_, e) => Ok(Transformed::no(e)),
+                    },
                     Expr::WindowFunction(mut w) => {
                         let frame = &w.params.window_frame;
                         if offset(frame) {

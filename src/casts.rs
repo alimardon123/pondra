@@ -666,7 +666,7 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
 /// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL. A list keeps its shape, each of its items as its text.
 pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
     if items(a.data_type()).is_some() {
-        return crate::nested::rebuilt(a, &leaf_texts_type(a.data_type()), &|c, _| leaf_texts(c));
+        return pondra_base::nested::rebuilt(a, &leaf_texts_type(a.data_type()), &|c, _| leaf_texts(c));
     }
     let f = ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default())?;
     let mut out = StringBuilder::with_capacity(a.len(), a.len() * 24);
