@@ -187,6 +187,17 @@ host engine
 hot engine
 in_task engine
 in_turn engine
+array_query engine
+asks engine
+columnar engine
+interval_math engine
+join_using engine
+meant engine
+named_windows engine
+pg_arrays engine
+pg_matches engine
+pg_numbers engine
+row_values engine
 index engine
 intervals engine
 interval_text engine

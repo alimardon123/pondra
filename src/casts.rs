@@ -15,8 +15,9 @@
 //! zoned timestamp's offset short (`+00` for Arrow's `Z`, `-05` for `-05:00`, `+05:30` as it is). A list, a struct or a map of
 //! them is written so too (`leaf_text`). A float's exponent has a sign and two digits (`1e+20`, `1e-07`), as both Postgres and
 //! DuckDB write it, and an interval is written as Postgres writes it (`1 day 02:00:00`, `-1 days +01:00:00`,
-//! `interval_text::write`). `TextCasts` runs before type coercion, so only the casts a query writes are rewritten:
-//! an implicit cast that DataFusion's coercion adds (`'x' || ts`) is left as Arrow writes it (`T`, `.500`, `Z`).
+//! `interval_text::write`). `TextCasts` runs before type coercion, so it rewrites the casts a query writes, and what `||`,
+//! `concat`, `concat_ws` and `string_agg` join to a text (`joined`): any other cast coercion adds is left as Arrow writes it
+//! (`T`, `.500`, `Z`).
 //!
 //! A text cast to a TIMESTAMP with no zone is read as the wall-clock time it writes, any zone after it dropped (`local_text`):
 //! `CAST('2024-01-02 03:04:05+02' AS TIMESTAMP)` is `2024-01-02 03:04:05`, as in Postgres and DuckDB.
@@ -33,7 +34,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
-use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
 use datafusion::prelude::SessionContext;
@@ -939,8 +940,8 @@ impl crate::registry::Section for CastReaders {
 }
 
 /// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), and the casts the
-/// extensions' readers take as they read them. It runs before type coercion, so only the casts a query writes are
-/// rewritten: a cast coercion adds (`'x' || ts`) is left as Arrow writes it.
+/// extensions' readers take as they read them. It runs before type coercion, so only the casts a query writes and what a
+/// text is joined to (`joined`) are rewritten: another cast coercion adds is left as Arrow writes it.
 #[derive(Debug)]
 pub struct TextCasts(pub Vec<CastReader>);
 
@@ -954,7 +955,7 @@ impl Looks for TextCasts {
     /// Whether an expression casts to text, or is a cast an extension's reader takes, or a zoned timestamp's cast to a plain one
     /// where the wall clock is on (asked last: it reads the zone). Its look, and the rule's skip, ask it of each expression.
     fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool {
-        to_text(e) || self.0.iter().any(|r| (r.takes)(e)) || (to_local(e) && wall_on(config))
+        to_text(e) || joins(e) || self.0.iter().any(|r| (r.takes)(e)) || (to_local(e) && wall_on(config))
     }
 }
 
@@ -1016,8 +1017,49 @@ pub(crate) fn leaf_written(t: &DataType) -> bool {
     matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_) | DataType::Duration(_))
 }
 
+/// Does `e` join the texts of what it is given: `x || y`, `concat(x, …)`, `string_agg(x, ',')`?
+fn joins(e: &Expr) -> bool {
+    match e {
+        Expr::BinaryExpr(b) => b.op == Operator::StringConcat,
+        Expr::ScalarFunction(f) => matches!(f.func.name(), "concat" | "concat_ws"),
+        Expr::AggregateFunction(f) => f.func.name() == "string_agg",
+        _ => false,
+    }
+}
+
+/// `e`, which `joins`, with each value of a type `leaf_written` says given as its `pondra_leaf_text`: `'at ' || ts`. An `||` of
+/// no text is another operator (`list || ts` adds an element), and is left alone.
+fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| leaf_written(&t));
+    let mut any = false;
+    let mut write = |e: &mut Expr| {
+        if leaf(e) {
+            *e = WHOLE[3].call(vec![std::mem::take(e)]);
+            any = true;
+        }
+    };
+    match &mut e {
+        Expr::BinaryExpr(b) => {
+            let text = |e: &Expr| e.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
+            match (text(&b.left), text(&b.right)) {
+                (true, false) => write(&mut b.right),
+                (false, true) => write(&mut b.left),
+                _ => (),
+            }
+        }
+        Expr::ScalarFunction(f) => f.args.iter_mut().for_each(write),
+        // (`string_agg(DISTINCT x, ',' ORDER BY x)` orders by what it joins, which has to stay the one it is given)
+        Expr::AggregateFunction(f) if !f.params.distinct || f.params.order_by.is_empty() => f.params.args.iter_mut().take(1).for_each(write),
+        _ => (),
+    }
+    Ok(Transformed::new(e, any, datafusion::common::tree_node::TreeNodeRecursion::Continue))
+}
+
 /// A cast to text of a timestamp, a time, a float, an interval or a difference of timestamps as a cast of its `pondra_leaf_text`.
 fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if joins(&e) {
+        return joined(e, schema);
+    }
     let value = match &e {
         Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),
         Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),

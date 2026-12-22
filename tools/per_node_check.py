@@ -111,17 +111,12 @@ PROCESS = {
     "ext.rs:KEYS": "PBKDF2 of an admin token, worked out once: a pure function of the token",
     "folders.rs:UPDATES": LOCK,
     "folders.rs:SAID": "the no-lock warning of a folder lake's turns, said once a process: the file system takes no locks for any lake on it (`turn`)",
-    "engine.rs:SUBSTR": "a function's definition",
     "fit.rs:ANALYZER": "the analyzer's rules, DataFusion's and Pondra's, for a point change's SET: no state, nothing of a lake",
     "flight.rs:INFO": "what Flight SQL says of the server: constants",
     "history.rs:L": SETTING + " (PONDRA_LEARN_MS)",
     "history.rs:ON": SETTING + " (PONDRA_HISTORY)",
     "history.rs:R": SETTING + " (PONDRA_HISTORY_RATE)",
     "history.rs:S": SETTING + " (PONDRA_SLOW_MS)",
-    "intervals.rs:SCALE": "a function's definition",
-    "intervals.rs:SPAN": "a function's definition (pondra_interval_span, an interval's span for comparisons), the same for every lake",
-    "zeros_in.rs:ZERO_KEY": "a function's definition (pondra_zero_key, a float sort key's -0.0 as 0.0), the same for every lake",
-    "struct_nulls.rs:NULLS_PUSHED": "a function's definition (pondra_nulls_pushed, a struct's NULLs pushed into its fields), the same for every lake",
     "live.rs:OPEN": GAUGE,
     "log.rs:GIVEN": SETTING + " (PONDRA_INLINE_KB)",
     "main.rs:ALLOC": "the allocator: one a process, the program's (ADR-061 §1)",
@@ -144,8 +139,6 @@ PROCESS = {
     "spawns.rs:R": "the queries' runtime and the memory watch's, one each a process (ADR-061 §4): the node's tasks on the queries' end with the node, the runtimes don't, and the watch is the process's (oom.rs:WATCH)",
     "path.rs:HEADS": "regexes and constants",
     "path.rs:LATE": "regexes and constants",
-    "pg_bytea.rs:STRPOS": "a function's definition (strpos, position and instr over bytea and text), the same for every lake",
-    "type_names.rs:NAMED": "a function's definition (an Arrow type's text by its SQL name), the same for every lake",
     "pg_json.rs:FUNCTIONS": "Postgres's JSON operators' and functions' definitions, made once: nothing of a lake",
     "pg_json_edit.rs:FUNCTIONS": "the JSON edits' definitions, made once: nothing of a lake",
     "pg_json_sets.rs:SETS": "the JSON set functions' names and columns, built into the binary",
@@ -157,15 +150,6 @@ PROCESS = {
     "needs.rs:PYTHON": SETTING + " (--python, as python.rs:EXE: what a statement's needs read)",
     "python.rs:LOOKING": LOCK,
     "python.rs:PYTHON": "what the process's Python (EXE's or CHOSEN's) said of itself",
-    "engine.rs:JSON_TEXT": "a function's definition (pondra_json_text), the same for every lake",
-    "casts.rs:WHOLE": "functions' definitions (pondra_whole, pondra_truncate, pondra_nested_text, pondra_leaf_text, pondra_local_text, pondra_interval_text, pondra_try_interval_text), the same for every lake",
-    "radix.rs:WHOLE_TEXT": "a function's definition (pondra_whole_text), the same for every lake",
-    "pg_bytea.rs:BYTEA_TEXT": "functions' definitions (pondra_bytea_text, pondra_try_bytea_text), the same for every lake",
-    "duck_dates.rs:SECONDS": "a function's definition (date_part with its seconds' fraction, which extract is planned as), the same for every lake",
-    "avg.rs:AVG_OF": "a function's definition (pondra_avg_of), the same for every lake",
-    "multiply.rs:MULTIPLY": "a function's definition (pondra_multiply), the same for every lake",
-    "divide.rs:DIVIDE": "a function's definition (pondra_divide, Postgres's places), the same for every lake",
-    "divide.rs:SPARK_DIVIDE": "a function's definition (spark_divide, Spark SQL's `/`), the same for every lake",
     "runs.rs:WRITTEN": SIGNAL,
     "app.rs:TURNS": SETTING + " (PONDRA_QUERIES, PONDRA_QUEUE_SECS; a stopped node's last queries give their turns back to it)",
     "service.rs:CONFIG": "the Windows service's file, set by its entry point once a process",
@@ -222,6 +206,7 @@ PLAIN = {"std", "sync", "collections", "time", "path", "num", "borrow", "regex",
          "Publisher",  # (a publisher of the registry's, `objects::Publisher`: its format, kinds, levels and a function)
          "outside", "View",  # (a format a table is published in, the registry's `outside::View`: its names and functions)
          "aho_corasick", "AhoCorasick",  # (an automaton of fixed words, as a Regex is: built once, then only read)
+         "ScalarUDF", "AggregateUDF",  # (a function's definition: its name, its types and how it works, the same for every lake)
          "datafusion", "common"}  # (DataFusion's `datafusion::common::HashMap`: hashbrown's map with a fast hash, a map as std's is)
 # Where a `"PONDRA_…"` name isn't a setting anything reads, by file, with the reason.
 NOT_READ = {
