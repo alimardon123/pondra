@@ -69,10 +69,11 @@ pub fn unread(s: &Statement) -> Result<()> {
             output("DELETE", o)?;
             cut("DELETE", t, order_by, limit)
         }
-        Statement::Truncate(ast::Truncate { table_names, partitions, table: _, if_exists: _, identity: _, cascade: _, on_cluster: _ }) => {
+        Statement::Truncate(ast::Truncate { table_names, partitions, table: _, if_exists: _, identity: _, cascade: _, on_cluster }) => {
             let t = table_names.iter().map(|t| object(&t.name)).collect::<Vec<_>>().join(", ");
             ensure!(partitions.is_none(), no(format!("TRUNCATE … PARTITION is Hive's: write DELETE FROM {t} WHERE …, naming the partition's values")));
-            Ok(()) // (RESTART IDENTITY: `write::truncate_each`)
+            ensure!(on_cluster.is_none(), no(format!("TRUNCATE … ON CLUSTER is ClickHouse's: write TRUNCATE {t}, which empties it for every node")));
+            Ok(()) // (IF EXISTS, RESTART IDENTITY, CASCADE: `write::Emptied`)
         }
         Statement::Insert(ast::Insert {
             insert_token: _, optimizer_hints: _, or: _, ignore: _, into: _, table, table_alias: _, columns: _, overwrite: _, source: _, assignments: _, partitioned, after_columns: _,
@@ -99,6 +100,9 @@ pub fn unread(s: &Statement) -> Result<()> {
         _ => Ok(()),
     }
 }
+
+/// The name of the one column that each query of a `(a, b) = (SELECT x, y …)` gives.
+pub const ONE_OF: &str = "__one_of";
 
 /// Each `(a, b) = …` of a write's SET as one assignment a column. Its values are a row, `(x, y)` or `ROW (x, y)`, or a query's
 /// one row, `(SELECT x, y …)`, read once a column.
@@ -154,11 +158,11 @@ fn values(value: Expr, n: usize) -> Result<Vec<Expr>> {
 
 /// Column `i` of the `n` that query `q` gives, as a query of it alone. A plain SELECT gives its `i`th item, so that a query of
 /// the row being changed (`WHERE u.id = t.id`) stays one; any other is read whole, and its `i`th column picked. Cut to some
-/// rows (LIMIT), it is put in the order of all its columns last, so that every column is of the same row.
+/// rows (LIMIT), it is put in the order of all its columns last, so that every column is of the same row. Its column is named
+/// `ONE_OF`, by which its plan refuses a value drawn anew for each (`change::draws_apart`).
 fn column(q: &ast::Query, i: usize, n: usize) -> Result<ast::Query> {
     let mut q = q.clone();
     let cut = q.limit_clause.is_some() || q.fetch.is_some();
-    ensure!(!(cut && drawn(&q)), no(format!("SET (…) = ({}): it draws its row at random, once a column: write UPDATE … SET a = s.a, b = s.b FROM ({}) AS s", print(&q), print(&q))));
     let place = |e: &Expr| matches!(e, Expr::Value(_)); // (`ORDER BY 2`: the query's second column)
     let sorted = match &q.order_by {
         None => true,
@@ -173,7 +177,7 @@ fn column(q: &ast::Query, i: usize, n: usize) -> Result<ast::Query> {
         let grouped = matches!(&s.group_by, ast::GroupByExpr::Expressions(g, m) if m.is_empty() && !g.iter().any(place));
         if let (Some(items), true) = (items, grouped && s.distinct.is_none() && s.top.is_none() && s.exclude.is_none()) {
             ensure!(items.len() == n, crate::codes::coded("42601", format!("SET ({n} columns) = (SELECT {} …): number of columns does not match number of values", items.len())));
-            s.projection = vec![ast::SelectItem::UnnamedExpr(items[i].clone())];
+            s.projection = vec![ast::SelectItem::ExprWithAlias { expr: items[i].clone(), alias: ast::Ident::new(ONE_OF) }];
             if cut {
                 let last = items.into_iter().filter(|e| !place(e)).map(|expr| ast::OrderByExpr { expr, options: ast::OrderByOptions::default(), with_fill: None });
                 let first = q.order_by.take().map(|o| o.kind);
@@ -193,16 +197,7 @@ fn column(q: &ast::Query, i: usize, n: usize) -> Result<ast::Query> {
         q.order_by = parsed(&format!("SELECT 1 ORDER BY {order}"))?.order_by;
     }
     let names = (0..n).map(|c| format!("c{c}")).collect::<Vec<_>>().join(", ");
-    parsed(&format!("SELECT c{i} FROM ({}) AS __row({names})", print(&q)))
-}
-
-/// Does a query call what answers anew each time it is read?
-fn drawn(q: &ast::Query) -> bool {
-    use std::ops::ControlFlow;
-    crate::walk::visit_expressions(q, |e| match e {
-        Expr::Function(f) if ["random", "rand", "uuid", "gen_random_uuid", "nextval"].contains(&object(&f.name).as_str()) => ControlFlow::Break(()),
-        _ => ControlFlow::Continue(()),
-    }).is_break()
+    parsed(&format!("SELECT c{i} AS {ONE_OF} FROM ({}) AS __row({names})", print(&q)))
 }
 
 fn parsed(sql: &str) -> Result<ast::Query> {
@@ -236,6 +231,7 @@ mod tests {
             ("UPDATE t SET s.a = 1", "only t's own columns are set"),
             ("UPDATE t AS x SET t2.v = 1", "only t's own columns are set"),
             ("TRUNCATE TABLE t PARTITION (id = 1)", "write DELETE FROM t WHERE"),
+            ("TRUNCATE TABLE t ON CLUSTER c", "write TRUNCATE t, which empties it for every node"),
             ("INSERT INTO t PARTITION (id = 7) VALUES (9)", "INSERT … PARTITION"),
             ("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET t.v = 1", "by its name alone"),
             ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE RETURNING t.id", "MERGE … RETURNING"),
@@ -260,15 +256,15 @@ mod tests {
             ("UPDATE t SET x = 9, (v, w) = (1, 2) WHERE id = 5", "UPDATE t SET x = 9, v = 1, w = 2 WHERE id = 5"),
             ("UPDATE t SET (v, w) = ROW(1, w + 1)", "UPDATE t SET v = 1, w = w + 1"),
             ("UPDATE t SET (v) = (1)", "UPDATE t SET v = 1"),
-            ("UPDATE t SET (v, w) = (SELECT u.v, max(u.w) FROM u WHERE u.id = t.id)", "UPDATE t SET v = (SELECT u.v FROM u WHERE u.id = t.id), w = (SELECT max(u.w) FROM u WHERE u.id = t.id)"),
-            ("UPDATE t SET (v, w) = (SELECT * FROM u)", "UPDATE t SET v = (SELECT c0 FROM (SELECT * FROM u) AS __row (c0, c1)), w = (SELECT c1 FROM (SELECT * FROM u) AS __row (c0, c1))"),
+            ("UPDATE t SET (v, w) = (SELECT u.v, max(u.w) FROM u WHERE u.id = t.id)", "UPDATE t SET v = (SELECT u.v AS __one_of FROM u WHERE u.id = t.id), w = (SELECT max(u.w) AS __one_of FROM u WHERE u.id = t.id)"),
+            ("UPDATE t SET (v, w) = (SELECT * FROM u)", "UPDATE t SET v = (SELECT c0 AS __one_of FROM (SELECT * FROM u) AS __row (c0, c1)), w = (SELECT c1 AS __one_of FROM (SELECT * FROM u) AS __row (c0, c1))"),
             (
                 "UPDATE t SET (v, w) = (SELECT u.a, u.b FROM u WHERE u.id = t.id ORDER BY u.z DESC LIMIT 1)",
-                "UPDATE t SET v = (SELECT u.a FROM u WHERE u.id = t.id ORDER BY u.z DESC, u.a, u.b LIMIT 1), w = (SELECT u.b FROM u WHERE u.id = t.id ORDER BY u.z DESC, u.a, u.b LIMIT 1)",
+                "UPDATE t SET v = (SELECT u.a AS __one_of FROM u WHERE u.id = t.id ORDER BY u.z DESC, u.a, u.b LIMIT 1), w = (SELECT u.b AS __one_of FROM u WHERE u.id = t.id ORDER BY u.z DESC, u.a, u.b LIMIT 1)",
             ),
             (
                 "UPDATE t SET (v, w) = (SELECT a, b AS z FROM u ORDER BY 2 DESC LIMIT 1)",
-                "UPDATE t SET v = (SELECT c0 FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __row (c0, c1)), w = (SELECT c1 FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __row (c0, c1))",
+                "UPDATE t SET v = (SELECT c0 AS __one_of FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __row (c0, c1)), w = (SELECT c1 AS __one_of FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __row (c0, c1))",
             ),
             ("INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET (v, w) = (excluded.v, 0)", "INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET v = excluded.v, w = 0"),
             ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET (v, w) = (u.v, u.w)", "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET v = u.v, w = u.w"),

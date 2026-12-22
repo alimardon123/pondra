@@ -568,14 +568,14 @@ pub enum Ddl {
 
 /// One step of a staged replace (`Ddl::Staged`, audit 12-10 M1): `Make` holds the statement's `Ddl::Replacing` as sent; `Swap` takes
 /// the staged view's place in one commit; `Drop` lets the staged view go. `Unmake` lets go of the view of this id that a plain CREATE made and
-/// its fill refused (`unmade`).
+/// its fill refused (`unmade`), and of the mark that CREATE left, so the same statement sent again makes it or is refused again.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     Make(Box<Ddl>),
     Swap,
     Drop,
-    Unmake(String),
+    Unmake { id: String, #[serde(default, skip_serializing_if = "Option::is_none")] mark: Option<String> },
 }
 
 /// What `ALTER TABLE` does to a column: rename it, drop it, or widen its type (a SQL type).
@@ -1447,8 +1447,8 @@ fn unready(said: String) -> anyhow::Error {
 
 /// `e`, a view's fill that fails (`filled`), as the statement that made `name` answers it: the view goes, as a refused CREATE
 /// makes nothing (`Step::Unmake`), when what fails is a row's value or the query, which a try after it would meet again. It
-/// stays for any other failure (a lost node, no memory left), and is filled by the leader's next try.
-pub(crate) async fn unmade<F, Fut>(lake: &Lake, d: &Ddl, answer: &Value, job: &str, e: anyhow::Error, send: F) -> anyhow::Error
+/// stays for any other failure (a lost node, no memory left), and is filled by the leader's next try. `of`: the job it was sent with.
+pub(crate) async fn unmade<F, Fut>(lake: &Lake, d: &Ddl, answer: &Value, job: &str, of: &str, e: anyhow::Error, send: F) -> anyhow::Error
 where
     F: Fn(Ddl) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
@@ -1464,7 +1464,7 @@ where
     let code = crate::codes::of(&e);
     let here = local(lake, name).unwrap_or_default();
     if let (true, Ok(Some((_, view)))) = (["22", "23", "42", "0A", "38"].iter().any(|c| code.starts_with(c)), materialized_entry(lake, &here).await) {
-        let undo = Ddl::Staged { name: name.clone(), job: job.to_string(), step: Step::Unmake(crate::views::identity(&view).to_string()) };
+        let undo = Ddl::Staged { name: name.clone(), job: job.to_string(), step: Step::Unmake { id: crate::views::identity(&view).to_string(), mark: crate::write::once_mark(Some(of), d) } };
         if send(undo).await.is_ok_and(|v| v["dropped"].is_string()) {
             return crate::codes::coded(code, format!("{e:#}. {here} isn't made"));
         }
@@ -5130,10 +5130,14 @@ async fn staged(lake: &Lake, name: &str, job: &str, step: Step, by: &crate::auth
             }
             Ok(j!({"view": here, "dropped": there.then_some(staged)}))
         }
-        Step::Unmake(id) => {
+        Step::Unmake { id, mark } => {
             let there = materialized_entry(lake, &here).await?.is_some_and(|(_, v)| crate::views::identity(&v) == id);
-            if there {
-                drop_view(lake, &here, true, Removal::Replaced).await?;
+            if let (true, Some(mut d)) = (there, view_dropping(lake, &here, Removal::Replaced).await?) {
+                // (its CREATE's mark in the same commit: kept, it would answer the statement sent again as done, with no view there)
+                d.gone.extend(mark.iter().map(|m| crate::store::producer_key(m)));
+                d.producers.extend(mark);
+                lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
+                d.dropped(lake).await;
             }
             Ok(j!({"view": here, "dropped": there.then(|| here.clone())}))
         }
