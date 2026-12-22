@@ -64,6 +64,13 @@ pub fn work<T: Send + 'static>(node: &crate::node_state::NodeState, stoppable: b
     worked(busy, depth, mark, node.metrics.clone(), stoppable, node.one_runtime, f)
 }
 
+/// `work` for the rest of a stoppable request, `f`, once its answer was handed over (`query::told`): on the request's own mark, as
+/// what it wrote before is in (a RETURNING's rows past 1 MB: a mark of its own knew of no commit, and a stop said 53200 of one).
+pub fn rest<T: Send + 'static>(node: &crate::node_state::NodeState, f: impl Future<Output = T> + Send + 'static) -> impl Future<Output = Result<T, String>> + Send + 'static {
+    let (busy, depth) = counted(node);
+    worked(busy, depth, crate::landing::Landing::rest(), node.metrics.clone(), true, node.one_runtime, f)
+}
+
 /// `work`, with its place in its node's count of requests in flight already taken, the places it holds (`HELD`), and what its
 /// commits on their way are counted on.
 async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, mark: std::sync::Arc<crate::landing::Landing>, metrics: std::sync::Arc<crate::metrics::Metrics>, stoppable: bool, one_runtime: bool, f: impl Future<Output = T> + Send + 'static) -> Result<T, String> {
@@ -385,6 +392,20 @@ mod tests {
                 let answer = if goes_on { Err(crate::oom::OOM.to_string()) } else { Ok("written") };
                 assert_eq!(writer.await.expect("the task ends"), answer);
             }
+            // The rest of one whose answer was handed over stands as it did: its write is in, and a stop waits for its end.
+            let on = node.clone();
+            let handed = work(&node, true, async move {
+                crate::landing::under_way().expect("not stopped yet").landed();
+                crate::landing::ended();
+                tokio::spawn(rest(&on, async {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    "its rows"
+                }))
+            });
+            let handed = handed.await.expect("it is answered");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(stop_one(later(), 0), Some(false), "the rest is asked to stop");
+            assert_eq!(handed.await.expect("the task ends"), Ok("its rows"));
             // A request in a first try: the stop takes the try, the request goes on to its second, and a stop then
             // takes the request. A first try inside another isn't one of its own, and outside a request it just runs.
             let (tried, mut told) = tokio::sync::watch::channel(0);

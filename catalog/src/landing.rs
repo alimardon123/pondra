@@ -64,6 +64,15 @@ impl Landing {
     /// One inside the running statement's, where it has one: a commit on its way holds off whoever stops either.
     pub fn inside() -> Arc<Landing> { Arc::new(Landing { of: this(), ..Default::default() }) }
 
+    /// The running statement's own mark, for the rest of it once its answer was handed over (`query::told`), which runs on as a
+    /// work of its own: a commit of it that is in, or on its way, is that rest's still, whoever stops it. (Who waited to stop what
+    /// ran before has its answer, and waits no more: `ASKED` would hold up the rest for nobody, `goes_on`.)
+    pub fn rest() -> Arc<Landing> {
+        let mark = this().unwrap_or_default();
+        mark.at.fetch_and(!ASKED, SeqCst);
+        mark
+    }
+
     /// `kept`, as new, for the next statement: nothing is allocated, unless something of an earlier one still holds it (a
     /// stopped one's task that hasn't ended yet), which keeps it.
     pub fn next(kept: &mut Arc<Landing>) -> Arc<Landing> {
@@ -408,6 +417,27 @@ mod tests {
         assert_eq!(rx.await.unwrap(), Err("57014".to_string()));
         let timed = async { unless(Landing::inside(), commit(5, 1_000), ms(5)).await };
         assert_eq!(stopped(timed).await.flatten().unwrap().unwrap(), 5);
+    }
+
+    /// The rest of a statement whose answer was handed over, run as a work of its own, stands as the statement does: a stop that
+    /// comes there says nothing of a write that is in, and one that waited before it holds up nothing of it.
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_a_statement_stands_as_it_does() {
+        let handed = |goes: bool| async move {
+            commit(1, 100).await?;
+            ended();
+            let rest = async {
+                ms(600_000).await;
+                if goes {
+                    goes_on().await;
+                }
+            };
+            let stop = async { if goes { std::future::pending().await } else { ms(10).await } };
+            anyhow::Ok(unless(Landing::rest(), rest, stop).await)
+        };
+        for goes in [false, true] {
+            assert!(stopped(handed(goes)).await.expect("its commit is in").unwrap().is_some(), "{goes}");
+        }
     }
 
     /// A door's mark is as new for each statement, and another one while something of a stopped one holds it.

@@ -261,7 +261,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    commit over holds a `landing::UnderWay` (`landing::post` to a leader, `landing::commit` for one made in one call), a new way
    to stop a statement goes through `landing::unless`, a task a statement waits for is `landing::carried`, and a statement that
    goes on to another commit says so first (`landing::goes_on`): there a stop that waited stops it. A RETURNING's rows are
-   no more than its answer (`landing::ended`, `reads_on`). A leader stops a post its
+   no more than its answer (`landing::ended`, `reads_on`), and what runs on once they are handed over keeps its mark (`panics::rest`). A leader stops a post its
    sender's statement was stopped in (`/cluster/stop/{name}`) by the same rule. A wait that comes after a commit hears the
    stop itself (`landing::asked`) and says what stands (40003, `statement::durably`). A COMMIT, or a landing, stopped before
    its commit is queued lets go of its row locks; one that is queued keeps them (`txn::CommitLocks`). A client that saw 57014 wrote
