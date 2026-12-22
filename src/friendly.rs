@@ -161,6 +161,15 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Statement(respelled),
             }),
         },
+        // (Postgres's `ONLY t`, and the `*` of `UPDATE t *` and `DELETE FROM t *`: `dialect::only`)
+        Pass {
+            name: "friendly.only",
+            order: 9,
+            words: vec!["only"],
+            marks: vec![&["update", crate::passes::NAME, "*"], &["delete", "from", crate::passes::NAME, "*"]],
+            literals: false,
+            run: Run::Parse(Parse { claims: "only", reads: &["SELECT * FROM ONLY t AS a", "UPDATE ONLY t AS a SET v = 1", "TRUNCATE ONLY (t)", "UPDATE t * SET v = 1", "DELETE FROM t * AS a WHERE a.v = 1"], hook: Hook::Statement(crate::dialect::only) }),
+        },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
         Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"], &["@@"]], literals: false, run: Run::Wants(wants_forms) },
         Pass {

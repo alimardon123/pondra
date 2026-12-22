@@ -79,8 +79,8 @@ mod dialect {
         let mut read = 0;
         for sql in &corpus {
             let Ok(want) = generic(sql) else { continue };
-            if names_a_column(sql) {
-                continue; // (which generic reads as an index)
+            if names_a_column(sql) || crate::parsed::refuses(sql) {
+                continue; // (which generic reads as an index; `FROM ONLY t`, which the front's parse leaves to the hook `friendly.only`)
             }
             let (theirs, used) = parse(sql);
             assert_eq!(theirs.as_ref(), Ok(&want), "the fallback reads otherwise: {sql}");
@@ -699,6 +699,7 @@ mod passes {
                 (Phase::Parse, "pattern.hoist"),
                 (Phase::Parse, "friendly.spelled"),
                 (Phase::Parse, "pattern.spelled"),
+                (Phase::Parse, "friendly.only"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),

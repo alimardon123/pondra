@@ -1108,6 +1108,8 @@ pub struct Tokens {
     /// Each token's place as the tokenizer said it: a parse of these tokens (`parsed`) places what it says as a parse of the
     /// text does.
     spans: Vec<Span>,
+    /// Whether one is the word ONLY, so that a text without it is never looked at for the table after it (`dialect::only_table`).
+    pub(crate) only: bool,
 }
 
 /// A token that is neither whitespace nor a comment, with its bytes (`Tokens::solid`).
@@ -1302,8 +1304,9 @@ fn tokenized(sql: &str) -> Option<Tokens> {
     let spans = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location().ok()?;
     let at = Offsets::of(sql);
     let n = spans.len();
-    let mut t = Tokens { toks: Vec::with_capacity(n), start: Vec::with_capacity(n), end: Vec::with_capacity(n), spans: Vec::with_capacity(n) };
+    let mut t = Tokens { toks: Vec::with_capacity(n), start: Vec::with_capacity(n), end: Vec::with_capacity(n), spans: Vec::with_capacity(n), only: false };
     for s in spans {
+        t.only |= matches!(&s.token, Token::Word(w) if w.keyword == Keyword::ONLY);
         t.start.push(at.byte(&s.span.start));
         t.end.push(at.byte(&s.span.end)); // (a span's end is just past its token)
         t.toks.push(s.token);
