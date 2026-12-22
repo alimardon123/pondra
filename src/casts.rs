@@ -16,7 +16,8 @@
 //! them is written so too (`leaf_text`). A float's exponent has a sign and two digits (`1e+20`, `1e-07`), as both Postgres and
 //! DuckDB write it, and an interval is written as Postgres writes it (`1 day 02:00:00`, `-1 days +01:00:00`,
 //! `interval_text::write`). `TextCasts` runs before type coercion, so only the casts a query writes are rewritten:
-//! an implicit cast that DataFusion's coercion adds (`'x' || ts`) is left as Arrow writes it (`T`, `.500`, `Z`).
+//! an implicit cast that DataFusion's coercion adds (`'x' || ts`) is left as Arrow writes it (`T`, `.500`, `Z`), but for an
+//! interval's (`listed`).
 //!
 //! A text cast to a TIMESTAMP with no zone is read as the wall-clock time it writes, any zone after it dropped (`local_text`):
 //! `CAST('2024-01-02 03:04:05+02' AS TIMESTAMP)` is `2024-01-02 03:04:05`, as in Postgres and DuckDB. A list of texts cast to
@@ -717,19 +718,12 @@ fn short_offset(mut text: String) -> String {
 }
 
 /// Row `i` of a leaf array (`f`, its formatter) as its text: `leaf_text`'s, or an interval's as Postgres writes it
-/// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`).
+/// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`), the time between two instants too.
 fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
-    use datafusion::arrow::datatypes::{IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType};
-    let interval = match a.data_type() {
-        DataType::Interval(IntervalUnit::MonthDayNano) => a.as_primitive::<IntervalMonthDayNanoType>().value(i),
-        DataType::Interval(IntervalUnit::YearMonth) => IntervalMonthDayNano::new(a.as_primitive::<IntervalYearMonthType>().value(i), 0, 0),
-        DataType::Interval(IntervalUnit::DayTime) => {
-            let v = a.as_primitive::<IntervalDayTimeType>().value(i);
-            IntervalMonthDayNano::new(0, v.days, i64::from(v.milliseconds) * 1_000_000)
-        }
-        _ => return Ok(leaf_text(a, f.value(i).try_to_string()?)),
-    };
-    Ok(crate::interval_text::write(interval))
+    match crate::interval_text::at(a, i) {
+        Some(interval) => Ok(crate::interval_text::write(interval)),
+        None => Ok(leaf_text(a, f.value(i).try_to_string()?)),
+    }
 }
 
 /// A timestamp's, a time's, a float's or an interval's text at the top level (`pondra_leaf_text`): `leaf`'s, with no quotes (those are for items
@@ -972,7 +966,7 @@ impl crate::registry::Section for CastReaders {
 
 /// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), and the casts the
 /// extensions' readers take as they read them. It runs before type coercion, so only the casts a query writes are
-/// rewritten: a cast coercion adds (`'x' || ts`) is left as Arrow writes it.
+/// rewritten: a cast coercion adds (`'x' || ts`) is left as Arrow writes it, but for an interval's (`listed`).
 #[derive(Debug)]
 pub struct TextCasts(pub Vec<CastReader>);
 
@@ -1009,8 +1003,11 @@ impl AnalyzerRule for TextCasts {
 
 /// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float or an interval), not by Arrow's cast.
 pub(crate) fn leaf_written(t: &DataType) -> bool {
-    matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_))
+    interval(t) || matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64)
 }
+
+/// Whether `t` is an interval, or the time between two instants (`ts - ts`), which Postgres calls one.
+fn interval(t: &DataType) -> bool { matches!(t, DataType::Interval(_) | DataType::Duration(_)) }
 
 /// A cast to text of a timestamp, a time, a float or an interval as a cast of its `pondra_leaf_text`.
 fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
@@ -1250,16 +1247,19 @@ fn to_text(e: &Expr) -> bool {
 
 /// A list, a struct or a map cast to text (a `VECTOR(3)`'s `v::text` too) as a cast of its `pondra_nested_text`: Arrow
 /// writes a list's NULL as nothing, refuses a struct, a map and a fixed-size list (one of size 1 it casts as its one value).
+/// An interval's, which coercion casts (`i || ' ago'`), as a cast of its `pondra_leaf_text`: Arrow writes `5.000000000 secs`.
 fn listed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let value = match &e {
         Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),
         Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
-    if !value.get_type(schema).is_ok_and(|t| nested(&t)) {
-        return Ok(Transformed::no(e));
-    }
-    Ok(Transformed::yes(recast(e, |v| WHOLE[2].call(vec![v]))))
+    let text = match value.get_type(schema) {
+        Ok(t) if nested(&t) => &WHOLE[2],
+        Ok(t) if interval(&t) => &WHOLE[3],
+        _ => return Ok(Transformed::no(e)),
+    };
+    Ok(Transformed::yes(recast(e, |v| text.call(vec![v]))))
 }
 
 /// Is `e` a call of one of these functions: a value already cut, as `spark_sql('…')`'s casts arrive. Its

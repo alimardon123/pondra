@@ -2146,7 +2146,7 @@ mod tests {
                           Field::new("line", DataType::Struct(vec![Field::new("amount", DataType::Decimal128(38, 18), true)].into()), true),
                           Field::new("amounts", DataType::List(Arc::new(Field::new("item", DataType::Decimal128(38, 18), true))), true)];
         let t = crate::rules::Table {
-            schema: Arc::new(Schema::new(fields)), columns: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(column).to_vec(), key: vec!["id".into()], key_checked: true,
+            schema: Arc::new(Schema::new(fields)), columns: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(column).to_vec(), key: vec!["id".into()], key_name: String::new(), key_checked: true,
             unique: vec![], checks: vec![], expect: vec![], mapped: false, order: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(String::from).to_vec(), planned: Default::default(), planned_expect: Default::default(), links: vec![],
         };
         let rec = |key: Option<&str>, value: Option<&str>| Rec { key: key.map(|k| Bytes::from(k.to_string())), value: value.map(|v| Bytes::from(v.to_string())), ts: 0 };

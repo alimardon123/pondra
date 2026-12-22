@@ -6043,7 +6043,16 @@ mod tests {
             run("CREATE TABLE named (k BIGINT)").await.unwrap();
             run("ALTER TABLE public.named ADD PRIMARY KEY (k)").await.unwrap();
             let named = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("named")).await.unwrap().unwrap();
-            assert_eq!(named.key, vec!["k".to_string()]);
+            assert_eq!((named.key, named.key_name), (vec!["k".to_string()], String::new()));
+            // (by the name the statement gives it: a refusal's, then the key's)
+            run("CREATE TABLE called (k BIGINT)").await.unwrap();
+            run("INSERT INTO called VALUES (1), (1)").await.unwrap();
+            let (c, said) = code(run("ALTER TABLE called ADD CONSTRAINT \"My PK\" PRIMARY KEY (k)").await);
+            assert_eq!((c.as_str(), said.as_str()), ("23505", "could not create unique index \"My PK\": Key (k)=(1) is duplicated"));
+            run("TRUNCATE called").await.unwrap();
+            run("ALTER TABLE called ADD CONSTRAINT \"My PK\" PRIMARY KEY (k)").await.unwrap();
+            let called = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("called")).await.unwrap().unwrap();
+            assert_eq!((called.key, called.key_name), (vec!["k".to_string()], "My PK".to_string()));
             run("INSERT INTO t (k, v) VALUES (3, 'd')").await.unwrap();
             let (c, said) = code(run("INSERT INTO t (k, v) VALUES (1, 'x')").await);
             assert_eq!(c, "23505", "a key it holds: {said}");
@@ -13791,6 +13800,9 @@ mod tests {
         crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map_err(|e| e.context(sql.to_string()))
     }
 
+    /// `f` in session `session`, as a door runs what it asks beside a statement.
+    async fn in_named<F: std::future::Future>(app: &crate::app::App, session: &str, f: F) -> F::Output { crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), f).await }
+
     /// A measure view's own query is its measures' hand form (`sum(list_price) AS MEASURE stock_value` over `products`
     /// alone): its author's text, read for its reader (`routines::expand_stored`), not the asker's query, so the checks
     /// (semantic S3-7) tell it nothing. Under `measure_checks = 'error'` a read of the view answers and `pondra.find`
@@ -17089,8 +17101,8 @@ mod tests {
             self.0.write_all(&sent).await.unwrap();
         }
 
-        /// The messages up to a ReadyForQuery, or the connection's end: `S name=value` (ParameterStatus), `D a|b` (a row), `C tag`,
-        /// `E code words`, `N code words`, `V option` (a protocol option it hasn't), `Z I`. Others are left out.
+        /// The messages up to a ReadyForQuery, or the connection's end: `S name=value` (ParameterStatus), `D a|b` (a row), `d line`
+        /// (a COPY's), `C tag`, `E code words`, `N code words`, `V option` (a protocol option it hasn't), `Z I`. Others are left out.
         async fn answered(&mut self) -> Vec<String> {
             use tokio::io::AsyncReadExt;
             let mut out = vec![];
@@ -17116,6 +17128,7 @@ mod tests {
                         }
                         out.push(format!("D {}", values.join("|")));
                     }
+                    b'd' => out.push(format!("d {}", String::from_utf8_lossy(&body).trim_end_matches('\n'))),
                     b'Z' => {
                         out.push(format!("Z {}", body[0] as char));
                         break;
@@ -17365,6 +17378,41 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// An interval's text is in its session's `IntervalStyle`, each of Postgres's four (Rails sets `iso_8601` on every
+    /// connection): a column's, an array's, the time between two instants', a cursor's and a COPY's, in both protocols; the
+    /// startup packet may set it, and SHOW, RESET, a ROLLBACK and the ParameterStatus are any setting's. Postgres 16's texts.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interval_is_sent_in_its_sessions_style() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        let asked = "SELECT INTERVAL '1 year 3 days 04:05:06.5' AS i, ARRAY[INTERVAL '1 day 02:00:00', INTERVAL '0'] AS l, TIMESTAMP '2024-01-02 00:00:05' - TIMESTAMP '2024-01-01' AS d, 1 AS n";
+        for (style, row) in [
+            ("postgres", r#"1 year 3 days 04:05:06.5|{"1 day 02:00:00",00:00:00}|1 day 00:00:05|1"#),
+            ("ISO_8601", r#"P1Y3DT4H5M6.5S|{P1DT2H,PT0S}|P1DT5S|1"#),
+            ("postgres_verbose", r#"@ 1 year 3 days 4 hours 5 mins 6.5 secs|{"@ 1 day 2 hours","@ 0"}|@ 1 day 5 secs|1"#),
+            ("sql_standard", r#"+1-0 +3 +4:05:06.5|{"1 2:00:00",0}|1 0:00:05|1"#),
+        ] {
+            client.ask(&format!("SET intervalstyle = {style}")).await;
+            assert_eq!(client.value("SHOW intervalstyle").await, style.to_lowercase());
+            assert_eq!(client.ask(asked).await[0], format!("D {row}"), "{style}");
+            assert_eq!(client.prepared(asked).await[0], format!("D {row}"), "{style}, prepared");
+            assert_eq!(client.ask(&format!("COPY ({asked}) TO STDOUT WITH (DELIMITER '|')")).await[0], format!("d {row}"), "{style}, copied");
+        }
+        client.ask("BEGIN; SET LOCAL intervalstyle = 'iso_8601'; DECLARE c CURSOR FOR SELECT INTERVAL '-1 day'").await;
+        assert_eq!(client.value("FETCH c").await, "P-1D");
+        assert_eq!(client.ask("ROLLBACK").await, ["C ROLLBACK", "S IntervalStyle=sql_standard", "Z I"]);
+        assert_eq!(client.ask("RESET intervalstyle").await, ["C RESET", "S IntervalStyle=postgres", "Z I"]);
+        let e = client.ask("SET intervalstyle = 'iso'").await;
+        assert!(e[0].starts_with("E 22023 invalid value for parameter \"IntervalStyle\": \"iso\""), "{e:?}");
+        let (mut client, told) = Client::open(&door, &[("user", "ann"), ("options", "-c intervalstyle=iso_8601")]).await;
+        assert!(told.iter().any(|t| t == "S IntervalStyle=iso_8601"), "{told:?}");
+        assert_eq!(client.value("SELECT INTERVAL '90 seconds'").await, "PT1M30S");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// A client is told of each setting Postgres reports as a statement changes it, before the ReadyForQuery that ends its
     /// message, whichever protocol and statement changed it: a SET, `set_config`, a transaction's end that puts one back. It is
     /// told what holds then: nothing of a SET LOCAL sent outside a transaction, or of a SET an error undid. The rest are told
@@ -17437,6 +17485,97 @@ mod tests {
         assert_eq!(client.value("SHOW lock_timeout").await, "7s", "a failed transaction's COMMIT is a ROLLBACK");
         assert_eq!(client.ask("SET LOCAL lock_timeout = '8s'").await, ["N 25P01 SET LOCAL can only be used in transaction blocks", "C SET", "Z I"]);
         assert_eq!(client.value("SHOW lock_timeout").await, "7s");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// An ALTER … IF EXISTS of a relation that isn't there is a notice, whatever its actions, and a transaction goes on, as
+    /// Postgres 16 answers each of these: a missing schema too, one this transaction dropped, and a statement it hasn't is refused all
+    /// the same. One that is there is changed. Who may change nothing is refused alike, there or not.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_alter_if_exists_of_nothing_is_a_notice() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        let nope = r#"N 00000 relation "nope" does not exist, skipping"#;
+        for (sql, tag) in [
+            ("ALTER TABLE IF EXISTS nope ADD COLUMN c INT", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope ADD COLUMN c nosuchtype", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope ADD COLUMN c INT, DROP COLUMN d", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS ONLY public.nope DROP CONSTRAINT IF EXISTS nope_pkey", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS ONLY nope ADD CONSTRAINT x PRIMARY KEY (a)", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES b (c)", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nosuch.nope RENAME TO other", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope RENAME CONSTRAINT a TO b", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope OWNER TO ann", "ALTER TABLE"),
+            ("/* a dump */ alter table if exists nope alter column a type bigint;", "ALTER TABLE"),
+            ("ALTER VIEW IF EXISTS nope RENAME TO other", "ALTER VIEW"),
+            ("ALTER INDEX IF EXISTS nope RENAME TO other", "ALTER INDEX"),
+            ("ALTER SEQUENCE IF EXISTS nope RESTART WITH 4", "ALTER SEQUENCE"),
+        ] {
+            assert_eq!(client.ask(sql).await, [nope.to_string(), format!("C {tag}"), "Z I".into()], "{sql}");
+            assert!(client.prepared(sql).await.iter().any(|m| m == nope), "{sql}, prepared");
+        }
+        assert!(client.ask("ALTER TABLE IF EXISTS nope FROBNICATE").await[0].starts_with("E 42601 "));
+        assert!(client.ask("ALTER TABLE nope ADD COLUMN c INT").await[0].starts_with("E 42P01 "));
+        for sql in ["CREATE TABLE there (a INT)", "ALTER TABLE IF EXISTS there ADD COLUMN b INT", "BEGIN"] {
+            assert!(client.ask(sql).await[0].starts_with("C "), "{sql}");
+        }
+        assert_eq!(client.ask("ALTER TABLE IF EXISTS nope ADD COLUMN c INT").await, [nope, "C ALTER TABLE", "Z T"]);
+        for sql in ["CREATE TABLE made (a INT)", "ALTER TABLE IF EXISTS made ADD COLUMN b INT", "INSERT INTO made (a, b) VALUES (1, 2)", "DROP TABLE there"] {
+            assert!(client.ask(sql).await[0].starts_with("C "), "{sql}");
+        }
+        assert_eq!(client.ask("ALTER TABLE IF EXISTS there ADD COLUMN c INT").await[0], r#"N 00000 relation "there" does not exist, skipping"#);
+        assert_eq!(client.ask("ROLLBACK").await, ["C ROLLBACK", "Z I"]);
+        assert_eq!(client.value("SELECT count(b) FROM there").await, "0");
+        for sql in ["ALTER TABLE IF EXISTS there ADD COLUMN c INT", "ALTER TABLE IF EXISTS nope ADD COLUMN c INT"] {
+            let who = crate::routines::Who::signed(crate::auth::Principal::token(crate::auth::Role::Read), crate::auth::Role::Read, false);
+            let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
+            let e = Box::pin(crate::statement::run_rows(&app, req, crate::statement::How::NONE, who)).await.map(|_| ()).expect_err(sql);
+            assert_eq!(crate::codes::of(&e), "42501", "{sql}: {e:#}");
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// SET CONSTRAINTS, as Postgres 16 answers it over constraints none of which is DEFERRABLE: IMMEDIATE is done already, DEFERRED
+    /// by name is refused, and so is a name none has. ALL DEFERRED says that nothing is.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_constraints_says_what_is_true_of_each() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        client.ask(r#"CREATE TABLE t (a INT, CONSTRAINT positive CHECK (a > 0), CONSTRAINT "One" UNIQUE (a))"#).await;
+        let outside = "N 25P01 SET CONSTRAINTS can only be used in transaction blocks";
+        assert_eq!(client.ask("SET CONSTRAINTS ALL IMMEDIATE").await, [outside, "C SET CONSTRAINTS", "Z I"]);
+        assert_eq!(client.ask("SET CONSTRAINTS ALL DEFERRED").await, [outside, "C SET CONSTRAINTS", "Z I"]);
+        client.ask("BEGIN").await;
+        for sql in ["SET CONSTRAINTS ALL IMMEDIATE", r#"set constraints positive, public."One" immediate;"#] {
+            assert_eq!(client.ask(sql).await, ["C SET CONSTRAINTS", "Z T"], "{sql}");
+            assert!(client.prepared(sql).await.iter().any(|m| m == "C SET CONSTRAINTS"), "{sql}, prepared");
+        }
+        let said = client.ask("SET CONSTRAINTS ALL DEFERRED").await;
+        assert!(said[0].starts_with("N 00000 SET CONSTRAINTS ALL DEFERRED: no constraint here is DEFERRABLE") && said[1..] == ["C SET CONSTRAINTS", "Z T"], "{said:?}");
+        client.ask("CREATE TABLE own (a INT, CONSTRAINT its_own UNIQUE (a))").await;
+        assert_eq!(client.ask("SET CONSTRAINTS its_own IMMEDIATE").await, ["C SET CONSTRAINTS", "Z T"], "a table of its transaction");
+        client.ask("ROLLBACK").await;
+        for (sql, refused) in [
+            ("SET CONSTRAINTS nope IMMEDIATE", r#"E 42704 constraint "nope" does not exist"#),
+            ("SET CONSTRAINTS positive, nope IMMEDIATE", r#"E 42704 constraint "nope" does not exist"#),
+            ("SET CONSTRAINTS one IMMEDIATE", r#"E 42704 constraint "one" does not exist"#),
+            ("SET CONSTRAINTS its_own IMMEDIATE", r#"E 42704 constraint "its_own" does not exist"#),
+            (r#"SET CONSTRAINTS "One" DEFERRED"#, r#"E 42809 constraint "One" is not deferrable"#),
+            ("SET CONSTRAINTS nosuch.positive IMMEDIATE", r#"E 3F000 schema "nosuch" does not exist"#),
+            ("SET CONSTRAINTS ALL", "E 42601 "),
+            ("SET CONSTRAINTS ALL, positive IMMEDIATE", "E 42601 "),
+        ] {
+            client.ask("BEGIN").await;
+            let said = client.ask(sql).await;
+            assert!(said[0].starts_with(refused), "{sql}: {said:?}");
+            client.ask("ROLLBACK").await;
+        }
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);
     }
@@ -21315,31 +21454,116 @@ mod tests {
         .await
     }
 
-    /// `TRUNCATE … RESTART IDENTITY` where others are written with it: in a client's transaction it is refused by name with nothing
-    /// emptied, and sent with others and no BEGIN it lands them and runs by itself, so that no error after it brings back rows
-    /// whose ids are given again. Of a table with no identity the words ask nothing, and it is held with the rest.
+    /// `TRUNCATE … RESTART IDENTITY` in a client's transaction (Django's flush; `txn::restart`): its own rows are numbered from the
+    /// start at once, everyone else's go on until its COMMIT is in, and then go on after its rows; a ROLLBACK, or one TO a
+    /// savepoint before it, leaves the counters as they were. As Postgres 16 answers each, but for what is refused by name.
     #[tokio::test]
-    async fn a_truncate_that_restarts_ids_is_in_no_transaction_of_others() {
+    async fn a_truncate_restarts_ids_with_its_transaction() {
         async {
             let (app, marks) = lake_app().await;
-            let run = |sql: &'static str| Box::pin(in_session_rows(&app, "s1", sql));
-            let all = |sqls: Vec<&'static str>| async move {
-                for sql in sqls {
-                    run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-                }
-            };
-            all(vec!["CREATE TABLE t (id BIGINT GENERATED BY DEFAULT AS IDENTITY, v INT)", "CREATE TABLE plain (v INT)", "INSERT INTO t (v) VALUES (1), (2)", "INSERT INTO plain VALUES (1)"]).await;
-            for sql in ["TRUNCATE TABLE t RESTART IDENTITY", "TRUNCATE plain, t RESTART IDENTITY"] {
-                all(vec!["BEGIN"]).await;
-                let e = run(sql).await.expect_err(sql);
-                assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains("ALTER SEQUENCE t_id_seq RESTART"), "{sql}: {e:#}");
-                all(vec!["ROLLBACK"]).await;
+            let run = |session: &'static str, sql: &'static str| Box::pin(in_session_rows(&app, session, sql));
+            for sql in ["CREATE TABLE t (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, v INT)", "CREATE TABLE u (id BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 5), v INT)",
+                "CREATE TABLE plain (v INT)", "CREATE TABLE once (id BIGINT GENERATED BY DEFAULT AS IDENTITY, v INT UNIQUE)", "INSERT INTO plain VALUES (1)", "INSERT INTO t (v) VALUES (1), (2), (3)", "INSERT INTO u (v) VALUES (1), (2)"] {
+                run("s1", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            assert_eq!((run("SELECT count(*) FROM t").await.unwrap(), run("SELECT count(*) FROM plain").await.unwrap()), ("2".into(), "1".into()), "nothing emptied");
-            all(vec!["BEGIN", "TRUNCATE plain RESTART IDENTITY", "ROLLBACK"]).await;
-            assert_eq!(run("SELECT count(*) FROM plain").await.unwrap(), "1", "no identity: held with the rest");
-            all(vec!["TRUNCATE plain, t RESTART IDENTITY", "INSERT INTO t (v) VALUES (4)"]).await;
-            assert_eq!(run("SELECT id FROM t").await.unwrap(), "1");
+            for (session, sql, answer) in [
+                ("s1", "BEGIN", ""),
+                ("s1", "INSERT INTO t (v) VALUES (9) RETURNING id", "4"),
+                ("s1", "TRUNCATE t, plain, u RESTART IDENTITY", ""),
+                ("s1", "SELECT last_value, is_called FROM t_id_seq", "1 false"),
+                ("s1", "INSERT INTO t (v) VALUES (4), (5) RETURNING id", "1\n2"),
+                ("s1", "INSERT INTO u (v) SELECT v FROM generate_series(4, 5) AS s(v) RETURNING id", "10\n15"),
+                ("s1", "SELECT currval('t_id_seq'), lastval()", "2 15"),
+                ("s2", "INSERT INTO t (v) VALUES (0) RETURNING id", "5"),
+                ("s2", "DELETE FROM t WHERE id = 5", ""),
+                ("s2", "SELECT count(*) FROM t", "3"),
+                ("s1", "COMMIT", ""),
+                ("s2", "INSERT INTO t (v) VALUES (6) RETURNING id", "3"),
+                ("s1", "INSERT INTO u (v) VALUES (6) RETURNING id", "20"),
+                ("s1", "SELECT count(*) FROM plain", "0"),
+                // (rolled back, whole or to a savepoint before it: the ids go on)
+                ("s1", "BEGIN", ""),
+                ("s1", "TRUNCATE t RESTART IDENTITY", ""),
+                ("s1", "INSERT INTO t (v) VALUES (7) RETURNING id", "1"),
+                ("s1", "ROLLBACK", ""),
+                ("s1", "INSERT INTO t (v) VALUES (8) RETURNING id", "4"),
+                ("s1", "BEGIN", ""),
+                ("s1", "SAVEPOINT a", ""),
+                ("s1", "TRUNCATE t RESTART IDENTITY", ""),
+                ("s1", "INSERT INTO t (v) VALUES (7) RETURNING id", "1"),
+                ("s1", "ROLLBACK TO a", ""),
+                ("s1", "INSERT INTO t (v) VALUES (9) RETURNING id", "5"),
+                ("s1", "COMMIT", ""),
+                ("s1", "SELECT count(*), max(id) FROM t", "5 5"),
+                // (a setval after it is the transaction's too)
+                ("s1", "BEGIN", ""),
+                ("s1", "TRUNCATE t RESTART IDENTITY", ""),
+                ("s1", "SELECT setval('t_id_seq', 40)", "40"),
+                ("s1", "INSERT INTO t (v) VALUES (1) RETURNING id", "41"),
+                ("s1", "COMMIT", ""),
+                ("s2", "INSERT INTO t (v) VALUES (2) RETURNING id", "42"),
+                // (tables that hold nothing: the counters are all it changes)
+                ("s1", "DELETE FROM t", ""),
+                ("s1", "BEGIN", ""),
+                ("s1", "TRUNCATE t RESTART IDENTITY", ""),
+                ("s1", "COMMIT", ""),
+                ("s2", "INSERT INTO t (v) VALUES (1) RETURNING id", "1"),
+                // (dropped and made again in the same transaction: the new table's rows are counted by its own)
+                ("s1", "BEGIN", ""),
+                ("s1", "TRUNCATE t RESTART IDENTITY", ""),
+                ("s1", "DROP TABLE t", ""),
+                ("s1", "CREATE TABLE t (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, v INT)", ""),
+                ("s1", "INSERT INTO t (v) VALUES (1), (2) RETURNING id", "1\n2"),
+                ("s1", "COMMIT", ""),
+                ("s1", "INSERT INTO t (v) VALUES (3) RETURNING id", "3"),
+                // (sent with no BEGIN, it runs by itself, as before)
+                ("s1", "TRUNCATE plain, t RESTART IDENTITY", ""),
+                ("s1", "INSERT INTO t (v) VALUES (4) RETURNING id", "1"),
+            ] {
+                let said = run(session, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert!(answer.is_empty() || said == answer, "{session}: {sql}: {said}");
+            }
+            run("s1", "BEGIN").await.unwrap();
+            run("s1", "TRUNCATE t RESTART IDENTITY").await.unwrap();
+            let e = run("s1", "ALTER SEQUENCE t_id_seq RESTART WITH 70").await.expect_err("everyone's counter");
+            assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains("setval('t_id_seq', n, false)"), "{e:#}");
+            run("s1", "ROLLBACK").await.unwrap();
+            run("s1", "BEGIN").await.unwrap();
+            run("s1", "TRUNCATE once RESTART IDENTITY").await.unwrap();
+            assert_eq!(in_named(&app, "s1", crate::txn::counts_for_all(&app.lake, "plain")).await.map_err(|e| crate::codes::of(&e)), Ok(()));
+            assert_eq!(in_named(&app, "s1", crate::txn::counts_for_all(&app.lake, "once")).await.map_err(|e| crate::codes::of(&e)), Err("0A000"));
+            run("s1", "ROLLBACK").await.unwrap();
+            // (its node stopped once the COMMIT is in, before the counter was put back: the ids go on after its 100 rows', here and
+            // on a node whose block is from before)
+            let mut own = crate::seq::restarted(&app.lake, "once_id_seq").await.unwrap().unwrap();
+            assert_eq!(run("s1", "INSERT INTO once (v) VALUES (1) RETURNING id").await.unwrap(), "1"); // (this node's block has 31 more)
+            crate::sequencer::take(&mut own, "once_id_seq", 100).unwrap();
+            crate::seq::cleared(&app.lake, &[("once_id_seq".to_string(), own)].into()).await.unwrap();
+            assert_eq!(run("s1", "INSERT INTO once (v) VALUES (2) RETURNING id").await.unwrap(), "101");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// Each write of a WITH, and the one after it, by its table's alias, written with AS or not, over a quoted name or a plain one
+    /// (`friendly::unalias`), as a write alone has it. (With no alias, or by `UPDATE … FROM`, they ran already.)
+    #[tokio::test]
+    async fn a_writes_alias_in_a_with_means_its_table() {
+        async {
+            let (app, marks) = lake_app().await;
+            for (sql, answer) in [
+                (r#"CREATE TABLE "Books" ("Id" BIGINT PRIMARY KEY, "Price" INT)"#, ""),
+                (r#"INSERT INTO "Books" VALUES (1, 1), (2, 2)"#, ""),
+                ("CREATE TABLE w (id BIGINT PRIMARY KEY, v INT)", ""),
+                ("INSERT INTO w VALUES (1, 1), (2, 2), (3, 3)", ""),
+                ("WITH x AS (UPDATE w AS a SET v = a.v + 10 WHERE a.id = 1 RETURNING a.id, a.v) SELECT * FROM x", "1 11"),
+                (r#"WITH x AS (UPDATE "Books" b SET "Price" = b."Price" + 1 WHERE b."Id" = 2 RETURNING b."Id") DELETE FROM w d WHERE d.id IN (SELECT "Id" FROM x)"#, ""),
+                ("SELECT id, v FROM w ORDER BY id", "1 11\n3 3"),
+                (r#"SELECT * FROM "Books" ORDER BY "Id""#, "1 1\n2 3"),
+            ] {
+                let said = in_session_rows(&app, "s", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert!(answer.is_empty() || said == answer, "{sql}: {said}");
+            }
             marks.abort();
         }
         .await
@@ -21710,6 +21934,7 @@ mod tests {
             // (a transaction's CREATE TABLE … AS is made under another name first, and says it of its own: `replace::named`)
             for (sql, code, about) in [
                 ("CREATE TABLE s.x (id BIGINT NOT NULL) AS SELECT CAST(NULL AS BIGINT) AS id", "23502", About::column("s.x", "id")),
+                ("CREATE TABLE s.x (id BIGINT CONSTRAINT x_key PRIMARY KEY) AS SELECT CAST(v AS BIGINT) AS id FROM (VALUES (1), (1)) t (v)", "23505", About::constraint("s.x", "x_key")),
                 ("CREATE TABLE s.x (id BIGINT, CONSTRAINT big CHECK (id > 5)) AS SELECT CAST(1 AS BIGINT) AS id", "23514", About::constraint("s.x", "big")),
             ] {
                 Box::pin(in_session(&app, "s1", "BEGIN")).await.unwrap();
@@ -21718,6 +21943,17 @@ mod tests {
                 assert!(!format!("{e:#}").contains("$new-"), "{e:#}");
                 Box::pin(in_session(&app, "s1", "ROLLBACK")).await.unwrap();
             }
+            // (a key's own name, in a table a transaction made and in a session's)
+            for sql in ["BEGIN", "CREATE TABLE s.y (id BIGINT, CONSTRAINT y_key PRIMARY KEY (id))"] {
+                Box::pin(in_session(&app, "s1", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let e = Box::pin(in_session(&app, "s1", "INSERT INTO s.y VALUES (1), (1)")).await.expect_err("one key twice");
+            assert_eq!(crate::codes::about(&e), Some(&About::constraint("s.y", "y_key")), "{e:#}");
+            for sql in ["ROLLBACK", "CREATE TEMP TABLE own (id BIGINT CONSTRAINT own_key PRIMARY KEY)"] {
+                Box::pin(in_session(&app, "s1", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let e = Box::pin(in_session(&app, "s1", "INSERT INTO own VALUES (1), (1)")).await.expect_err("one key twice");
+            assert_eq!(crate::codes::about(&e), Some(&About::constraint("pg_temp.own", "own_key")), "{e:#}");
             marks.abort();
         }
         .await

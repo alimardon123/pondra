@@ -582,6 +582,7 @@ struct Kept {
     indexes: Vec<KeptIndex>, // the indexes it made, in order: its own until COMMIT, written at once by `made_at_once`
     own: Vec<Pointed>,       // the own tables it wrote (I9t), in the order of their first INSERT: their pointers moved at COMMIT
     fed: Vec<(crate::column_lineage::Write, crate::rights::Scope)>, // the writes whose column lineage is noted at COMMIT (`fed_at_commit`): ROLLBACK forgets them
+    restarted: BTreeMap<String, crate::seq::Sequence>, // the counters its TRUNCATE … RESTART IDENTITY started again, as its own rows count them: everyone's once its COMMIT is in (`restart`)
 }
 
 /// The name a table's kept copy says dropped it (`ddl::Dropped::by`), of who did, `by`: the node's own (`auth::user_named`) for none.
@@ -2123,7 +2124,7 @@ async fn links_sent(lake: &Lake) -> Result<()> {
 async fn link_kept(lake: &Lake, name: &str, at: Option<usize>, mut link: Constraint) -> Result<Constraint> {
     use crate::codes::coded;
     let mut m = (*made_in(lake, name).context(NO_SESSION)?).clone();
-    ensure!(!crate::constraints::taken(&m, &link.name), coded("42710", format!("constraint \"{}\" for relation \"{name}\" already exists", link.name)));
+    ensure!(!crate::constraints::taken(name, &m, &link.name), coded("42710", format!("constraint \"{}\" for relation \"{name}\" already exists", link.name)));
     let columns = link.columns.iter().map(|c| m.stored(c).map(str::to_string).ok_or_else(|| coded("42703", format!("column \"{c}\" of relation \"{name}\" does not exist")))).collect::<Result<Vec<_>>>()?;
     crate::constraints::link_to(lake, name, &m, &mut link).await?;
     let at = at.unwrap_or(usize::MAX).min(m.constraints.len());
@@ -3059,6 +3060,60 @@ pub fn began<F: Future>(id: Option<String>, f: F) -> impl Future<Output = F::Out
 /// The transaction the current statement began in (`began`), if it began in one.
 fn began_id() -> Option<String> { BEGAN.try_with(|b| b.clone()).ok().flatten() }
 
+/// `TRUNCATE … RESTART IDENTITY` in this session's transaction (`write::truncate_each`): the counters `names` start again for its
+/// own rows, by its own copies of them, and everyone else's go on until its COMMIT is in (`commit_here`), which puts them where its rows
+/// left off. So a ROLLBACK, or one TO a savepoint before it, leaves them as they were, and no id its rows took comes again.
+pub async fn restart(lake: &Lake, names: Vec<String>) -> Result<()> {
+    for name in names {
+        if let Some(s) = crate::seq::restarted(lake, &name).await? {
+            with_own(|t| t.kept.restarted.insert(name, s))?;
+        }
+    }
+    Ok(())
+}
+
+/// Before a TRUNCATE takes the rows whose ids it starts again (`restart`): the counters' names are this session's transaction's until it
+/// ends, as a table's is by LOCK TABLE (`lock_tables`). So two that start one again run one after the other, as Postgres's do, and
+/// the second takes the first's rows too: side by side, each would number its own from the start.
+pub async fn restarts(app: &crate::app::App, names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let own = with_own(|t| {
+        t.locked = true; // (set first: a wait that fails still lets go of what it took)
+        t.id.clone()
+    })?;
+    let Some(id) = own else { return Ok(()) };
+    let at = crate::locks::take_on(app, &id, names, lock_wait(), None).await?;
+    with_own(|t| {
+        if t.level == Level::Committed {
+            t.snapshot = t.snapshot.max(at); // (the statement reads what its lock was granted at, as `read_keys`)
+        }
+    })?;
+    Ok(())
+}
+
+/// `f` on the counter `name` of `lake` as this session's transaction counts it, where it started it again (`restart`).
+pub fn own_counter<R>(lake: &Lake, name: &str, f: impl FnOnce(&mut crate::seq::Sequence) -> R) -> Result<Option<R>> {
+    let own = with_own(|t| match t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
+        true => t.kept.restarted.get_mut(name).map(f),
+        false => None,
+    })?;
+    Ok(own.flatten())
+}
+
+/// Refused (0A000) where this session's transaction started table `name`'s ids again (`restart`), for a COPY whose rows go in at
+/// once (`copy_kept`): numbered as the transaction counts, they would have ids that a ROLLBACK gives back to the old rows.
+pub async fn counts_for_all(lake: &Lake, name: &str) -> Result<()> {
+    let own = with_txn(|t| t.kept.restarted.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    if own.is_empty() {
+        return Ok(());
+    }
+    let numbered = crate::write::entry_as_read(lake, None, name).await?.is_some_and(|m| m.list().columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| own.contains(&i.sequence))));
+    ensure!(!numbered, crate::codes::coded("0A000", format!("COPY {name}: it runs at once here, and this transaction started its ids again (TRUNCATE … RESTART IDENTITY): COMMIT first, or INSERT the rows")));
+    Ok(())
+}
+
 /// The error for a statement that outlived its transaction (25000).
 fn ended_since() -> anyhow::Error { crate::codes::coded("25000", "the transaction this statement began in has ended") }
 
@@ -3189,6 +3244,49 @@ pub fn mark_locked() {
     with_txn(|t| t.locked = true);
 }
 
+/// The constraints a `SET CONSTRAINTS` names (`set::constraints`), as Postgres asks for them: each is there (42704), in its schema
+/// or in one of the session's path, and none is deferred, as none here is DEFERRABLE (42809; `rules::create` refuses one that says
+/// so). IMMEDIATE is what each is already. Read from Postgres's catalog, which has this transaction's own tables too.
+pub async fn constraints_set(app: &crate::app::App, names: &[ObjectName], deferred: bool, scope: &crate::rights::Scope) -> Result<()> {
+    use crate::text::plain_lit;
+    for name in names {
+        let full = crate::text::object(name);
+        let (within, short) = match full.rsplit_once('.') {
+            Some((schema, short)) => (format!("connamespace = {}::regnamespace", plain_lit(&crate::objects::ident(schema))), short),
+            None => ("pg_table_is_visible(conrelid)".to_string(), full.as_str()),
+        };
+        let found = app.query(&format!("SELECT 1 FROM pg_constraint WHERE conname = {} AND {within}", plain_lit(short)), None, scope).await?;
+        if !found.iter().any(|b| b.num_rows() > 0) {
+            return Err(crate::codes::coded("42704", format!("constraint \"{short}\" does not exist")));
+        }
+        if deferred {
+            return Err(crate::codes::coded("42809", format!("constraint \"{short}\" is not deferrable")));
+        }
+    }
+    Ok(())
+}
+
+/// `LOCK TABLE` in a mode that keeps itself out (`set::lock`): each table's name is locked for this session's transaction, as a
+/// row's is (`locks::resources`: a row's lock names its key too), until it ends. So another session's LOCK of the table in such
+/// a mode waits, as `lock_timeout` or NOWAIT says; its reads and writes ask no such lock, which the notice says. A Query of
+/// several statements holds it in the transaction of theirs. Refused (25P01) where there is none to hold it: a script's statements
+/// and a DO's or a procedure's each commit by themselves, and would run on as if the table were locked.
+pub async fn lock_tables(app: &crate::app::App, tables: &[String], nowait: bool) -> Result<()> {
+    if sent_together() {
+        together(app).await?;
+    }
+    // (marked first: a wait that fails still lets go of the locks it took, at the transaction's end)
+    let own = with_own(|t| {
+        t.locked = true;
+        t.id.clone()
+    })?;
+    let Some(id) = own else { return Err(crate::rules::txn::outside("LOCK TABLE")) };
+    let wait = if nowait { Some(Duration::ZERO) } else { lock_wait() };
+    crate::locks::take_on(app, &id, tables, wait, None).await?;
+    crate::routines::heard(crate::answer::Notice::notice(crate::rules::txn::locked(tables)));
+    Ok(())
+}
+
 /// Every transaction's row locks in `at`'s book, marked as let go: the node is stopping, and they go to their leaders
 /// (`locks::release_all`).
 pub fn unlock_all(at: &crate::temp::Sessions) -> Vec<Place> {
@@ -3302,6 +3400,13 @@ pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<St
     for table in ddl_tables(stmt) {
         if let (None, name) = crate::ddl::resolve(&app.lake, &table).await? {
             names.push(name); // (an attached lake's table isn't this transaction's)
+        }
+    }
+    if let Stmt::Ddl(ddl) = stmt {
+        if let [crate::ddl::Ddl::Sequence(crate::seq::Change::Alter { name, .. })] = &ddl[..] {
+            // (it would move everyone's, which this transaction's COMMIT then moves again)
+            let own = crate::ddl::local(&app.lake, name).is_some_and(|name| with_txn(|t| t.kept.restarted.contains_key(&name)).unwrap_or(false));
+            ensure!(!own, crate::codes::coded("0A000", format!("ALTER SEQUENCE {name}: this transaction started it again (TRUNCATE … RESTART IDENTITY), which its COMMIT keeps: setval('{name}', n, false) moves it here, or COMMIT first")));
         }
     }
     if let Some(name) = with_txn(|t| names.iter().find(|n| t.tables.get(*n).is_some_and(pending) || t.kept.own.iter().any(|p| p.pointer.table == **n)).cloned()).flatten() {
@@ -3479,7 +3584,7 @@ fn pending(c: &Changes) -> bool { !c.new.is_empty() || !c.old.is_empty() }
 fn ddl_tables(stmt: &Stmt) -> Vec<String> {
     match stmt {
         Stmt::Create(c) => vec![crate::text::object(&c.name)],
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![t.clone()],
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) => vec![t.clone()],
         Stmt::Ddl(ds) => ds.iter().flat_map(ddl_names).collect(),
         _ => vec![],
     }
@@ -4809,6 +4914,10 @@ pub struct Commit {
     /// lake is at `format::AUTHORS` (`write::to_leader`): a leader from step 10 until then refuses a field it doesn't know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<crate::log::By>,
+    /// The counters its `TRUNCATE … RESTART IDENTITY` started again (`restart`), as its own rows left them: everyone's once it is in,
+    /// and before its locks go (`commit_here`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub restarted: BTreeMap<String, crate::seq::Sequence>,
     /// The name each table its CREATE TABLEs made under a hidden name has once committed, by the hidden one (`made_rows`): what its
     /// checks' findings are kept under (`pondra.rejects` shows a table's by its name).
     #[serde(skip)]
@@ -4885,6 +4994,7 @@ impl Commit {
             load_rows: BTreeMap::new(),
             found: BTreeMap::new(),
             by: self.by.clone(),
+            restarted: BTreeMap::new(),
             shown: hidden.iter().map(|(to, from)| (from.clone(), to.clone())).collect(),
         };
         for i in (0..self.tables.len()).rev() {
@@ -5017,6 +5127,9 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
         return Ok(("ROLLBACK", None, j!({})));
     }
     if only_read(&t) {
+        if !t.kept.restarted.is_empty() {
+            go_on(started_again(&app.lake, std::mem::take(&mut t.kept.restarted)).await); // (a TRUNCATE of tables that held no rows; before its locks go, as `commit_here`)
+        }
         release_txn(&t);
         noted(app, std::mem::take(&mut t.kept.fed)).await; // (a write of no rows: noted as one outside a transaction is)
         return Ok(("COMMIT", None, j!({})));
@@ -5055,7 +5168,7 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
     let found = t.tables.iter().filter(|(_, c)| !c.found.is_empty()).map(|(n, c)| (n.clone(), c.found.clone())).collect();
     let met = t.tables.iter().filter_map(|(n, c)| Some((n.clone(), c.made_for.met()?))).collect();
     let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let mut c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), shown: BTreeMap::new() };
+    let mut c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), restarted: std::mem::take(&mut t.kept.restarted), shown: BTreeMap::new() };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => {
@@ -5070,14 +5183,35 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
     if sent.as_ref().is_err_and(|e| !crate::log::unanswered(e)) {
         release_txn(&t); // (no answer came: its commit may still be under way there, so its locks wait for their lease)
     }
-    let sent = sent?;
+    let mut sent = sent?;
     noted(app, std::mem::take(&mut t.kept.fed)).await;
     // (the tables its staged CREATE TABLEs made are named now: those it dropped since go as `t` does, `Staged`)
     for s in t.staged.iter_mut().filter(|s| t.kept.renamed.iter().any(|r| r.made && r.from == s.name)) {
         s.drop = None;
     }
     crate::write::seen_here(app).await; // (the next statement here reads it)
+    if let Some(Value::String(why)) = sent.as_object_mut().and_then(|o| o.remove(GO_ON)) {
+        go_on(Some(why));
+    }
     Ok(("COMMIT", None, sent))
+}
+
+/// What the leader's answer to a COMMIT says of the counters it couldn't put back (`started_again`).
+const GO_ON: &str = "ids_go_on";
+
+/// The counters `own` that a transaction started again (`restart`) are everyone's, its rows being in. Those that can't be go on after
+/// its rows' ids (`seq::cleared`), as the answer says for a warning (`go_on`): the rows are committed.
+async fn started_again(lake: &Lake, own: BTreeMap<String, crate::seq::Sequence>) -> Option<String> {
+    let names = own.keys().cloned().collect::<Vec<_>>().join(", ");
+    let e = Box::pin(crate::seq::put_back(lake, own)).await.err()?;
+    Some(format!("{names}: the ids go on, not started again by TRUNCATE … RESTART IDENTITY, whose rows are gone: {e:#}"))
+}
+
+/// Warns the client of what `started_again` says.
+fn go_on(why: Option<String>) {
+    if let Some(why) = why {
+        crate::routines::heard(crate::answer::Notice::warning(why));
+    }
 }
 
 /// What a job names a transaction of its own (`alone`): its commit is producer `txn:{this}:{table}`.
@@ -5213,16 +5347,21 @@ impl Drop for CommitLocks<'_> {
 }
 
 /// Leader: checks the transaction against what committed since the points it read at, and writes it as one flush (a
-/// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer (`CommitLocks`).
-pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, c: Commit) -> Result<Value> {
+/// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer (`CommitLocks`). The counters it
+/// started again are everyone's by then (`Commit::restarted`): who waited for one of its locks numbers rows after its own.
+pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, mut c: Commit) -> Result<Value> {
     let mut locks = CommitLocks { lake, id: c.id.clone(), done: Done::default() };
+    let restarted = std::mem::take(&mut c.restarted);
+    if !restarted.is_empty() {
+        Box::pin(crate::seq::cleared(lake, &restarted)).await?;
+    }
     let tables: Vec<String> = c.tables.iter().map(|(name, _, _)| name.clone()).collect();
     let moved: Vec<String> = c.own.iter().map(|p| p.table.clone()).collect(); // (taken before `write_changes` takes `c`)
     // (ADR-067 §7: autocommitted appends to these tables land before this commit reads them, or after it: never between)
     // (a table a view follows: the whole lock, which sees every commit before it, as a GROUP BY view may work its groups out
     // again from what the lake holds, M18a; a turn doesn't see the commits in flight. A failed look takes the whole lock too)
     let alone = c.rows_alone() && !crate::views::any_followed(lake, &tables).await.unwrap_or(true);
-    let out = match alone {
+    let mut out = match alone {
         // (rows alone, as most commits are: checked and queued in a turn of the lake's lock, and waited for outside it, so the
         // commits of transactions that write other rows share a flush: group commit, `lake_lock::LakeLock`)
         true => {
@@ -5241,6 +5380,15 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         }
     };
     locks.done.queued &= out.as_ref().is_err_and(crate::log::unanswered);
+    match &mut out {
+        // (sent again, it leaves them: rows written since have ids by now)
+        Ok(said) if !restarted.is_empty() && said["duplicate"] != true => {
+            if let Some(why) = started_again(lake, restarted).await {
+                said[GO_ON] = j!(why);
+            }
+        }
+        _ => {}
+    }
     drop(locks);
     if out.is_ok() {
         for name in &moved {
@@ -6040,6 +6188,9 @@ mod tests {
     fn a_commit_an_older_leader_would_drop_part_of_goes_where_it_is_refused() -> Result<()> {
         let plain: Commit = serde_json::from_str(r#"{"id": "a", "tables": [["t", "", ""]]}"#)?;
         let kept: Commit = serde_json::from_str(r#"{"id": "a", "tables": [], "made": [["t", "{}"]]}"#)?;
+        let again: Commit = serde_json::from_str(r#"{"id": "a", "tables": [["t", "", ""]], "restarted": {"t_id_seq": {"declared": [], "last": 2, "called": true, "version": 7, "owned": "t.id"}}}"#)?;
+        assert!(Commit::kept(&serde_json::to_value(&again)?), "the ids it started again, which would go on");
+        assert_eq!(Commit::sent(&serde_json::to_vec(&again)?)?.restarted["t_id_seq"].last, 2, "and this release's leader reads them");
         assert!(!Commit::kept(&serde_json::to_value(&plain)?) && Commit::kept(&serde_json::to_value(&kept)?));
         let loads: Commit = serde_json::from_str(r#"{"id": "a", "tables": [], "loads": {"t": ["", ""]}}"#)?;
         assert!(Commit::kept(&serde_json::to_value(&loads)?), "a keyed COPY's rows, and any field a leader before step 10 skips");

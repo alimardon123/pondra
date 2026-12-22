@@ -130,7 +130,8 @@ fn fact(name: Option<String>, kind: Kind, columns: Vec<String>, references: Opti
     Constraint { name, kind, columns, references, enforced: false, on: None, full: false, index: false, id: String::new() }
 }
 
-fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
+/// Refuses a constraint said DEFERRABLE, a key too: none is, which `SET CONSTRAINTS` goes by.
+pub(crate) fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
     match c {
         Some(c) if c.deferrable == Some(true) => Err(crate::codes::coded("0A000", "DEFERRABLE: a constraint is checked at each statement; leave it out, as it is by default")),
         Some(c) if c.initially == Some(ast::DeferrableInitial::Deferred) => Err(crate::codes::coded("0A000", "INITIALLY DEFERRED: a constraint is checked at each statement; write INITIALLY IMMEDIATE, or leave it out")),
@@ -211,6 +212,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
         order: columns.iter().map(|c: &crate::rules::Column| c.name.clone()).collect(),
         columns,
         key: d.key.clone(),
+        key_name: d.key_name.clone(),
         key_checked: d.keyed(),
         unique: d.constraints.iter().filter(|c| c.enforced && c.kind == Kind::Unique).map(|c| (c.name.clone(), c.columns.clone())).collect(),
         checks: d.checks.clone(),
@@ -592,6 +594,8 @@ pub(crate) fn kept_nowhere(names: &[&str]) {
 pub struct Declared {
     /// The enforced PRIMARY KEY's columns, the table's then the columns' (as written).
     pub key: Vec<String>,
+    /// The name the statement gives it (`CONSTRAINT pk PRIMARY KEY (…)`), empty when it gives none.
+    pub key_name: String,
     /// Each identity column (as written), with its options and whether it is ALWAYS.
     pub identity: BTreeMap<String, Identity>,
     /// The columns said NOT NULL (as written).
@@ -626,6 +630,13 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         _ => vec![],
     }).collect();
     key.extend(c.columns.iter().filter(|c| c.options.iter().any(|o| matches!(&o.option, ast::ColumnOption::PrimaryKey(pk) if !informational(&pk.characteristics)))).map(|c| ident(&c.name)));
+    let of_table = c.constraints.iter().filter_map(|k| match k { ast::TableConstraint::PrimaryKey(pk) => Some((pk, None)), _ => None });
+    let of_columns = c.columns.iter().flat_map(|c| &c.options).filter_map(|o| match &o.option { ast::ColumnOption::PrimaryKey(pk) => Some((pk, o.name.as_ref())), _ => None });
+    let enforced = of_table.chain(of_columns).find(|(pk, _)| !informational(&pk.characteristics));
+    if let Some((pk, _)) = enforced {
+        deferred(&pk.characteristics)?;
+    }
+    let key_name = enforced.and_then(|(pk, before)| pk.name.as_ref().or(before)).map(ident).unwrap_or_default();
     let identity: BTreeMap<String, Identity> = c.columns.iter().filter_map(|c| identity_of(c).transpose().map(|i| i.map(|i| (ident(&c.name), i)))).collect::<Result<_>>().map_err(definition)?;
     let not_null: Vec<String> = c.columns.iter().filter(|c| c.options.iter().any(|o| matches!(o.option, ast::ColumnOption::NotNull))).map(|c| ident(&c.name)).collect();
     let defaults: BTreeMap<String, String> = c.columns.iter().filter_map(|c| c.options.iter().find_map(|o| match &o.option {
@@ -682,9 +693,12 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     if let Some(k) = opts.keys().find(|k| !OPTIONS.contains(&k.as_str())) {
         return Err(crate::codes::coded("22023", format!("CREATE TABLE … WITH ({k} = …): tables take {}", OPTIONS.join(", ")))); // (invalid_parameter_value, as Postgres refuses an option it doesn't know)
     }
-    let mut d = Declared { key, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
+    let mut d = Declared { key, key_name, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
     d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.rsplit_once(':')).map(|(c, f)| (crate::text::unquoted(c), f.into())).collect(); // (the last `:`: a column's name may hold one, a function's never)
     d.constraints = constraints_of(c, &table, &links).map_err(definition)?;
+    if !d.key_name.is_empty() && (d.constraints.iter().any(|k| k.name == d.key_name) || d.checks.iter().any(|(n, _)| *n == d.key_name)) {
+        return Err(crate::codes::coded("42P07", format!("relation \"{}\" already exists", d.key_name))); // (a key is an index in Postgres, whose name is a relation's)
+    }
     Ok(d)
 }
 
@@ -1251,7 +1265,7 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 18] = [
+    const REFUSED: [(&str, &str, &str); 21] = [
         ("CREATE TABLE t (a INT) ON COMMIT DELETE ROWS", "42P16", "ON COMMIT can only be used on temporary tables"),
         ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a FOREIGN KEY is taken NOT ENFORCED"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
@@ -1270,6 +1284,9 @@ mod tests {
         ("CREATE TABLE t (a INT REFERENCES s (x) MATCH PARTIAL NOT ENFORCED)", "0A000", "MATCH PARTIAL not yet implemented"),
         ("CREATE TABLE t (a INT REFERENCES s (x) NOT ENFORCED DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),
         ("CREATE TABLE t (a INT UNIQUE INITIALLY DEFERRED)", "0A000", "INITIALLY DEFERRED: a constraint is checked at each statement"),
+        ("CREATE TABLE t (a INT, CONSTRAINT k PRIMARY KEY (a) DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),
+        ("CREATE TABLE t (a INT PRIMARY KEY INITIALLY DEFERRED)", "0A000", "INITIALLY DEFERRED: a constraint is checked at each statement"),
+        ("CREATE TABLE t (a INT, b INT, CONSTRAINT x PRIMARY KEY (a), CONSTRAINT x UNIQUE (b))", "42P07", "relation \"x\" already exists"),
     ];
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

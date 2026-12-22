@@ -144,7 +144,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    refuses a value given or set at every SQL door (428C9); loading doors (JSON, Arrow, Kafka,
    Flight, `COPY`) keep a given value, as Postgres's `COPY` does. `harness.py sequences`: with the
    numbers shared, "…RESTART…" hands out the old block; "after the leader is killed…" checks no
-   value comes twice.
+   value comes twice. A transaction's `TRUNCATE … RESTART IDENTITY` numbers its rows by its own copy of
+   the counter, one such transaction at a time (`txn::restarts`), and its COMMIT carries the copy: the
+   leader moves the counter past those rows before the commit (`seq::cleared`: a stop after it leaves a
+   gap), and back to them after it, before the transaction's locks go (`txn::commit_here`).
 235. **An index is an object, never a promise of speed** (`index.rs`, `ix/{schema.name}`): `CREATE
    INDEX` keeps its definition (keys over stored column names, so a rename is followed), says in a
    notice that nothing is built (files' ranges and `CLUSTER BY` are what skip data), and shares the

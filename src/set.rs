@@ -32,7 +32,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::logical_expr::{LogicalPlan, SetVariable, Statement as Plan};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, Reset, Set, Statement, Value, VisitorMut};
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
+use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
 use std::ops::ControlFlow;
 
 pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: a Postgres connection's, the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _), or a script's (send it with the statements that use it)";
@@ -90,22 +90,33 @@ async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::S
     Ok(())
 }
 
-/// `LOCK TABLE t [, …] IN … MODE` (pg_dump sends one for the tables it is about to read), checked as Postgres checks it: a
-/// transaction block (25P01), its tables (42P01) and what its asker holds on them (42501). The three weakest modes wait for
-/// nobody's rows and make nobody's wait, which holds here with no lock, so none is kept; what they also keep out in Postgres,
-/// another session's DROP, ALTER or TRUNCATE, nothing keeps out here (the site's change-rows page says what is read then). A
-/// stronger one would keep writes out too: refused by name.
-async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Result<()> {
+/// `LOCK TABLE t [, …] [IN … MODE]`, checked as Postgres checks it: a transaction block (25P01), its tables (42P01) and what
+/// its asker holds on them (42501). The three weakest modes (pg_dump's, for the tables it is about to read) wait for nobody's
+/// rows and make nobody's wait, which holds here with no lock, so none is kept; what they also keep out in Postgres, another
+/// session's DROP, ALTER or TRUNCATE, nothing keeps out here (the site's change-rows page says what is read then). The modes
+/// that keep each other out (ACCESS EXCLUSIVE, which none written is, and EF Core's migrations) answer the names to lock
+/// (`txn::lock_tables`), which the next session's LOCK in one of them waits for: two migrations run one after the other. SHARE
+/// keeps only writes out, as nothing here does: refused by name.
+async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Result<Vec<String>> {
     use crate::codes::coded;
+    use crate::rights::Privilege;
+    use ast::LockTableMode as Mode;
     if crate::temp::here().is_none_or(|n| crate::txn::lone(&n)) {
         return Err(crate::rules::txn::outside("LOCK TABLE"));
     }
-    let mode = l.lock_mode.clone().unwrap_or(ast::LockTableMode::AccessExclusive); // (Postgres's, where none is written)
-    let reads = match mode {
-        ast::LockTableMode::AccessShare => true,
-        ast::LockTableMode::RowShare | ast::LockTableMode::RowExclusive => false,
-        _ => return Err(coded("0A000", format!("LOCK TABLE … IN {mode} MODE isn't built here, as nothing locks a whole table: SELECT … FOR UPDATE locks the rows it returns until the COMMIT, and BEGIN ISOLATION LEVEL REPEATABLE READ reads every table as of one moment"))),
+    let mode = l.lock_mode.clone().unwrap_or(Mode::AccessExclusive); // (Postgres's, where none is written)
+    // (UPDATE or DELETE is enough for any mode, INSERT for the three weakest, SELECT for the first: `LockTableAclCheck`)
+    let any = Privilege::TABLE;
+    let (enough, or) = match mode {
+        Mode::AccessShare => (&any[..], "SELECT, INSERT, "),
+        Mode::RowShare | Mode::RowExclusive => (&any[1..], "INSERT, "),
+        Mode::Share => {
+            return Err(coded("0A000", "LOCK TABLE … IN SHARE MODE isn't built here, as nothing keeps a table's writes out: SELECT … FOR UPDATE locks the rows it returns until the COMMIT, and BEGIN ISOLATION LEVEL REPEATABLE READ reads every table as of one moment"))
+        }
+        _ => (&any[2..], ""),
     };
+    let keeps_out = !matches!(mode, Mode::AccessShare | Mode::RowShare | Mode::RowExclusive);
+    let mut names = vec![];
     for table in &l.tables {
         let name = crate::text::object(&table.name);
         if crate::pg_catalog::columns_of(&name).is_some() || crate::temp::made(&name).is_some() {
@@ -123,11 +134,37 @@ async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Resul
         }
         // (as grants name it: another lake's by the name it is attached as)
         let granted = if other.is_some() { format!("{}.{local}", name.split('.').next().unwrap_or_default()) } else { local.clone() };
-        // (SELECT is enough for ACCESS SHARE alone, any of the others for all three)
-        let holds = |p: &crate::rights::Privilege| (reads || *p != crate::rights::Privilege::Select) && scope.holds(p, &granted, other.is_some()) == Some(None);
-        ensure!(crate::rights::Privilege::TABLE.iter().any(holds), coded("42501", format!("permission denied for table {local}: LOCK TABLE … IN {mode} MODE needs {}INSERT, UPDATE or DELETE on it", if reads { "SELECT, " } else { "" })));
+        let holds = |p: &Privilege| scope.holds(p, &granted, other.is_some()) == Some(None);
+        ensure!(enough.iter().any(holds), coded("42501", format!("permission denied for table {local}: LOCK TABLE … IN {mode} MODE needs {or}UPDATE or DELETE on it")));
+        if keeps_out {
+            ensure!(other.is_none(), coded("0A000", format!("LOCK TABLE {granted}: an attached lake's table is locked on the lake that holds it")));
+            names.push(crate::txn::stored_as(lake, &local).unwrap_or(local));
+        }
     }
-    Ok(())
+    Ok(names)
+}
+
+/// `SET CONSTRAINTS ALL | name [, …] DEFERRED | IMMEDIATE`, which sqlparser doesn't read: the constraints it names (none: ALL), and
+/// whether it defers them. Django sends ALL IMMEDIATE, then ALL DEFERRED, to have what waits checked now: nothing waits here. None:
+/// another statement.
+fn constraints(sql: &str) -> Result<Option<(Vec<ast::ObjectName>, bool)>> {
+    if !crate::text::begins(&crate::text::first_words(sql, 2), &["SET", "CONSTRAINTS"]) {
+        return Ok(None);
+    }
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
+    p.next_token();
+    p.next_token();
+    if matches!(p.peek_token().token, Token::Eq) || p.peek_keyword(Keyword::TO) {
+        return Ok(None); // (`SET constraints = …`: a setting's, which no one has)
+    }
+    let names = match p.parse_keyword(Keyword::ALL) {
+        true => vec![],
+        false => p.parse_comma_separated(|p| p.parse_object_name(false))?,
+    };
+    let mode = p.expect_one_of_keywords(&[Keyword::DEFERRED, Keyword::IMMEDIATE])?;
+    let _ = p.consume_token(&Token::SemiColon);
+    p.expect_token(&Token::EOF)?;
+    Ok(Some((names, mode == Keyword::DEFERRED)))
 }
 
 /// What a VACUUM says it did (`statement`).
@@ -194,6 +231,8 @@ fn listed(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
 /// What a statement kept here comes to.
 pub enum Done {
     Said(Kind), // (its command tag)
+    Lock { tables: Vec<String>, nowait: bool }, // a `LOCK TABLE` whose tables' names the transaction is to lock (`txn::lock_tables`)
+    Constraints { names: Vec<ast::ObjectName>, deferred: bool }, // a `SET CONSTRAINTS`, whose names are looked for (`txn::constraints_set`)
     Run(String),        // an `EXECUTE`: this statement, run as if sent (the front reads it: a diff call its PREPARE left is answered there)
 }
 
@@ -235,6 +274,14 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     if crate::text::head(sql) == "unlisten" {
         Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql).and_then(crate::parsed::settled)?;
         return Ok(Done::Said(Kind::new("UNLISTEN")));
+    }
+    if let Some((names, deferred)) = constraints(sql)? {
+        if crate::temp::here().is_none_or(|n| crate::txn::lone(&n)) {
+            crate::routines::heard(crate::answer::Notice { code: "25P01", ..crate::answer::Notice::warning("SET CONSTRAINTS can only be used in transaction blocks") });
+        } else if deferred && names.is_empty() {
+            crate::routines::heard(crate::answer::Notice::notice("SET CONSTRAINTS ALL DEFERRED: no constraint here is DEFERRABLE, so each is checked at its statement, as before"));
+        }
+        return Ok(Done::Constraints { names, deferred });
     }
     // (sqlparser reads it as the PREPARE of a statement named so; what would end one, COMMIT PREPARED, is refused by name too)
     if crate::text::head(sql) == "prepare" && matches!(&crate::text::first_words(sql, 3)[..], [_, transaction, id] if transaction == "TRANSACTION" && id.starts_with('\'')) {
@@ -345,8 +392,8 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             Done::Said(Kind::new(format!("DISCARD {object_type}")))
         }
         Statement::Lock(l) => {
-            lock(lake, &l, scope).await?;
-            Done::Said(Kind::new("LOCK TABLE"))
+            let tables = lock(lake, &l, scope).await?;
+            if tables.is_empty() { Done::Said(Kind::new("LOCK TABLE")) } else { Done::Lock { tables, nowait: l.nowait } }
         }
         _ => bail!("not a setting or a prepared statement (SET name = value or SHOW name for a setting, PREPARE name AS … for a statement)"),
     })
@@ -787,7 +834,7 @@ fn spelled(n: &str, value: String) -> String {
                 None => shown(n).unwrap_or_else(|| "ISO, MDY".into()),
             })
         }
-        "intervalstyle" => Some(value.trim().to_lowercase()),
+        "intervalstyle" => Some(value.to_lowercase()),
         _ => crate::settings::named(n).filter(|s| s.kind == Bool).and_then(|_| crate::settings::on(&value)).map(|on| if on { "on" } else { "off" }.to_string()),
     };
     as_kept.unwrap_or(value)
@@ -798,7 +845,7 @@ fn spelled(n: &str, value: String) -> String {
 /// another engine's (`memory_limit`), whatever the value (55P02, saying how a node is given it); a name no setting has
 /// (`no_setting`); a value that isn't of the
 /// setting's kind (22023); one Pondra does another way (`Setting::only`). `DEFAULT` is always kept. `DateStyle` takes any
-/// order of days and months, but only ISO's output, and `IntervalStyle` only Postgres's own. None: kept.
+/// order of days and months, but only ISO's output. None: kept.
 fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
     let n = n.to_lowercase();
     if let Some(why) = crate::settings::renamed(&n) {
@@ -822,8 +869,8 @@ fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
             _ => format!("invalid value for parameter \"DateStyle\": \"{value}\""),
         }));
     }
-    if n == "intervalstyle" && v != "postgres" {
-        return Some(("22023", format!("invalid value for parameter \"IntervalStyle\": \"{value}\": intervals are shown in Postgres's own style here: SET IntervalStyle = 'postgres'")));
+    if n == "intervalstyle" && crate::interval_text::Style::named(value).is_none() {
+        return Some(("22023", format!("invalid value for parameter \"IntervalStyle\": \"{value}\": it takes postgres, postgres_verbose, sql_standard or iso_8601")));
     }
     let s = s?;
     if !s.reads(value) {
@@ -1725,11 +1772,11 @@ mod tests {
     #[test]
     fn a_value_is_kept_as_postgres_says_it() {
         for (n, v, kept) in [("client_encoding", "'utf-8'", "UTF8"), ("client_encoding", "unicode", "UTF8"), ("client_encoding", "sql_ascii", "SQL_ASCII"), ("datestyle", "iso", "ISO, MDY"), ("datestyle", "ISO, European", "ISO, DMY"), ("datestyle", "ymd", "ISO, YMD"),
-            ("intervalstyle", "POSTGRES", "postgres"), ("default_transaction_read_only", "TRUE", "on"), ("standard_conforming_strings", "1", "on"), ("application_name", "My App", "My App"), ("extra_float_digits", "3", "3")] {
+            ("intervalstyle", "POSTGRES", "postgres"), ("intervalstyle", "ISO_8601", "iso_8601"), ("intervalstyle", "Sql_Standard", "sql_standard"), ("intervalstyle", "postgres_verbose", "postgres_verbose"), ("default_transaction_read_only", "TRUE", "on"), ("standard_conforming_strings", "1", "on"), ("application_name", "My App", "My App"), ("extra_float_digits", "3", "3")] {
             assert_eq!(spelled(n, v.into()), kept, "{n} = {v}");
             assert!(refused(n, kept).is_none(), "{n} = {kept}");
         }
-        for (n, v) in [("client_encoding", "LATIN1"), ("datestyle", "german"), ("datestyle", "nosuch"), ("intervalstyle", "iso_8601"), ("default_transaction_read_only", "maybe")] {
+        for (n, v) in [("client_encoding", "LATIN1"), ("datestyle", "german"), ("datestyle", "nosuch"), ("intervalstyle", "iso"), ("intervalstyle", " iso_8601 "), ("default_transaction_read_only", "maybe")] {
             assert_eq!(refused(n, &spelled(n, v.into())).map(|c| c.0), Some("22023"), "{n} = {v}");
         }
     }

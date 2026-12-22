@@ -100,7 +100,7 @@ fn definition(name: &str, m: &TableMeta) -> String { format!("{}\n{}", crate::ob
 /// and tags (`replace`). Its grants, comment, indexes and stored views go by its name, so they stay. The old one is set aside
 /// as a CREATE OR REPLACE sets it, so `t AT (…)` before the ALTER reads it while it is kept. A table in a share, or followed by
 /// a materialized view or a task, is refused by name (`replaceable`): take it out, add the key, then put it back.
-pub(crate) async fn add_key<F>(run: &F, app: &crate::app::App, name: &str, key: &[String], job: &str, armed: &mut (dyn FnMut(&str) + Send), by: &crate::auth::Principal) -> Result<Value>
+pub(crate) async fn add_key<F>(run: &F, app: &crate::app::App, name: &str, (key, named): (&[String], &str), job: &str, armed: &mut (dyn FnMut(&str) + Send), by: &crate::auth::Principal) -> Result<Value>
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
@@ -130,6 +130,9 @@ where
             return Err(crate::codes::coded("42701", format!("column \"{c}\" appears twice in primary key constraint")));
         }
     }
+    if !named.is_empty() && crate::constraints::taken(name, &m, named) {
+        return Err(crate::codes::coded("42P07", format!("relation \"{named}\" already exists")));
+    }
     if m.live().any(|(_, n, _)| n == "_deleted") {
         return Err(crate::codes::coded("42701", format!("{name} has a column _deleted, which a keyed table keeps its deletes in: rename it (ALTER TABLE {name} RENAME COLUMN _deleted TO …), then add the key")));
     }
@@ -137,8 +140,8 @@ where
         return Err(crate::codes::coded("0A000", format!("{name} is in share {s}, whose recipients read its files: take it out of the share (ALTER SHARE {s} REMOVE TABLE {name}), add the key, and add it to the share again")));
     }
     replaceable(lake, name).await?; // (a view, a hidden table, one followed: refused before any row is read)
-    Box::pin(keyable(lake, name, key, read_at)).await?;
-    let spec = rewrite_spec(&m, key);
+    Box::pin(keyable(lake, name, key, &crate::table_record::pkey(named, name), read_at)).await?;
+    let spec = rewrite_spec(&m, key, named);
     let rewrite = Rewrite { read_at, was: definition(name, &m), anew: false };
     let (on, as_by, from, given, at_job) = (app.clone(), by.clone(), name.to_string(), key.to_vec(), job.to_string());
     let fill = move |staged: String| -> futures::future::BoxFuture<'static, Option<Result<Value>>> {
@@ -201,10 +204,10 @@ where
     Ok(out)
 }
 
-/// Can `key` be `name`'s key, by its rows as of commit `at`: no row without a key column's value (23502), and no key given
+/// Can `key` be `name`'s key, named `called`, by its rows as of commit `at`: no row without a key column's value (23502), and no key given
 /// twice (23505)? Asked as Postgres's ADD PRIMARY KEY asks, in its words; read as the node, every row, as a constraint's check
 /// is (`constraints::apply`).
-async fn keyable(lake: &Lake, name: &str, key: &[String], at: u64) -> Result<()> {
+async fn keyable(lake: &Lake, name: &str, key: &[String], called: &str, at: u64) -> Result<()> {
     let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
     let short = name.rsplit('.').next().unwrap_or(name);
     let rows = |sql: String| async move {
@@ -222,16 +225,16 @@ async fn keyable(lake: &Lake, name: &str, key: &[String], at: u64) -> Result<()>
     let found = rows(format!("SELECT {cols} FROM {} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1", crate::write::sql_name(name))).await?;
     if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
         let twice = crate::rules::keys::shown(b.columns(), 0);
-        let e = crate::codes::coded("23505", format!("could not create unique index \"{short}_pkey\": Key ({})=({twice}) is duplicated", key.join(", ")));
-        return Err(crate::codes::About::constraint(name, &format!("{short}_pkey")).on(e));
+        let e = crate::codes::coded("23505", format!("could not create unique index \"{called}\": Key ({})=({twice}) is duplicated", key.join(", ")));
+        return Err(crate::codes::About::constraint(name, called).on(e));
     }
     Ok(())
 }
 
-/// The definition of `m` (as SQL names it) made again with `key` as its key: what `write::table_def` takes, as a CREATE TABLE's
+/// The definition of `m` (as SQL names it) made again with `key` as its key, `named` as its statement names it: what `write::table_def` takes, as a CREATE TABLE's
 /// spec gives it (`write::spec_planned`), with `_deleted` for its deletes. Its columns in SQL's order, each with its type as
 /// stored, its NOT NULL, DEFAULT, enum labels and held type; an identity column keeps its sequence, so its numbers go on.
-fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
+fn rewrite_spec(m: &TableMeta, key: &[String], named: &str) -> String {
     // (its checks that keep or leave out a row, counted from 0 in the table made again: its rows are written into it again;
     // its links likewise, each given a new id (`constraints::link_to`), and the copy (`copy_rows`, How::Load) runs the table's
     // rules again, links included, as it does a DROP ROW check's: the same rows, the same answer)
@@ -245,7 +248,7 @@ fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
     let enums: std::collections::BTreeMap<&str, &crate::types::Enum> = cols.iter().filter_map(|c| Some((c.name.as_str(), c.labels.as_ref()?))).collect();
     let sql_types: std::collections::BTreeMap<&str, &str> = cols.iter().filter_map(|c| Some((c.name.as_str(), c.held.as_deref()?))).collect();
     let retention = m.retention_secs.map(|s| format!("{s} seconds"));
-    j!({"columns": columns, "key": key, "publish": m.publish, "cluster_by": m.cluster, "partition_by": m.partition, "not_null": not_null, "defaults": defaults,
+    j!({"columns": columns, "key": key, "key_name": named, "publish": m.publish, "cluster_by": m.cluster, "partition_by": m.partition, "not_null": not_null, "defaults": defaults,
         "properties": m.properties, "checks": m.checks, "expect": fresh(&m.expect), "retention": retention, "file_format": (!m.file_format.is_empty()).then_some(&m.file_format),
         "identity": identity, "constraints": m.constraints.iter().map(|c| crate::constraints::Constraint { id: String::new(), ..c.clone() }).collect::<Vec<_>>(), "enums": enums, "sql_types": sql_types})
     .to_string()

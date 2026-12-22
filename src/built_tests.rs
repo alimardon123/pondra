@@ -79,6 +79,9 @@ mod dialect {
         let mut read = 0;
         for sql in &corpus {
             let Ok(want) = generic(sql) else { continue };
+            if names_a_column(sql) {
+                continue; // (which generic reads as an index)
+            }
             let (theirs, used) = parse(sql);
             assert_eq!(theirs.as_ref(), Ok(&want), "the fallback reads otherwise: {sql}");
             assert!(used.is_empty(), "a hook read a text generic reads: {used:?} in {sql}");
@@ -87,12 +90,20 @@ mod dialect {
         assert!(read > 4000, "the corpus's texts generic reads: {read}");
     }
 
+    /// Whether a CREATE TABLE or an ALTER TABLE of `sql` has a column named as MySQL's INDEX or KEY, which the front's parse
+    /// and the fallback read as Postgres does (`dialect::columns_named`): its own test holds what they read.
+    fn names_a_column(sql: &str) -> bool {
+        let one = regex::Regex::new(r#"(?i)[(,]\s*"(?:index|key|fulltext|spatial)"|\b(?:add|drop)\s+"(?:index|key|fulltext|spatial)""#).expect("a regex");
+        let ddl = |s: &Statement| matches!(s, Statement::CreateTable(_) | Statement::AlterTable(_)) && one.is_match(&crate::text::print(s));
+        Parser::parse_sql(&Generic, sql).is_ok_and(|stmts| stmts.iter().any(ddl))
+    }
+
     /// The front's own parse (`Generic`: a literal read before its try as a type) reads every text of the repository's SQL
     /// (`passes::tests::corpus`) as GenericDialect does: the same statements, or the same error.
     #[test]
     fn the_fronts_generic_reads_every_text_as_generic_does() {
         let corpus = crate::passes::tests::corpus();
-        for sql in &corpus {
+        for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             assert_eq!(Parser::parse_sql(&Generic, sql), generic(sql), "Generic reads otherwise: {sql}");
         }
         assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());

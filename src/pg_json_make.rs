@@ -16,7 +16,7 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, GenericListArray, Offse
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
     ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type, Decimal256Type, Field, FieldRef, Float32Type, Float64Type, Int16Type, Int32Type,
-    Int64Type, Int8Type, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType, Time32MillisecondType,
+    Int64Type, Int8Type, Time32MillisecondType,
     Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
 };
@@ -374,7 +374,6 @@ fn value(out: &mut String, a: &ArrayRef, i: usize, json: bool) -> Result<()> {
         DataType::Date64 => date(out, a.as_primitive::<Date64Type>().value_as_date(i)),
         DataType::Timestamp(unit, zone) => stamp(out, a, i, unit, zone.is_some()),
         DataType::Time32(_) | DataType::Time64(_) => clock(out, a, i),
-        DataType::Interval(_) => interval(out, a, i),
         DataType::Binary => bytea(out, a.as_binary::<i32>().value(i)),
         DataType::LargeBinary => bytea(out, a.as_binary::<i64>().value(i)),
         DataType::BinaryView => bytea(out, a.as_binary_view().value(i)),
@@ -384,7 +383,10 @@ fn value(out: &mut String, a: &ArrayRef, i: usize, json: bool) -> Result<()> {
         DataType::FixedSizeList(item, _) => list(out, &a.as_fixed_size_list().value(i), item)?,
         DataType::Struct(_) => struct_row(out, a.as_struct(), i)?,
         DataType::Map(..) => map_row(out, a.as_map(), i)?,
-        _ => json_string(out, &display(a, i)),
+        _ => match crate::interval_text::at(a, i) {
+            Some(v) => json_string(out, &interval_text(v.months.into(), v.days.into(), v.nanoseconds / 1_000)), // (`1 day 02:00:00`)
+            None => json_string(out, &display(a, i)),
+        },
     }
     Ok(())
 }
@@ -513,22 +515,6 @@ fn clock(out: &mut String, a: &ArrayRef, i: usize) {
         _ => a.as_primitive::<Time64MicrosecondType>().value(i),
     };
     json_string(out, &time_text(micros));
-}
-
-/// An interval as Postgres's text (`1 day 02:00:00`), in each of Arrow's three units.
-fn interval(out: &mut String, a: &ArrayRef, i: usize) {
-    let (months, days, micros) = match a.data_type() {
-        DataType::Interval(IntervalUnit::YearMonth) => (a.as_primitive::<IntervalYearMonthType>().value(i) as i64, 0, 0),
-        DataType::Interval(IntervalUnit::DayTime) => {
-            let v = a.as_primitive::<IntervalDayTimeType>().value(i);
-            (0, v.days as i64, v.milliseconds as i64 * 1_000)
-        }
-        _ => {
-            let v = a.as_primitive::<IntervalMonthDayNanoType>().value(i);
-            (v.months as i64, v.days as i64, v.nanoseconds / 1_000)
-        }
-    };
-    json_string(out, &interval_text(months, days, micros));
 }
 
 /// Binary as Postgres's bytea text (`pg_bytea::text`: `\x` and its hex digits), which JSON then escapes (`"\\x0102"`).

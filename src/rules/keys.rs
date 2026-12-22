@@ -4,17 +4,15 @@ use super::Table;
 use anyhow::{bail, ensure, Result};
 use datafusion::arrow::array::RecordBatch;
 
-/// The name Postgres gives a primary key that isn't named: `{t}_pkey`, `t` the table's name without its schema.
-pub fn pkey(table: &str) -> String { format!("{}_pkey", table.rsplit('.').next().unwrap_or(table)) }
+pub use crate::table_record::pkey;
 
-/// The key's name, and its columns in SQL's names (`key`), after checking that no two of `new`'s rows share a key: refused as a
-/// plain INSERT's are (23505 with `{table}_pkey` and Postgres's words).
-pub fn once(table: &str, key: &[String], new: &RecordBatch) -> Result<(String, Vec<String>)> {
-    let name = pkey(table); // (Postgres's name for a primary key that isn't named)
-    if let Some(found) = twice(new, key, &[])? {
-        return Err(violated(table, &name, key, found));
+/// No two of `new`'s rows share a key (`key`, its columns in SQL's names): refused as a plain INSERT's are (23505 with the key's
+/// name, `named` where its statement gave one, and Postgres's words).
+pub fn once(table: &str, named: &str, key: &[String], new: &RecordBatch) -> Result<()> {
+    match twice(new, key, &[])? {
+        Some(found) => Err(violated(table, &pkey(named, table), key, found)),
+        None => Ok(()),
     }
-    Ok((name, key.to_vec()))
 }
 
 /// The 23505 a duplicate gives, with Postgres's words: `name` the key's, or the UNIQUE's, of `table`.
@@ -169,7 +167,7 @@ mod tests {
     /// A table of plain columns, the ones in `always` ALWAYS identities (the schema is not what these check).
     fn table(names: &[&str], always: &[&str]) -> Table {
         let column = |n: &&str| Column { name: n.to_string(), stored: n.to_string(), not_null: false, default: None, always: always.contains(n), held: None, labels: None };
-        Table { schema: Arc::new(Schema::empty()), columns: names.iter().map(column).collect(), key: vec![], key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, order: names.iter().map(|n| n.to_string()).collect(), planned: Default::default(), planned_expect: Default::default(), links: vec![] }
+        Table { schema: Arc::new(Schema::empty()), columns: names.iter().map(column).collect(), key: vec![], key_name: String::new(), key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, order: names.iter().map(|n| n.to_string()).collect(), planned: Default::default(), planned_expect: Default::default(), links: vec![] }
     }
 
     fn ints(v: &[Option<i64>]) -> ArrayRef {
@@ -197,22 +195,22 @@ mod tests {
 
     #[test]
     fn a_primary_key_is_named_as_postgres_names_it() {
-        assert_eq!(pkey("s.t"), "t_pkey");
-        assert_eq!(pkey("t"), "t_pkey");
-        let key = vec!["id".to_string()];
-        let one = RecordBatch::try_from_iter([("id", ints(&[Some(1)]))]).unwrap();
-        assert_eq!(once("s.t", &key, &one).unwrap().0, "t_pkey");
+        assert_eq!(pkey("", "s.t"), "t_pkey");
+        assert_eq!(pkey("", "t"), "t_pkey");
+        assert_eq!(pkey("My PK", "s.t"), "My PK"); // (the name its statement gave it)
     }
 
     #[test]
     fn once_refuses_two_rows_of_one_key_as_a_plain_insert_does() {
         let key = vec!["id".to_string()];
         let two = RecordBatch::try_from_iter([("id", ints(&[Some(1), Some(1)]))]).unwrap();
-        let err = once("s.t", &key, &two).unwrap_err();
+        let err = once("s.t", "", &key, &two).unwrap_err();
         assert_eq!(crate::codes::of(&err), "23505");
         assert_eq!(err.to_string(), "duplicate key value violates unique constraint \"t_pkey\": Key (id)=(1) already exists");
+        let err = once("s.t", "my_pk", &key, &two).unwrap_err();
+        assert_eq!(err.to_string(), "duplicate key value violates unique constraint \"my_pk\": Key (id)=(1) already exists");
         let apart = RecordBatch::try_from_iter([("id", ints(&[Some(1), Some(2)]))]).unwrap();
-        assert_eq!(once("s.t", &key, &apart).unwrap(), ("t_pkey".to_string(), key.clone()));
+        once("s.t", "", &key, &apart).unwrap();
     }
 
     #[test]

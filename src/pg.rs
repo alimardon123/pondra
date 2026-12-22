@@ -14,6 +14,7 @@ use crate::pg_trace::Place;
 use crate::pg_types::{Places, Ty};
 use crate::answer::Kind;
 use crate::app::App;
+use crate::interval_text::Style;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray};
 use datafusion::arrow::compute::{cast_with_options, CastOptions};
@@ -1029,7 +1030,7 @@ impl Backend {
         };
         let shape = self.shape_of(sql).await;
         let schema = self.as_told(crate::pg_types::typed(&schema, &shape));
-        let mut answer = rows(&schema, &shape.places, batches, format)?;
+        let mut answer = rows(&schema, self.columns(&schema, &shape.places, &|i| format_of(format, i)), batches);
         if let Some(tag) = rows_tag(status.kind.as_ref()).or_else(|| uncounted(sql).map(String::from)) {
             answer.command_tag = tag;
         }
@@ -1169,7 +1170,7 @@ impl Backend {
     /// error, an ErrorResponse after them, never as if whole; a suspended portal holds it between Executes.
     fn streamed(&self, answer: crate::answer::Answer, shape: &crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
         let schema = self.as_told(crate::pg_types::typed(&answer.schema, shape));
-        let (info, types) = fields(&schema, &shape.places, &|i| format_of(format, i));
+        let (info, types) = self.columns(&schema, &shape.places, &|i| format_of(format, i));
         let (each, marked, failed) = (info.clone(), schema.fields().clone(), self.err());
         let ended = crate::answer::Ended::default();
         let rows = futures::StreamExt::flat_map(answer.batches_then(ended.clone()), move |b| {
@@ -1185,6 +1186,19 @@ impl Backend {
             })
         });
         (QueryResponse::new(info, rows), ended)
+    }
+
+    /// `fields`, an interval's text in this session's `IntervalStyle` (Rails sets `iso_8601` on every connection): read only
+    /// for an answer that has one.
+    fn columns(&self, schema: &Schema, places: &[Option<Place>], format: &dyn Fn(usize) -> FieldFormat) -> (Arc<Vec<FieldInfo>>, Vec<DataType>) {
+        let (info, types) = fields(schema, places, format);
+        let interval = |f: &FieldInfo| matches!(*f.datatype(), Type::INTERVAL | Type::INTERVAL_ARRAY);
+        let session = if info.iter().any(interval) { self.named() } else { None };
+        let Some(style) = session.and_then(|s| crate::set::shown_by(&s.at, &s.name, "intervalstyle")) else { return (info, types) };
+        let mut options = pgwire::types::format::FormatOptions::default();
+        options.interval_style = style;
+        let options = Arc::new(options);
+        (Arc::new(info.iter().cloned().map(|f| if interval(&f) { f.with_format_options(options.clone()) } else { f }).collect()), types)
     }
 
     /// A new statement while this node stops: refused, so it goes to another node, as a new connection does (`drain.rs`).
@@ -1318,7 +1332,7 @@ impl Backend {
         // (typed as RowDescription types an answer, so binary COPY sends a jsonb's version byte and a uuid's 16 bytes)
         let schema = crate::pg_types::typed(&schema, &*self.shape_of(&sql).await); // (from its text as it came, as an answer's: the text it ran has a `::uuid` as a function's call)
         let binary = c.format == "binary";
-        let (info, types) = fields(&schema, &[], &|_| if binary { FieldFormat::Binary } else { FieldFormat::Text });
+        let (info, types) = self.columns(&schema, &[], &|_| if binary { FieldFormat::Binary } else { FieldFormat::Text });
         let pg_types: Vec<Type> = info.iter().map(|f| f.datatype().clone()).collect();
         let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
         if let Err(left_out) = c.lines.names(&names) {
@@ -1338,7 +1352,7 @@ impl Backend {
         let quoted = names.iter().map(|n| c.lines.quotes(n));
         let mut out = CopyRows {
             binary: binary.then(|| CopyEncoder::new_binary(info.clone())),
-            columns: pg_types.iter().cloned().zip(quoted).collect(),
+            columns: info.iter().cloned().zip(quoted).collect(),
             lines: c.lines,
             at: 0,
             value: Default::default(),
@@ -1447,6 +1461,7 @@ impl Backend {
         }
         let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
         if kept.is_none() && crate::txn::open() {
+            crate::txn::counts_for_all(&self.app.lake, &table).await.map_err(self.err())?;
             // (into a table this transaction made, which nobody else sees: made at once first, as before, `txn::made_at_once`)
             let ran = match crate::txn::made_in(&self.app.lake, &table) {
                 Some(_) => Box::pin(crate::txn::made_at_once(&self.app, &[])).await.map_err(self.err())?,
@@ -1565,7 +1580,9 @@ impl Backend {
             // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
             // table's each replacing its key's: `txn::copied`)
             (Some(writer), Some(id)) => {
-                let shaped = writer.shape(rows).await.map_err(|r| err(r.into()))?;
+                // (shaped in the session, whose transaction may count an identity of its own, `txn::own_counter`, and holds the
+                // parents its rows name)
+                let shaped = crate::temp::SESSION.scope(self.named(), writer.shape(rows)).await.map_err(|r| err(r.into()))?;
                 let n = shaped.rows().num_rows() as u64;
                 let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &table, shaped, writer.rules(), id, &mut p.kept_bytes, &author));
                 crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
@@ -1793,10 +1810,9 @@ fn show_column(sql: &str) -> Option<(String, String)> {
     crate::set::known(&column).then_some((name, column))
 }
 
-/// Result rows, each column as the Postgres type closest to its Arrow type — encoded a batch at a
+/// Result rows, each column as the Postgres type closest to its Arrow type (`Backend::columns`) — encoded a batch at a
 /// time, as the client takes them.
-fn rows(schema: &Schema, places: &[Option<Place>], batches: Vec<RecordBatch>, format: &Format) -> PgWireResult<QueryResponse> {
-    let (info, types) = fields(schema, places, &|i| format_of(format, i));
+fn rows(schema: &Schema, (info, types): (Arc<Vec<FieldInfo>>, Vec<DataType>), batches: Vec<RecordBatch>) -> QueryResponse {
     let (each, marked) = (info.clone(), schema.fields().clone());
     let rows = batches.into_iter().flat_map(move |b| each_row(&b, &marked, &types, |cols, i| {
         let mut row = DataRowEncoder::new(each.clone());
@@ -1805,7 +1821,7 @@ fn rows(schema: &Schema, places: &[Option<Place>], batches: Vec<RecordBatch>, fo
         }
         Ok(row.take_row())
     }));
-    Ok(QueryResponse::new(info, stream::iter(rows)))
+    QueryResponse::new(info, stream::iter(rows))
 }
 
 /// How a statement whose rows went to `told` as its plan made them ended, for its answer's `End` (`query::Pieces::end`): its
@@ -1892,16 +1908,9 @@ fn days_apart(c: &ArrayRef) -> Result<ArrayRef, datafusion::arrow::error::ArrowE
         let item = Arc::new(Field::new("item", items.data_type().clone(), true));
         return Ok(Arc::new(ListArray::try_new(item, lists.offsets().clone(), items, lists.nulls().cloned())?));
     }
-    let second: i64 = match c.data_type() {
-        DataType::Duration(TimeUnit::Second) => 1,
-        DataType::Duration(TimeUnit::Millisecond) => 1_000,
-        DataType::Duration(TimeUnit::Microsecond) => 1_000_000,
-        _ => 1_000_000_000,
-    };
-    let (day, nanos) = (86_400 * second, 1_000_000_000 / second);
+    let DataType::Duration(unit) = c.data_type() else { return Ok(c.clone()) };
     let apart = datafusion::arrow::compute::cast(c, &DataType::Int64)?;
-    let split = |v: i64| datafusion::arrow::datatypes::IntervalMonthDayNano::new(0, (v / day) as i32, v % day * nanos);
-    Ok(Arc::new(apart.as_primitive::<Int64Type>().unary::<_, IntervalMonthDayNanoType>(split)))
+    Ok(Arc::new(apart.as_primitive::<Int64Type>().unary::<_, IntervalMonthDayNanoType>(|v| crate::interval_text::apart(v, unit))))
 }
 
 /// A column's Postgres type and the Arrow type its values are sent as: a uuid's, json's, jsonb's, a `varchar(n)`'s or a
@@ -2255,8 +2264,10 @@ impl postgres_types::ToSql for PgInterval {
 }
 
 impl pgwire::types::ToSqlText for PgInterval {
-    fn to_sql_text(&self, _: &Type, out: &mut bytes::BytesMut, _: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        out.extend_from_slice(crate::pg_text::interval_text(self.months, self.days, self.micros).as_bytes());
+    fn to_sql_text(&self, _: &Type, out: &mut bytes::BytesMut, o: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let style = Style::named(&o.interval_style).unwrap_or(Style::Postgres); // (the session's: `Backend::columns`)
+        let i = datafusion::arrow::datatypes::IntervalMonthDayNano::new(self.months as i32, self.days as i32, self.micros * 1000);
+        out.extend_from_slice(crate::interval_text::styled(i, style).as_bytes());
         Ok(postgres_types::IsNull::No)
     }
 }
@@ -2381,7 +2392,7 @@ impl pgwire::types::ToSqlText for PgUuid {
 struct CopyRows {
     binary: Option<CopyEncoder>,
     lines: crate::pg_copy::Lines,
-    columns: Vec<(Type, bool)>, // (… and is it in quotes whatever its value: FORCE_QUOTE)
+    columns: Vec<(FieldInfo, bool)>, // (… and is it in quotes whatever its value: FORCE_QUOTE)
     at: usize,
     value: bytes::BytesMut,
     line: bytes::BytesMut,
@@ -2392,9 +2403,9 @@ impl Encoder for CopyRows {
         if let Some(binary) = &mut self.binary {
             return binary.encode_field(value);
         }
-        let (t, quoted) = &self.columns[self.at];
+        let (f, quoted) = &self.columns[self.at];
         self.value.clear();
-        let null = value.to_sql_text(t, &mut self.value, &Default::default())?;
+        let null = value.to_sql_text(f.datatype(), &mut self.value, f.format_options())?;
         let value = matches!(null, postgres_types::IsNull::No).then_some(&self.value[..]);
         self.lines.write(&mut self.line, (self.at, self.columns.len()), value, *quoted);
         self.at += 1;

@@ -1,0 +1,46 @@
+# A column named `index`, `key`, `fulltext` or `spatial`, words only MySQL keeps for its indexes, is a column, as in Postgres:
+# pandas writes a frame's `index` so. `key varchar(10)` made the table without it, with no word.
+statement ok
+CREATE TABLE nk (index INT, key TEXT)
+
+statement ok
+INSERT INTO nk (index, key) VALUES (1, 'a'), (2, 'b')
+
+query IT
+SELECT index, key FROM nk WHERE key <> 'a' ORDER BY index
+----
+2 b
+
+statement ok
+CREATE TABLE nk_sized (a INT, KEY VARCHAR(10), index NUMERIC(10, 2))
+
+statement ok
+INSERT INTO nk_sized VALUES (1, 'k', 2.5)
+
+query ITT
+SELECT a, key, index::TEXT FROM nk_sized
+----
+1 k 2.50
+
+statement ok
+CREATE TABLE nk_added (a INT, fulltext INT)
+
+statement ok
+ALTER TABLE nk_added ADD index INT
+
+statement ok
+ALTER TABLE nk_added ADD COLUMN key VARCHAR(5)
+
+statement ok
+ALTER TABLE nk_added ADD COLUMN "my col" INT
+
+statement ok
+INSERT INTO nk_added (a, fulltext, index, key, "my col") VALUES (1, 2, 3, 'x', 4)
+
+statement ok
+ALTER TABLE nk_added DROP index
+
+query IITI
+SELECT * FROM nk_added
+----
+1 2 x 4

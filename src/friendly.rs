@@ -348,7 +348,7 @@ fn wants_aliases(sql: &str) -> bool {
         return regex_aliases(sql);
     }
     // (a DELETE's or UPDATE's table alias is the one look `as_name_met_again` doesn't cover: read alone, first)
-    if starts_delete_or_update(sql) && alias_after_table(sql) {
+    if (starts_delete_or_update(sql) || with_and_write(sql)) && alias_after_table(sql) {
         return true;
     }
     as_name_met_again(sql) && regex_aliases(sql)
@@ -408,6 +408,9 @@ fn starts_delete_or_update(sql: &str) -> bool {
     head.eq_ignore_ascii_case("delete") || head.eq_ignore_ascii_case("update")
 }
 
+/// Whether `sql` starts with a WITH and has a word that may write a table by its alias.
+fn with_and_write(sql: &str) -> bool { sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with")) && crate::text::contains_any_ci(sql, &["update", "delete"]) }
+
 /// Whether a name given with AS is given with AS again, or is a word before it in its select's list (`SELECT x, 1 AS x`):
 /// two columns that may be named alike (`distinct_aliases`).
 fn alias_twice(sql: &str) -> bool {
@@ -449,13 +452,17 @@ fn alias_in_where(sql: &str) -> bool {
     !named.is_empty() && WORD.find_iter(&sql[w.end()..]).any(|m| named.iter().any(|n| n.eq_ignore_ascii_case(m.as_str())))
 }
 
-/// Whether a DELETE or UPDATE's table has an alias (`UPDATE t AS u`, `UPDATE t u`, `DELETE FROM t AS d`).
+/// Whether a DELETE or UPDATE's table has an alias (`UPDATE t AS u`, `UPDATE t u`, `DELETE FROM t AS d`): the statement's, or, where
+/// it starts with a WITH, one in that or after it.
 fn alias_after_table(sql: &str) -> bool {
-    static TABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)^\s*(?:delete\s+from|update)\s+[\w."]+\s+(as\s+)?(\w+)\b"#).expect("a regex"));
-    let Some(c) = TABLE.captures(sql) else { return false };
-    let word = c[2].to_lowercase();
-    c.get(1).is_some() || !["set", "where", "using", "from", "returning"].contains(&word.as_str())
+    static TABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)^\s*{ALIASED}")).expect("a regex"));
+    static IN_WITH: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)[()]\s*{ALIASED}")).expect("a regex"));
+    let table: &Regex = if with_and_write(sql) { &IN_WITH } else { &TABLE };
+    table.captures_iter(sql).any(|c| c.get(1).is_some() || !["set", "where", "using", "from", "returning"].contains(&c[2].to_lowercase().as_str()))
 }
+
+/// A DELETE's or UPDATE's table and the word after it, `AS` before it or not (`alias_after_table`).
+const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)?("|\w+\b)"#;
 
 // ---------------------------------------------------------------- the text
 
@@ -1684,6 +1691,15 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
         }
         names_twice(s)?; // (a name given twice: refused where it is read, before `distinct_aliases` names the later one)
         unalias(s)?; // (`DELETE FROM t AS d`: `d.col` is `t.col` in the rows' query, which names the table)
+        if let Statement::Query(q) = s {
+            // (a WITH's writes and the one after it, each run as its own statement: `with_writes`)
+            let ctes = q.with.iter_mut().flat_map(|w| &mut w.cte_tables).map(|c| &mut c.query.body);
+            for body in ctes.chain([&mut q.body]) {
+                if let SetExpr::Update(s) | SetExpr::Delete(s) = body.as_mut() {
+                    unalias(s)?;
+                }
+            }
+        }
         series_names(s);
     }
     let mut f = Friendly { asks: Asks::Collect(Vec::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new(), matching: false };
@@ -2428,7 +2444,8 @@ fn unparen(q: &mut Query) {
 /// `DELETE FROM t AS d …` and `UPDATE t AS u …`: the target's alias comes off, and the references to
 /// it are written as the table's own name, which is what change.rs builds its query over (`d.id` had
 /// no `d` there, so a correlated EXISTS failed). Refused when another relation of the statement is
-/// visibly named the alias or the table: the rename would be caught by it.
+/// visibly named the alias or the table: the rename would be caught by it. Names are compared as SQL means them, and the table's
+/// is written as its statement writes it, quoted or not (Entity Framework's `UPDATE "Books" AS b … WHERE b."Price" > 2`).
 fn unalias(s: &mut Statement) -> Result<()> {
     let target = match s {
         Statement::Delete(d) => match &mut d.from {
@@ -2439,13 +2456,13 @@ fn unalias(s: &mut Statement) -> Result<()> {
     };
     let Some(TableWithJoins { relation: TableFactor::Table { name, alias, .. }, .. }) = target else { return Ok(()) };
     let Some(alias) = alias.take() else { return Ok(()) };
-    let table = name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()).unwrap_or_default();
-    let alias = alias.name.value;
-    if alias.eq_ignore_ascii_case(&table) {
+    let Some(table) = name.0.last().and_then(|p| p.as_ident()).cloned() else { return Ok(()) };
+    let alias = ident(&alias.name);
+    if alias == ident(&table) {
         return Ok(());
     }
     // (the target itself is not visited: its name is the table's now)
-    let mut r = Renamed { alias: alias.clone(), table: table.clone(), shadow: None };
+    let mut r = Renamed { alias, table, shadow: None };
     match s {
         Statement::Delete(d) => {
             let _ = crate::walk::visit_mut(&mut d.selection, &mut r);
@@ -2461,7 +2478,7 @@ fn unalias(s: &mut Statement) -> Result<()> {
         _ => {}
     }
     match r.shadow {
-        Some(n) => Err(crate::codes::coded("0A000", format!("{alias} is the alias of {table} here, and another relation of this statement is named {n}: give that one another name"))),
+        Some(n) => Err(crate::codes::coded("0A000", format!("{} is the alias of {} here, and another relation of this statement is named {n}: give that one another name", r.alias, r.table.value))),
         None => Ok(()),
     }
 }
@@ -2471,8 +2488,8 @@ fn returning(items: &mut Option<Vec<SelectItem>>, r: &mut Renamed) {
     let _ = crate::walk::visit_mut(items, r);
     for item in items.iter_mut().flatten() {
         if let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) = item {
-            if n.0.len() == 1 && n.0[0].as_ident().is_some_and(|i| i.value.eq_ignore_ascii_case(&r.alias)) {
-                *n = ObjectName::from(vec![Ident::new(&r.table)]);
+            if n.0.len() == 1 && n.0[0].as_ident().is_some_and(|i| ident(i) == r.alias) {
+                *n = ObjectName::from(vec![r.table.clone()]);
             }
         }
     }
@@ -2481,8 +2498,8 @@ fn returning(items: &mut Option<Vec<SelectItem>>, r: &mut Renamed) {
 /// Renames one alias's references to a table's name, and notes a relation of the statement that is
 /// visibly named the alias or the table (the rename would be caught by it).
 struct Renamed {
-    alias: String,
-    table: String,
+    alias: String, // (as SQL means it)
+    table: Ident,  // (as written)
     shadow: Option<String>,
 }
 
@@ -2491,7 +2508,7 @@ impl VisitorMut for Renamed {
 
     fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
         match visible(t) {
-            Some(n) if n.eq_ignore_ascii_case(&self.alias) || n.eq_ignore_ascii_case(&self.table) => {
+            Some(n) if n == self.alias || n == ident(&self.table) => {
                 self.shadow = Some(n);
                 ControlFlow::Break(())
             }
@@ -2501,19 +2518,19 @@ impl VisitorMut for Renamed {
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         if let Expr::CompoundIdentifier(parts) = e {
-            if parts.len() == 2 && parts[0].value.eq_ignore_ascii_case(&self.alias) {
-                parts[0] = Ident::new(&self.table);
+            if parts.len() == 2 && ident(&parts[0]) == self.alias {
+                parts[0] = self.table.clone();
             }
         }
         ControlFlow::Continue(())
     }
 }
 
-/// The name a relation is visible by in its statement: its alias, else its table's last name part.
+/// The name a relation is visible by in its statement, as SQL means it: its alias, else its table's last name part.
 fn visible(t: &TableFactor) -> Option<String> {
     match t {
-        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(a.name.value.clone()),
-        TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()),
+        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(ident(&a.name)),
+        TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(ident),
         _ => None,
     }
 }
@@ -5949,10 +5966,13 @@ mod tests {
             "DELETE FROM k WHERE id = 1",
             "DELETE FROM k USING j WHERE k.id = j.id",
             "DELETE FROM k RETURNING id",
+            r#"DELETE FROM "a-b" USING j WHERE "a-b".id = j.id"#,
+            "WITH j AS (DELETE FROM k WHERE id = 1) UPDATE l SET v = 0 WHERE id = 1",
         ] {
             assert!(!wanted(sql), "{sql}");
         }
-        for sql in ["UPDATE k AS u SET v = 0", "UPDATE k u SET v = 0", "DELETE FROM k AS d WHERE d.id = 1", "DELETE FROM k d WHERE d.id = 1"] {
+        for sql in [r#"UPDATE "a-b" AS u SET v = 0"#, r#"UPDATE k "U" SET v = 0"#, "WITH j AS (UPDATE k u SET v = 0 WHERE u.id = 1 RETURNING u.id) SELECT * FROM j", "WITH j AS (SELECT 1 AS n) DELETE FROM k d WHERE d.id IN (SELECT n FROM j)",
+            "UPDATE k AS u SET v = 0", "UPDATE k u SET v = 0", "DELETE FROM k AS d WHERE d.id = 1", "DELETE FROM k d WHERE d.id = 1"] {
             assert!(wanted(sql), "{sql}");
         }
     }
