@@ -17196,6 +17196,44 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// A MOVE and a CLOSE take a portal a Bind named as they take a cursor, which Postgres holds as one (asyncpg's
+    /// `Cursor.forward`): the rows moved past aren't sent, and the portal's next Execute goes on after them.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_passes_the_rows_of_a_bound_portal() {
+        async fn bound(c: &mut Client, portal: &str) {
+            let query = "SELECT x FROM generate_series(1, 8) t(x) ORDER BY x";
+            c.write(Some(b'P'), &[&[0u8][..], query.as_bytes(), &[0, 0, 0]].concat()).await;
+            c.write(Some(b'B'), &[portal.as_bytes(), &[0; 8]].concat()).await;
+        }
+        async fn read(c: &mut Client, portal: &str, most: i32) -> Vec<String> {
+            c.write(Some(b'E'), &[portal.as_bytes(), &[0], &most.to_be_bytes()].concat()).await;
+            c.write(Some(b'S'), &[]).await;
+            c.answered().await
+        }
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        c.ask("BEGIN").await;
+        bound(&mut c, "p").await;
+        assert_eq!(read(&mut c, "p", 2).await, ["D 1", "D 2", "Z T"]);
+        assert_eq!(c.ask("MOVE FORWARD 2 \"p\"").await, ["C MOVE 2", "Z T"]);
+        assert_eq!(read(&mut c, "p", 1).await, ["D 5", "Z T"]);
+        assert_eq!(c.ask("MOVE ALL IN p").await, ["C MOVE 3", "Z T"]);
+        assert_eq!(c.ask("MOVE p").await, ["C MOVE 0", "Z T"]);
+        assert_eq!(read(&mut c, "p", 1).await, ["C SELECT 0", "Z T"]);
+        bound(&mut c, "q").await;
+        c.write(Some(b'S'), &[]).await;
+        assert_eq!(c.answered().await, ["Z T"]);
+        assert_eq!(c.ask("MOVE 3 FROM q").await, ["C MOVE 3", "Z T"], "one not read yet");
+        assert_eq!(read(&mut c, "q", 0).await, ["D 4", "D 5", "D 6", "D 7", "D 8", "C SELECT 5", "Z T"]);
+        assert_eq!(c.ask("CLOSE q").await, ["C CLOSE CURSOR", "Z T"]);
+        assert_eq!(c.ask("MOVE q").await, ["E 34000 cursor \"q\" does not exist", "Z E"]);
+        assert!(c.ask("MOVE p").await[0].starts_with("E 25P02 "), "a failed transaction moves none");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// Each parameter a Postgres client sends as it connects is its session's setting from its first statement, said back to it
     /// as the connection opens by the one spelling Postgres has, and what a RESET goes back to; one that is no setting, or has
     /// a value none takes, ends the connection by name, and a protocol option is said to be one this server hasn't.

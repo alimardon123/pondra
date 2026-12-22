@@ -649,8 +649,9 @@ impl Backend {
             }
             let one = Box::pin(async {
                 let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
-                let out = match Copy::of(read) {
-                    Some(Ok(c)) if !c.to => self.copy_from(client, read, c).await,
+                let out = match (Copy::of(read), self.names_portal(client, read)) {
+                    (Some(Ok(c)), _) if !c.to => self.copy_from(client, read, c).await,
+                    (_, Some((cmd, portal))) => Box::pin(self.by_name(client, cmd, &portal)).await,
                     _ => self.told(client, &user, read, Values::new(), &Format::UnifiedText, true).await,
                 };
                 // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
@@ -670,6 +671,58 @@ impl Backend {
             }
         }
         Ok(false)
+    }
+
+    /// The query's portal, bound by the protocol, that `sql`, a MOVE or a CLOSE, names. In Postgres a cursor is a portal by its
+    /// name, whichever made it: asyncpg's `Cursor.forward` moves the portal it bound so. (A DECLARE's own is a FETCH's
+    /// (`cursor_portal`), and its cursor's to move. A FETCH isn't taken: the rows left were asked for in its Bind's formats.)
+    fn names_portal(&self, client: &Client, sql: &str) -> Option<(crate::cursors::Cmd, Arc<Portal<Prepared>>)> {
+        use crate::cursors::Cmd;
+        if !self.stored.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let cmd = crate::cursors::of(sql)?.ok()?;
+        let (Cmd::Move { name, .. } | Cmd::Close(Some(name))) = &cmd else { return None };
+        let Some(Entry::Value(portal)) = client.portal_store().get_portal(name) else { return None };
+        is_query(&portal.statement.statement.sql).then_some((cmd, portal))
+    }
+
+    /// Closes `portal`, or passes the next of its rows, unsent, and counts them, as `cmd` asks (`names_portal`).
+    async fn by_name(&self, client: &mut Client, cmd: crate::cursors::Cmd, portal: &Portal<Prepared>) -> PgWireResult<Response> {
+        use crate::cursors::Cmd;
+        if let Some(e) = self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session)) {
+            return Err(self.err()(e)); // (it reaches no statement's gate, as one read in part doesn't: `executed`)
+        }
+        let Cmd::Move { rows, .. } = cmd else {
+            client.portal_store().rm_portal(&portal.name);
+            self.under.lock().unwrap().remove(&portal.name);
+            return Ok(Response::Execution(tag(&Kind::new("CLOSE CURSOR"), None)));
+        };
+        let state = portal.state();
+        let mut state = state.lock().await;
+        let run = || error("55000", format!("portal \"{}\" cannot be run", portal.name));
+        let mut left = match std::mem::replace(&mut *state, PortalExecutionState::Finished) {
+            PortalExecutionState::Initial => match self.do_query(client, portal, 1).await? {
+                Response::Query(left) => {
+                    self.late.lock().unwrap().extend(self.ended.lock().unwrap().take());
+                    left
+                }
+                _ => return Err(run()),
+            },
+            PortalExecutionState::Suspended(left) => left,
+            PortalExecutionState::Finished => return Err(run()),
+        };
+        let mut passed = 0;
+        while rows.is_none_or(|most| passed < most) {
+            let Some(row) = futures::StreamExt::next(left.data_rows()).await else {
+                *left.data_rows() = Box::pin(stream::empty()); // (read to its end: not asked again)
+                break;
+            };
+            row?;
+            passed += 1;
+        }
+        *state = PortalExecutionState::Suspended(left);
+        Ok(Response::Execution(tag(&Kind::new("MOVE"), Some(passed as u64))))
     }
 
     /// Writes one statement's `answer` to a simple Query, or, `extended`, to an Execute (one's rows are `executed`'s to write),
