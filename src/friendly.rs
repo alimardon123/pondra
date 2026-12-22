@@ -3132,19 +3132,24 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
             };
             Some(call(if matches!(e, Expr::AnyOp { .. }) { "pondra_any" } else { "pondra_all" }, left, (**right).clone(), op))
         }
-        Expr::Like { any: true, negated, expr, pattern, escape_char: None } | Expr::ILike { any: true, negated, expr, pattern, escape_char: None } if !rows(pattern) => {
-            let array = |elem: Vec<Expr>| Expr::Array(Array { elem, named: true });
-            let list = match &**pattern {
-                Expr::Tuple(patterns) => array(patterns.clone()),
-                Expr::Nested(one) => match &**one {
-                    // (a text alone is a pattern, or the text of an array: `LIKE ANY ('{a%,b%}')`)
-                    Expr::Value(v) if !matches!(&v.value, Value::SingleQuotedString(s) if s.starts_with('{')) => array(vec![(**one).clone()]),
-                    one => one.clone(),
-                },
-                list => list.clone(),
+        Expr::Like { any, negated, expr, pattern, escape_char: None } | Expr::ILike { any, negated, expr, pattern, escape_char: None } if !rows(pattern) => {
+            // (the parser knows LIKE ANY; `ALL (…)` and `SOME (…)` it reads as calls)
+            let (name, mut patterns) = match &**pattern {
+                Expr::Tuple(many) if *any => ("pondra_any", many.clone()),
+                Expr::Nested(one) if *any => ("pondra_any", vec![(**one).clone()]),
+                list if *any => ("pondra_any", vec![list.clone()]),
+                Expr::Function(f) if function_name(f) == "all" => ("pondra_all", args(f).into_iter().cloned().collect()),
+                Expr::Function(f) if function_name(f) == "some" => ("pondra_any", args(f).into_iter().cloned().collect()),
+                _ => return None,
             };
+            if patterns.iter().any(rows) {
+                return None;
+            }
+            // (one text is a pattern, unless it is an array's text: `LIKE ANY ('{a%,b%}')`)
+            let text = |e: &Expr| matches!(e, Expr::Value(v) if !matches!(&v.value, Value::SingleQuotedString(s) if s.starts_with('{')));
+            let list = if patterns.len() == 1 && !text(&patterns[0]) { patterns.swap_remove(0) } else { Expr::Array(Array { elem: patterns, named: true }) };
             let word = if matches!(e, Expr::Like { .. }) { "like" } else { "ilike" };
-            Some(call("pondra_any", expr, list, &if *negated { format!("not {word}") } else { word.into() }))
+            Some(call(name, expr, list, &if *negated { format!("not {word}") } else { word.into() }))
         }
         _ => None,
     }
