@@ -24,8 +24,22 @@ impl crate::lake_state::LakeState for Retention {
     fn make() -> Self { Retention::default() }
 }
 
+/// The node, as its doors, its jobs and its loops hold it: one handle over its parts, so a clone is one count. A request clones
+/// it once for each layer it passes, and a count for each part made that a fifth of a key lookup's CPU under full load (12-21).
 #[derive(Clone)]
-pub struct App {
+pub struct App(Arc<Parts>);
+
+impl App {
+    pub fn new(parts: Parts) -> Self { App(Arc::new(parts)) }
+}
+
+impl std::ops::Deref for App {
+    type Target = Parts;
+    fn deref(&self) -> &Parts { &self.0 }
+}
+
+/// What a node is made of (`App`).
+pub struct Parts {
     pub lake: Arc<Lake>,
     pub members: Arc<dyn crate::members::Members>,
     pub log: Option<Arc<Log>>,       // this node's batcher; None on read-only nodes
@@ -231,7 +245,7 @@ const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transac
 /// now) or a file's `ext:` name? A word counts only where a word starts (`pondra_uuid(x)` reads its argument, `uuid()` makes one),
 /// and every occurrence of every word is seen (`find_overlapping_iter`), so one rejected doesn't hide another. ASCII case only:
 /// a non-ASCII letter whose lower case is ASCII (the Kelvin sign) no longer matches its ASCII word here, as `to_lowercase` let it.
-fn moves(text: &str) -> bool {
+pub(crate) fn moves(text: &str) -> bool {
     // (AT (OFFSET => -n) is n seconds before now: a moment that moves. Expanded, a table as it was is named `"at:…"`, which holds
     // its AT (…) as written: `past_names::spelled`)
     static OFFSET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*OFFSET\s*=>").expect("a regex"));

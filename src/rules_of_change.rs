@@ -73,7 +73,7 @@ pub enum Partial {
     /// A state a split writes, merged as itself under its own name: no query names it.
     State,
     /// A sketch: its column is the call renamed `partial` (same argument and FILTER), merged as `merge`, and its answer
-    /// `finish` of that column. It can't be taken back, so a change works the groups it touched out again
+    /// `finish` of that column (and of the percentile asked for: `finish::percentile`). It can't be taken back, so a change works the groups it touched out again
     /// (`views::subtracts`), as for a min or a max.
     Sketch { partial: &'static str, merge: &'static str, finish: &'static str },
 }
@@ -128,15 +128,30 @@ impl ChangeRules {
     /// Aggregate `name`'s entry (by any of its names, in lower case), if it adds up.
     pub fn aggregate(&self, name: &str) -> Option<&'static AggregateRule> { self.aggregates.iter().copied().find(|a| a.names.contains(&name)) }
 
-    /// Whether `plan` aggregates into a distinct count's sketch (`Partial::Sketch`, or one merged by `hll_combine`): a view of
-    /// it keeps sketches, which a node needs `format::SKETCHES` to plan.
-    pub fn sketched(&self, plan: &LogicalPlan) -> bool {
-        use datafusion::common::tree_node::TreeNode;
-        let sketch = |e: &Expr| {
-            e.exists(|x| Ok(matches!(x, Expr::AggregateFunction(f) if self.aggregate(f.func.name()).is_some_and(|a| matches!(a.kept, Partial::Sketch { .. } | Partial::Merged("hll_combine"))))))
-                .unwrap_or(false)
+    /// The lake format a node needs to plan a view of `plan`, where it aggregates into sketches (`Partial::Sketch`, or one merged
+    /// as those are): `format::SKETCHES` for a distinct count's, `format::QUANTILES` for a percentile's. None: it keeps none.
+    pub fn sketched(&self, plan: &LogicalPlan) -> Option<u32> {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        let mut needs = None;
+        let mut of = |x: &Expr| {
+            if let Expr::AggregateFunction(f) = x {
+                needs = needs.max(match self.aggregate(f.func.name()).map(|a| a.kept) {
+                    Some(Partial::Sketch { merge: "hll_combine", .. } | Partial::Merged("hll_combine")) => Some(crate::format::SKETCHES),
+                    Some(Partial::Sketch { .. } | Partial::Merged("approx_percentile_combine")) => Some(crate::format::QUANTILES),
+                    _ => None,
+                });
+            }
+            Ok(TreeNodeRecursion::Continue)
         };
-        plan.exists(|p| Ok(matches!(p, LogicalPlan::Aggregate(a) if a.aggr_expr.iter().any(sketch)))).unwrap_or(false)
+        let _ = plan.apply(|p| {
+            if let LogicalPlan::Aggregate(a) = p {
+                for e in &a.aggr_expr {
+                    e.apply(&mut of)?;
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        needs
     }
 
     /// The aggregates a view keeps as rows arrive, by their first names, as a message lists them: "count, sum, … and bool_or".
@@ -219,6 +234,10 @@ static AGGREGATES: &[AggregateRule] = &[
     AggregateRule { names: &["approx_distinct"], kept: Partial::Sketch { partial: "hll_accumulate", merge: "hll_combine", finish: "hll_estimate" }, extension: "engine" },
     AggregateRule { names: &["hll_accumulate"], kept: Partial::Merged("hll_combine"), extension: "engine" },
     AggregateRule { names: &["hll_combine"], kept: Partial::Merged("hll_combine"), extension: "engine" },
+    // (a percentile's sketch, `quantile_sketch.rs`: a function of the values alone, so states merge exactly too)
+    AggregateRule { names: &["approx_percentile_cont", "approx_median"], kept: Partial::Sketch { partial: "approx_percentile_accumulate", merge: "approx_percentile_combine", finish: "approx_percentile_estimate" }, extension: "engine" },
+    AggregateRule { names: &["approx_percentile_accumulate"], kept: Partial::Merged("approx_percentile_combine"), extension: "engine" },
+    AggregateRule { names: &["approx_percentile_combine"], kept: Partial::Merged("approx_percentile_combine"), extension: "engine" },
     AggregateRule { names: &[crate::finish::MOMENTS], kept: Partial::State, extension: "engine" },
     AggregateRule { names: &[crate::fvar::MEAN_PARTS], kept: Partial::State, extension: "engine" },
     AggregateRule { names: &[crate::fvar::VAR_PARTS], kept: Partial::State, extension: "engine" },
@@ -394,6 +413,9 @@ pub struct Source {
     /// Whether it moves at ticks (`SCHEDULE`, `AFTER`, a lag: `Moves::words`): a GROUP BY over joins is kept by key only
     /// then (J8 piece 2, Q6).
     pub ticks: bool,
+    /// Why no write's rows say what its query gives next, if they don't: it reads a table's changes, or a table as it was
+    /// (`views::reads_apart`).
+    pub apart: Option<String>,
     /// What the view's table keeps as rows come (`views::finished`, then `views::merges`): the plan it keeps (its partial
     /// query's, when reads finish it) and how each aggregate column merges; or why it can't, as made words it (a reason
     /// takes the words to their first colon).
@@ -518,6 +540,9 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
     let src = &source.meta;
     let whole = |why: String, step: Step, cause: String| (Rule::Whole, Some(format!("{why}: the whole query is run again")), Some(step), Some(cause));
     // (what can't be followed only by running its query again, and why)
+    if let Some(what) = &source.apart {
+        return whole(what.clone(), Step::Across, what.clone());
+    }
     if src.finish.is_some() {
         let why = format!("{name} works its columns out as it is read (avg, HAVING, …), from partial rows a view can't follow");
         return whole(why.clone(), Step::Source, why);
@@ -1021,14 +1046,15 @@ mod tests {
         let all: std::collections::HashSet<String> = AGGREGATES.iter().flat_map(|a| a.names.iter().map(|n| n.to_string())).collect();
         for a in AGGREGATES.iter().filter(|a| a.kept != Partial::State) {
             for name in a.names {
+                let of = if *name == "approx_percentile_cont" { "x, 0.5" } else { "x" }; // (a percentile says which)
                 for parts in [true, false] {
-                    let split = crate::finish::split(&format!("SELECT k, {name}(x) AS v FROM t GROUP BY k"), &["k".into(), "v".into()], &all, parts).expect("a split");
+                    let split = crate::finish::split(&format!("SELECT k, {name}({of}) AS v FROM t GROUP BY k"), &["k".into(), "v".into()], &all, parts).expect("a split");
                     assert_eq!(split.is_none(), matches!(a.kept, Partial::Merged(_)), "{name}");
                 }
             }
         }
         let rules = ChangeRules::get();
-        assert_eq!(rules.kept(), "count, sum, avg, min, max, stddev, stddev_pop, variance, var_pop, bool_and, bool_or, approx_distinct, hll_accumulate and hll_combine");
+        assert_eq!(rules.kept(), "count, sum, avg, min, max, stddev, stddev_pop, variance, var_pop, bool_and, bool_or, approx_distinct, hll_accumulate, hll_combine, approx_percentile_cont, approx_percentile_accumulate and approx_percentile_combine");
         assert_eq!(rules.totals(), "count, sum, avg, min, max, bool_and and bool_or");
         assert!(rules.aggregate("var_samp").is_some() && rules.aggregate("median").is_none());
     }
@@ -1085,7 +1111,7 @@ mod tests {
         let doubling = BuiltIn { name: "doubling", requires: &["engine"], register: |r| r.section_mut::<ChangeRules>().add_node(&NodeRule { kind: "Doubled", rule: Rule::OnChange, words: "doubled rows", extension: "doubling" }) };
         let (bare, with) = (Registry::build(&[&engine]), Registry::build(&[&engine, &doubling]));
         let plan = LogicalPlan::Extension(datafusion::logical_expr::Extension { node: Arc::new(Doubled { input: planned("SELECT id, g FROM o").await? }) });
-        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, kept: Ok((plan.clone(), BTreeMap::new())) };
+        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, apart: None, kept: Ok((plan.clone(), BTreeMap::new())) };
 
         let way = way_in(bare.section::<ChangeRules>(), &plan, &source);
         assert_eq!((way.refresh(), way.reason.as_deref()), ("full", Some("Doubled over o looks across its rows: the whole query is run again")));
@@ -1125,7 +1151,7 @@ mod tests {
         }.await.map_err(|e| e.to_string());
         // (made's own `can` and `checks`: the test shapes carry no options, so only what the lake says stops one)
         let can = !partial && meta.finish.is_none() && meta.history.is_none() && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids);
-        let source = Source { name, meta, upstream, replaced_by, joins, ticks: false, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        let source = Source { name, meta, upstream, replaced_by, joins, ticks: false, apart: None, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
         // (made reads what it looks up only once `way` keeps the view from each change: a view run again, a keyed one's
         // wrapped query among them, may read what no plan of its tables holds)
         let changes = matches!(way(&plan, &source).view, Rule::OnChange | Rule::AddsUp | Rule::Join);

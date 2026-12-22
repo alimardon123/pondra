@@ -1386,22 +1386,15 @@ impl TableProvider for Pruned {
 /// when `_version <= n < _dead_in`: a marker, or a newest row let go, never is. `collapse`: rows from the log, so a commit may hold a key twice: its last row stands for it. (A
 /// file holds one row per key.) Delete markers and rows past their TTL are versions too.
 pub fn versions_sql(meta: &TableMeta, raw_table: &str, collapse: bool, stays: &str) -> String {
-    let rt = crate::text::quoted(raw_table);
     let q = |c: &str| crate::text::quoted(c);
     let key = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
-    let source = match collapse {
-        false => q(raw_table),
-        true => {
-            let cols = meta.columns().map(|(c, _)| match meta.key.iter().any(|k| k == c) {
-                true => q(c),
-                false => format!("first_value({} ORDER BY \"_ord\" DESC) AS {}", q(c), q(c)),
-            });
-            format!("(SELECT {}, max(\"_ord\") AS \"_ord\" FROM {rt} GROUP BY {key}, \"_ord\" / {}) AS v", cols.collect::<Vec<_>>().join(", "), 1u64 << crate::log::ORD_BITS)
-        }
-    };
     let (u, v) = (q(crate::text::UPDATED), q(crate::text::VERSION));
     let w = format!("OVER (PARTITION BY {key} ORDER BY \"_ord\")");
-    format!("SELECT *, coalesce(__next, {u}) AS \"_dead_at\", coalesce(__next_in, {v}) AS \"_dead_in\" FROM (SELECT *, lead({u}) {w} AS __next, lead({v}) {w} AS __next_in, {stays} AS __stays FROM {source}) AS w ORDER BY {key}, \"_ord\"")
+    // (a commit's rows carry its one version and time, so the next row's stand for the next commit's, whichever of its rows
+    // they are: a commit's last row of a key is the one whose next is of another version. The sort the window needs anyway
+    // tells, with no grouping before it, and two versions in files that share a place both stay)
+    let last = if collapse { format!(" WHERE __next_in IS NULL OR __next_in <> {v}") } else { String::new() };
+    format!("SELECT *, coalesce(__next, {u}) AS \"_dead_at\", coalesce(__next_in, {v}) AS \"_dead_in\" FROM (SELECT *, lead({u}) {w} AS __next, lead({v}) {w} AS __next_in, {stays} AS __stays FROM {}) AS w{last} ORDER BY {key}, \"_ord\"", q(raw_table))
 }
 
 /// Keyed tables as their users see them. Upsert tables: the latest row per key, without deleted
@@ -1433,7 +1426,9 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
         // (each in brackets: the parser reads all that follows `IS NOT DISTINCT FROM` as its right side, ANDs too)
         let on = meta.key.iter().map(|k| format!("(r.{} IS NOT DISTINCT FROM z.{})", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
         let newest = format!("SELECT {key}, max({r}) AS \"__reset\" FROM {rt} WHERE {r} IS NOT NULL GROUP BY {key}", r = q(RESET));
-        let past = format!("r.{r} IS NULL AND (z.\"__reset\" IS NULL OR CAST(r.\"_ord\" / {} AS BIGINT) > z.\"__reset\")", 1u64 << crate::log::ORD_BITS, r = q(RESET));
+        // (a place's commit (`log::ord`) is shifted out, not divided: `/` over a place is a decimal, which a cast rounds up past a
+        // commit's 8,388,608th row)
+        let past = format!("r.{r} IS NULL AND (z.\"__reset\" IS NULL OR CAST((r.\"_ord\" >> {}) AS BIGINT) > z.\"__reset\")", crate::log::ORD_BITS, r = q(RESET));
         let rows = format!("SELECT r.* FROM {rt} r LEFT JOIN ({newest}) z ON {on} WHERE {}", match keep_deleted {
             true => format!("({past}) OR r.{r} = z.\"__reset\"", r = q(RESET)),
             false => past,
@@ -3667,6 +3662,31 @@ mod tests {
         assert!(got[..2].iter().all(|b| b.as_ref().is_ok_and(|b| b.num_rows() == 2)));
         let e = got[2].as_ref().expect_err("the plan's error, last");
         assert_eq!(crate::codes::of(e), "22P02", "{e:#}");
+    }
+
+    /// A commit that holds a key twice stands by its last row in the table's versions (`versions_sql`): the earlier one is no
+    /// version, and the one before it ended in that commit. A place past half of a commit's rows is still that commit's.
+    #[tokio::test]
+    async fn a_commits_last_row_of_a_key_is_its_version() -> anyhow::Result<()> {
+        use super::*;
+        use crate::store::TableMeta;
+        let mut meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Utf8".into()), ("_version".into(), "Int64".into()), ("_updated_at".into(), "Int64".into())]);
+        meta.key = vec!["id".into()];
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        // (each row: its key, value, commit and its place there; a commit's time is ten times its number)
+        let rows = [(1, "a", 1, 0), (2, "x", 1, 1), (1, "b", 2, 0), (1, "c", 2, 1), (1, "d", 2, 9_000_000), (1, "e", 3, 9_000_001), (2, "y", 4, 0), (2, "z", 4, 1)];
+        let rows: Vec<String> = rows.iter().map(|(id, v, n, at)| format!("({id}, '{v}', {n}, {n}0, {})", crate::log::ord(*n, *at))).collect();
+        ctx.sql(&format!("CREATE TABLE raw AS SELECT id, v, \"_version\", \"_updated_at\", arrow_cast(o, 'UInt64') AS \"_ord\" FROM (VALUES {}) AS t(id, v, \"_version\", \"_updated_at\", o)", rows.join(", "))).await?.collect().await?;
+        for (collapse, want) in [(true, "a 1 20 2, d 2 30 3, e 3 30 3, x 1 40 4, z 4 40 4"), (false, "a 1 20 2, b 2 20 2, c 2 20 2, d 2 30 3, e 3 30 3, x 1 40 4, y 4 40 4, z 4 40 4")] {
+            let all = ctx.sql(&versions_sql(&meta, "raw", collapse, "true")).await?.select_columns(&["v", "_version", "_dead_at", "_dead_in"])?.collect().await?;
+            let mut got = vec![];
+            for b in &all {
+                let of: Vec<_> = b.columns().iter().map(|c| datafusion::arrow::util::display::ArrayFormatter::try_new(c, &Default::default())).collect::<Result<_, _>>()?;
+                got.extend((0..b.num_rows()).map(|i| of.iter().map(|f| f.value(i).to_string()).collect::<Vec<_>>().join(" ")));
+            }
+            assert_eq!(got.join(", "), want, "collapse {collapse}");
+        }
+        Ok(())
     }
 
     /// A capped plan (`MAX_ROWS`) gives one row more than its cap, so its answer is known to be cut; a cap past its rows

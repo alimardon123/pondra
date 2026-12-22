@@ -187,7 +187,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
             // (a panic in one shard's run is that shard's failure, its row in the run log saying so, as an error's is: the
             // other shards' runs still go, and the kind backs off no task for it: 12-11 audit L1, as `jobs::run_of`). Boxed:
             // every commit wakes `run_all`, and only a task with commits it has not read gets here.
-            let read: Result<Option<(std::sync::Arc<TableMeta>, RecordBatch, usize)>> = own(Box::pin(async {
+            let read: Result<Option<(std::sync::Arc<TableMeta>, RecordBatch, usize)>> = crate::spawns::erring(Box::pin(async {
                 let rows = crate::jobs::added(lake, &crate::jobs::Input::commits(&task.source, done, hwm)).await?;
                 if rows.iter().all(|b| b.num_rows() == 0) {
                     return Ok(None); // nothing new for this task: no run, no commit
@@ -216,7 +216,7 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
             runs.push(async move {
                 // (its row in the run log as it ends: the rows it appended, or why it failed; a look with nothing new has none)
                 let job = src.producer.clone();
-                let (out, shaped_peak): (Result<crate::runs::Did>, _) = crate::query::peaked(&lake.rt.memory_pool, own(async {
+                let (out, shaped_peak): (Result<crate::runs::Did>, _) = crate::query::peaked(&lake.rt.memory_pool, crate::spawns::erring(async {
                     let shaped = shape(lake, &meta, &target, batch, &src.producer).await?;
                     let ack = log.queue_shaped(target, src, shaped).await?.await?;
                     Ok(crate::runs::Did::of(&ack, rows_out))
@@ -231,11 +231,6 @@ pub async fn run_all(app: &crate::app::App) -> Result<()> {
     }
     futures::future::join_all(runs).await; // (each shard's error is its own: noted by `ended`)
     Ok(())
-}
-
-/// `run`'s outcome, a panic in it an error of its own (`spawns::caught`), so one shard's panic fails that shard alone.
-async fn own<T>(run: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    crate::spawns::caught(run).await.unwrap_or_else(|p| Err(anyhow::anyhow!("a streaming task's run panicked: {p}")))
 }
 
 /// One shard's output for new source rows.
@@ -336,14 +331,5 @@ mod tests {
         assert!(r.key == t.key && r.shards == 2 && r.shard_by == t.shard_by && r.columns == t.columns && r.made == Some(7), "the commit it was made after too");
         assert!(t.tables_renamed(&|_| None, &names).is_none(), "a sql that can't be edited refuses the task");
         assert_eq!(t.source, "ev", "the task it came from is not changed");
-    }
-
-    #[tokio::test]
-    async fn a_shards_panic_is_its_own_error() {
-        let e = own::<u8>(async { panic!("boom") }).await.expect_err("a panic is an error");
-        assert!(e.to_string().contains("panicked") && e.to_string().contains("boom"), "{e}");
-        assert_eq!(own(async { Ok(7) }).await.unwrap(), 7);
-        let e = own::<u8>(async { anyhow::bail!("no rows") }).await.expect_err("an error stays one");
-        assert_eq!(e.to_string(), "no rows");
     }
 }
