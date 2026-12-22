@@ -4,7 +4,7 @@
 //! grouping changes nothing, is held as a balanced tree (5,000 terms are 13 deep), and a tree that stays too deep
 //! (`x + x + …`, casts of casts) is refused, as Postgres refuses one past its own depth (54001). A balanced tree prints as
 //! the chain it was written as, whose parse is balanced again the same way.
-use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, Query, SetExpr, SetOperator, SetQuantifier, UnaryOperator, Value, VisitMut, VisitorMut, Values};
+use datafusion::sql::sqlparser::ast::{self, BinaryOperator, Expr, Query, SetExpr, SetOperator, SetQuantifier, UnaryOperator, Value, Values, VisitorMut};
 use datafusion::sql::sqlparser::parser::ParserError;
 use std::ops::ControlFlow;
 
@@ -20,10 +20,10 @@ const DEEPEST_SETS: usize = 1000;
 pub(crate) const REFUSED: &str = "stack depth limit exceeded";
 
 /// The chains of a tree that was put together otherwise than its text parses (`grouping`), as `settle` holds them.
-pub(crate) fn rechain<V: VisitMut>(tree: &mut V) { let _ = crate::walk::visit_mut(tree, &mut Settle { any_depth: true, ..Default::default() }); }
+pub(crate) fn rechain<V: ast::VisitMut>(tree: &mut V) { let _ = crate::walk::visit_mut(tree, &mut Settle { any_depth: true, ..Default::default() }); }
 
 /// A tree as the front holds it (above); an error for one too deep to run.
-pub(crate) fn settle<V: VisitMut>(tree: &mut V) -> Result<(), ParserError> {
+pub(crate) fn settle<V: ast::VisitMut>(tree: &mut V) -> Result<(), ParserError> {
     match crate::walk::visit_mut(tree, &mut Settle::default()) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break((what, most)) => Err(ParserError::ParserError(format!("{REFUSED}: a statement nests more than {most} {what} deep; write a long list as IN (…) or VALUES"))),
