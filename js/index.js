@@ -265,7 +265,7 @@ export class Pondra {
    * unrun, hands it to the next of `urls`; one that may have run it does so only if `again` (it
    * can't be applied twice: GETs unless said otherwise), until `retrySecs` have passed. The node
    * holding the session gets `x-pondra-held: 1`; a refusal that says it still holds it is thrown as
-   * it is, and anything else that may be sent again means the session is lost (`newSession`). */
+   * it is, and anything else that may be sent again means the session is lost (`_newSession`). */
   async request(method, path, body, type, again = method === "GET") {
     if (this.ready) await this.ready; // (a lake connect() is still opening: its node first)
     if (this.ca) await (this.trusting ??= trustCa(this.ca)); // (the CA file, read and trusted once for this connection)
@@ -281,14 +281,14 @@ export class Pondra {
       try {
         const r = await send(url + path, { method, body, headers: h });
         this.reached = true; // (a node has answered: one that is gone now is waited for, not before)
-        if (r.ok) this.holds(session, url, path, r);
+        if (r.ok) this._holds(session, url, path, r);
         const said = r.headers.get("x-pondra-notices");
         this.notices = said ? JSON.parse(said) : [];
         if (this.onNotice) this.notices.forEach((n) => this.onNotice(n));
         if (r.ok) return r;
         const sqlstate = r.headers.get("x-pondra-sqlstate") || "XX000"; // (Postgres's code: 23514 a CHECK, 40001 try again…)
         error = Object.assign(new Error(`${r.status}: ${(await r.text()).slice(0, 500)}`), { sqlstate, status: r.status });
-        this.holds(session, url, path, r, sqlstate);
+        this._holds(session, url, path, r, sqlstate);
         const unrun = (r.status === 503 && r.headers.get("retry-after")) || sqlstate === "57P03"; // (stopping, or a leader cut off: it ran nothing)
         if (!(unrun || (again && ([502, 504].includes(r.status) || TRY_AGAIN.has(sqlstate))))) throw error;
         if (held && r.headers.get("x-pondra-session") === "held") throw error; // (the node holding it answered: what it ran or didn't is its own error)
@@ -300,8 +300,8 @@ export class Pondra {
         cut = !unrun;
       }
       if (held) { // (the session's node: its transaction, temporary tables, settings and variables may have gone with it)
-        this.newSession(session);
-        if (cut) this.endOld(url, headers, session); // (cut off, not refused: it may still hold the session, so it is told to end it)
+        this._newSession(session);
+        if (cut) this._endOld(url, headers, session); // (cut off, not refused: it may still hold the session, so it is told to end it)
         throw Object.assign(new Error(`the node holding this connection's session (${url}) is gone, and its transaction, temporary tables, settings and variables with it; what was sent to it last may or may not have been applied (${error.message})`), { sqlstate: GONE, cause: error });
       }
       if (Date.now() > deadline || (this.process && (this.process.exitCode !== null || this.process.signalCode !== null))) throw error; // (out of time, or the node `connect()` started beside this process has stopped)
@@ -316,7 +316,7 @@ export class Pondra {
   /** Keeps to the node that holds the session: a `/sql` answer says so (`x-pondra-session: held`), and a refusal
    * that doesn't say so, 08006, means it no longer holds it, so the pin goes; any other refusal leaves it. Only
    * while the connection still has `session`: a late answer doesn't undo what the app began since. */
-  holds(session, url, path, r, sqlstate) {
+  _holds(session, url, path, r, sqlstate) {
     if (path.split("?")[0] !== "/sql" || this.session !== session) return;
     if (r.headers.get("x-pondra-session") === "held") this.held = url;
     else if (sqlstate === undefined || sqlstate === GONE) this.held = null;
@@ -324,12 +324,12 @@ export class Pondra {
 
   /** The session is lost (its node lost it, or the lake moved): no pin, and the next statement opens a new one, so an
    * old transaction still open on a node that only couldn't be reached is not joined. Only while the connection still has `session`. */
-  newSession(session) {
+  _newSession(session) {
     if (this.session === session) { this.held = null; this.session = randomUUID(); }
   }
 
   /** Tells the node `url` to end `session`, within 2 seconds: its outcome is not waited for. */
-  endOld(url, headers, session) {
+  _endOld(url, headers, session) {
     const send = this.fetch ?? globalThis.fetch;
     send(`${url}/sessions/${session}`, { method: "DELETE", headers, signal: AbortSignal.timeout(2000) }).catch(() => {});
   }
@@ -675,7 +675,7 @@ export class Pondra {
     await this.sql("SELECT 1"); // (its retries wait out the move: the node starts again on the target)
     const failed = (await (await this.request("GET", "/stats")).json()).move_failed; // (a move that failed: the lake stays in memory)
     if (failed) throw new Error(`the lake stays in memory: ${failed}`);
-    this.newSession(this.session); // (the node that held the session is gone with the move)
+    this._newSession(this.session); // (the node that held the session is gone with the move)
   }
 
   /** End this connection's session (its temporary tables and views), then close the node `connect()` started
