@@ -3069,7 +3069,9 @@ pub fn hook() -> crate::log::CommitHook {
 }
 
 /// Every flush's: `derive`'s future, big and moved into its box whole, is made only for a flush whose rows feed an inline view,
-/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`).
+/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`). A view's rows are the node's work,
+/// planned in its time zone whoever's write brings them: a writer in another would put its days in the view, and in the plans
+/// kept for the next writer (`fresh::Plans`).
 fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<Vec<(String, RecordBatch)>>> {
     Box::pin(async move {
         let views = in_order(VIEWS.all(&lake.cat).await?);
@@ -3077,7 +3079,7 @@ fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, 
         if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
             return Ok(vec![]);
         }
-        Box::pin(derive(lake, new, by, views)).await
+        crate::set::in_zone(None, Box::pin(derive(lake, new, by, views))).await
     })
 }
 

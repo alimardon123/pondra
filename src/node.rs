@@ -1684,6 +1684,28 @@ mod tests {
         .await;
     }
 
+    /// A materialized view's rows are the node's, in its time zone, whoever's write brings them: a session in another zone
+    /// inserts and changes rows, and the view reads as its query does with no session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_views_rows_are_in_the_nodes_time_zone_whoever_writes() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE ev (id BIGINT PRIMARY KEY, tz TIMESTAMPTZ)").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW ev_wall AS SELECT id, CAST(tz AS TIMESTAMP) AS wall FROM ev").await.unwrap();
+            while crate::views::filling(&app.lake, "ev").await.unwrap().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            for sql in ["SET TIME ZONE 'Asia/Karachi'", "INSERT INTO ev VALUES (1, '2024-01-01 22:30:00+00'), (2, '2024-01-01 23:30:00+00')", "UPDATE ev SET tz = '2024-01-01 22:45:00+00' WHERE id = 1"] {
+                in_session(&app, "in-karachi", sql).await.unwrap();
+            }
+            let rows = run_sql(&app, &node, "SELECT id, CAST(wall AS VARCHAR) AS wall FROM ev_wall ORDER BY id").await.unwrap();
+            assert_eq!(rows, "1 2024-01-01 22:45:00\n2 2024-01-01 23:30:00");
+            marks.abort();
+        })
+        .await;
+    }
+
     /// An answer whose plan calls a function that moves (`engine::moves`) is never remembered, however its text spells it:
     /// `statement_timestamp()` and `transaction_timestamp()` (planned as `now()`), `pg_sleep` (it waits each time), `random()`;
     /// one whose plan calls only immutable functions is (12-20 audit M2).
