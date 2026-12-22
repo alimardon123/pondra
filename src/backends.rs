@@ -208,7 +208,6 @@ impl Connection {
 mod tests {
     use super::*;
     use crate::auth::{Principal, Role};
-    use std::sync::atomic::AtomicUsize;
 
     /// A client more than the places there are has none, until one is let go; the last three are a superuser's, but never all.
     #[test]
