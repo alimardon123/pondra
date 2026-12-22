@@ -70,6 +70,7 @@ mod explain;
 mod multiply;
 mod divide;
 mod div;
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (a session's styles are the Postgres door's)
 mod interval_text;
 mod letter_case;
 mod radix;

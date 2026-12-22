@@ -7,8 +7,13 @@
 //! literal (`friendly`) and a text cast to an INTERVAL (`casts::Rounds`) are given `canonical`'s text, which Arrow reads as
 //! the interval this module reads.
 //!
-//! Written: `1 year 2 mons 3 days 04:05:06.5`, `-1 days +01:00:00`, `00:00:00` (`casts`, a cast to text; the Postgres door).
-use datafusion::arrow::datatypes::IntervalMonthDayNano;
+//! Written: `1 year 2 mons 3 days 04:05:06.5`, `-1 days +01:00:00`, `00:00:00` (`casts`, a cast to text; the Postgres door,
+//! which writes an answer's in the session's `IntervalStyle` too, `styled`).
+use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::datatypes::{
+    DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType, DurationSecondType, IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit,
+    IntervalYearMonthType, TimeUnit,
+};
 use std::fmt::Write;
 
 const DAY: u128 = 86_400_000_000_000;
@@ -91,6 +96,41 @@ pub fn canonical(text: &str) -> Result<String, String> {
     Ok(if parts.is_empty() { "0 seconds".to_string() } else { parts.join(" ") })
 }
 
+/// The time between two instants, `v` of `unit`, as the interval Postgres's `-` answers: its whole days counted as days (`1 day
+/// 02:00:00`), which Arrow counts in hours alone.
+pub fn apart(v: i64, unit: &TimeUnit) -> IntervalMonthDayNano {
+    let second: i64 = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    };
+    let day = 86_400 * second;
+    IntervalMonthDayNano::new(0, (v / day) as i32, v % day * (1_000_000_000 / second))
+}
+
+/// Row `i` of an array of intervals, in any of Arrow's units, or of times between instants (`apart`). None: another type's.
+pub fn at(a: &dyn Array, i: usize) -> Option<IntervalMonthDayNano> {
+    Some(match a.data_type() {
+        DataType::Interval(IntervalUnit::MonthDayNano) => a.as_primitive::<IntervalMonthDayNanoType>().value(i),
+        DataType::Interval(IntervalUnit::YearMonth) => IntervalMonthDayNano::new(a.as_primitive::<IntervalYearMonthType>().value(i), 0, 0),
+        DataType::Interval(IntervalUnit::DayTime) => {
+            let v = a.as_primitive::<IntervalDayTimeType>().value(i);
+            IntervalMonthDayNano::new(0, v.days, i64::from(v.milliseconds) * 1_000_000)
+        }
+        DataType::Duration(unit) => {
+            let v = match unit {
+                TimeUnit::Second => a.as_primitive::<DurationSecondType>().value(i),
+                TimeUnit::Millisecond => a.as_primitive::<DurationMillisecondType>().value(i),
+                TimeUnit::Microsecond => a.as_primitive::<DurationMicrosecondType>().value(i),
+                TimeUnit::Nanosecond => a.as_primitive::<DurationNanosecondType>().value(i),
+            };
+            apart(v, unit)
+        }
+        _ => return None,
+    })
+}
+
 /// An interval as Postgres writes it (its default `IntervalStyle`, `postgres`): years and months of its months, its days,
 /// then its time as `hh:mm:ss` with the fraction's digits (none for a whole second, up to nine), the time left out when it is
 /// zero and anything else is not. Each part has its sign; a positive part after a negative one is written with `+`
@@ -112,6 +152,91 @@ pub fn write(i: IntervalMonthDayNano) -> String {
             f => format!(".{f:09}").trim_end_matches('0').to_string(),
         };
         let _ = write!(out, "{}{sign}{:02}:{:02}:{:02}{fraction}", if first { "" } else { " " }, n / 3_600_000_000_000, n / 60_000_000_000 % 60, n / 1_000_000_000 % 60);
+    }
+    out
+}
+
+/// How an interval is written: Postgres's four `IntervalStyle`s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Style {
+    Postgres,
+    Verbose,
+    SqlStandard,
+    Iso,
+}
+
+impl Style {
+    /// The style the setting names, in any case; None: no style of Postgres's.
+    pub fn named(name: &str) -> Option<Style> {
+        [("postgres", Style::Postgres), ("postgres_verbose", Style::Verbose), ("sql_standard", Style::SqlStandard), ("iso_8601", Style::Iso)].into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, s)| s)
+    }
+}
+
+/// An interval in `style`, as Postgres's EncodeInterval writes it: `1 day 02:00:00` is `@ 1 day 2 hours`, `1 2:00:00` or
+/// `P1DT2H`.
+pub fn styled(i: IntervalMonthDayNano, style: Style) -> String {
+    let (ns, second) = (i.nanoseconds, SECOND as i64);
+    // (each with its sign: the clock's all have the same)
+    let (year, mon, day, hour, min, sec, fraction) =
+        (i.months / 12, i.months % 12, i.days, ns / (3600 * second), ns / (60 * second) % 60, ns / second % 60, ns % second);
+    let seconds = |width: usize| {
+        let whole = format!("{:0width$}", sec.abs());
+        if fraction == 0 { whole } else { format!("{whole}.{:09}", fraction.abs()).trim_end_matches('0').to_string() }
+    };
+    let counted: [(i64, &str, char); 5] = [(year.into(), "year", 'Y'), (mon.into(), "mon", 'M'), (day.into(), "day", 'D'), (hour, "hour", 'H'), (min, "min", 'M')];
+    let timed = ns % (60 * second) != 0; // (it has seconds, or a part of one)
+    let zero = i.months == 0 && day == 0 && ns == 0;
+    let mut out = String::new();
+    match style {
+        Style::Postgres => return write(i),
+        // (`ago` where the first part is negative: each part after it then says its sign against that one)
+        Style::Verbose => {
+            let ago = counted.iter().map(|(v, ..)| *v).find(|v| *v != 0).unwrap_or(ns) < 0;
+            out.push('@');
+            for (v, unit, _) in counted {
+                let v = if ago { -v } else { v };
+                if v != 0 {
+                    let _ = write!(out, " {v} {unit}{}", if v == 1 { "" } else { "s" });
+                }
+            }
+            if timed {
+                let _ = write!(out, " {}{} sec{}", if (ns < 0) != ago { "-" } else { "" }, seconds(1), if sec.abs() == 1 && fraction == 0 { "" } else { "s" });
+            }
+            out += if zero { " 0" } else if ago { " ago" } else { "" };
+        }
+        // (the standard's own, a year-month or a day-time of one sign, has one sign before it; any other says each part's)
+        Style::SqlStandard => {
+            let clock = format!("{}:{:02}:{}", hour.abs(), min.abs(), seconds(2));
+            let sign = |negative: bool| if negative { '-' } else { '+' };
+            let (negative, positive) = (i.months < 0 || day < 0 || ns < 0, i.months > 0 || day > 0 || ns > 0);
+            if (negative && positive) || (i.months != 0 && (day != 0 || ns != 0)) {
+                let _ = write!(out, "{}{}-{} {}{} {}{clock}", sign(i.months < 0), year.abs(), mon.abs(), sign(day < 0), day.unsigned_abs(), sign(ns < 0));
+            } else if zero {
+                out.push('0');
+            } else {
+                out += if negative { "-" } else { "" };
+                let _ = match () {
+                    _ if i.months != 0 => write!(out, "{}-{}", year.abs(), mon.abs()),
+                    _ if day != 0 => write!(out, "{} {clock}", day.unsigned_abs()),
+                    _ => write!(out, "{clock}"),
+                };
+            }
+        }
+        Style::Iso if zero => out += "PT0S",
+        Style::Iso => {
+            out.push('P');
+            for (n, (v, _, unit)) in counted.into_iter().enumerate() {
+                if n == 3 && ns != 0 {
+                    out.push('T'); // (the clock's part)
+                }
+                if v != 0 {
+                    let _ = write!(out, "{v}{unit}");
+                }
+            }
+            if timed {
+                let _ = write!(out, "{}{}S", if ns < 0 { "-" } else { "" }, seconds(1));
+            }
+        }
     }
     out
 }
@@ -529,6 +654,55 @@ mod tests {
         assert_eq!(canonical("5").unwrap(), "5000000000 nanoseconds");
         assert_eq!(canonical("0.5 weeks").unwrap(), "3 days 43200000000000 nanoseconds");
         assert!(canonical("abc").is_err());
+    }
+
+    /// The time between two instants counts its days, whatever its unit, and any of Arrow's intervals is read.
+    #[test]
+    fn a_time_between_instants_counts_its_days() {
+        use datafusion::arrow::array::{ArrayRef, DurationMicrosecondArray, DurationNanosecondArray, DurationSecondArray, Int64Array, IntervalYearMonthArray};
+        let text = |a: ArrayRef| at(a.as_ref(), 0).map(write);
+        assert_eq!(text(std::sync::Arc::new(DurationSecondArray::from(vec![86_405]))).as_deref(), Some("1 day 00:00:05"));
+        assert_eq!(text(std::sync::Arc::new(DurationMicrosecondArray::from(vec![-90_000_500_000]))).as_deref(), Some("-1 days -01:00:00.5"));
+        assert_eq!(text(std::sync::Arc::new(DurationNanosecondArray::from(vec![1_000]))).as_deref(), Some("00:00:00.000001"));
+        assert_eq!(text(std::sync::Arc::new(IntervalYearMonthArray::from(vec![14]))).as_deref(), Some("1 year 2 mons"));
+        assert_eq!(text(std::sync::Arc::new(Int64Array::from(vec![1]))), None);
+    }
+
+    /// Postgres 16's text of each in its three other styles (`postgres_verbose`, `sql_standard`, `iso_8601`), each given by
+    /// its months, days and microseconds: under `sql_standard` a text's first minus is every field's.
+    #[test]
+    fn writes_every_style_as_postgres_does() {
+        for (months, days, micros, verbose, standard, iso) in [
+            (0, 1, 7_200_000_000_i64, "@ 1 day 2 hours", "1 2:00:00", "P1DT2H"),
+            (14, 3, 14_706_500_000, "@ 1 year 2 mons 3 days 4 hours 5 mins 6.5 secs", "+1-2 +3 +4:05:06.5", "P1Y2M3DT4H5M6.5S"),
+            (0, -1, 0, "@ 1 day ago", "-1 0:00:00", "P-1D"),
+            (0, 0, 5_400_000_000, "@ 1 hour 30 mins", "1:30:00", "PT1H30M"),
+            (0, 0, 0, "@ 0", "0", "PT0S"),
+            (0, -1, 3_600_000_000, "@ 1 day -1 hours ago", "+0-0 -1 +1:00:00", "P-1DT1H"),
+            (0, 0, 129_600_000_000, "@ 36 hours", "36:00:00", "PT36H"),
+            (-25, 0, 0, "@ 2 years 1 mon ago", "-2-1", "P-2Y-1M"),
+            (0, 0, 1_500_000, "@ 1.5 secs", "0:00:01.5", "PT1.5S"),
+            (0, 0, 1, "@ 0.000001 secs", "0:00:00.000001", "PT0.000001S"),
+            (0, 0, -60_000_000, "@ 1 min ago", "-0:01:00", "PT-1M"),
+            (-1, 1, 0, "@ 1 mon -1 days ago", "-0-1 +1 +0:00:00", "P-1M1D"),
+            (0, 1, -1_500_000, "@ 1 day -1.5 secs", "+0-0 +1 -0:00:01.5", "P1DT-1.5S"),
+            (12, 0, 0, "@ 1 year", "1-0", "P1Y"),
+            (0, 0, 1_000_000, "@ 1 sec", "0:00:01", "PT1S"),
+            (0, 0, -1_000_000, "@ 1 sec ago", "-0:00:01", "PT-1S"),
+            (0, 0, -500_000, "@ 0.5 secs ago", "-0:00:00.5", "PT-0.5S"),
+            (0, -3, -14_706_000_000, "@ 3 days 4 hours 5 mins 6 secs ago", "-3 4:05:06", "P-3DT-4H-5M-6S"),
+            (-1, -1, -1_000_000, "@ 1 mon 1 day 1 sec ago", "-0-1 -1 -0:00:01", "P-1M-1DT-1S"),
+            (1, 0, -1_000_000, "@ 1 mon -1 sec", "+0-1 +0 -0:00:01", "P1MT-1S"),
+            (-1, 0, 1_000_000, "@ 1 mon -1 sec ago", "-0-1 +0 +0:00:01", "P-1MT1S"),
+            (0, -1, 1_250_000, "@ 1 day -1.25 secs ago", "+0-0 -1 +0:00:01.25", "P-1DT1.25S"),
+            (0, 0, 61_000_000, "@ 1 min 1 sec", "0:01:01", "PT1M1S"),
+        ] {
+            let i = IntervalMonthDayNano::new(months, days, micros * 1000);
+            let texts = ["postgres_verbose", "SQL_Standard", "iso_8601"].map(|s| styled(i, Style::named(s).unwrap()));
+            assert_eq!(texts, [verbose, standard, iso], "{months} months {days} days {micros} us");
+            assert_eq!(styled(i, Style::Postgres), write(i));
+        }
+        assert_eq!((Style::named("iso"), Style::named(" iso_8601 ")), (None, None));
     }
 
     #[test]
