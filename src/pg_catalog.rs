@@ -217,7 +217,7 @@ pub async fn kept_under(lake: &Lake, sql: &str, scope: &crate::rights::Scope, h:
     s.and_then(|s| s.user).map_or_else(|| scope.user(), |u| u.to_string()).hash(h);
     scope.holder().hash(h); // (and as what: two tokens signed in under one name hold different rights, which `has_table_privilege` says)
     crate::path::current(lake, scope).map(|p| (p.here, p.entries)).hash(h);
-    crate::path::schemas_here(lake, scope).is_empty().hash(h); // (a path set to nothing reads as public's, and shows every name with its schema)
+    crate::set::shown("search_path").hash(h); // (as the client gave it: one set to nothing reads as public's, and shows every name with its schema)
     for (name, other) in lake.attached.read().unwrap().iter() {
         (name, other.cat.version()?).hash(h);
     }
@@ -914,7 +914,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let visible = {
         let relations = rels.iter().map(|r| (&r.schema, &r.name)).chain(sequences.iter().map(|q| (&q.schema, &q.name))).map(|of| (Fam::Relation, of));
         let all = relations.chain(types.iter().map(|t| (Fam::Type, (&t.schema, &t.name)))).chain(routines.iter().map(|(_, schema, name, _)| (Fam::Routine, (schema, name))));
-        let path = [TEMP, "pg_catalog"].map(String::from).into_iter().chain(crate::path::schemas_here(lake, scope)).collect();
+        let path = [TEMP, "pg_catalog"].map(String::from).into_iter().chain(crate::path::schemas_here(lake, attached, scope)).collect();
         Visible::new(path, all.map(|(fam, (schema, name))| (fam, schema.as_str(), name.as_str())))
     };
     let public = |schema: &str| schema == crate::text::PUBLIC;

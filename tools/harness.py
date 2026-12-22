@@ -35985,6 +35985,25 @@ def use_path():
     checks["over Postgres: USE crm (3), a key lookup from crm, SET search_path to public (5), current_schema(), only crm's t visible in pg_class"] = \
         info["pg crm"] == [(3,)] and info["pg key"] == [("crm",)] and info["pg key public"] == [] and info["pg public"] == [(5,)] \
         and info["pg schema"] == [("crm",)] and info["pg visible"] == [("t",)] and info["pg lookup"] == [(1,)]
+    # A client that names other as its database stays in it, whatever path it sets, as in Postgres: a dump's file sets it to
+    # nothing first, and its tables were made in this lake from there.
+    in_other = lambda c: c.execute("SELECT current_database()").fetchone()[0]
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=other", autocommit=True, prepare_threshold=None) as c:
+        c.execute("SELECT pg_catalog.set_config('search_path', '', false)")
+        c.execute("CREATE TABLE public.dumped (id INTEGER NOT NULL, v TEXT)")
+        with c.cursor().copy("COPY public.dumped (id, v) FROM stdin") as rows:
+            rows.write(b"1\tone\n2\ttwo\n")
+        info["dump schema"] = _raises(lambda: c.execute("CREATE TABLE crm.dumped (id INTEGER)"))  # (other has no schema crm; this lake has)
+        info["dump in"] = [in_other(c)]
+        for undone in ("SET search_path = public", "RESET search_path", "SET search_path TO DEFAULT", "BEGIN; SET LOCAL search_path = crm; ROLLBACK", "RESET ALL", "DISCARD ALL"):
+            for s in undone.split("; "):
+                c.execute(s)
+            info["dump in"].append(in_other(c))
+        info["dump visible"] = c.execute("SELECT relname FROM pg_class c WHERE pg_table_is_visible(c.oid) AND relname IN ('dumped', 't')").fetchall()
+    info["dumped"] = [q("SELECT id, v FROM other.public.dumped ORDER BY id"), _raises(lambda: q("SELECT * FROM public.dumped")), _raises(lambda: q("SELECT * FROM crm.dumped"))]
+    checks["a dump restored with dbname=other is other's: its path set to nothing, its table and COPY are made there and none here, a schema only this lake has is refused, and SET, RESET, a ROLLBACK and DISCARD ALL stay in other"] = \
+        info["dumped"][0] == [{"id": 1, "v": "one"}, {"id": 2, "v": "two"}] and info["dumped"][1] and info["dumped"][2] and info["dump schema"] \
+        and info["dump in"] == ["other"] * 7 and info["dump visible"] == [("dumped",)]
     # The Python client: USE is its connection's.
     con, others = _client(A.port), _client(A.port)
     con.sql("USE crm")
