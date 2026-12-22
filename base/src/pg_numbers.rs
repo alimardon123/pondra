@@ -2,8 +2,8 @@
 //! A template is read once into nodes. A number is laid out cell by cell: a digit cell is a digit, a blank (the leading
 //! zero of a `9`), or `#` when the number is too wide; a sign goes into the blank before the first digit, or into the sign
 //! slot before the number. A number stays its decimal text, so no integer or DECIMAL goes through an f64; a DOUBLE or REAL
-//! is formatted by printf's rules, as Postgres formats it. `to_number` reads the template back over the text: a digit cell
-//! reads a digit, any other char of the template skips one char, and the digits the template has no room for are cut.
+//! is formatted by printf's rules, as Postgres formats it. `to_number` reads what the text has, at the template's
+//! places (`Reading`); the digits after the point that the template has no room for are cut.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal256Array, Float32Array, Float64Array, StringBuilder};
 use datafusion::arrow::array::Decimal128Builder;
 use datafusion::arrow::compute::cast;
@@ -682,17 +682,17 @@ fn lay_out_exp(t: &Template, neg: bool, int: &[u8], frac: &[u8], cells: &mut Vec
 }
 
 /// A number formatted with a template, written into `out`.
-fn render(t: &Template, n: &Num, cells: &mut Vec<Cell>, out: &mut String) -> Res<()> {
+fn render(t: &Template, n: Num, cells: &mut Vec<Cell>, out: &mut String) -> Res<()> {
     if let Num::Sci { neg, text } = n {
         cells.clear();
-        cells.push(Cell { ch: if *neg { '-' } else { ' ' }, ink: Ink::Slot });
+        cells.push(Cell { ch: if neg { '-' } else { ' ' }, ink: Ink::Slot });
         cells.extend(text.chars().map(|ch| Cell { ch, ink: Ink::Lit }));
         out.extend(cells.iter().map(|c| c.ch));
         return Ok(());
     }
     let (neg, int, frac, fixed, keeps, nan, inf) = match n {
-        Num::Dec { neg, int, frac, fixed, keeps } => (*neg, int.clone(), frac.clone(), *fixed, *keeps, false, false),
-        Num::Inf { neg } => (*neg, vec![b'1'], Vec::new(), false, true, false, true),
+        Num::Dec { neg, int, frac, fixed, keeps } => (neg, int, frac, fixed, keeps, false, false),
+        Num::Inf { neg } => (neg, vec![b'1'], Vec::new(), false, true, false, true),
         Num::Nan | Num::Sci { .. } => (false, Vec::new(), Vec::new(), false, false, true, false),
     };
     if t.ordinal_written() && !t.roman && !t.exp && !t.digits {
@@ -830,7 +830,7 @@ fn to_char_rows(a: &ArrayRef, templates: &ArrayRef) -> Res<ArrayRef> {
         }
         let n = number_of(&raw_at(&col, row), t);
         buf.clear();
-        render(t, &n, &mut cells, &mut buf)?;
+        render(t, n, &mut cells, &mut buf)?;
         out.append_value(&buf);
     }
     Ok(Arc::new(out.finish()))
@@ -869,76 +869,138 @@ fn hex_rows(a: &ArrayRef) -> Res<ArrayRef> {
     Ok(Arc::new(out.finish()))
 }
 
-/// The digits of a number as `to_number` reads them: the template's digit cells read the text's digits (a space before a
-/// digit is skipped), a point and a group read their char when the text has it, a sign reads its sign, and any other char
-/// of the template skips one char. Returns the number's unscaled value at the template's scale.
-fn read(t: &Template, text: &str) -> Res<i128> {
-    let chars: Vec<char> = text.chars().collect();
-    let (mut i, mut neg, mut any) = (0usize, false, false);
-    let (mut int, mut frac) = (Vec::new(), Vec::new());
-    for node in &t.nodes {
-        match *node {
-            Node::Digit { frac: is_frac, .. } => {
-                while chars.get(i) == Some(&' ') {
-                    i += 1;
+/// A text on its way through a template: how `to_number` reads (`NUM_processor` and `NUM_numpart_from_char`). It reads what
+/// is there more than what the template says: a digit cell or a point takes a digit, a point or a sign, whichever stands
+/// at its place, and passes over anything else.
+struct Reading<'a> {
+    t: &'a Template,
+    text: &'a [u8],
+    at: usize,
+    /// `-`, `+`, or a blank while none was read.
+    sign: u8,
+    /// The digits read before the point and after it, and whether it was read.
+    before: usize,
+    after: usize,
+    point: bool,
+    /// The digits read, as one number.
+    value: Option<i128>,
+}
+
+impl Reading<'_> {
+    fn next(&self) -> Option<u8> { self.text.get(self.at).copied() }
+
+    /// A `9`, `0`, `.` or `D` of the template: at most one digit or point, and the sign beside it.
+    fn cell(&mut self, digit: bool) {
+        if self.next() == Some(b' ') {
+            self.at += 1;
+        }
+        let none = self.before + self.after == 0;
+        if self.sign == b' ' && digit && none {
+            let sign = match self.next() {
+                Some(b'<') if self.t.signs.pr => Some(b'-'),
+                c => c.filter(|c| matches!(c, b'-' | b'+')),
+            };
+            if let Some(c) = sign {
+                self.sign = c;
+                self.at += 1;
+            }
+        }
+        let read = match self.next() {
+            Some(c @ b'0'..=b'9') => {
+                if self.point && self.after == self.t.frac_cells {
+                    return;
                 }
-                if let Some(&c) = chars.get(i).filter(|c| c.is_ascii_digit()) {
-                    if is_frac { frac.push(c as u8) } else { int.push(c as u8) }
-                    any = true;
-                    i += 1;
+                *(if self.point { &mut self.after } else { &mut self.before }) += 1;
+                self.value = self.value.and_then(|v| v.checked_mul(10)?.checked_add(i128::from(c - b'0')));
+                true
+            }
+            Some(b'.') if self.t.point && !self.point => {
+                self.point = true;
+                true
+            }
+            _ => false,
+        };
+        if self.sign == b' ' && self.before + self.after > 0 {
+            let signs = self.t.signs;
+            if signs.s && read {
+                // (an `S` stands right behind the last digit, wherever the text ends)
+                if let Some(c @ (b'-' | b'+')) = self.text.get(self.at + 1).copied() {
+                    self.sign = c;
+                    self.at += 1;
+                }
+            } else if !read && !signs.s && (signs.pl || signs.mi || signs.sg) {
+                if let Some(c @ (b'-' | b'+')) = self.next() {
+                    self.sign = c;
                 }
             }
-            Node::Point => i += usize::from(chars.get(i) == Some(&'.')),
-            Node::Group => i += usize::from(chars.get(i) == Some(&',')),
-            Node::Sign { kind, .. } => match (kind, chars.get(i).copied()) {
-                (SignKind::Pr, Some('<')) => {
-                    neg = true;
-                    i += 1;
-                }
-                (SignKind::Pr, Some('>')) => i += 1,
-                (SignKind::Pr, _) => {}
-                (_, Some('-')) => {
-                    neg = true;
-                    i += 1;
-                }
-                (_, Some('+')) => i += 1,
-                _ => {}
-            },
-            Node::Text(_) | Node::Blank | Node::Skip => i += usize::from(i < chars.len()),
-            Node::Ordinal(_) => {
-                let pair: String = chars.iter().skip(i).take(2).collect::<String>().to_lowercase();
-                if ["st", "nd", "rd", "th"].contains(&pair.as_str()) {
-                    i += 2;
-                }
-            }
-            Node::Fill | Node::Scale | Node::Roman(_) | Node::Exp => {}
         }
     }
-    if !any {
-        return Err(coded("22P02", format!("invalid input syntax for type numeric: \"{text}\"")));
+
+    /// Passes over up to `n` characters that are no part of a number.
+    fn pass(&mut self, n: usize) {
+        for _ in 0..n {
+            match self.next() {
+                Some(c) if !b"0123456789.,+-".contains(&c) => self.skip(),
+                _ => return,
+            }
+        }
     }
-    let before: Vec<u8> = chars.iter().take_while(|&&c| c != '.').filter(|c| c.is_ascii_digit()).map(|&c| c as u8).collect();
-    if t.point && strip_zeros(before).len() > t.int_cells {
-        return Err(coded("22003", "numeric field overflow"));
+
+    /// Passes over one character.
+    fn skip(&mut self) {
+        self.at += 1;
+        while self.next().is_some_and(|c| c & 0xC0 == 0x80) {
+            self.at += 1;
+        }
+    }
+}
+
+/// The number that `to_number` reads in a text, unscaled at the template's scale.
+fn read(t: &Template, text: &str) -> Res<i128> {
+    let mut r = Reading { t, text: text.as_bytes(), at: 0, sign: b' ', before: 0, after: 0, point: false, value: Some(0) };
+    for node in &t.nodes {
+        if r.at >= r.text.len() {
+            break;
+        }
+        match *node {
+            Node::Digit { .. } => r.cell(true),
+            Node::Point => r.cell(false),
+            Node::Group if !t.fm && r.next() == Some(b',') => {}
+            Node::Sign { kind, .. } if kind != SignKind::S && kind != SignKind::Pr => match r.next() {
+                Some(c) if (c == b'-' && kind != SignKind::Pl) || (c == b'+' && kind != SignKind::Mi) => r.sign = c,
+                _ => {
+                    r.pass(1);
+                    continue;
+                }
+            },
+            Node::Blank => {
+                r.pass(1);
+                continue;
+            }
+            Node::Ordinal(_) => {
+                r.pass(2);
+                continue;
+            }
+            Node::Text(_) => {
+                r.skip();
+                continue;
+            }
+            _ => continue,
+        }
+        r.at += 1;
+    }
+    if r.before + r.after == 0 {
+        return Err(coded("22P02", format!("invalid input syntax for type numeric: \"{}\"", char::from(r.sign))));
     }
     let scale = number_scale(t);
-    let mut digits = strip_zeros(int);
-    if t.shift == 0 {
-        frac.resize(scale, b'0');
-        frac.truncate(scale);
-        digits.extend(frac);
+    let missing = if t.shift > 0 { 0 } else { scale - r.after };
+    let room = 10i128.checked_pow(u32::try_from(t.int_cells + r.after)?);
+    let value = r.value.filter(|v| room.is_none_or(|most| *v < most)).and_then(|v| v.checked_mul(10i128.checked_pow(u32::try_from(missing).ok()?)?));
+    let most = 10i128.pow(38);
+    match value.filter(|v| *v < most) {
+        Some(v) => Ok(if r.sign == b'-' { -v } else { v }),
+        None => Err(coded("22003", "numeric field overflow")),
     }
-    if digits.len() > 38 {
-        return Err(coded("22003", "numeric field overflow"));
-    }
-    let mut value: i128 = 0;
-    for c in digits {
-        value = value
-            .checked_mul(10)
-            .and_then(|v| v.checked_add(i128::from(c - b'0')))
-            .ok_or_else(|| coded("22003", "numeric field overflow"))?;
-    }
-    Ok(if neg { -value } else { value })
 }
 
 /// The scale of a `to_number` answer: the digits after the point, or after the `V` (0 when it has neither).
@@ -1250,18 +1312,56 @@ mod tests {
         ("int8", "9223372036854775807", "RN9", "22003"),
     ];
     const NUMBER_OK: &[(&str, &str, &str)] = &[
-        ("0", "9999", "0"),
-        ("0", "999", "0"),
-        ("0", "9,999", "0"),
-        ("0", "9G999", "0"),
-        ("0", "9.99", "0"),
-        ("0", "99.99", "0"),
-        ("0", "0.00", "0"),
-        ("0", "FM9999", "0"),
-        ("0", "FM9.99", "0"),
-        ("0", "S999", "0"),
-        ("0", "999S", "0"),
-        ("0", "MI999", "0"),
+        ("1,234", "9999", "123"),
+        ("12,345", "9,999", "123"),
+        ("-12", "9999", "-12"),
+        ("12-", "999S", "-12"),
+        ("12-", "999MI", "-12"),
+        ("12-", "9999", "12"),
+        ("<12>", "999PR", "-12"),
+        ("$5", "L999", "5"),
+        ("0.5", "9999", "5"),
+        ("3.14159", "9.99", "3.14"),
+        ("99.99", "99V99", "9.99"),
+        ("12", "99V99", "0.12"),
+        (" 12", "999", "12"),
+        ("1 2", "9 9", "12"),
+        ("- 1", "S999", "-1"),
+        ("1é2", "9\"é\"9", "12"),
+        ("+-1", "S999", "1"),
+        ("1.2.3", "9.99", "1.2"),
+        (".5", "0.00", "0.5"),
+        ("-.5-", "9.99MI", "-0.5"),
+        ("1,2,3", "FM9,999", "12"),
+        ("12", "99th", "12"),
+        ("123456.789", "999999999999999999999999999999999999999", "123456789"),
+        ("9.5-", "9,999.99", "9.5"),
+        ("1.2.3", "999PR", "12"),
+        ("123456.789", "9V9", "1.2"),
+        (".5", "FM9999", "5"),
+        ("-0.05", "0.9", "0"),
+        ("12", "SG0999", "12"),
+        ("<12>", "999S", "12"),
+        ("-0.05", "99.99", "-0.05"),
+        ("99.99", "9G999", "999"),
+        ("00012", "999", "0"),
+        ("1", "FM0.00", "1"),
+        (".5", "9.99S", "0.5"),
+        ("+12", "0", "1"),
+        ("12", "9G999", "12"),
+        ("12,345", "SG999", "12"),
+        ("-12", "99th", "-12"),
+        ("05.5", "9.9TH", "5"),
+        ("12,345", "9 9", "1"),
+        ("1.25", "9", "1"),
+        ("<12>", "MI999", "12"),
+        ("12", "FM9999", "12"),
+        ("99.99", "<999>", "99"),
+        ("1.5 +", "SG999", "15"),
+        ("12,345", "999", "12"),
+        ("<12>", "99G9D9PR", "-12"),
+        ("1 2", "<999>", "2"),
+        ("1,234", "9", "1"),
     ];
     const HEX_OK: &[(&str, &str, &str)] = &[
         ("int4", "0", "0"),
