@@ -5676,7 +5676,7 @@ mod tests {
         let key = table_key("t");
         let mut m = lake.cat.get::<TableMeta>(&key).await?.context("no t")?;
         let references = Some(("t".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, enforced: false, on: Some(on), id: "up1".into() }];
+        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into() }];
         lake.cat.commit(vec![(key, json(&m))], &[]).await?;
         Ok(())
     }

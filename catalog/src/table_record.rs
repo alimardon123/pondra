@@ -166,6 +166,10 @@ pub struct Constraint {
     pub full: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforced: bool,
+    /// A UNIQUE said `CREATE UNIQUE INDEX`, and checked as any other: Postgres lists it as an index and as no constraint
+    /// (`pg_catalog`), and a migration tool drops the constraint its model doesn't have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub index: bool,
     /// A FOREIGN KEY checked on writes: Keep counts a row whose key no parent row holds, Drop leaves it out, Fail refuses
     /// its write. Set where its words are read (`rules::create::constraints_of`: Keep unless ON VIOLATION says otherwise);
     /// its parent found by the leader (`constraints::link_to`). None: a fact (a view's, or one made before links), never
@@ -273,6 +277,10 @@ pub struct Identity {
     pub declared: Vec<Opt>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sequence: String,
+    /// Said `serial`, and numbered as any other: Postgres's catalog has no identity there but a DEFAULT, its sequence's next
+    /// number (`pg_catalog`), which a migration tool compares its model with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial: bool,
 }
 
 /// The DEFAULT of an identity column that counts in `sequence`: `nextval('…')`, the name as SQL reads it back (a capital's part

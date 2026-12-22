@@ -15336,6 +15336,7 @@ mod tests {
                 columns: columns.iter().map(|c| c.to_string()).collect(),
                 references: Some((parent.to_string(), keys.iter().map(|k| k.to_string()).collect())),
                 full,
+                index: false,
                 enforced: false,
                 on: Some(crate::rules::OnViolation::Keep),
                 id: String::new(),
@@ -15361,7 +15362,7 @@ mod tests {
             assert_eq!(violations(&app.lake, "emp", &fk(&["boss"], "emp", &["id"], false), app.lake.visible()).await.unwrap(), Some(1), "a self-reference");
 
             // (K1: a UNIQUE's rows past each key's first, a key with a NULL passed over; a PRIMARY KEY's those and its NULL keys)
-            let unique = |columns: &[&str]| Constraint { name: "u".into(), kind: Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, full: false, enforced: false, on: None, id: String::new() };
+            let unique = |columns: &[&str]| Constraint { name: "u".into(), kind: Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, full: false, index: false, enforced: false, on: None, id: String::new() };
             let key = |columns: &[&str]| Constraint { kind: Kind::PrimaryKey, ..unique(columns) };
             let lake = &app.lake;
             let count = move |object: &'static str, c: Constraint| async move { violations(lake, object, &c, lake.visible()).await.unwrap() };

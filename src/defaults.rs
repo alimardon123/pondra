@@ -180,7 +180,7 @@ pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Re
         return set_not_null(lake, table, column, &stored, m).await;
     }
     if let Change::Identity { always, declared, sequence } = change {
-        let identity = crate::seq::Identity { always, declared, sequence: String::new() };
+        let identity = crate::seq::Identity { always, declared, ..Default::default() };
         return numbered(lake, table, column, m, identity, sequence).await;
     }
     let with = changed(lake, table, &mut m, column, change).await?;

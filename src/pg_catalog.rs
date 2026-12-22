@@ -295,6 +295,12 @@ impl Rel {
         }
     }
 
+    /// `column`'s identity, where Postgres's catalog has one: a `serial` has a DEFAULT there, and no identity.
+    fn identity_of(&self, column: &str) -> Option<&crate::seq::Identity> { self.identity.get(column).filter(|i| !i.serial) }
+
+    /// Its constraints, as Postgres lists them: a UNIQUE said `CREATE UNIQUE INDEX` is an index alone.
+    fn listed_constraints(&self) -> impl Iterator<Item = &crate::constraints::Constraint> { self.constraints.iter().filter(|c| !c.index) }
+
     /// A view's query as Postgres says one, its `;` with it (pg_dump takes the last character off to write `CREATE VIEW`).
     fn definition(&self) -> Option<String> { self.sql.as_ref().map(|q| format!("{};", q.trim_end().trim_end_matches(';'))) }
 }
@@ -389,7 +395,7 @@ fn depends(l: &Lakes) -> Vec<Vec<ScalarValue>> {
         rows.push(row(CLASS, r.oid, 2615, schema_oid(&r.schema), 0, "n"));
         for (column, id) in &r.identity {
             if let (Some(q), Some(at)) = (l.sequences.iter().find(|q| q.lake_name == id.sequence), r.columns.iter().position(|(c, ..)| c == column)) {
-                rows.push(row(CLASS, q.oid, CLASS, r.oid, at as i32 + 1, "i"));
+                rows.push(row(CLASS, q.oid, CLASS, r.oid, at as i32 + 1, if id.serial { "a" } else { "i" })); // (as `OWNED BY` and an identity are)
             }
         }
         if r.kind == 'r' {
@@ -699,8 +705,8 @@ fn table_columns(l: &TableMeta, read: &mut HashMap<String, DataType>) -> Vec<(St
             Some(t) => t.clone(),
             None => read.entry(c.dtype.clone()).or_insert_with(|| crate::answer::dtype(&c.dtype).unwrap_or(DataType::Utf8)).clone(),
         };
-        // (an identity column's default is its sequence: Postgres keeps no default for it in its catalog)
-        (c.name.clone(), t, c.not_null, c.default.clone().filter(|_| c.identity.is_none()))
+        // (an identity column's default is its sequence: Postgres keeps no default for it in its catalog, but a serial's)
+        (c.name.clone(), t, c.not_null, c.default.clone().filter(|_| c.identity.as_ref().is_none_or(|i| i.serial)))
     }).collect()
 }
 
@@ -1326,8 +1332,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
                 let (typ, typmod, len) = r.column_type(name, t);
                 let not_null = *not_null || r.key.contains(name);
-                let identity = r.identity.get(name).map_or("", |i| if i.always { "a" } else { "d" }); // (an identity has no default of its own, as in Postgres)
-                let default = default.as_ref().filter(|_| identity.is_empty());
+                let identity = r.identity_of(name).map_or("", |i| if i.always { "a" } else { "d" });
                 attrs.oid(r.oid).str(name).oid(typ).int4(Some(-1)).int2(len).int2(i as i16 + 1).int4(Some(0)).int4(Some(-1)).int4(Some(typmod)).flag(len > 0 && len <= 8)
                     .str("i").str(storage(typ, len)).str("").flag(not_null).flag(default.is_some()).flag(false).str(identity).str("").flag(false).flag(true)
                     .int4(Some(0)).oid(if matches!(typ, 25 | 1043) { 100 } else { 0 }).no_list().no_list().no_list().text(None);
@@ -1416,7 +1421,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             }
         }
         for r in &l.rels {
-            for c in &r.constraints {
+            for c in r.listed_constraints() {
                 let to = c.references.as_ref().and_then(|(t, cols)| referred(&l.rels, t).map(|t| (t, referred_columns(t, cols))));
                 // (a foreign key's index is the one it is checked by, on the table it names: pgjdbc's `getImportedKeys` joins on it)
                 let (kind, index) = match c.kind {
@@ -1708,11 +1713,11 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     None => ("pg_catalog", udt.as_str()),
                 };
                 // An identity column's options, from its sequence (the standard's identity_* columns).
-                let identity = r.identity.get(name);
+                let identity = r.identity_of(name);
                 let shape = identity.and_then(|id| l.sequences.iter().find(|q| q.lake_name == id.sequence)).map(|q| &q.shape);
                 let (generation, start, increment, maximum, minimum, cycle) = match (identity, shape) {
                     (Some(id), Some(sh)) => (Some(if id.always { "ALWAYS" } else { "BY DEFAULT" }), Some(sh.start.to_string()), Some(sh.increment.to_string()), Some(sh.max.to_string()), Some(sh.min.to_string()), yes(sh.cycle)),
-                    _ => (None, None, None, None, None, None),
+                    _ => (None, None, None, None, None, yes(false)),
                 };
                 // (a VARCHAR(n)'s length, and its bytes at UTF-8's four a character, as Postgres says; text's 1 GB)
                 let (chars, octets) = match (typ, typmod) {
@@ -1742,7 +1747,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     let mut used: Vec<Vec<ScalarValue>> = keyed.iter().flat_map(|r| r.key.iter().map(move |k| (r, k))).map(|(r, k)| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(k.clone()), db(), s(r.schema.clone()), s(format!("{}_pkey", r.name))]).collect();
     let mut referential = vec![];
     for r in &l.rels {
-        for c in &r.constraints {
+        for c in r.listed_constraints() {
             use crate::constraints::Kind;
             let kind = match c.kind {
                 Kind::Unique => "UNIQUE",
@@ -1766,8 +1771,8 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     if let Some(t) = to {
                         used.extend(to_cols.iter().map(|col| vec![db(), s(t.schema.clone()), s(t.name.clone()), s(col.clone()), db(), s(r.schema.clone()), s(c.name.clone())]));
                     }
-                    // (the referred table's key or UNIQUE of those columns, when it has one)
-                    let unique = to.and_then(|t| Some((t.schema.clone(), unique_of(t, &to_cols)?.0)));
+                    // (the referred table's key or UNIQUE of those columns, when it has one: a unique index has no constraint's name)
+                    let unique = to.and_then(|t| Some((t.schema.clone(), unique_of(t, &to_cols)?.0))).filter(|(_, name)| to.is_some_and(|t| !t.constraints.iter().any(|c| c.index && c.name == *name)));
                     referential.push(vec![db(), s(r.schema.clone()), s(c.name.clone()), unique.as_ref().map_or(n(), |_| db()), unique.as_ref().map_or(n(), |u| s(u.0.clone())), unique.map_or(n(), |u| s(u.1)), s(if c.full { "FULL" } else { "NONE" }), s("NO ACTION"), s("NO ACTION")]);
                 }
                 _ => used.extend(c.columns.iter().map(|col| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(col.clone()), db(), s(r.schema.clone()), s(c.name.clone())])),
@@ -1826,11 +1831,15 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     }
     add!("sequences", &[("sequence_catalog", TEXT), ("sequence_schema", TEXT), ("sequence_name", TEXT), ("data_type", TEXT), ("numeric_precision", INT4),
         ("numeric_precision_radix", INT4), ("numeric_scale", INT4), ("start_value", TEXT), ("minimum_value", TEXT), ("maximum_value", TEXT), ("increment", TEXT), ("cycle_option", TEXT)],
-        l.sequences.iter().map(|q| {
-            let (data_type, bits) = match q.shape.as_type { "SMALLINT" => ("smallint", 16), "INTEGER" => ("integer", 32), _ => ("bigint", 64) };
-            vec![db(), s(q.schema.clone()), s(q.name.clone()), s(data_type), i4(bits), i4(2), i4(0), s(q.shape.start.to_string()), s(q.shape.min.to_string()),
-                s(q.shape.max.to_string()), s(q.shape.increment.to_string()), yes(q.shape.cycle)]
-        }).collect());
+        {
+            // (an identity column's sequence is its column's own, and Postgres leaves it out; a serial's is listed)
+            let numbers: BTreeSet<&str> = l.rels.iter().flat_map(|r| r.identity.values()).filter(|i| !i.serial).map(|i| i.sequence.as_str()).collect();
+            l.sequences.iter().filter(|q| !numbers.contains(q.lake_name.as_str())).map(|q| {
+                let (data_type, bits) = match q.shape.as_type { "SMALLINT" => ("smallint", 16), "INTEGER" => ("integer", 32), _ => ("bigint", 64) };
+                vec![db(), s(q.schema.clone()), s(q.name.clone()), s(data_type), i4(bits), i4(2), i4(0), s(q.shape.start.to_string()), s(q.shape.min.to_string()),
+                    s(q.shape.max.to_string()), s(q.shape.increment.to_string()), yes(q.shape.cycle)]
+            }).collect()
+        });
     add!("referential_constraints", &[("constraint_catalog", TEXT), ("constraint_schema", TEXT), ("constraint_name", TEXT), ("unique_constraint_catalog", TEXT),
         ("unique_constraint_schema", TEXT), ("unique_constraint_name", TEXT), ("match_option", TEXT), ("update_rule", TEXT), ("delete_rule", TEXT)], referential);
     add!("constraint_column_usage", &[("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT), ("column_name", TEXT), ("constraint_catalog", TEXT),
