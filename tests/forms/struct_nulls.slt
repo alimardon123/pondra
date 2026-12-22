@@ -53,6 +53,7 @@ SELECT id, lat IS NULL FROM (SELECT id, unnest(CASE WHEN id > 0 THEN location EN
 # A NULL struct's required field reads NULL where the file has no field ids either (a Delta table, a file read by name):
 # the struct's NULLs are pushed into its fields for every scan (`loosened`), not only where a table has ids.
 put req from tests/fixtures/scan/required
+
 put rq from tests/fixtures/scan/required_delta
 
 query IIB
