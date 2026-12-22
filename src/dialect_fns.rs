@@ -195,9 +195,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("n_unique", 1) => format!("count(DISTINCT {})", t[0]),
         // (the weighted mean over the rows where both are not NULL, as a DOUBLE; weights that sum to 0 are NaN, as the division is)
         ("weighted_avg" | "wavg", 2) => format!("(sum(CASE WHEN {0} IS NOT NULL AND {1} IS NOT NULL THEN CAST({0} AS DOUBLE) * CAST({1} AS DOUBLE) END) / sum(CASE WHEN {0} IS NOT NULL AND {1} IS NOT NULL THEN CAST({1} AS DOUBLE) END))", t[0], t[1]),
-        // (DuckDB's bitwise XOR as `(a | b) - (a & b)`: the bits the two share are their AND, and the XOR is what is left,
-        // exact for any two integers; `^` is Pondra's power, so the operator is not written)
-        ("xor", 2) => format!("(({0} | {1}) - ({0} & {1}))", t[0], t[1]),
+        // (DuckDB's bitwise XOR as the operator generic reads, which Postgres's `#` is written as too, `friendly::xor_read`)
+        ("xor", 2) => format!("(({}) XOR ({}))", t[0], t[1]),
         ("zeroifnull", 1) => format!("coalesce({}, 0)", t[0]),
         // (DuckDB's names, as the SQL they mean: the dates' by DuckDB's counts, Sunday 0; the clocks; the arithmetic by name, with
         // the operators' own types; DOUBLEs' floor of a quotient and the remainder with the divisor's sign; a hex text, odd
@@ -1972,9 +1971,8 @@ mod tests {
         assert!(close(answer(super::duck::entropy(), DataType::Utf8, letters), 0.9182958340544894), "entropy of text, NULL left out");
         let none: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
         assert_eq!(answer(super::duck::entropy(), DataType::Utf8, none), Some(0.0), "entropy of no value");
-        // (xor as `(a | b) - (a & b)`: the bits the two share are taken out of their OR)
-        assert_eq!(said("xor(5, 3)").unwrap(), "((5 | 3) - (5 & 3))");
-        assert_eq!(said("XOR(-5, 3)").unwrap(), "((-5 | 3) - (-5 & 3))");
+        assert_eq!(said("xor(5, 3)").unwrap(), "((5) XOR (3))");
+        assert_eq!(said("XOR(-5, 3)").unwrap(), "((-5) XOR (3))");
     }
 
     #[tokio::test]

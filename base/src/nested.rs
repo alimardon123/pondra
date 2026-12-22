@@ -1,9 +1,12 @@
-//! A struct's NULLs pushed into its fields. Arrow lets a struct's child hold any value where the struct is NULL, and
-//! arrow-rs's Parquet reader leaves a REQUIRED child under a NULL-able struct with arbitrary values there (a NULL-able
-//! child is clean: its NULLs come from the definition levels). A read of the child as it is (DataFusion's `get_field`,
-//! its struct `unnest`, a cast that makes the child NULL-able) reads those values. `pushed` clears them; the engine's
-//! `struct_nulls` rule calls it where a plan reads such a child, and the catalog's Iceberg scan where a file requires a
-//! field its table has since made optional (`scan::ById`).
+//! Nested arrays rebuilt child by child (`rebuilt`): the one walk over a struct's, list's and map's children, which each
+//! change of a nested value goes through.
+//!
+//! `nulls_pushed` pushes a struct's NULLs into its fields. Arrow lets a struct's child hold any value where the struct is
+//! NULL, and arrow-rs's Parquet reader leaves a REQUIRED child under a NULL-able struct with arbitrary values there (a
+//! NULL-able child is clean: its NULLs come from the definition levels). A read of the child as it is (DataFusion's
+//! `get_field`, its struct `unnest`, a cast that makes the child NULL-able) reads those values. The engine's `struct_nulls`
+//! rule calls it where a plan reads such a child, and the catalog's Iceberg scan where a file requires a field its table
+//! has since made optional (`scan::ById`).
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray};
 use datafusion::arrow::buffer::NullBuffer;
@@ -11,43 +14,61 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::Result;
 use std::sync::Arc;
 
-/// `a` with each struct's NULLs pushed into its fields, at every depth (a list's or a map's structs too): wherever a
-/// struct is NULL, each of its fields is NULL as well. Its type is exactly `a`'s: a required field may hold NULLs where
-/// its struct is NULL, so nothing above sees a new type or nullability.
-pub fn pushed(a: &ArrayRef) -> Result<ArrayRef> {
-    Ok(match a.data_type() {
-        DataType::Struct(_) => {
+/// `a`, a nested array, as `to`, a type of its shape: each child as `child` makes it for its type in `to`, `a`'s own NULLs
+/// and offsets as they are. Any other array comes back as it is.
+pub fn rebuilt(a: &ArrayRef, to: &DataType, child: &dyn Fn(&ArrayRef, &DataType) -> Result<ArrayRef>) -> Result<ArrayRef> {
+    Ok(match (a.data_type(), to) {
+        (DataType::Struct(_), DataType::Struct(fields)) => {
             let s = a.as_struct();
-            let nulls = s.nulls().filter(|n| n.null_count() > 0);
-            let columns = s.columns().iter().map(|c| {
-                let c = match nulls { Some(n) => under(c, n)?, None => c.clone() };
-                pushed(&c) // (a struct field passes its NULLs, now its struct's too, to its own fields)
-            }).collect::<Result<Vec<_>>>()?;
-            Arc::new(StructArray::try_new(s.fields().clone(), columns, s.nulls().cloned())?)
+            let columns = s.columns().iter().zip(fields).map(|(c, f)| child(c, f.data_type())).collect::<Result<Vec<_>>>()?;
+            Arc::new(StructArray::try_new_with_length(fields.clone(), columns, s.nulls().cloned(), s.len())?) // (its length by itself: a struct may have no fields)
         }
-        DataType::List(f) => {
+        (DataType::List(_), DataType::List(f)) => {
             let l = a.as_list::<i32>();
-            Arc::new(ListArray::try_new(f.clone(), l.offsets().clone(), pushed(l.values())?, l.nulls().cloned())?)
+            Arc::new(ListArray::try_new(f.clone(), l.offsets().clone(), child(l.values(), f.data_type())?, l.nulls().cloned())?)
         }
-        DataType::LargeList(f) => {
+        (DataType::LargeList(_), DataType::LargeList(f)) => {
             let l = a.as_list::<i64>();
-            Arc::new(LargeListArray::try_new(f.clone(), l.offsets().clone(), pushed(l.values())?, l.nulls().cloned())?)
+            Arc::new(LargeListArray::try_new(f.clone(), l.offsets().clone(), child(l.values(), f.data_type())?, l.nulls().cloned())?)
         }
-        DataType::FixedSizeList(f, size) => {
+        (DataType::FixedSizeList(..), DataType::FixedSizeList(f, size)) => {
             let l = a.as_fixed_size_list();
-            Arc::new(FixedSizeListArray::try_new(f.clone(), *size, pushed(l.values())?, l.nulls().cloned())?)
+            Arc::new(FixedSizeListArray::try_new_with_length(f.clone(), *size, child(l.values(), f.data_type())?, l.nulls().cloned(), l.len())?)
         }
-        DataType::Map(f, sorted) => {
+        (DataType::Map(..), DataType::Map(f, sorted)) => {
             let m = a.as_map();
-            let entries = pushed(&(Arc::new(m.entries().clone()) as ArrayRef))?;
+            let entries = child(&(Arc::new(m.entries().clone()) as ArrayRef), f.data_type())?;
             Arc::new(MapArray::try_new(f.clone(), m.offsets().clone(), entries.as_struct().clone(), m.nulls().cloned(), *sorted)?)
         }
-        DataType::Dictionary(_, v) if matches!(v.as_ref(), DataType::Struct(_)) => {
+        (DataType::Dictionary(..), DataType::Dictionary(_, v)) => {
             let d = a.as_any_dictionary();
-            d.with_values(pushed(d.values())?) // (the keys' NULLs are a reader's own)
+            d.with_values(child(d.values(), v)?)
         }
         _ => a.clone(),
     })
+}
+
+/// `a` with each struct's NULLs pushed into its fields, at every depth (a list's or a map's structs too): wherever a
+/// struct is NULL, each of its fields is NULL as well. Its type is exactly `a`'s: a required field may hold NULLs where
+/// its struct is NULL, so nothing above sees a new type or nullability.
+pub fn nulls_pushed(a: &ArrayRef) -> Result<ArrayRef> {
+    if !holds_struct(a.data_type()) {
+        return Ok(a.clone());
+    }
+    let nulls = a.as_struct_opt().and_then(|s| s.nulls()).filter(|n| n.null_count() > 0);
+    // (a struct field passes its NULLs, now its struct's too, to its own fields; a dictionary's keys' are a reader's own)
+    rebuilt(a, a.data_type(), &|c, _| nulls_pushed(&match nulls { Some(n) => under(c, n)?, None => c.clone() }))
+}
+
+/// Whether a value of type `t` is a struct or holds one (a map's entries are none of its own).
+fn holds_struct(t: &DataType) -> bool {
+    match t {
+        DataType::Struct(_) => true,
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => holds_struct(f.data_type()),
+        DataType::Map(entries, _) => matches!(entries.data_type(), DataType::Struct(kv) if kv.iter().any(|f| holds_struct(f.data_type()))),
+        DataType::Dictionary(_, v) => holds_struct(v),
+        _ => false,
+    }
 }
 
 /// `c` NULL wherever `n` (its struct's NULLs) is; as it is when it already is, or has no NULLs of its own to hold them.
@@ -79,20 +100,20 @@ mod tests {
     #[test]
     fn a_structs_nulls_are_pushed_into_its_fields() {
         let s = structs();
-        let p = pushed(&s).unwrap();
+        let p = nulls_pushed(&s).unwrap();
         assert_eq!(p.data_type(), s.data_type(), "its type as it was: the fields stay required");
         assert_eq!(p.as_struct().nulls(), s.as_struct().nulls(), "its own NULLs as they were");
         assert_eq!(lat(&p), vec![Some(40.7128), None, Some(51.5074), None]);
-        assert_eq!(lat(&pushed(&s.slice(1, 2)).unwrap()), vec![None, Some(51.5074)], "a slice");
+        assert_eq!(lat(&nulls_pushed(&s.slice(1, 2)).unwrap()), vec![None, Some(51.5074)], "a slice");
 
         let flat = Arc::new(StructArray::try_new(s.as_struct().fields().clone(), s.as_struct().columns().to_vec(), None).unwrap()) as ArrayRef;
-        assert_eq!(lat(&pushed(&flat).unwrap()), vec![Some(40.7128), Some(99.0), Some(51.5074), Some(0.0)], "no NULLs: as they were");
+        assert_eq!(lat(&nulls_pushed(&flat).unwrap()), vec![Some(40.7128), Some(99.0), Some(51.5074), Some(0.0)], "no NULLs: as they were");
 
         let x = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0])) as ArrayRef;
         let cf = Fields::from(vec![Field::new("x", DataType::Float64, false)]);
         let c = Arc::new(StructArray::try_new(cf.clone(), vec![x], None).unwrap()) as ArrayRef;
         let outer = Arc::new(StructArray::try_new(Fields::from(vec![Field::new("c", DataType::Struct(cf), false)]), vec![c], Some(NullBuffer::from(vec![true, false, true, false]))).unwrap()) as ArrayRef;
-        let p = pushed(&outer).unwrap();
+        let p = nulls_pushed(&outer).unwrap();
         let c = p.as_struct().column(0);
         assert_eq!((c.is_null(0), c.is_null(1), c.is_null(2), c.is_null(3)), (false, true, false, true), "c NULL where s is");
         let x = c.as_struct().column(0).as_primitive::<Float64Type>().iter().collect::<Vec<_>>();
@@ -100,10 +121,16 @@ mod tests {
 
         let values = StructArray::try_new(Fields::from(vec![Field::new("lat", DataType::Float64, false)]), vec![Arc::new(Float64Array::from(vec![1.0, 2.0])) as ArrayRef], Some(NullBuffer::from(vec![true, false]))).unwrap();
         let dict = Arc::new(DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0, 1, 1]), Arc::new(values)).unwrap()) as ArrayRef;
-        let p = pushed(&dict).unwrap();
+        let p = nulls_pushed(&dict).unwrap();
         assert_eq!(p.data_type(), dict.data_type());
         let lat = p.as_dictionary::<Int32Type>().values().as_struct().column(0).as_primitive::<Float64Type>().iter().collect::<Vec<_>>();
         assert_eq!(lat, vec![Some(1.0), None], "a dictionary's values pushed; its keys as they were");
+
+        let none = Arc::new(StructArray::new_empty_fields(4, None)) as ArrayRef;
+        let fields = Fields::from(vec![Field::new("none", none.data_type().clone(), true)]);
+        let outer = Arc::new(StructArray::try_new(fields, vec![none], Some(NullBuffer::from(vec![true, false, true, false]))).unwrap()) as ArrayRef;
+        let p = nulls_pushed(&outer).unwrap();
+        assert_eq!((p.len(), p.as_struct().column(0).null_count()), (4, 2), "a struct of no fields keeps its length");
     }
 
     #[test]
@@ -111,19 +138,20 @@ mod tests {
         let s = structs();
         let item = Arc::new(Field::new("item", s.data_type().clone(), true));
         let list = Arc::new(ListArray::try_new(item.clone(), OffsetBuffer::from_lengths([3, 1]), s.clone(), None).unwrap()) as ArrayRef;
-        let p = pushed(&list).unwrap();
+        let p = nulls_pushed(&list).unwrap();
         assert_eq!(p.data_type(), list.data_type());
         assert_eq!(lat(p.as_list::<i32>().values()), vec![Some(40.7128), None, Some(51.5074), None], "a list's NULL structs");
 
         let fixed = Arc::new(FixedSizeListArray::try_new(item, 2, s.clone(), None).unwrap()) as ArrayRef;
-        assert_eq!(lat(pushed(&fixed).unwrap().as_fixed_size_list().values()), vec![Some(40.7128), None, Some(51.5074), None], "a fixed-size list's");
+        assert_eq!(lat(nulls_pushed(&fixed).unwrap().as_fixed_size_list().values()), vec![Some(40.7128), None, Some(51.5074), None], "a fixed-size list's");
 
         let keys = Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef;
         let kv = Fields::from(vec![Field::new("key", DataType::Int32, false), Field::new("value", s.data_type().clone(), true)]);
         let entries = StructArray::try_new(kv.clone(), vec![keys, s], None).unwrap();
         let map = Arc::new(MapArray::try_new(Arc::new(Field::new("entries", DataType::Struct(kv), false)), OffsetBuffer::from_lengths([2, 2]), entries, None, false).unwrap()) as ArrayRef;
-        let p = pushed(&map).unwrap();
+        let p = nulls_pushed(&map).unwrap();
         assert_eq!(p.data_type(), map.data_type());
         assert_eq!(lat(p.as_map().values()), vec![Some(40.7128), None, Some(51.5074), None], "a map's NULL struct values");
+        assert!(!holds_struct(&DataType::Map(Arc::new(Field::new("entries", DataType::Struct(vec![Field::new("key", DataType::Utf8, false), Field::new("value", DataType::Int32, true)].into()), false)), false)), "a map of plain values comes back as it is");
     }
 }
