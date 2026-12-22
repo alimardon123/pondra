@@ -876,61 +876,127 @@ mod tests {
     #[cfg(unix)]
     struct Wire {
         socket: tokio::net::UnixStream,
-        url: String,
-        marks: tokio::task::JoinHandle<()>,
+        key: Vec<u8>, // (its BackendKeyData's, which a cancel request names it by)
+        door: Arc<pg::Door>,
+        marks: Arc<tokio::task::JoinHandle<()>>,
     }
 
+    /// A message: its kind and its body.
     #[cfg(unix)]
     type Message = (char, Vec<u8>);
+
+    /// The kind of what comes last from a connection: its end.
+    #[cfg(unix)]
+    const END: char = '\0';
 
     #[cfg(unix)]
     impl Wire {
         async fn open() -> Wire {
-            use tokio::io::AsyncWriteExt;
             let url = format!("memory://pg-wire-{}", uuid::Uuid::new_v4().simple());
             let node = crate::node::native(true);
             let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
             let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
             let app = crate::node::start_app(lake, alone, None, &crate::node::Start::default()).await.unwrap();
-            let (socket, theirs) = tokio::net::UnixStream::pair().unwrap();
-            pg::Door::new(app, None, crate::tls::listening(), pg::cancels()).take_passed(theirs, ("127.0.0.1:1".parse().unwrap(), false));
-            let mut wire = Wire { socket, url, marks };
-            let hello = b"\0\x03\0\0user\0u\0database\0lake\0\0";
-            wire.socket.write_all(&[&(hello.len() as u32 + 4).to_be_bytes(), &hello[..]].concat()).await.unwrap();
-            wire.answer().await;
-            wire
+            let door = pg::Door::new(app, None, crate::tls::listening(), pg::cancels());
+            Wire::enter(Arc::new(door), Arc::new(marks), "u").await
+        }
+
+        /// A connection to `door` as `user`: signed in on an open lake, else asked who it is.
+        async fn enter(door: Arc<pg::Door>, marks: Arc<tokio::task::JoinHandle<()>>, user: &str) -> Wire {
+            let mut wire = Wire::knock(door, marks, &[&b"\0\x03\0\0user\0"[..], user.as_bytes(), b"\0database\0lake\0\0"].concat()).await;
+            loop {
+                match wire.next().await {
+                    ('K', key) => wire.key = key,
+                    ('R', asked) if asked != [0u8; 4] => return wire,
+                    ('Z', _) => return wire,
+                    (END, _) => panic!("{user} was let go"),
+                    _ => {}
+                }
+            }
+        }
+
+        /// A connection to `door` whose first message is `first`, the one that has no kind.
+        async fn knock(door: Arc<pg::Door>, marks: Arc<tokio::task::JoinHandle<()>>, first: &[u8]) -> Wire {
+            use tokio::io::AsyncWriteExt;
+            let (mut socket, theirs) = tokio::net::UnixStream::pair().unwrap();
+            door.take_passed(theirs, ("127.0.0.1:1".parse().unwrap(), false));
+            socket.write_all(&[&(first.len() as u32 + 4).to_be_bytes(), first].concat()).await.unwrap();
+            Wire { socket, key: vec![], door, marks }
+        }
+
+        /// Another connection to the same door.
+        async fn beside(&self, user: &str) -> Wire { Wire::enter(self.door.clone(), self.marks.clone(), user).await }
+
+        /// Asks the door to stop what this connection runs, as psql's Ctrl-C does: on a connection of its own, by this one's
+        /// key. The door has passed it on once that connection ends.
+        async fn cancel(&self) {
+            let mut asks = Wire::knock(self.door.clone(), self.marks.clone(), &[&80_877_102u32.to_be_bytes()[..], &self.key].concat()).await;
+            assert_eq!(asks.heard(END).await, "end");
         }
 
         fn close(self) {
             self.marks.abort();
-            crate::memory_lake::forget_memory(&self.url);
+            crate::memory_lake::forget_memory(&self.door.lake().url);
         }
 
-        /// What came back, up to and without its ReadyForQuery.
-        async fn answer(&mut self) -> Vec<Message> {
+        /// The next message, or the connection's end. (Neither in 10 s: a client left waiting fails its test, and doesn't hang it.)
+        async fn next(&mut self) -> Message {
             use tokio::io::AsyncReadExt;
-            let mut out = vec![];
-            loop {
-                let kind = self.socket.read_u8().await.unwrap() as char;
+            let read = async {
+                let Ok(kind) = self.socket.read_u8().await else { return (END, vec![]) };
                 let mut body = vec![0; self.socket.read_u32().await.unwrap() as usize - 4];
                 self.socket.read_exact(&mut body).await.unwrap();
-                if kind == 'Z' {
+                (kind as char, body)
+            };
+            tokio::time::timeout(Duration::from_secs(10), read).await.expect("the door says something")
+        }
+
+        /// What came back, up to the first message of the kind `last` and with it, or to the connection's end.
+        async fn until(&mut self, last: char) -> Vec<Message> {
+            let mut out = vec![];
+            loop {
+                out.push(self.next().await);
+                if out.last().is_some_and(|(kind, _)| [last, END].contains(kind)) {
                     return out;
                 }
-                out.push((kind, body));
             }
         }
 
-        async fn ask(&mut self, messages: &[Message]) -> Vec<Message> {
+        /// `until`, as a line (`line`).
+        async fn heard(&mut self, last: char) -> String { line(&self.until(last).await) }
+
+        /// What came back, up to and without its ReadyForQuery.
+        async fn answer(&mut self) -> Vec<Message> {
+            let mut out = self.until('Z').await;
+            assert_eq!(out.pop().map(|(kind, _)| kind), Some('Z'), "the connection ended: {}", line(&out));
+            out
+        }
+
+        /// Sends `messages` at once, and reads nothing. (A door that ended the connection takes no more: what it said is read still.)
+        async fn send(&mut self, messages: &[Message]) {
             use tokio::io::AsyncWriteExt;
             let sent: Vec<u8> = messages.iter().flat_map(|(kind, body)| [&[*kind as u8][..], &(body.len() as u32 + 4).to_be_bytes(), body].concat()).collect();
-            self.socket.write_all(&sent).await.unwrap();
+            let _ = self.socket.write_all(&sent).await;
+        }
+
+        async fn ask(&mut self, messages: &[Message]) -> Vec<Message> {
+            self.send(messages).await;
             self.answer().await
+        }
+
+        /// Each of `table`: what is sent at once, and the line that answers it, to its ReadyForQuery. After the last, the
+        /// connection answers a query alone: nothing is left unsaid, and no transaction open.
+        async fn holds<const N: usize>(&mut self, table: [(Vec<Message>, &str); N]) {
+            for (sent, answered) in table.into_iter().chain([(vec![query("SELECT 42")], "T, D 42, C SELECT 1, Z I")]) {
+                self.send(&sent).await;
+                let sent: Vec<String> = sent.iter().map(|(kind, body)| format!("{kind} {}", String::from_utf8_lossy(body))).collect();
+                assert_eq!(self.heard('Z').await, answered, "{sent:?}");
+            }
         }
 
         /// `sql` as a simple query: its rows' first column, as text.
         async fn sql(&mut self, sql: &str) -> Vec<String> {
-            let said = self.ask(&[('Q', [sql.as_bytes(), b"\0"].concat())]).await;
+            let said = self.ask(&[query(sql)]).await;
             assert_eq!(refused(&said), None, "{sql}");
             said.iter().filter(|(kind, _)| *kind == 'D').map(|(_, body)| String::from_utf8(cells(body)[0].clone().unwrap_or_default()).unwrap()).collect()
         }
@@ -992,12 +1058,66 @@ mod tests {
         ('P', [name.as_bytes(), b"\0", sql.as_bytes(), b"\0", &given].concat())
     }
 
+    #[cfg(unix)]
+    fn query(sql: &str) -> Message { ('Q', [sql.as_bytes(), b"\0"].concat()) }
+
+    /// A Bind of the statement `name`, which takes no values, as `portal`.
+    #[cfg(unix)]
+    fn bind(portal: &str, name: &str) -> Message { ('B', [portal.as_bytes(), b"\0", name.as_bytes(), &[0; 7]].concat()) }
+
+    /// An Execute of `portal`, for at most `rows` rows (0: all of them).
+    #[cfg(unix)]
+    fn execute(portal: &str, rows: i32) -> Message { ('E', [portal.as_bytes(), b"\0", &rows.to_be_bytes()].concat()) }
+
+    /// A COPY's rows.
+    #[cfg(unix)]
+    fn data(rows: &str) -> Message { ('d', rows.as_bytes().to_vec()) }
+
+    /// A COPY's client gives it up, saying why.
+    #[cfg(unix)]
+    fn fail(why: &str) -> Message { ('f', [why.as_bytes(), b"\0"].concat()) }
+
+    /// A COPY's rows are all sent.
+    #[cfg(unix)]
+    const DONE: Message = ('c', Vec::new());
+    #[cfg(unix)]
+    const SYNC: Message = ('S', Vec::new());
+    #[cfg(unix)]
+    const FLUSH: Message = ('H', Vec::new());
+
+    /// `said` as one line: `C COPY 2` a statement's tag, `D 1` a row by its first value, `Z T` a ReadyForQuery and its status,
+    /// `E 22P02` an error's code, `FATAL 08P01` one that ends the connection, `end` that end, and another message by its kind
+    /// (`G`: a COPY waits for its rows). A COPY's rows on their way out are one `d`, however many messages hold them. A
+    /// notice and a setting's value, which may come at any time, are left out.
+    #[cfg(unix)]
+    fn line(said: &[Message]) -> String {
+        let mut out: Vec<String> = vec![];
+        for (kind, body) in said {
+            let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches('\0').to_string();
+            let one = match *kind {
+                'N' | 'S' => continue,
+                'd' if out.last().is_some_and(|before| before == "d") => continue,
+                'C' | 'Z' => format!("{kind} {}", text(body)),
+                'D' => format!("D {}", text(&cells(body)[0].clone().unwrap_or_default())),
+                'E' => format!("{} {}", if field(body, "S") == "FATAL" { "FATAL" } else { "E" }, field(body, "C")),
+                END => "end".to_string(),
+                kind => kind.to_string(),
+            };
+            out.push(one);
+        }
+        out.join(", ")
+    }
+
+    /// An error's field: `C` its code, `M` its words, `S` how grave it is.
+    #[cfg(unix)]
+    fn field(error: &[u8], name: &str) -> String {
+        let field = error.split(|b| *b == 0).find_map(|field| field.strip_prefix(name.as_bytes()));
+        String::from_utf8(field.unwrap_or_default().to_vec()).unwrap()
+    }
+
     /// The code of the error among `said`, if there is one.
     #[cfg(unix)]
-    fn refused(said: &[Message]) -> Option<String> {
-        let (_, error) = said.iter().find(|(kind, _)| *kind == 'E')?;
-        error.split(|b| *b == 0).find_map(|field| field.strip_prefix(b"C")).map(|code| String::from_utf8(code.to_vec()).unwrap())
-    }
+    fn refused(said: &[Message]) -> Option<String> { said.iter().find(|(kind, _)| *kind == 'E').map(|(_, error)| field(error, "C")) }
 
     /// A DataRow's values.
     #[cfg(unix)]
@@ -1118,6 +1238,320 @@ mod tests {
         assert_eq!(wire.sql("SELECT count(*) FROM q").await, ["1"], "the refused write wrote nothing");
         assert_eq!(wire.described("again", "SELECT i FROM q", &[]).await.1, ["text"]);
         assert_eq!(wire.run("again", 0, &[], 1).await, Ok(vec![vec![Some(b"abcd".to_vec())]]));
+        wire.close();
+    }
+
+    /// Each ReadyForQuery says what the session's own transaction is: none (`I`), open (`T`), or failed (`E`), by whichever
+    /// message of either protocol it failed at, and whatever the statements before it in its Query did.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_ready_for_query_says_what_its_sessions_transaction_is() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE z (a INT)").await;
+        wire.sql("INSERT INTO z VALUES (0)").await;
+        wire.holds([
+            (vec![query("SELECT 1/0")], "E 22012, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![query("SAVEPOINT s")], "C SAVEPOINT, Z T"),
+            (vec![query("SELECT 1/0")], "E 22012, Z E"),
+            (vec![query("SELECT 1")], "E 25P02, Z E"),
+            (vec![query("ROLLBACK TO SAVEPOINT s")], "C ROLLBACK, Z T"),
+            (vec![query("SELECT 1")], "T, D 1, C SELECT 1, Z T"),
+            (vec![bind("", "nope"), SYNC], "E 26000, Z E"),
+            (vec![query("ROLLBACK TO SAVEPOINT s")], "C ROLLBACK, Z T"),
+            (vec![parse("", "SELECT 10 / a FROM z", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, E 22012, Z E"),
+            (vec![query("COMMIT")], "C ROLLBACK, Z I"),
+            (vec![query("BEGIN; SELECT 1/0")], "C BEGIN, E 22012, Z E"),
+            (vec![query("ROLLBACK; BEGIN")], "C ROLLBACK, C BEGIN, Z T"),
+            (vec![query("COMMIT; SELECT 1/0")], "C COMMIT, E 22012, Z I"),
+        ]).await;
+        // (a Parse fails here where its text is another language's, which is read then: Pondra's SQL is read as it runs)
+        wire.holds([
+            (vec![query("SET language = 'spark'")], "C SET, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![parse("", "FROM t SELECT a", &[]), SYNC], "E 42601, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A Query's statements are answered one by one, up to the first that fails: what came before it, its error, and one
+    /// ReadyForQuery. None after it runs. One with no statement at all is answered as empty.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_answers_its_statements_up_to_the_first_error() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        wire.holds([
+            (vec![query("SELECT 1; SELECT 2")], "T, D 1, C SELECT 1, T, D 2, C SELECT 1, Z I"),
+            (vec![query("SELECT 1; SELECT 1/0; INSERT INTO t VALUES (9)")], "T, D 1, C SELECT 1, E 22012, Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 0, C SELECT 1, Z I"),
+            (vec![query("SELECT 1;; SELECT 2;")], "T, D 1, C SELECT 1, T, D 2, C SELECT 1, Z I"),
+            (vec![query("")], "I, Z I"),
+            (vec![query(";; -- nothing")], "I, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// After an error in the extended protocol, everything up to its Sync is dropped, a Query too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_follows_an_error_is_dropped_up_to_its_sync() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![bind("", "nope"), parse("", "SELECT 1", &[]), bind("", ""), execute("", 0), query("SELECT 2"), SYNC], "E 26000, Z I"),
+            (vec![parse("", "SELECT 1", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, D 1, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A COPY … FROM STDIN in the middle of a Query waits for its client's rows, and what follows it runs once they are there:
+    /// another COPY too. One that fails drops the rest, and what its client had sent for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_follows_a_copy_in_a_query_runs_once_its_rows_are_there() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE stage (a INT)").await;
+        wire.sql("CREATE TABLE target (a INT)").await;
+        wire.holds([
+            (vec![query("COPY stage FROM STDIN; INSERT INTO target SELECT a FROM stage; SELECT count(*) FROM target"), data("1\n2\n"), DONE], "G, C COPY 2, C INSERT 0 2, T, D 2, C SELECT 1, Z I"),
+            (vec![query("COPY stage FROM STDIN; COPY target FROM STDIN; SELECT count(*) FROM stage"), data("3\n"), DONE, data("4\n5\n"), DONE], "G, C COPY 1, G, C COPY 2, T, D 3, C SELECT 1, Z I"),
+            (vec![query("COPY stage FROM STDIN; INSERT INTO target VALUES (6)"), data("x\n"), DONE], "G, E 22P02, Z I"),
+            (vec![query("COPY stage FROM STDIN; COPY target FROM STDIN"), data("x\n"), DONE, data("7\n"), DONE], "G, E 22P02, Z I"),
+            (vec![query("SELECT count(*) FROM target")], "T, D 4, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A COPY … FROM STDIN by the extended protocol is answered once, whether its client sent a Sync before its rows (libpq)
+    /// or not: one tag or one error, then one ReadyForQuery, at the Sync after its rows. A Flush among them is nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_by_the_extended_protocol_is_answered_once() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        let copy = |then: &[Message]| [&[parse("", "COPY t FROM STDIN", &[]), bind("", ""), execute("", 0)][..], then].concat();
+        wire.holds([
+            (copy(&[SYNC, data("1\n2\n"), DONE, SYNC]), "1, 2, G, C COPY 2, Z I"),
+            (copy(&[data("3\n"), DONE, SYNC]), "1, 2, G, C COPY 1, Z I"),
+            (copy(&[FLUSH, data("4\n"), FLUSH, data("5\n"), DONE, SYNC]), "1, 2, G, C COPY 2, Z I"),
+            (copy(&[SYNC, data("x\n"), DONE, SYNC]), "1, 2, G, E 22P02, Z I"),
+            (copy(&[SYNC, data("6\n"), fail("no more"), SYNC]), "1, 2, G, E 57014, Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 5, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A COPY … FROM STDIN whose client gives it up fails with the client's words, and one in whose middle a message comes that
+    /// is no part of it fails by the protocol; the connection goes on, and rows that come after are nobody's. (Postgres ends
+    /// the connection at the second: it refuses the message by its kind, its body unread. Here it was read whole.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_given_up_fails_and_the_connection_goes_on() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        let said = wire.ask(&[query("COPY t FROM STDIN; SELECT 1"), data("1\n"), fail("no more")]).await;
+        assert_eq!((line(&said).as_str(), field(&said[said.len() - 1].1, "M").as_str()), ("G, E 57014", "COPY from stdin failed: no more"));
+        wire.send(&[data("2\n"), DONE, fail("late")]).await;
+        wire.holds([
+            (vec![query("COPY t FROM STDIN"), data("3\n"), query("SELECT 1"), data("4\n"), DONE], "G, E 08P01, Z I"),
+            (vec![parse("", "COPY t FROM STDIN", &[]), bind("", ""), execute("", 0), data("5\n"), query("SELECT 1"), DONE, SYNC], "1, 2, G, E 08P01, Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 0, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A COPY … FROM STDIN in a transaction is part of it: one that fails, at a row or by its client, fails the transaction, and
+    /// its COMMIT rolls back what came before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_that_fails_fails_its_transaction() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        let extended = vec![parse("", "COPY t FROM STDIN", &[]), bind("", ""), execute("", 0), data("x\n"), DONE, SYNC];
+        for (copy, failed) in [
+            (vec![query("COPY t FROM STDIN; SELECT 1"), data("x\n"), DONE], "G, E 22P02, Z E"),
+            (vec![query("COPY t FROM STDIN; SELECT 1"), data("3\n"), fail("no more")], "G, E 57014, Z E"),
+            (extended, "1, 2, G, E 22P02, Z E"),
+        ] {
+            wire.holds([
+                (vec![query("BEGIN; INSERT INTO t VALUES (1)")], "C BEGIN, C INSERT 0 1, Z T"),
+                (vec![query("COPY t FROM STDIN"), data("2\n"), DONE], "G, C COPY 1, Z T"),
+                (copy, failed),
+                (vec![query("SELECT 1")], "E 25P02, Z E"),
+                (vec![query("COMMIT")], "C ROLLBACK, Z I"),
+                (vec![query("SELECT count(*) FROM t")], "T, D 0, C SELECT 1, Z I"),
+            ]).await;
+        }
+        wire.close();
+    }
+
+    /// A COPY … TO STDOUT's tag counts its rows, whatever else its messages hold: a header line, a binary COPY's own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_to_counts_its_rows_and_no_other_message() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        wire.sql("INSERT INTO t VALUES (1), (2)").await;
+        for format in ["(FORMAT csv, HEADER)", "(FORMAT binary)"] {
+            let (rows, none) = (format!("COPY t TO STDOUT {format}"), format!("COPY (SELECT a FROM t WHERE a > 9) TO STDOUT {format}"));
+            wire.holds([
+                (vec![query(&rows)], "H, d, c, C COPY 2, Z I"),
+                (vec![query(&none)], "H, d, c, C COPY 0, Z I"),
+                (vec![parse("", &rows, &[]), bind("", ""), execute("", 0), SYNC], "1, 2, H, d, c, C COPY 2, Z I"),
+                (vec![parse("", &none, &[]), bind("", ""), execute("", 0), SYNC], "1, 2, H, d, c, C COPY 0, Z I"),
+            ]).await;
+        }
+        wire.holds([
+            (vec![query("COPY t TO STDOUT; SELECT 1")], "H, d, c, C COPY 2, T, D 1, C SELECT 1, Z I"),
+            (vec![query("COPY (SELECT a FROM t WHERE a > 9) TO STDOUT")], "H, c, C COPY 0, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A COPY … FROM STDIN that waits for a client gone quiet ends at a cancel request, and at its `statement_timeout`: at once,
+    /// where Postgres 16 looks only when that client's next message comes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_request_or_its_timeout_ends_a_copy_that_waits_for_its_client() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        wire.send(&[query("COPY t FROM STDIN; SELECT 1"), data("1\n")]).await;
+        assert_eq!(wire.heard('G').await, "G");
+        wire.cancel().await;
+        assert_eq!(wire.heard('Z').await, "E 57014, Z I");
+        wire.send(&[parse("", "COPY t FROM STDIN", &[]), bind("", ""), execute("", 0), SYNC]).await;
+        assert_eq!(wire.heard('G').await, "1, 2, G");
+        wire.cancel().await;
+        assert_eq!(wire.heard('E').await, "E 57014");
+        wire.holds([
+            (vec![data("2\n"), DONE, SYNC], "Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 0, C SELECT 1, Z I"),
+        ]).await;
+        let mut late = wire.beside("u").await;
+        late.send(&[query("SET statement_timeout = '200ms'; COPY t FROM STDIN")]).await;
+        assert_eq!(late.heard('Z').await, "C SET, G, E 57014, Z I");
+        wire.close();
+    }
+
+    /// Three rows, for a portal to be read a few at a time.
+    #[cfg(unix)]
+    const THREE: &str = "SELECT x FROM (VALUES (1), (2), (3)) v (x) ORDER BY x";
+
+    /// A portal read in part, the unnamed one too, goes on after a Sync in its transaction, to its end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_read_in_part_goes_on_after_a_sync_in_its_transaction() {
+        let mut wire = Wire::open().await;
+        for portal in ["p", ""] {
+            wire.holds([
+                (vec![query("BEGIN")], "C BEGIN, Z T"),
+                (vec![parse("", THREE, &[]), bind(portal, ""), execute(portal, 1), SYNC], "1, 2, D 1, s, Z T"),
+                (vec![execute(portal, 1), SYNC], "D 2, s, Z T"),
+                (vec![execute(portal, 0), SYNC], "D 3, C SELECT 1, Z T"),
+                (vec![execute(portal, 0), SYNC], "C SELECT 0, Z T"),
+                (vec![query("COMMIT")], "C COMMIT, Z I"),
+            ]).await;
+        }
+        wire.close();
+    }
+
+    /// A portal goes with its transaction (34000 from then on): at its COMMIT, and at the Sync that ends the one a client out
+    /// of a transaction has. The unnamed one goes at a simple Query too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_ends_with_its_transaction() {
+        let mut wire = Wire::open().await;
+        for portal in ["p", ""] {
+            wire.holds([
+                (vec![query("BEGIN")], "C BEGIN, Z T"),
+                (vec![parse("", THREE, &[]), bind(portal, ""), execute(portal, 1), SYNC], "1, 2, D 1, s, Z T"),
+                (vec![query("COMMIT")], "C COMMIT, Z I"),
+                (vec![execute(portal, 1), SYNC], "E 34000, Z I"),
+                (vec![parse("", THREE, &[]), bind(portal, ""), execute(portal, 1), SYNC], "1, 2, D 1, s, Z I"),
+                (vec![execute(portal, 1), SYNC], "E 34000, Z I"),
+            ]).await;
+        }
+        wire.holds([
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![parse("", THREE, &[]), bind("", ""), execute("", 1), SYNC], "1, 2, D 1, s, Z T"),
+            (vec![query("SELECT 9")], "T, D 9, C SELECT 1, Z T"),
+            (vec![execute("", 1), SYNC], "E 34000, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// The unnamed statement lasts past a Sync, until a simple Query; a named one, as long as its connection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_simple_query_ends_the_unnamed_statement() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![parse("", "SELECT 1", &[]), parse("n", "SELECT 2", &[]), SYNC], "1, 1, Z I"),
+            (vec![bind("", ""), execute("", 0), SYNC], "2, D 1, C SELECT 1, Z I"),
+            (vec![query("SELECT 3")], "T, D 3, C SELECT 1, Z I"),
+            (vec![bind("", ""), SYNC], "E 26000, Z I"),
+            (vec![bind("", "n"), execute("", 0), SYNC], "2, D 2, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// An Execute that asks for fewer rows than none is given them all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_execute_with_a_negative_row_count_reads_every_row() {
+        let mut wire = Wire::open().await;
+        wire.holds([(vec![parse("", THREE, &[]), bind("", ""), execute("", -1), SYNC], "1, 2, D 1, D 2, D 3, C SELECT 3, Z I")]).await;
+        wire.close();
+    }
+
+    /// A message that can't be read (shorter than its fields, or of a kind there is none of) ends its connection, and its
+    /// transaction with it: a row that one had locked is another's to write. (Postgres answers the short one with an error
+    /// and goes on: it takes a message whole before it reads its fields.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_that_cant_be_read_ends_its_connection_and_lets_its_locks_go() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE r (id INT PRIMARY KEY, a INT)").await;
+        wire.sql("INSERT INTO r VALUES (1, 1)").await;
+        for unread in [('E', vec![0]), ('!', vec![])] {
+            let mut holder = wire.beside("u").await;
+            holder.send(&[query("BEGIN; UPDATE r SET a = 2 WHERE id = 1")]).await;
+            assert_eq!(holder.heard('Z').await, "C BEGIN, C UPDATE 1, Z T");
+            wire.holds([(vec![query("SET lock_timeout = '100ms'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, E 55P03, Z I")]).await;
+            holder.send(&[unread]).await;
+            assert_eq!(holder.heard('Z').await, "FATAL 08P01, end");
+            wire.holds([(vec![query("SET lock_timeout = '5s'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, C UPDATE 1, Z I")]).await;
+        }
+        wire.close();
+    }
+
+    /// A client that hasn't signed in can't have the door gather more than 256 KB of it: the message that would is refused,
+    /// and ends the connection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_that_hasnt_signed_in_may_send_only_so_much() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE USER ann PASSWORD 'ann-password-1'").await;
+        let mut ann = wire.beside("ann").await;
+        ann.send(&[query(&" ".repeat(300_000))]).await;
+        assert_eq!(ann.heard('Z').await, "FATAL 08P01, end");
+        wire.close();
+    }
+
+    /// A session quiet for its `idle_session_timeout` is ended, but not one in a transaction, which has a limit of its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_session_ends_unless_it_is_in_a_transaction() {
+        let mut wire = Wire::open().await;
+        wire.send(&[query("SET idle_session_timeout = '200ms'; BEGIN")]).await; // (in one Query: no time between them to be idle in)
+        assert_eq!(wire.heard('Z').await, "C SET, C BEGIN, Z T");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        wire.send(&[query("SELECT 1")]).await;
+        assert_eq!(wire.heard('Z').await, "T, D 1, C SELECT 1, Z T");
+        wire.send(&[query("COMMIT")]).await;
+        assert_eq!((wire.heard('Z').await, wire.heard('Z').await), ("C COMMIT, Z I".to_string(), "FATAL 57P05, end".to_string()));
         wire.close();
     }
 }
