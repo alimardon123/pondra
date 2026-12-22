@@ -962,6 +962,42 @@ async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_aga
     }
 }
 
+/// A caller gone at any moment of its statement (a timeout, a connection closed, a follower that died) loses no other writer's
+/// rows, nor its own, sent again with its job (invariant 531). Its flush may still be on its way as the lake's lock it held is
+/// let go: the next to take the lock read the table's entry as it was before that flush and wrote it over it, and the statement
+/// sent again was told it had landed. A rename's, likewise, let appends to the old name go, into a table no longer there.
+#[tokio::test(start_paused = true)]
+async fn a_caller_gone_mid_commit_loses_nobodys_rows() {
+    for seed in seeds() {
+        let c = &Cluster::new(seed, 1);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (id BIGINT, n BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (0, 0)").await.unwrap();
+        c.faults(0).far(TRIP);
+        let mut landed = 1;
+        for ms in (0..500).step_by(20) {
+            let gone = Duration::from_millis(ms);
+            for (what, sql) in [("files", "INSERT INTO t SELECT i, 0 FROM generate_series(1, 1) AS s(i)"), ("change", "UPDATE t SET n = n + 1 WHERE id = 0")] {
+                let ask = |job: &str| { let path = format!("/sql?job={what}-{job}-{ms}"); async move { c.ask(0, "POST", &path, sql.as_bytes().to_vec()).await } };
+                let _ = tokio::time::timeout(gone, ask("gone")).await;
+                for job in ["other", "gone"] {
+                    let (status, said) = ask(job).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                    assert_eq!(status, 200, "seed {seed}: {what}, gone after {ms} ms: {}", String::from_utf8_lossy(&said));
+                }
+            }
+            landed += 2;
+            let now = c.sql(0, "SELECT count(*) AS n, sum(n) AS changed FROM t").await.unwrap();
+            assert_eq!((rows(&now)[0]["n"].as_i64(), rows(&now)[0]["changed"].as_i64()), (Some(landed), Some(landed - 1)), "seed {seed}: a caller gone after {ms} ms");
+            let (from, to) = (format!("from_{ms}"), format!("to_{ms}"));
+            c.sql(0, &format!("CREATE TABLE {from} (id BIGINT)")).await.unwrap();
+            let _ = tokio::time::timeout(gone, c.sql(0, &format!("ALTER TABLE {from} RENAME TO {to}"))).await;
+            let took = c.sql(0, &format!("INSERT INTO {from} VALUES (1)")).await.is_ok();
+            let kept = count(c, 0, &from).await.unwrap_or(0) + count(c, 0, &to).await.unwrap_or(0);
+            assert_eq!(kept, i64::from(took), "seed {seed}: a rename's caller gone after {ms} ms");
+        }
+    }
+}
+
 /// A statement that ends while no node leads is in the history once one does, whichever its node becomes: the one that
 /// claims the term or one that follows it. Each starts a node beside itself and halts, and its history went to the leader
 /// that was gone, then went with it (`history::hand`).
@@ -1866,9 +1902,9 @@ async fn a_cold_read_opens_from_the_catalogs_snapshot_and_never_from_a_stale_one
 }
 
 /// A statement sent again in its transaction while its first send still waits for a lock: the holder's member is killed,
-/// a waiter's UPDATE through a follower gets no answer in 30 s (its client gives up, and the statement waits on), and the
-/// same UPDATE sent again takes over the wait. The first one's wait fails the transaction, so the second is refused
-/// (25P02) once the row is free, COMMIT rolls back, and the row keeps its value: no write lost or doubled.
+/// a waiter's UPDATE through a follower gets no answer in 30 s and its client gives up, which ends it. It may have kept its
+/// rows by then, so it fails the transaction (`txn::Busy`): the same UPDATE sent again is refused (25P02), COMMIT rolls back,
+/// and the row keeps its value: no write lost or doubled.
 #[tokio::test(start_paused = true)]
 async fn a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing() {
     for seed in seeds() {
@@ -2859,26 +2895,26 @@ async fn a_spread_copy_ends_unsure_when_a_member_stops_answering() {
 /// until the process ended, on the node that ran it and on the member whose share failed.
 #[tokio::test(start_paused = true)]
 async fn a_spread_query_that_fails_leaves_nothing_on_a_members_disk() {
-    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
     for seed in seeds() {
         let c = Cluster::new(seed, 3);
-        c.set_setting("PONDRA_MEMORY_GB", "0.25"); // (their own budgets: the machine's taken would empty the caches of every node in the process)
+        c.set_setting("PONDRA_SHUFFLE_MEMORY_MB", "1"); // (a batch of these rows is 1.1 MB: each goes to disk as it comes)
         let c = up(c, seed).await;
-        filled(&c, seed, "t", 3, 20_000, "i, i % 7", 3).await; // (a file for each member, read in three batches)
-        // (each member's memory is taken but for a little: the rows a share hands on go to its disk, a batch at a time)
-        let _taken: Vec<MemoryReservation> = (0..3).map(|m| {
-            let line = c.node(m).and_then(|n| n.line.get().cloned()).expect("a member's line");
-            let pool: std::sync::Arc<dyn MemoryPool> = line.pool();
-            let taken = MemoryConsumer::new("another query").register(&pool);
-            taken.grow(line.line() / 64 * 63); // (`try_grow` keeps one query to its share)
-            taken
-        }).collect();
+        let list = |f: &dyn Fn(usize) -> String| (1..17).map(f).collect::<Vec<_>>().join(", ");
+        c.sql(0, &format!("CREATE TABLE w (k BIGINT, {})", list(&|n| format!("c{n} BIGINT")))).await.unwrap();
+        for f in 0..3 {
+            // (a file for each member, read in three batches)
+            c.sql(0, &format!("INSERT INTO w SELECT i, {} FROM generate_series({}, {}) AS s(i)", list(&|n| format!("i + {n}")), f * 20_000, f * 20_000 + 19_999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap();
+        }
+        for m in 0..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "w").await == Some(60_000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
         for bad in 0..3 {
             // (a gather: each member hands on the rows its LIMIT keeps. The last row of a file can't be read: the batches
             // before it are on its member's disk by then)
             let spilled = || (0..3).filter_map(|m| c.node(m)).map(|n| n.metrics.spilled.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>();
             let before = spilled();
-            let q = format!("SELECT count(*) AS n, sum(k) AS k, sum(v) AS v FROM (SELECT k, v FROM t WHERE CAST(CASE WHEN k = {} THEN 'x' ELSE '1' END AS BIGINT) = 1 LIMIT 1000000) x", bad * 20_000 + 19_999);
+            let q = format!("SELECT sum(k) AS k, {} FROM (SELECT * FROM w WHERE CAST(CASE WHEN k = {} THEN 'x' ELSE '1' END AS BIGINT) = 1 LIMIT 1000000) x", list(&|n| format!("sum(c{n}) AS c{n}")), bad * 20_000 + 19_999);
             let (status, body) = c.ask(0, "POST", "/sql?spread=1", q.into_bytes()).await.unwrap();
             assert_ne!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
             assert!(spilled() > before, "seed {seed}: file {bad}: a share's rows went to disk before it failed: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
