@@ -1448,7 +1448,7 @@ mod tests {
     /// too, names its rows as ever.
     #[tokio::test]
     async fn a_from_functions_arguments_are_the_sessions() {
-        let days = "SELECT CAST(s AS VARCHAR) AS s FROM generate_series(date_trunc('day', TIMESTAMPTZ '2024-03-01 10:00')::timestamp, (TIMESTAMPTZ '2024-03-02 10:00')::timestamp, INTERVAL '1 day') AS g(s)";
+        let days = "SELECT CAST(s AS VARCHAR) AS s FROM generate_series(date_trunc('day', TIMESTAMPTZ '2024-03-01 10:00:00')::timestamp, (TIMESTAMPTZ '2024-03-02 10:00:00')::timestamp, INTERVAL '1 day') AS g(s)";
         let made = |zone: &str| crate::engine::session(datafusion::prelude::SessionConfig::new().set_str("datafusion.execution.time_zone", zone), Default::default());
         for zone in ["Asia/Karachi", "America/New_York", "+00:00"] {
             let found = made(zone).sql(days).await.unwrap().collect().await.unwrap();

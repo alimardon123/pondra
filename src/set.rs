@@ -1404,13 +1404,14 @@ pub fn show(sql: &str) -> Option<String> {
     static DOTTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
     if let Some(c) = DOTTED.captures(sql).filter(|c| !["datafusion", "spark"].contains(&c[1].to_lowercase().as_str())) {
         // (an installed extension's setting, `SHOW h3.resolution`: its row of `pondra.settings`, which the lake's records add,
-        // its default; a name no installed extension declares is what `current_setting` says: refused as Postgres refuses it,
+        // its default; a name no installed extension declares is as `current_setting` has it: refused as Postgres refuses it,
         // or '' where it is one of the client's own, unset)
         let n = format!("{}.{}", c[1].to_lowercase(), c[2].to_lowercase());
         if let Some(v) = shown(&n) {
             return Some(format!("SELECT '{}' AS \"{n}\"", v.replace('\'', "''"))); // (the session's: a client's own, or an extension's it set)
         }
-        return Some(format!("SELECT CASE WHEN count(*) = 0 THEN current_setting('{n}') ELSE max(value) END AS \"{n}\" FROM pondra.settings WHERE name = '{n}'"));
+        let none = if placeholder(&n) { "''".to_string() } else { format!("error('unrecognized configuration parameter \"{n}\"')") };
+        return Some(format!("SELECT CASE WHEN count(*) = 0 THEN {none} ELSE max(value) END AS \"{n}\" FROM pondra.settings WHERE name = '{n}'"));
     }
     let n = SHOW.captures(sql)?[1].to_lowercase();
     if n == "all" {
