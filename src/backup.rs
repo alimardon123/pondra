@@ -246,7 +246,7 @@ async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, dat
 /// (`write::deliver`): a term claimed with no address, its mark kept fresh, let go at the end. Its catalog's
 /// writer is closed on every path, a panic's too, so no writer of another lake stays in this node for that
 /// lake's next leader to fence.
-async fn take_here(to: &str, t: Take, node: &std::sync::Arc<crate::node_state::NodeState>) -> Result<Value> {
+pub(crate) async fn take_here(to: &str, t: Take, node: &std::sync::Arc<crate::node_state::NodeState>) -> Result<Value> {
     let store = crate::store::counted(crate::store::open_store(to, Some(&node.reaches))?.1, &node.metrics); // (its requests the node's: `Counted`)
     // (a term none holds, or that another one-off writer holds: waited for; a node serving the backup refuses)
     let term = crate::terms::claim_one_off(&store, |t| {

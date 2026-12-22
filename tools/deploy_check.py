@@ -26,7 +26,7 @@ machine's build); image, python and compose need Docker with compose; chart need
 kubectl and helm pointed at a cluster that has the image (`kind load docker-image pondra:dev`);
 service needs root (it uses sudo) or, on Windows, an Administrator.
 """
-import argparse, base64, json, re, os, socket, struct, subprocess, sys, time, urllib.error, urllib.request
+import argparse, base64, hashlib, json, re, os, socket, struct, subprocess, sys, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -367,6 +367,11 @@ def chart(a):
     given = made["lake=s3://b/l,auth.existingSecret=a,secretKey.existingSecret=k,persistence.enabled=false,podAnnotations.round=2,podLabels.tier=1"].stdout
     check("pods' labels and annotations given as numbers are strings, as Kubernetes needs", given.count('round: "2"') == 1 and given.count('tier: "1"') == 1, given[:400])
     nodes = lambda r: r.stdout.count("kind: StatefulSet") == 1 and re.search(r"replicas: (\d+)", r.stdout.split("kind: StatefulSet")[1]).group(1)
+    # (an upgrade finds the keys the install made: pods that said another checksum would all start again)
+    fresh = made["lake=gs://b/l,readers.replicas=2,readers.autoscaling.enabled=true"].stdout
+    keys, said = re.findall(r"^ +(PONDRA_[A-Z_]+: \S+)$", "".join(d for d in fresh.split("\n---") if "kind: Secret" in d), re.M), re.findall(r"checksum/secrets: (\S+)", fresh)
+    want = hashlib.sha256("\n".join(keys).encode()).hexdigest()[:16]
+    check("the pods say the checksum of the very keys this install makes, so its first upgrade starts none of them again", len(keys) == 4 and said == [want] * 2, (len(keys), said, want))
     check("with nothing set, one node; on a bucket, three", nodes(render()) == "1" and nodes(made["lake=s3://b/l"]) == "3", (nodes(render()), nodes(made["lake=s3://b/l"])))
     placed = render("lake=s3://b/l,readers.replicas=1,nodeSelector.pool=on-demand,readers.nodeSelector.pool=spot,readers.priorityClassName=low,antiAffinity=required").stdout
     node, reader = placed.split("kind: StatefulSet")[1].split("\n---")[0], placed.split("component: reader", 1)[1].split("\n---")[0]
@@ -380,6 +385,7 @@ def chart(a):
     check("readers' podAnnotations go over the top-level ones (Karpenter's do-not-disrupt on the nodes alone)",
           'a: "1"' in node and 'a: "2"' not in node and 'a: "2"' in reader and 'b: "3"' in reader and 'c: "false"' in reader and 'a: "1"' not in reader, reader[:1500])
     refused = {"several nodes on a lake they can't share": ("replicas=3",), "readers without a shared lake": ("replicas=1", "readers.replicas=1"),
+               "readers a load makes, without a shared lake": ("replicas=1", "readers.autoscaling.enabled=true"),
                "a folder lake on no volume": ("persistence.enabled=false",), "Python without tokens": ("lake=s3://b/l", "python.enabled=true", "auth.enabled=false"),
                "an antiAffinity other than preferred or required": ("lake=s3://b/l", "antiAffinity=sometimes")}
     wrong = [what for what, sets in refused.items() if render(*sets).returncode == 0]

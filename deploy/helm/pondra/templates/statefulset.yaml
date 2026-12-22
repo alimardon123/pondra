@@ -24,7 +24,7 @@ spec:
         {{- with .Values.podLabels }}{{ include "pondra.strings" . | trim | nindent 8 }}{{- end }}
       annotations:
         # (new keys or tokens restart the nodes)
-        checksum/secrets: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum | trunc 16 }}
+        checksum/secrets: {{ include "pondra.secretsSum" . }}
         {{- with .Values.podAnnotations }}{{ include "pondra.strings" . | trim | nindent 8 }}{{- end }}
     spec:
       {{- include "pondra.podSpec" . | nindent 6 }}

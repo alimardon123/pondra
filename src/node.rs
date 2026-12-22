@@ -15437,7 +15437,8 @@ mod tests {
             // (one from before 12-22 names them and has none: it is restored without them)
             past.iter().for_each(|f| std::fs::remove_file(dir.join(f)).unwrap());
             let restored = dir.with_extension("restored");
-            crate::backup::restore(dir.to_str().unwrap(), restored.to_str().unwrap(), None, &app.lake.node).await.unwrap();
+            let all = crate::backup::Take { source: dir.to_str().unwrap().into(), pin: String::new(), retention_days: None, restore: true, at: None, fresh: true };
+            crate::backup::take_here(restored.to_str().unwrap(), all, &app.lake.node).await.unwrap(); // (`restore` starts a `pondra lead`)
             let lake = crate::store::Lake::open(restored.to_str().unwrap(), false, false, super::native(false)).await.unwrap();
             assert_eq!(of(&lake).await.files.len(), of(&app.lake).await.files.len());
             lake.cat.close().await.unwrap();
