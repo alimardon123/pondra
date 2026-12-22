@@ -14,8 +14,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::ColumnarValue;
-use datafusion::physical_expr::expressions::{lit, Column};
-use datafusion::physical_expr_common::physical_expr::is_dynamic_physical_expr;
+use datafusion::physical_expr::expressions::{lit, Column, DynamicFilterPhysicalExpr};
 use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
@@ -109,7 +108,7 @@ fn marked(predicate: &Arc<dyn PhysicalExpr>, columns: &HashMap<String, ScalarVal
             None if e.is::<Unsure>() => Transformed::new(e, false, TreeNodeRecursion::Jump),
             None => Transformed::no(e),
         })).data()?;
-        Ok(match !limited && is_dynamic_physical_expr(&c) && !c.is::<Unsure>() {
+        Ok(match !limited && !c.is::<Unsure>() && c.exists(|e| Ok(e.is::<DynamicFilterPhysicalExpr>()))? {
             true => Arc::new(Unsure { of: c, nan: None }) as Arc<dyn PhysicalExpr>,
             false => c,
         })
