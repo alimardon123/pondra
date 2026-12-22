@@ -698,6 +698,10 @@ pub struct Task {
     /// (`EXECUTE TASK` runs it, suspended or not, and the tasks after it that aren't suspended).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suspended: bool,
+    /// When `ALTER TASK … RESUME` last started it (ms): its ticks count from then, not from before it was suspended. Not part of
+    /// what the owner signs (`what`): RESUME must not break the mark.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resumed_ms: u64,
     /// Made by the owner of the process that led (`ext::owner()` where `CREATE TASK` ran): `Task::what` signed with that
     /// owner's key (`signed`). Only a process its owner started runs it as the owner (`owners`), so a BACKUP or RESTORE the
     /// owner may run runs there too. The key is the program's for one launch (the shell, `connect()`): once it ends, the
@@ -711,7 +715,7 @@ impl Task {
     /// What its owner signs (`signed`): all of it but its mark, `suspended`, which ALTER TASK changes and which says only
     /// whether it runs, never what it does, and its lasting id, which the catalog's write gives it after the signing.
     /// `name` is its catalog name (`task_key`'s).
-    fn what(&self, name: &str) -> String { format!("task\x1f{name}\x1f{}", serde_json::to_string(&Task { owner: None, suspended: false, object_id: Default::default(), ..self.clone() }).unwrap_or_default()) }
+    fn what(&self, name: &str) -> String { format!("task\x1f{name}\x1f{}", serde_json::to_string(&Task { owner: None, suspended: false, resumed_ms: 0, object_id: Default::default(), ..self.clone() }).unwrap_or_default()) }
 }
 
 /// `WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour', on_failure = notify)`.
@@ -1070,6 +1074,9 @@ pub async fn ended_well(lake: &Lake, tasks: &[String]) -> Result<Option<(u64, u6
 pub async fn alter_task(lake: &Lake, name: &str, suspended: bool) -> Result<serde_json::Value> {
     let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
     let mut task = lake.cat.get::<Task>(&task_key(&name)).await?.with_context(|| format!("no task {name}"))?;
+    if task.suspended && !suspended {
+        task.resumed_ms = now_ms(); // (its ticks count from the RESUME: the ones it missed while suspended don't run at once)
+    }
     task.suspended = suspended;
     lake.cat.commit(vec![(task_key(&name), json(&task))], &[]).await?;
     Ok(serde_json::json!({"task": name, "state": if suspended { "suspended" } else { "started" }}))
@@ -1151,7 +1158,8 @@ pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool, by: &str) -> Re
     if scheduled {
         let waiting = crate::ddl::waiting(lake, &name).await?;
         ensure!(waiting.is_empty(), crate::ddl::still_used(&name, "waited for", &waiting, None));
-        // (kept to be undropped with its last tick: back, it runs as a resumed task does, from where it was)
+        // (kept to be undropped with its last tick: UNDROP gives back this record equal (undrop.rs), `resumed_ms` too, so a task
+        // undropped counts its ticks from the RESUME it had, not from the UNDROP)
         let keys = [task_key(&name), tick_key(&name)];
         lake.cat.commit(crate::undrop::aside(lake, "task", &name, &keys, by).await?, &keys).await?;
     }
@@ -1372,7 +1380,7 @@ async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
             if task.suspended {
                 return Ok(None);
             }
-            let after = last.as_ref().map_or(task.created_ms, |t| t.at.max(task.created_ms));
+            let after = counted_from(last.as_ref().map(|t| t.at), task);
             let Some(at) = latest(&every(&task.schedule)?, after, now_ms()) else { return Ok(None) };
             let params = tokio::time::timeout(Duration::from_secs(30), crate::ext::scope(mine, values(app, task, HashMap::new(), &crate::auth::Principal::node().scope))).await.unwrap_or_default(); // (a timeout: no values, and the task's own DECLARE works them out)
             let mut tick = Tick { at, params, ..Default::default() };
@@ -1401,6 +1409,12 @@ async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
     };
     lake.cat.commit(vec![(tick_key(name), json(&tick))], &[]).await?;
     Ok(Some(tick))
+}
+
+/// The time a scheduled task's ticks count from: its last tick's, else its creation; and never before its last RESUME (a tick it
+/// missed while suspended doesn't run once it's resumed). `due` and `pondra.tasks`' next tick both read it so.
+fn counted_from(last_at: Option<u64>, task: &Task) -> u64 {
+    last_at.unwrap_or(0).max(task.created_ms).max(task.resumed_ms)
 }
 
 /// How often: every so many seconds (aligned to the epoch), or a cron expression in a time zone.
@@ -1607,7 +1621,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
     }
     let t = |f: &dyn Fn(usize, &(String, Task)) -> Option<String>| Arc::new(all.iter().enumerate().map(|(i, x)| f(i, x)).collect::<StringArray>()) as ArrayRef;
     let at = |f: &dyn Fn(usize, &Task) -> Option<u64>| Arc::new(all.iter().enumerate().map(|(i, (_, x))| f(i, x).map(|ms| ms as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef;
-    let next = |i: usize, x: &Task| every(&x.schedule).ok().filter(|_| x.after.is_empty() && !x.suspended).map(|e| next_after(&e, ticks[i].as_ref().map_or(x.created_ms, |t| t.at.max(x.created_ms)).max(now_ms().saturating_sub(1))));
+    let next = |i: usize, x: &Task| every(&x.schedule).ok().filter(|_| x.after.is_empty() && !x.suspended).map(|e| next_after(&e, counted_from(ticks[i].as_ref().map(|t| t.at), x).max(now_ms().saturating_sub(1))));
     let tasks = RecordBatch::try_from_iter(vec![
         ("name", t(&|_, (n, _)| Some(n.clone()))),
         ("schedule", t(&|_, (_, x)| Some(x.schedule.clone()).filter(|s| !s.is_empty()))),
@@ -1892,6 +1906,16 @@ mod tests {
                 assert_eq!(ticks, counted, "{zone} {y}");
             }
         }
+    }
+
+    #[test]
+    fn a_resumed_task_counts_its_ticks_from_the_resume() {
+        let task = Task { created_ms: 100, ..Default::default() };
+        assert_eq!(counted_from(None, &task), 100, "never ran: from its creation");
+        assert_eq!(counted_from(Some(200), &task), 200, "its last tick");
+        let resumed = Task { created_ms: 100, resumed_ms: 500, ..Default::default() };
+        assert_eq!(counted_from(Some(200), &resumed), 500, "a tick from before the RESUME doesn't run at once");
+        assert!(latest(&every("1 second").unwrap(), counted_from(Some(200), &resumed), 800_000).is_some_and(|t| t > 500));
     }
 
     #[test]

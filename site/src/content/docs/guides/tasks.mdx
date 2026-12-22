@@ -99,7 +99,7 @@ of the graph that declares `$day`, so `load_counts` above loads 2026-09-29, not 
 ## Pause and resume
 
 `ALTER TASK name SUSPEND` stops a task, and `ALTER TASK name RESUME` starts it again. A suspended task
-has no ticks of its own. In a graph's scheduled runs, neither it nor the tasks after it run. A run that
+has no ticks of its own, and after `RESUME` its ticks count from that moment: a tick that came while it was suspended doesn't run at once. In a graph's scheduled runs, neither it nor the tasks after it run. A run that
 `EXECUTE TASK` starts runs the task it names, and the tasks after it that aren't suspended.
 
 ```sql
