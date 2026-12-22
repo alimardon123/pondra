@@ -50,6 +50,13 @@ SELECT list_position([5, 6], 6), list_indexof([5, 6], 9), array_length([5, 6]), 
 ----
 2 NULL 2 INTEGER
 
+# How many items a list has, how many dimensions, and each place of an item are integers, as Postgres types them: a half of
+# one is a whole number (12-22: DataFusion's unsigned counts were numerics here, and cardinality([1, 2, 3]) / 2 was 1.5)
+query IIIITT
+SELECT cardinality([1, 2, 3]) / 2, cardinality(CAST(NULL AS INT[])), array_ndims([[1], [2]]) / 4, array_positions([1, 2, 1], 1)[2] / 2, typeof(cardinality([1])), typeof(array_positions([1], 1))
+----
+1 NULL 0 1 INTEGER INTEGER[]
+
 # array_extract of a text is its character (1 the first, -1 the last, '' at 0 or past the end); a list's item as it was
 query TTIIT
 SELECT array_extract('abc', 1), array_extract('abc', -1), length(array_extract('abc', 0)), length(array_extract('abc', 5)), list_element('héllo', 2)

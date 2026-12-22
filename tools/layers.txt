@@ -273,6 +273,7 @@ signin engine
 similar_to engine
 pg_regex engine
 window_exclude engine
+ranks engine
 tasks engine
 temp engine
 tier engine

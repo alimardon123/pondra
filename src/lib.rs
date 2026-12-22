@@ -410,6 +410,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod write_iceberg; // (the Iceberg part's writer of its tables and of own tables, on write_outside's rows and files)
 #[cfg(feature = "lake")] mod workspace;
 mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
+mod ranks; // (row_number, rank and dense_rank as bigints, ntile as an integer)
 
 /// The extensions this build has, in the order the registry adds them (`registry::get`): the host decides, so the
 /// floors below never name one. The node's own settings come first, so an extension's may build on them. A session gets
