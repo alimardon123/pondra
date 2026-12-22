@@ -55,6 +55,24 @@ pub mod walk;
 // Postgres's grouping where the generic dialect groups otherwise: JSON operators, IS DISTINCT FROM's right side.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its text's readers are the lake's doors; the front's regroup is every form's)
 pub mod grouping;
+// Row values compared as Postgres compares them: `(a, b) = (c, d)`, `(a, b) < (c, d)`, IN and BETWEEN over rows, as AND and OR of their items.
+pub mod row_values;
+// Postgres's interval arithmetic over (months, days, nanoseconds): justify, extract, `*` and `/` by a fraction, avg.
+pub mod interval_math;
+// How a function over whole columns meets DataFusion, and answers one value where every argument is one.
+pub mod columnar;
+// Postgres's number templates (`to_char`, `to_number`) and `to_hex`, as Postgres 16 formats and reads them.
+pub mod pg_numbers;
+// Postgres's regular expression functions over whole columns: regexp_like, regexp_match, regexp_replace and the rest, as Postgres answers.
+pub mod pg_matches;
+// Postgres's regular expression patterns in the `regex` crate's syntax: `pg_patterns::translated`, wherever a pattern is compiled.
+pub mod pg_patterns;
+// `date_trunc` over every moment and interval Postgres has, decades to millennia too.
+pub mod date_trunc;
+// `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
+pub mod array_query;
+// Postgres's array functions that answered wrongly or were missing: remove, replace, append, prepend, length, dims, fill.
+pub mod pg_arrays;
 pub mod balanced;
 pub mod ext_spec;
 pub mod parsed;

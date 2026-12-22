@@ -9,6 +9,7 @@ use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Fl
 use datafusion::common::{plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
+use pondra_base::columnar;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -75,27 +76,17 @@ impl ScalarUDFImpl for Misc {
         })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let columns = per_row(&args)?;
-        let out = match self.kind {
-            Kind::Divide => divide(&columns, args.return_field.data_type())?,
-            Kind::FromBinary => from_binary(&columns[0])?,
-            Kind::ToBinary => to_binary(&columns[0])?,
-            Kind::Error => raise(&columns[0])?,
-            Kind::Bar => bar(&columns)?,
-            Kind::MapConcat => map_concat(&columns, args.return_field.data_type(), args.number_rows)?,
-        };
-        answer(out, &args.args)
-    }
-}
-
-/// Each argument as a column of the call's rows.
-fn per_row(args: &ScalarFunctionArgs) -> Result<Vec<ArrayRef>> { args.args.iter().map(|a| a.to_array(args.number_rows)).collect() }
-
-/// `out` as the answer: a scalar when every argument is one, as the arguments were.
-fn answer(out: ArrayRef, args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    match args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
-        true => Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)),
-        false => Ok(ColumnarValue::Array(out)),
+        columnar::answered(args, |args| {
+            let columns = columnar::arrays(&args)?;
+            Ok(match self.kind {
+                Kind::Divide => divide(&columns, args.return_field.data_type())?,
+                Kind::FromBinary => from_binary(&columns[0])?,
+                Kind::ToBinary => to_binary(&columns[0])?,
+                Kind::Error => raise(&columns[0])?,
+                Kind::Bar => bar(&columns)?,
+                Kind::MapConcat => map_concat(&columns, args.return_field.data_type(), args.number_rows)?,
+            })
+        })
     }
 }
 

@@ -23,7 +23,14 @@ use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature};
+use datafusion::logical_expr::planner::{PlannerResult, RawFieldAccessExpr};
+use datafusion::logical_expr::{
+    lit, ColumnarValue, Documentation, Expr, GetFieldAccess, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
+    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, ValueOrLambda,
+};
+use crate::codes::refused;
+use pondra_base::columnar;
+use pondra_base::pg_arrays::normal;
 use std::sync::Arc;
 
 /// The functions of this module, in a session. `pg_bytea` makes `length` again (Postgres's, over bytea too) after this
@@ -41,13 +48,15 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     let has_any = datafusion::functions_nested::array_has::array_has_any_udf();
     ctx.register_udf(named(has_any.clone(), Kind::HasAny, "array_has_any", vec!["list_has_any".into()]));
     ctx.register_udf(alone(has_any, "arrays_overlap"));
+    ctx.register_udf(wrapped(datafusion::functions_nested::array_has::array_has_udf().as_ref().clone(), Kind::Has));
     let intersect = datafusion::functions_nested::set_ops::array_intersect_udf();
     ctx.register_udf(named(intersect.clone(), Kind::Shared, "list_intersect", vec![]));
     ctx.register_udf(alone(intersect, "array_intersect"));
     ctx.register_udf(named(datafusion::functions_nested::resize::array_resize_udf(), Kind::Resized, "array_resize", vec!["list_resize".into()]));
-    ctx.register_udf(wrapped(datafusion::functions_nested::position::array_position_udf().as_ref().clone(), Kind::Int));
     ctx.register_udf(wrapped(datafusion::functions_nested::length::array_length_udf().as_ref().clone(), Kind::Big));
-    ctx.register_udf(wrapped(datafusion::functions_nested::extract::array_element_udf().as_ref().clone(), Kind::Element));
+    ctx.register_udf(element());
+    ctx.register_udf(slice());
+    ctx.register_udf(wrapped(datafusion::functions_nested::concat::array_concat_udf().as_ref().clone(), Kind::Cat));
     ctx.register_udf(named(datafusion::functions::string::contains(), Kind::Contains, "contains", vec![]));
     ctx.register_udf(wrapped(datafusion::functions::string::repeat().as_ref().clone(), Kind::Repeated));
     ctx.register_udf(wrapped(datafusion::functions::string::to_hex().as_ref().clone(), Kind::Hex));
@@ -55,6 +64,58 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     unicode.into_iter().chain([datafusion::functions_nested::repeat::array_repeat_udf()]).for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Sized)); });
     let series = [datafusion::functions_nested::range::range_udf(), datafusion::functions_nested::range::gen_series_udf()];
     series.into_iter().for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Series)); });
+    ctx.register_higher_order_function(Arc::new(HigherOrderUDF::new_from_impl(Transformed(datafusion::functions_nested::array_transform::array_transform_higher_order_function()))));
+}
+
+/// `array_transform` with items that can be NULL whatever its lambda answers. DataFusion's marks them as its lambda is
+/// (`x -> 7`: never NULL), and a CASE or a UNION of that list with one that holds NULLs then took the mark for both: `IS NOT
+/// NULL` over its items was true, and building the list failed.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Transformed(Arc<HigherOrderUDF>);
+
+impl HigherOrderUDFImpl for Transformed {
+    fn name(&self) -> &str { self.0.name() }
+    fn aliases(&self) -> &[String] { self.0.aliases() }
+    fn signature(&self) -> &HigherOrderSignature { self.0.signature() }
+    fn documentation(&self) -> Option<&Documentation> { self.0.documentation() }
+    fn coerce_value_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { self.0.coerce_value_types(types) }
+    fn lambda_parameters(&self, step: usize, fields: &[ValueOrLambda<FieldRef, Option<FieldRef>>]) -> Result<LambdaParametersProgress> { self.0.lambda_parameters(step, fields) }
+    fn invoke_with_args(&self, args: HigherOrderFunctionArgs) -> Result<ColumnarValue> { self.0.invoke_with_args(args) } // (it builds the list with the field below)
+    fn return_field_from_args(&self, args: HigherOrderReturnFieldArgs) -> Result<FieldRef> {
+        let field = self.0.return_field_from_args(args)?;
+        let list = match field.data_type() {
+            DataType::LargeList(_) => DataType::LargeList(item(field.data_type()).expect("a list")),
+            t => item(t).map_or_else(|| t.clone(), DataType::List),
+        };
+        Ok(Arc::new(field.as_ref().clone().with_data_type(list)))
+    }
+}
+
+fn element() -> ScalarUDF { wrapped(datafusion::functions_nested::extract::array_element_udf().as_ref().clone(), Kind::Element) }
+
+fn slice() -> ScalarUDF { wrapped(datafusion::functions_nested::extract::array_slice_udf().as_ref().clone(), Kind::Slice) }
+
+/// A list's subscripts where DataFusion's planner, which calls its own functions, would refuse them: a text is the number it
+/// spells, as Postgres reads an untyped one (`a['2']`), and a place that isn't a literal of 4 bytes goes through `element` and
+/// `slice` here (`near`).
+pub fn subscript(e: RawFieldAccessExpr) -> PlannerResult<RawFieldAccessExpr> {
+    let RawFieldAccessExpr { expr, field_access } = e;
+    let number = |k: Expr| crate::pg_regex::text_of(&k).and_then(|t| t.trim().parse::<i64>().ok()).map_or(k, lit);
+    let is_near = |k: &Expr| matches!(k, Expr::Literal(v, _) if v.is_null() || matches!(v.cast_to(&DataType::Int64), Ok(ScalarValue::Int64(Some(n))) if i32::try_from(n).is_ok()));
+    let field_access = match field_access {
+        GetFieldAccess::NamedStructField { name } => match number(Expr::Literal(name.clone(), None)) {
+            k @ Expr::Literal(ScalarValue::Int64(_), _) => GetFieldAccess::ListIndex { key: Box::new(k) },
+            _ => GetFieldAccess::NamedStructField { name },
+        },
+        GetFieldAccess::ListIndex { key } => GetFieldAccess::ListIndex { key: Box::new(number(*key)) },
+        GetFieldAccess::ListRange { start, stop, stride } => GetFieldAccess::ListRange { start: Box::new(number(*start)), stop: Box::new(number(*stop)), stride },
+    };
+    match field_access {
+        // (`array_agg(x)[n]` is DataFusion's nth_value)
+        GetFieldAccess::ListIndex { key } if !is_near(&key) && !matches!(expr, Expr::AggregateFunction(_)) => PlannerResult::Planned(element().call(vec![expr, *key])),
+        GetFieldAccess::ListRange { start, stop, stride } if !(is_near(&start) && is_near(&stop)) => PlannerResult::Planned(slice().call(vec![expr, *start, *stop, *stride])),
+        field_access => PlannerResult::Original(RawFieldAccessExpr { expr, field_access }),
+    }
 }
 
 /// `inner` under `name` alone, answering as it does.
@@ -96,23 +157,28 @@ enum Kind {
     Same,
     /// Whether the first list holds every item of the second, NULL where either list is NULL.
     HasAll,
+    /// Whether the list holds the item, its NULL items passed over (`inner`'s); a constant list answers as a column's does.
+    Has,
     /// Whether the two lists share an item, NULL where either list is NULL; a NULL item never matches.
     HasAny,
     /// The items both lists hold, each once and without NULL items; NULL for a NULL first list, empty for a NULL second.
     Shared,
     /// The first list resized to the size given, a NULL size as 0.
     Resized,
-    /// `inner`'s answer as an INTEGER (a list's item's position, from 1).
-    Int,
     /// `inner`'s answer as a BIGINT (a list's length).
     Big,
-    /// A text's n-th character, from 1 (-1 the last), '' at 0 or past its end; a list's item otherwise.
+    /// A text's n-th character, from 1 (-1 the last), '' at 0 or past its end; a list's item otherwise (`near`).
     Element,
+    /// `inner`'s answer, for bounds of any size (`near`).
+    Slice,
+    /// `inner`'s answer, an untyped NULL being a NULL list of the others' type.
+    Cat,
     /// Whether the first list holds the item, NULL where the list or the item is NULL; a text's `inner`.
     Contains,
     /// The list (or the bytes) given n times, empty for n of 0 or less, NULL where either is NULL; a text's `inner`.
     Repeated,
-    /// Each byte of a text (as UTF-8) or of bytes as two uppercase hex digits; a number's `inner`.
+    /// Each byte of a text (as UTF-8) or of bytes as two uppercase hex digits; an INTEGER's 32 bits or a BIGINT's 64 as
+    /// Postgres writes them (`pg_numbers::hex`).
     Hex,
     /// `inner`'s answer, refused past `MOST` before it is built (`fits`).
     Sized,
@@ -135,7 +201,7 @@ fn listed(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::Larg
 fn texted(t: &DataType) -> bool { matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) }
 
 /// `udf`'s argument types for these types.
-fn coerced(udf: &ScalarUDF, types: &[DataType]) -> Result<Vec<DataType>> {
+pub(crate) fn coerced(udf: &ScalarUDF, types: &[DataType]) -> Result<Vec<DataType>> {
     let fields: Vec<_> = types.iter().map(|t| Arc::new(Field::new("a", t.clone(), true))).collect();
     Ok(fields_with_udf(&fields, udf)?.iter().map(|f| f.data_type().clone()).collect())
 }
@@ -155,14 +221,16 @@ impl Lists {
     /// Whether this call is over lists, where this module answers rather than `inner`.
     fn ours(&self, types: &[DataType]) -> bool {
         match self.kind {
+            _ if types.is_empty() => false, // (a call of nothing: `inner` says what it takes)
             Kind::Items | Kind::Joined => types.iter().any(listed),
-            Kind::HasAll | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Int | Kind::Big => true,
+            Kind::HasAll | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Big => true,
             Kind::Element => types.first().is_some_and(texted),
             Kind::Contains => types.first().is_some_and(listed),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
-            Kind::Hex => types.first().is_some_and(|t| texted(t) || matches!(t, DataType::Binary)),
+            Kind::Hex => types.first().is_some_and(|t| texted(t) || t.is_integer() || matches!(t, DataType::Binary)),
+            Kind::Cat => types.iter().any(|t| t.is_null()) && types.iter().any(listed),
             Kind::Series => types.iter().any(DataType::is_decimal),
-            Kind::NoNulls | Kind::Same | Kind::Sized => false,
+            Kind::NoNulls | Kind::Same | Kind::Sized | Kind::Has | Kind::Slice => false,
         }
     }
     /// `inner`'s argument types for these types.
@@ -187,7 +255,7 @@ impl Lists {
         if a.data_type().is_null() || b.data_type().is_null() {
             return Ok(new_null_array(&DataType::Boolean, n));
         }
-        let b = without_nulls(&b)?;
+        let b = without_nulls(&b, None)?;
         let fields = vec![Arc::new(Field::new("a", a.data_type().clone(), true)), Arc::new(Field::new("b", b.data_type().clone(), true))];
         let inner_args = ScalarFunctionArgs { args: vec![ColumnarValue::Array(a.clone()), ColumnarValue::Array(b.clone())], arg_fields: fields, ..args };
         let res = self.inner.invoke_with_args(inner_args)?.into_array(n)?;
@@ -200,7 +268,7 @@ impl Lists {
     fn shared(&self, args: ScalarFunctionArgs) -> Result<ArrayRef> {
         let n = args.number_rows;
         let [a, b] = &args.args[..] else { return exec_err!("{} takes two lists", self.name) };
-        let (a, b) = (without_nulls(&a.to_array(n)?)?, without_nulls(&b.to_array(n)?)?);
+        let (a, b) = (without_nulls(&a.to_array(n)?, None)?, without_nulls(&b.to_array(n)?, None)?);
         let fields = vec![Arc::new(Field::new("a", a.data_type().clone(), true)), Arc::new(Field::new("b", b.data_type().clone(), true))];
         let inner_args = ScalarFunctionArgs { args: vec![ColumnarValue::Array(a.clone()), ColumnarValue::Array(b.clone())], arg_fields: fields, ..args };
         let res = self.inner.invoke_with_args(inner_args)?.into_array(n)?;
@@ -226,11 +294,14 @@ impl Lists {
         let size = cast(&size.to_array(n)?, &DataType::Int64)?;
         let size = size.as_primitive::<Int64Type>();
         let sizes: Int64Array = (0..n).map(|i| Some(if size.is_valid(i) { size.value(i) } else { 0 })).collect();
+        if sizes.values().iter().any(|&s| s < 0) {
+            return Err(refused("22003", format!("{}: a size must not be negative", self.name)));
+        }
         args.args[1] = ColumnarValue::Array(Arc::new(sizes));
         fits(&self.name, &args.args, n)?;
         self.inner.invoke_with_args(args)?.into_array(n)
     }
-    /// `inner`'s answer as the type given (a position or a length, as DuckDB's INTEGER or BIGINT). `inner` is asked for its
+    /// `inner`'s answer as the type given (a length, as DuckDB's BIGINT). `inner` is asked for its
     /// own type (its UInt64), not this one's: a debug build checks that an answer is of the type its call was told.
     fn narrowed(&self, mut args: ScalarFunctionArgs, to: DataType) -> Result<ArrayRef> {
         let n = args.number_rows;
@@ -397,7 +468,7 @@ fn numbers(name: &str, args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
 pub(crate) fn no_step() -> DataFusionError { refused("22023", "step size cannot equal zero".into()) }
 
 fn too_large(name: &str) -> datafusion::error::DataFusionError {
-    crate::codes::for_datafusion(crate::codes::coded("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once")))
+    refused("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once"))
 }
 
 /// Refused (54000) where what `name` would build for these arguments comes to more than `MOST` bytes, all its rows
@@ -546,6 +617,13 @@ impl ScalarUDFImpl for Lists {
     fn aliases(&self) -> &[String] { &self.aliases }
     fn signature(&self) -> &Signature { &self.signature }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
+    // (an item goes by its subscript, `a[1]`, whichever way it was written: DataFusion's array_element does)
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        match self.kind {
+            Kind::Element => self.inner.schema_name(args),
+            _ => Ok(format!("{}({})", self.name, args.iter().map(|a| a.schema_name().to_string()).collect::<Vec<_>>().join(","))),
+        }
+    }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         if self.kind == Kind::Series {
             return series_types(types).map_or_else(|| self.inner_types(types), Ok);
@@ -555,9 +633,18 @@ impl ScalarUDFImpl for Lists {
         }
         match self.kind {
             Kind::Items | Kind::Joined => Ok(types.to_vec()),
-            Kind::Int | Kind::Big => self.inner_types(types),
+            Kind::Big => self.inner_types(types),
+            Kind::Cat => {
+                let list = types.iter().find(|t| listed(t)).expect("a list, by `ours`");
+                self.inner_types(&types.iter().map(|t| if t.is_null() { list.clone() } else { t.clone() }).collect::<Vec<_>>())
+            }
             Kind::Element => Ok(vec![DataType::Utf8, DataType::Int64]),
-            Kind::Hex => Ok(vec![DataType::Binary]),
+            Kind::Hex => Ok(vec![match &types[0] {
+                t @ (DataType::Int64 | DataType::UInt64) => t.clone(),
+                DataType::UInt32 => DataType::Int64,
+                t if t.is_integer() => DataType::Int32,
+                _ => DataType::Binary,
+            }]),
             Kind::Contains => coerced(datafusion::functions_nested::array_has::array_has_udf().as_ref(), types),
             Kind::Repeated => Ok(vec![match item(&types[0]) { Some(f) => DataType::List(f), None => types[0].clone() }, DataType::Int64]),
             // (an untyped NULL list takes the other list's type, and two of them take a list of integers)
@@ -597,7 +684,6 @@ impl ScalarUDFImpl for Lists {
         match self.kind {
             Kind::Items if self.ours(types) => Ok(DataType::Int64),
             Kind::Joined if self.ours(types) => Ok(DataType::Utf8),
-            Kind::Int => Ok(DataType::Int32),
             Kind::Big => Ok(DataType::Int64),
             Kind::Element if self.ours(types) => Ok(DataType::Utf8),
             Kind::Hex if self.ours(types) => Ok(DataType::Utf8),
@@ -620,48 +706,117 @@ impl ScalarUDFImpl for Lists {
         let Ok(types) = args.iter().map(|a| info.get_data_type(a)).collect::<Result<Vec<_>>>() else { return Ok(ExprSimplifyResult::Original(args)) };
         match self.ours(&types) || self.kind == Kind::NoNulls {
             true => Ok(ExprSimplifyResult::Original(args)),
+            // (`inner` writes a constant list as `x IN (…)`, where a NULL item makes the answer NULL: DuckDB's is false)
+            false if self.kind == Kind::Has => match &args[..] {
+                [Expr::Literal(ScalarValue::List(l), _), _] if !l.is_empty() && l.is_valid(0) => {
+                    let l: ArrayRef = l.clone();
+                    let list = Expr::Literal(ScalarValue::try_from_array(&without_nulls(&l, None)?, 0)?, None);
+                    self.inner.simplify(vec![list, args[1].clone()], info)
+                }
+                [Expr::ScalarFunction(_), _] => Ok(ExprSimplifyResult::Original(args)), // (`make_array(a, b)` of columns, which can be NULL)
+                _ => self.inner.simplify(args, info),
+            },
             false => self.inner.simplify(args, info),
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let types: Vec<DataType> = args.args.iter().map(|a| a.data_type()).collect();
-        let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let out: ArrayRef = match self.kind {
-            Kind::NoNulls => without_nulls(&self.inner.invoke_with_args(args)?.into_array(1)?)?,
-            Kind::HasAll | Kind::HasAny => self.has(args)?,
-            Kind::Shared => self.shared(args)?,
-            Kind::Resized => self.resized(args)?,
-            Kind::Int => self.narrowed(args, DataType::Int32)?,
-            // (Postgres's array_length(a, n): NULL for a dimension the array hasn't, and an empty one has none. DuckDB's, of the
-            // list alone, is 0)
-            Kind::Big if types.len() == 2 && self.name == "array_length" => {
-                Arc::new(self.narrowed(args, DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|n| n.filter(|n| *n != 0)).collect::<Int64Array>())
-            }
-            Kind::Big => self.narrowed(args, DataType::Int64)?,
-            Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
-            Kind::Contains if self.ours(&types) => self.contains(args)?,
-            Kind::Repeated if self.ours(&types) => self.repeated(&args.args, args.number_rows, &types[0])?,
-            Kind::Hex if self.ours(&types) => hex(&args.args[0].to_array(args.number_rows)?)?,
-            Kind::Items if self.ours(&types) => {
-                let [l] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
-                let l = l.to_array(args.number_rows)?;
-                let l = cast(&l, &DataType::List(item(l.data_type()).expect("a list")))?;
-                let l = l.as_list::<i32>();
-                Arc::new((0..l.len()).map(|i| l.is_valid(i).then(|| l.value_length(i) as i64)).collect::<Int64Array>())
-            }
-            Kind::Joined if self.ours(&types) => joined(&args.args, args.number_rows)?,
-            Kind::Series if self.ours(&types) => numbers(&self.name, &args.args, args.number_rows)?,
-            Kind::Sized | Kind::Repeated | Kind::Series => {
-                fits(&self.name, &args.args, args.number_rows)?;
-                return self.inner.invoke_with_args(args);
-            }
-            _ => return self.inner.invoke_with_args(args),
-        };
-        Ok(match one_row {
-            true => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-            false => ColumnarValue::Array(out),
+        columnar::answered(args, |args| {
+            let types: Vec<DataType> = args.args.iter().map(|a| a.data_type()).collect();
+            let out: ArrayRef = match self.kind {
+                Kind::NoNulls => {
+                    let args = alike(args, true)?;
+                    // (its items' field as the argument's, which `return_type` promised: a DuckDB file calls it `element`)
+                    let (n, field) = (args.number_rows, match args.return_field.data_type() { DataType::List(f) => Some(f.clone()), _ => None });
+                    without_nulls(&self.inner.invoke_with_args(args)?.into_array(n)?, field)?
+                }
+                Kind::HasAll | Kind::HasAny => self.has(alike(args, false)?)?,
+                Kind::Shared => self.shared(alike(args, true)?)?,
+                Kind::Resized => self.resized(args)?,
+                // (Postgres's array_length(a, n): NULL for a dimension the array hasn't, and an empty one has none. DuckDB's, of the
+                // list alone, is 0)
+                Kind::Big if types.len() == 2 && self.name == "array_length" => {
+                    Arc::new(self.narrowed(args, DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|n| n.filter(|n| *n != 0)).collect::<Int64Array>())
+                }
+                Kind::Big => self.narrowed(args, DataType::Int64)?,
+                Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
+                Kind::Contains if self.ours(&types) => self.contains(alike(args, false)?)?,
+                Kind::Repeated if self.ours(&types) => self.repeated(&args.args, args.number_rows, &types[0])?,
+                Kind::Hex if types[0].is_signed_integer() => pondra_base::pg_numbers::hex(&args.args[0].to_array(args.number_rows)?)?,
+                Kind::Hex if texted(&types[0]) || types[0] == DataType::Binary => hex(&args.args[0].to_array(args.number_rows)?)?,
+                Kind::Items if self.ours(&types) => {
+                    let [l] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+                    let l = l.to_array(args.number_rows)?;
+                    let l = cast(&l, &DataType::List(item(l.data_type()).expect("a list")))?;
+                    let l = l.as_list::<i32>();
+                    Arc::new((0..l.len()).map(|i| l.is_valid(i).then(|| l.value_length(i) as i64)).collect::<Int64Array>())
+                }
+                Kind::Joined if self.ours(&types) => joined(&args.args, args.number_rows)?,
+                Kind::Series if self.ours(&types) => numbers(&self.name, &args.args, args.number_rows)?,
+                Kind::Sized | Kind::Repeated | Kind::Series => {
+                    fits(&self.name, &args.args, args.number_rows)?;
+                    let n = args.number_rows;
+                    self.inner.invoke_with_args(padded(&self.name, args))?.into_array(n)?
+                }
+                kind => {
+                    let args = match kind { Kind::Has => alike(args, false)?, Kind::Element | Kind::Slice => near(args), _ => args };
+                    let n = args.number_rows;
+                    self.inner.invoke_with_args(args)?.into_array(n)?
+                }
+            };
+            Ok(out)
         })
     }
+}
+
+/// `lpad`'s and `rpad`'s arguments, a length below 0 as 0: both give the empty text (Postgres's). DataFusion's adds up a column's
+/// lengths as they are to make room for its answer, and one below 0 made it ask for more than there is: a panic.
+fn padded(name: &str, mut args: ScalarFunctionArgs) -> ScalarFunctionArgs {
+    if !matches!(name, "lpad" | "rpad" | "spark_lpad" | "spark_rpad") {
+        return args;
+    }
+    match args.args.get_mut(1) {
+        Some(ColumnarValue::Scalar(ScalarValue::Int64(Some(n)))) => *n = (*n).max(0),
+        Some(ColumnarValue::Array(a)) => {
+            if let Some(n) = a.as_primitive_opt::<Int64Type>().filter(|n| n.iter().flatten().any(|n| n < 0)) {
+                *a = Arc::new(n.unary::<_, Int64Type>(|n| n.max(0)));
+            }
+        }
+        _ => {}
+    }
+    args
+}
+
+/// The arguments as a search compares them (`pg_arrays::normal`: -0.0 is 0, and 24 hours are a day). Where the answer shows
+/// their items (`shown`), items the comparison would give another type, intervals, stay as they are.
+fn alike(mut args: ScalarFunctionArgs, shown: bool) -> Result<ScalarFunctionArgs> {
+    for (arg, field) in args.args.iter_mut().zip(args.arg_fields.iter_mut()) {
+        let made = match &*arg {
+            ColumnarValue::Array(a) => ColumnarValue::Array(normal(a)),
+            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(ScalarValue::try_from_array(&normal(&s.to_array()?), 0)?),
+        };
+        if made.data_type() != arg.data_type() {
+            if shown {
+                continue;
+            }
+            *field = Arc::new(field.as_ref().clone().with_data_type(made.data_type()));
+        }
+        *arg = made;
+    }
+    Ok(args)
+}
+
+/// A place in a list (or a slice's two bounds) cut to what 4 bytes hold, which is past every list's end: DataFusion refuses one
+/// past it, where DuckDB answers as for any other place outside the list.
+fn near(mut args: ScalarFunctionArgs) -> ScalarFunctionArgs {
+    let cut = |k: i64| k.clamp(-i64::from(i32::MAX), i64::from(i32::MAX));
+    for arg in args.args.iter_mut().skip(1).take(2) {
+        match arg {
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(k))) => *k = cut(*k),
+            ColumnarValue::Array(a) if a.data_type() == &DataType::Int64 => *a = Arc::new(a.as_primitive::<Int64Type>().unary::<_, Int64Type>(cut)),
+            _ => {}
+        }
+    }
+    args
 }
 
 /// Postgres's concat over a row's arguments, as text and joined in order, a NULL one left out. A list is its array text
@@ -698,21 +853,22 @@ fn joined(args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
     Ok(Arc::new(StringArray::from(rows)))
 }
 
-/// A list array without its NULL items (a NULL list stays NULL).
-fn without_nulls(a: &ArrayRef) -> Result<ArrayRef> {
-    let l = cast(a, &DataType::List(item(a.data_type()).ok_or_else(|| DataFusionError::Execution(format!("list_distinct answered {}", a.data_type())))?))?;
+/// A list array without its NULL items (a NULL list stays NULL), its items' field `field`, or a nullable `item`. The rows of
+/// a sliced array hold a part of its values: only that part is read.
+fn without_nulls(a: &ArrayRef, field: Option<FieldRef>) -> Result<ArrayRef> {
+    let l = cast(a, &DataType::List(item(a.data_type()).ok_or_else(|| DataFusionError::Execution(format!("a list, not {}", a.data_type())))?))?;
     let l = l.as_list::<i32>();
-    let keep = is_not_null(l.values())?;
-    let mut offsets = vec![0i32];
-    for i in 0..l.len() {
-        let (s, e) = (l.value_offsets()[i] as usize, l.value_offsets()[i + 1] as usize);
-        offsets.push(offsets[i] + keep.slice(s, e - s).true_count() as i32);
-    }
-    let values = filter(l.values(), &keep)?;
-    Ok(Arc::new(ListArray::try_new(item(l.data_type()).expect("a list"), OffsetBuffer::new(offsets.into()), values, l.nulls().cloned())?))
+    let first = l.value_offsets()[0];
+    let held = l.values().slice(first as usize, (l.value_offsets()[l.len()] - first) as usize);
+    let keep = is_not_null(&held)?;
+    let kept = l.offsets().lengths().scan(0, |at, n| {
+        *at += n;
+        Some(keep.slice(*at - n, n).true_count())
+    });
+    let offsets = OffsetBuffer::from_lengths(kept);
+    let field = field.unwrap_or_else(|| item(l.data_type()).expect("a list"));
+    Ok(Arc::new(ListArray::try_new(field, offsets, filter(&held, &keep)?, l.nulls().cloned())?))
 }
-
-fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
 
 // ---- Arrays out: a list row's items, which `casts::array_out` writes as Postgres's array_out does (`concat`; `duck_json`'s `json_object` reads lists so too) ----
 
@@ -728,7 +884,7 @@ pub(crate) fn items_of(list: &ArrayRef, row: usize) -> ArrayRef {
 #[cfg(test)]
 mod tests {
     use crate::casts::array_out;
-    use datafusion::arrow::array::{ArrayRef, BooleanArray, Float64Array, Int32Array, ListArray, StringArray};
+    use datafusion::arrow::array::{ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, ListArray, StringArray};
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::{Field, Int32Type};
 
@@ -789,6 +945,23 @@ mod tests {
         // (psql: {1,2}{3}, '' for two NULL lists, {1}{2.5}, {1}a, a{1,2}3, t{1} for a boolean, ab1 for text only)
         let sql = "SELECT concat(make_array(1, 2), NULL, make_array(3)), concat(CAST(NULL AS INT[]), CAST(NULL AS INT[])), concat(make_array(1), make_array(2.5)), concat(make_array(1), 'a'), concat('a', make_array(1, 2), 3), concat(true, make_array(1)), concat('a', NULL, 'b', 1)";
         assert_eq!(row(sql).await.unwrap(), ok(&["{1,2}{3}", "", "{1}{2.5}", "{1}a", "a{1,2}3", "t{1}", "ab1"]));
+    }
+
+    /// A sliced array's rows hold a part of its values, from the middle of them: each list keeps its own items.
+    #[test]
+    fn a_sliced_list_loses_its_own_nulls_only() {
+        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1), None]), Some(vec![None, Some(2), Some(3)]), None, Some(vec![Some(4)]), Some(vec![Some(5), None, Some(6)]),
+        ]);
+        let of = |a: ListArray| -> Vec<Option<Vec<Option<i32>>>> {
+            let out = super::without_nulls(&(Arc::new(a) as ArrayRef), None).unwrap();
+            out.as_list::<i32>().iter().map(|l| l.map(|l| l.as_primitive::<Int32Type>().iter().collect())).collect()
+        };
+        let whole = vec![Some(vec![Some(1)]), Some(vec![Some(2), Some(3)]), None, Some(vec![Some(4)]), Some(vec![Some(5), Some(6)])];
+        assert_eq!(of(lists.clone()), whole);
+        for (from, n) in [(1, 4), (1, 2), (3, 2), (4, 1), (2, 0)] {
+            assert_eq!(of(lists.slice(from, n)), whole[from..from + n], "{n} rows from {from}");
+        }
     }
 
     #[tokio::test]

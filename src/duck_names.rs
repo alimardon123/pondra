@@ -6,9 +6,10 @@ use crate::codes::{coded, for_datafusion};
 use chrono::format::{parse, Parsed, StrftimeItems};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListArray, StringArray, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType};
-use datafusion::common::{plan_err, DataFusionError, Result, ScalarValue};
+use datafusion::common::{plan_err, DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
+use pondra_base::columnar;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -31,14 +32,6 @@ fn columns(args: &ScalarFunctionArgs, to: &DataType) -> Result<Vec<ArrayRef>> {
     args.args.iter().map(|a| a.cast_to(to, None)?.into_array(args.number_rows)).collect()
 }
 
-/// `out` as the answer: a scalar when every argument is one, as the arguments were.
-fn answer(out: ArrayRef, args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    match args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
-        true => Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)),
-        false => Ok(ColumnarValue::Array(out)),
-    }
-}
-
 /// `binom(n, k)`: n choose k, a BIGINT (DuckDB's is a HUGEINT: an answer past a BIGINT is refused, 22003, as is a negative
 /// n or k).
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -49,13 +42,15 @@ impl ScalarUDFImpl for Binom {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Int64) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let cols = columns(&args, &DataType::Int64)?;
-        let (n, k) = (cols[0].as_primitive::<Int64Type>(), cols[1].as_primitive::<Int64Type>());
-        let rows = n.iter().zip(k.iter()).map(|(n, k)| match (n, k) {
-            (Some(n), Some(k)) => choose(n, k).map(Some),
-            _ => Ok(None),
-        }).collect::<Result<Vec<Option<i64>>>>()?;
-        answer(Arc::new(Int64Array::from(rows)), &args.args)
+        columnar::answered(args, |args| {
+            let cols = columns(&args, &DataType::Int64)?;
+            let (n, k) = (cols[0].as_primitive::<Int64Type>(), cols[1].as_primitive::<Int64Type>());
+            let rows = n.iter().zip(k.iter()).map(|(n, k)| match (n, k) {
+                (Some(n), Some(k)) => choose(n, k).map(Some),
+                _ => Ok(None),
+            }).collect::<Result<Vec<Option<i64>>>>()?;
+            Ok(Arc::new(Int64Array::from(rows)))
+        })
     }
 }
 
@@ -119,36 +114,39 @@ impl ScalarUDFImpl for Bins {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         if let DataType::List(item) = args.return_field.data_type() {
             if moment(item.data_type()) {
-                return moment_bins(&args, item.data_type() == &DataType::Date32);
+                let dates = item.data_type() == &DataType::Date32;
+                return columnar::answered(args, |args| moment_bins(&args, dates));
             }
         }
-        let cols = columns(&args, &DataType::Float64)?;
-        let (lo, hi, n, nice) = (cols[0].as_primitive::<Float64Type>(), cols[1].as_primitive::<Float64Type>(), cols[2].as_primitive::<Float64Type>(), cols[3].as_primitive::<Float64Type>());
-        let rows = lo.iter().zip(hi.iter()).zip(n.iter()).zip(nice.iter()).map(|(((lo, hi), n), nice)| match (lo, hi, n, nice) {
-            (Some(lo), Some(hi), Some(n), Some(nice)) => bins(lo, hi, n as i64, nice != 0.0).map(Some),
-            _ => Ok(None),
-        }).collect::<Result<Vec<Option<Vec<f64>>>>>()?;
-        let out: ArrayRef = match args.return_field.data_type() {
-            DataType::List(f) if f.data_type().is_integer() => {
-                let lists = rows.into_iter().map(|r| r.map(|v| {
-                    let mut whole: Vec<i64> = v.into_iter().map(|x| x as i64).collect();
-                    whole.dedup();
-                    whole.into_iter().map(Some).collect::<Vec<_>>()
-                }));
-                let wide: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(lists));
-                datafusion::arrow::compute::cast(&wide, args.return_field.data_type())?
-            }
-            _ => {
-                let lists = rows.into_iter().map(|r| r.map(|v| v.into_iter().map(Some).collect::<Vec<_>>()));
-                Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(lists))
-            }
-        };
-        answer(out, &args.args)
+        columnar::answered(args, |args| {
+            let cols = columns(&args, &DataType::Float64)?;
+            let (lo, hi, n, nice) = (cols[0].as_primitive::<Float64Type>(), cols[1].as_primitive::<Float64Type>(), cols[2].as_primitive::<Float64Type>(), cols[3].as_primitive::<Float64Type>());
+            let rows = lo.iter().zip(hi.iter()).zip(n.iter()).zip(nice.iter()).map(|(((lo, hi), n), nice)| match (lo, hi, n, nice) {
+                (Some(lo), Some(hi), Some(n), Some(nice)) => bins(lo, hi, n as i64, nice != 0.0).map(Some),
+                _ => Ok(None),
+            }).collect::<Result<Vec<Option<Vec<f64>>>>>()?;
+            let out: ArrayRef = match args.return_field.data_type() {
+                DataType::List(f) if f.data_type().is_integer() => {
+                    let lists = rows.into_iter().map(|r| r.map(|v| {
+                        let mut whole: Vec<i64> = v.into_iter().map(|x| x as i64).collect();
+                        whole.dedup();
+                        whole.into_iter().map(Some).collect::<Vec<_>>()
+                    }));
+                    let wide: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(lists));
+                    datafusion::arrow::compute::cast(&wide, args.return_field.data_type())?
+                }
+                _ => {
+                    let lists = rows.into_iter().map(|r| r.map(|v| v.into_iter().map(Some).collect::<Vec<_>>()));
+                    Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(lists))
+                }
+            };
+            Ok(out)
+        })
     }
 }
 
 /// `equi_width_bins` over DATEs (`dates`, each bound cut to its day) or TIMESTAMPs (see `bins_micros`), a list of them.
-fn moment_bins(args: &ScalarFunctionArgs, dates: bool) -> Result<ColumnarValue> {
+fn moment_bins(args: &ScalarFunctionArgs, dates: bool) -> Result<ArrayRef> {
     let n = args.number_rows;
     let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
     let lo = args.args[0].cast_to(&micros, None)?.into_array(n)?;
@@ -174,7 +172,7 @@ fn moment_bins(args: &ScalarFunctionArgs, dates: bool) -> Result<ColumnarValue> 
             Arc::new(ListArray::from_iter_primitive::<TimestampMicrosecondType, _, _>(lists))
         }
     };
-    answer(out, &args.args)
+    Ok(out)
 }
 
 /// The upper bounds of `n` bins from `lo` to `hi`, in microseconds: the k-th is `lo + (hi - lo) * k / n` in whole
@@ -255,21 +253,23 @@ impl ScalarUDFImpl for Strptime {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Timestamp(TimeUnit::Microsecond, None)) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let cols = columns(&args, &DataType::Utf8)?;
-        let (text, format) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
-        let rows = (0..text.len())
-            .map(|i| {
-                if text.is_null(i) || format.is_null(i) {
-                    return Ok(None);
-                }
-                match (parse_micros(text.value(i), format.value(i)), self.lenient) {
-                    (Some(us), _) => Ok(Some(us)),
-                    (None, true) => Ok(None),
-                    (None, false) => Err(refused("22007", format!("Could not parse \"{}\" according to format \"{}\"", text.value(i), format.value(i)))),
-                }
-            })
-            .collect::<Result<Vec<Option<i64>>>>()?;
-        answer(Arc::new(TimestampMicrosecondArray::from(rows)), &args.args)
+        columnar::answered(args, |args| {
+            let cols = columns(&args, &DataType::Utf8)?;
+            let (text, format) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
+            let rows = (0..text.len())
+                .map(|i| {
+                    if text.is_null(i) || format.is_null(i) {
+                        return Ok(None);
+                    }
+                    match (parse_micros(text.value(i), format.value(i)), self.lenient) {
+                        (Some(us), _) => Ok(Some(us)),
+                        (None, true) => Ok(None),
+                        (None, false) => Err(refused("22007", format!("Could not parse \"{}\" according to format \"{}\"", text.value(i), format.value(i)))),
+                    }
+                })
+                .collect::<Result<Vec<Option<i64>>>>()?;
+            Ok(Arc::new(TimestampMicrosecondArray::from(rows)))
+        })
     }
 }
 
@@ -327,22 +327,24 @@ impl ScalarUDFImpl for Grapheme {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let n = args.number_rows;
-        let text = args.args[0].cast_to(&DataType::Utf8, None)?.into_array(n)?;
-        let text = text.as_string::<i32>();
-        let nums = args.args[1..].iter().map(|a| a.cast_to(&DataType::Int64, None)?.into_array(n)).collect::<Result<Vec<ArrayRef>>>()?;
-        let nums: Vec<&Int64Array> = nums.iter().map(|a| a.as_primitive::<Int64Type>()).collect();
-        let out: ArrayRef = match self.name {
-            "length_grapheme" => Arc::new(Int64Array::from_iter((0..n).map(|i| (!text.is_null(i)).then(|| text.value(i).graphemes(true).count() as i64)))),
-            _ => Arc::new(StringArray::from_iter((0..n).map(|i| {
-                if text.is_null(i) || nums.iter().any(|a| a.is_null(i)) {
-                    return None;
-                }
-                let v: Vec<i64> = nums.iter().map(|a| a.value(i)).collect();
-                Some(part(self.name, text.value(i), &v))
-            }))),
-        };
-        answer(out, &args.args)
+        columnar::answered(args, |args| {
+            let n = args.number_rows;
+            let text = args.args[0].cast_to(&DataType::Utf8, None)?.into_array(n)?;
+            let text = text.as_string::<i32>();
+            let nums = args.args[1..].iter().map(|a| a.cast_to(&DataType::Int64, None)?.into_array(n)).collect::<Result<Vec<ArrayRef>>>()?;
+            let nums: Vec<&Int64Array> = nums.iter().map(|a| a.as_primitive::<Int64Type>()).collect();
+            let out: ArrayRef = match self.name {
+                "length_grapheme" => Arc::new(Int64Array::from_iter((0..n).map(|i| (!text.is_null(i)).then(|| text.value(i).graphemes(true).count() as i64)))),
+                _ => Arc::new(StringArray::from_iter((0..n).map(|i| {
+                    if text.is_null(i) || nums.iter().any(|a| a.is_null(i)) {
+                        return None;
+                    }
+                    let v: Vec<i64> = nums.iter().map(|a| a.value(i)).collect();
+                    Some(part(self.name, text.value(i), &v))
+                }))),
+            };
+            Ok(out)
+        })
     }
 }
 
