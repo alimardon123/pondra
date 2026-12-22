@@ -189,8 +189,8 @@ in_task engine
 in_turn engine
 array_query engine
 asks engine
-columnar engine
-interval_math engine
+columnar base
+interval_math base
 join_using engine
 meant engine
 named_windows engine
