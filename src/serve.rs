@@ -603,7 +603,7 @@ pub fn key_where(meta: &TableMeta, cond: &str) -> Option<Vec<String>> {
         return None;
     }
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(cond).ok()?;
-    let filter = p.parse_expr().ok()?;
+    let filter = crate::parsed::next_expression(&mut p).ok()?;
     if p.peek_token().token != Token::EOF {
         return None;
     }
