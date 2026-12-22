@@ -285,6 +285,12 @@ pub(crate) fn records_changed(lake: &crate::store::Lake, prefix: &str) {
     }
 }
 
+/// Whether `kind` was asked for since this was last called.
+#[cfg(test)]
+pub(crate) fn asked_for(lake: &crate::store::Lake, kind: &str) -> bool {
+    lake.state::<Runner>().is_ok_and(|r| r.turns.with(kind, |t| std::mem::take(&mut t.own.dirty)).unwrap_or(false))
+}
+
 impl Runner {
     /// `ask`, for one that keeps the runner (a turn that asks as it ends).
     pub(crate) fn ask(&self, kind: &str) {
