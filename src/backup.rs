@@ -290,6 +290,9 @@ async fn take_led(lake: &Lake, t: Take, term: u64) -> Result<Value> {
     take(lake, t).await
 }
 
+/// What a restore into a place with a lake is refused with (Postgres's duplicate_database).
+const TAKEN: &str = "42P04";
+
 /// `RESTORE DATABASE name FROM 'url' [AT (TIMESTAMP => …)]` and `pondra restore`: a new lake at
 /// `to`, made by its own leader from the backup's run. Only read from the backup: a backup on
 /// storage that this machine may only read can be restored.
@@ -301,8 +304,9 @@ pub async fn restore(from: &str, to: &str, at: Option<u64>, node: &std::sync::Ar
     ensure!(empty(&to, reaches).await?, "{to} holds other things: restore into a new place (or an empty folder)");
     let take = Take { source: from, pin: String::new(), retention_days: None, restore: true, at, fresh: true }; // (checked empty above)
     let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None), node)).await;
-    if out.is_err() {
-        let _ = crate::ddl::delete_lake(&to, reaches).await; // (nothing half made stays)
+    // (nothing half made stays, but for what another restore into this place made first: 12-22 hunt G5)
+    if out.as_ref().is_err_and(|e| crate::codes::of(e) != TAKEN) {
+        let _ = crate::ddl::delete_lake(&to, reaches).await;
     }
     out
 }
@@ -365,7 +369,9 @@ pub async fn take(lake: &Lake, t: Take) -> Result<Value> {
     let tables = mine.keys().any(|k| k.starts_with("t/"));
     let kept: Option<Backup> = mine.get(KEY).map(|v| serde_json::from_slice(v)).transpose()?;
     if t.restore {
-        ensure!(!tables && kept.is_none(), "a lake is at {} already: restore into a new place", lake.url);
+        if tables || kept.is_some() {
+            return Err(crate::codes::coded(TAKEN, format!("a lake is at {} already: restore into a new place", lake.url)));
+        }
         return restore_into(lake, &t).await;
     }
     let target = lake.store.clone();

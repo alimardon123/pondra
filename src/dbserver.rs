@@ -253,6 +253,9 @@ impl Server {
             anyhow::ensure!(if_exists, "database \"{name}\" does not exist");
             return Ok(j!({"database": name, "dropped": false}));
         }
+        // (no node of it starts until it is gone or marked so: a client that kept asking had it led again as its node ended,
+        // and the drop was refused, however often it was asked: 12-22 hunt G3)
+        let _none_starts = self.starting.lock().await;
         let running = self.nodes.lock().await.remove(name);
         if let Some(n) = running {
             n.close().await;
