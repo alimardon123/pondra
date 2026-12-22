@@ -2056,7 +2056,7 @@ fn through_log(meta: &TableMeta, stmt: &Stmt) -> bool { !meta.key.is_empty() || 
 /// Is an INSERT's query `VALUES …`?
 fn values(query: &str) -> bool { first_word(query).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("values")) }
 
-/// A write sent to the Postgres door with others and no BEGIN (`txn::sent_together`, ADR-085): in the transaction of theirs
+/// A write sent to the Postgres door with others and no BEGIN (`txn::sent_together`, ADR-087): in the transaction of theirs
 /// (`txn::together`) if that can hold it, else by itself, once what they wrote so far has landed (`txn::apart`). One that is
 /// refused whatever it is sent with does neither, so its error undoes what came before it.
 /// (Boxed where it is made: a write sent alone, or in a transaction, holds none of it.)

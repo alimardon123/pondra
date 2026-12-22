@@ -1,4 +1,4 @@
-# ADR-084: A TIMESTAMPTZ is read and written in its session's zone
+# ADR-086: A TIMESTAMPTZ is read and written in its session's zone
 
 **Date:** 2026-12-22 · **Status:** accepted, built · **Builds on:** ADR-080 (a slice and a change carry the session's zone).
 **Replaces:** ADR-032 §2 for a session whose time zone isn't UTC.

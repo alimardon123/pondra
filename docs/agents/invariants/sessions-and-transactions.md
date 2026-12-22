@@ -59,7 +59,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `idle_in_transaction_session_timeout`, by SET or startup option) the kept writes and the locks go, and every statement but BEGIN, COMMIT and ROLLBACK is refused 25P03 (a COMMIT too,
    saying nothing was committed). `harness.py begin`, `waits`.
 504. **Statements sent as one to the Postgres door are written together or not at all, and one sent alone opens no
-   transaction** (`txn::together`, `land`, `apart`; `pg/messages.rs`; ADR-085). The transaction their first write begins is
+   transaction** (`txn::together`, `land`, `apart`; `pg/messages.rs`; ADR-087). The transaction their first write begins is
    its implicit block's (`Implicit`): none to its client (`at_begun`), and gone with the block's end, whatever ended it. A
    statement that can't be held in it (`write::held_together`) goes through `apart` before it writes, never refused for what
    it was sent with; so a new kind of write is held, or asks `apart`. `cargo test --lib node::run::tests::a_querys_statements`,

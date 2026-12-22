@@ -5,7 +5,7 @@
 //! (`Backend::ready`: a ReadyForQuery's status is the session's own transaction's, `txn::failing`), after an error
 //! (`Pg::refused`: it fails that transaction, whatever message it answers), or in a COPY … FROM STDIN, which its client's rows,
 //! its timeout or a cancel request ends (`Pg::quiet`). A Query's statements, and a pipeline's to its Sync, are one transaction,
-//! which their first write begins and their end lands (`Backend::landed`, `txn::together`: ADR-085). What a cancel request
+//! which their first write begins and their end lands (`Backend::landed`, `txn::together`: ADR-087). What a cancel request
 //! says is heard in one place too, across the messages a COPY takes (`cancel`, in `Pg::messages`).
 use super::*;
 use crate::landing::Landing;

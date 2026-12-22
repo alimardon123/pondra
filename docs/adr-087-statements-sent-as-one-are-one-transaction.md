@@ -1,4 +1,4 @@
-# ADR-085: Statements sent as one are one transaction at the Postgres door
+# ADR-087: Statements sent as one are one transaction at the Postgres door
 
 **Date:** 2026-12-22 · **Status:** accepted, built · **Builds on:** ADR-036 §5 (a transaction is a session's and one
 commit), ADR-067 (READ COMMITTED with row locks). **Replaces:** for the Postgres door, ADR-023 §6's scripts, whose
