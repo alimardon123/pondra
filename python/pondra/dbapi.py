@@ -201,11 +201,35 @@ def _code_of(name):
     return next((code for code, starts in _KINDS if name.startswith(starts)), name)
 
 
+_LIST = re.compile(r"List\((?:non-null )?(.*?)(?:, field: '[^']*')?\)")
+_NAMED = re.compile(r'("(?:[^"\\]|\\.)*")(: (?:non-null )?)?')
+
+
+def _fields(name):
+    """A struct's fields and their types, from Arrow's name of it: `Struct("a": Int64, "b": List(Utf8))`."""
+    fields, at = {}, name.index("(") + 1
+    while field := _NAMED.match(name, at):
+        at = end = field.end()
+        inside = 0
+        while inside or name[end] not in ",)":
+            inside += {"(": 1, ")": -1}.get(name[end], 0)
+            end = _NAMED.match(name, end).end() if name[end] == '"' else end + 1
+        fields[json.loads(field[1])] = name[at:end]
+        at = end + 2
+    return fields
+
+
 def _from_text(name):
     """How a typed JSON value of an Arrow type becomes Python's, or None to keep it as it came."""
-    if name.endswith("[]"):
-        item = _from_text(name[:-2])
+    if name.endswith("[]") or (inner := _LIST.fullmatch(name)):  # (`Int64[]`, and inside a struct `List(Int64)`)
+        item = _from_text(name[:-2] if name.endswith("[]") else inner[1])
         return item and (lambda v: [None if x is None else item(x) for x in v])
+    if name.startswith("Struct("):
+        of = {k: made for k, t in _fields(name).items() if (made := _from_text(t))}
+        return (lambda v: {k: of[k](x) if k in of and x is not None else x for k, x in v.items()}) if of else None
+    if name.startswith("Map("):  # (its entries: a struct of a key, which JSON has as text, and a value)
+        value = _from_text(list(_fields(_fields(name)["entries"]).values())[1])
+        return value and (lambda v: {k: None if x is None else value(x) for k, x in v.items()})
     iso = lambda v: _FRACTION.sub(r"\1", v[:-1] + "+00:00" if v.endswith("Z") else v)
     if name.startswith("Decimal"):
         return decimal.Decimal

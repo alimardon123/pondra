@@ -736,14 +736,16 @@ def rows_without_pyarrow(url):
 
 
 def lists_without_pyarrow(url):
-    """Without pyarrow a list's items read as their typed JSON says: an integer past 2^53 as an int, a decimal as a Decimal."""
-    query = "SELECT [9007199254740993, 1] AS i, [CAST('1.10' AS DECIMAL(9, 2)), NULL] AS d"
+    """Without pyarrow the values inside a list, a struct and a map read as their typed JSON says: an integer past 2^53 as an int, a decimal as a Decimal."""
+    query = ("SELECT [9007199254740993, 1] AS i, [CAST('1.10' AS DECIMAL(9, 2)), NULL] AS d, "
+             "named_struct('a b', [9007199254740993], 's', named_struct('t', 'x', 'd', DATE '2024-01-01')) AS s, MAP {'k': 9007199254740993} AS m")
     env = {**os.environ, "PYTHONPATH": os.path.join(os.path.dirname(HERE), "python")}
     said = subprocess.run([sys.executable, "-c", ROWS_PROBE, url, "without", query], capture_output=True, text=True, env=env, timeout=120)
     if said.returncode:
         return False, first_line(said.stderr.strip().splitlines()[-1] if said.stderr.strip() else said.returncode)
     got = json.loads(said.stdout)[0][2]
-    return got == "[([9007199254740993, 1], [Decimal('1.10'), None])]", f"lists without pyarrow: {got}"
+    want = "[([9007199254740993, 1], [Decimal('1.10'), None], {'a b': [9007199254740993], 's': {'t': 'x', 'd': datetime.date(2024, 1, 1)}}, {'k': 9007199254740993})]"
+    return got == want, f"lists without pyarrow: {got}"
 
 
 def echo_off(url):
