@@ -135,10 +135,11 @@ pub const NAMES: &[&str] = &[
     "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "age",
     "date", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date",
     "format_timestamp", "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "grouping_id",
-    "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
+    "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek",
     "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds",
     "to_microseconds", "to_decades", "to_centuries", "to_millennia", "geomean", "geometric_mean", "list_sort",
-    "array_sort", "to_base64", "base64", "from_base64", "monthname", "timezone",
+    "array_sort", "to_base64", "base64", "from_base64", "monthname", "timezone", "num_nulls",
+    "num_nonnulls",
 ];
 
 /// The text `name(args)` is, or None: not one of these, or not with these arguments.
@@ -268,6 +269,19 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("try_convert", 2) => format!("TRY_CAST({} AS {})", t[1], t[0]), // (a literal's: `TRY_CONVERT(INT, x)` is `friendly`'s refusal)
         ("getdate" | "sysdatetime", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
         ("eomonth", 1) => format!("CAST(date_trunc('month', {}) + INTERVAL '1 month' - INTERVAL '1 day' AS DATE)", t[0]),
+        // (Postgres's: how many of the values are NULL, or aren't)
+        ("num_nulls" | "num_nonnulls", 1..) => {
+            let is = if name == "num_nulls" { "IS NULL" } else { "IS NOT NULL" };
+            format!("({})", t.iter().map(|x| format!("CAST(({x}) {is} AS INT)")).collect::<Vec<_>>().join(" + "))
+        }
+        // (a decade, a century or a millennium of a moment, which DataFusion hasn't: its year less the years since that began. A
+        // century and a millennium begin at a year 1, as Postgres has them; DuckDB's begin a year earlier)
+        ("date_trunc" | "datetrunc", 2) if string(a[0]).is_some_and(|p| years_in(p).is_some()) => {
+            let (n, from) = string(a[0]).and_then(years_in).unwrap_or((1, 0));
+            format!("(date_trunc('year', {0}) - ((CAST(date_part('year', {0}) AS BIGINT) - {from}) % {n} + {n}) % {n} * INTERVAL '1 year')", t[1])
+        }
+        // (a unit in the plural, as Postgres and DuckDB read it)
+        ("date_trunc" | "datetrunc", 2) if string(a[0]).is_some_and(|p| plural(p).is_some()) => format!("date_trunc({}, {})", quote(string(a[0]).and_then(plural).unwrap_or_default()), t[1]),
         // (a literal NULL part is a NULL answer, typed as DuckDB types it: date_part's a DOUBLE, date_trunc's a TIMESTAMP, the
         // differences' a BIGINT; a NULL part that is a column is DuckDB's, not taken here)
         ("date_part" | "datepart", 2) if is_null(a[0]) => "CAST(NULL AS DOUBLE)".into(),
@@ -519,8 +533,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("weekofyear", 1) => format!("CAST(date_part('week', {}) AS BIGINT)", t[0]),
         // (the ISO year and week as one number: 2027-01-01 is week 53 of 2026, 202653)
         ("yearweek", 1) => format!("CAST(date_part('isoyear', {0}) * 100 + date_part('week', {0}) AS BIGINT)", t[0]),
-        // (the Julian day with the day's fraction, as DuckDB keeps it for a moment with a time: 2440588.25 at 06:00 on 1970-01-01)
-        ("julian", 1) => format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", micros(&format!("CAST({} AS TIMESTAMP(6))", t[0]))),
         // (a number of units as an interval; a fraction is taken where Pondra's intervals take one, which DuckDB's years, months, weeks and days refuse;
         // the number read as a DOUBLE, as interval_mul reads it, so a NULL is a NULL interval; past what an interval holds is refused, 22008)
         ("to_years" | "to_months" | "to_weeks" | "to_days" | "to_hours" | "to_minutes" | "to_seconds" | "to_milliseconds" | "to_microseconds" | "to_decades" | "to_centuries" | "to_millennia", 1) => {
@@ -611,6 +623,22 @@ fn dated(e: &Expr) -> bool {
     }
 }
 
+
+/// The years in a part longer than one, and the year the first of it began: a decade from year 0, a century and a millennium
+/// from year 1.
+fn years_in(part: &str) -> Option<(i64, i64)> {
+    match part.trim().to_lowercase().as_str() {
+        "decade" | "decades" => Some((10, 0)),
+        "century" | "centuries" => Some((100, 1)),
+        "millennium" | "millennia" => Some((1000, 1)),
+        _ => None,
+    }
+}
+
+/// A part `date_trunc` takes, of its name in the plural.
+fn plural(part: &str) -> Option<&'static str> {
+    ["year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"].into_iter().find(|one| part.trim().to_lowercase().strip_suffix('s') == Some(one))
+}
 
 /// A bare word's text, in lower case (`weekday`, `MONTH`).
 fn word(e: &Expr) -> Option<String> {
@@ -1959,7 +1987,7 @@ mod tests {
         assert_eq!(said("dayofmonth(d)").unwrap(), "CAST(date_part('day', d) AS BIGINT)");
         assert_eq!(said("weekofyear(d)").unwrap(), "CAST(date_part('week', d) AS BIGINT)");
         assert_eq!(said("yearweek(d)").unwrap(), "CAST(date_part('isoyear', d) * 100 + date_part('week', d) AS BIGINT)");
-        assert_eq!(said("julian(d)").unwrap(), format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", us("CAST(d AS TIMESTAMP(6))")));
+        assert_eq!(said("num_nulls(a, 1)").unwrap(), "(CAST((a) IS NULL AS INT) + CAST((1) IS NULL AS INT))");
         // (the moments are microseconds, TIMESTAMP(6), as DuckDB's; a literal NULL part is a NULL of the type DuckDB gives it)
         assert_eq!(said("current_localtimestamp()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
         assert_eq!(said("getdate()").unwrap(), "CAST(now() AS TIMESTAMP(6))");

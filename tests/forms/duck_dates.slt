@@ -206,3 +206,64 @@ query TTB
 SELECT make_date({'year': 2024, 'month': 11, 'day': 14}), make_date({'month': 2, 'day': 29, 'year': 2024}), make_date({'year': NULL, 'month': 11, 'day': 14}) IS NULL
 ----
 2024-11-14 2024-02-29 true
+
+# The parts of a moment DataFusion's date_part hasn't, and the units its date_trunc hasn't
+query RRRRR
+SELECT extract(century FROM d) AS c, extract(decade FROM d) AS e, extract(millennium FROM d) AS m, date_part('century', d) AS p, extract(julian FROM d) AS j FROM (VALUES (DATE '2024-02-29'), (DATE '2000-12-31'), (DATE '2001-01-01'), (DATE '0001-01-01'), (DATE '1900-06-01'), (NULL)) v(d) ORDER BY d
+----
+1 0 1 1 1721426
+19 190 2 19 2415172
+20 200 2 20 2451910
+21 200 3 21 2451911
+21 202 3 21 2460370
+NULL NULL NULL NULL NULL
+
+query RRR
+SELECT extract(julian FROM TIMESTAMP '2024-12-30 12:00'), date_part('timezone', TIMESTAMPTZ '2024-01-01 00:00+00'), extract(timezone_hour FROM TIMESTAMPTZ '2024-01-01 00:00+00')
+----
+2460675.5 0 0
+
+# (a century and a millennium begin in their year 1, as in Postgres; DuckDB's a year earlier)
+query TTT
+SELECT date_trunc('decade', t) AS d, date_trunc('century', t) AS c, date_trunc('millennium', t) AS m FROM (VALUES (TIMESTAMP '2024-12-30 10:11:12.345678'), (TIMESTAMP '2000-01-01'), (TIMESTAMP '2001-01-01'), (TIMESTAMP '1999-12-31 23:59:59')) v(t) ORDER BY t
+----
+1990-01-01 00:00:00 1901-01-01 00:00:00 1001-01-01 00:00:00
+2000-01-01 00:00:00 1901-01-01 00:00:00 1001-01-01 00:00:00
+2000-01-01 00:00:00 2001-01-01 00:00:00 2001-01-01 00:00:00
+2020-01-01 00:00:00 2001-01-01 00:00:00 2001-01-01 00:00:00
+
+query TTTT
+SELECT date_trunc('milliseconds', t) AS a, date_trunc('microseconds', t) AS b, date_trunc('hours', t) AS c, date_trunc('Days', t) AS d FROM (VALUES (TIMESTAMP '2024-12-30 10:11:12.345678')) v(t)
+----
+2024-12-30 10:11:12.345000 2024-12-30 10:11:12.345678 2024-12-30 10:00:00 2024-12-30 00:00:00
+
+# Postgres's OVERLAPS: two spans that only touch don't, two that start together do, a NULL end is unknown
+query BBBB
+SELECT (DATE '2001-02-16', DATE '2001-12-21') OVERLAPS (DATE '2001-10-30', DATE '2002-10-30') AS a, (DATE '2001-02-16', INTERVAL '100 days') OVERLAPS (DATE '2001-10-30', DATE '2002-10-30') AS b, (TIME '10:00', TIME '11:00') OVERLAPS (TIME '11:00', TIME '12:00') AS c, (TIMESTAMP '2024-01-02', TIMESTAMP '2024-01-01') OVERLAPS (TIMESTAMP '2024-01-01 12:00', INTERVAL '1 hour') AS d
+----
+true false false true
+
+query IB
+SELECT n, (a::date, b::date) OVERLAPS (c::date, d::date) AS o FROM (VALUES (1, '2024-01-01', '2024-01-05', '2024-01-05', '2024-01-09'), (2, '2024-01-01', '2024-01-01', '2024-01-01', '2024-01-01'), (3, '2024-01-01', NULL, '2024-01-01', '2024-01-02'), (4, '2024-01-01', NULL, '2024-01-03', '2024-01-04'), (5, '2024-01-01', '2024-01-04', '2024-01-03', NULL), (6, NULL, '2024-01-04', '2024-01-01', '2024-01-05'), (7, NULL, NULL, '2024-01-01', '2024-01-05'), (8, '2024-01-01', '2024-01-02', '2024-01-03', NULL)) v(n, a, b, c, d) ORDER BY n
+----
+1 false
+2 true
+3 NULL
+4 NULL
+5 true
+6 true
+7 NULL
+8 NULL
+
+# How many values are NULL, and the most frequent one in Postgres's words
+query III
+SELECT num_nulls(1, NULL, 'a') AS a, num_nonnulls(1, NULL, 'a') AS b, num_nulls(x) AS c FROM (VALUES (1), (NULL)) v(x) ORDER BY x
+----
+1 2 0
+1 2 1
+
+query ITI
+SELECT mode() WITHIN GROUP (ORDER BY x) AS m, mode() WITHIN GROUP (ORDER BY s) AS t, mode() WITHIN GROUP (ORDER BY x) FILTER (WHERE x > 2) AS f FROM (VALUES (1, 'b'), (2, 'a'), (2, 'b'), (3, 'a'), (NULL, NULL), (NULL, NULL), (NULL, NULL)) v(x, s)
+----
+2 a 3
+

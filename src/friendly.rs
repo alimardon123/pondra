@@ -71,7 +71,7 @@ const CALLS: &[&str] = &[
     "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "mode", "list_min",
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
-    "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow",
+    "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -2844,9 +2844,16 @@ fn args(f: &Function) -> Vec<&Expr> {
 }
 
 /// SQL Server's and Snowflake's `string_agg(x, sep) WITHIN GROUP (ORDER BY y)` (`listagg` too, which is `string_agg` here):
-/// the ORDER BY is the aggregate's own, as `string_agg(x, sep ORDER BY y)` takes it. Other aggregates keep their WITHIN GROUP.
+/// the ORDER BY is the aggregate's own, as `string_agg(x, sep ORDER BY y)` takes it. And Postgres's `mode() WITHIN GROUP
+/// (ORDER BY x)`, DuckDB's `mode(x)`. Other aggregates keep their WITHIN GROUP.
 fn within_group(f: &mut Function) -> Result<()> {
     let n = function_name(f);
+    if n == "mode" && f.within_group.len() == 1 && args(f).is_empty() {
+        let by = f.within_group.remove(0);
+        ensure!(by.options.asc != Some(false), crate::codes::coded("0A000", "mode() WITHIN GROUP (ORDER BY x DESC): the greatest of the values that tie isn't taken yet: ORDER BY x gives the least"));
+        f.args = FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(by.expr))], clauses: vec![] });
+        return Ok(());
+    }
     if f.within_group.is_empty() || !matches!(n.as_str(), "string_agg" | "listagg") {
         return Ok(());
     }
@@ -3138,6 +3145,13 @@ fn expression(e: &mut Expr) -> Result<()> {
             **expr = Expr::Nested(Box::new(interval));
             return Ok(());
         }
+    }
+    // (Postgres's `(start, end) OVERLAPS (start, end)`: a function of the four, `duck_dates::Overlaps`)
+    if let Expr::BinaryOp { left, op: BinaryOperator::Overlaps, right } = e {
+        let [Expr::Tuple(l), Expr::Tuple(r)] = [&**left, &**right] else { return Err(crate::codes::coded("42601", "OVERLAPS compares two pairs: (start, end) OVERLAPS (start, end)")) };
+        let [a, b, c, d]: [Expr; 4] = [&l[..], &r[..]].concat().try_into().map_err(|_| crate::codes::coded("42601", "wrong number of parameters on a side of OVERLAPS: (start, end) OVERLAPS (start, end)"))?;
+        *e = templated("pondra_overlaps($_1, $_2, $_3, $_4)", &[a, b, c, d]);
+        return Ok(());
     }
     // (`x AT TIME ZONE z`, which DataFusion plans as a cast to x's zone and not as Postgres answers: `pondra_at_time_zone(x, z)`)
     if let Expr::AtTimeZone { timestamp, time_zone } = e {
@@ -5608,6 +5622,10 @@ mod tests {
         assert_eq!(call("STRING_AGG(status, ', ') WITHIN GROUP (ORDER BY id)").unwrap(), "string_agg(status, ', ' ORDER BY id)");
         assert_eq!(call("LISTAGG(status, ',') WITHIN GROUP (ORDER BY id DESC)").unwrap(), "string_agg(status, ',' ORDER BY id DESC)");
         assert_eq!(call("percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)").unwrap(), "percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)");
+        assert_eq!(call("mode() WITHIN GROUP (ORDER BY status)").unwrap(), "spark_mode(status)");
+        assert!(call("mode() WITHIN GROUP (ORDER BY status DESC)").is_err());
+        assert_eq!(call("(a, b) OVERLAPS (c, INTERVAL '1 day')").unwrap(), "pondra_overlaps(a, b, c, INTERVAL '1 day')");
+        assert!(call("(a, b, c) OVERLAPS (d)").is_err() && wanted("SELECT (a, b) OVERLAPS (c, d) FROM t"));
         assert!(wanted("SELECT STRING_AGG(status, ', ') WITHIN GROUP (ORDER BY id) FROM orders"));
     }
 
