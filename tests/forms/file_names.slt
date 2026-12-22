@@ -76,9 +76,8 @@ SELECT count(*) FROM 'mark/*.csv'
 ----
 2
 
-# A name that no glob matches is the one file of that name, with a mark a glob reads: `q[1].csv` and `a[b.csv` (an unclosed
-# bracket, a plain name) by name, `x#y/z.csv` in its folder. Beside the names a glob takes in, `a*d.csv` reads both of its
-# files, and `a?c.csv` reads the files `abc.csv` and `a?c.csv` (a `?` is any character in a glob).
+# A name with a mark a glob reads is the file of that very name too, beside what the glob matches: `q[1].csv` by name, and `a[b.csv`
+# (an unclosed bracket is no glob), `x#y/z.csv` in its folder; `a*d.csv` and `a?c.csv` read themselves and `axd.csv`, `abc.csv`.
 put mark/q[1].csv
 id
 3

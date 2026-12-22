@@ -384,9 +384,9 @@ fn own_file(lake: &Lake, u: &str) -> bool {
     u.starts_with(&area) && !crate::lake_files::leaves(&u[area.len()..])
 }
 
-/// The places a name of the lake's own files is kept under (`ext_names::listed`, when no glob matches it): `files/<name>` under the
-/// lake's root, as `store::spellings` gives them (the name as it was put, and as it was escaped before 12-22). Any other name is
-/// `ext_names::outside`'s, and a name that leaves the lake's files is none, as `own_file` refuses it.
+/// Where a file of a name is kept (`ext_names::listed`'s `places`): one of the lake's own (`files/<name>` under its root) as
+/// `store::spellings` gives it (as it is put, and as it was escaped before 12-22), any other at its path (`ext_names::outside`).
+/// A name that leaves the lake's files is none, as `own_file` refuses it.
 fn lake_places(lake: &Lake) -> impl Fn(&str) -> Vec<object_store_df::path::Path> + Sync + '_ {
     let root = root_of(&lake.url);
     move |raw| {

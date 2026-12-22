@@ -253,7 +253,7 @@ async function client(url, tlsUrl, dir) {
     const mixed = {};
     for (const t of ["js_mix_big", "js_mix_dec"]) {
       const type = (await db.sql(`SELECT arrow_typeof(id) AS t FROM ${t} LIMIT 1`))[0].t;
-      const mixIds = (await db.sql(`SELECT CAST(id AS VARCHAR) AS id FROM ${t} ORDER BY id`)).map((r) => r.id);
+      const mixIds = (await db.sql(`SELECT CAST(id AS VARCHAR) AS id FROM ${t} ORDER BY ${t}.id`)).map((r) => r.id);
       mixed[t] = { type, ids: mixIds };
     }
     mixed.fraction = await db.writeTable("js_mix_no", [{ id: 1 }, { id: 1.5 }, { id: "9007199254740993" }]).then(() => "written", (e) => e.message);

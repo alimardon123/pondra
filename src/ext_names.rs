@@ -594,20 +594,14 @@ pub(crate) fn as_url(full: &str) -> String {
 /// Folders as text, `k=v/…`, as `DataFile::part` holds them and `read_files` reads them.
 pub fn part_of(folders: &[(String, String)]) -> String { folders.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("/") }
 
-/// The places a name is kept under when no glob matches it (`listed`), outside the lake's own files: the name's own path, and none
-/// on Windows for a glob's mark (`*`, `?`), which a disk can't have in a name.
-pub fn outside(raw: &str) -> Vec<Path> {
-    if cfg!(windows) && raw.contains(['*', '?']) {
-        return vec![];
-    }
-    Path::parse(raw).ok().into_iter().collect()
-}
+/// Where a file of the name `raw` is kept (`listed`'s `places`) outside the lake's own files: at that path.
+pub fn outside(raw: &str) -> Vec<Path> { Path::parse(raw).ok().into_iter().collect() }
 
 /// The files a spec names, listed as every form lists them: a folder (`…/`) gives its files of the spec's format, and a glob
 /// matches the whole path below its folder (`*` within a name, `**` across folders, `key=value` folders too). Sorted by name,
 /// so every node lists them in one order. A URL's store must be in the session already (a node registers it with its secret:
-/// `ext::register`; a page has `mem://`). A name no glob matches is the one file of that name, where `places` keeps it
-/// (`kept_as`); a URL with no files is `none(url)`'s error, or allowed when it gives None.
+/// `ext::register`; a page has `mem://`). `places` says where a file of the very name written is kept, which is read too, beside
+/// what the name matches as a glob; a URL with no files is `none(url)`'s error, or allowed when it gives None.
 pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) -> Vec<Path> + Sync), none: impl Fn(&str) -> Option<anyhow::Error>) -> Result<Vec<Found>> {
     let mut state = state.clone(); // (a copy: the caller's session keeps its own listing)
     let mut found = vec![];
@@ -624,11 +618,11 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
         let ending = state.config().get_extension::<Formats>().and_then(|f| f.0.get(&spec.format).map(|a| a.suffix.clone())).unwrap_or_else(|| spec.format.clone()); // (an extension's format: its files' ending)
         let wanted = if u.ends_with('/') { format!(".{ending}{}", compression(spec)?.get_ext()) } else { String::new() }; // (a folder: its files of that format, compressed as it is)
         let mut objects: Vec<ObjectMeta> = folder.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await?;
-        if let Some(g) = &glob {
-            objects.retain(|o| g.matches_with(&below(o), within));
-        }
-        if objects.is_empty() {
-            objects.extend(kept_as(store.as_ref(), &raw_of(&url), places).await?);
+        let kept = places(&raw_of(&url)); // (the file of that very name: a lake keeps one with `?` or `#` in it escaped, which a glob doesn't match)
+        match &glob {
+            Some(g) => objects.retain(|o| g.matches_with(&below(o), within) || kept.contains(&o.location)),
+            None if objects.is_empty() => objects.extend(first_of(store.as_ref(), kept.iter().filter(|at| *at != url.prefix())).await?),
+            None => {}
         }
         if objects.is_empty() {
             if let Some(e) = none(u) {
@@ -641,7 +635,7 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
     Ok(found)
 }
 
-/// A URL's path as the name it says, its escapes decoded, a glob's text after its folder: what `kept_as` looks for.
+/// A URL's path as the name it says, its escapes decoded, a glob's text after its folder.
 fn raw_of(url: &ListingTableUrl) -> String {
     let prefix = url.prefix().as_ref().to_string();
     match url.get_glob() {
@@ -651,24 +645,14 @@ fn raw_of(url: &ListingTableUrl) -> String {
     }
 }
 
-/// The one file a name is when no glob matches it, for a name with a mark a glob reads (`# ? * [ ] < > | " \`): the first of
-/// `places` (`outside`, or the lake's own names) that the store has. A name with none of those marks is no file's, as before.
-/// A place the store says is not there goes on; any other error is the listing's.
-async fn kept_as(store: &dyn ObjectStore, raw: &str, places: &(dyn Fn(&str) -> Vec<Path> + Sync)) -> Result<Option<ObjectMeta>> {
-    if !raw.contains(['#', '?', '*', '[', ']', '<', '>', '|', '"', '\\']) {
-        return Ok(None);
-    }
-    let mut tried: Vec<Path> = vec![];
-    for place in places(raw) {
-        if tried.contains(&place) {
-            continue;
-        }
-        match store.head(&place).await {
+/// The first of `places` that holds a file; one the store says is not there goes on, and any other error is the listing's.
+async fn first_of(store: &dyn ObjectStore, places: impl Iterator<Item = &Path>) -> Result<Option<ObjectMeta>> {
+    for at in places {
+        match store.head(at).await {
             Ok(object) => return Ok(Some(object)),
             Err(datafusion::object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(e.into()),
         }
-        tried.push(place);
     }
     Ok(None)
 }
@@ -1144,7 +1128,7 @@ pub(crate) fn named(fields: &[FieldRef]) -> Vec<(String, String)> { fields.iter(
 /// data files. A node's `resolve` and a page's `register` both call it, so the same files are read the same way on
 /// either. Declared columns are the table's: CSV and JSON read their files by them (by position, and by name), Parquet
 /// by name. With no file yet, declared columns make an empty table; without them, `none` says what no file is (and
-/// gives None when columns are declared, as the caller's words for it). `places` keeps a name with a mark (`listed`).
+/// gives None when columns are declared, as the caller's words for it). `places` is `listed`'s.
 pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec<FieldRef>>, hive_types: &[FieldRef], types: Option<&[(String, DataType)]>, places: &(dyn Fn(&str) -> Vec<Path> + Sync), none: impl Fn(&str) -> Option<anyhow::Error>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
     let found = listed(state, spec, places, &none).await?; // (declared: none yet is an empty table)
     if found.is_empty() {
