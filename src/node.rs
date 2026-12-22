@@ -3834,9 +3834,10 @@ mod tests {
     }
 
     /// A change for the leader says its session's time zone once the lake is at `format::AUTHORS` (`write::change_for`), or where
-    /// nobody leads it. Before, where the leader would plan it in UTC, one that may read the zone is refused (0A000): by its
-    /// words, a TIMESTAMPTZ column or a default of its table, or a relation that isn't a table. Any other goes as it always
-    /// did, and so does every change of a session in the node's own zone.
+    /// nobody leads it. Before, where the leader would plan it in UTC, one that may read the zone is refused (0A000): by a type
+    /// or a function it says, a TIMESTAMPTZ column it names or reads unnamed, a default it may take, or a relation that isn't a
+    /// table. Any other goes as it always did, one of a table with such a column it doesn't name and one whose names only sound
+    /// like time's among them, and so does every change of a session in the node's own zone.
     #[tokio::test]
     async fn a_change_says_its_sessions_time_zone_or_is_refused_before_the_leader_can_read_it() {
         crate::auth::as_node(async {
@@ -3845,6 +3846,7 @@ mod tests {
             for sql in [
                 "CREATE TABLE plain (k BIGINT, note TEXT, made TIMESTAMP)",
                 "CREATE TABLE clocked (k BIGINT, tz TIMESTAMPTZ)",
+                "CREATE TABLE candidates (candidate_id BIGINT, runtime BIGINT, updated_at TEXT, seen_at TIMESTAMPTZ, day DATE DEFAULT current_date)",
                 "CREATE TABLE daily (k BIGINT, day DATE DEFAULT current_date)",
                 "CREATE VIEW seen AS SELECT k FROM clocked",
             ] {
@@ -3862,13 +3864,25 @@ mod tests {
             };
             let karachi = Some("Asia/Karachi");
             let reads = [
-                "DELETE FROM clocked WHERE k = 1",
+                "DELETE FROM clocked WHERE tz < '2024-01-02 00:00'",
+                "UPDATE plain SET note = CAST(c.tz AS TEXT) FROM clocked AS c WHERE c.k = plain.k",
+                "UPDATE plain SET note = (SELECT max(c.b) FROM clocked AS c (a, b))",
+                "MERGE INTO plain USING (SELECT * FROM clocked) AS s ON plain.k = s.k WHEN MATCHED THEN DELETE",
+                "INSERT INTO clocked SELECT k, note FROM plain",
+                "UPDATE candidates SET day = DEFAULT WHERE candidate_id = 7",
+                "DELETE FROM plain WHERE _created_at < '2024-01-02 00:00'",
+                "UPDATE plain SET note = CAST(made AT TIME ZONE 'Asia/Karachi' AS TEXT)",
                 "UPDATE plain SET made = now() WHERE k = 1",
                 "DELETE FROM plain WHERE made < TIMESTAMPTZ '2024-01-02 00:00'",
                 "MERGE INTO daily USING plain ON daily.k = plain.k WHEN NOT MATCHED THEN INSERT (k) VALUES (plain.k)",
                 "UPDATE plain SET note = 'x' WHERE k IN (SELECT k FROM seen)",
             ];
-            let not = "UPDATE plain SET note = 'x' WHERE k = 1";
+            let not = [
+                "UPDATE plain SET note = 'x' WHERE k = 1",
+                "DELETE FROM clocked WHERE k = 1",
+                "UPDATE candidates SET updated_at = 'any time zone' WHERE candidate_id = 7 AND runtime > 10",
+                "MERGE INTO candidates USING plain ON candidate_id = plain.k WHEN MATCHED THEN UPDATE SET updated_at = plain.note",
+            ];
             for sql in reads {
                 assert_eq!(told(karachi, sql).await, "Asia/Karachi", "{sql}: nobody leads the lake, so this build will");
             }
@@ -3877,9 +3891,11 @@ mod tests {
                 assert_eq!(told(karachi, sql).await, "0A000", "{sql}");
                 assert_eq!(told(None, sql).await, "none", "{sql}: in the node's own zone");
             }
-            assert_eq!(told(karachi, not).await, "none", "{not}: reads alike in any zone");
+            for sql in not {
+                assert_eq!(told(karachi, sql).await, "none", "{sql}: reads alike in any zone");
+            }
             crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
-            for sql in reads.into_iter().chain([not]) {
+            for sql in reads.into_iter().chain(not) {
                 assert_eq!(told(karachi, sql).await, "Asia/Karachi", "{sql}");
                 assert_eq!(told(None, sql).await, "none", "{sql}");
             }
