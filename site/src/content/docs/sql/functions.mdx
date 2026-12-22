@@ -737,7 +737,9 @@ hello  5
 `CAST(x AS BYTEA)` (or `BLOB`) reads text as Postgres does: `'\x00ff'` is the two bytes 00 ff, and
 other text is its own bytes, with `\\` a backslash and `\377` a byte in octal. Text Postgres refuses
 and DuckDB reads is DuckDB's: `'\xAA\xBB'` and `'a\xAAb'`, each `\xHH` one byte. Where both read it,
-Postgres's answer stands: `'\xAABB'` is two bytes, where DuckDB's are four.
+Postgres's answer stands: `'\xAABB'` is two bytes, where DuckDB's are four. A quoted text with a
+backslash beside a `BYTEA` is read the same way, without a `CAST`: `b = '\x00ff'`, `b || '\xff'`,
+`b IN ('\x00', '\x01')`.
 
 <Aside type="caution">
 Other string functions don't take bytes: `CAST(b AS VARCHAR)` first, then use the string function.
