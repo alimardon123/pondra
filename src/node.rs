@@ -14925,6 +14925,9 @@ mod tests {
             }
             assert_eq!(kept_constraints(&app, "c").await, Some(j!([{"name": "c_p_fkey", "kind": "foreign_key", "columns": ["p"], "references": ["p", ["id"]], "on": "fail"}])));
             assert_eq!(run_sql(&app, &node, "SELECT a FROM c").await.unwrap(), "1");
+            // (a replace fills its table as a CREATE TABLE … AS does: two like items by position)
+            run("CREATE OR REPLACE TABLE c (a BIGINT, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1, 1").await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(run_sql(&app, &node, "SELECT a, p FROM c").await.unwrap(), "1 1");
             marks.abort();
         }
         .await

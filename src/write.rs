@@ -2063,6 +2063,13 @@ fn distinct_names(q: &mut ast::Query) {
     }
 }
 
+/// A CREATE [OR REPLACE] TABLE … AS's query, as the INSERT that fills its table takes it: by position too (`(a, b) AS SELECT 1, 1`).
+pub(crate) fn filling(q: &ast::Query) -> String {
+    let mut q = q.clone();
+    distinct_names(&mut q);
+    crate::text::print(&q)
+}
+
 /// `CHECKPOINT` (DuckDB's word for it): tier every table's log into Parquet now, and write the
 /// catalog down, so what other engines read is up to date.
 pub fn checkpoint(sql: &str) -> bool {
@@ -3156,9 +3163,8 @@ where
         return raced(c.if_not_exists, name, defined); // (nothing was made here: no table to drop)
     }
     armed(name);
-    let Some(mut q) = c.query.clone() else { return defined };
-    distinct_names(&mut q); // (by position, as any INSERT's: `(a, b) AS SELECT 1, 1`)
-    let out = run(Stmt::Insert(name.to_string(), crate::text::print(&*q))).await;
+    let Some(q) = &c.query else { return defined };
+    let out = run(Stmt::Insert(name.to_string(), filling(q))).await;
     if out.is_err() {
         undo_made(run, name, job).await;
     }

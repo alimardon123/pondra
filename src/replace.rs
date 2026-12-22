@@ -35,7 +35,7 @@ where
         None => None,
     };
     let fill = |staged: String| -> futures::future::BoxFuture<'static, Option<Result<Value>>> {
-        let insert = c.query.as_ref().map(|q| run(Stmt::Insert(staged, crate::text::print(&**q))));
+        let insert = c.query.as_ref().map(|q| run(Stmt::Insert(staged, crate::write::filling(q))));
         Box::pin(async move { Some(insert?.await) })
     };
     replacing_with(run, lake, New::Create(c, itself), name, job, files, armed, scope, fill).await
