@@ -41,13 +41,13 @@ fn is_text(t: &DataType) -> bool { matches!(t, DataType::Utf8 | DataType::Utf8Vi
 /// Each type's two functions, in a session: `pondra_<type>(text[, trying])` and `pondra_<type>_text(value)`.
 pub fn register(ctx: &SessionContext) {
     for t in typed() {
-        ctx.register_udf(read(t));
+        ctx.register_udf(reader(t));
         ctx.register_udf(text(t));
     }
 }
 
 /// `pondra_<type>(text[, trying])`: text read as the type, its answer marked as one.
-fn read(t: &'static ColumnType) -> ScalarUDF {
+fn reader(t: &'static ColumnType) -> ScalarUDF {
     let signature = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
     ScalarUDF::new_from_impl(Of { name: format!("pondra_{}", t.name), of: t.name, text: false, signature })
 }
@@ -399,8 +399,8 @@ fn cast(expr: Expr, field: FieldRef, trying: bool, schema: &DFSchema) -> Result<
         return Ok(Transformed::yes(match (given, expr) {
             (Some(g), expr) if g.name == t.name => expr,
             (_, Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _)) if !trying => literal(t, &s)?,
-            (_, expr) if trying => call(read(t), vec![expr, Expr::Literal(ScalarValue::Boolean(Some(true)), None)]),
-            (_, expr) => call(read(t), vec![expr]),
+            (_, expr) if trying => call(reader(t), vec![expr, Expr::Literal(ScalarValue::Boolean(Some(true)), None)]),
+            (_, expr) => call(reader(t), vec![expr]),
         }));
     }
     let undone = |expr: Expr| match trying {

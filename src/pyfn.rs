@@ -162,18 +162,16 @@ impl ScalarUDFImpl for Function {
     /// Each argument as its parameter's type takes it. One with an INET alone asks this: an address or a text goes as it is
     /// (`batch`), where DataFusion has no way from a text to an address.
     fn coerce_types(&self, given: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
-        use datafusion::logical_expr::type_coercion::functions::can_coerce_from;
         if given.len() != self.args.len() {
             return plan_err!("{} takes {} arguments, not {}", self.name, self.args.len(), given.len());
         }
-        let takes = |(want, given): (&Option<DataType>, &DataType)| match want {
-            None => Ok(given.clone()),
-            Some(want) if want == given => Ok(given.clone()),
-            Some(want) if is_address(want) && (given.is_null() || given.is_string()) => Ok(DataType::Utf8),
-            Some(want) if !is_address(want) && can_coerce_from(want, given) => Ok(want.clone()),
-            Some(want) => plan_err!("{} takes {} where it is given {}", self.name, crate::type_names::name(want), crate::type_names::name(given)),
-        };
-        self.args.iter().zip(given).map(takes).collect()
+        let text = |want: &DataType, given: &DataType| is_address(want) && (given.is_null() || given.is_string());
+        let (takes, gives): (Vec<DataType>, Vec<DataType>) = self.args.iter().zip(given).map(|(want, given)| match want {
+            Some(want) if text(want, given) => (DataType::Utf8, DataType::Utf8),
+            want => (want.as_ref().unwrap_or(given).clone(), given.clone()),
+        }).unzip();
+        let asked = datafusion::logical_expr::create_udf(&self.name, takes, self.returns.clone(), Volatility::Volatile, Arc::new(|_| datafusion::common::exec_err!("only its types are asked")));
+        crate::duck_lists::coerced(&asked, &gives)
     }
     fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> { datafusion::common::exec_err!("{} runs on a Python worker", self.name) }
 }
