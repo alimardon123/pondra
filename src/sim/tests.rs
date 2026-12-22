@@ -2354,6 +2354,69 @@ async fn a_member_frozen_mid_shuffle_is_stood_in_for_before_it_thaws() {
     }
 }
 
+/// A session's time zone goes with what it spreads (`spmd::Slice::zone`): every member plans its part in it, so a query, a
+/// GROUP BY that shuffles and the rows an INSERT … SELECT's members write are one node's in that zone, from the leader and
+/// from a follower, and what Postgres 16.15 answers (`lo` tells the zone's days from UTC's, which hold as many rows). The
+/// same texts with no session are UTC's still. (`tz::date`, `tz::text` and `date_trunc('day', tz)` of a column are held to
+/// one node's answer only, which reads them in UTC where Postgres reads them in the zone.)
+#[tokio::test(start_paused = true)]
+async fn a_sessions_time_zone_goes_with_its_spread_queries_and_writes() {
+    const DAY: &str = "SELECT count(*) AS n, min(k) AS lo, max(k) AS hi FROM e WHERE tz >= TIMESTAMPTZ '2024-01-02 00:00:00' AND tz < TIMESTAMPTZ '2024-01-03 00:00:00'";
+    const DAYS: &str = "SELECT CAST(date_trunc('day', CAST(tz AS TIMESTAMP)) AS VARCHAR) AS day, count(*) AS n, min(k) AS lo FROM e GROUP BY 1";
+    const COLUMNS: &str = "SELECT CAST(tz AS DATE) AS d, date_trunc('day', tz) AS day, count(*) AS n, min(CAST(tz AS VARCHAR)) AS lo FROM e GROUP BY 1, 2 ORDER BY 1, 2";
+    let ordered = format!("{DAYS} ORDER BY 1");
+    let days = |lo: [i64; 3], n: [i64; 3]| -> serde_json::Value { (0..3).map(|i| serde_json::json!({"day": format!("2024-01-0{} 00:00:00", i + 1), "n": n[i], "lo": lo[i]})).collect() };
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.sql(0, "CREATE TABLE e (k BIGINT, tz TIMESTAMPTZ)").await.unwrap();
+        for i in 0..4 {
+            c.sql(0, &format!("INSERT INTO e SELECT i, to_timestamp_seconds(1704067200 + i * 60) FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap();
+        }
+        c.sql(0, "CREATE TABLE by_day (day TEXT, n BIGINT, lo BIGINT)").await.unwrap();
+        // (each member's lake at the format whose every node reads the zone)
+        crate::format::set(&c.lake(0).unwrap(), crate::format::AUTHORS).await.unwrap();
+        for m in 0..3 {
+            let ready = || async { c.known(m).await == 3 && count(&c, m, "e").await == Some(4000) && crate::format::of(&c.lake(m).unwrap().cat).await.is_ok_and(|s| s.format >= crate::format::AUTHORS) };
+            c.until(&format!("member {m} sees the others, the rows and the format"), Duration::from_secs(30), ready).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        for m in 0..2 {
+            let session = [("x-pondra-session".to_string(), format!("a-session-in-a-zone-{m}"))];
+            let asked = |path: &'static str, sql: String, zoned: bool| {
+                let headers: &[(String, String)] = if zoned { &session } else { &[] };
+                let c = &c;
+                async move {
+                    let (status, _, body) = c.ask_with(m, "POST", path, headers, sql.clone().into_bytes()).await.unwrap_or_else(|e| panic!("seed {seed}: {sql}: {e}"));
+                    assert!((200..300).contains(&status), "seed {seed}, member {m}: {sql}: {}", String::from_utf8_lossy(&body));
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap_or(serde_json::Value::Null)
+                }
+            };
+            asked("/sql", "SET TIME ZONE 'Asia/Karachi'".into(), true).await;
+            for q in [DAY, ordered.as_str(), COLUMNS] {
+                let plan = asked("/sql?spread=1", format!("EXPLAIN {q}"), true).await;
+                let place = rows(&plan).iter().find(|r| r["plan_type"] == "where").map(|r| r["plan"].to_string()).unwrap_or_default();
+                assert!(place.contains("spread over 3 nodes"), "seed {seed}, member {m}: {q}: {place}");
+                let (spread, here) = (asked("/sql?spread=1", q.into(), true).await, asked("/sql?spread=0", q.into(), true).await);
+                assert_eq!(spread, here, "seed {seed}, member {m}: {q}: as one node answers it in the zone");
+            }
+            assert_eq!(asked("/sql?spread=1", DAY.into(), true).await, serde_json::json!([{"n": 1440, "lo": 1140, "hi": 2579}]), "seed {seed}, member {m}: as Postgres");
+            assert_eq!(asked("/sql?spread=1", DAY.into(), false).await, serde_json::json!([{"n": 1440, "lo": 1440, "hi": 2879}]), "seed {seed}, member {m}: UTC's, with no session");
+            assert_eq!(asked("/sql?spread=1", ordered.clone(), true).await, days([0, 1140, 2580], [1140, 1440, 1420]), "seed {seed}, member {m}: as Postgres");
+            assert_eq!(asked("/sql?spread=1", ordered.clone(), false).await, days([0, 1440, 2880], [1440, 1440, 1120]), "seed {seed}, member {m}: UTC's, with no session");
+        }
+        // (an INSERT's share is each member's own work, written where it is made)
+        let zoned = [("x-pondra-session".to_string(), "a-session-in-a-zone-0".to_string())];
+        let shuffled = |metrics: &[u8]| String::from_utf8_lossy(metrics).lines().filter(|l| l.starts_with("pondra_shuffled_queries_total")).filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok()).sum::<f64>();
+        let before = shuffled(&c.ask(0, "GET", "/metrics", vec![]).await.unwrap().1);
+        let (status, _, said) = c.ask_with(0, "POST", "/sql?spread=1", &zoned, format!("INSERT INTO by_day {DAYS}").into_bytes()).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&said));
+        let after = shuffled(&c.ask(0, "GET", "/metrics", vec![]).await.unwrap().1);
+        assert!(after > before, "seed {seed}: the INSERT was shuffled ({before} then {after})");
+        assert_eq!(c.sql(0, "SELECT day, n, lo FROM by_day ORDER BY day").await.unwrap(), days([0, 1140, 2580], [1140, 1440, 1420]), "seed {seed}: the zone's days, by every member");
+        println!("seed {seed}: a session's zone went with its queries from two members and its shuffled INSERT");
+    }
+}
+
 /// An `INSERT … SELECT … GROUP BY` spread over three members (`/sql?spread=1`) is shuffled, and each member writes its
 /// last step's rows into the table's folder itself (`spmd::shuffled_insert`, B1c): the leader records every member's files
 /// in one commit, each row with an id of its own. A member stopped once its files are written, before it answers, is
