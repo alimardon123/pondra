@@ -1779,8 +1779,8 @@ mod tests {
     #[tokio::test]
     async fn a_message_shorter_than_its_fields_isnt_read_on_into_the_next() {
         let mut wire = Wire::open().await;
-        for (kind, body) in [('E', &b"\0"[..]), ('E', b"\0\0\0\0\0\0"), ('P', b"\0SELECT 1\0"), ('B', b"\0\0\0\x01"), ('D', b"S"), ('C', b"")] {
-            wire.holds([(vec![(kind, body.to_vec()), SYNC], "E 08P01, Z I")]).await;
+        for unfit in [('E', vec![0]), ('E', vec![0; 6]), ('P', b"\0SELECT 1\0".to_vec()), ('B', b"\0\0\0\x01".to_vec()), ('D', b"S".to_vec()), ('C', vec![])] {
+            wire.holds([(vec![unfit, SYNC], "E 08P01, Z I")]).await;
         }
         wire.holds([
             (vec![('Q', vec![])], "E 08P01, Z I"),
