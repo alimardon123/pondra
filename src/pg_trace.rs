@@ -1131,6 +1131,15 @@ fn join_conditions(op: &ast::JoinOperator) -> Vec<&Expr> {
     on_constraint(constraint).into_iter().collect()
 }
 
+/// The columns a `*` is without (`EXCLUDE k`, `EXCLUDE (k, v)`).
+pub(crate) fn excluded(o: &WildcardAdditionalOptions) -> Vec<String> {
+    match &o.opt_exclude {
+        Some(ast::ExcludeSelectItem::Single(n)) => vec![object(n)],
+        Some(ast::ExcludeSelectItem::Multiple(names)) => names.iter().map(object).collect(),
+        None => vec![],
+    }
+}
+
 fn on_constraint(c: &ast::JoinConstraint) -> Option<&Expr> {
     match c {
         ast::JoinConstraint::On(e) => Some(e),
