@@ -1119,9 +1119,12 @@ mod tests {
             let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
             let (session, _) = crate::users::session(&app.lake, "ann").await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(5)).await; // (a session made now would end 5 ms later)
-            assert_eq!(crate::flight::handed_back(&app, session.clone(), &ann).await.unwrap(), session, "a session, as itself");
-            let made = crate::flight::handed_back(&app, "ann-password-1".into(), &ann).await.unwrap();
+            assert_eq!(crate::flight::handed_back(&app, "ann", session.clone(), &ann).await.unwrap(), session, "a session, as itself");
+            let made = crate::flight::handed_back(&app, "ann", "ann-password-1".into(), &ann).await.unwrap();
             assert!(made.starts_with("ps_") && made != session, "a password's sign-in: a session of its own");
+            // (a session that ended after the door signed it in: no new one is made of it, 12-22 audit L1)
+            let ended = crate::flight::handed_back(&app, "ann", "ps_0123456789abcdef0123456789abcdef".into(), &ann).await;
+            assert!(ended.is_err(), "nobody signs in with it now");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         })
