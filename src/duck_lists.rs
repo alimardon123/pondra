@@ -5,7 +5,9 @@
 //! else stays the wrapped function's. And `list_distinct(l)` leaves NULL out, as DuckDB's does (`array_distinct` stays
 //! DataFusion's, which keeps one NULL, as Spark's does). `list_has_all` and `list_has_any` (and their `array_` names) give
 //! NULL for a NULL list and pass over NULL items; `list_intersect` and `list_resize` do the same, and a NULL size is 0
-//! (`arrays_overlap` and `array_intersect` stay DataFusion's). Their positions and lengths are INTEGER and BIGINT,
+//! (`arrays_overlap` and `array_intersect` stay DataFusion's). `array_remove(l, x)` and `array_replace(l, x, y)` (and
+//! their `list_` names) take every x of the list, as Postgres's do, where DataFusion's take the first, and a NULL x is the
+//! NULL items (`array_remove_n` and `array_remove_all` stay DataFusion's). Lists' positions and lengths are INTEGER and BIGINT,
 //! `array_extract` of a text is its n-th character, `contains` and `repeat` take lists (and `repeat` bytes), and `to_hex`
 //! of a text or bytes is its bytes as uppercase hex. `generate_series` and `range` take a text or a NULL as the type
 //! Postgres gives it beside the others (`series_types`), and numerics (`numbers`).
@@ -17,7 +19,8 @@
 //! is one function's; `alone` makes a function again under one of its names only.
 use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Decimal128Array, Int64Array, ListArray, MutableArrayData, StringArray};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{cast, filter, is_not_null};
+use datafusion::arrow::compute::kernels::zip::zip;
+use datafusion::arrow::compute::{cast, filter, is_not_null, is_null};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -36,6 +39,8 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     let distinct = datafusion::functions_nested::set_ops::array_distinct_udf();
     ctx.register_udf(named(distinct.clone(), Kind::Same, "array_distinct", vec![]));
     ctx.register_udf(named(distinct, Kind::NoNulls, "list_distinct", vec![]));
+    ctx.register_udf(named(datafusion::functions_nested::remove::array_remove_all_udf(), Kind::Removed, "array_remove", vec!["list_remove".into()]));
+    ctx.register_udf(named(datafusion::functions_nested::replace::array_replace_all_udf(), Kind::Replaced, "array_replace", vec!["list_replace".into()]));
     let has_all = datafusion::functions_nested::array_has::array_has_all_udf();
     ctx.register_udf(named(has_all, Kind::HasAll, "array_has_all", vec!["list_has_all".into()]));
     let has_any = datafusion::functions_nested::array_has::array_has_any_udf();
@@ -100,6 +105,10 @@ enum Kind {
     HasAny,
     /// The items both lists hold, each once and without NULL items; NULL for a NULL first list, empty for a NULL second.
     Shared,
+    /// The list without the items that are the one given, its NULLs for a NULL (which `inner` answers NULL to).
+    Removed,
+    /// `inner`'s answer, the item to find and the one to put there of the list's items' type.
+    Replaced,
     /// The first list resized to the size given, a NULL size as 0.
     Resized,
     /// `inner`'s answer as an INTEGER (a list's item's position, from 1).
@@ -156,7 +165,7 @@ impl Lists {
     fn ours(&self, types: &[DataType]) -> bool {
         match self.kind {
             Kind::Items | Kind::Joined => types.iter().any(listed),
-            Kind::HasAll | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Int | Kind::Big => true,
+            Kind::HasAll | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Removed | Kind::Replaced | Kind::Int | Kind::Big => true,
             Kind::Element => types.first().is_some_and(texted),
             Kind::Contains => types.first().is_some_and(listed),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
@@ -229,6 +238,16 @@ impl Lists {
         args.args[1] = ColumnarValue::Array(Arc::new(sizes));
         fits(&self.name, &args.args, n)?;
         self.inner.invoke_with_args(args)?.into_array(n)
+    }
+    /// `inner`'s answer, and where the item is NULL the list without its NULL items.
+    fn removed(&self, args: ScalarFunctionArgs) -> Result<ArrayRef> {
+        let n = args.number_rows;
+        let (list, gone) = (args.args[0].to_array(n)?, args.args[1].to_array(n)?);
+        let left = self.inner.invoke_with_args(args)?.into_array(n)?;
+        match gone.null_count() {
+            0 => Ok(left),
+            _ => Ok(zip(&is_null(&gone)?, &without_nulls(&list)?, &left)?),
+        }
     }
     /// `inner`'s answer as the type given (a position or a length, as DuckDB's INTEGER or BIGINT). `inner` is asked for its
     /// own type (its UInt64), not this one's: a debug build checks that an answer is of the type its call was told.
@@ -582,6 +601,18 @@ impl ScalarUDFImpl for Lists {
                 }
                 self.inner_types(&types)
             }
+            // (an item as the list's are, or both as the type that takes both: 2 beside a list of decimals, '2' beside one of
+            // integers. An untyped NULL list takes a list of integers)
+            Kind::Removed | Kind::Replaced => {
+                let (takes, words) = if self.kind == Kind::Removed { (2, "a list and an item") } else { (3, "a list, an item and what to put in its place") };
+                let own = match types.first() {
+                    Some(t) if types.len() == takes && (t.is_null() || listed(t)) => item(t).map(|f| f.data_type().clone()).filter(|t| !t.is_null()).unwrap_or(DataType::Int64),
+                    _ => return Err(DataFusionError::Plan(format!("{} takes {words}", self.name))),
+                };
+                let one = crate::untyped::peers_type(types[1..].iter().chain([&own]).cloned());
+                let one = one.unwrap_or(own);
+                Ok((0..takes).map(|i| if i == 0 { DataType::new_list(one.clone(), true) } else { one.clone() }).collect())
+            }
             // (every list as one List type, NULLs too; text beside a list is refused, as DuckDB refuses it)
             Kind::Shared => {
                 let one = match types.iter().all(|t| t.is_null()) {
@@ -603,7 +634,7 @@ impl ScalarUDFImpl for Lists {
             Kind::Hex if self.ours(types) => Ok(DataType::Utf8),
             Kind::Repeated if self.ours(types) => Ok(types[0].clone()),
             Kind::Contains | Kind::HasAll | Kind::HasAny => Ok(DataType::Boolean),
-            Kind::Shared | Kind::Resized => Ok(types[0].clone()),
+            Kind::Shared | Kind::Resized | Kind::Removed | Kind::Replaced => Ok(types[0].clone()),
             Kind::Series if self.ours(types) => Ok(DataType::List(Arc::new(Field::new_list_field(types[0].clone(), true)))),
             _ => self.inner.return_type(types),
         }
@@ -631,6 +662,7 @@ impl ScalarUDFImpl for Lists {
             Kind::HasAll | Kind::HasAny => self.has(args)?,
             Kind::Shared => self.shared(args)?,
             Kind::Resized => self.resized(args)?,
+            Kind::Removed => self.removed(args)?,
             Kind::Int => self.narrowed(args, DataType::Int32)?,
             // (Postgres's array_length(a, n): NULL for a dimension the array hasn't, and an empty one has none. DuckDB's, of the
             // list alone, is 0)
@@ -796,6 +828,33 @@ mod tests {
         // (DuckDB 2.0's: [1, -3, 5] in some order, [] for [NULL], NULL for a NULL list; array_distinct keeps its NULL)
         let sql = "SELECT array_sort(list_distinct(make_array(1, 1, NULL, -3, 1, 5))), list_distinct(make_array(NULL, NULL)), list_distinct(CAST(NULL AS INT[])), cardinality(array_distinct(make_array(1, NULL)))";
         assert_eq!(row(sql).await.unwrap(), ok(&["[-3, 1, 5]", "[]", "NULL", "2"]));
+    }
+
+    /// Postgres 16's answers (DuckDB has neither function): every item that is the one given, a NULL's the NULLs, an item read as
+    /// the list's are; each row's own item, and a NULL list NULL.
+    #[tokio::test]
+    async fn array_remove_and_array_replace_take_every_item() {
+        for (call, wanted) in [
+            ("array_remove(make_array(1, 2, 3, 2, NULL, 2), 2)", "1,3,NULL"),
+            ("array_remove(make_array(1, NULL, 2, NULL), NULL)", "1,2"),
+            ("array_remove(CAST(NULL AS INT[]), 1)", "NULL"),
+            ("array_remove(make_array(2, 2), 2)", ""),
+            ("array_remove(make_array(1.5, 2, 2.0), 2)", "1.5"),
+            ("list_remove(make_array(1, 2), '2')", "1"),
+            ("array_replace(make_array(1, 2, 3, 2, NULL), 2, 9)", "1,9,3,9,NULL"),
+            ("array_replace(make_array(1, NULL, 2, NULL), NULL, 0)", "1,0,2,0"),
+            ("array_replace(make_array(1, 2, 2), 2, NULL)", "1,NULL,NULL"),
+            ("list_replace(make_array('a', 'b', 'a'), 'a', 'c')", "c,b,c"),
+            ("array_replace(CAST(NULL AS INT[]), 1, 2)", "NULL"),
+        ] {
+            assert_eq!(row(&format!("SELECT array_to_string({call}, ',', 'NULL')")).await, Ok(ok(&[wanted])), "{call}");
+        }
+        let rows = "(VALUES (1, make_array(1, 1, NULL), 1), (2, make_array(1, NULL, 1), NULL), (3, NULL, 1), (4, make_array(3), 1)) AS t(i, l, x)";
+        for (call, wanted) in [("array_remove(l, x)", "NULL|1,1|none|3"), ("array_replace(l, x, 0)", "0,0,NULL|1,0,1|none|3")] {
+            let sql = format!("SELECT array_to_string(array_agg(array_to_string({call}, ',', 'NULL') ORDER BY i), '|', 'none') FROM {rows}");
+            assert_eq!(row(&sql).await, Ok(ok(&[wanted])), "{call}");
+        }
+        assert!(row("SELECT array_remove(make_array(1))").await.unwrap_err().contains("array_remove takes a list and an item"));
     }
 
     #[tokio::test]

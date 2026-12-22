@@ -126,6 +126,24 @@ DELETE FROM au WHERE id > 10
 statement ok
 UPDATE au SET tags = ARRAY['x', 'y'] WHERE id = 1
 
+# array_remove and array_replace take every item that is the one given, a NULL's the NULLs.
+query TTT
+SELECT array_to_string(array_remove(ARRAY[1, 2, 3, 2, NULL], 2), ',', 'NULL'), array_to_string(array_remove(ARRAY[1, NULL, 2, NULL], NULL), ',', 'NULL'), array_to_string(array_remove(ARRAY['a', 'b', 'a'], 'a'), ',')
+----
+1,3,NULL 1,2 b
+
+query TTT
+SELECT array_to_string(array_replace(ARRAY[1, 2, 3, 2], 2, 9), ',', 'NULL'), array_to_string(array_replace(ARRAY[1, NULL, NULL], NULL, 0), ',', 'NULL'), array_to_string(array_replace(ARRAY['a', 'b', 'a'], 'a', NULL), ',', 'NULL')
+----
+1,9,3,9 1,0,0 NULL,b,NULL
+
+query IT rowsort
+SELECT id, array_to_string(array_remove(tags, 'y'), ',', 'NULL') FROM au
+----
+1 x
+2 NULL
+3 NULL
+
 statement ok
 DROP TABLE bk
 
