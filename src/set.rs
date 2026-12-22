@@ -254,7 +254,9 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             if let Some(e) = args.wrong {
                 bail!(e);
             }
-            Done::Run(crate::text::sql(&statement)) // (`text::sql`: a value's `''` and `\'` read back as written)
+            let run = crate::text::sql(&statement); // (`text::sql`: a value's `''` and `\'` read back as written)
+            written_as_read(&run)?; // (its PREPARE was asked in the dialect the session had then)
+            Done::Run(run)
         }
         Statement::Execute { .. } => bail!("EXECUTE statement requires a name (EXECUTE name, or EXECUTE name(1, 'a') with its values)"),
         Statement::Deallocate { name, .. } => {
@@ -737,21 +739,80 @@ fn dialect_name() -> Option<String> {
 /// Pondra's reader does: MySQL's `"bob"` a string where Pondra's is a column, its `'a\\b'` the value `a\b` where Pondra's
 /// is `a\\b`. The session's queries plan in its dialect and a write's
 /// rows are picked by Pondra's reading (`write::parse`, `query::for_printed`), so the one condition would pick other rows
-/// in a write than in a query (12-21 audit M1). Asked once, of the text a door sent (`statement::run`): the texts Pondra
-/// writes and runs are its own SQL (`statement::run_rows`), and none of them is asked.
+/// in a write than in a query (12-21 audit M1). Asked of the text a door sent (`statement::run`) before any of it runs, of
+/// each statement of a script a door sent as it is about to (`script::Runner`: a SET before it may have changed the dialect),
+/// and of what an EXECUTE runs: the texts Pondra writes and runs are its own SQL (`statement::run_rows`), a stored body
+/// too, and none of them is asked. A text that holds no row write by its words is not parsed for it (`may_write`), and in a
+/// session with no dialect none is.
 pub fn written_as_read(sql: &str) -> Result<()> {
     use datafusion::sql::sqlparser::dialect::dialect_from_str;
     let Some(name) = dialect_name().filter(|n| !n.eq_ignore_ascii_case("generic")) else { return Ok(()) };
-    let Some(theirs) = dialect_from_str(&name) else { return Ok(()) };
-    let Ok(ours) = crate::parsed::read(sql) else { return Ok(()) }; // (Pondra's reader refuses it: the write path reads it in the session's dialect)
-    let rows = |s: &Statement| matches!(s, Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_));
-    if !ours.iter().any(rows) {
+    if !may_write(sql) {
         return Ok(());
     }
-    match Parser::parse_sql(theirs.as_ref(), sql).map(crate::parsed::signed_all) {
+    let Some(theirs) = dialect_from_str(&name) else { return Ok(()) };
+    let Ok(ours) = crate::parsed::read(sql) else { return Ok(()) }; // (Pondra's reader refuses it: the write path reads it in the session's dialect)
+    if !ours.iter().any(writes_rows) {
+        return Ok(());
+    }
+    match read_in(theirs.as_ref(), sql) {
         Ok(read) if read != ours => Err(crate::codes::coded("0A000", format!("this write reads otherwise in the session's SQL dialect ({name}) than Pondra reads a write, so it could change other rows than the same condition picks in a query: write each string in single quotes without backslash escapes, each name in backticks or bare, or SET datafusion.sql_parser.dialect = 'generic'"))),
         _ => Ok(()),
     }
+}
+
+/// Does `stmt` write rows, itself or in a statement it holds: a WITH's (`WITH … DELETE`, `WITH d AS (DELETE …)`), a PREPARE's,
+/// an EXPLAIN's?
+fn writes_rows(stmt: &Statement) -> bool {
+    struct Write;
+    impl ast::Visitor for Write {
+        type Break = ();
+        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+            match s {
+                Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    crate::walk::visit(stmt, &mut Write).is_break()
+}
+
+/// Whether a statement of `sql` begins with the word of a row write (REPLACE is read as an INSERT), or with that of one that
+/// may hold one and has such a word in it: the first, or one after a `;` of code (`text::stretches`: not one in a string or
+/// a comment). One inside a body (a procedure's) counts too, and costs `written_as_read` its parse alone.
+fn may_write(sql: &str) -> bool {
+    const WRITES: [&str; 5] = ["insert", "update", "delete", "merge", "replace"];
+    let (mut first, mut holds) = (false, false);
+    let mut look = |from: usize| {
+        let head = crate::text::head(&sql[from..]);
+        first |= WRITES.contains(&head.as_str());
+        holds |= ["with", "prepare", "explain"].contains(&head.as_str());
+    };
+    look(0);
+    if sql.contains(';') {
+        crate::text::stretches(sql, |s, r| {
+            if s == crate::text::Stretch::Code {
+                sql[r.clone()].match_indices(';').for_each(|(i, _)| look(r.start + i + 1));
+            }
+        });
+    }
+    first || holds && crate::text::has_word_ci(sql, &WRITES)
+}
+
+/// `sql` as `theirs` reads it, but for its placeholders, read as Pondra reads them: MySQL, Hive and Teradata begin a name
+/// with `$`, so `$1` and `$day` are names to them. Pondra's reader finds a placeholder and writes its value in
+/// (`routines::bind_given`) before the session's dialect reads the text, a query's and a write's alike.
+fn read_in(theirs: &dyn datafusion::sql::sqlparser::dialect::Dialect, sql: &str) -> Result<Vec<Statement>> {
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    let mut tokens = Tokenizer::new(theirs, sql).tokenize_with_location()?;
+    for t in &mut tokens {
+        let name = match &t.token {
+            Token::Word(w) if w.quote_style.is_none() && w.value.starts_with('$') => w.value.clone(),
+            _ => continue,
+        };
+        t.token = Token::Placeholder(name);
+    }
+    Ok(crate::parsed::signed_all(Parser::new(theirs).with_tokens_with_locations(tokens).parse_statements()?))
 }
 
 /// Whether the session's dialect (`dialect`) would read the string value `s`, written into a text as Pondra's own SQL
@@ -1239,6 +1300,54 @@ mod tests {
             let refused = set(&s, "language", "cobol".into()).unwrap_err();
             assert_eq!(crate::codes::of(&refused), "22023");
             assert!(refused.to_string().contains("(the languages are pondra (Pondra's SQL) or spark (Spark SQL))"), "{refused}");
+        });
+        at.end(&s);
+    }
+
+    /// A write with placeholders is taken where the session's dialect begins a name with `$` (MySQL, Hive), as in one that
+    /// doesn't (`read_in`): refused with words about its quotes before, though it has none. What those dialects do read
+    /// otherwise beside one is refused still.
+    #[tokio::test]
+    async fn a_write_s_placeholders_are_placeholders_in_every_dialect() {
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            for d in ["mysql", "hive", "postgresql"] {
+                set(&s, DIALECT, d.into()).unwrap();
+                for sql in ["DELETE FROM t WHERE name = $1", "UPDATE t SET name = $1 WHERE name IN ($2, 'a')", "INSERT INTO t VALUES ($1, 'a')", "DELETE FROM t WHERE name < $top"] {
+                    written_as_read(sql).unwrap_or_else(|e| panic!("{d}, {sql}: {e:#}"));
+                }
+            }
+            set(&s, DIALECT, "mysql".into()).unwrap();
+            for sql in [r#"DELETE FROM t WHERE name = $1 OR name = "a""#, r"UPDATE t SET name = $1 WHERE name = 'a\\b'", "DELETE FROM t WHERE name = $a$b$a$"] {
+                assert_eq!(crate::codes::of(&written_as_read(sql).expect_err(sql)), "0A000", "{sql}");
+            }
+        });
+        at.end(&s);
+    }
+
+    /// In a session with its own dialect, `written_as_read` parses only a text one of whose statements begins as a row write
+    /// does, wherever it stands: a read, a setting or a definition isn't parsed for it, nor one whose string or comment
+    /// holds a write's words; a write after another statement or a comment is still read, and refused.
+    #[tokio::test]
+    async fn only_a_text_with_a_write_is_parsed_for_the_sessions_dialect() {
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            set(&s, DIALECT, "mysql".into()).unwrap();
+            for sql in ["SELECT name FROM t WHERE name = 'a'", "SET ack = 'durable'", "CREATE TABLE u (a INT);", "SELECT 1; SELECT 2", "SELECT 'a; DELETE FROM t'", "SELECT 1; -- b; DELETE FROM t\nSELECT 2"] {
+                crate::context::sync_scope(|| {
+                    written_as_read(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    assert!(crate::parsed::already(sql).is_none(), "{sql}: parsed for nothing");
+                });
+            }
+            for sql in ["WITH x AS (SELECT 1 AS a) SELECT a FROM x", "PREPARE p AS SELECT name FROM t WHERE updated = $1", "EXPLAIN SELECT name FROM t"] {
+                assert!(!may_write(sql), "{sql}");
+            }
+            for write in [r#"DELETE FROM t WHERE name = "a""#, r#"update t SET name = "a""#, r#"INSERT INTO t VALUES ("a")"#, r#"REPLACE INTO t VALUES ("a")"#, r#"MERGE INTO t USING u ON t.name = "a" WHEN MATCHED THEN DELETE"#,
+                r"WITH x AS (SELECT 1) DELETE FROM t WHERE name = 'a\\b'", r#"WITH d AS (DELETE FROM t WHERE name = "a" RETURNING *) SELECT * FROM d"#, r#"PREPARE p AS DELETE FROM t WHERE name = "a""#, r"EXPLAIN DELETE FROM t WHERE name = 'a\\b'"] {
+                for sql in [write.to_string(), format!("SELECT 1; {write}"), format!("SELECT ';'; /* b; c */ {write};"), format!("; -- b\n{write}")] {
+                    assert_eq!(crate::codes::of(&written_as_read(&sql).expect_err(&sql)), "0A000", "{sql}");
+                }
+            }
         });
         at.end(&s);
     }

@@ -1130,12 +1130,16 @@ async fn apply(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Who, applier
 /// its own name: making the project true takes an admin's statements, and the record keeps who asked.
 /// This span is also where that admin right ends: a procedure it starts would outlive it (`routines::start`).
 async fn making(app: &App, p: &Project, plan: &Plan, ask: &Ask, who: Who, applier: bool) -> Result<Record> {
-    let admin = admin_for(&who, applier);
-    let as_who = match &admin {
-        Some(me) => Who { role: crate::auth::Role::Admin, scope: me.scope.clone(), ..who }, // (its statements plan as the admin's: whole)
+    crate::protect::APPLYING.scope((), claim_to_record(app, p, plan, ask, raised(who, applier))).await
+}
+
+/// Who an apply's statements run for: an APPLY holder below admin with an admin's role and scope (`admin_for`: they plan as
+/// the admin's, whole), its sign-in kept (`Who::by`); anyone else as they came.
+fn raised(who: Who, applier: bool) -> Who {
+    match admin_for(&who, applier) {
+        Some(me) => Who { role: me.role, scope: me.scope, ..who },
         None => who,
-    };
-    crate::protect::APPLYING.scope((), claim_to_record(app, p, plan, ask, as_who)).await
+    }
 }
 
 /// The admin an APPLY holder below admin acts as for an apply's statements, and for the migrations `capture`
@@ -1372,6 +1376,41 @@ mod tests {
     use super::*;
     use crate::applies::{keep, record_key};
 
+    /// The token lent to a Python procedure that a migration calls signs in whoever applies (`Who::lend`), here a user
+    /// with APPLY who may only read: under its own name, with the apply's admin's rights (`raised`), its requests the
+    /// apply's. Called outside an apply, the procedure has its caller's role and grants, and a call with less than its
+    /// sign-in's role lends that.
+    #[tokio::test]
+    async fn an_applys_python_code_calls_back_as_whoever_applies() {
+        use crate::auth::{Auth, Credential, Lease, Principal, Role};
+        // (whom the token signs in, as HTTP's guard asks it: `server::guard`)
+        async fn back(lake: &Lake, lease: &Lease) -> Principal {
+            crate::users::who_or_why(lake, &Auth::default(), &Credential::Token(lease.0.clone()), false).await.ok().expect("signed in while its call runs").at("http", None)
+        }
+        let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let grant = crate::users::Grant { privilege: "apply".into(), on: crate::users::On::Lake, columns: vec![], rows: None };
+        let scope = crate::rights::Scope::granted(std::sync::Arc::new(crate::users::Access::granted(vec![grant])));
+        let ann = Who::signed(Principal { name: "ann".into(), door: "http", scope, ..Principal::of(Role::Read) }.asking(), Role::Read, false);
+        assert!(applier(&ann.scope));
+
+        let lease = crate::protect::APPLYING.sync_scope((), || raised(ann.clone(), true).lend(&lake));
+        let by = back(&lake, &lease).await;
+        assert_eq!((by.user(), by.role), ("ann".to_string(), Role::Admin), "whoever applies, never the node");
+        assert!(by.superuser() && !by.operator, "the apply's admin's rights, not those of whoever runs the nodes");
+        assert!(crate::auth::lent_applying(&lake, Some(lease.0.as_str())), "its requests are the apply's");
+        assert!(by.role >= Auth::needed("/sql", "POST") && by.role >= Auth::needed("/append/t", "POST"), "its client's routes let it in");
+
+        let lease = ann.lend(&lake);
+        let by = back(&lake, &lease).await;
+        assert_eq!((by.user(), by.role, by.scope.whole()), ("ann".to_string(), Role::Read, false), "outside an apply: its caller's own");
+        assert!(!crate::auth::lent_applying(&lake, Some(lease.0.as_str())));
+
+        let boss = Principal { name: "boss".into(), door: "http", ..Principal::of(Role::Admin) }.asking();
+        let lease = Who::signed(boss, Role::Read, false).lend(&lake);
+        let by = back(&lake, &lease).await;
+        assert_eq!((by.user(), by.role), ("boss".to_string(), Role::Read), "a call that may only read lends no more");
+    }
+
     #[test]
     fn a_new_database_is_one_nothing_made() {
         let r = |status: &str, new: bool| Record { project: "sales".into(), status: status.into(), new, ..Default::default() };
@@ -1498,7 +1537,7 @@ mod tests {
     /// statement the one written, so a second apply has nothing to do (it made it again, and was refused, before).
     #[tokio::test]
     async fn a_topic_fed_view_is_a_materialized_view() {
-        crate::auth::as_node(topic_fed()).await
+        topic_fed().await
     }
 
     /// A plain view over a materialized view follows it: an apply that makes the view again drops the plain view first (and makes
@@ -1506,7 +1545,7 @@ mod tests {
     /// still there, as `DROP VIEW` and `DROP MATERIALIZED VIEW` now refuse.
     #[tokio::test]
     async fn a_plain_view_over_a_materialized_view_follows_it() {
-        crate::auth::as_node(async {
+        async {
             let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
             let node = crate::auth::Principal::node();
             crate::write::create_table(&lake, "t", r#"{"columns": [["x", "Int64"]]}"#).await.unwrap();
@@ -1524,7 +1563,7 @@ mod tests {
             let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w")];
             let order: Vec<String> = readers_first(&lake, gone).await.unwrap().into_iter().map(|s| s.name).collect();
             assert_eq!(order, ["w", "pv", "mv", "t"], "each after what reads it");
-        })
+        }
         .await
     }
 
@@ -1532,7 +1571,7 @@ mod tests {
     /// statement that made it has nothing to change.
     #[tokio::test]
     async fn a_partition_of_quoted_names_is_kept_raw_and_applies_as_no_change() {
-        crate::auth::as_node(async {
+        async {
             let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
             let scope = crate::rights::Scope::everything();
             let sql = r#"CREATE TABLE p ("Region" text, "order" date, id bigint) PARTITION BY ("Region", month("order"), bucket(2, ID))"#;
@@ -1542,7 +1581,7 @@ mod tests {
             assert_eq!(m.partition.as_deref(), Some("Region, month(order), bucket(2, id)"));
             let d = Declared { kind: Kind::named("table"), name: "p".into(), sql: sql.into(), file: String::new(), print: String::new() };
             assert_eq!(table_change(&lake, &d, &m, &scope).await.unwrap(), Vec::<String>::new());
-        })
+        }
         .await
     }
 
@@ -1561,7 +1600,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_apply_keeps_the_hand_version_it_replaces() {
-        crate::auth::as_node(async {
+        async {
             let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
             let node = crate::auth::Principal::node();
             let mut files = BTreeMap::new();
@@ -1589,13 +1628,13 @@ mod tests {
             let j = step_json(s);
             assert_eq!(j["drift"], true);
             assert!(j["replaced"].as_str().is_some_and(|r| r.contains('2')), "{j}");
-        })
+        }
         .await
     }
 
     #[tokio::test]
     async fn a_missing_secret_is_made_though_the_record_has_it() {
-        crate::auth::as_node(async {
+        async {
             let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
             let scope = crate::rights::Scope::everything();
             let toml = ("pondra.toml".to_string(), "[project]\nname = \"sales\"\n".to_string());
@@ -1615,7 +1654,7 @@ mod tests {
             let there = plan(&lake, &p, false, false, &scope).await.unwrap();
             assert!(!made(&there) && !dropped(&there));
             assert!(dropped(&plan(&lake, &empty, true, false, &scope).await.unwrap()));
-        })
+        }
         .await
     }
 
