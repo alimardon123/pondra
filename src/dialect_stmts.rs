@@ -88,7 +88,7 @@ fn start(s: &[Token], first: &str) -> Option<String> {
             // (the table between the parentheses, as written: `'orders'` or `sales.orders`)
             let table = match (s.get(2), s.iter().position(|t| *t == Token::RParen)) {
                 (Some(Token::LParen), Some(close)) if close > 3 || (close == 3 && s.len() > 3) => match &s[3..close] {
-                    [Token::SingleQuotedString(q)] => q.clone(),
+                    [Token::SingleQuotedString(q) | Token::EscapedStringLiteral(q)] => q.clone(),
                     inner => inner.iter().map(|t| t.to_string()).collect(),
                 },
                 _ => "t".to_string(),

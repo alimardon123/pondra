@@ -551,7 +551,7 @@ fn task_options(p: &mut Parser) -> Result<TaskOptions> {
         let k = p.parse_identifier()?.value.to_lowercase();
         p.expect_token(&Token::Eq)?;
         let v = match p.next_token().token {
-            Token::SingleQuotedString(s) | Token::Number(s, _) => s,
+            Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::Number(s, _) => s,
             Token::Word(w) => w.value,
             t => bail!("{k}: a value, not {t} (a number, a word or 'text' in quotes, such as 3, immutable or '10 minutes')"),
         };

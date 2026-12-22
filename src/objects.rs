@@ -799,7 +799,7 @@ fn comment_of(rest: &str) -> Result<(String, Option<String>)> {
     p.expect_keyword_is(Keyword::IS)?;
     let text = match p.next_token().token {
         Token::Word(w) if w.keyword == Keyword::NULL => None,
-        Token::SingleQuotedString(s) => Some(s),
+        Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) => Some(s),
         Token::DollarQuotedString(s) => Some(s.value),
         t => bail!("a string or NULL, not {t}"),
     };

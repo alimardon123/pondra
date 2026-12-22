@@ -162,7 +162,7 @@ fn keyword(t: Option<&Token>, word: &str) -> bool {
 fn name_of(t: Option<&Token>) -> Option<String> {
     match t? {
         Token::Word(w) => Some(w.value.clone()),
-        Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => Some(s.clone()),
+        Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::DoubleQuotedString(s) => Some(s.clone()),
         _ => None,
     }
 }
@@ -171,7 +171,7 @@ fn name_of(t: Option<&Token>) -> Option<String> {
 fn source(t: Option<&Token>) -> Option<Origin> {
     let (text, bare) = match t? {
         Token::Word(w) => (w.value.clone(), w.quote_style.is_none()),
-        Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => (s.clone(), false),
+        Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::DoubleQuotedString(s) => (s.clone(), false),
         _ => return None,
     };
     Some(match (REPOS.contains(&text.to_lowercase().as_str()), bare) {

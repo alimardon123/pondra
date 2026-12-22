@@ -1044,7 +1044,7 @@ pub fn statement(sql: &str) -> Option<crate::write::Stmt> {
     loop {
         let (Ok(k), v) = (p.parse_identifier(), p.next_token().token) else { return invalid(usage.into()) };
         let v = match v {
-            Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+            Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
             Token::Word(w) => w.value,
             t => return invalid(format!("{}: a value, not {t} ({usage})", k.value)),
         };
@@ -1082,7 +1082,7 @@ fn attach_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Optio
         let v = match p.peek_token().token {
             Token::Comma | Token::RParen => "true".to_string(),
             _ => match p.next_token().token {
-                Token::SingleQuotedString(s) | Token::Number(s, _) => s,
+                Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::Number(s, _) => s,
                 Token::Word(w) => w.value,
                 t => return Some(crate::write::Stmt::Invalid(format!("{}: a value, not {t} ({usage})", k.value))),
             },
@@ -1200,7 +1200,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
                     Err(e) => return invalid(e.to_string()),
                 },
                 _ => match p.next_token().token {
-                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+                    Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
                     Token::Word(w) => w.value,
                     t => return invalid(format!("{}: a value, not {t}", k.value)),
                 },
@@ -1286,7 +1286,7 @@ fn copy_into_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Op
             let v = match p.peek_token().token {
                 Token::Comma | Token::RParen => "true".to_string(),
                 _ => match p.next_token().token {
-                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+                    Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
                     Token::Word(w) => w.value,
                     t => return invalid(format!("{}: a value, not {t}", k.value)),
                 },

@@ -148,7 +148,7 @@ pub fn text_of(p: &mut Parser) -> Result<Option<String>> {
             p.next_token();
             Some(s.value)
         }
-        Token::SingleQuotedString(s) => {
+        Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) => {
             p.next_token();
             Some(s)
         }
@@ -248,7 +248,7 @@ fn options(p: &mut Parser, o: &mut Options) -> Result<()> {
         let k = p.parse_identifier()?.value.to_lowercase();
         let v = match p.consume_token(&Token::Eq) {
             true => match p.next_token().token {
-                Token::SingleQuotedString(s) | Token::Number(s, _) => s,
+                Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::Number(s, _) => s,
                 Token::Word(w) => w.value.to_lowercase(),
                 t => bail!("{k}: a value, not {t} (a number, a word or 'text' in quotes, such as 3, immutable or '10 minutes')"),
             },

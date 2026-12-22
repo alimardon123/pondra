@@ -177,7 +177,7 @@ impl Words {
                 Token::Whitespace(_) => continue,
                 Token::Word(w) if w.quote_style.is_some() => W::Word(w.value, true),
                 Token::Word(w) => W::Word(w.value.to_lowercase(), false),
-                Token::SingleQuotedString(s) => W::Str(s),
+                Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) => W::Str(s),
                 Token::Number(n, _) => W::Num(n),
                 Token::Comma => W::Sym(','),
                 Token::LParen => W::Sym('('),

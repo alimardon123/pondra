@@ -902,7 +902,7 @@ fn labels(sql: &str) -> Vec<String> {
     let solid: Vec<Token> = tokens.into_iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
     let at = solid.iter().position(|t| matches!(t, Token::Word(w) if w.value.eq_ignore_ascii_case("enum"))).map_or(solid.len(), |i| i + 1);
     solid[at..].iter().take_while(|t| !matches!(t, Token::RParen)).filter_map(|t| match t {
-        Token::SingleQuotedString(s) => Some(s.clone()),
+        Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) => Some(s.clone()),
         _ => None,
     }).collect()
 }

@@ -120,8 +120,8 @@ fn as_of(sql: &str) -> Cow<'_, str> {
             continue;
         }
         let end = match solid.get(at).map(|t| &t.token) {
-            Some(Token::Number(..) | Token::SingleQuotedString(_) | Token::Placeholder(_)) => at,
-            Some(Token::Word(_)) if matches!(solid.get(at + 1).map(|t| &t.token), Some(Token::SingleQuotedString(_))) => at + 1, // (TIMESTAMP '…')
+            Some(Token::Number(..) | Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::Placeholder(_)) => at,
+            Some(Token::Word(_)) if matches!(solid.get(at + 1).map(|t| &t.token), Some(Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_))) => at + 1, // (TIMESTAMP '…')
             // (`(an expression)`, or a call: BigQuery's `FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(…)`, `… AS OF now()`)
             Some(Token::LParen) | Some(Token::Word(_)) if matches!(solid[at].token, Token::LParen) || matches!(solid.get(at + 1).map(|t| &t.token), Some(Token::LParen)) => {
                 let open = if matches!(solid[at].token, Token::LParen) { at } else { at + 1 };
