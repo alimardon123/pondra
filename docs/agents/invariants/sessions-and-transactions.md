@@ -20,6 +20,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    snapshot of its first statement. A statement writes in its own transaction alone (`txn::its_own`): the one it began in,
    or one the statements sent with it began since. One begun outside it, or stopped, is refused where it comes to write
    (`with_own`) and where it keeps its rows (`still`); a new thing a transaction keeps asks the same.
+   The rows its INSERTs keep in memory have a COPY's room (`insert_room`, `copy_room`): a quarter of the node's memory for
+   queries, refused past it (53200).
    `tools/harness.py begin`; `tools/bench/pgbench.py`; `a_statement_keeps_nothing_in_a_transaction_that_isnt_its_own`.
 188. **A session's settings are checked as they are set, and travel with its queries only**
    (`set.rs`, round 31): `SET datafusion.*` is validated against DataFusion's options and

@@ -40761,6 +40761,25 @@ def answers_big():
         peak_csv = vm_hwm(node.p.pid)
         checks[f"an answer of {streamed_rows:,} rows, past the node's memory for queries, goes as CSV from its plan at a peak of {peak_csv >> 20} MB: {outcome}; under the 3M-row answer held whole ({peak_whole >> 20} MB)"] = (
             resp.status == 200 and not pending and lines_read == streamed_rows and sums_ok and peak_csv < peak_whole)
+
+        # A transaction's INSERTs keep their rows in memory until COMMIT, as its COPY does, and may take as much: a quarter of
+        # the node's memory for queries, 64 MB here. Two INSERTs of 40 MB pass it (they were kept, however many came); two whose
+        # first rows the transaction deleted don't.
+        def said(q):
+            conn = http_client.HTTPConnection("127.0.0.1", A.port + 5, timeout=300)
+            conn.request("POST", "/sql", q.encode(), {"x-pondra-session": "inserts-kept-01"})
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            return resp.getheader("x-pondra-sqlstate") or resp.status
+
+        add = "INSERT INTO kept_rows SELECT value, repeat('x', 1000) FROM generate_series(1, 40000) AS g(value)"
+        said("CREATE TABLE kept_rows (a BIGINT, s VARCHAR)")
+        past = [said(q) for q in ("BEGIN", add, add, "ROLLBACK")]
+        within = [said(q) for q in ("BEGIN", add, "DELETE FROM kept_rows", add, "COMMIT")]
+        left = sql(A.port + 5, "SELECT count(*) AS n FROM kept_rows")
+        checks[f"a transaction's INSERTs past a quarter of the node's memory for queries are refused, as its COPY is ({past}); rows it deleted don't count ({within}, {left})"] = (
+            past == [200, 200, "53200", 200] and within == [200] * 5 and left == [{"n": 40000}])
     finally:
         node.kill()
 

@@ -334,6 +334,7 @@ struct Txn {
     owed: Owed,             // what its end leaves to do in its session
     alone: bool,            // one write's own (`as_one`): its session's implicit block, where it has one, keeps what it owes (`owing`)
     implicit: Option<Implicit>, // the statements' of an implicit block (`together`): none to a transaction's words, and a BEGIN makes it its client's
+    inserted: usize,        // the bytes of the rows its INSERTs gave it, at least those it still holds of them (`insert_room`)
 }
 
 /// What an end leaves to do in its session (`After`): an open transaction's, or an implicit block's (`Block`).
@@ -1060,6 +1061,27 @@ fn copy_room(kept: usize) -> Result<()> {
     let room = crate::store::memory_limit() / 4;
     if kept > room {
         return Err(crate::codes::coded("53200", format!("a COPY in a transaction keeps its rows in memory until COMMIT, and this one's passed {} MB, a quarter of the node's memory for queries: COPY outside the transaction, where its rows stream to the table, or {}", room >> 20, crate::env::raise_memory())));
+    }
+    Ok(())
+}
+
+/// The rows of a transaction's INSERTs wait in memory as a COPY's do, and may take as much (`room`: `copy_room`'s), all of them
+/// together, `more` bytes of the statement that comes to keep its own included; past it that INSERT is refused (53200). They are
+/// counted as they come, and only a count past the room looks at what the transaction still holds: a row it deleted, wrote
+/// again or rolled back to a savepoint counts no more. Not where its client began none: statements sent together land what they
+/// hold (`together`), and a write that runs as one of its own holds what it answers.
+fn insert_room(t: &mut Txn, more: usize, room: impl FnOnce() -> usize) -> Result<()> {
+    t.inserted += more;
+    if t.alone || t.implicit.is_some() || t.inserted < 1 << 20 {
+        return Ok(()); // (a small transaction doesn't ask what the node has)
+    }
+    let room = room();
+    if t.inserted > room {
+        let held: usize = t.tables.values().flat_map(|c| &c.new).map(RecordBatch::get_array_memory_size).sum();
+        t.inserted = t.inserted.min(held + more);
+    }
+    if t.inserted > room {
+        return Err(crate::codes::coded("53200", format!("a transaction's INSERTs keep their rows in memory until COMMIT, and this one's passed {} MB, a quarter of the node's memory for queries: COMMIT more often, load them outside the transaction, where they stream to the table, or {}", room >> 20, crate::env::raise_memory())));
     }
     Ok(())
 }
@@ -2254,7 +2276,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let txn = Txn {
         id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: implicit.is_some(), leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit,
+        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0,
     };
     book.txns.insert(s.to_string(), txn);
     if idle.after < idle_limit() {
@@ -3577,9 +3599,13 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
         }
     };
     kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
+    let bytes = |rows: &[RecordBatch]| rows.iter().map(RecordBatch::get_array_memory_size).sum::<usize>();
+    if matches!(stmt, Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Merge(_)) {
+        with_txn(|t| insert_room(t, bytes(&new), || crate::store::memory_limit() / 4)).transpose()?;
+    }
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
-    with_txn(|t| if let Some(i) = &mut t.implicit { i.held += old.iter().chain(&new).map(RecordBatch::get_array_memory_size).sum::<usize>() });
+    with_txn(|t| if let Some(i) = &mut t.implicit { i.held += bytes(&old) + bytes(&new) });
     keep(&name, &stored, old, new, writer.rules(), at, keys, &id)?;
     Ok(Some(out))
 }
@@ -5705,7 +5731,7 @@ mod tests {
         Txn {
             id: id.into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
         }
     }
 
@@ -5754,6 +5780,27 @@ mod tests {
         assert_eq!((crate::landing::within(mark.clone(), keeps(None)).await.as_str(), crate::landing::within(mark, still()).await), ("57014", Err("57014")));
     }
 
+    /// A transaction's INSERTs are refused (53200) once the rows it holds of them pass what a COPY's may take (`insert_room`): all
+    /// of them together, but none it holds no more; a write alone and statements sent together are never refused for it.
+    #[test]
+    fn a_transactions_inserts_have_a_copys_room() {
+        let at = crate::temp::Sessions::default();
+        let rows = RecordBatch::try_from_iter([(crate::text::ROW_ID, Arc::new(Int64Array::from_iter_values(0..1 << 17)) as ArrayRef)]).expect("a batch");
+        let (more, mut t) = (rows.get_array_memory_size(), open(&at, "t"));
+        let adds = |t: &mut Txn| {
+            let said = insert_room(t, more, || 3 * more - 1).map_err(|e| crate::codes::of(&e));
+            if said.is_ok() {
+                t.tables.entry("t".into()).or_default().new.push(rows.clone());
+            }
+            said
+        };
+        assert_eq!([adds(&mut t), adds(&mut t), adds(&mut t)], [Ok(()), Ok(()), Err("53200")], "the third passes it");
+        t.tables.get_mut("t").expect("its rows").new.pop();
+        assert_eq!([adds(&mut t), adds(&mut t)], [Ok(()), Err("53200")], "one of them went, as a DELETE or a ROLLBACK TO takes it");
+        t.alone = true;
+        assert_eq!(adds(&mut t), Ok(()), "a write alone");
+    }
+
     /// A transaction at work (ADR-079): open, and busy, talking or quiet under `WORKING`. `working` counts them, and `works`
     /// asks one session's, its own message aside; an idle or ended one, or none, is not.
     #[cfg(feature = "doors")]
@@ -5786,7 +5833,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -5856,7 +5903,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named::new("ann~t".into(), at.clone()));

@@ -729,7 +729,8 @@ is kept as an upsert of its rows, as it writes them outside a transaction: a key
 column the `COPY` doesn't give takes its default), and a key it gives twice keeps its last row. Nothing is
 read or locked for it until `COMMIT`, so it takes about as long as outside a transaction. Its rows wait
 in memory until `COMMIT`, up to a quarter of the node's memory for queries: a bigger load is refused
-(`53200`), and runs outside a transaction, where its rows stream. A `COPY` into a merge table or one with an
+(`53200`), and runs outside a transaction, where its rows stream. The rows of a transaction's `INSERT`s may take
+as much, all of them together. A `COPY` into a merge table or one with an
 enforced `UNIQUE` runs at once, with a notice that says so.
 
 Two kinds of DDL are refused (`0A000`): DDL that runs at once on a table the transaction has already written
