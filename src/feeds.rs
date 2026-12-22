@@ -52,6 +52,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &s
     let meta = { let mut entry = TableMeta::with_columns(columns); entry.publish = crate::store::default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (feed_key(name), json(&feed))], &offsets).await?;
     crate::log::forget_producers(lake, offsets.into_iter().map(|k| k[2..].to_string())); // (the log forgets the old seqs, or the new feed's first append is refused)
+    crate::jobs::records_changed(lake, PREFIXES[0].prefix); // (its consumers start now)
     Ok(())
 }
 

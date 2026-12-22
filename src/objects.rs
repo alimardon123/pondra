@@ -559,7 +559,7 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
     let mut s = format!("CREATE TABLE {name} (\n  {}\n)", parts.join(",\n  "));
     if let Some(f) = m.kept_by() { s += &format!("\nUSING {f}"); } // (I9c: Pondra's own prints none, so goldens stay)
     if let Some(p) = &m.partition {
-        let p = crate::partition::renamed(p, |c| ident(c)); // (its columns as SQL writes them, quoted where it needs)
+        let p = crate::partition::written(p, |c| ident(c)); // (its columns as SQL writes them, quoted where it needs)
         match crate::partition::Spec::parse(&p).is_ok_and(|s| s.fields.len() > 1) {
             true => s += &format!("\nPARTITION BY ({p})"),
             false => s += &format!("\nPARTITION BY {p}"),
@@ -643,7 +643,7 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     }
     if let Some(jn) = &v.join {
         with.push("join = 'streams'".into());
-        with.extend((!jn.time.is_empty()).then(|| format!("time = {}", literal(&jn.time.join(", ")))));
+        with.extend((!jn.time.is_empty()).then(|| format!("time = {}", literal(&crate::text::list_of(&jn.time)))));
         with.extend(jn.within_secs.map(|w| format!("within_secs = {w}")));
     }
     // (a history view: its key in its list and SCD type 2 (M10), its deletes' condition taken back out of its query)

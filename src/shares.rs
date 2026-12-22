@@ -492,10 +492,19 @@ fn partitions_of(table: &str, meta: &TableMeta, asked: Vec<(String, String)>) ->
     }
     let partition = meta.sql_partition();
     let spec = partition.as_deref().with_context(|| format!("{table} has no partition_by: share it whole, or a materialized view of the rows"))?;
-    ensure!(!spec.contains('('), "{table} is partitioned by {spec}: a share takes partitions of a table partitioned by a column; a materialized view takes any rows");
+    let column = column_of(spec);
+    ensure!(column.is_some(), "{table} is partitioned by {spec}: a share takes partitions of a table partitioned by a column; a materialized view takes any rows");
     ensure!(meta.key.is_empty(), "{table} is keyed, and its rows move between partitions: share it whole, or a materialized view of the rows");
     ensure!(meta.specs.is_empty(), "{table}'s partition_by changed, so its older files aren't split by {spec}: share it whole, or a materialized view of the rows");
-    asked.into_iter().map(|(c, v)| { ensure!(c == spec, "{table} is partitioned by {spec}, not {c}"); Ok(v) }).collect()
+    asked.into_iter().map(|(c, v)| { ensure!(Some(&c) == column.as_ref(), "{table} is partitioned by {spec}, not {c}"); Ok(v) }).collect()
+}
+
+/// The column `spec` (a table's `partition_by`) splits by, if it is one column as it is: what a share's partitions are of.
+fn column_of(spec: &str) -> Option<String> {
+    match crate::partition::Spec::parse(spec).ok()?.fields {
+        f if f.len() != 1 => None,
+        mut f => f.pop().filter(|f| f.transform == crate::partition::Transform::Identity).map(|f| f.column),
+    }
 }
 
 /// Every file of `table` (current, and replaced but kept), by key, with its value of the column a share's partitions are
@@ -510,10 +519,7 @@ pub async fn file_partitions(lake: &Lake, table: &str) -> Result<std::collection
     // (a share takes partitions of a table partitioned by one column, before any ALTER of its partition_by: `partitions_of`,
     // so spec 0's; a file split by a later spec is in them by that column's value under its own, and left out if it has none)
     let first = if meta.spec == 0 { meta.partition.clone() } else { meta.specs.get(&0).cloned() };
-    let column = first.and_then(|p| crate::partition::Spec::parse(&p).ok()).and_then(|s| match &s.fields[..] {
-        [f] if f.transform == crate::partition::Transform::Identity => Some(f.column.clone()),
-        _ => None,
-    });
+    let column = first.and_then(|p| column_of(&p));
     Ok(all.into_iter().filter_map(|f| {
         let spec = crate::partition::Spec::parse(meta.spec_of(&f)?).ok()?;
         let i = spec.fields.iter().position(|s| s.transform == crate::partition::Transform::Identity && Some(&s.column) == column.as_ref())?;
@@ -642,7 +648,7 @@ async fn share_sql(lake: &Lake, name: &str, s: &crate::shares::Share) -> Result<
     for t in &s.tables {
         let mut add = format!("ALTER SHARE {} ADD TABLE {}", crate::objects::ident(name), crate::objects::name_sql(&t.table));
         if !t.partitions.is_empty() {
-            let column = lake.cat.meta(&crate::store::table_key(&t.table)).await?.and_then(|m| m.sql_partition()).unwrap_or_default();
+            let column = lake.cat.meta(&crate::store::table_key(&t.table)).await?.and_then(|m| column_of(&m.sql_partition()?)).unwrap_or_default();
             add += &format!(" PARTITION {}", t.partitions.iter().map(|v| format!("({} = {})", crate::objects::ident(&column), crate::objects::literal(v))).collect::<Vec<_>>().join(", "));
         }
         if (t.schema.as_str(), t.name.as_str()) != crate::text::split(&t.table) {
@@ -674,6 +680,14 @@ mod tests {
             Some(crate::write::Stmt::Invalid(e)) => panic!("{sql}: {e}"),
             _ => panic!("{sql}: not taken"),
         }
+    }
+
+    /// A share takes partitions of a table partitioned by one column, whatever its name holds.
+    #[test]
+    fn a_shares_partitions_are_of_one_column() {
+        assert_eq!(column_of(r#""Reg,ion (EU)""#).as_deref(), Some("Reg,ion (EU)"));
+        assert_eq!(column_of("region").as_deref(), Some("region"));
+        assert_eq!((column_of("day(ts)"), column_of("a, b"), column_of("")), (None, None, None));
     }
 
     #[test]

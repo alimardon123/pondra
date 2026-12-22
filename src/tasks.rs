@@ -289,7 +289,9 @@ pub async fn create(lake: &Lake, name: &str, task: &Task, scope: &crate::rights:
         let columns = out.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
         puts.push((table_key(&task.target), json(&{ let mut entry = TableMeta::with_columns(columns); entry.key = task.key.clone(); entry.publish = default_publish(); entry })));
     }
-    lake.cat.commit(puts, &[]).await
+    lake.cat.commit(puts, &[]).await?;
+    crate::jobs::records_changed(lake, STREAMS.prefix); // (its first run now, over the rows its source has)
+    Ok(())
 }
 
 /// Whether a streaming task of this name is there (`DROP TASK` drops one of either kind).

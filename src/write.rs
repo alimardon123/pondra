@@ -1069,7 +1069,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             }
             [ast::AlterTableOperation::SwapWith { table_name }] => Stmt::Ddl(vec![Ddl::Swap { name: object(&a.name), with: object(table_name) }]),
             // Snowflake's and Databricks' `ALTER TABLE t CLUSTER BY (a, b)`: `SET (cluster_by = 'a, b')`.
-            [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), exprs.iter().flat_map(cluster_names).collect::<Vec<_>>().join(", "))], false),
+            [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), crate::text::list_of(&exprs.iter().flat_map(cluster_names).collect::<Vec<_>>()))], false),
             // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`)
             [ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if !crate::constraints::informational(&p.characteristics) => {
                 match p.columns.iter().map(|i| match &i.column.expr { ast::Expr::Identifier(c) => Some(ident(c)), _ => None }).collect::<Option<Vec<_>>>() {
@@ -1735,7 +1735,6 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
             if options.iter().any(|(k, _)| k == "table_format") {
                 return Err(crate::codes::coded("0A000", format!("ALTER TABLE {table} SET USING …: a table is given to another format by its own database's leader: run it from a node of that database that reaches its leader")));
             }
-            let list = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
             let mut taken = vec![];
             let mut off: Vec<String> = vec![];
             for (k, v) in options {
@@ -1745,7 +1744,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
                     continue; // (Postgres's own, for its heap: kept nowhere, as CREATE TABLE … WITH takes them)
                 }
                 match k.as_str() {
-                    "publish" | "cluster_by" => spec[k] = j!(list(v)),
+                    "publish" | "cluster_by" => spec[k] = j!(crate::text::names(v)),
                     "ttl" | "order_by" | "retention" | "file_format" if v.is_empty() => off.push(k.clone()), // (taken off: `create_table`; `RESET (ttl)` too, `about::read`)
                     "ttl" | "order_by" | "retention" | "file_format" => spec[k.as_str()] = j!(v),
                     "partition_by" => spec[k.as_str()] = j!(v), // ('' for none: `create_table`)
@@ -4866,13 +4865,13 @@ async fn across(dir: &str, r: &crate::reaches::Reach, req: Option<Request>, node
 
 pub async fn post(node: &NodeState, addr: &str, r: &Request) -> Result<Value> { post_as(node, addr, r, None).await }
 
-/// What a follower's request tells its leader of who made its rows (W1, `log::By`): `by` once the lake is at
-/// `format::AUTHORS`, whose every node's leader reads it; None before (or when the format can't be read), where a leader
-/// from before refuses whole a transaction's commit or a change that names one (`txn::Commit::sent`'s unknown field, a
-/// change's fourth part).
-pub(crate) async fn to_leader(lake: &Lake, by: Option<crate::log::By>) -> Option<crate::log::By> {
-    let at = by.is_some() && crate::format::at_authors(&lake.cat).await;
-    by.filter(|_| at)
+/// What a follower's request tells its leader beside its rows (who made them, W1, `log::By`; the table a transaction read
+/// them of, `txn::Reads::of`): `told` once the lake is at `format::AUTHORS`, whose every node's leader reads it; None before
+/// (or when the format can't be read), where a leader from before refuses whole a transaction's commit or a change that
+/// carries it (`txn::Commit::sent`'s unknown field, a change's fourth part).
+pub(crate) async fn to_leader<T>(lake: &Lake, told: Option<T>) -> Option<T> {
+    let at = told.is_some() && crate::format::at_authors(&lake.cat).await;
+    told.filter(|_| at)
 }
 
 /// The change `sql` for `target`'s leader, which plans it as this session would: with who made its rows, and what the session
