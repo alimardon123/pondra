@@ -1899,9 +1899,9 @@ mod tests {
         (m.keys().append_value("a"), m.values().append_value(9007199254740993));
         m.append(true)?;
         let small_list = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1), Some(2)])]);
-        let row = RecordBatch::try_from_iter([
-            ("d", Arc::new(decimal_list) as ArrayRef), ("b", Arc::new(big_list) as ArrayRef), ("s", Arc::new(struct_x) as ArrayRef),
-            ("m", Arc::new(m.finish()) as ArrayRef), ("l", Arc::new(small_list) as ArrayRef),
+        let row = RecordBatch::try_from_iter_with_nullable([
+            ("d", Arc::new(decimal_list) as ArrayRef, true), ("b", Arc::new(big_list) as ArrayRef, true), ("s", Arc::new(struct_x) as ArrayRef, true),
+            ("m", Arc::new(m.finish()) as ArrayRef, true), ("l", Arc::new(small_list) as ArrayRef, true),
         ])?;
         let nulls = RecordBatch::try_new(row.schema(), row.columns().iter().map(|c| new_null_array(c.data_type(), 1)).collect())?;
         let answer: Value = serde_json::from_slice(&typed(&[row, nulls], SHOWN, &|_| None)?)?;
