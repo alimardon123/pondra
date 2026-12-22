@@ -1924,6 +1924,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     let requirements = rules.iter().position(|r| r.name() == "EnsureRequirements").unwrap_or(0);
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
     rules.push(Arc::new(crate::held::LeanSorts)); // (a sort of strings hands up its own rows' strings: `held::LeanExec`)
+    rules.push(Arc::new(crate::held::LeanBuilds)); // (and a join whose rows another join gathers; after it: below a lean sort nothing is asked)
     let sanity = rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len());
     rules.insert(sanity, looked(Arc::new(crate::morsels::Morsels))); // (after the exchanges and the scans' ranges are in place)
     rules.push(Arc::new(crate::held::HeldValues)); // (after the exchanges: its pair goes around the aggregate, above them)

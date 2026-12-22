@@ -31,7 +31,6 @@ use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, SpillFile, TaskContext};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -315,7 +314,7 @@ fn source(leaf: &Arc<dyn ExecutionPlan>) -> String {
     let columns: Vec<String> = leaf.schema().fields().iter().map(|f| format!("{}: {}", f.name(), f.data_type())).collect();
     let at = match leaf.downcast_ref::<DataSourceExec>().map(|s| s.data_source()) {
         Some(s) if s.downcast_ref::<FileScanConfig>().is_some() => String::new(),
-        Some(s) => match (crate::hot::identity(s.as_ref()), s.downcast_ref::<MemorySourceConfig>()) {
+        Some(s) => match (crate::hot::identity(s.as_ref()), crate::log_rows::in_memory(s.as_ref())) {
             (Some(hot), _) => hot,
             (None, Some(m)) => {
                 let arrays = m.partitions().iter().flatten().map(|b| (b.num_rows(), b.columns().iter().map(|c| Arc::as_ptr(c) as *const () as usize).collect()));

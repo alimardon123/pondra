@@ -199,7 +199,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    followers' object writes), the rows, ids and one version, "a GROUP BY is written by one node", "a
    history view spread == one node…", "nothing fell back… (a spread query naming _row_id too)".
 229. **A table's kept log tail holds for one `tiered` mark and one read schema, and a query reads only
-   the part its snapshot covers** (`query::Tail`, `tail_rows`): it grows only by the segments after
+   the part its snapshot covers** (`query::Tail`, `tail_bounded`): it grows only by the segments after
    `through`, in order; a query as of an older commit (a transaction's snapshot, a spread query's
    slice) takes the rows up to its segment (`ends`), never a later one's; a slice read at an older
    mark never replaces the node's own; a node keeps 128 MB of tails at most. An append table that
@@ -212,6 +212,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    commit that moved it (`Lake::arrived`), read or not: kept until a read, a table only written after
    one read held them (`fluss_bench.py`: 267 MB of a node's 740 once idle). `harness.py tails`:
    "decoded log rows go when their table is tiered, with no read since".
+526. **A scan of a table's log rows says what its files' scan says of their columns** (`log_rows::LogRows`): each
+   number's, date's and time's least and greatest value (from the batches' bounds, worked out once a batch), and the
+   distinct values the catalog knows. A union knows of a column only what all its parts do, so one row in the log had a
+   key taken for as many values as the table has rows, a star join for the rows of its dimension, and each join after
+   it held the big side. `a_star_over_rows_in_the_log_expects_every_row`: one row there, every row there, a changed row.
 288. **An answer is counted until it is sent, and a big one goes in pieces** (`query::collect`,
    `server::answer`, `stream`). A query's answer counts in the node's memory for queries as its
    batches come, each buffer once (`RecordBatchMemoryCounter`: a page's batches share their

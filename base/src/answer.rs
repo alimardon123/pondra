@@ -1238,13 +1238,13 @@ pub fn as_sent(b: RecordBatch, format: Option<&str>) -> RecordBatch {
 /// strings: those a filter, a limit or a slice kept a few rows of (decoded pages, a whole
 /// group's keys, the batch a shuffle cut it from). Arrow IPC sends every buffer a view points
 /// into, and a batch kept in memory holds them: a 10-row answer of ClickBench's was 220 MB.
+/// A buffer its views' list names more than once is named once (`lean`).
 pub fn compact(b: RecordBatch) -> RecordBatch {
     use datafusion::arrow::array::{Array, AsArray};
-    fn wasteful(held: &[datafusion::arrow::buffer::Buffer], used: usize) -> bool { held.iter().map(|b| b.len()).sum::<usize>() > 2 * used + (8 << 10) }
     let lean = |c: &ArrayRef| -> Option<ArrayRef> {
         match c.data_type() {
-            DataType::Utf8View => Some(c.as_string_view()).filter(|v| wasteful(v.data_buffers(), v.total_buffer_bytes_used())).map(|v| Arc::new(v.gc()) as ArrayRef),
-            DataType::BinaryView => Some(c.as_binary_view()).filter(|v| wasteful(v.data_buffers(), v.total_buffer_bytes_used())).map(|v| Arc::new(v.gc()) as ArrayRef),
+            DataType::Utf8View => lean(c.as_string_view()).map(|v| Arc::new(v) as ArrayRef),
+            DataType::BinaryView => lean(c.as_binary_view()).map(|v| Arc::new(v) as ArrayRef),
             _ => None,
         }
     };
@@ -1254,6 +1254,36 @@ pub fn compact(b: RecordBatch) -> RecordBatch {
     }
     let columns = leaner.into_iter().zip(b.columns()).map(|(l, c)| l.unwrap_or_else(|| c.clone())).collect();
     RecordBatch::try_new_with_options(b.schema(), columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows()))).unwrap_or(b)
+}
+
+/// A column of views `compact`ed: its own rows' strings copied out where its buffers mostly hold others', else each buffer
+/// named once. None: it is so already. (Batches put end to end name a buffer they share once a batch, and views read out
+/// of them name them all: 25 batches, 25 times, and each join that gathers another's rows 25 times that. The fifth named
+/// one page 390,000 times in each batch it handed up.)
+fn lean<T: datafusion::arrow::datatypes::ByteViewType>(v: &datafusion::arrow::array::GenericByteViewArray<T>) -> Option<datafusion::arrow::array::GenericByteViewArray<T>> {
+    use datafusion::arrow::array::{Array, ByteView, GenericByteViewArray};
+    if v.data_buffers().is_empty() {
+        return None;
+    }
+    let (mut once, mut places, mut seen) = (vec![], Vec::with_capacity(v.data_buffers().len()), std::collections::HashMap::new());
+    for b in v.data_buffers() {
+        places.push(*seen.entry((b.as_ptr() as usize, b.len())).or_insert_with(|| {
+            once.push(b.clone());
+            once.len() as u32 - 1
+        }));
+    }
+    let used = v.total_buffer_bytes_used();
+    if used == 0 || once.iter().map(|b| b.len()).sum::<usize>() > 2 * used + (8 << 10) {
+        return Some(v.gc());
+    }
+    if once.len() == places.len() {
+        return None;
+    }
+    let placed = |view: &u128| match ByteView::from(*view) {
+        long if long.length > 12 => ByteView { buffer_index: places[long.buffer_index as usize], ..long }.as_u128(),
+        _ => *view, // (a string of up to 12 bytes is in its view)
+    };
+    GenericByteViewArray::try_new(v.views().iter().map(placed).collect::<Vec<u128>>().into(), once, v.nulls().cloned()).ok()
 }
 
 /// The name a table's columns record a type under (what `dtype` reads back): a list as `T[]`, a fixed-size list too
@@ -1527,6 +1557,23 @@ mod tests {
     use datafusion::arrow::datatypes::{Field, Fields};
     use datafusion::arrow::ipc::reader::StreamReader;
     use std::io::Cursor;
+
+    /// A batch read out of batches put end to end names each buffer they share once (`lean`), and none when its strings are
+    /// all short enough to be in their views; its values are the same, NULLs too.
+    #[test]
+    fn a_batch_names_each_buffer_of_its_strings_once() {
+        let batch = |texts: Vec<Option<String>>| RecordBatch::try_from_iter_with_nullable([("s", Arc::new(StringViewArray::from(texts)) as ArrayRef, true)]).unwrap();
+        let buffers = |b: &RecordBatch| b.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().data_buffers().len();
+        let long = |i: usize| (i % 5 != 0).then(|| format!("a text that is not in its view, {i}"));
+        let (a, b) = (batch((0..400).map(long).collect()), batch((400..800).map(long).collect()));
+        let shared = concat_batches(&a.schema(), [&a, &b, &a, &a, &b]).unwrap();
+        assert_eq!(buffers(&shared), 5);
+        let lean = compact(shared.clone());
+        assert_eq!((buffers(&lean), &lean), (2, &shared));
+        let short = batch((0..400).map(|i| Some(format!("{i}"))).chain([Some("one long text among the short ones".into())]).collect()).slice(0, 400);
+        assert_eq!(buffers(&short), 1);
+        assert_eq!((buffers(&compact(short.clone())), compact(short.clone())), (0, short));
+    }
 
     /// A map's JSON has its every entry, one whose value is NULL as `null` (arrow-json's own left it out, from `json` and
     /// `json_lines` alike), in a list too; a map whose keys aren't text has each key's JSON as text (arrow-json refused it).

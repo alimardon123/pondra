@@ -5,7 +5,8 @@
 //! strings its views point into are no longer uncounted; still uncounted: what DataFusion keeps inside a window beyond
 //! those rows (a frame's rows behind those given out, `WindowAggExec`'s concatenation, the view columns a partition key
 //! or a function reads, which stay views).
-//! `LeanExec` is the other operator here: a sort's output of strings holds only its own rows' strings (`LeanSorts`).
+//! `LeanExec` is the other operator here: a sort's output of strings holds only its own rows' strings (`LeanSorts`), and so
+//! does a join's whose rows another join gathers (`LeanBuilds`).
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -17,8 +18,11 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{cast, Column};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, CardinalityEffect};
+use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
@@ -463,8 +467,7 @@ impl PhysicalOptimizerRule for LeanSorts {
                 return Ok(Transformed::no(node));
             }
             let all_rows = node.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_none());
-            let strings = node.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Utf8View | DataType::BinaryView));
-            if all_rows && strings {
+            if all_rows && has_views(&node) {
                 let lean: Arc<dyn ExecutionPlan> = Arc::new(LeanExec { input: node, valued: None });
                 return Ok(Transformed::yes(lean));
             }
@@ -481,6 +484,44 @@ impl PhysicalOptimizerRule for LeanSorts {
         true
     }
 }
+
+/// Puts a `LeanExec` above each join whose rows a join above it gathers as its build side, and above those of a recursive
+/// query, whose next round gathers them. A join puts its build side's batches end to end, and each batch it hands up names
+/// every buffer of every string batch in there; gathered again, once for each batch. So the buffers a batch names grew by
+/// the build side's batches with each join: with 200,000 rows on the build side (25 batches), five joins took 0.6 s, six
+/// ran past 8 s and ten ran a node out of memory, and each batch counted all of them in the build's memory. An aggregate
+/// hands up strings of its own, so nothing is asked below it.
+#[derive(Debug)]
+pub struct LeanBuilds;
+
+impl LeanBuilds {
+    /// `node` with what it says done below it, and on it. `gathered`: rows that `node` hands up are gathered above.
+    fn below(node: Arc<dyn ExecutionPlan>, gathered: bool) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+        let join = node.is::<HashJoinExec>() || node.is::<NestedLoopJoinExec>() || node.is::<CrossJoinExec>();
+        let own = node.is::<AggregateExec>() || node.downcast_ref::<LeanExec>().is_some_and(|l| l.valued.is_none()); // (what it hands up names its own strings)
+        let mut changed = false;
+        let mut inputs = vec![];
+        for (i, input) in node.children().into_iter().enumerate() {
+            let input = LeanBuilds::below(input.clone(), (gathered && !own) || (join && i == 0) || node.is::<RecursiveQueryExec>())?;
+            changed |= input.transformed;
+            inputs.push(input.data);
+        }
+        let node = if changed { node.with_new_children(inputs)? } else { node };
+        Ok(match join && gathered && has_views(&node) {
+            true => Transformed::yes(Arc::new(LeanExec { input: node, valued: None })),
+            false => Transformed::new_transformed(node, changed),
+        })
+    }
+}
+
+impl PhysicalOptimizerRule for LeanBuilds {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> { Ok(LeanBuilds::below(plan, false)?.data) }
+    fn name(&self) -> &str { "lean_builds" }
+    fn schema_check(&self) -> bool { true }
+}
+
+/// Whether `node` hands up a column of views, which name the buffers its strings are in.
+fn has_views(node: &Arc<dyn ExecutionPlan>) -> bool { node.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Utf8View | DataType::BinaryView)) }
 
 /// An aggregate that keeps every value of its group to pick from them (`keeps_every_value`: a median) is
 /// planned in one step: its rows go to their group's partition (`SinglePartitioned`) or, with no GROUP BY,
@@ -884,6 +925,45 @@ mod tests {
         let twice = LeanSorts.optimize(plan, &ConfigOptions::new())?;
         let text = displayable(twice.as_ref()).indent(true).to_string();
         assert_eq!(text.matches("LeanExec").count(), 1, "{text}");
+        Ok(())
+    }
+
+    /// Joins that gather each other's rows (the left side's, as written: DataFusion's rule that turns them is left out) name
+    /// a string's buffer a few times in each batch, not once a batch for each join below: each but the last hands up its
+    /// rows lean, once however often the rule runs. The answer is the same without it.
+    #[tokio::test]
+    async fn joins_that_gather_joins_name_each_buffer_a_few_times() -> AnyResult<()> {
+        let session = |lean: bool| {
+            let mut rules = PhysicalOptimizer::new().rules;
+            rules.retain(|r| r.name() != "join_selection");
+            if lean {
+                rules.push(Arc::new(LeanBuilds));
+            }
+            let config = SessionConfig::new().with_target_partitions(1).with_batch_size(64);
+            SessionContext::new_with_state(SessionStateBuilder::new().with_config(config).with_default_features().with_physical_optimizer_rules(rules).build())
+        };
+        let joins = "SELECT a.k, a.id FROM t a JOIN t b ON b.id = a.id JOIN t c ON c.id = b.id JOIN t d ON d.id = c.id";
+        let most = |batches: &[RecordBatch]| batches.iter().map(|b| b.column(0).as_string_view().data_buffers().len()).max().unwrap();
+        let mut answers = vec![];
+        for lean in [true, false] {
+            let ctx = session(lean);
+            ctx.register_table("t", Arc::new(table(1, 640, DataType::Utf8View)?))?;
+            let batches = answer(&ctx, joins).await?;
+            let named = most(&batches); // (each build side is 10 batches of 64 rows)
+            assert!(if lean { named <= 10 } else { named >= 100 }, "lean: {lean}, {named} buffers");
+            let mut found = rows(&batches);
+            found.sort();
+            answers.push(found);
+        }
+        assert_eq!((answers[0].len(), &answers[0]), (640, &answers[1]));
+        let ctx = session(true);
+        ctx.register_table("t", Arc::new(table(1, 640, DataType::Utf8View)?))?;
+        let plan = ctx.sql(joins).await?.create_physical_plan().await?;
+        let twice = LeanBuilds.optimize(plan, &ConfigOptions::new())?;
+        let text = displayable(twice.as_ref()).indent(true).to_string();
+        assert_eq!((text.matches("HashJoinExec").count(), text.matches("LeanExec").count()), (3, 2), "{text}");
+        let grouped = planned(&ctx, "SELECT x.k FROM (SELECT a.k FROM t a JOIN t b ON b.id = a.id GROUP BY a.k) x JOIN t y ON y.k = x.k").await?;
+        assert!(!grouped.contains("LeanExec"), "{grouped}"); // (an aggregate's strings are its own)
         Ok(())
     }
 

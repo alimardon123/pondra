@@ -201,6 +201,7 @@ sort_by engine
 late_rows engine
 layout engine
 learned engine
+log_rows engine
 lineage engine
 column_lineage engine
 usage engine
