@@ -4860,20 +4860,20 @@ pub(crate) async fn to_leader(lake: &Lake, by: Option<crate::log::By>) -> Option
 /// The change `sql` for `target`'s leader, which plans it as this session would: with who made its rows, and what the session
 /// set that can change what it writes (`set::sent`). `DELETE FROM t WHERE at < '2024-01-02 00:00'` planned in UTC removes other
 /// rows than a session in Karachi means, and `ORDER BY v LIMIT 1` picks another row where NULLs come last. A leader from before
-/// `format::AUTHORS` refuses a body that says any of it (`to_leader`), and would plan the change by none of it: there a change
-/// that a setting may read otherwise is refused, and any other goes as it always did. Where nobody leads the lake, this
-/// build does for the moment (`deliver`), which reads it all.
+/// `format::ZONES` refuses a body that says a setting, and would plan the change by none: there a change that a setting may read
+/// otherwise is refused, and any other goes as it always did, naming its author as `to_leader` does. Where nobody leads the
+/// lake, this build does for the moment (`deliver`), which reads it all.
 pub(crate) async fn change_for(target: &Lake, sql: String, job: &str, sent: crate::change::Sent, by: Option<crate::log::By>) -> Result<Request> {
-    let set = crate::set::sent(target).await?;
-    if crate::format::at_authors(&target.cat).await {
+    let (set, by) = (crate::set::sent(target).await?, to_leader(target, by).await);
+    if set.is_empty() || crate::format::at_zones(&target.cat).await {
         return Ok(Request::Change(sql, job.into(), sent, by, set));
     }
     let other = set.keys().find(|k| *k != crate::set::ZONE); // (each can change any statement: only the zone is looked for in this one)
-    if set.is_empty() || (other.is_none() && !may_read_the_zone(target, &sql).await?) {
-        return Ok(Request::Change(sql, job.into(), sent, None, Default::default()));
+    if other.is_none() && !may_read_the_zone(target, &sql).await? {
+        return Ok(Request::Change(sql, job.into(), sent, by, Default::default()));
     }
     if !matches!(holder(&target.store, Some(target.node.at(&target.url))).await?, Holder::Led(_)) {
-        return Ok(Request::Change(sql, job.into(), sent, None, set));
+        return Ok(Request::Change(sql, job.into(), sent, by, set));
     }
     let (how, or) = match other {
         Some(k) => (format!("is planned with its session's {k}"), format!("after RESET {k}")),

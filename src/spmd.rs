@@ -237,7 +237,7 @@ pub struct Slice {
     #[serde(default)]
     pub analyze: bool,
     /// The time zone of the session it was sent from, where it isn't the node's own (`set::zone`): every node plans its part
-    /// in it (`shared`). A member from before slices carried one would plan in UTC, so a lake not yet at `format::AUTHORS`
+    /// in it (`shared`). A member from before slices carried one would plan in UTC, so a lake not yet at `format::ZONES`
     /// keeps such a session's queries on one node (`keeps_session`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
@@ -1399,9 +1399,9 @@ fn opens_early(lake: &Lake, sql: &str, forced: bool, write: bool) -> bool {
 fn stays_here(lake: &Lake, sql: &str, forced: bool) -> bool { !forced && crate::guard::settled(lake, sql) == Some(false) }
 
 /// Whether the current session's settings keep what it runs to its node: DataFusion's own, which no slice carries
-/// (`set::any`), and its time zone (`Slice::zone`) until the lake is at `format::AUTHORS`, whose every node reads it there.
+/// (`set::any`), and its time zone (`Slice::zone`) until the lake is at `format::ZONES`, whose every node reads it there.
 pub async fn keeps_session(lake: &Lake) -> bool {
-    crate::set::any() || (crate::set::zone().is_some() && !crate::format::at_authors(&lake.cat).await)
+    crate::set::any() || (crate::set::zone().is_some() && !crate::format::at_zones(&lake.cat).await)
 }
 
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:

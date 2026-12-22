@@ -1633,7 +1633,7 @@ mod tests {
 
     /// A session in a time zone has its answers remembered as anyone's are, under its zone: one text in two zones and in UTC
     /// is three answers, each its own when asked again. Its queries keep to their node only until the lake is at
-    /// `format::AUTHORS`, whose every member plans a slice in the zone it carries (`spmd::keeps_session`); DataFusion's other
+    /// `format::ZONES`, whose every member plans a slice in the zone it carries (`spmd::keeps_session`); DataFusion's other
     /// settings keep them there, and their answers out, always.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn answers_are_remembered_under_their_sessions_time_zone() {
@@ -1674,7 +1674,9 @@ mod tests {
             let why = |session: &str| crate::temp::SESSION.scope(inside(session), app.here_only_why(Q, scope));
             assert!(why("in-utc").await.is_none(), "UTC, the node's own, carries nothing");
             assert!(matches!(why("in-rome").await, Some(Why::Settings)), "a member may be from before slices carried a zone");
-            crate::format::set(&app.lake, crate::format::AUTHORS).await.unwrap();
+            crate::format::set(&app.lake, crate::format::ZONES - 1).await.unwrap();
+            assert!(matches!(why("in-rome").await, Some(Why::Settings)), "a member built from main names its rows' authors, and plans a slice in UTC");
+            crate::format::set(&app.lake, crate::format::ZONES).await.unwrap();
             assert!(why("in-rome").await.is_none(), "every member reads it");
             in_session(&app, "in-rome", "SET datafusion.execution.batch_size = 100").await.unwrap();
             assert!(matches!(why("in-rome").await, Some(Why::Settings)), "a setting no slice carries");
@@ -3898,8 +3900,10 @@ mod tests {
             let by = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };
             assert!(crate::write::to_leader(&lake, Some(by.clone())).await.is_none(), "a lake before AUTHORS names nobody");
             crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
-            assert_eq!(crate::write::to_leader(&lake, Some(by.clone())).await, Some(by), "at AUTHORS it does");
+            assert_eq!(crate::write::to_leader(&lake, Some(by.clone())).await, Some(by.clone()), "at AUTHORS it does");
             assert!(crate::write::to_leader(&lake, None).await.is_none());
+            let change = crate::write::change_for(&lake, "DELETE FROM t".into(), "j", vec![], Some(by.clone())).await.unwrap();
+            assert!(matches!(change, crate::write::Request::Change(_, _, _, Some(b), set) if b == by && set.is_empty()), "a change too, its settings not yet");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         }
@@ -3930,7 +3934,7 @@ mod tests {
     }
 
     /// A change for the leader says the session's settings that can change what it writes, DataFusion's and an installed
-    /// extension's, once the lake is at `format::AUTHORS` (`set::sent`); before, it is refused (0A000) while a node of an
+    /// extension's, once the lake is at `format::ZONES` (`set::sent`); before, it is refused (0A000) while a node of an
     /// earlier release may lead the lake, and says them where nobody does, as this build leads it for the moment. What a
     /// session sets of how its queries run, of its dialect or of its own (`my.tenant`) says nothing, and is never refused.
     #[tokio::test]
@@ -3949,11 +3953,12 @@ mod tests {
             led_elsewhere(&lake).await;
             assert_eq!(change_says(&lake, &[], sql).await, as_set(&[]));
             assert_eq!(change_says(&lake, &not, sql).await, as_set(&[]), "none of them changes what it writes");
+            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap(); // (a leader built from main names authors, and reads no settings)
             for set in says {
                 let (code, words) = change_says(&lake, &[set], sql).await.unwrap_err();
                 assert!(code == "0A000" && words.contains(&format!("or after RESET {}", set.0)), "{}: {code} {words}", set.0);
             }
-            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
+            crate::format::set(&lake, crate::format::ZONES).await.unwrap();
             assert_eq!(change_says(&lake, &both, sql).await, as_set(&says));
             assert_eq!(change_says(&lake, &not, sql).await, as_set(&[]));
             marks.abort();
@@ -3962,7 +3967,7 @@ mod tests {
         .await
     }
 
-    /// A change for the leader says its session's time zone once the lake is at `format::AUTHORS` (`write::change_for`), or where
+    /// A change for the leader says its session's time zone once the lake is at `format::ZONES` (`write::change_for`), or where
     /// nobody leads it. Before, where the leader would plan it in UTC, one that may read the zone is refused (0A000): by a type
     /// or a function it says, a TIMESTAMPTZ column it names or reads unnamed, a default it may take, or a relation that isn't a
     /// table. Any other goes as it always did, one of a table with such a column it doesn't name and one whose names only sound
@@ -4016,6 +4021,7 @@ mod tests {
                 assert_eq!(told(karachi, sql).await, "Asia/Karachi", "{sql}: nobody leads the lake, so this build will");
             }
             led_elsewhere(&lake).await;
+            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap(); // (a leader built from main names authors, and reads no zone)
             for sql in reads {
                 assert_eq!(told(karachi, sql).await, "0A000", "{sql}");
                 assert_eq!(told(None, sql).await, "none", "{sql}: in the node's own zone");
@@ -4023,7 +4029,7 @@ mod tests {
             for sql in not {
                 assert_eq!(told(karachi, sql).await, "none", "{sql}: reads alike in any zone");
             }
-            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
+            crate::format::set(&lake, crate::format::ZONES).await.unwrap();
             for sql in reads.into_iter().chain(not) {
                 assert_eq!(told(karachi, sql).await, "Asia/Karachi", "{sql}");
                 assert_eq!(told(None, sql).await, "none", "{sql}");

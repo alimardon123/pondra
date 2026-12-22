@@ -46,6 +46,11 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    clock. COPY INTO reads such columns as text for the same reason (`copy::read_as`). A Parquet `INT96` says nothing of a
    zone, and stays the `TIMESTAMP` in UTC it was: only Spark's custom makes it an instant.
 
+8. **The zone and the settings have a lake format of their own** (`format::ZONES`, 36). Builds of main read who made a row
+   (`format::AUTHORS`, 34) before a slice said its zone: such a node ignores it and groups its share by UTC's days. So until
+   every node knows 36, to which the lake then moves by itself, a zoned session's queries stay on their node, and a change
+   from a follower that its zone or another setting may read otherwise is refused by name.
+
 ## Turned down
 
 - *The zone in each column's type at the scan.* It changes every view's, answer's and cache's types by who asks.

@@ -2484,9 +2484,9 @@ async fn a_sessions_time_zone_goes_with_its_spread_queries_and_writes() {
         }
         c.sql(0, "CREATE TABLE by_day (day TEXT, n BIGINT, lo BIGINT)").await.unwrap();
         // (each member's lake at the format whose every node reads the zone)
-        crate::format::set(&c.lake(0).unwrap(), crate::format::AUTHORS).await.unwrap();
+        crate::format::set(&c.lake(0).unwrap(), crate::format::ZONES).await.unwrap();
         for m in 0..3 {
-            let ready = || async { c.known(m).await == 3 && count(&c, m, "e").await == Some(4000) && crate::format::of(&c.lake(m).unwrap().cat).await.is_ok_and(|s| s.format >= crate::format::AUTHORS) };
+            let ready = || async { c.known(m).await == 3 && count(&c, m, "e").await == Some(4000) && crate::format::at_zones(&c.lake(m).unwrap().cat).await };
             c.until(&format!("member {m} sees the others, the rows and the format"), Duration::from_secs(30), ready).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         }
         for m in 0..2 {
@@ -2549,8 +2549,8 @@ async fn a_followers_changes_are_planned_in_its_sessions_time_zone() {
             c.sql(0, &format!("INSERT INTO e{m} VALUES (1, '2024-01-01 18:00:00Z'), (2, '2024-01-01 19:30:00Z'), (3, '2024-01-02 00:30:00Z'), (4, '2024-01-01 12:00:00Z')")).await.unwrap();
             c.sql(0, &format!("INSERT INTO u{m} VALUES (1, '2024-01-01 00:00:00Z')")).await.unwrap();
         }
-        crate::format::set(&c.lake(0).unwrap(), crate::format::AUTHORS).await.unwrap(); // (whose every leader reads the zone)
-        let ready = || async { c.known(0).await == 2 && count(&c, 1, "u1").await == Some(1) && crate::format::at_authors(&c.lake(1).unwrap().cat).await };
+        crate::format::set(&c.lake(0).unwrap(), crate::format::ZONES).await.unwrap(); // (whose every leader reads the zone)
+        let ready = || async { c.known(0).await == 2 && count(&c, 1, "u1").await == Some(1) && crate::format::at_zones(&c.lake(1).unwrap().cat).await };
         c.until("the follower sees the rows and the format", Duration::from_secs(30), ready).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         for m in 0..2 {
             for sql in [
@@ -2586,8 +2586,8 @@ async fn a_followers_changes_are_planned_with_its_sessions_settings() {
             c.sql(0, &format!("CREATE TABLE u{m} (k BIGINT PRIMARY KEY, x BIGINT, email TEXT UNIQUE)")).await.unwrap();
             c.sql(0, &format!("INSERT INTO f{m} VALUES (1, 0)")).await.unwrap();
         }
-        crate::format::set(&c.lake(0).unwrap(), crate::format::AUTHORS).await.unwrap(); // (whose every leader reads the settings)
-        let ready = || async { c.known(0).await == 2 && count(&c, 1, "f1").await == Some(1) && crate::format::at_authors(&c.lake(1).unwrap().cat).await };
+        crate::format::set(&c.lake(0).unwrap(), crate::format::ZONES).await.unwrap(); // (whose every leader reads the settings)
+        let ready = || async { c.known(0).await == 2 && count(&c, 1, "f1").await == Some(1) && crate::format::at_zones(&c.lake(1).unwrap().cat).await };
         c.until("the follower sees the rows and the format", Duration::from_secs(30), ready).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         for m in 0..2 {
             for sql in [
