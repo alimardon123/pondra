@@ -575,6 +575,9 @@ SELECT oid, enumlabel FROM pg_catalog.pg_enum WHERE enumtypid = $1 ORDER BY enum
 -- @ pg_dump lockTables
 LOCK TABLE public.customers, public.orders, crm.notes IN ACCESS SHARE MODE
 
+-- @ pg_dump dumpSequenceData
+SELECT last_value, is_called FROM public.tickets
+
 -- @ pg_dump dumpFunc
 PREPARE dumpFunc(pg_catalog.oid) AS
 SELECT

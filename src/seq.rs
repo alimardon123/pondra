@@ -782,6 +782,27 @@ async fn stands(lake: &Lake, m: &Moved) -> Result<bool> {
     }
 }
 
+/// The sequence `name` as the one row it is in Postgres: `SELECT last_value, is_called FROM s`, which pg_dump writes a `setval`
+/// from. Its `last_value` is the end of the last block a node took, so no value given is past it, as with Postgres's CACHE
+/// (`log_cnt` counts what Postgres logs ahead of its values, which nothing here does). None: no sequence has the name.
+pub(crate) async fn row(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<Option<Arc<dyn datafusion::datasource::TableProvider>>> {
+    use datafusion::arrow::{array::{ArrayRef, BooleanArray}, record_batch::RecordBatch};
+    if lake.cat.get_raw(&key(name)).await?.is_none() {
+        return Ok(None); // (a name of any kind comes here, a file's too)
+    }
+    let Some((name, s)) = there(lake, name).await? else { return Ok(None) }; // (one that went with its table)
+    let taking = if scope.whole() { vec![] } else { takers(lake, &name).await? };
+    ensure!(read_by(scope, table_of(&s).into_iter().chain(taking.iter().map(String::as_str))),
+        crate::codes::coded("42501", format!("permission denied for sequence {name}: it is read by whoever holds a privilege on a table that takes values from it")));
+    let number = |n: i64| Arc::new(Int64Array::from(vec![n])) as ArrayRef;
+    let row = RecordBatch::try_from_iter([("last_value", number(s.last)), ("log_cnt", number(0)), ("is_called", Arc::new(BooleanArray::from(vec![s.called])) as ArrayRef)])?;
+    Ok(Some(Arc::new(datafusion::datasource::MemTable::try_new(row.schema(), vec![vec![row]])?)))
+}
+
+/// Do `scope`'s rights let it read where a sequence stands whose values go into `tables` (`row`): a scope that reads the whole
+/// lake, or one that holds any privilege on one of them? What `has_sequence_privilege` says of SELECT.
+pub(crate) fn read_by<'a>(scope: &crate::rights::Scope, tables: impl IntoIterator<Item = &'a str>) -> bool { scope.whole() || tables.into_iter().any(|t| scope.knows(t)) }
+
 /// `setval('s', value [, is_called])`: the sequence's next value is the one after `value` (or
 /// `value` itself when not called). Every node's block from before goes.
 async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::rights::Scope) -> Result<i64> {

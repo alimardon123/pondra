@@ -313,6 +313,7 @@ struct SeqRel {
     name: String,
     table: Option<String>,
     shape: crate::seq::Shape,
+    last: Option<i64>, // (its last value, once it gave one)
 }
 
 struct Lakes {
@@ -341,11 +342,14 @@ struct Rights {
     others: BTreeMap<String, crate::rights::Scope>,
     attached: Option<String>,           // (under `USE` of a lake attached here: the name grants on its tables are by)
     unread: Vec<(u32, String, String)>, // (relations its user holds a write on but may not read, by oid, schema and name: no listing shows them)
-    taken: HashMap<u32, Vec<String>>,   // (for `has_sequence_privilege`: the tables each sequence's values go into, by its oid)
+    taken: HashMap<u32, Vec<String>>,   // (for what asks who may read or move a sequence: the tables its values go into, by its oid)
 }
 
 impl Rights {
     fn of(own: crate::rights::Scope) -> Rights { Rights { own, others: BTreeMap::new(), attached: None, unread: vec![], taken: HashMap::new() } }
+
+    /// The tables the values of the sequence `oid` go into.
+    fn takers(&self, oid: u32) -> impl Iterator<Item = &str> { self.taken.get(&oid).into_iter().flatten().map(String::as_str) }
 }
 
 /// The session's functions that aren't the lake's own (DataFusion's, Pondra's, Spark's, a Flight one), as DataFusion's own
@@ -778,7 +782,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
         let Ok(shape) = crate::seq::shape(&seq.declared) else { continue };
         let name = &k[3..];
         let (schema, short) = crate::text::split(name);
-        sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), table: crate::seq::table_of(&seq).map(String::from), shape });
+        sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), table: crate::seq::table_of(&seq).map(String::from), shape, last: seq.called.then_some(seq.last) });
     }
     let routines = lake.cat.scan::<crate::expander::Routine>("r/", "r0").await?.into_iter().map(|(k, r)| {
         let (s, n) = crate::text::split(&k[2..]);
@@ -1320,7 +1324,8 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     add!("pg_sequences", &[("schemaname", TEXT), ("sequencename", TEXT), ("sequenceowner", TEXT), ("data_type", TEXT), ("start_value", INT8), ("min_value", INT8),
         ("max_value", INT8), ("increment_by", INT8), ("cycle", BOOL), ("cache_size", INT8), ("last_value", INT8)],
         l.sequences.iter().map(|q| vec![s(q.schema.clone()), s(q.name.clone()), s(l.user.clone()), s(match q.shape.as_type { "SMALLINT" => "smallint", "INTEGER" => "integer", _ => "bigint" }),
-            i8(q.shape.start), i8(q.shape.min), i8(q.shape.max), i8(q.shape.increment), b(q.shape.cycle), i8(q.shape.cache), n()]).collect());
+            i8(q.shape.start), i8(q.shape.min), i8(q.shape.max), i8(q.shape.increment), b(q.shape.cycle), i8(q.shape.cache),
+            q.last.filter(|_| crate::seq::read_by(&l.rights.own, l.rights.takers(q.oid))).map_or_else(n, i8)]).collect());
     // The views Postgres builds over those.
     let rel_rows = |kind: char| l.rels.iter().filter(move |r| r.kind == kind);
     add!("pg_tables", &[("schemaname", TEXT), ("tablename", TEXT), ("tableowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("hasrules", BOOL), ("hastriggers", BOOL), ("rowsecurity", BOOL)],
@@ -2079,6 +2084,7 @@ enum Takes {
     Grant(Privilege), // (a grant's on the table)
     Nextval,          // (whoever may move the sequence so: `seq::moved_by`)
     Setval,
+    Stands,           // (whoever may read where the sequence stands: `seq::read_by`)
     Definer,          // (whoever may define the lake)
 }
 
@@ -2093,7 +2099,8 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
         ("table" | "column", "references") | ("table", "trigger") | ("schema" | "database" | "tablespace", "create") => Takes::Definer,
         ("sequence", "usage") => Takes::Nextval,
         ("sequence", "update") => Takes::Setval,
-        ("sequence", "select") | ("schema" | "type" | "language", "usage") | ("database", "connect" | "temporary" | "temp") | ("function", "execute") => Takes::Anyone,
+        ("sequence", "select") => Takes::Stands,
+        ("schema" | "type" | "language", "usage") | ("database", "connect" | "temporary" | "temp") | ("function", "execute") => Takes::Anyone,
         _ => return None,
     };
     Some(if grants { Takes::Definer } else { takes })
@@ -2108,6 +2115,7 @@ fn held(scope: Option<&crate::rights::Scope>, takes: &Takes, granted: impl Fn(&c
         Takes::Anyone => true,
         Takes::Grant(p) => granted(scope, p),
         Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
+        Takes::Stands => crate::seq::read_by(scope, taken.iter().map(String::as_str)),
         Takes::Definer => may_scoped(scope, Action::Define, Object::Lake).is_ok(),
     }
 }
@@ -2579,8 +2587,8 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         }
         l.rights.others.entry("public".into()).or_insert_with(crate::rights::Scope::nothing);
     }
-    if words.contains("has_sequence_privilege") && l.rights.attached.is_none() {
-        // (an attached lake's sequence moves at a node of that lake, by the grants there: from here only a writer of everything has it)
+    if ["has_sequence_privilege", "pg_sequences"].iter().any(|w| words.contains(w)) && l.rights.attached.is_none() {
+        // (an attached lake's sequence is read and moves at a node of that lake, by the grants there: from here only whoever may do everything has it)
         let mut takers = crate::seq::all_takers(lake).await?;
         l.rights.taken = l.sequences.iter().map(|q| (q.oid, q.table.iter().cloned().chain(takers.remove(&q.lake_name).unwrap_or_default()).collect())).collect();
     }
@@ -3950,6 +3958,7 @@ mod tests {
         let sequence = SeqRel {
             oid: oid("sq", "sales_seq"), lake_name: "sales_seq".into(), schema: "public".into(), name: "sales_seq".into(), table: None,
             shape: crate::seq::Shape { start: 1, increment: 1, min: 1, max: i64::MAX, cache: 1, cycle: false, as_type: "BIGINT" },
+            last: Some(7),
         };
         Lakes {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
