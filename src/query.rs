@@ -2343,8 +2343,7 @@ fn local<'a>(catalog: &'a datafusion::config::CatalogOptions, tables: &'a std::c
 /// here has that name — its `public` tables are also that schema's (`name.table`, from before schemas).
 ///
 /// Planned for `scope`, the statement's asker, which every caller names: the session carries it (`Scope::onto`), and what
-/// is registered in it (the tables it may read, the system tables, a listing's columns) is what `scope` may see. No
-/// planning in it reads the task's caller.
+/// is registered in it (the tables it may read, the system tables, a listing's columns) is what `scope` may see.
 pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
     // (REPEATABLE READ's snapshot: a table whose files moved past it is read as it was then, `table_read`; a write's read
     // too, which names the snapshot as its read point: INSERT … SELECT, UPDATE, DELETE and MERGE, 12-04 audit H2)
@@ -3900,7 +3899,7 @@ mod tests {
     /// staged table named quoted. Only what it reads is registered, where the scan registered every word's table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_statement_reads_the_tables_it_names_and_plans_as_the_scan_did() -> anyhow::Result<()> {
-        crate::auth::as_node(async move { // (planned as the node's own work: `auth::as_node`)
+        crate::auth::as_node(async move { // (planned as the node's own work)
             use super::*;
             use crate::ddl::{apply, Ddl};
             use crate::store::Lake;

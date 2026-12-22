@@ -1177,7 +1177,7 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
         let n = app.lake.node.clone();
         n.tasks.spawn_node(crate::spawns::Vital::Own, async move {
             // (as the task's owner, an asked run only when the owner asked: `Tick::as_owner`; the node's own work, which
-            // no request asked for: `auth::as_node`)
+            // no request asked for)
             crate::ext::scope(as_owner, run_tick(&app, &name, &task, tick, parent)).await;
             drop(ran);
         });
@@ -1185,14 +1185,16 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
     Ok(())
 }
 
-/// A task's tick running on this leader: when it ends, however it ends, the task may run again and what follows it is
-/// looked at (`jobs::ask`, once its turn is given back).
+/// A task's tick running on this leader: when it ends, however it ends, the task may run again and what follows it, tasks
+/// and views, is looked at (`jobs::ask`, once its turn is given back).
 struct Ran(crate::jobs::Turn<()>, Arc<Lake>);
 
 impl Drop for Ran {
     fn drop(&mut self) {
         self.0.end(|_| ());
-        crate::jobs::ask(&self.1, TICKS); // (the look it causes sees the task free)
+        for kind in [TICKS, crate::rerun::LOOK] {
+            crate::jobs::ask(&self.1, kind); // (the look it causes sees the task free)
+        }
     }
 }
 

@@ -1066,6 +1066,74 @@ mod tests {
         (app, marks)
     }
 
+    /// A session its node lost is refused, not run: a client told `held` says so with each request, and a node that no longer
+    /// keeps the session answers 08006 before anything runs. A COMMIT that ends its transaction keeps the session.
+    #[tokio::test]
+    async fn a_session_its_node_lost_is_refused_not_run() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let by = crate::auth::Principal::node();
+            let run = |sql: &'static str, session: Option<&'static str>, held: bool| {
+                let mut h = http::HeaderMap::new();
+                if let Some(s) = session {
+                    h.insert("x-pondra-session", s.parse().unwrap());
+                }
+                if held {
+                    h.insert(crate::statement::WAS_HELD, "1".parse().unwrap());
+                }
+                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, by.clone(), h, bytes::Bytes::from_static(sql.as_bytes()))
+            };
+            run("CREATE TABLE a (x BIGINT)", None, false).await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            let begun = run("BEGIN", Some("held-lost-1"), false).await;
+            begun.reply.as_ref().map_err(|e| format!("{e:#}")).unwrap();
+            assert!(begun.held(&lake), "its node holds the session from its answer");
+            let ended = begun.session.clone().expect("a session");
+            let ins = run("INSERT INTO a VALUES (1)", Some("held-lost-1"), false).await;
+            ins.reply.as_ref().map_err(|e| format!("{e:#}")).unwrap();
+            assert!(crate::temp::sessions(&lake).unwrap().end(&ended), "the node restarts: the session is gone");
+            let lost = run("INSERT INTO a VALUES (2)", Some("held-lost-1"), true).await;
+            assert_eq!(crate::codes::of(lost.reply.as_ref().err().expect("refused")), "08006");
+            assert_eq!(run_sql(&app, &by, "SELECT count(*) AS n FROM a").await.unwrap(), "0", "the refused write and the lost transaction wrote nothing");
+            run("INSERT INTO a VALUES (3)", Some("held-lost-1"), false).await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            assert_eq!(run_sql(&app, &by, "SELECT count(*) AS n FROM a").await.unwrap(), "1", "without the header it runs as before");
+            let s = "held-commit-1";
+            assert!(run("BEGIN", Some(s), false).await.held(&lake), "its door says so as it answers");
+            run("INSERT INTO a VALUES (4)", Some(s), true).await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            run("COMMIT", Some(s), true).await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            let after = run("SELECT 1 AS one", Some(s), true).await;
+            after.reply.as_ref().map_err(|e| format!("{e:#}")).unwrap();
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// A transaction `txn::as_one` began in a session ends with it, however it ends: a body that never ends, its request dropped
+    /// midway, leaves none open for the session's next statement, and the session itself stays (its client opened it).
+    #[tokio::test]
+    async fn a_dropped_writes_own_transaction_ends() {
+        use futures::FutureExt;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let at = crate::temp::sessions(&lake).unwrap();
+            let s = "held-dropped-1";
+            at.with(s, false, |_| Ok(())).unwrap();
+            crate::temp::SESSION
+                .scope(crate::temp::named(&lake, Some(s.into())), async {
+                    let body = || async { std::future::pending::<anyhow::Result<()>>().await };
+                    let _ = crate::txn::as_one(&app, None, body).now_or_never(); // (polled once, then dropped)
+                })
+                .await;
+            assert!(!crate::txn::held(&at, s), "its transaction ended with it");
+            assert!(at.kept(s), "the session itself is kept");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     /// A workspace file holds only the names its saver may know of (12-15 audit M1, `file_uses::saved`): a hidden one is
     /// answered as not there and holds nothing.
     #[tokio::test]
@@ -1393,29 +1461,54 @@ mod tests {
         .await
     }
 
-    /// `DROP TABLE a, b` is two DDLs under one statement job: each leaves its own mark, so a run again with the same job
-    /// answers both as duplicates, and neither answers the other. A statement whose client named no job leaves none.
+    /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
+    /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP VIEW v, w` can't be kept until a
+    /// commit, so each of its DDLs leaves its own mark, and neither answers the other; so do an ALTER's actions where one of them
+    /// can't. A statement whose client named no job leaves none.
     #[tokio::test]
     async fn each_ddl_of_a_statement_has_its_own_mark() {
         crate::auth::as_node(async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)"] {
+            let made = ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE VIEW v AS SELECT 1 AS id", "CREATE VIEW w AS SELECT 2 AS id"];
+            for sql in made {
                 run_sql(&app, &node, sql).await.unwrap();
             }
-            let drop_both = || crate::write::parse("DROP TABLE a, b").unwrap();
-            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
-            assert!(run_sql(&app, &node, "SELECT id FROM a").await.is_err());
-            assert!(run_sql(&app, &node, "SELECT id FROM b").await.is_err());
-            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
-            for i in 0..2 {
-                let key = crate::store::producer_key(&format!("ddl:j-drop#ddl{i}:drop_table"));
-                assert_eq!(app.lake.cat.get::<u64>(&key).await.unwrap(), Some(1), "{key}");
+            for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap();
+            }
+            for gone in ["a", "b", "v", "w"] {
+                assert!(run_sql(&app, &node, &format!("SELECT id FROM {gone}")).await.is_err(), "{gone}");
+            }
+            // (sent again at once, and late: made again by another client meanwhile, they are left there)
+            let again = async || {
+                for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+                    let out = crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    assert_eq!(out["duplicate"], true, "{sql}: {out}");
+                }
+            };
+            again().await;
+            for sql in made {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            again().await;
+            for there in ["a", "b", "v", "w"] {
+                run_sql(&app, &node, &format!("SELECT id FROM {there}")).await.unwrap();
             }
             // (no job named, on its leader: the job made here is never sent again, so its DDL commits no mark)
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE c (id BIGINT)").unwrap(), None, &node).await.unwrap();
             let marks = app.lake.cat.scan::<u64>("p/ddl:", "p/ddl;").await.unwrap();
-            assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-drop#ddl0:drop_table", "p/ddl:j-drop#ddl1:drop_table"]);
+            assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-views#ddl0:drop_view", "p/ddl:j-views#ddl1:drop_view"]);
+            // (an ALTER's actions, kept as one and, with a SET NOT NULL among them, one by one)
+            for (t, second, job) in [("d", "ADD COLUMN c BIGINT", "j-one"), ("e", "ALTER COLUMN b SET NOT NULL", "j-each")] {
+                run_sql(&app, &node, &format!("CREATE TABLE {t} (a BIGINT, b BIGINT)")).await.unwrap();
+                for _ in 0..2 {
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let req = crate::routines::Request { sql: format!("ALTER TABLE {t} DROP COLUMN a, {second}"), ..Default::default() };
+                    let how = crate::statement::How { job: Some(job), ..crate::statement::How::NONE };
+                    crate::statement::run(&app, req, how, who, crate::answer::Takes::Rows).await.unwrap_or_else(|e| panic!("{second}: {e:#}"));
+                }
+            }
         })
         .await
     }
@@ -3695,7 +3788,7 @@ mod tests {
             assert!(crate::write::to_leader(&lake, Some(by.clone())).await.is_none(), "a lake before AUTHORS names nobody");
             crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
             assert_eq!(crate::write::to_leader(&lake, Some(by.clone())).await, Some(by), "at AUTHORS it does");
-            assert!(crate::write::to_leader(&lake, None).await.is_none());
+            assert!(crate::write::to_leader(&lake, None::<crate::log::By>).await.is_none());
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         })
@@ -4513,9 +4606,9 @@ mod tests {
         .await
     }
 
-    /// G1e: views of windows over RANGE frames (ascending, descending wholly FOLLOWING, over a timestamp; each with a count)
-    /// equal their queries after seeded random writes at and across their spans' edges, rows with no ORDER BY value among
-    /// them, and tiering; most runs go by their span.
+    /// G1e: views of windows over RANGE frames (ascending, descending wholly FOLLOWING, over a timestamp; each with a count;
+    /// several frames and a DECIMAL's avg; over a join) equal their queries after seeded random writes at and across their
+    /// spans' edges, rows with no ORDER BY value among them, to the table joined, and tiering; most runs go by their span.
     #[tokio::test]
     async fn a_frames_span_equals_a_whole_run() {
         fn next(x: &mut u64) -> u64 {
@@ -4566,7 +4659,11 @@ mod tests {
             let ks = ["a", "b", "c"];
             let seed: Vec<String> = (1..=40u64).map(|i| format!("({i}, '{}', {}, {}, {})", ks[(i % 3) as usize], i % 20, ts_of(i % 20), i % 7)).collect();
             run(format!("INSERT INTO ev VALUES {}", seed.join(", "))).await;
+            run("CREATE TABLE who (k VARCHAR, w BIGINT)".into()).await;
+            run("INSERT INTO who VALUES ('a', 1), ('b', 2), ('c', 3)".into()).await;
             let w = "OVER (PARTITION BY k ORDER BY t RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING)";
+            let w6 = "OVER (PARTITION BY k ORDER BY t RANGE BETWEEN 6 PRECEDING AND CURRENT ROW)";
+            let we = |frame: &str| format!("OVER (PARTITION BY e.k ORDER BY e.t RANGE BETWEEN {frame})");
             let wd = "OVER (PARTITION BY k ORDER BY t DESC RANGE BETWEEN 1 FOLLOWING AND 4 FOLLOWING)";
             let wt = "OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN INTERVAL '5 seconds' PRECEDING AND CURRENT ROW)";
             // (name, the columns compared, the query: each count moves with every row into or out of a frame)
@@ -4574,6 +4671,8 @@ mod tests {
                 ("sp", "id, k, t, x, s, n", format!("SELECT id, k, t, x, sum(x) {w} AS s, count(*) {w} AS n FROM ev")),
                 ("sd", "id, k, t, hi, n", format!("SELECT id, k, t, max(x) {wd} AS hi, count(*) {wd} AS n FROM ev")),
                 ("st", "id, k, ts, lo, n", format!("SELECT id, k, ts, min(x) {wt} AS lo, count(*) {wt} AS n FROM ev")),
+                ("sm", "id, k, t, s, m, n", format!("SELECT id, k, t, sum(x) {w} AS s, avg(CAST(x AS DECIMAL(10, 2))) {w6} AS m, count(*) {w6} AS n FROM ev")),
+                ("sj", "id, k, t, w, s, n", format!("SELECT e.id, e.k, e.t, o.w, sum(e.x) {} AS s, count(*) {} AS n FROM ev AS e JOIN who AS o ON e.k = o.k", we("3 PRECEDING AND 2 FOLLOWING"), we("1 PRECEDING AND CURRENT ROW"))),
             ];
             for (name, _, query) in &views {
                 run(format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
@@ -4604,7 +4703,7 @@ mod tests {
             let mut counter: u64 = 41; // (the next unused id)
             let mut tally = std::collections::BTreeMap::<String, usize>::new();
             for i in 0..120 {
-                let (op, t, id, k, val) = (next(&mut x) % 7, next(&mut x) % 24, 1 + next(&mut x) % (counter - 1), ks[next(&mut x) as usize % 3], next(&mut x) % 10);
+                let (op, t, id, k, val) = (next(&mut x) % 8, next(&mut x) % 24, 1 + next(&mut x) % (counter - 1), ks[next(&mut x) as usize % 3], next(&mut x) % 10);
                 let sql = match op {
                     0 => {
                         let n = 1 + next(&mut x) % 3;
@@ -4625,9 +4724,14 @@ mod tests {
                     3 => format!("UPDATE ev SET k = '{k}' WHERE id = {id}"),
                     4 => format!("DELETE FROM ev WHERE id = {id}"),
                     5 => format!("UPDATE ev SET t = t + 3, ts = ts + INTERVAL '3 seconds' WHERE id = {id}"),
+                    // (the table joined changed, and in the same run `ev`; a MERGE)
+                    6 if i % 2 == 0 => format!("UPDATE who SET w = {val} WHERE k = '{k}'; UPDATE ev SET x = {val} WHERE id = {id}"),
+                    6 => format!("MERGE INTO ev USING (SELECT {id} AS id, {t} AS t, {val} AS x) AS n ON ev.id = n.id WHEN MATCHED THEN UPDATE SET t = n.t, x = n.x"),
                     _ => format!("DELETE FROM ev WHERE k = '{k}' AND t = {t}"),
                 };
-                run(sql.clone()).await;
+                for one in sql.split("; ") {
+                    run(one.into()).await;
+                }
                 for (name, _, _) in &views {
                     *tally.entry(format!("{name} {}", way(&lake, name).await)).or_default() += 1;
                 }
@@ -5362,6 +5466,78 @@ mod tests {
             assert_eq!(ids, vec![(1, 1), (2, 2), (5, 3)], "its rows, and the next number after the four taken");
             let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (v)").await);
             assert_eq!((c.as_str(), said.as_str()), ("42P16", "multiple primary keys for table \"t\" are not allowed"));
+            marks.abort();
+        })
+        .await
+    }
+
+    /// What makes a view due without a commit wakes the views' look (`rerun::LOOK`; 12-22: a REFRESH waited for the runner's
+    /// next look, up to a second, over a run of 18 ms): with an hour of quiet between looks, a REFRESH runs at once, one asked
+    /// while a run goes at its end, a view that follows a task once the task has ended, a view let go by RESUME, a view just
+    /// made, and one whose tables changed within its spacing or while it ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_a_resume_and_a_tasks_end_wake_the_views_look() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let ran = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let quick = std::time::Duration::from_secs(20);
+            let seen = |sql: &'static str, want: &'static str| async move {
+                let until = std::time::Instant::now() + quick;
+                while ran(sql).await != want {
+                    assert!(std::time::Instant::now() < until, "{sql}: {} and not {want}: nothing woke the look", ran(sql).await);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            ran("CREATE TABLE t (k BIGINT, v BIGINT)").await;
+            ran("INSERT INTO t VALUES (1, 1), (2, 2)").await;
+            ran("CREATE MATERIALIZED VIEW daily SCHEDULE '1 day' AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            ran("CREATE MATERIALIZED VIEW held AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            ran("CREATE TASK load SCHEDULE '1 day' AS INSERT INTO t VALUES (9, 9)").await;
+            ran("CREATE MATERIALIZED VIEW after_load AFTER load AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_secs(3600), round: None, every: None });
+            // (the runner's first look, over: a REFRESH then is alone)
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            for _ in 0..20 {
+                let asked = |after| {
+                    let lake = &lake;
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(after)).await;
+                        crate::rerun::refresh_here(lake, "daily").await.unwrap();
+                    }
+                };
+                let all = futures::future::join3(asked(0), asked(1), asked(3));
+                tokio::time::timeout(quick, all).await.expect("a REFRESH wakes the look, and one asked during a run its next");
+            }
+            ran("ALTER MATERIALIZED VIEW held SUSPEND").await;
+            ran("INSERT INTO t VALUES (3, 3)").await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(ran("SELECT count(*) FROM held").await, "2", "held still");
+            ran("ALTER MATERIALIZED VIEW held RESUME").await;
+            seen("SELECT count(*) FROM held", "3").await;
+            ran("EXECUTE TASK load").await;
+            seen("SELECT count(*) FROM after_load", "4").await;
+            // (the view made while its task runs is filled before the task's rows are in: it moves for that run all the same)
+            ran("CREATE TASK slow SCHEDULE '1 day' AS INSERT INTO t SELECT 10, 10 WHERE pg_sleep(1) IS NOT NULL").await;
+            ran("EXECUTE TASK slow").await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            ran("CREATE MATERIALIZED VIEW after_slow AFTER slow AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            assert_eq!(ran("SELECT count(*) FROM after_slow").await, "4", "filled while its task ran");
+            seen("SELECT count(*) FROM after_slow", "5").await;
+            let began = std::time::Instant::now();
+            ran("CREATE MATERIALIZED VIEW made AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            seen("SELECT count(*) FROM made", "5").await;
+            assert!(began.elapsed() < quick, "a view just made runs at once");
+            // (one commit after another, the last one within the spacing of a run or during it: no commit comes after it)
+            for n in 0..20 {
+                crate::write::on_node(&app, crate::write::parse(&format!("INSERT INTO t VALUES ({}, 1)", 100 + n)).unwrap(), None, &node).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(n % 7)).await;
+            }
+            seen("SELECT count(*) FROM made", "25").await;
             marks.abort();
         })
         .await
@@ -13588,6 +13764,109 @@ mod tests {
         .await
     }
 
+    /// A transaction's UPDATE or DELETE of a table that was made again, or swapped by RENAMEs, while it ran is refused at
+    /// COMMIT, 40001, and nothing of it lands: the rows it took away are another table's (12-22: the new versions landed beside
+    /// the new table's own rows, and the deleted rows stayed). A table altered or written beside it isn't another one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_change_of_a_table_made_again_meanwhile_is_refused_at_commit() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let beside: [(&[&'static str], Option<&'static str>); 5] = [
+                (&["CREATE OR REPLACE TABLE t AS SELECT id, v FROM t WHERE id > 1"], Some("2:2,3:3")),
+                (&["DROP TABLE t", "CREATE TABLE t (id BIGINT, v BIGINT)", "INSERT INTO t VALUES (2, 5)"], Some("2:5")),
+                (&["CREATE TABLE t2 (id BIGINT, v BIGINT)", "INSERT INTO t2 VALUES (2, 6)", "ALTER TABLE t RENAME TO t_old", "ALTER TABLE t2 RENAME TO t"], Some("2:6")),
+                (&["ALTER TABLE t ADD COLUMN w BIGINT"], None),
+                (&["INSERT INTO t VALUES (4, 4)", "CHECKPOINT"], None),
+            ];
+            for (steps, refused) in beside {
+                for change in ["UPDATE t SET v = v + 1000 WHERE id = 2", "DELETE FROM t WHERE id = 2", "MERGE INTO t USING (SELECT 2 AS id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 1002"] {
+                    run("CREATE TABLE t (id BIGINT, v BIGINT)").await;
+                    run("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)").await;
+                    in_session(&app, "txn-1", "BEGIN").await.unwrap();
+                    in_session(&app, "txn-1", change).await.unwrap_or_else(|e| panic!("{change}: {e:#}"));
+                    for sql in steps {
+                        run(sql).await;
+                    }
+                    let ended = in_session(&app, "txn-1", "COMMIT").await;
+                    let rows = run("SELECT string_agg(id || ':' || v, ',' ORDER BY id, v) FROM t").await;
+                    match refused {
+                        Some(left) => {
+                            let e = ended.err().unwrap_or_else(|| panic!("{change}, beside {steps:?}: its COMMIT was taken, and t is {rows}"));
+                            assert_eq!(crate::codes::of(&e), "40001", "{change}, beside {steps:?}: {e:#}");
+                            assert_eq!(rows, left, "{change}, beside {steps:?}");
+                        }
+                        None => {
+                            ended.unwrap_or_else(|e| panic!("{change}, beside {steps:?}: {e:#}"));
+                            assert_eq!(rows.contains("2:1002"), !change.starts_with("DELETE"), "{change}, beside {steps:?}: {rows}");
+                            assert!(!rows.contains("2:2"), "{change}, beside {steps:?}: {rows}");
+                        }
+                    }
+                    for sql in ["DROP TABLE t", "DROP TABLE IF EXISTS t_old"] {
+                        run(sql).await;
+                    }
+                }
+            }
+            marks.abort();
+        })
+        .await
+    }
+
+    /// A table made again from its own rows keeps every write answered: one that lands while the query runs isn't in what it
+    /// read, and the replace is refused (40001), the table as the write left it. With no writer, or one of another table,
+    /// it lands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_replaced_from_itself_loses_no_write_beside_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await }
+            };
+            let ok = |sql: &'static str| async move { run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            const AGAIN: &str = "CREATE OR REPLACE TABLE t AS SELECT id, v + 100 AS v FROM t WHERE pg_sleep(1) IS NOT NULL";
+            const OTHER: &str = "CREATE OR REPLACE TABLE t AS SELECT id, v + 100 AS v FROM u WHERE pg_sleep(1) IS NOT NULL";
+            for (replace, beside, left) in [
+                (AGAIN, Some("INSERT INTO t VALUES (3, 3)"), Err("1:1,2:2,3:3")),
+                (AGAIN, Some("UPDATE t SET v = 7 WHERE id = 1"), Err("1:7,2:2")),
+                (AGAIN, Some("INSERT INTO u VALUES (3, 3)"), Ok("1:101,2:102")),
+                (AGAIN, None, Ok("1:101,2:102")),
+                (OTHER, Some("INSERT INTO t VALUES (3, 3)"), Ok("1:101")), // (it reads another table's rows: t's are replaced, whichever came first)
+            ] {
+                for sql in ["CREATE TABLE t (id BIGINT, v BIGINT)", "CREATE TABLE u (id BIGINT, v BIGINT)", "INSERT INTO t VALUES (1, 1), (2, 2)", "INSERT INTO u VALUES (1, 1)"] {
+                    ok(sql).await;
+                }
+                let write = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    if let Some(sql) = beside {
+                        ok(sql).await;
+                    }
+                };
+                let (made, ()) = tokio::join!(run(replace), write);
+                let rows = ok("SELECT string_agg(id || ':' || v, ',' ORDER BY id, v) FROM t").await;
+                match (made, left) {
+                    (Ok(_), Ok(left)) => assert_eq!(rows, left, "{replace}, beside {beside:?}"),
+                    (Err(e), Err(left)) => {
+                        assert_eq!(crate::codes::of(&e), "40001", "beside {beside:?}: {e:#}");
+                        assert_eq!(rows, left, "beside {beside:?}");
+                    }
+                    (Ok(_), Err(_)) => panic!("{replace}, beside {beside:?}, was taken, and t is {rows}"),
+                    (Err(e), Ok(_)) => panic!("{replace}, beside {beside:?}: {e:#}"),
+                }
+                for sql in ["DROP TABLE t", "DROP TABLE u"] {
+                    ok(sql).await;
+                }
+            }
+            marks.abort();
+        })
+        .await
+    }
+
     /// A transaction's rows of a table it made with an EXPECT commit, though the leader makes the table again from its words
     /// with new ids for its rules: the rows were shaped for the same rules. So do its rows of a table whose EXPECT it dropped
     /// with its column after writing them. Neither is refused as stale (40001): only rows that missed a rule the table has are.
@@ -16983,8 +17262,15 @@ mod tests {
                 crate::write::on_node(&app, crate::write::parse("TRUNCATE ice").unwrap(), None, &node).await.unwrap();
                 run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({i})")).await.unwrap();
                 upkeep().await.unwrap();
-                let_go().await;
-                counts.push(under(&app, &folder).await.len());
+                let mut left = usize::MAX;
+                for _ in 0..20 {
+                    let_go().await; // (again until they go: below)
+                    left = under(&app, &folder).await.len();
+                    if left <= 6 {
+                        break;
+                    }
+                }
+                counts.push(left);
             }
             assert!(counts.iter().all(|c| *c == counts[0]) && counts[0] <= 6, "{counts:?}");
             assert_eq!(run_sql(&app, &node, "SELECT a FROM ice").await.unwrap(), "49");

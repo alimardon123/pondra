@@ -117,7 +117,7 @@ fn touched(stmt: &Stmt) -> Vec<Touch> {
         Stmt::Create(c) => vec![Touch::Object(crate::text::object(&c.name))],
         Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![Touch::Object(t.clone())],
         Stmt::Ddl(ds) => ds.iter().flat_map(ddl_touches).collect(),
-        Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Truncate(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) => vec![],
+        Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Truncate(..) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) => vec![],
     }
 }
 
@@ -139,7 +139,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::Replacing { name, then } => std::iter::once(Touch::Object(name.clone())).chain(ddl_touches(then)).collect(),
         Ddl::Staged { name, step, .. } => std::iter::once(Touch::Object(name.clone())).chain(match step { // (a swap or a drop changes `name`'s view, as a replace does)
             crate::ddl::Step::Make(then) => ddl_touches(then),
-            crate::ddl::Step::Swap | crate::ddl::Step::Drop => vec![],
+            crate::ddl::Step::Swap | crate::ddl::Step::Drop | crate::ddl::Step::Unmake(_) => vec![],
         }).collect(),
         Ddl::Unless { then, .. } => ddl_touches(then),
         Ddl::Object(crate::objects::Op::OrAlterTable { name, .. }) => object(name),
@@ -267,7 +267,7 @@ fn makes_role(kind: &str, name: &str, role: &str) -> bool {
 /// The roles a project's grant names: the text after its last TO (`TO analyst, "Ann"`), as SQL names them.
 fn grantees(grant: &str) -> Vec<String> {
     let Some(at) = grant.to_ascii_uppercase().rfind(" TO ") else { return vec![] };
-    grant[at + 4..].split(',').map(|r| crate::text::object_of(r.trim())).collect()
+    crate::text::items(&grant[at + 4..]).into_iter().map(crate::text::object_of).collect()
 }
 
 /// The refusal for a change to what `owned` names (its key and its project), in database `db`.

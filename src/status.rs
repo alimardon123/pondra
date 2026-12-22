@@ -250,19 +250,11 @@ pub async fn capture(app: &App, ask: &apply::Ask, who: Who) -> Result<serde_json
         captured.push(l);
     }
     if !migrations.is_empty() {
-        let admin = apply::admin_for(&who, applier);
-        let by = &admin.as_ref().map_or_else(|| who.asker(), |me| me.clone()); // (whom they are recorded as, below)
-        let record = async {
-            for file in &migrations {
-                let entry = j!({"migration": apply::migration_key(&v.p.name, file)});
-                crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: false, after: 0, record: json(&entry) }]), None, false, by).await?;
-            }
-            Ok::<(), anyhow::Error>(())
-        };
         // (as an apply's statements run: an APPLY holder below admin records them as an admin, under its own name)
-        match admin {
-            Some(me) => crate::auth::WHO.scope(me, record).await?,
-            None => record.await?,
+        let by = &apply::admin_for(&who, applier).unwrap_or_else(|| who.asker());
+        for file in &migrations {
+            let entry = j!({"migration": apply::migration_key(&v.p.name, file)});
+            crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: false, after: 0, record: json(&entry) }]), None, false, by).await?;
         }
     }
     Ok(j!({"files": out, "captured": captured, "migrations": migrations, "refused": refused, "ok": refused.is_empty()}))

@@ -1554,14 +1554,8 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
     let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], followed: None };
     let mut pending = vec![];
-    // (a keyed table's change hands its views the rows it replaces only once views that take them back follow it, `taken_back`)
-    if old.is_some() && (meta.key.is_empty() || meta.taken_back) {
-        if meta.key.is_empty() {
-            companion(lake, table, meta).await?;
-        }
-        for (view, vmeta) in crate::views::row_views(lake, table).await? {
-            companion(lake, &view, &vmeta).await?; // (its rows of the old ones go there: `views::derive`)
-        }
+    if old.is_some() {
+        companions(lake, table, meta).await?;
     }
     let mut taken = None; // (a keyed table that views kept from each change follow: the rows its change found, for `Append::followed`)
     if meta.key.is_empty() {
@@ -1738,6 +1732,23 @@ pub async fn companion(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()>
     (deleted.tiered, deleted.ids) = (lake.visible(), true);
     let changed = { let mut entry = meta.clone(); entry.changed = true; entry.past_from = meta.past_from.or(Some((0, 0))); entry }; // (its past kept whole from here: `past.rs`)
     lake.cat.commit(vec![(table_key(&sys::deleted(table)), json(&deleted)), (table_key(table), json(&changed))], &[]).await
+}
+
+/// The tables a change that takes rows of `table` away puts them in, made if they aren't there yet (`companion`): its own
+/// `$deleted` (an append table's), and each row view's of it, whose rows of the old ones go there (`views::derive`). A keyed
+/// table's change hands its views the rows it replaces only once views that take them back follow it (`taken_back`).
+/// Each marks the entry of the table it is made for, in a commit of its own: a commit that writes one of those entries again
+/// asks this before it reads them (`txn::write_changes_in`).
+pub(crate) async fn companions(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
+    if meta.key.is_empty() {
+        companion(lake, table, meta).await?;
+    } else if !meta.taken_back {
+        return Ok(());
+    }
+    for (view, vmeta) in crate::views::row_views(lake, table).await? {
+        companion(lake, &view, &vmeta).await?;
+    }
+    Ok(())
 }
 
 /// The old rows as `{t}$deleted` holds them: `_version` renamed `_old_version`.

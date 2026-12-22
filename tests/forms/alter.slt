@@ -287,3 +287,70 @@ id
 
 statement ok
 DROP TABLE gt
+
+# A statement of several changes is done whole or not at all: an ALTER's actions, a DROP's tables.
+statement ok
+CREATE TABLE whole (id INT, c0 INT, c1 INT)
+
+statement ok
+CREATE TABLE whole2 (id INT)
+
+statement ok
+INSERT INTO whole VALUES (1, 2, 3)
+
+statement error has no column nope
+ALTER TABLE whole DROP COLUMN c1, DROP COLUMN nope
+
+statement error
+ALTER TABLE whole RENAME COLUMN id TO idd, DROP COLUMN nope
+
+statement error
+ALTER TABLE whole ADD COLUMN z INT, DROP COLUMN nope
+
+statement error
+ALTER TABLE whole DROP COLUMN c0, nope
+
+statement error no table nope
+DROP TABLE whole2, whole, nope
+
+query III
+SELECT * FROM whole
+----
+1 2 3
+
+statement ok
+SELECT * FROM whole2
+
+statement ok
+ALTER TABLE whole ADD COLUMN z INT, RENAME COLUMN c0 TO first, DROP COLUMN c1
+
+statement ok
+INSERT INTO whole (id, z) VALUES (2, 7)
+
+query III
+SELECT id, first, z FROM whole ORDER BY id
+----
+1 2 NULL
+2 NULL 7
+
+# (a view that names a renamed column moves with it, as with the RENAME alone)
+statement ok
+CREATE VIEW over_whole AS SELECT first FROM whole
+
+statement ok
+ALTER TABLE whole RENAME COLUMN first TO second, ALTER COLUMN z SET DEFAULT 8
+
+query I
+SELECT * FROM over_whole ORDER BY 1 NULLS LAST
+----
+2
+NULL
+
+statement ok
+DROP VIEW over_whole
+
+statement ok
+DROP TABLE whole2, whole
+
+statement error
+SELECT * FROM whole

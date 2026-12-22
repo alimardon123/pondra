@@ -119,6 +119,15 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "eliminate_filter" | "eliminate_limit" | "propagate_empty_relation" | "eliminate_join")) {
         *r = Arc::new(crate::query::KeepGuarded(r.clone()));
     }
+    // (the rules that mix up steps they shouldn't: joins whose NULLs match with others, a union's sides, `apart`)
+    for r in rules.iter_mut() {
+        match r.name() {
+            "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
+            "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),
+            "push_down_leaf_projections" => *r = Arc::new(crate::apart::Leaves(r.clone())),
+            _ => {}
+        }
+    }
     let at = rules.iter().position(|r| r.name() == "push_down_filter").map_or(rules.len(), |i| i + 1);
     let ordered = crate::env::get("PONDRA_JOIN_ORDER").as_deref() != Some("0");
     rules.insert(at, Arc::new(GroupOnlyJoined));
@@ -2117,6 +2126,11 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
 /// first files' `b` were. Where that can happen the aggregate keeps a filter of its own and the
 /// scans keep theirs, which never moves from `true`. It can't happen with one aggregate, or with
 /// several of one column, or of columns that are never NULL, and none with a FILTER.
+///
+/// Several of them share one more trap: a thread whose first batch holds no value (all NULL, or no row) says its least
+/// and greatest are a NULL of the column's type, and DataFusion's least of a value and such a NULL is the NULL, for good,
+/// where the greatest is the value. The filter then held only its `max` half, and `min(a), max(a)` came back with the
+/// least of the batches read before (12-22). So those batches never reach such an aggregate (`held::LeanExec`).
 #[derive(Debug)]
 struct MinMaxBounds;
 
@@ -2126,6 +2140,12 @@ impl PhysicalOptimizerRule for MinMaxBounds {
             let Some(a) = p.downcast_ref::<AggregateExec>() else { return Ok(Transformed::no(p)) };
             let produced = a.dynamic_expressions_produced();
             let Some(filter) = produced.first().and_then(|f| f.downcast_ref::<DynamicFilterPhysicalExpr>()) else { return Ok(Transformed::no(p)) };
+            if let (true, [first, _, ..]) = (bounds_whole(a), a.aggr_expr()) {
+                let column = first.expressions()[0].downcast_ref::<PhysicalColumn>().map(|c| c.index());
+                let (Some(column), false) = (column, a.input().is::<crate::held::LeanExec>()) else { return Ok(Transformed::no(p)) };
+                let valued = Arc::new(crate::held::LeanExec::with_values(a.input().clone(), column));
+                return Ok(Transformed::yes(replace_children_if_necessary(p, vec![valued])?));
+            }
             if bounds_whole(a) {
                 return Ok(Transformed::no(p));
             }

@@ -106,6 +106,7 @@ row_stamps catalog
 adopt engine
 agent engine
 applies engine # (an apply's record, as the lake keeps it: the project extension makes them)
+apart engine
 app engine
 asof engine
 correlated engine
@@ -121,6 +122,7 @@ authored engine
 avg engine
 hll engine
 quantile_sketch engine
+held_states engine
 branch engine
 backup engine
 memory engine  # (a lake in memory moving out: ALTER DATABASE … SET LOCATION's copy and settle; the host only stops and starts the node)
