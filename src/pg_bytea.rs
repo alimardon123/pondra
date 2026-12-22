@@ -362,6 +362,7 @@ pub(crate) fn may_meet(e: &Expr) -> bool {
         Expr::InList(l) => escaped(&l.expr) || l.list.iter().any(escaped),
         Expr::Between(b) => escaped(&b.low) || escaped(&b.high),
         Expr::Case(c) => c.when_then_expr.iter().any(|(w, t)| escaped(w) || escaped(t)) || c.else_expr.as_deref().is_some_and(escaped),
+        Expr::ScalarFunction(f) => f.args.iter().any(escaped) && matches!(f.name(), "coalesce" | "nullif" | "greatest" | "least"),
         _ => false,
     }
 }
@@ -388,6 +389,7 @@ pub(crate) fn beside(mut e: Expr, schema: &DFSchema) -> DfResult<Transformed<Exp
             answers.extend(c.else_expr.as_deref_mut());
             vec![c.expr.as_deref_mut().into_iter().chain(whens).collect(), answers]
         }
+        Expr::ScalarFunction(f) => vec![f.args.iter_mut().collect()], // (of one type: COALESCE and its kind)
         _ => vec![],
     };
     let mut changed = false;

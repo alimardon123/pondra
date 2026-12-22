@@ -364,14 +364,66 @@ impl Sum {
 
     fn of(i: IntervalMonthDayNano) -> (i64, i64, i64, i64) { (i.months as i64, i.days as i64, i.nanoseconds, 1) }
 
-    /// The average, or None where there are no values.
-    fn mean(&self) -> Result<Option<IntervalMonthDayNano>> {
+    /// The sum, or None where there are no values.
+    fn total(&self) -> Result<Option<IntervalMonthDayNano>> {
         if self.count == 0 {
             return Ok(None);
         }
-        let total = IntervalMonthDayNano::new(int32(self.months)?, int32(self.days)?, self.nanos);
-        divided(total, self.count as f64).map(Some)
+        Ok(Some(IntervalMonthDayNano::new(int32(self.months)?, int32(self.days)?, self.nanos)))
     }
+
+    /// The average, or None where there are no values.
+    fn mean(&self) -> Result<Option<IntervalMonthDayNano>> { self.total()?.map(|t| divided(t, self.count as f64)).transpose() }
+}
+
+/// `sum(DISTINCT interval)` and `avg(DISTINCT interval)` as functions of their own, `pondra_sum_once` and `pondra_avg_once`: of
+/// values `=` makes one (`1 day` and `24 hours`: `span`) the first met counts alone, as in Postgres.
+pub fn once() -> [AggregateUDF; 2] { [false, true].map(|mean| AggregateUDF::from(Once { mean, signature: Signature::exact(vec![interval_type()], Volatility::Immutable) })) }
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Once {
+    mean: bool,
+    signature: Signature,
+}
+
+impl AggregateUDFImpl for Once {
+    fn name(&self) -> &str { if self.mean { "pondra_avg_once" } else { "pondra_sum_once" } }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(interval_type()) }
+    fn accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn Accumulator>> { Ok(Box::new(Spans { mean: self.mean, ..Default::default() })) }
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> { Ok(vec![Arc::new(Field::new(format!("{}_values", args.name), DataType::new_list(interval_type(), true), true))]) }
+}
+
+/// One group's distinct intervals: their sum so far, and themselves, which are its state.
+#[derive(Debug, Default)]
+struct Spans {
+    mean: bool,
+    seen: std::collections::HashSet<i128>,
+    values: Vec<IntervalMonthDayNano>,
+    sum: Sum,
+}
+
+impl Accumulator for Spans {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for i in values[0].as_primitive::<IntervalMonthDayNanoType>().iter().flatten() {
+            if self.seen.insert(span(i)) {
+                self.sum.add(Sum::of(i), 1)?;
+                self.values.push(i);
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> { states[0].as_list::<i32>().iter().flatten().try_for_each(|values| self.update_batch(&[values])) }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let values: Vec<ScalarValue> = self.values.iter().map(|i| ScalarValue::IntervalMonthDayNano(Some(*i))).collect();
+        Ok(vec![ScalarValue::List(ScalarValue::new_list_nullable(&values, &interval_type()))])
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::IntervalMonthDayNano(if self.mean { self.sum.mean()? } else { self.sum.total()? })) }
+
+    fn size(&self) -> usize { size_of::<Self>() + self.seen.capacity() * size_of::<(i128, u64)>() + self.values.capacity() * size_of::<IntervalMonthDayNano>() }
 }
 
 /// The partial sums of `avg(interval)`'s state, the four Int64 columns of `state_fields`.
@@ -685,6 +737,16 @@ mod tests {
         assert_eq!(cell(0), vec![Some(iv(0, 29, 23 * H)), None, Some(iv(0, 0, 0))]);
         assert_eq!(cell(1), vec![Some(iv(2, 15, -150 * M)), None, None], "a NULL factor or interval is NULL");
         assert_eq!(cell(2), vec![Some(iv(0, 12, -24 * M)), None, None]);
+        once().into_iter().for_each(|f| ctx.register_udaf(f));
+        let mut both = vec![];
+        for tied in ["i", "CASE WHEN g = 1 THEN i END"] {
+            let rows = ctx.sql(&format!("SELECT pondra_sum_once({tied}) AS s, pondra_avg_once({tied}) AS a FROM (SELECT 1 AS g, INTERVAL '1 day' AS i UNION ALL SELECT 1, INTERVAL '24 hours' UNION ALL SELECT 1, INTERVAL '2 days' UNION ALL SELECT 2, NULL) s GROUP BY g ORDER BY g")).await?.collect().await?;
+            both.push(datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?);
+        }
+        for b in both {
+            let of = |c: usize| b.column(c).as_primitive::<IntervalMonthDayNanoType>().iter().map(|i| i.map(span)).collect::<Vec<_>>();
+            assert_eq!((of(0), of(1)), (vec![Some(span(iv(0, 3, 0))), None], vec![Some(span(iv(0, 1, 12 * H))), None]), "1 day and 24 hours count once");
+        }
         let avg = ctx.sql("SELECT pondra_avg_interval(i) FROM t").await?.collect().await?;
         assert_eq!(avg[0].column(0).as_primitive::<IntervalMonthDayNanoType>().value(0), iv(0, 15, -30 * M), "'15 days -00:30:00', NULLs left out");
         let scalar = Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(iv(0, 0, 37 * S))), None);

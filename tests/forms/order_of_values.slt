@@ -197,15 +197,15 @@ SELECT id, a = ARRAY[1, NULL], a < ARRAY[1, 2], a >= ARRAY[1, 2], a IS DISTINCT 
 query BBRRRR
 SELECT max(i) = INTERVAL '31 days', min(i) = INTERVAL '-30 days', max(f), min(f), max(r), min(r) FROM ov
 ----
-true true nan -inf nan -inf
+true true NaN -Infinity NaN -Infinity
 
 query IBBBRRRRTT
 SELECT g, max(i) = INTERVAL '30 hours', max(i) = INTERVAL '31 days', min(i) = INTERVAL '1 day', max(f), min(f), max(r), min(r), max(a), min(a) FROM ov GROUP BY g ORDER BY g
 ----
-1 true false true nan 1.0 nan 1.0 [1, NULL] [1]
-2 false true false nan -inf nan -inf [NULL] []
+1 true false true NaN 1 NaN 1 [1, NULL] [1]
+2 false true false NaN -Infinity NaN -Infinity [NULL] []
 3 NULL NULL NULL NULL NULL NULL NULL NULL NULL
-4 false false false 0.0 0.0 0.0 0.0 [0] [0]
+4 false false false 0 0 0 0 [0] [0]
 
 query TT
 SELECT max(a), min(a) FROM ov
@@ -215,7 +215,7 @@ SELECT max(a), min(a) FROM ov
 query RRB
 SELECT max(f) FILTER (WHERE id <> 6), min(f) FILTER (WHERE id IN (2, 6)), max(i) FILTER (WHERE id < 3) = INTERVAL '1 day' FROM ov
 ----
-nan nan true
+NaN NaN true
 
 query IIII
 SELECT id, rank() OVER (ORDER BY i), dense_rank() OVER (ORDER BY f), rank() OVER (ORDER BY a DESC) FROM ov ORDER BY id
@@ -229,6 +229,32 @@ SELECT id, rank() OVER (ORDER BY i), dense_rank() OVER (ORDER BY f), rank() OVER
 7 9 7 1
 8 1 2 7
 9 2 2 7
+
+query IIII
+SELECT id, count(*) OVER (ORDER BY i DESC, id), sum(id) OVER (PARTITION BY g ORDER BY i), first_value(id) OVER (ORDER BY i RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM ov ORDER BY id
+----
+1 6 3 1
+2 7 3 1
+3 5 6 3
+4 3 9 5
+5 4 9 5
+6 2 15 6
+7 1 7 7
+8 9 8 8
+9 8 17 9
+
+query BB
+SELECT sum(DISTINCT i) = INTERVAL '102 hours', avg(DISTINCT i) = INTERVAL '17 hours' FROM ov WHERE id IN (1, 2, 3, 4, 5, 6, 8, 9)
+----
+true true
+
+query IBBI
+SELECT g, sum(DISTINCT i) = INTERVAL '54 hours', avg(DISTINCT i) = INTERVAL '27 hours', count(*) FROM ov GROUP BY g ORDER BY g
+----
+1 true true 3
+2 false false 3
+3 NULL NULL 1
+4 false false 2
 
 query IIII
 SELECT id, count(*) OVER (PARTITION BY i), count(*) OVER (PARTITION BY f), count(*) OVER (PARTITION BY a) FROM ov ORDER BY id
@@ -246,15 +272,15 @@ SELECT id, count(*) OVER (PARTITION BY i), count(*) OVER (PARTITION BY f), count
 query IRRT
 SELECT id, max(f) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), min(f) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), max(a) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM ov ORDER BY id
 ----
-1 nan 1.0 [1, 2]
-2 nan 1.0 [1, NULL]
-3 nan 4.0 [1, NULL]
-4 inf -inf [1]
-5 nan -inf [NULL]
-6 nan -inf [NULL]
-7 nan 0.0 [2]
-8 0.0 0.0 [0]
-9 0.0 0.0 [0]
+1 NaN 1 [1, 2]
+2 NaN 1 [1, NULL]
+3 NaN 4 [1, NULL]
+4 Infinity -Infinity [1]
+5 NaN -Infinity [NULL]
+6 NaN -Infinity [NULL]
+7 NaN 0 [2]
+8 0 0 [0]
+9 0 0 [0]
 
 query I
 SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY g ORDER BY i DESC NULLS LAST, id) AS n FROM ov) q WHERE n = 1 ORDER BY id
@@ -295,7 +321,7 @@ SELECT count(*) FROM (SELECT f FROM ov EXCEPT SELECT 'NaN'::double precision) u
 query BBRRT
 SELECT greatest(INTERVAL '1 day', INTERVAL '25 hours') = INTERVAL '25 hours', least(INTERVAL '1 mon', INTERVAL '29 days') = INTERVAL '29 days', greatest(1::double precision, 'NaN'), least(1::double precision, 'NaN'), greatest(ARRAY[1, 2], ARRAY[1, NULL])
 ----
-true true nan 1.0 [1, NULL]
+true true NaN 1 [1, NULL]
 
 # (the rows go through a file, whose statistics answer some of these)
 query I

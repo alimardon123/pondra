@@ -16,13 +16,15 @@
 
 use pondra_base::nested::holds;
 use crate::optimize::{any_expr, expr_up, exprs_mapped, plans_told, wants, Looks};
+use crate::casts::external;
 use crate::order_keys::keyed;
 use datafusion::arrow::datatypes::{DataType, IntervalUnit};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{internal_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, Case, ScalarFunction, Sort as SortKey};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::type_coercion::is_datetime;
 use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{Aggregate, AggregateUDF, Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, Projection, ScalarUDF, Subquery, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition};
 use datafusion::optimizer::analyzer::AnalyzerRule;
@@ -41,8 +43,11 @@ static MIN: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| Arc::new(crate::extre
 /// cluster's members read a plan's functions so.
 pub fn register(ctx: &SessionContext) {
     [&KEY, &GREATEST, &LEAST].into_iter().for_each(|f| ctx.register_udf(f.as_ref().clone()));
-    [crate::extremes::max("max"), crate::extremes::min("min"), MAX.as_ref().clone(), MIN.as_ref().clone()].into_iter().for_each(|f| ctx.register_udaf(f));
+    [crate::extremes::max("max"), crate::extremes::min("min"), MAX.as_ref().clone(), MIN.as_ref().clone(), ONCE[0].as_ref().clone(), ONCE[1].as_ref().clone()].into_iter().for_each(|f| ctx.register_udaf(f));
 }
+
+/// `sum(DISTINCT …)` and `avg(DISTINCT …)` of an interval (`interval_math::once`).
+static ONCE: LazyLock<[Arc<AggregateUDF>; 2]> = LazyLock::new(|| pondra_base::interval_math::once().map(Arc::new));
 
 /// `SqlOrder` (the module's doc). Done after type coercion, which has made two compared values one type.
 #[derive(Debug)]
@@ -134,7 +139,7 @@ fn wanted(e: &Expr, schema: &DFSchema) -> bool {
             ("greatest" | "least", [x, rest @ ..]) => !rest.is_empty() && rest.iter().all(|y| both(x, y, schema, keyed)),
             _ => false,
         },
-        Expr::AggregateFunction(f) => sorts(&f.params.order_by) || counted_once(f, schema) || extreme(f.func.name(), f.params.args.first(), schema).is_some(),
+        Expr::AggregateFunction(f) => sorts(&f.params.order_by) || counted_once(f, schema) || once(f, schema).is_some() || extreme(f.func.name(), f.params.args.first(), schema).is_some(),
         Expr::WindowFunction(f) => {
             let keys = !(offset(&f.params.window_frame) && f.params.order_by.iter().any(|k| is(&k.expr, keyed)));
             keys && (sorts(&f.params.order_by) || f.params.partition_by.iter().any(|p| sort_key(p, schema).is_some())) || extreme(f.fun.name(), f.params.args.first(), schema).is_some()
@@ -150,6 +155,16 @@ fn counted_once(f: &AggregateFunction, schema: &DFSchema) -> bool {
         [x] if f.params.distinct && !is_key(x) => x.get_type(schema).is_ok_and(|t| float(&t) || f.func.name() == "count" && split(&t)),
         _ => false,
     }
+}
+
+/// A `sum(DISTINCT x)` or an `avg(DISTINCT x)` of an interval as the function that is one.
+fn once(f: &AggregateFunction, schema: &DFSchema) -> Option<Arc<AggregateUDF>> {
+    let own = match f.func.name() {
+        "sum" => &ONCE[0],
+        "avg" => &ONCE[1],
+        _ => return None,
+    };
+    (f.params.distinct && f.params.args.first()?.get_type(schema).is_ok_and(|t| t == DataType::Interval(IntervalUnit::MonthDayNano))).then(|| own.clone())
 }
 
 /// `subquery`'s one column as its key.
@@ -205,6 +220,9 @@ fn keyed_in(e: Expr, schema: &DFSchema) -> Result<Expr> {
             sort_keys(&mut f.params.order_by, schema);
             if counted_once(&f, schema) {
                 f.params.args = f.params.args.into_iter().map(key).collect();
+            }
+            if let Some(own) = once(&f, schema) {
+                (f.func, f.params.distinct) = (own, false);
             }
             f.func = extreme(f.func.name(), f.params.args.first(), schema).unwrap_or(f.func);
             Expr::AggregateFunction(f)
@@ -371,6 +389,61 @@ impl Looks for SqlOrder {
             }))
         })
     }
+}
+
+/// A window's RANGE frame over a key of a type DataFusion gives no range (an interval, a STRUCT, a BYTEA) as a GROUPS one, which
+/// type coercion lets pass: with no offset the two are one frame, up to the last row that ties. The frame a query leaves out is a
+/// RANGE one, so `rank() OVER (ORDER BY took)` was refused. Done before type coercion.
+#[derive(Debug)]
+pub struct Peers;
+
+/// Whether `w` is such a window.
+fn unranged(w: &Expr, schema: &DFSchema) -> bool {
+    let Expr::WindowFunction(w) = w else { return false };
+    let ranges = |t: &DataType| match t {
+        DataType::Dictionary(_, t) => t.is_numeric() || t.is_string() || is_datetime(t),
+        t => t.is_numeric() || t.is_string() || t.is_null() || is_datetime(t) || matches!(t, DataType::Boolean | DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)),
+    };
+    w.params.window_frame.units == WindowFrameUnits::Range && w.params.order_by.first().is_some_and(|k| k.expr.get_type(schema).is_ok_and(|t| !ranges(&t)))
+}
+
+impl Looks for Peers {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        matches!(step, LogicalPlan::Window(w) if w.window_expr.iter().any(|e| e.exists(|e| Ok(unranged(e, w.input.schema()))).unwrap_or(true)))
+    }
+
+    fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
+        plans_told(plan, &mut |plan| {
+            if !wants(self, &plan, config) {
+                return Ok(Transformed::no(plan));
+            }
+            let schema = read_by(&plan)?;
+            let names = NamePreserver::new(&plan);
+            exprs_mapped(plan, &mut |e| {
+                let name = names.save(&e);
+                let e = expr_up(e, &mut |e| match e {
+                    e if !unranged(&e, &schema) => Ok(Transformed::no(e)),
+                    Expr::WindowFunction(mut w) => {
+                        let frame = &w.params.window_frame;
+                        if offset(frame) {
+                            let t = w.params.order_by[0].expr.get_type(&schema)?;
+                            return Err(external(format!("RANGE with an offset over {} isn't supported: count rows (ROWS) or ties (GROUPS), or order by a number, a date or a time", crate::answer::type_name(&t)), "0A000"));
+                        }
+                        w.params.window_frame = WindowFrame::new_bounds(WindowFrameUnits::Groups, frame.start_bound.clone(), frame.end_bound.clone());
+                        Ok(Transformed::yes(Expr::WindowFunction(w)))
+                    }
+                    e => Ok(Transformed::no(e)),
+                })?;
+                Ok(if e.transformed { e.update_data(|e| name.restore(e)) } else { e })
+            })
+        })
+    }
+}
+
+impl AnalyzerRule for Peers {
+    fn name(&self) -> &str { "pondra_window_peers" }
+
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> { self.analyze_told(plan, config).map(|t| t.data) }
 }
 
 impl AnalyzerRule for SqlOrder {
