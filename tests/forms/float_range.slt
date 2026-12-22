@@ -1,0 +1,49 @@
+# A float's text past its type's range is refused, as Postgres 16 refuses it: it was an infinity, or a zero.
+# (`pg_numbers::past_range`)
+statement error 22003
+SELECT '1e400'::float8
+
+statement error 22003
+SELECT CAST('1e-400' AS DOUBLE PRECISION)
+
+statement error 22003
+SELECT ('-1e40')::real
+
+statement error 22003
+SELECT real '1e-50'
+
+query BBBB
+SELECT '1e308'::float8 > 1e307, '4.9e-324'::float8 > 0, '0e400'::float8 = 0, '-inf'::float8 < -1e308
+----
+true true true true
+
+statement ok
+CREATE TABLE ranged (id INT, d DOUBLE PRECISION, r REAL)
+
+statement error 22003
+INSERT INTO ranged VALUES (1, '1e400', 1)
+
+statement error 22003
+INSERT INTO ranged VALUES (1, 1.5, 1), (2, 2.5, '1e40')
+
+statement error 22003
+INSERT INTO ranged SELECT 1, '1e-400', 1
+
+statement ok
+INSERT INTO ranged VALUES (1, 'Infinity', '1e38'), (2, 1e20, '0'), (3, '1e-20', NULL)
+
+statement error 22003
+UPDATE ranged SET d = '1e400' WHERE id = 1
+
+statement error 22003
+SELECT id FROM ranged WHERE d < '1e400'
+
+statement error 22003
+SELECT id FROM ranged WHERE r IN ('1', '1e40')
+
+query IBB
+SELECT id, d > 1e300, r = 0 FROM ranged ORDER BY id
+----
+1 true false
+2 false true
+3 false NULL

@@ -44,6 +44,7 @@ use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
 use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
+use pondra_base::pg_numbers::past_range;
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
@@ -97,7 +98,57 @@ pub fn into(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
         return Ok(c.clone());
     }
     let c = if t.is_integer() && fractional(c.data_type()) { whole(c)? } else { c.clone() };
-    cast_with_options(&c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| refused(&c, t, e))
+    let out = cast_with_options(&c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| refused(&c, t, e))?;
+    in_range(&c, &out)?;
+    Ok(out)
+}
+
+/// Refuses the first of `c`, texts read as the floats `out`, that is past their type's range (`pg_numbers::past_range`), which
+/// Arrow read as an infinity or a zero: no other text is looked at. Any other cast has nothing to refuse.
+fn in_range(c: &ArrayRef, out: &ArrayRef) -> Result<()> {
+    if !matches!(c.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) || !matches!(out.data_type(), DataType::Float32 | DataType::Float64) {
+        return Ok(());
+    }
+    let read = cast(out, &DataType::Float64)?;
+    let read = read.as_primitive::<Float64Type>().values();
+    let odd = |x: f64| x == 0.0 || x.is_infinite();
+    if !read.iter().any(|x| odd(*x)) {
+        return Ok(());
+    }
+    let texts = cast(c, &DataType::Utf8)?;
+    let texts = texts.as_string::<i32>();
+    match (0..texts.len()).find(|&i| odd(read[i]) && texts.is_valid(i) && past_range(texts.value(i), read[i])) {
+        Some(i) => Err(past(texts.value(i), out.data_type())),
+        None => Ok(()),
+    }
+}
+
+/// The refusal of `text`, past the range of the float type `t`, in Postgres's words.
+fn past(text: &str, t: &DataType) -> DataFusionError {
+    external(format!("\"{}\" is out of range for type {}", text.trim(), pg_name(t).unwrap_or_default()), "22003")
+}
+
+/// The refusal of `e`, a literal's text cast to a float type whose range it is past: `'1e400'::float8`, and the cast a
+/// comparison or an INSERT's value gets.
+fn past_float(e: &Expr) -> Option<DataFusionError> {
+    let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = e else { return None };
+    let Expr::Literal(v, _) = expr.as_ref() else { return None };
+    let (text, t) = (v.try_as_str().flatten()?, field.data_type());
+    let read = match t {
+        DataType::Float32 => f64::from(text.trim().parse::<f32>().ok()?),
+        DataType::Float64 => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    past_range(text, read).then(|| past(text, t))
+}
+
+/// `e`, refused where it is a float's text past its range (`past_float`), or NULL under a TRY_CAST.
+fn ranged(e: Expr) -> Result<Transformed<Expr>> {
+    let Some(refusal) = past_float(&e) else { return Ok(Transformed::no(e)) };
+    match matches!(e, Expr::TryCast(_)) {
+        true => Ok(Transformed::yes(recast(e, |_| Expr::Literal(ScalarValue::Utf8(None), None)))),
+        false => Err(refusal),
+    }
 }
 
 /// The refusal of a value that the CSV reader couldn't parse as its column's type, from the text of the error (Arrow's
@@ -953,10 +1004,10 @@ pub fn register(ctx: &SessionContext) {
 pub struct Rounds;
 
 /// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, to an INTERVAL or a list of times, a text
-/// that names a zone to a DATE or a TIME, or to a type some values reach out of their order, or compares a map's literal key: what
-/// `Rounds` changes (its look, and the rule's skip).
+/// that names a zone to a DATE or a TIME, one past a float's range to it, or to a type some values reach out of their order, or
+/// compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || to_times(e) || zoned_literal(e) || may_disorder(e)
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || to_times(e) || zoned_literal(e) || may_disorder(e) || past_float(e).is_some()
 }
 
 impl Looks for Rounds {
@@ -980,7 +1031,7 @@ impl AnalyzerRule for Rounds {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| texts_listed(e, &schema))?.transform_data(|e| unordered(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
+                let e = e.transform_up(|e| ranged(e)?.transform_data(|e| rounded(e, &schema))?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| texts_listed(e, &schema))?.transform_data(|e| unordered(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
@@ -1563,6 +1614,11 @@ mod tests {
         assert_eq!(refusal(&float_nan, &DataType::Int64).0, "22003", "a NaN into an integer is still out of range");
         let junk: ArrayRef = Arc::new(StringArray::from(vec![Some("12abc")]));
         assert_eq!(refusal(&junk, &DataType::Decimal128(3, 1)).0, "22P02", "text that Rust doesn't read as a number is 22P02");
+        for (text, t, name) in [("1e400", DataType::Float64, "double precision"), (" 1e-400", DataType::Float64, "double precision"), ("-1e40", DataType::Float32, "real")] {
+            let past: ArrayRef = Arc::new(StringArray::from(vec![Some("0"), None, Some("-inf"), Some(text)]));
+            assert_eq!(refusal(&past, &t), ("22003", format!("\"{}\" is out of range for type {name}", text.trim())));
+            assert_eq!(into(&past.slice(0, 3), &t).unwrap().null_count(), 1, "a zero, a NULL and an infinity are what they say");
+        }
         let word: ArrayRef = Arc::new(StringArray::from(vec![Some("abc")]));
         assert_eq!(refusal(&word, &DataType::Decimal128(3, 1)), ("22P02", "invalid input syntax for type numeric: \"abc\"".to_string()));
         assert_eq!(refusal(&word, &DataType::Date32), ("22P02", "invalid input syntax for type date: \"abc\"".to_string()));
