@@ -459,7 +459,7 @@ impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
             false => Transformed::no(plan), // (nearly every step: no function of a literal's cast)
             true => {
                 named_exprs(plan, &mut |e| {
-                    e.transform_up(|e| match e {
+                    expr_up(e, &mut |e| match e {
                         Expr::ScalarFunction(mut f) if f.args.iter().any(|a| folded(a).is_some()) => {
                             for a in f.args.iter_mut() {
                                 if let Some(v) = folded(a) {
@@ -534,14 +534,14 @@ impl AnalyzerRule for Runnable {
             return Ok(plan);
         }
         let options = Arc::new(config.clone());
-        plan.transform_up_with_subqueries(|plan| {
+        plans_told(plan, &mut |plan| {
             let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
             if let LogicalPlan::TableScan(ts) = &plan {
                 schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?);
             }
             let info = SimplifyContext::builder().with_schema(Arc::new(schema)).with_config_options(options.clone()).build();
             named_exprs(plan, &mut |e| {
-                e.transform_up(|e| match e {
+                expr_up(e, &mut |e| match e {
                     Expr::ScalarFunction(f) => Ok(match f.func.simplify(f.args, &info)? {
                         ExprSimplifyResult::Simplified(e) => Transformed::yes(e),
                         ExprSimplifyResult::Original(args) => Transformed::no(Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction { func: f.func, args })),
@@ -619,7 +619,7 @@ impl AnalyzerRule for WholeLiterals {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| {
+        plans_told(plan, &mut |plan| {
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no number with an exponent in it)
             }
@@ -700,6 +700,21 @@ impl Looks for SetMembers {
 /// `e` rewritten bottom-up by `f`.
 pub(crate) fn expr_up(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
     e.transform_up(f)
+}
+
+/// `e` rewritten top-down by `f`.
+pub(crate) fn expr_down(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
+    e.transform_down(f)
+}
+
+/// Each of `plan`'s inputs given to `f`.
+pub(crate) fn inputs_mapped(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
+    plan.map_children(f)
+}
+
+/// Each subquery in `plan`'s own expressions given to `f`.
+pub(crate) fn subqueries_mapped(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
+    plan.map_subqueries(f)
 }
 
 /// Whether `f` holds for `e` or any expression inside it.
@@ -788,7 +803,7 @@ pub(crate) fn settled(plan: LogicalPlan) -> Result<LogicalPlan> {
 /// that plans with no analyzer of its own (a DEFAULT or a CHECK, a Python table function's arguments,
 /// a literal read by `literals.rs`), so `1e15` is the same number there as in a planned query.
 pub(crate) fn whole_literals(e: Expr) -> Result<Expr> {
-    e.transform_up(|mut e| {
+    expr_up(e, &mut |mut e| {
         if let Some(n) = places(&e) {
             if let Expr::ScalarFunction(f) = &mut e {
                 f.args[1] = Expr::Literal(n, None);
@@ -1377,12 +1392,12 @@ fn nested(e: &Expr) -> bool {
 fn unnest(input: Arc<LogicalPlan>, exprs: Vec<Expr>) -> Result<(LogicalPlan, Vec<Expr>)> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut lifted: Vec<Expr> = vec![];
-    let exprs = exprs.into_iter().map(|e| e.transform_down(|e| {
+    let exprs = exprs.into_iter().map(|e| expr_down(e, &mut |e| {
         let Expr::ScalarFunction(f) = &e else { return Ok(Transformed::no(e)) };
         if f.func.as_async().is_none() || !f.args.iter().any(is_async) {
             return Ok(Transformed::no(e));
         }
-        let args = f.args.iter().cloned().map(|a| a.transform_down(|a| match &a {
+        let args = f.args.iter().cloned().map(|a| expr_down(a, &mut |a| match &a {
             Expr::ScalarFunction(g) if g.func.as_async().is_some() => {
                 let name = format!("__async_n{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
                 lifted.push(a.clone().alias(&name));
@@ -1414,7 +1429,7 @@ fn is_async(e: &Expr) -> bool {
 /// and `exprs` reading those columns instead.
 fn lift(input: Arc<LogicalPlan>, exprs: Vec<Expr>) -> Result<(LogicalPlan, Vec<Expr>)> {
     let mut lifted: Vec<Expr> = vec![];
-    let exprs = exprs.into_iter().map(|e| e.transform_down(|e| {
+    let exprs = exprs.into_iter().map(|e| expr_down(e, &mut |e| {
         if !matches!(&e, Expr::ScalarFunction(f) if f.func.as_async().is_some()) {
             return Ok(Transformed::no(e));
         }
@@ -1655,7 +1670,7 @@ impl OptimizerRule for ValuesRight {
 
 /// `e` with each `value op column` in it written `column op' value`.
 fn values_right(e: Expr) -> Result<Transformed<Expr>> {
-    e.transform_up(|e| match e {
+    expr_up(e, &mut |e| match e {
         Expr::BinaryExpr(b) if matches!(*b.left, Expr::Literal(..)) && matches!(*b.right, Expr::Column(_)) => {
             match b.op.swap().filter(|op| matches!(op, Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq)) {
                 Some(op) => Ok(Transformed::yes(Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(b.right, op, b.left)))),
@@ -1687,7 +1702,7 @@ impl OptimizerRule for InListOfRows {
 
     fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         named_exprs(plan, &mut |e| {
-            e.transform_up(|e| match e {
+            expr_up(e, &mut |e| match e {
                 Expr::InList(i) if !i.list.is_empty() && !i.list.iter().all(value) => {
                     let op = if i.negated { Operator::NotEq } else { Operator::Eq };
                     let each = i.list.into_iter().map(|x| datafusion::logical_expr::binary_expr((*i.expr).clone(), op, x)).collect();
@@ -1720,7 +1735,7 @@ impl OptimizerRule for SubqueriesMarked {
     }
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        let plan = plan.map_subqueries(|s| s.transform_down(|p| self.rewrite(p, config)))?.data;
+        let plan = subqueries_mapped(plan, &mut |s| s.transform_down(|p| self.rewrite(p, config)))?.data;
         if !matches!(plan, LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_)) {
             return Ok(Transformed::no(plan));
         }
@@ -1738,7 +1753,7 @@ impl OptimizerRule for SubqueriesMarked {
         let mut exprs = Vec::new();
         for e in plan.expressions() {
             let name = names.save(&e);
-            let e = e.transform_up(|e| match marks(&input, &e, config)? {
+            let e = expr_up(e, &mut |e| match marks(&input, &e, config)? {
                 Some((joined, mark)) => {
                     input = joined;
                     Ok(Transformed::yes(mark))
@@ -1958,6 +1973,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     let requirements = rules.iter().position(|r| r.name() == "EnsureRequirements").unwrap_or(0);
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
     rules.push(Arc::new(crate::held::LeanSorts)); // (a sort of strings hands up its own rows' strings: `held::LeanExec`)
+    rules.push(Arc::new(crate::held::LeanBuilds)); // (and a join whose rows another join gathers; after it: below a lean sort nothing is asked)
     let sanity = rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len());
     rules.insert(sanity, looked(Arc::new(crate::morsels::Morsels))); // (after the exchanges and the scans' ranges are in place)
     rules.insert(sanity + 1, looked(Arc::new(crate::true_orders::TrueOrders))); // (after the rules that make steps anew: a GROUP BY takes its rows by this)
@@ -2957,7 +2973,7 @@ fn dropped(plan: LogicalPlan, nulls: &HashSet<Column>) -> Result<Transformed<Log
         _ => vec![],
     };
     let mut below = below.into_iter();
-    let plan = plan.map_children(|c| dropped(c, &below.next().unwrap_or_default()))?;
+    let plan = inputs_mapped(plan, &mut |c| dropped(c, &below.next().unwrap_or_default()))?;
     match join_type {
         // (its schema as it was, its padded side's columns still nullable, as DataFusion's own rule leaves it)
         Some(t) => plan.transform_data(|p| match p {

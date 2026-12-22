@@ -702,17 +702,10 @@ def regexp_replace(c, pattern, replacement):
 
 
 def regexp_extract(c, pattern, idx):
-    """PySpark's regexp_extract: group `idx` of the first match, '' when there is no match or the
-    group took no part, and NULL for a NULL. The match is the whole text with the pattern in its middle,
-    and the group is replaced in: a group that took no part is '' there, where regexp_match drops it and
-    shifts the ones after it. Group 0 is the whole match: the pattern goes in one more group."""
+    """PySpark's regexp_extract: group `idx` of the first match (0 is the whole match), '' when there is no match or the
+    group took no part, and NULL for a NULL. (`p`: a `.` stops at a newline, as Java's.)"""
     x = _col(c)
-    group, pat = int(idx), pattern
-    if group == 0:
-        group, pat = 1, f"({pattern})"
-    whole = "^[\\s\\S]*?(?:" + pat + ")[\\s\\S]*$"  # (any text before and after; the flags of the pattern are its own)
-    got = f"regexp_replace({x.sql}, {_lit(whole).sql}, {_lit('${' + str(group) + '}').sql})"
-    return Column(f"CASE WHEN {x.sql} IS NULL THEN NULL WHEN NOT regexp_like({x.sql}, {_lit(pat).sql}) THEN '' ELSE {got} END",
+    return Column(f"regexp_extract({x.sql}, {_lit(pattern).sql}, {int(idx)}, 'p')",
                   f"regexp_extract({x._name}, {pattern}, {idx})")
 
 
@@ -1345,7 +1338,7 @@ def _json_value(kind, parent, key):
         quote = _lit('"').sql  # (Python before 3.12 takes no backslash in an f-string's braces)
         return (f"(CASE WHEN {raw} IS NULL OR {raw} = 'null' THEN NULL WHEN left({raw}, 1) = {quote} "
                 f"THEN json_get_str({parent}, {key}) WHEN left({raw}, 1) IN ('{{', '[') "
-                f"THEN regexp_replace({raw}, {_lit(_JSON_SPACES).sql}, '${{1}}', 'g') ELSE {raw} END)")
+                f"THEN regexp_replace({raw}, {_lit(_JSON_SPACES).sql}, '\\1', 'g') ELSE {raw} END)")
     if isinstance(kind, tuple) and kind[0] == "struct":
         fields = ", ".join(f"{_lit(n).sql}, {_json_value(t, raw, _lit(n).sql)}" for n, t in kind[1])
         return f"(CASE WHEN left({raw}, 1) = {_lit('{').sql} THEN named_struct({fields}) END)"
@@ -1401,7 +1394,7 @@ def from_json(col, schema, options=None):
 
 
 _JSON_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_JSON_SPACES = r'("(?:[^"\\]|\\.)*")|\s+'  # (a string, kept by the replacement's ${1}, or spaces outside one, dropped)
+_JSON_SPACES = r'("(?:[^"\\]|\\.)*")|\s+'  # (a string, kept by the replacement's \1, or spaces outside one, dropped)
 _JSON_BARE = re.compile(r'("(?:[^"\\]|\\.)*")|([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)')
 
 
