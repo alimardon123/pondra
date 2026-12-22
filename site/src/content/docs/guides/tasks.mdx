@@ -34,7 +34,8 @@ SHOW TASKS;
 ```
 
 - **A schedule** is `'5 minutes'`, `'every 30 seconds'` or `'1 HOUR'`, or a cron line with an optional
-  time zone: `'cron 0 2 * * * Europe/Berlin'`.
+  time zone: `'cron 0 2 * * * Europe/Berlin'`. On the day the clocks change, a time that doesn't come is skipped,
+  and one that comes twice runs twice.
 - **Missed ticks.** Ticks missed while no node led run once, as the latest of them.
 - **Who runs it.** A scheduled task's statement runs as an admin.
 - **A tick holds no session.** Each statement of its block commits on its own, and a transaction or a `SET` in it is
@@ -52,7 +53,9 @@ DROP TASK nightly;
 
 A task can run **after** other tasks instead of on a schedule of its own. A scheduled task and the
 tasks that follow it form a graph, and each of its ticks is one run of the graph. A task runs once
-everything it follows has ended well in that run, so a failure stops what comes after it.
+everything it follows has ended well in that run, so a failure stops what comes after it. A graph runs one run at a
+time: a tick that comes while a task of the last run still runs is skipped, and the next one starts the graph again. A task
+that never ends holds its graph: give it a `timeout`.
 
 ```sql
 CREATE TASK count_orders SCHEDULE 'cron 0 2 * * * UTC' AS BEGIN
@@ -98,7 +101,7 @@ of the graph that declares `$day`, so `load_counts` above loads 2026-09-29, not 
 ## Pause and resume
 
 `ALTER TASK name SUSPEND` stops a task, and `ALTER TASK name RESUME` starts it again. A suspended task
-has no ticks of its own. In a graph's scheduled runs, neither it nor the tasks after it run. A run that
+has no ticks of its own, and after `RESUME` its ticks count from that moment: a tick that came while it was suspended doesn't run at once. In a graph's scheduled runs, neither it nor the tasks after it run. A run that
 `EXECUTE TASK` starts runs the task it names, and the tasks after it that aren't suspended.
 
 ```sql

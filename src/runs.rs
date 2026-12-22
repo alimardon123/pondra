@@ -639,6 +639,7 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
         false => "NULL AS kind, NULL AS started_by, CAST(NULL AS BIGINT) AS attempt, NULL AS parent",
     };
     let batches = app.query(&format!("SELECT id, routine, caller, node, job, args, started, {new} FROM pondra.runs WHERE status = 'running'{only}"), None, &crate::auth::Principal::node().scope).await?;
+    let mut gone_runs = vec![];
     for b in &batches {
         let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8);
         let (id, routine, caller, node, job, args) = (text(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?);
@@ -663,14 +664,51 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
             };
             if gone {
                 let why = format!("its node, {by}, stopped while it ran");
-                log(app, Line { id: id.value(r).into(), routine: routine.value(r).into(), caller: caller.value(r).into(), node: by.into(), job: job.is_valid(r).then(|| job.value(r).into()),
+                gone_runs.push(Line { id: id.value(r).into(), routine: routine.value(r).into(), caller: caller.value(r).into(), node: by.into(), job: job.is_valid(r).then(|| job.value(r).into()),
                     args: args.value(r).into(), started: at, ended: Some(now_ms()), status: "stopped", notices: None, error: Some(why),
                     kind: kind.is_valid(r).then(|| kind.value(r).into()), started_by: started_by.is_valid(r).then(|| started_by.value(r).into()),
-                    attempt: attempt.is_valid(r).then(|| attempt.value(r) as u32), parent: parent.is_valid(r).then(|| parent.value(r).into()), why: None, peak_memory: None }, None);
+                    attempt: attempt.is_valid(r).then(|| attempt.value(r) as u32), parent: parent.is_valid(r).then(|| parent.value(r).into()), why: None, peak_memory: None });
             }
         }
     }
+    // (a run that another node ran again, and ended, since it was read as running is no stopped run: one look at the ids
+    // left before each line is written. A task's run whose tick is that run's is the leader's to end, done or not: `due`
+    // runs the tick again, and says how it ended)
+    let ids: Vec<String> = gone_runs.iter().map(|l| l.id.clone()).collect();
+    let running = still_running(app, &ids).await?;
+    for line in gone_runs.into_iter().filter(|l| running.contains(&l.id)) {
+        if let Some((name, at)) = task_run(&line.id) {
+            if app.lake.cat.get::<Tick>(&tick_key(&name)).await?.is_some_and(|t| t.at == at) {
+                continue;
+            }
+        }
+        log(app, line, None);
+    }
     Ok(newer)
+}
+
+/// The ids of `ids` that the run log still has `running`, from one look at it.
+async fn still_running(app: &App, ids: &[String]) -> Result<HashSet<String>> {
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::DataType;
+    let mut out = HashSet::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let list = ids.iter().map(|i| format!("'{}'", i.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+    let batches = app.query(&format!("SELECT id FROM pondra.runs WHERE status = 'running' AND id IN ({list})"), None, &crate::auth::Principal::node().scope).await?;
+    for b in &batches {
+        let col = datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?;
+        let col = col.as_string::<i32>();
+        out.extend((0..b.num_rows()).filter(|&r| col.is_valid(r)).map(|r| col.value(r).to_string()));
+    }
+    Ok(out)
+}
+
+/// The task and tick of a task's run's id (`task-{name}-{at}`), if it is one.
+fn task_run(id: &str) -> Option<(String, u64)> {
+    let (name, at) = id.strip_prefix("task-")?.rsplit_once('-')?;
+    Some((name.to_string(), at.parse().ok()?))
 }
 
 // ---------------------------------------------------------------- tasks
@@ -698,6 +736,10 @@ pub struct Task {
     /// (`EXECUTE TASK` runs it, suspended or not, and the tasks after it that aren't suspended).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suspended: bool,
+    /// When `ALTER TASK … RESUME` last started it (ms): its ticks count from then, not from before it was suspended. Not part of
+    /// what the owner signs (`what`): RESUME must not break the mark.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resumed_ms: u64,
     /// Made by the owner of the process that led (`ext::owner()` where `CREATE TASK` ran): `Task::what` signed with that
     /// owner's key (`signed`). Only a process its owner started runs it as the owner (`owners`), so a BACKUP or RESTORE the
     /// owner may run runs there too. The key is the program's for one launch (the shell, `connect()`): once it ends, the
@@ -711,7 +753,7 @@ impl Task {
     /// What its owner signs (`signed`): all of it but its mark, `suspended`, which ALTER TASK changes and which says only
     /// whether it runs, never what it does, and its lasting id, which the catalog's write gives it after the signing.
     /// `name` is its catalog name (`task_key`'s).
-    fn what(&self, name: &str) -> String { format!("task\x1f{name}\x1f{}", serde_json::to_string(&Task { owner: None, suspended: false, object_id: Default::default(), ..self.clone() }).unwrap_or_default()) }
+    fn what(&self, name: &str) -> String { format!("task\x1f{name}\x1f{}", serde_json::to_string(&Task { owner: None, suspended: false, resumed_ms: 0, object_id: Default::default(), ..self.clone() }).unwrap_or_default()) }
 }
 
 /// `WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour', on_failure = notify)`.
@@ -824,8 +866,11 @@ pub fn task(p: &mut Parser, sql: &str) -> Result<(String, Task)> {
     if crate::routines::word(p, "schedule") {
         let _ = p.consume_token(&Token::Eq);
         task.schedule = crate::routines::text_of(p)?.context("the schedule is a string: SCHEDULE '5 minutes'")?;
-        let e = every(&task.schedule)?;
-        ensure!(next_after(&e, now_ms()) != u64::MAX, "{:?} never comes: no day in the next 25 years has it", task.schedule);
+        // (a schedule the user wrote wrong is 22023, not a server error: what it takes is in the message)
+        let e = every(&task.schedule).map_err(|e| crate::codes::coded("22023", format!("SCHEDULE: {e:#}")))?;
+        if next_after(&e, now_ms()) == u64::MAX {
+            return Err(crate::codes::coded("22023", format!("SCHEDULE {:?} never comes: no day in the next 25 years has it", task.schedule)));
+        }
     } else if crate::routines::word(p, "after") {
         loop {
             task.after.push(crate::text::object(&p.parse_object_name(false)?));
@@ -980,11 +1025,38 @@ async fn values(app: &App, task: &Task, given: HashMap<String, serde_json::Value
     out
 }
 
+/// The parameters a graph's values may give: those the task `name` and the tasks after it, through any number of steps, declare
+/// or use (in their SQL or their `WHEN`). A run's values go to the whole graph (`tools/harness.py`'s `tasks()`).
+fn graph_params(all: &[(String, Task)], name: &str) -> Vec<String> {
+    let mut graph = vec![name.to_string()];
+    while let Some((n, _)) = all.iter().find(|(n, t)| !graph.contains(n) && t.after.iter().any(|a| graph.contains(a))) {
+        graph.push(n.clone());
+    }
+    let mut out = vec![];
+    for (_, t) in all.iter().filter(|(n, _)| graph.contains(n)) {
+        for text in std::iter::once(t.sql.as_str()).chain(t.when.as_deref()) {
+            out.extend(crate::vars::parameters(text).into_iter().map(|p| p.name));
+        }
+    }
+    out
+}
+
 /// `EXECUTE TASK name (…)`: its values worked out once, here, as the caller, then the leader
 /// claims a tick for it now (`Ddl::ExecuteTask`).
 pub async fn execute(app: &App, name: String, args: Vec<(String, String)>, who: Who) -> Result<Answer> {
     let asked = |params: HashMap<String, serde_json::Value>| crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::ExecuteTask { name: name.clone(), params }]);
     crate::rights::may_write(&who.asker(), &asked(HashMap::new()))?; // (before its values: a caller who may not run it runs none of their queries)
+    // (a value the graph doesn't take is refused by name, before any query runs: a typo would otherwise be taken without a word)
+    if let Some(local) = crate::ddl::local(&app.lake, &name) {
+        let all = tasks(&app.lake).await?;
+        if all.iter().any(|(n, _)| *n == local) {
+            let takes = graph_params(&all, &local);
+            if let Some((k, _)) = args.iter().find(|(k, _)| !takes.contains(k)) {
+                let list = if takes.is_empty() { "no parameter".to_string() } else { takes.join(", ") };
+                return Err(crate::codes::coded("42703", format!("EXECUTE TASK {name}: no task of its graph takes {k}; it takes {list}")));
+            }
+        }
+    }
     let mut params = HashMap::new();
     if !args.is_empty() {
         let select = args.iter().map(|(k, v)| format!("({v}) AS {}", crate::text::quoted(k))).collect::<Vec<_>>().join(", ");
@@ -1008,7 +1080,7 @@ pub async fn execute_task(lake: &Lake, name: &str, params: HashMap<String, serde
     ensure!(lake.cat.get::<Task>(&task_key(&name)).await?.is_some(), "no task {name}");
     let last = lake.cat.get::<Tick>(&tick_key(&name)).await?;
     if let Some(t) = last.as_ref().filter(|t| !t.done) {
-        bail!("task {name} is running (run task-{name}-{}): EXECUTE TASK once it ends", t.at);
+        return Err(crate::codes::coded("55006", format!("task {name} is running (run task-{name}-{}): EXECUTE TASK once it ends", t.at)));
     }
     let at = now_ms().max(last.map_or(0, |t| t.at + 1));
     // (the leader's own context, as `create_task`'s: a forwarded EXECUTE is none of the owner's)
@@ -1040,6 +1112,9 @@ pub async fn ended_well(lake: &Lake, tasks: &[String]) -> Result<Option<(u64, u6
 pub async fn alter_task(lake: &Lake, name: &str, suspended: bool) -> Result<serde_json::Value> {
     let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
     let mut task = lake.cat.get::<Task>(&task_key(&name)).await?.with_context(|| format!("no task {name}"))?;
+    if task.suspended && !suspended {
+        task.resumed_ms = now_ms(); // (its ticks count from the RESUME: the ones it missed while suspended don't run at once)
+    }
     task.suspended = suspended;
     lake.cat.commit(vec![(task_key(&name), json(&task))], &[]).await?;
     Ok(serde_json::json!({"task": name, "state": if suspended { "suspended" } else { "started" }}))
@@ -1121,7 +1196,8 @@ pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool, by: &str) -> Re
     if scheduled {
         let waiting = crate::ddl::waiting(lake, &name).await?;
         ensure!(waiting.is_empty(), crate::ddl::still_used(&name, "waited for", &waiting, None));
-        // (kept to be undropped with its last tick: back, it runs as a resumed task does, from where it was)
+        // (kept to be undropped with its last tick: UNDROP gives back this record equal (undrop.rs), `resumed_ms` too, so a task
+        // undropped counts its ticks from the RESUME it had, not from the UNDROP)
         let keys = [task_key(&name), tick_key(&name)];
         lake.cat.commit(crate::undrop::aside(lake, "task", &name, &keys, by).await?, &keys).await?;
     }
@@ -1168,7 +1244,7 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
         if kept.ticking.with(&job, |r| r.running) == Some(true) {
             continue; // (a tick still running: the next waits for it)
         }
-        let tick = match due(&app, name, task).await {
+        let tick = match due(&app, name, task, &all).await {
             Ok(Some(t)) => t,
             Ok(None) => continue,
             Err(e) => {
@@ -1221,7 +1297,8 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
     };
     let how = Started { by: Some(by), attempt: Some(1), parent: parent.filter(|_| followed), ..Started::of("task") };
     // (a tick run again after a failover is the same run: its row, ended)
-    let mut run = Run::open(app, Line::new(app, name, "schedule".into(), Some(job.as_str()), "{}".into(), Some(run_id(name, tick.at)), how));
+    let args = serde_json::to_string(&tick.params).unwrap_or_else(|_| "{}".into()); // (the run's values, as pondra.runs' args)
+    let mut run = Run::open(app, Line::new(app, name, "schedule".into(), Some(job.as_str()), args, Some(run_id(name, tick.at)), how));
     let (caller, mut heard) = (format!("task:{name}"), vec![]);
     let skip = match &task.when {
         None => Ok(false),
@@ -1291,7 +1368,15 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
     let _ = tokio::time::timeout(Duration::from_secs(60), run.ended(app, status, error, heard)).await; // (in the log before the tick is done)
     let mut done = Tick { at: tick.at, done: true, ended: crate::log::now_ms(), status: Some(status.into()), result, params: tick.params, asked: tick.asked, owner: None };
     done.owner = crate::ext::owner().then(|| signed(&app.lake, &done.what(name))).flatten(); // (the run is in its owner's scope only when it was the owner's: `as_owner`)
-    if let Err(e) = app.lake.cat.commit(vec![(tick_key(name), json(&done))], &[]).await {
+    // (written only while this run's own tick is still running there: a task dropped meanwhile, or made again under the
+    // name, has a tick of its own, and this run's end isn't its)
+    let key = tick_key(name);
+    let marked = app.lake.cat.amend(&key, |old| {
+        let Some(old) = old else { return Ok(None) };
+        let now: Tick = serde_json::from_slice(old)?;
+        Ok((now.at == tick.at && !now.done).then(|| json(&done)))
+    }).await;
+    if let Err(e) = marked {
         eprintln!("task {name}: tick {} ran, and couldn't be marked done ({e:#}): a new leader runs it again, with the same job", tick.at);
     }
 }
@@ -1321,7 +1406,7 @@ async fn results(lake: &Lake, sql: &str, at: u64) -> String {
 /// that has come since the last; for one that follows others, the latest run of their graph that
 /// every one of them ended well in, and it hasn't run in. A suspended task runs only when
 /// `EXECUTE TASK` named it (its own tick, above); its followers wait.
-async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
+async fn due(app: &App, name: &str, task: &Task, all: &[(String, Task)]) -> Result<Option<Tick>> {
     let lake = &app.lake;
     let mine = owners(lake, task.owner.as_deref(), &task.what(name)); // (the owner's task: its runs are the owner's, `Tick::as_owner`)
     let last = lake.cat.get::<Tick>(&tick_key(name)).await?;
@@ -1333,7 +1418,12 @@ async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
             if task.suspended {
                 return Ok(None);
             }
-            let after = last.as_ref().map_or(task.created_ms, |t| t.at.max(task.created_ms));
+            if let Some(t) = last.as_ref() {
+                if graph_busy(lake, all, name, t.at).await? {
+                    return Ok(None); // (a graph has one run at a time: this tick comes while the last one still runs)
+                }
+            }
+            let after = counted_from(last.as_ref().map(|t| t.at), task);
             let Some(at) = latest(&every(&task.schedule)?, after, now_ms()) else { return Ok(None) };
             let params = tokio::time::timeout(Duration::from_secs(30), crate::ext::scope(mine, values(app, task, HashMap::new(), &crate::auth::Principal::node().scope))).await.unwrap_or_default(); // (a timeout: no values, and the task's own DECLARE works them out)
             let mut tick = Tick { at, params, ..Default::default() };
@@ -1362,6 +1452,53 @@ async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
     };
     lake.cat.commit(vec![(tick_key(name), json(&tick))], &[]).await?;
     Ok(Some(tick))
+}
+
+/// The time a scheduled task's ticks count from: its last tick's, else its creation; and never before its last RESUME (a tick it
+/// missed while suspended doesn't run once it's resumed). `due` and `pondra.tasks`' next tick both read it so.
+fn counted_from(last_at: Option<u64>, task: &Task) -> u64 {
+    last_at.unwrap_or(0).max(task.created_ms).max(task.resumed_ms)
+}
+
+/// Whether a graph's run at tick `at` (its root's last tick) still has a task running or to come (`going`). Read only when some
+/// task follows `name`; the others' ticks are read as they are kept.
+async fn graph_busy(lake: &Lake, all: &[(String, Task)], name: &str, at: u64) -> Result<bool> {
+    if !all.iter().any(|(_, t)| t.after.iter().any(|a| a == name)) {
+        return Ok(false);
+    }
+    let mut ticks = HashMap::new();
+    for (n, _) in all {
+        if let Some(t) = lake.cat.get::<Tick>(&tick_key(n)).await? {
+            ticks.insert(n.clone(), t);
+        }
+    }
+    Ok(going(at, all, &ticks))
+}
+
+/// Whether a graph's run at tick `at` has a task still running in it, or to come: a follower whose tick is `at` and not done, or
+/// whose last tick is before `at` (or none), that isn't suspended, was made before `at`, and whose every task after it has
+/// passed at `at` or is running or to come (what `due` starts a follower by). Only a failed task settles those after it.
+fn going(at: u64, tasks: &[(String, Task)], ticks: &HashMap<String, Tick>) -> bool {
+    let running = |n: &str| ticks.get(n).is_some_and(|t| t.at == at && !t.done);
+    let passed = |n: &str| ticks.get(n).is_some_and(|t| t.at == at && t.passed());
+    let mut to_come: HashSet<&str> = HashSet::new();
+    loop {
+        let mut grew = false;
+        for (n, t) in tasks {
+            let (name, last_before) = (n.as_str(), ticks.get(n).is_none_or(|l| l.at < at));
+            if t.after.is_empty() || to_come.contains(name) || running(name) || !last_before || t.suspended || t.created_ms >= at {
+                continue;
+            }
+            if t.after.iter().all(|a| passed(a.as_str()) || running(a.as_str()) || to_come.contains(a.as_str())) {
+                to_come.insert(name);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    tasks.iter().any(|(n, _)| running(n.as_str()) || to_come.contains(n.as_str()))
 }
 
 /// How often: every so many seconds (aligned to the epoch), or a cron expression in a time zone.
@@ -1472,17 +1609,31 @@ pub fn next_after(e: &Every, t: u64) -> u64 {
             for _ in 0..10_000 { // (a day a turn when the day isn't one: 25 years; February 29th's gap is 8)
                 let local = tz.timestamp_millis_opt(at as i64).single().expect("a moment is one local time");
                 let (h, m) = (local.hour() as u64, local.minute() as u64);
-                at += if !c.day(&local) {
-                    (24 * 60 - (h * 60 + m)) * 60_000 // (to the next day)
+                at = if !c.day(&local) {
+                    next_day(tz, at)
                 } else if c.hours >> h & 1 == 0 {
-                    (60 - m) * 60_000
+                    at + (60 - m) * 60_000
                 } else if c.minutes >> m & 1 == 0 {
-                    60_000
+                    at + 60_000
                 } else {
                     return at;
                 };
             }
             u64::MAX // (never: February 30th)
+        }
+    }
+}
+
+/// The first moment of the local day after the one `at` (ms) is in: its midnight, or where midnight doesn't exist (a zone
+/// that moves its clocks at midnight), the first moment after the gap. A day is not 24 h long: a day of the clocks' change
+/// is 23 or 25 hours, and a jump of 24 h from its start would miss the next midnight.
+fn next_day(tz: &chrono_tz::Tz, at: u64) -> u64 {
+    let local = tz.timestamp_millis_opt(at as i64).single().expect("a moment is one local time");
+    let mut naive = local.date_naive().succ_opt().expect("a day after").and_hms_opt(0, 0, 0).expect("midnight");
+    loop {
+        match tz.from_local_datetime(&naive).earliest() {
+            Some(t) => return t.timestamp_millis() as u64,
+            None => naive += chrono::Duration::hours(1),
         }
     }
 }
@@ -1554,7 +1705,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
     }
     let t = |f: &dyn Fn(usize, &(String, Task)) -> Option<String>| Arc::new(all.iter().enumerate().map(|(i, x)| f(i, x)).collect::<StringArray>()) as ArrayRef;
     let at = |f: &dyn Fn(usize, &Task) -> Option<u64>| Arc::new(all.iter().enumerate().map(|(i, (_, x))| f(i, x).map(|ms| ms as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef;
-    let next = |i: usize, x: &Task| every(&x.schedule).ok().filter(|_| x.after.is_empty() && !x.suspended).map(|e| next_after(&e, ticks[i].as_ref().map_or(x.created_ms, |t| t.at.max(x.created_ms)).max(now_ms().saturating_sub(1))));
+    let next = |i: usize, x: &Task| every(&x.schedule).ok().filter(|_| x.after.is_empty() && !x.suspended).map(|e| next_after(&e, counted_from(ticks[i].as_ref().map(|t| t.at), x).max(now_ms().saturating_sub(1))));
     let tasks = RecordBatch::try_from_iter(vec![
         ("name", t(&|_, (n, _)| Some(n.clone()))),
         ("schedule", t(&|_, (_, x)| Some(x.schedule.clone()).filter(|s| !s.is_empty()))),
@@ -1805,6 +1956,85 @@ mod tests {
         // (the schedule text refuses what it doesn't know: room for event triggers, kept free)
         assert!(every("on files drop/").is_err());
         assert!(every("on change raw.orders").is_err());
+    }
+
+    /// The first tick of each year 2024-2030, in three zones: a day of the clocks' change (29 March, Berlin and New York) and
+    /// Havana, whose clocks change at midnight. Then a daily `0 0` cron against a count minute by minute, over each year.
+    #[test]
+    fn cron_follows_the_clocks_across_a_day_of_23_or_25_hours() {
+        let ms = |t: &str| chrono::DateTime::parse_from_rfc3339(t).expect("a time").timestamp_millis() as u64;
+        let zones = ["Europe/Berlin", "America/New_York", "America/Havana"];
+        for zone in zones {
+            let tz: chrono_tz::Tz = zone.parse().expect("a zone");
+            for y in 2024..=2030 {
+                let start = ms(&format!("{y}-01-01T00:00:00Z"));
+                let end = ms(&format!("{}-01-01T00:00:00Z", y + 1));
+                // (29 March's midnight, asked from the first of the year: the day before it is 28th's, 23 hours or 24)
+                let march = every(&format!("cron 0 0 29 3 * {zone}")).expect("a cron");
+                let want = tz.with_ymd_and_hms(y, 3, 29, 0, 0, 0).earliest().expect("29 March has a midnight").timestamp_millis() as u64;
+                assert_eq!(next_after(&march, start), want, "{zone} {y}");
+                // (a daily `0 0`: every midnight that is, found by the cron, and by a minute-by-minute count)
+                let daily = every(&format!("cron 0 0 * * * {zone}")).expect("a cron");
+                let (mut ticks, mut t) = (vec![], start - 60_000);
+                loop {
+                    t = next_after(&daily, t);
+                    if t >= end {
+                        break;
+                    }
+                    ticks.push(t);
+                }
+                let counted: Vec<u64> = (start..end).step_by(60_000).filter(|m| {
+                    let local = tz.timestamp_millis_opt(*m as i64).single().expect("a moment is one local time");
+                    local.hour() == 0 && local.minute() == 0
+                }).collect();
+                assert_eq!(ticks, counted, "{zone} {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resumed_task_counts_its_ticks_from_the_resume() {
+        let task = Task { created_ms: 100, ..Default::default() };
+        assert_eq!(counted_from(None, &task), 100, "never ran: from its creation");
+        assert_eq!(counted_from(Some(200), &task), 200, "its last tick");
+        let resumed = Task { created_ms: 100, resumed_ms: 500, ..Default::default() };
+        assert_eq!(counted_from(Some(200), &resumed), 500, "a tick from before the RESUME doesn't run at once");
+        assert!(latest(&every("1 second").unwrap(), counted_from(Some(200), &resumed), 800_000).is_some_and(|t| t > 500));
+    }
+
+    #[test]
+    fn a_graph_runs_one_run_at_a_time() {
+        let task = |after: &[&str], created_ms: u64, suspended: bool| Task { schedule: String::new(), sql: "SELECT 1".into(), after: after.iter().map(|a| a.to_string()).collect(), created_ms, suspended, ..Default::default() };
+        let tick = |at: u64, done: bool, status: &str| Tick { at, done, status: Some(status.into()), ..Default::default() };
+        // (a diamond: r, then a and b, then c after both; r's tick 10 is done and ok)
+        let tasks = |c_suspended: bool, c_created: u64| vec![
+            ("r".to_string(), task(&[], 0, false)), ("a".to_string(), task(&["r"], 0, false)),
+            ("b".to_string(), task(&["r"], 0, false)), ("c".to_string(), task(&["a", "b"], c_created, c_suspended)),
+        ];
+        let ticks = |a: Option<Tick>, b: Option<Tick>, c: Option<Tick>| {
+            let mut m = HashMap::from([("r".to_string(), tick(10, true, "ok"))]);
+            for (n, t) in [("a", a), ("b", b), ("c", c)] {
+                if let Some(t) = t {
+                    m.insert(n.to_string(), t);
+                }
+            }
+            m
+        };
+        let ok = || Some(tick(10, true, "ok"));
+        assert!(going(10, &tasks(false, 0), &ticks(Some(tick(10, false, "running")), ok(), None)), "a slow branch: c is to come");
+        assert!(!going(10, &tasks(false, 0), &ticks(ok(), Some(tick(10, true, "failed")), None)), "a failed branch settles c");
+        assert!(!going(10, &tasks(true, 0), &ticks(ok(), ok(), None)), "a suspended follower doesn't run");
+        assert!(!going(10, &tasks(false, 10), &ticks(ok(), ok(), None)), "a follower made at the tick doesn't run in it");
+        assert!(going(10, &tasks(false, 0), &ticks(ok(), ok(), None)), "both branches passed: c is to come");
+        assert!(!going(10, &tasks(false, 0), &ticks(ok(), ok(), ok())), "all of it ran: nothing to come");
+    }
+
+    #[test]
+    fn a_task_runs_id_names_its_task_and_tick() {
+        assert_eq!(task_run("task-nightly-1791747661016"), Some(("nightly".to_string(), 1_791_747_661_016)));
+        assert_eq!(task_run("task-my-load-5"), Some(("my-load".to_string(), 5)), "a name with dashes");
+        assert_eq!(task_run("task-nightly"), None);
+        assert_eq!(task_run("nightly-5"), None, "not a task's run");
     }
 
     #[test]
