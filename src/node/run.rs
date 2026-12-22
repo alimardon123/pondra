@@ -1010,6 +1010,9 @@ mod tests {
             (params[2..].chunks(4).map(named).collect(), columns_of(columns))
         }
 
+        /// How many of the catalog's records its node has read: a plan looks up each table it names there, so one plan more is seen.
+        fn looked_up(&self) -> u64 { self.door.lake().node.metrics.catalog_reads.load(std::sync::atomic::Ordering::Relaxed) }
+
         /// Binds `values` to the statement prepared as `name`, all in the format `sent`, and runs it with no Describe
         /// between: its rows, in the format `asked`, or its error's code.
         async fn run(&mut self, name: &str, sent: u16, values: &[Option<&[u8]>], asked: u16) -> Result<Vec<Vec<Option<Vec<u8>>>>, String> {
@@ -1388,6 +1391,28 @@ mod tests {
         assert_eq!(wire.run("all", 0, &[Some(b"2")], 0).await, Err("0A000".to_string()));
         assert_eq!(wire.sql("SELECT count(*) FROM w").await, ["2"], "the refused one wrote nothing");
         assert_eq!(wire.run("count", 0, &[Some(b"3")], 0).await, Ok(vec![vec![Some(b"1".to_vec())]]));
+        wire.close();
+    }
+
+    /// A WITH that writes, described and run many times, plans no more a run than one whose client asked for no Describe: whether
+    /// it answers the columns told is asked of its answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_described_with_that_writes_plans_no_more_a_run() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE w (a INT)").await;
+        let sql = "WITH n AS (INSERT INTO w (a) VALUES ($1) RETURNING *) SELECT * FROM n";
+        wire.described("told", sql, &[]).await;
+        wire.ask(&[parse("untold", sql, &[]), SYNC]).await;
+        let mut least = [u64::MAX; 2];
+        for _ in 0..3 {
+            for (name, least) in ["told", "untold"].into_iter().zip(&mut least) {
+                let before = wire.looked_up();
+                assert_eq!(wire.run(name, 0, &[Some(b"1")], 0).await, Ok(vec![vec![Some(b"1".to_vec())]]), "{name}");
+                *least = (*least).min(wire.looked_up() - before);
+            }
+        }
+        assert!(least[0] <= least[1], "a run looked up {} records described, {} not", least[0], least[1]);
         wire.close();
     }
 
