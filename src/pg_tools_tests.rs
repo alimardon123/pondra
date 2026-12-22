@@ -215,6 +215,9 @@ mod tests {
                 ("SELECT (SELECT max(d.description) FROM pg_description d WHERE d.objoid = c.oid AND d.classoid = c.tableoid AND d.objsubid = 0) FROM pg_class c WHERE relname = 'orders'", "the orders"),
                 ("SELECT string_agg(c.relname || ':' || coalesce(k.tableoid::text, 'none'), ',' ORDER BY c.relname) FROM pg_class c LEFT JOIN pg_constraint k ON k.conindid = c.oid AND k.contype = 'p' WHERE c.relname IN ('orders', 'orders_pkey')",
                     "orders:none,orders_pkey:2606"),
+                // (`\d` asks for a check pretty, in one pair of brackets, and a dump doesn't)
+                ("SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true), pg_get_constraintdef(r.oid), pg_get_constraintdef(r.oid, false) FROM pg_catalog.pg_constraint r WHERE r.conrelid = 'customers'::regclass AND r.contype = 'c'",
+                    "customers_credit_check|CHECK (credit >= 0)|CHECK ((credit >= 0))|CHECK ((credit >= 0))"),
             ] {
                 assert_eq!(rows(app, sql, &[]).await, [answer], "{sql}");
             }

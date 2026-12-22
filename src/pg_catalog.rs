@@ -2756,8 +2756,13 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         key.into_iter().chain(constraints).chain(checks)
     }).collect();
     ctx.register_udf(udf("pg_get_constraintdef", to_text, move |a, n| {
-        let v = int_arg(&a[0])?;
-        Ok(texts_out((0..n).map(|i| declared.get(&(v[i]? as u32)).cloned())))
+        // (a check in one pair of brackets where it is asked for pretty, as psql's `\d` does, else in two, as a dump reads it)
+        let (v, pretty) = (int_arg(&a[0])?, a.get(1).map(yes_arg).transpose()?.unwrap_or_default());
+        Ok(texts_out((0..n).map(|i| {
+            let def = declared.get(&(v[i]? as u32))?;
+            let check = def.strip_prefix("CHECK (").and_then(|d| d.strip_suffix(')')).filter(|_| pretty.get(i) == Some(&true));
+            Some(check.map_or_else(|| def.clone(), |cond| format!("CHECK {cond}")))
+        })))
     }));
     // (an index's definition, or its `n`th key alone: `pg_get_indexdef(index, n, pretty)`, '' for a key it hasn't)
     let keyed = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), (unique_def(&format!("{}_pkey", r.name), r, &r.key), idents(&r.key))));
