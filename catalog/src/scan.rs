@@ -316,7 +316,7 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     let adapter = (!ids.is_empty()).then(|| Arc::new(ById { ids: ids.clone(), mapping: table.and_then(|t| t.name_mapping.as_deref()).map(name_mapping).unwrap_or_default(), nested }) as _);
     let row = lineaged.then(|| crate::file_formats::place(ROW));
     let df = ctx.read_table(Arc::new(Files { store, file_schema, partition: partition_fields, files: out, adapter, row }))?;
-    let df = if equality { without_equal(ctx, df, files).await? } else { df };
+    let df = if equality { without_equal(ctx, df, files, table).await? } else { df };
     Ok(df.select(schema.fields().iter().map(|f| {
         let read = match lineage(f) {
             Some(0) => coalesce(vec![ident(f.name()), ident(FIRST) + ident(ROW)]),
@@ -415,7 +415,7 @@ pub(crate) fn statistics(f: &crate::data_file::DataFile, rows: u64, counted: boo
 
 /// Rows left by Iceberg's equality deletes: a delete file's row removes the equal rows (NULL
 /// equal to NULL) of the files older than it (a smaller data sequence number), and of its partition's (`Delete::Equality::part`).
-async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafusion::prelude::DataFrame, files: &[&crate::data_file::DataFile]) -> Result<datafusion::prelude::DataFrame> {
+async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafusion::prelude::DataFrame, files: &[&crate::data_file::DataFile], table: Option<&Table>) -> Result<datafusion::prelude::DataFrame> {
     use datafusion::prelude::{col, lit};
     let mut by_columns: std::collections::BTreeMap<Vec<String>, Vec<(String, i64, String)>> = Default::default();
     for d in files.iter().flat_map(|f| f.outside.iter().flat_map(|o| o.deletes.iter())) {
@@ -431,11 +431,16 @@ async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafu
         let mut gone: Option<datafusion::prelude::DataFrame> = None;
         let parted = deletes.iter().any(|(.., part)| !part.is_empty()); // (only a set with a partitioned delete asks the partition)
         for (path, seq, part) in deletes {
-            let mut extra = vec![lit(seq).alias("__pondra_dseq")];
+            let rows = ctx.read_parquet(path.as_str(), datafusion::prelude::ParquetReadOptions::default().skip_metadata(false)).await?; // (with its fields' ids)
+            let mut wanted = vec![lit(seq).alias("__pondra_dseq")];
             if partitioned {
-                extra.push(lit(part).alias(PART));
+                wanted.push(lit(part).alias(PART));
             }
-            let rows = ctx.read_parquet(path, Default::default()).await?.select(columns.iter().map(|c| col(crate::text::quoted(c))).chain(extra).collect::<Vec<_>>())?;
+            for c in &columns {
+                let theirs = named_in(rows.schema().as_arrow(), c, table).ok_or_else(|| crate::codes::coded("0A000", format!("{path}: an equality-delete file without its column {c}")))?;
+                wanted.push(col(crate::text::quoted(&theirs)).alias(c.as_str()));
+            }
+            let rows = rows.select(wanted)?;
             gone = Some(match gone { Some(g) => g.union(rows)?, None => rows });
         }
         let (data, dels) = (format!("__pondra_d{i}"), format!("__pondra_e{i}"));
@@ -448,6 +453,16 @@ async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafu
         df = aux.sql(&format!("SELECT d.* FROM \"{data}\" d WHERE NOT EXISTS (SELECT 1 FROM \"{dels}\" e WHERE {on} AND d.{SEQ} < e.__pondra_dseq{part})")).await?;
     }
     Ok(df)
+}
+
+/// What a file of `file`'s fields names the table's column `c`: the field of its id, as `ById` finds it; its own name in a file
+/// without ids. None: a file with ids, none of them its.
+fn named_in(file: &Schema, c: &str, table: Option<&Table>) -> Option<String> {
+    let Some((t, id)) = table.and_then(|t| Some((t, t.field_ids.get(c)?))) else { return Some(c.to_string()) };
+    let mapping = t.name_mapping.as_deref().map(name_mapping).unwrap_or_default();
+    let id_of = |f: &Field| field_id(f).or_else(|| mapping.get(f.name()).copied());
+    let theirs = file.fields().iter().find(|f| id_of(f) == Some(*id)).map(|f| f.name().clone());
+    theirs.or_else(|| file.fields().iter().all(|f| id_of(f).is_none()).then(|| c.to_string()))
 }
 
 /// Columns matched by field id (Iceberg's rule: a renamed column is still itself; a column

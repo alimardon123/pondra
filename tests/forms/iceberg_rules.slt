@@ -45,3 +45,9 @@ SELECT id, a, b FROM iceberg_scan('parts', allow_moved_paths => true) ORDER BY i
 ----
 2 x q
 3 y p
+
+query ITT
+SELECT id, a, b FROM iceberg_scan('swapped', allow_moved_paths => true) ORDER BY id
+----
+2 x p
+3 y y
