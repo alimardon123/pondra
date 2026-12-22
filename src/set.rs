@@ -1057,6 +1057,7 @@ pub fn now(n: &str) -> Option<String> {
 /// session then has, its database's search path with it, is what a RESET goes back to.
 pub async fn at_start(lake: &Lake, settings: &[(String, String)]) -> Result<()> {
     let here = crate::temp::here().context(NO_SESSION)?;
+    here.at.set(&here.name, |x| x.start = x.settings.clone()); // (the database it connected to: a `search_path = default` among them goes back to it too)
     for (n, v) in settings {
         assign(lake, &here.name, n, v.clone(), false).await.map_err(|e| match name(n).as_str() {
             // (psql asks for its locale's, LATIN1 or WIN1252: no SET can be sent on a connection that never opens)

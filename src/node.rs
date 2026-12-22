@@ -17876,6 +17876,9 @@ mod tests {
             assert_eq!(client.value(visible).await, seen);
             assert_eq!(client.prepared(count).await, ["D 1", "C SELECT 1", "Z I"]);
         }
+        // (and a startup that asks for its path's default has the database's)
+        let (mut client, _) = Client::open(&door, &[("user", "ann"), ("database", "shop"), ("options", "-c search_path=default")]).await;
+        assert_eq!(client.value("SELECT current_database() || ' ' || current_schema()").await, "shop public");
 
         // Over HTTP, a session that a USE put there.
         for (sql, at) in [("USE shop", "shop public"), ("SET search_path = app", "shop app"), ("SET search_path = ''", "shop public"), ("RESET search_path", "memory public")] {
