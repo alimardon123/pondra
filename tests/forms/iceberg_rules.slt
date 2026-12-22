@@ -1,0 +1,13 @@
+# Iceberg tables whose reading takes a rule of the spec beyond a plain read, on every form: a partition column no file
+# holds, an equality delete in its own partition, columns matched by field id, structs in lists and maps, and a file
+# written without field ids. The tables and how they were made: tests/fixtures/iceberg-rules (its README).
+put hive from tests/fixtures/iceberg-rules/hive
+
+put parts from tests/fixtures/iceberg-rules/parts
+
+put swapped from tests/fixtures/iceberg-rules/swapped
+
+put nested from tests/fixtures/iceberg-rules/nested
+
+put mapped from tests/fixtures/iceberg-rules/mapped
+
