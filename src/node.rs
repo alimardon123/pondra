@@ -15352,9 +15352,10 @@ mod tests {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            run_sql(&app, &node, "CREATE TABLE k (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
-            for v in 0..3 {
-                run_sql(&app, &node, &format!("INSERT INTO k VALUES (1, {v}) ON CONFLICT (id) DO UPDATE SET v = excluded.v")).await.unwrap();
+            crate::write::create_table(&app.lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"]], "key": ["id"]}"#).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO k VALUES (1, 0), (2, 0)").await.unwrap();
+            for v in 1..3 {
+                run_sql(&app, &node, &format!("UPDATE k SET v = {v} WHERE id = 1")).await.unwrap();
                 app.tier_all(0).await.unwrap();
             }
             let of = async |lake: &crate::store::Lake| lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
