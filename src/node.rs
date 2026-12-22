@@ -12139,23 +12139,23 @@ mod tests {
                 run_sql(&app, &node, sql).await.unwrap();
             }
             let was = (meta("plain").await.unwrap(), meta("purged").await.unwrap());
-            let before = (objects("plain").await.len(), objects("keyed").await.len(), objects("shown").await.len(), objects("purged").await.len());
+            let before = (objects("plain").await.len(), objects("keyed").await.len(), objects("purged").await.len());
             let held = app.lock.lock().await; // (a commit holds the lock)
             let step = tokio::spawn({
                 let app = app.clone();
                 async move { app.tier(0, false).await }
             });
             for i in 0.. {
-                let now = (objects("plain").await.len(), objects("altered").await.len(), objects("dropped").await.len(), objects("keyed").await.len(), objects("shown").await.len());
-                // (a published upsert table's fold writes its file and the positions of the row it replaced)
-                if now.0 > before.0 && now.1 > 0 && now.2 > 0 && now.3 > before.1 && now.4 > before.2 + 1 {
+                let now = (objects("plain").await.len(), objects("altered").await.len(), objects("dropped").await.len(), objects("keyed").await.len());
+                // (a step folds four tables at a time: `shown`, the fifth, starts once one of these landed)
+                if now.0 > before.0 && now.1 > 0 && now.2 > 0 && now.3 > before.1 {
                     break;
                 }
                 assert!(i < 3000, "no fold ran beside the commit holding the lock: {now:?}");
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             assert_eq!(meta("plain").await.unwrap().tiered, was.0.tiered, "and none is the table's before the lock is had");
-            assert_eq!(objects("purged").await.len(), before.3, "a published table's fold waits for its purge, under the lock");
+            assert_eq!(objects("purged").await.len(), before.2, "a published table's fold waits for its purge, under the lock");
             // (meanwhile, under the lock: another file of one's, one changed, one dropped)
             let mut plain = meta("plain").await.unwrap();
             let copy = lake.store.get(&object_store::path::Path::from(plain.files[0].path.clone())).await.unwrap().bytes().await.unwrap();
