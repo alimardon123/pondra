@@ -199,7 +199,7 @@ mod tests {
         let life = Arc::new(Fails(Default::default()));
         let (store, node) = (crate::memory_lake::store(&url), crate::node_state::NodeState::new(life.clone()));
         for (job, code) in [(crate::log::auto_job(), "40003"), ("nightly-7".to_string(), "08006")] {
-            let r = Request::Ddl(crate::ddl::Ddl::DropSchema { name: "s".into(), if_exists: false, cascade: false }, Some(job));
+            let r = Request::Ddl(crate::ddl::Ddl::DropSchema { name: "s".into(), if_exists: false, cascade: false }, Some(job), None);
             life.0.store(0, std::sync::atomic::Ordering::SeqCst);
             let sent = crate::write::send(&url, r, &node);
             let e = tokio::time::timeout(Duration::from_secs(20), sent).await.expect("the write ends").unwrap_err();
