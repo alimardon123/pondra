@@ -84,7 +84,7 @@ pub fn nested_fields<'a>(t: &'a DataType, out: &mut Vec<&'a Field>) {
 /// it, and one `file` lacks named as none of `file`'s is (read as NULL): DataFusion's cast takes a struct's fields by name,
 /// so a nested field renamed since a file was written read as NULL, and one dropped and added again under its old name
 /// read the old one's values (12-21 audit L9). A file's field without an id is named as the name mapping (`names`, by id)
-/// says, else the table's. A list of any kind is matched as a list (pyiceberg writes a `LargeList`).
+/// says, or as the table names it where there is none. A list of any kind is matched as a list (pyiceberg writes a `LargeList`).
 fn as_file(table: &DataType, ids: &mut std::slice::Iter<'_, i64>, file: &DataType, names: &std::collections::HashMap<i64, Vec<String>>) -> DataType {
     let skip = |t: &DataType, ids: &mut std::slice::Iter<'_, i64>| {
         let mut all = vec![];
@@ -96,7 +96,8 @@ fn as_file(table: &DataType, ids: &mut std::slice::Iter<'_, i64>, file: &DataTyp
         (DataType::Struct(ts), DataType::Struct(fs)) => DataType::Struct(ts.iter().map(|t| {
             let theirs = ids.next().and_then(|id| fs.iter().find(|f| match field_id(f) {
                 Some(i) => i == *id,
-                None => names.get(id).map_or(f.name() == t.name(), |n| n.contains(f.name())), // (a file written without ids: the name mapping's, or the table's)
+                None if names.is_empty() => f.name() == t.name(),
+                None => names.get(id).is_some_and(|n| n.contains(f.name())), // (a field no mapping names is in no file without ids, as a column is: `ById`)
             }));
             match theirs {
                 Some(f) => field(t, f.name(), as_file(t.data_type(), ids, f.data_type(), names)),
@@ -361,8 +362,8 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     let df = if equality { without_equal(ctx, df, files, table).await? } else { df };
     let columns = schema.fields().iter().map(|f| {
         let read = match lineage(f) {
-            Some(0) => coalesce(vec![ident(f.name()), ident(FIRST) + ident(ROW)]),
-            Some(_) => when(ident(FIRST).is_not_null(), coalesce(vec![ident(f.name()), ident(SEQ)])).end()?,
+            // (NULL in a file whose table gave its rows no ids, whatever its columns say)
+            Some(i) => when(ident(FIRST).is_not_null(), coalesce(vec![ident(f.name()), if i == 0 { ident(FIRST) + ident(ROW) } else { ident(SEQ) }])).end()?,
             None => ident(f.name()),
         };
         Ok(cast(read, f.data_type().clone()).alias(f.name()))
@@ -1364,6 +1365,14 @@ mod tests {
         let named = as_file(&table, &mut ids.iter(), &file, &names);
         assert_eq!(named, DataType::List(Arc::new(Field::new("element", DataType::Struct(vec![id("b", 2), id("a", 1)].into()), true))), "each field named as the file has its id");
         let values = datafusion::arrow::array::StructArray::try_new(Fields::from(vec![id("a", 1), id("b", 2)]), vec![Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef, Arc::new(Int32Array::from(vec![2, 2]))], None)?;
+        // (a file without ids goes by the mapping, where there is one: a field it doesn't name is in no such file, whatever its name)
+        let plain = DataType::Struct(vec![Field::new("a", DataType::Int32, true), Field::new("b", DataType::Int32, true)].into());
+        let by = |names: &[(i64, &str)]| {
+            let names = names.iter().map(|(i, n)| (*i, vec![n.to_string()])).collect();
+            let DataType::Struct(fields) = as_file(&DataType::Struct(vec![id("a", 2), id("b", 1)].into()), &mut [2i64, 1].iter(), &plain, &names) else { panic!("a struct") };
+            fields.iter().map(|f| f.name().clone()).collect::<Vec<_>>()
+        };
+        assert_eq!((by(&[]), by(&[(2, "b")])), (vec!["a".into(), "b".into()], vec!["b".to_string(), "\u{1}missing:b".into()]), "by name with no mapping, by it alone with one");
         let column = Arc::new(FixedSizeListArray::try_new(file_item, 2, Arc::new(values), None)?) as ArrayRef;
         let out = conformed(&column, &named, &table)?;
         assert_eq!(out.data_type(), &table, "the table's type");

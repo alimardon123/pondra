@@ -2230,6 +2230,10 @@ fn late(p: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
             false => p,
         });
     }
+    // (a filter a file may leave out, `TableFileFormat::applies`, stays above its scan)
+    if p.downcast_ref::<FilterExec>().is_some_and(|f| !crate::file_formats::all().all(|x| x.applies(f.predicate(), &f.input().schema()))) {
+        return Ok(p);
+    }
     if !(p.is::<ProjectionExec>() || p.is::<FilterExec>() || p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() || p.is::<UnionExec>()) {
         return Ok(p);
     }
