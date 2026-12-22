@@ -161,6 +161,13 @@ fn instant_of(us: i64, zone: Zone) -> Result<i64> {
     us.checked_sub(offset.local_minus_utc() as i64 * MICROS_PER_SEC).ok_or_else(out_of_range)
 }
 
+/// The instant at which the clock of the region `name`, in any case, reads `clock`, both microseconds since 1970
+/// (`instant_of`); None where no region has the name.
+pub(crate) fn instant(name: &str, clock: i64) -> Option<i64> {
+    let region = chrono_tz::TZ_VARIANTS.iter().find(|z| z.name().eq_ignore_ascii_case(name))?;
+    instant_of(clock, Zone::Named(*region)).ok()
+}
+
 /// How a row's x reads: a zoned timestamp (its instant), a plain one (its clock), or a date (midnight in the session's zone).
 #[derive(Clone, Copy, PartialEq)]
 enum Read {

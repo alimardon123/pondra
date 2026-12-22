@@ -22,6 +22,7 @@ a 3 1
 b 2 3
 b 4 2
 b 6 4
+
 # A number in a DATE's RANGE counts days, as DuckDB reads it (Postgres takes an interval alone)
 query TII
 SELECT d, count(*) OVER (ORDER BY d RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) AS n, count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 3 FOLLOWING) AS f FROM (VALUES (DATE '2024-01-01'), (DATE '2024-01-02'), (DATE '2024-01-05')) v(d) ORDER BY d

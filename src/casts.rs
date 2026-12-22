@@ -19,7 +19,7 @@
 //! `concat`, `concat_ws` and `string_agg` join to a text (`joined`): any other cast coercion adds is left as Arrow writes it
 //! (`T`, `.500`, `Z`).
 //!
-//! A text cast to a TIMESTAMP with no zone is read as the wall-clock time it writes, any zone after it dropped (`local_text`):
+//! A text cast to a TIMESTAMP with no zone is read as the wall-clock time it writes, any zone after it dropped (`stamp_text`):
 //! `CAST('2024-01-02 03:04:05+02' AS TIMESTAMP)` is `2024-01-02 03:04:05`, as in Postgres and DuckDB.
 //!
 //! In Spark SQL (a session's `SET language = 'spark'`, and `spark_sql('…')`) a cast to an integer is written as a cast of
@@ -279,57 +279,15 @@ fn decimal<T: DecimalType>(a: &PrimitiveArray<T>, rounds: bool) -> Result<Primit
 /// `pondra_whole(x)` (`whole`: rounds, at `[0]`) and `pondra_truncate(x)` (`truncated`: cuts toward zero, at
 /// `[1]`): what `Rounds` puts in a cast to an integer; `pondra_nested_text(x)` (`nested_text`, at `[2]`), what it puts in
 /// a cast of a list, a struct or a map to text; and `pondra_leaf_text(x)` (`leaf_texts`, at `[3]`), what `TextCasts` puts
-/// in a cast of a timestamp, a time, a float or an interval to text; and `pondra_local_text(x)` (`local_text`, at `[4]`),
-/// what `Rounds` puts in a cast of a text to a TIMESTAMP with no zone. One static holds them (`tools/per_node_check.py`
+/// in a cast of a timestamp, a time, a float or an interval to text. One static holds them (`tools/per_node_check.py`
 /// lists this one, and a second would need its own entry there).
-static WHOLE: LazyLock<[Arc<ScalarUDF>; 5]> =
-    LazyLock::new(|| [udf(false), udf(true), text_udf(false), text_udf(true), Arc::new(ScalarUDF::new_from_impl(LocalText(Signature::any(1, Volatility::Immutable))))]);
-
-/// A timestamp's text without the zone it names, as Postgres and DuckDB read a TIMESTAMP's text: `2024-01-02 03:04:05+02`,
-/// `…05Z`, `…05.5-05:30`, `…05 UTC` and `…05 America/New_York` are all the wall-clock time they write, `2024-01-02 03:04:05`
-/// (Arrow's cast read them as instants, and wrote the time at UTC). The zone is what follows the time's digits: a sign and an
-/// offset's digits, or a `Z`, `UTC`, `GMT` or a region (`Area/City`). Any other text is as it is (the cast reads it, or
-/// refuses it).
-pub fn local_text(s: &str) -> &str {
-    let Some(colon) = s.find(':') else { return s };
-    let cut = colon + s[colon..].bytes().take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b'.')).count();
-    if zone(s[cut..].trim()) { s[..cut].trim_end() } else { s }
-}
+static WHOLE: LazyLock<[Arc<ScalarUDF>; 4]> = LazyLock::new(|| [udf(false), udf(true), text_udf(false), text_udf(true)]);
 
 /// Whether `zone` names a zone, as a text does after its time.
 pub(crate) fn zone(zone: &str) -> bool {
     let offset = |z: &[u8]| z.len() > 1 && matches!(z[0], b'+' | b'-') && z[1..].iter().all(|c| c.is_ascii_digit() || *c == b':');
     let region = |z: &str| z.contains('/') && z.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'));
     ["z", "utc", "gmt"].iter().any(|n| zone.eq_ignore_ascii_case(n)) || offset(zone.as_bytes()) || region(zone)
-}
-
-/// `pondra_local_text(x)`: `local_text` of each text. An array none of whose texts name a zone is returned as it was.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct LocalText(Signature);
-
-impl ScalarUDFImpl for LocalText {
-    fn name(&self) -> &str { "pondra_local_text" }
-    fn signature(&self) -> &Signature { &self.0 }
-    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[0].clone()) }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        use datafusion::arrow::array::{LargeStringArray, StringViewArray};
-        let local = |v: Option<&str>| v.map(|s| local_text(s).to_string());
-        let zoned = |s: Option<&str>| s.is_some_and(|s| local_text(s).len() != s.len());
-        Ok(match &args.args[0] {
-            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(match v {
-                ScalarValue::Utf8(s) => ScalarValue::Utf8(local(s.as_deref())),
-                ScalarValue::LargeUtf8(s) => ScalarValue::LargeUtf8(local(s.as_deref())),
-                ScalarValue::Utf8View(s) => ScalarValue::Utf8View(local(s.as_deref())),
-                v => v.clone(),
-            }),
-            ColumnarValue::Array(a) => ColumnarValue::Array(match a.data_type() {
-                DataType::Utf8 if a.as_string::<i32>().iter().any(zoned) => Arc::new(a.as_string::<i32>().iter().map(|s| s.map(local_text)).collect::<StringArray>()),
-                DataType::LargeUtf8 if a.as_string::<i64>().iter().any(zoned) => Arc::new(a.as_string::<i64>().iter().map(|s| s.map(local_text)).collect::<LargeStringArray>()),
-                DataType::Utf8View if a.as_string_view().iter().any(zoned) => Arc::new(a.as_string_view().iter().map(|s| s.map(local_text)).collect::<StringViewArray>()),
-                _ => a.clone(),
-            }),
-        })
-    }
 }
 
 fn udf(truncate: bool) -> Arc<ScalarUDF> {
@@ -830,7 +788,7 @@ fn unescaped(s: &str) -> String {
     out
 }
 
-/// Registers `pondra_whole`, `pondra_truncate`, `pondra_nested_text`, `pondra_leaf_text` and `pondra_local_text` in a session (`engine.rs`), for plans that name them.
+/// Registers `pondra_whole`, `pondra_truncate`, `pondra_nested_text` and `pondra_leaf_text` in a session (`engine.rs`), for plans that name them.
 pub fn register(ctx: &SessionContext) {
     for f in WHOLE.iter() {
         ctx.register_udf(f.as_ref().clone());
@@ -843,18 +801,16 @@ pub fn register(ctx: &SessionContext) {
 /// integer. It runs after type coercion, so the casts coercion
 /// adds round too. `arrow_cast(x, 'Int64')` becomes the cast it stands for here (the optimizer's
 /// simplifier would make it one later, past this rule). A list, a struct or a map cast to text is a cast of its
-/// `pondra_nested_text` (`listed`), and a text cast to a TIMESTAMP with no zone a cast of its `pondra_local_text`
-/// (`localized`), and a text cast to an INTERVAL or a TIME a cast of its `pondra_interval_text` or `pondra_time_text`
-/// (`leaves::spelled`). A cast to a list, a struct
-/// or a map is one of its `pondra_leaves` where a leaf needs it (`leaves::read`), a decimal's to fewer places its
+/// `pondra_nested_text` (`listed`), and a text cast to an INTERVAL, a DATE, a TIME or a timestamp is read as Postgres reads
+/// it (`leaves::spelled`). A cast to a list, a struct or a map is one of its `pondra_leaves` where a leaf needs it (`leaves::read`), a decimal's to fewer places its
 /// `pondra_narrowed` (`narrowed::rounded`), and a number's to a BOOLEAN is `number <> 0` (`truth`).
 #[derive(Debug)]
 pub struct Rounds;
 
-/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, to an INTERVAL or a TIME, to a decimal, to a
-/// BOOLEAN or to a nested type, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
+/// Whether an expression casts to an integer, to text, to an INTERVAL, a DATE, a TIME or a timestamp, to a decimal,
+/// to a BOOLEAN or to a nested type, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || crate::leaves::to_spelled(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
+    to_integer(e).is_some() || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
 }
 
 impl Looks for Rounds {
@@ -875,7 +831,7 @@ impl AnalyzerRule for Rounds {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
-            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
+            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
         })
         .data()
     }
@@ -1060,45 +1016,6 @@ fn to_local(e: &Expr) -> bool {
     }
 }
 
-/// A cast of a text to a TIMESTAMP with no zone as a cast of its `pondra_local_text`: the wall-clock time it writes, any
-/// zone after it dropped (`local_text`), as Postgres and DuckDB read it. A cast coercion adds (`ts = '…+02'`) is one too.
-fn localized(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    let value = match &e {
-        Expr::Cast(c) if to_local(&e) => c.expr.as_ref(),
-        Expr::TryCast(c) if to_local(&e) => c.expr.as_ref(),
-        _ => return Ok(Transformed::no(e)),
-    };
-    let text = value.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
-    if !text || matches!(value, Expr::ScalarFunction(f) if f.func.name() == "pondra_local_text") {
-        return Ok(Transformed::no(e));
-    }
-    // (a literal's text is cut here, once, and stays a literal: `optimize::Seconds` still gives `'… 10:00'` its seconds)
-    if let Expr::Literal(v @ (ScalarValue::Utf8(Some(_)) | ScalarValue::LargeUtf8(Some(_)) | ScalarValue::Utf8View(Some(_))), _) = value {
-        let s = v.try_as_str().flatten().unwrap_or_default();
-        let local = local_text(s);
-        if local.len() == s.len() {
-            return Ok(Transformed::no(e));
-        }
-        let cut = |v: &ScalarValue| match v {
-            ScalarValue::LargeUtf8(_) => ScalarValue::LargeUtf8(Some(local.to_string())),
-            ScalarValue::Utf8View(_) => ScalarValue::Utf8View(Some(local.to_string())),
-            _ => ScalarValue::Utf8(Some(local.to_string())),
-        };
-        let literal = Box::new(Expr::Literal(cut(v), None));
-        return Ok(Transformed::yes(match e {
-            Expr::Cast(c) => Expr::Cast(Cast::new_from_field(literal, c.field)),
-            Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(literal, c.field)),
-            e => e,
-        }));
-    }
-    let local = |v: Expr| Box::new(WHOLE[4].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(local(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(local(*c.expr), c.field)),
-        e => e,
-    }))
-}
-
 /// Is `e` a cast to a BOOLEAN?
 fn to_boolean(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if *field.data_type() == DataType::Boolean)
@@ -1243,8 +1160,7 @@ pub fn text_instant(s: &str, tz: &datafusion::arrow::array::timezone::Tz, patter
             .map_err(|e| format!("'{s}' isn't a timestamp in its pattern ({e})"))?;
         return Ok(instant(local, tz).timestamp_micros());
     }
-    let fixed = crate::optimize::seconds(s); // (`10:30` as `10:30:00`, as every reader of a timestamp's text takes it)
-    let s = fixed.as_deref().unwrap_or(s);
+    let s = &*crate::stamp_text::zoned(s)?;
     let read = |e: ArrowError| format!("'{s}' isn't a timestamp ({e})");
     let utc = string_to_datetime(&Utc, s).map_err(read)?;
     let east = string_to_datetime(&FixedOffset::east_opt(3600).expect("an offset"), s).map_err(read)?;

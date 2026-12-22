@@ -71,6 +71,7 @@ mod explain;
 mod multiply;
 mod divide;
 mod div;
+mod stamp_text;
 mod time_text;
 mod letter_case;
 mod radix;

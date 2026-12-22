@@ -133,7 +133,6 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").map_or(0, |i| i + 1);
     rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's scalar subqueries become joins: it makes one)
     rules.insert(0, Arc::new(InListOfRows)); // (before DataFusion's simplifier meets two lists of one column)
-    rules.insert(0, Arc::new(Seconds)); // (before a literal is folded into a timestamp)
     #[cfg(feature = "lake")] // (first: the filters and projections after it see the join it makes; a node's only, like frugal.rs)
     rules.insert(0, Arc::new(crate::frugal::WholePartition));
     #[cfg(feature = "lake")] // (a node's only, as WholePartition is)
@@ -1083,6 +1082,7 @@ fn values_widest(v: Values) -> Result<Transformed<LogicalPlan>> {
     let bare = |e: &Expr, t: &DataType| -> Option<DataType> {
         let e = match e {
             Expr::Cast(c) if c.field.data_type() == t => c.expr.as_ref(),
+            Expr::Literal(v, _) if v.is_null() => return Some(DataType::Null), // (the builder gave it the column's type)
             e => e,
         };
         e.get_type(&empty).ok()
@@ -1200,46 +1200,6 @@ impl datafusion::logical_expr::ScalarUDFImpl for Zoned {
         let want = args.return_field.data_type().clone();
         let out = self.0.invoke_with_args(args)?;
         if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) }
-    }
-}
-
-/// A time of day without seconds (`'2024-05-01 10:30'`, `'…T10:30+02'`), with them (`10:30:00`):
-/// Postgres, DuckDB, Snowflake and Spark read the first as the second; Arrow's parser wants the
-/// seconds. None: `s` is something else, left as it is.
-pub fn seconds(s: &str) -> Option<String> {
-    static HHMM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^(\s*\d{4}-\d{1,2}-\d{1,2}[T ]\d{1,2}:\d{2})(\s*(?:[Zz]|[+-]\d{1,2}(?::?\d{2})?|[A-Za-z][\w/+-]*)?\s*)$").expect("a regex")
-    });
-    HHMM.captures(s).map(|c| format!("{}:00{}", &c[1], &c[2]))
-}
-
-/// `CAST('2024-05-01 10:30' AS TIMESTAMP)`, `TIMESTAMP '…'`, `ts > '2024-05-01 10:30'`: text
-/// that DataFusion will parse as a timestamp, given its seconds if it has none (`seconds`),
-/// before the literal is folded.
-#[derive(Debug)]
-struct Seconds;
-
-impl OptimizerRule for Seconds {
-    fn name(&self) -> &str { "pondra_seconds" }
-    fn apply_order(&self) -> Option<ApplyOrder> { Some(ApplyOrder::TopDown) }
-    fn supports_rewrite(&self) -> bool { true }
-    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        use datafusion::common::ScalarValue;
-        let fixed = |e: &Expr| match e {
-            Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _) => seconds(s).map(|s| Box::new(Expr::Literal(ScalarValue::Utf8(Some(s)), None))),
-            _ => None,
-        };
-        plan.map_expressions(|e| e.transform_up(|e| Ok(match e {
-            Expr::Cast(mut c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => match fixed(&c.expr) {
-                Some(l) => { c.expr = l; Transformed::yes(Expr::Cast(c)) }
-                None => Transformed::no(Expr::Cast(c)),
-            },
-            Expr::TryCast(mut c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => match fixed(&c.expr) {
-                Some(l) => { c.expr = l; Transformed::yes(Expr::TryCast(c)) }
-                None => Transformed::no(Expr::TryCast(c)),
-            },
-            e => Transformed::no(e),
-        })))
     }
 }
 
