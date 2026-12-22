@@ -904,10 +904,12 @@ pub(crate) fn apart(name: &str) -> Option<Apart> {
 /// Why no write's rows say what the query `sql` gives next: it follows a table's changes, or a table as it was, not its
 /// rows as they come, or reads such beside them whose rows move (a join of `changes(t)`, of `t AT (OFFSET => …)`).
 async fn reads_apart(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Option<String> {
-    let first = first_table(sql).ok()?;
-    // (a first table read through a set operation: the other side's rows are not its rows, and would be added at every write)
-    if through_set(sql) {
-        return Some(format!("it reads {first} through a UNION, EXCEPT or INTERSECT, whose other side's rows are not {first}'s"));
+    let (first, through) = crate::query::first_read(sql).ok()?;
+    match through {
+        // (the other side's rows would be added at every write)
+        Some(crate::query::Through::Set) => return Some(format!("it reads {first} through a UNION, EXCEPT or INTERSECT, whose other side's rows are not {first}'s")),
+        Some(crate::query::Through::Recursion) => return Some(format!("it reads {first} through a WITH RECURSIVE, whose rows come of its own rounds")),
+        None => {}
     }
     for n in crate::spmd::tables(sql)? {
         let Some(a) = apart(&n) else { continue };
@@ -916,24 +918,6 @@ async fn reads_apart(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Op
         }
     }
     None
-}
-
-/// Whether a view's first table (`first_table`) is read through a set operation on its way, at any depth: a derived table
-/// `(SELECT x FROM a UNION ALL SELECT 1) s` too. Such a view runs whole (`reads_apart`).
-fn through_set(sql: &str) -> bool {
-    use datafusion::sql::sqlparser::{ast::{SetExpr, Statement, TableFactor}, dialect::GenericDialect, parser::Parser};
-    fn body(b: &SetExpr) -> bool {
-        match b {
-            SetExpr::SetOperation { .. } => true,
-            SetExpr::Query(q) => body(&q.body),
-            SetExpr::Select(s) => match s.from.first().map(|f| &f.relation) {
-                Some(TableFactor::Derived { subquery, .. }) => body(&subquery.body),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-    matches!(Parser::parse_sql(&GenericDialect {}, sql).ok().as_deref(), Some([Statement::Query(q)]) if body(&q.body))
 }
 
 /// A view's feed (ADR-026): the record a materialized view over another Kafka cluster's topic keeps beside its table
@@ -4396,6 +4380,18 @@ mod tests {
         assert!(writing_in(&lake, "WITH vx AS (SELECT 1 AS x) SELECT x FROM vx", &crate::auth::Principal::node().scope).await?.1.is_empty(), "a CTE is no plain view");
         let recursive = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r";
         assert_eq!(w(recursive).await?, recursive);
+        // (its first term's table, or one its rounds join; a set operation's right side where its left reads none; by its own name, never)
+        use crate::query::{first_read, Through};
+        for (sql, read) in [
+            ("WITH RECURSIVE r AS (SELECT x FROM a UNION ALL SELECT r.x + 1 FROM r WHERE r.x < 3) SELECT x FROM r", ("a", Some(Through::Recursion))),
+            ("WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT a.x FROM r JOIN a ON a.x = r.x + 1) SELECT count(*) AS n FROM (SELECT x FROM r) AS s", ("a", Some(Through::Recursion))),
+            ("SELECT 1 AS x UNION ALL SELECT x FROM a", ("a", Some(Through::Set))),
+            ("SELECT a.x FROM a JOIN (SELECT 1 AS x UNION ALL SELECT 2) AS s ON s.x = a.x", ("a", None)),
+        ] {
+            let (table, through) = first_read(sql)?;
+            assert_eq!((table.as_str(), through), read, "{sql}");
+        }
+        assert_eq!(crate::codes::of(&first_read(recursive).unwrap_err()), "0A000", "no table to follow");
         let pattern = "WITH t AS (SELECT * FROM a WHERE x > 1) SELECT * FROM t MATCH_RECOGNIZE (ORDER BY x PATTERN (b+) DEFINE b AS true) m";
         assert_eq!(w(pattern).await?, pattern, "a pattern reads its CTE as written");
         let write = w("WITH m AS (DELETE FROM a WHERE x > 1 RETURNING *) SELECT x FROM m").await.unwrap_err();

@@ -4085,8 +4085,7 @@ async fn carried_readers_body(lake: &Lake, renames: &[(&str, &str)], said: &[(&s
 /// `name`'s columns as a rename's readers plan them: a table's, or a view's outputs (`answer::type_name`).
 async fn star_of(lake: &Lake, name: &str) -> Result<Vec<(String, String)>> {
     if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
-        // (a view that works its answers out as it is read, avg or HAVING, stores partial columns: its outputs are the described ones)
-        return Ok(if m.finish.is_some() { m.described().star() } else { m.star() });
+        return Ok(m.star_as_read());
     }
     let v = lake.cat.get::<StoredView>(&query_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table or view {name}"))?;
     Ok(view_outputs(lake, &v.sql).await?.into_iter().map(|(n, t, _)| (n, crate::answer::type_name(&t))).collect())
@@ -4511,8 +4510,8 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
 }
 
 /// What reads `name`'s columns by position and keeps what it read, so that moving one would change it, by name: the
-/// materialized views whose query says `*` or `COLUMNS(…)` (`rules::alter::by_position`: its table's columns are its
-/// query's as it was made), and the tasks that read it so or write into it (their rows fill the columns in SQL's order).
+/// materialized views whose query says `*` or `COLUMNS(…)`, or joins by NATURAL (`rules::alter::by_position`: its table's
+/// columns and rows are its query's as it was made), and the tasks that read it so or write into it (their rows fill the columns in SQL's order).
 /// A plain view that says `*` keeps nothing: it lists the columns in their new order, as it lists a column added, so it
 /// is no reader itself; what reads that view so is one in turn. They keep reading as they did: `keep_readers`.
 async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<String>)> {
@@ -4594,7 +4593,9 @@ async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(Stri
                 let ran = outputs_over(lake, &v.sql, &[]).await?;
                 let out = outputs_over(lake, &f, &over).await.map_err(|e| cant(&who, &x, format!("read as it was, its query doesn't plan ({e:#})")))?;
                 ensure!(out == ran, cant(&who, &x, format!("read as it was, its query gives {} where it gives {}", out.join(", "), ran.join(", "))));
-                if !written {
+                if crate::rules::alter::natural(v.query()) {
+                    v.written = crate::rules::alter::frozen(v.query(), &is, &listed).or(v.written); // (as written, a column added would be joined on: SHOW CREATE gives the table read as it was)
+                } else if !written {
                     v.written = Some(v.sql.clone()); // (what SHOW CREATE gives stays its query as written)
                 }
                 v.sql = f;
