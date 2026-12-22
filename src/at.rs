@@ -420,7 +420,7 @@ fn spell(d: &Definition, alias: &str, e: &Expr, measure: &dyn Fn(&Expr) -> Resul
         ("rolling", Some(len)) => format!("{t} > {current} - INTERVAL '{len}' AND {t} <= {current}"),
         _ => format!("{t} >= date_trunc('year', {current}) AND {t} <= {current}"),
     };
-    let x = Parser::new(&GenericDialect {}).try_with_sql(&condition)?.parse_expr()?;
+    let x = crate::parsed::expression(&condition)?;
     let modifier = match name.as_str() {
         "previous" => Modifier::Set(dimension, x),
         _ => Modifier::Range(dimension, x),

@@ -13,7 +13,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+use datafusion::sql::sqlparser::ast;
 use crate::rules_of_change::ChangeRules;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -50,7 +50,7 @@ impl Whole {
     pub fn finish(&self, p: &Partials) -> Result<crate::table_record::Finish> {
         let decimal = |c: &str| p.schema.field_with_name(c).is_ok_and(|f| matches!(f.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..)));
         let sql = self.split.finish(decimal, &[]);
-        let mut q = match Parser::parse_sql(&GenericDialect {}, &sql)?.pop() {
+        let mut q = match crate::parsed::once(&sql)?.pop() {
             Some(ast::Statement::Query(q)) => q,
             _ => bail!("a rule's finish is a query: {sql}"),
         };
@@ -109,7 +109,7 @@ fn lower(n: &ast::ObjectName) -> String { n.0.last().map(|p| p.to_string().trim_
 /// (42P20), a subquery (0A000, step 9 Q1c), and an aggregate that can't be kept as a running total (0A000: DISTINCT, a
 /// variance, …, which `finish::split` and the change rules' `totals` name).
 pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
-    let Ok(mut e) = Parser::new(&GenericDialect {}).try_with_sql(check).and_then(|mut p| p.parse_expr()) else { return Ok(None) }; // (its planning says why)
+    let Ok(mut e) = crate::parsed::expression(check) else { return Ok(None) }; // (its planning says why)
     let is_aggregate = |f: &ast::Function| f.over.is_none() && base.state_ref().read().aggregate_functions().contains_key(&lower(&f.name));
     let mut any = false;
     let mut why: Option<anyhow::Error> = None;
@@ -175,7 +175,7 @@ pub fn of(check: &str, base: &SessionContext) -> Result<Option<Whole>> {
                 let mut count = f.clone();
                 count.name = ast::ObjectName::from(vec![ast::Ident::new("count")]);
                 let guarded = format!("(CASE WHEN {} = 0 THEN NULL ELSE {} END)", crate::text::print(&count), crate::text::print(&*f));
-                if let Ok(g) = Parser::new(&GenericDialect {}).try_with_sql(&guarded).and_then(|mut p| p.parse_expr()) {
+                if let Ok(g) = crate::parsed::expression(&guarded) {
                     *x = g;
                     return ControlFlow::<()>::Continue(()); // (not into what it put: the sum inside is the one it guards)
                 }

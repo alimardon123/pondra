@@ -704,7 +704,7 @@ fn stored_query(q: &mut ast::Query, z: &str) -> anyhow::Result<()> {
         _ => {}
     }
     let wrap = format!("SELECT {STORED}(COLUMNS(*), {}) FROM (SELECT 1) AS __spark_written", quoted(z));
-    let outer = *datafusion::sql::sqlparser::parser::Parser::new(&datafusion::sql::sqlparser::dialect::GenericDialect {}).try_with_sql(&wrap)?.parse_query()?;
+    let outer = *crate::parsed::query(&wrap)?;
     let given = std::mem::replace(q, outer);
     if let ast::SetExpr::Select(s) = q.body.as_mut() {
         if let Some(ast::TableFactor::Derived { subquery, .. }) = s.from.first_mut().map(|f| &mut f.relation) {

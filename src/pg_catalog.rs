@@ -2168,7 +2168,7 @@ pub(crate) fn driver_query(sql: &str) -> Option<String> {
 /// dropped, `current_user` as the user. Unchanged if it doesn't parse as Postgres's.
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else { return sql.to_string() };
+    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled) else { return sql.to_string() };
     let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, expanded: vec![] };
     for s in stmts.iter_mut() {
         // (a table a statement makes or writes keeps its name: Postgres makes `CREATE TABLE
@@ -2397,7 +2397,7 @@ fn split_and(e: ast::Expr, out: &mut Vec<ast::Expr>) {
 /// whose SQL DataFusion may not plan: its columns' names, for an empty answer.
 pub fn empty_answer(sql: &str) -> Option<Vec<String>> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).ok()?;
     let [ast::Statement::Query(q)] = &stmts[..] else { return None };
     fn over_empty(body: &ast::SetExpr) -> Option<&ast::Select> {
         let empty = |f: &ast::TableFactor| matches!(f, ast::TableFactor::Table { name, .. } if name.0.last().and_then(|p| p.as_ident()).is_some_and(|i| EMPTY.contains(&i.value.to_lowercase().as_str())));

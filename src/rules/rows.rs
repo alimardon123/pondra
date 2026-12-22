@@ -38,8 +38,7 @@ pub(crate) fn values_of(q: &ast::Query) -> Option<&ast::Values> {
 /// A query's text, parsed as every look at an INSERT's rows reads it: sqlparser's generic dialect, one query. A caller that
 /// holds the tree passes it on instead (`change::Upsert::parsed`), so a statement's rows are parsed once.
 pub(crate) fn query(text: &str) -> Result<Box<ast::Query>> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    Ok(Parser::new(&GenericDialect {}).try_with_sql(text)?.parse_query()?)
+    Ok(crate::parsed::query(text)?)
 }
 
 /// The rows of a query's text that is only `VALUES` (no ORDER BY): the text is parsed, then `values_of` asks the parse.
@@ -129,8 +128,7 @@ fn holds_default(e: &ast::Expr) -> bool { crate::walk::visit_expressions(e, |x| 
 
 /// `item` with each DEFAULT within it the column's default, `default` (its SQL), as a tree.
 fn with_default_tree(item: &ast::Expr, default: &str) -> Result<ast::Expr> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let default = Parser::new(&GenericDialect {}).try_with_sql(default)?.parse_expr()?;
+    let default = crate::parsed::expression(default)?;
     let mut item = item.clone();
     let _ = crate::walk::visit_expressions_mut(&mut item, |x| {
         if is_default(x) {
@@ -208,11 +206,10 @@ impl Whole<'_> {
 
 /// A column's default text as an expression: NULL without a parse, else its SQL parsed (None when it doesn't parse).
 fn default_tree(default: &str) -> Option<ast::Expr> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     if default == "NULL" {
         return Some(ast::Expr::Value(ast::Value::Null.into()));
     }
-    Parser::new(&GenericDialect {}).try_with_sql(default).ok()?.parse_expr().ok()
+    crate::parsed::expression(default).ok()
 }
 
 /// `INSERT INTO t VALUES (…, DEFAULT, …)`: the query says DEFAULT somewhere, an item or within one.

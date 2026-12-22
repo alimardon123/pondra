@@ -14,6 +14,7 @@ use datafusion::common::human_readable_size;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation};
 use std::borrow::Borrow;
+use std::collections::HashMap;
 use std::hash::Hash;
 use crate::clock::Instant;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -280,7 +281,7 @@ fn kinds_of(names: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
 /// caches leave takes what they give back: the caches give way to the queries, and what the reservations don't count
 /// (`array_agg` and the like) has the room between the trim line and the stop line. A spilling operator the caches didn't
 /// make room for (a reader holds them, or a scan holds its hot columns) spills at once, past the little it merges its runs in
-/// (`works_in`), on either line: grown on beside
+/// (`lend`), on either line: grown on beside
 /// them, an aggregation of 8 GB passed a 16 GB node's line beside 6 GB of hot columns, and was stopped (11-08 audit H3).
 /// So the budgets don't add up past the machine's memory, and a query grows into what the caches hold rather than
 /// spilling beside them or the watch stopping it there. What the caches hold is read at the watch's looks (`note`) and lowered by what each grow takes back, so a grow
@@ -396,14 +397,44 @@ impl Ledger {
 
     fn now(&self) -> u64 { self.born.elapsed().as_millis() as u64 }
 
-    /// Whether a spiller may hold `held` with the `additional` it asks for, though the caches keep the rest of the whole line:
-    /// 16 MB of its own, or a 64th of a small line, while all that goes past the line is at most a 16th of it. One that has
-    /// spilled still works in memory: an aggregate or a sort merges its runs a few batches at a time, and has nothing left
-    /// to spill then, so refused that it failed its query. (A 1.5 GB node full of hot columns, which the query's own scans
-    /// held: TPC-H q10's aggregate held 42 KB, asked for 2 MB, and the query was refused, about once in 30 runs.)
-    fn works_in(&self, held: usize, additional: usize) -> bool {
-        let (own, root) = self.over(additional);
-        held <= (16 << 20).min(self.line / 64) && own.max(root) <= self.line / 16
+    /// Lends `r` the `additional` bytes a pool refused it, when it holds little, and says whether it did: 16 MB an operator,
+    /// or a 64th of a small line (`within`: this one, or a cap's), and a 16th of the root's line to all of them together,
+    /// whatever the others hold. One that has spilled still works in memory: an aggregate or a sort merges its runs a few
+    /// batches at a time, and has nothing left to spill then, so refused that it failed its query. (Its own scans' hot
+    /// columns, or another query's joins, kept the line whole: TPC-H q10's aggregate held 4 KB, asked for 168 bytes, and the
+    /// query was refused.) What can't spill is lent it too: a sort's room to merge is such a one, and a join's small build
+    /// side. A loan is at most half of what is left to lend, so a few that grow never leave nothing for one that merges.
+    /// What it lets go pays the loan back first (`repaid`).
+    fn lend(&self, r: &MemoryReservation, additional: usize, within: usize) -> bool {
+        let own = (16 << 20).min(within / 64);
+        if r.size().saturating_add(additional) > own {
+            return false;
+        }
+        let mut lent = self.root.lent.lock().unwrap_or_else(PoisonError::into_inner);
+        let (id, all) = (r.consumer().id(), self.root.lending.load(Relaxed));
+        let its = lent.get(&id).copied().unwrap_or(0) + additional;
+        let may = its <= own && additional <= (self.root.line / 16).saturating_sub(all) / 2;
+        if may {
+            lent.insert(id, its);
+            self.root.lending.store(all + additional, Relaxed);
+        }
+        may
+    }
+
+    /// The consumer `id` lets `bytes` go: what it was lent (`lend`) is paid back first.
+    fn repaid(&self, id: usize, bytes: usize) {
+        if self.root.lending.load(Relaxed) == 0 {
+            return; // (as nearly always: one number read)
+        }
+        let mut lent = self.root.lent.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(its) = lent.get_mut(&id) {
+            let back = bytes.min(*its);
+            *its -= back;
+            if *its == 0 {
+                lent.remove(&id);
+            }
+            self.root.lending.fetch_sub(back, Relaxed);
+        }
     }
 
     /// What every lake's queries hold now.
@@ -606,12 +637,14 @@ pub struct Root {
     busy: AtomicUsize,     // nodes with a lake running queries now
     spilling: AtomicUsize, // nodes with a lake running a spilling consumer now
     nodes: Mutex<Vec<Weak<Ledger>>>, // the nodes' budgets on it (`Ledger::on`)
+    lent: Mutex<HashMap<usize, usize>>, // what operators hold past what they are due, by consumer (`Ledger::lend`)
+    lending: AtomicUsize,  // that together, changed under `lent`'s lock
 }
 
 impl Root {
     /// A root of `line` for the queries and `whole` for them and the caches.
     pub fn new(line: usize, whole: usize) -> Arc<Root> {
-        Arc::new(Root { line, whole, reserved: AtomicUsize::new(0), unspillable: AtomicUsize::new(0), cached: AtomicUsize::new(0), busy: AtomicUsize::new(0), spilling: AtomicUsize::new(0), nodes: Default::default() })
+        Arc::new(Root { line, whole, reserved: AtomicUsize::new(0), unspillable: AtomicUsize::new(0), cached: AtomicUsize::new(0), busy: AtomicUsize::new(0), spilling: AtomicUsize::new(0), nodes: Default::default(), lent: Default::default(), lending: AtomicUsize::new(0) })
     }
 
     pub fn line(&self) -> usize { self.line }
@@ -743,16 +776,10 @@ impl LakePool {
 
     fn part(&self) -> std::sync::MutexGuard<'_, Part> { self.part.lock().unwrap_or_else(PoisonError::into_inner) }
 
-    /// What `r` may grow by within the lake's room (`room`), by `FairSpillPool`'s rules, and the room.
+    /// What `r` may grow by within the lake's room (`room`, `Part::leaves`), and the room.
     fn available(&self, p: &Part, r: &MemoryReservation) -> (usize, usize) {
-        let spills = r.consumer().can_spill();
-        let room = self.room(p, spills, r.size() > 0);
-        let available = match spills {
-            // (no spiller past its part of what the lake's unspillable memory leaves of its room)
-            true => room.saturating_sub(p.unspillable).checked_div(p.spillers).unwrap_or(room).saturating_sub(r.size()),
-            false => room.saturating_sub(p.unspillable + p.spillable),
-        };
-        (available, room)
+        let room = self.room(p, r.consumer().can_spill(), r.size() > 0);
+        (p.leaves(room, r), room)
     }
 
     /// What the lake's queries may hold now: the line less what the other lakes' queries hold, so a lake running one small
@@ -764,6 +791,46 @@ impl LakePool {
         let line = l.line_now(spills, holds); // (the node's line, held to what other nodes leave of the root's)
         let free = line.saturating_sub(l.reserved().saturating_sub(p.spillable + p.unspillable));
         if spills { free.max(line / l.busy.load(Relaxed).max(1)) } else { free }
+    }
+
+    /// Whether `r` may grow by `additional` within its lake's room and beside the caches, which give way first (`make_room`):
+    /// the lake's counts, locked, for the grow to be written in; or what was available to it, and the room, for the refusal
+    /// to name (`refused`).
+    fn due(&self, r: &MemoryReservation, additional: usize) -> Result<std::sync::MutexGuard<'_, Part>, (usize, usize)> {
+        let mut p = self.part();
+        let (available, room) = self.available(&p, r);
+        if additional > available {
+            return Err((available, room));
+        }
+        let (own, root) = self.ledger.over(additional);
+        if own.max(root) > 0 {
+            // A take-back that came back short (a reader in a cache, or bytes a cache can't give back: a table's tail, the
+            // footers) isn't asked for again until the memory watch's next look, so a query growing near the line doesn't
+            // walk the caches at every grow for bytes that aren't there.
+            let mut short = self.ledger.dry.load(Relaxed);
+            if !short {
+                // (the cache bytes go outside the lake's lock, so its other grows don't wait on them; then its share is read again)
+                drop(p);
+                short = self.ledger.make_room(own, root);
+                if short {
+                    self.ledger.dry.store(true, Relaxed);
+                }
+                p = self.part();
+                let (available, room) = self.available(&p, r);
+                if additional > available {
+                    return Err((available, room));
+                }
+            }
+            if short && r.consumer().can_spill() && r.size() > 0 {
+                // A spiller spills at once rather than wait on a reader, or grow on beside what the caches keep, once it
+                // holds more than it is lent (`lend`). One that holds nothing yet has nothing to spill (a sort's first
+                // batch would fail its query: "Not enough memory to continue external sort"), and what can't spill (a hash
+                // join's build side) would fail its query for a reader's moment in a cache, so both are held to their share
+                // alone, as before, with the memory watch behind them, and take back what the caches give.
+                return Err((0, self.room(&p, true, true)));
+            }
+        }
+        Ok(p)
     }
 
     /// The refusal of a grow, which a spilling operator answers by spilling and any other query by stopping.
@@ -790,6 +857,25 @@ impl LakePool {
 }
 
 impl Part {
+    /// What `r` may grow by within `room`, by `FairSpillPool`'s rules: what can't spill takes what all the others leave, and
+    /// a spiller its even part of what can't spill leaves. One that holds nothing yet has nothing to spill, and refused its
+    /// first batch it fails its query, so it may take what nobody holds, up to a 16th of the room, and is held to its part at
+    /// its next grow. (By the reservation, not the operator: a merge's part for each of its runs starts with one, and takes no
+    /// more than is free. A larger one is no batch of rows but a whole state, `array_agg`'s lists, which are copied beside
+    /// what is counted: given what was free, a GROUP BY too big for a 1 GB node took it to 1.4 GB before the watch's stop
+    /// took hold, where it had reached 1.15.)
+    fn leaves(&self, room: usize, r: &MemoryReservation) -> usize {
+        let left = room.saturating_sub(self.unspillable);
+        let free = left.saturating_sub(self.spillable);
+        match (r.consumer().can_spill(), r.size()) {
+            (false, _) => free,
+            (true, held) => {
+                let part = left.checked_div(self.spillers).unwrap_or(left).saturating_sub(held);
+                if held == 0 { part.max(free.min(room / 16)) } else { part }
+            }
+        }
+    }
+
     fn of(&mut self, r: &MemoryReservation) -> &mut usize {
         match r.consumer().can_spill() {
             true => &mut self.spillable,
@@ -838,6 +924,7 @@ impl MemoryPool for LakePool {
         if p.consumers == 0 && self.ledger.busy.fetch_sub(1, Relaxed) == 1 {
             self.ledger.root.busy.fetch_sub(1, Relaxed); // (its last)
         }
+        self.ledger.repaid(c.id(), usize::MAX);
     }
 
     fn grow(&self, r: &MemoryReservation, additional: usize) {
@@ -850,43 +937,16 @@ impl MemoryPool for LakePool {
         let held = p.of(r);
         *held = held.saturating_sub(shrink);
         self.ledger.release(shrink, r.consumer().can_spill());
+        self.ledger.repaid(r.consumer().id(), shrink);
     }
 
     fn try_grow(&self, r: &MemoryReservation, additional: usize) -> Result<()> {
         self.ledger.fresh(); // (before the lake's lock: a note locks each cache a moment)
-        let mut p = self.part();
-        let (available, room) = self.available(&p, r);
-        if additional > available {
-            return Err(self.refused(r, additional, available, room));
-        }
-        let (own, root) = self.ledger.over(additional);
-        if own.max(root) > 0 {
-            // A take-back that came back short (a reader in a cache, or bytes a cache can't give back: a table's tail, the
-            // footers) isn't asked for again until the memory watch's next look, so a query growing near the line doesn't
-            // walk the caches at every grow for bytes that aren't there.
-            let mut short = self.ledger.dry.load(Relaxed);
-            if !short {
-                // (the cache bytes go outside the lake's lock, so its other grows don't wait on them; then its share is read again)
-                drop(p);
-                short = self.ledger.make_room(own, root);
-                if short {
-                    self.ledger.dry.store(true, Relaxed);
-                }
-                p = self.part();
-                let (available, room) = self.available(&p, r);
-                if additional > available {
-                    return Err(self.refused(r, additional, available, room));
-                }
-            }
-            if short && r.consumer().can_spill() && r.size() > 0 && !self.ledger.works_in(r.size().saturating_add(additional), additional) {
-                // A spiller spills at once rather than wait on a reader, or grow on beside what the caches keep, once it
-                // holds more than it works in (`works_in`). One that holds nothing yet has nothing to spill (a sort's first
-                // batch would fail its query: "Not enough memory to continue external sort"), and what can't spill (a hash join's build side) would fail its query for a
-                // reader's moment in a cache, so both are held to their share alone, as before, with the memory watch
-                // behind them, and take back what the caches give.
-                return Err(self.refused(r, additional, 0, self.room(&p, true, true)));
-            }
-        }
+        let mut p = match self.due(r, additional) {
+            Ok(p) => p,
+            Err(_) if self.ledger.lend(r, additional, self.ledger.line) => self.part(), // (what a merge works in)
+            Err((available, room)) => return Err(self.refused(r, additional, available, room)),
+        };
         *p.of(r) += additional;
         self.ledger.reserve(additional, r.consumer().can_spill());
         Ok(())
@@ -907,6 +967,14 @@ pub fn line_of(pool: &Arc<dyn MemoryPool>) -> Option<usize> {
     match pool.downcast_ref::<Capped>() {
         Some(capped) => line_of(&capped.inner),
         None => Some(pool.downcast_ref::<LakePool>()?.ledger().line()),
+    }
+}
+
+/// Whether the node that `pool` is on lends `r` the `additional` bytes a cap of `within` over it refuses (`Ledger::lend`).
+fn lends(pool: &Arc<dyn MemoryPool>, r: &MemoryReservation, additional: usize, within: usize) -> bool {
+    match pool.downcast_ref::<Capped>() {
+        Some(capped) => lends(&capped.inner, r, additional, within.min(capped.most)),
+        None => pool.downcast_ref::<LakePool>().is_some_and(|p| p.ledger.lend(r, additional, within.min(p.ledger.line))),
     }
 }
 
@@ -1040,25 +1108,24 @@ impl MemoryPool for Capped {
     }
 
     fn try_grow(&self, r: &MemoryReservation, additional: usize) -> Result<()> {
-        {
-            let mut p = self.holding.part();
-            let most = self.most;
-            // (as `LakePool::available` within `most`: a spiller to its part of what can't spill leaves, what can't to what all leave)
-            let available = match r.consumer().can_spill() {
-                true => most.saturating_sub(p.unspillable).checked_div(p.spillers).unwrap_or(most).saturating_sub(r.size()),
-                false => most.saturating_sub(p.unspillable + p.spillable),
-            };
-            if additional > available {
-                return Err(DataFusionError::ResourcesExhausted(format!(
-                    "Failed to allocate additional {} for {} with {} already allocated for this reservation - {} remain available for the total memory pool: {}",
-                    human_readable_size(additional),
-                    r.consumer().name(),
-                    human_readable_size(r.size()),
-                    human_readable_size(available),
-                    self.said(p.spillable + p.unspillable),
-                )));
-            }
-            *p.of(r) += additional;
+        let mut p = self.holding.part();
+        let available = p.leaves(self.most, r); // (the lake's rules, within `most`)
+        let lent = additional > available;
+        if lent && !lends(&self.inner, r, additional, self.most) { // (a merge under the cap too)
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "Failed to allocate additional {} for {} with {} already allocated for this reservation - {} remain available for the total memory pool: {}",
+                human_readable_size(additional),
+                r.consumer().name(),
+                human_readable_size(r.size()),
+                human_readable_size(available),
+                self.said(p.spillable + p.unspillable),
+            )));
+        }
+        *p.of(r) += additional;
+        drop(p); // (the lake's pool takes its own lock, and may take cache bytes back)
+        if lent {
+            self.inner.grow(r, additional); // (the node lent it: there is nothing left to ask)
+            return Ok(());
         }
         self.inner.try_grow(r, additional).inspect_err(|_| {
             let mut p = self.holding.part();
@@ -1214,7 +1281,7 @@ mod tests {
         assert!(s1.try_grow(50).is_ok() && s2.try_grow(50).is_ok(), "two spillers, half the line each");
         assert!(s1.try_grow(1).is_err(), "no spiller past its half");
         let held = consumer(&a, "held", false);
-        assert!(held.try_grow(1).is_err(), "nothing that can't spill past the line");
+        assert!(held.try_grow(2).is_err(), "nothing that can't spill past the line, but the 64th any operator is lent (1 here)");
         s2.shrink(30);
         assert!(held.try_grow(30).is_ok() && held.try_grow(1).is_err());
         assert_eq!((a.reserved(), ledger.reserved(), limit(&a)), (100, 100, Some(100)));
@@ -1246,7 +1313,7 @@ mod tests {
         let (a_held, b_held) = (consumer(&a, "a held", false), consumer(&b, "b held", false));
         assert!(a_held.try_grow(3).is_err(), "A's 48 and 3 more pass A's half");
         assert!(a_held.try_grow(2).is_ok());
-        assert!(b_held.try_grow(1).is_err(), "B's spiller holds B's half");
+        assert!(b_held.try_grow(2).is_err(), "B's spiller holds B's half");
         b1.shrink(20);
         assert!(b_held.try_grow(20).is_ok());
         assert_eq!((a.reserved(), b.reserved(), ledger.reserved()), (50, 50, 100));
@@ -1528,7 +1595,7 @@ mod tests {
         assert_eq!(ledger.reserved(), 20);
     }
 
-    /// A spiller has what it merges its runs in (`Ledger::works_in`) beside caches that keep the whole line, and no more; a
+    /// A spiller has what it merges its runs in (`Ledger::lend`) beside caches that keep the whole line, and no more; a
     /// small line's is a 64th of it. Many together have a 16th of the line, and then each spills, as it did before.
     #[test]
     fn a_spiller_has_what_it_works_in_beside_caches_that_keep_the_line() {
@@ -1544,15 +1611,97 @@ mod tests {
             merge.try_resize(works_in).expect("up to what it works in");
             assert!(merge.try_grow(1).is_err(), "past it, it spills");
             assert_eq!(ledger.reserved(), works_in);
-            let many: Vec<_> = (0..12).map(|i| consumer(&ledger.pool(), &format!("merge {i}"), true)).collect();
+            // (those that could spill take all they can, a little at a time: the room for all of them is a 16th of the line,
+            // and one that merges still has a little of it)
+            let many: Vec<_> = (0..12).map(|i| consumer(&ledger.pool(), &format!("gathers {i}"), true)).collect();
             for m in &many {
                 m.try_grow(1).expect("nothing held yet");
-                let _ = m.try_grow(works_in - 1);
+                while m.try_grow(works_in / 16).is_ok() {}
             }
-            let full = many.iter().filter(|m| m.size() == works_in).count();
-            assert_eq!((full + 1) * works_in, line / 16, "a 16th of the line for all of them, `merge` too");
-            assert!(ledger.reserved() <= line / 16 + 12, "{}", ledger.reserved());
+            let late = consumer(&ledger.pool(), "merges", true);
+            late.try_grow(3 << 10).expect("nothing held yet");
+            late.try_grow(168).expect("a few bytes more, whoever took the rest");
+            let all = many.iter().map(|m| m.size()).sum::<usize>() + merge.size();
+            assert!(all > line / 16 - works_in / 4, "most of the 16th is lent: {all} of {line}");
+            assert!(ledger.reserved() <= line / 16 + 13 + (3 << 10), "{}", ledger.reserved());
         }
+    }
+
+    /// It has it whatever the others hold: a join's build side the whole line, in its own lake or another's, beside caches a
+    /// reader holds. What it lets go is lent again, and nothing stays lent once it is gone. (12-22: q10's aggregate on a 1 GB
+    /// node held 4 KB, asked for 168 bytes beside another query's joins, and was refused.)
+    #[test]
+    fn a_spillers_working_room_stands_whatever_the_others_hold() {
+        const MB: usize = 1 << 20;
+        let ledger = Ledger::new(1024 * MB, 1024 * MB);
+        let kept: Arc<dyn Charged> = Arc::new(Kept(485 * MB));
+        ledger.charge("hot", Arc::downgrade(&kept));
+        ledger.note();
+        let mine = ledger.pool();
+        let join = consumer(&mine, "join", false);
+        join.try_grow(1024 * MB).expect("held to its share alone");
+        let headroom = consumer(&mine, "ExternalSorterMerge", false); // (what a sort keeps for its merge can't spill)
+        headroom.try_grow(MB).expect("a sort's room to merge");
+        drop(headroom);
+        let (runs, replay) = { let r = consumer(&mine, "merge", true); (r.new_empty(), r.new_empty()) };
+        runs.try_grow(10 * MB).expect("one of an operator's two parts");
+        replay.try_grow(10 * MB).expect_err("the room is the operator's, not each part's");
+        replay.try_grow(6 * MB).expect("what is left of it");
+        drop((runs, replay));
+        for pool in [mine, ledger.pool()] {
+            let merge = consumer(&pool, "merge", true);
+            for round in 0..20 {
+                merge.try_grow(100 << 10).unwrap_or_else(|e| panic!("{round}: {e}"));
+                merge.try_grow(168).unwrap_or_else(|e| panic!("{round}: {e}"));
+                merge.try_resize(16 * MB).unwrap_or_else(|e| panic!("{round}: {e}"));
+                assert!(merge.try_grow(1).is_err(), "past it, it spills");
+                merge.try_resize(MB).expect("letting go");
+                merge.free();
+            }
+        }
+        assert_eq!((ledger.root().lending.load(Relaxed), ledger.root().lent.lock().unwrap().len()), (0, 0), "all paid back");
+        assert_eq!(ledger.reserved(), 1024 * MB);
+    }
+
+    /// Under a cap too (a user's `MAX_MEMORY`, a retry's half): a 64th of the cap, though a join holds all of it. A tiny cap
+    /// lends next to nothing. Paid back with the rest.
+    #[test]
+    fn a_cap_lends_a_merge_its_room_as_the_line_does() {
+        const MB: usize = 1 << 20;
+        let ledger = Ledger::new(1024 * MB, 1024 * MB);
+        for (most, works_in) in [(512 * MB, 8 * MB), (64 << 10, 1 << 10)] {
+            let holding = Arc::new(Holding::default());
+            let capped: Arc<dyn MemoryPool> = Capped::for_user(ledger.pool(), most, holding.clone(), "ann");
+            let (join, merge) = (MemoryConsumer::new("join").register(&capped), MemoryConsumer::new("merge").with_can_spill(true).register(&capped));
+            join.try_grow(most).expect("all of the cap");
+            merge.try_grow(100).expect("a merge's first bytes");
+            merge.try_resize(works_in).expect("its room");
+            assert!(merge.try_grow(1).unwrap_err().to_string().contains("MAX_MEMORY"), "past it, refused by name");
+            assert!(join.try_grow(1).is_err(), "what can't spill is held to the cap");
+            assert_eq!((holding.held(), ledger.reserved()), (most + works_in, most + works_in));
+            drop((join, merge));
+            assert_eq!((holding.held(), ledger.reserved(), ledger.root().lending.load(Relaxed)), (0, 0, 0));
+        }
+    }
+
+    /// A spiller's first batch, larger than its even part, has what nobody holds, up to a 16th of the room; its next grow is
+    /// held to its part. (A sort refused its first batch fails its query: "Not enough memory to continue external sort".)
+    #[test]
+    fn a_spillers_first_batch_has_what_nobody_holds() {
+        let ledger = Ledger::new(1000, 1000);
+        let a = ledger.pool();
+        let quiet: Vec<_> = (0..39).map(|i| consumer(&a, &format!("quiet {i}"), true)).collect();
+        let (join, sort) = (consumer(&a, "join", false), consumer(&a, "sort", true));
+        assert!(quiet[0].try_grow(24).is_ok());
+        sort.try_grow(63).expect_err("more than a 16th of the room is no batch, but a whole state");
+        sort.try_grow(62).expect("its part is 25, and 976 are free");
+        assert!(sort.try_grow(1).is_err(), "holding more than its part, it spills");
+        sort.free();
+        sort.try_grow(62).expect("and again from nothing");
+        sort.free();
+        join.try_grow(926).expect("the join's");
+        sort.try_grow(51).expect_err("more than the free room");
+        sort.try_grow(50).expect("all that is free");
     }
 
     /// A hot load's decode holds its estimate on the line while it runs (`Hot::load`, 11-07 audit L6): a grow meanwhile
@@ -1702,7 +1851,7 @@ mod tests {
         drop(sort_b);
         sort_a.try_grow(75).expect("b done: a alone again has the root");
         let held = consumer(&pb, "b's hash join", false);
-        assert!(held.try_grow(1).is_err(), "what can't spill has what a leaves, nothing");
+        assert!(held.try_grow(3).is_err(), "what can't spill has what a leaves, nothing");
         drop((sort_a, held));
         assert_eq!((root.reserved(), root.unspillable.load(Relaxed), root.spilling.load(Relaxed), root.busy.load(Relaxed)), (0, 0, 0, 0));
     }

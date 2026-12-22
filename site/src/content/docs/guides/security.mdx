@@ -390,8 +390,8 @@ print(ann.sql("SELECT id FROM regional ORDER BY id").rows())
   SELECT filter) is refused (`0A000`), and nothing is written: grant the writer in that database instead. An
   agent's INSERT into its own branch is the exception: its grants here are its grants there, and each row is checked
   here (`WRITES TO BRANCH`, [below](#quotas)).
-- `REVOKE … WHERE condition` takes back the grant of that filter only; `REVOKE` without one, every grant of the
-  privilege.
+- `REVOKE … WHERE condition` takes back the grant of that filter only, and is refused (`42704`) with the filters held
+  when none is that one; `REVOKE` without one, every grant of the privilege.
 - `CREATE POLICY` and `ALTER TABLE … ROW LEVEL SECURITY` are refused, naming this: a table no grant filters is read
   whole by whoever may read it, so there is nothing to switch on.
 

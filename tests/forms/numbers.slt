@@ -48,3 +48,26 @@ query TT
 SELECT 1e40 + 1, arrow_typeof(1e40)
 ----
 10000000000000000000000000000000000000001 Decimal256(41, 0)
+
+# FLOAT(n) keeps n bits: past a REAL's 24 it is a DOUBLE, in a column (pandas writes its floats as `FLOAT(53)`) and a cast.
+statement ok
+CREATE TABLE fl (a FLOAT(53), b FLOAT(24), c FLOAT)
+
+statement ok
+INSERT INTO fl VALUES (0.1234567890123, 0.5, 0.5), (1e300, 1, 1)
+
+# (a column cast is named as the column whatever else the front rewrites, so ORDER BY finds it)
+query TI
+SELECT CAST(a AS VARCHAR), 7 // 2 FROM fl ORDER BY a
+----
+0.1234567890123 3
+1e+300 3
+
+query TTTTT
+SELECT CAST(a AS VARCHAR), arrow_typeof(a), arrow_typeof(b), arrow_typeof(c), arrow_typeof(CAST(1 AS FLOAT(25))) FROM fl ORDER BY a
+----
+0.1234567890123 Float64 Float32 Float32 Float64
+1e+300 Float64 Float32 Float32 Float64
+
+statement error FLOAT\(54\) keeps no number of bits there is
+CREATE TABLE fl54 (a FLOAT(54))

@@ -517,7 +517,7 @@ fn expression(x: Option<&Y>) -> Option<(String, Option<String>)> {
 
 fn parsed(x: &str) -> std::result::Result<Expr, String> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(x).map_err(|e| format!("its expression isn't SQL Pondra reads: {e}"))?;
-    let e = p.parse_expr().map_err(|e| format!("its expression isn't SQL Pondra reads: {e}"))?;
+    let e = crate::parsed::next_expression(&mut p).map_err(|e| format!("its expression isn't SQL Pondra reads: {e}"))?;
     match p.peek_token().token {
         datafusion::sql::sqlparser::tokenizer::Token::EOF => Ok(e),
         t => Err(format!("its expression isn't one expression ({t} after it)")),
@@ -621,7 +621,7 @@ fn from_source(source: &str) -> std::result::Result<String, String> {
             return Ok(format!("{name} AS source"));
         }
     }
-    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, source) else { return Err(no()) };
+    let Ok(stmts) = crate::parsed::once(source) else { return Err(no()) };
     let [ast::Statement::Query(q)] = &stmts[..] else { return Err(no()) };
     struct Writes;
     impl ast::Visitor for Writes {

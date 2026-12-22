@@ -126,6 +126,9 @@ fn uncontexted(c: &str) -> &str {
 /// The SQL parser's error, which DataFusion says twice (`SQL error: ParserError("…")`, then its source's `sql parser
 /// error: …`), said once in Postgres's words: `syntax error: …` (42601, a tokenizer's error too). None: not the parser's.
 fn parser_said(c: &str) -> Option<String> {
+    if c.contains(crate::balanced::REFUSED) {
+        return Some(c[c.find(crate::balanced::REFUSED)?..].trim_end_matches("\")").to_string()); // (its syntax is right: 54001)
+    }
     if let Some(rest) = c.strip_prefix("sql parser error: ") {
         return Some(inside_quotes(format!("syntax error: {rest}")));
     }
@@ -542,6 +545,8 @@ fn by_words(text: &str) -> &'static str {
         _ if has("wrong token") || has("password authentication failed") => "28P01",            // invalid_password
         _ if has("sql error: parsererror") || has("syntax error") || has("expected: ") && has("found: ") => "42601", // syntax_error
         _ if has("inconsistent data length across values list") => "42601", // (a VALUES whose rows differ in width: Postgres says syntax_error too)
+        _ if has("must appear in the group by clause") => "42803", // grouping_error (a column beside a GROUP BY: `dialect_fns::hinted`)
+        _ if has("the window ") && has(" is not defined") => "42704", // undefined_object (`OVER w` with no WINDOW clause)
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
         _ if has("no field named") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
         _ if has("constraint \"") && has("\" of relation \"") && has("does not exist") => "42704", // undefined_object (Postgres's code for a constraint that isn't there)
@@ -884,6 +889,8 @@ mod tests {
         assert_eq!(of("Error during planning: table 'datafusion.public.nope' not found"), "42P01");
         assert_eq!(of("Schema error: No field named nope. Valid fields are t.a."), "42703");
         assert_eq!(of("Schema error: Ambiguous reference to unqualified field age"), "42702");
+        assert_eq!(of("column \"t.name\" must appear in the GROUP BY clause or be used in an aggregate function"), "42803");
+        assert_eq!(of("Error during planning: The window w is not defined!"), "42704");
         assert_eq!(of("SQL error: ParserError(\"Expected: an SQL statement, found: SELEC at Line: 1, Column: 1\")"), "42601");
         assert_eq!(of("SQL error: TokenizerError(\"Unterminated string literal at Line: 1, Column: 8\")"), "42601");
         assert_eq!(of("Inconsistent data length across values list: got 1 values in row 2 but expected 2"), "42601");

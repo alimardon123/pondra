@@ -39,7 +39,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    batch it hands up points into the current batch of every run it merges, and the `SortPreservingMergeExec`
    above counts those buffers whole: a 10M-row sort of md5 strings on 4 partitions counted 66 MB for about 2 MB of
    rows and a 256 MB query memory refused it, one run in three. A top-N keeps a few rows and is left alone.
-   `harness.py scale`: "a sort of 10M strings under a 256 MB query memory answers every time…".
+   `harness.py scale`: "a sort of 10M strings under a 256 MB query memory answers every time…". A join
+   whose rows another join gathers as its build side, or a recursive query's next round, hands up batches that name few
+   buffers, each once (`LeanBuilds`, `answer::few_names`): a build side is its batches end to end, and each batch read out
+   of it names every buffer of them all, a shared one once a batch, so the buffers a batch names grew by the build side's
+   batches with each join (six joins of 200,000 rows ran past 8 s, ten ran a node out of memory). Long strings stay in the
+   buffers they share: copied out, a dimension's text would be held once for each row that names it. `joins_that_gather_joins_name_each_buffer_a_few_times`,
+   `a_batch_names_each_buffer_of_its_strings_once`.
 417. **A node stops the query that grew it past its memory line, not the node** (`oom.rs`, `panics::work`): some
    operators grow without asking the query memory pool (`array_agg`, `median`, `string_agg` over huge groups), so the
    pool can't refuse them and the OS killed the node. A watch reads the process's resident memory (again before 8 GB/s
@@ -114,12 +120,20 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    under a 2 GB cap (#150) spilling GROUP BYs and joins ran 40-90% slower (B50, 10-31). `PONDRA_SPILL_FAN_IN` sets both
    (0: DataFusion's own, no limit). `harness.py scale`: "a rank() over one partition of 9M long strings streams…" (stopped by the 1 GB
    watch before) and "a rank() over 3 partitions of 6M long strings…" (a 501 MB peak; refused before, 53200).
-516. **A spiller always has what it merges its runs in** (`ledger::Ledger::works_in`: 16 MB, or a 64th of a line under 1 GB, while all past the line is at most a 16th of it).
-   Beside caches that can't give way (a query's own scans hold their hot columns), a spilling operator is refused past the
-   node's whole line, and spills. One that has spilled still merges its runs a few batches at a time, with nothing left to
-   spill: refused that too, it failed its query (TPC-H q10 on a 1.5 GB node full of hot columns: "a single record batch of
-   24 bytes exceeds the available merge memory"). Past `works_in` it is refused as before. `cargo test -p pondra-base ledger::`
-   (`a_spiller_has_what_it_works_in_beside_caches_that_keep_the_line`).
+516. **A small holder always has what it works in, whatever the others hold** (`ledger::Ledger::lend`: 16 MB each, or a
+   64th of a line under 1 GB, and a 16th of the root's line for all of them together). A spilling operator past its part, or
+   past the whole line beside caches that can't give way (a query's own scans hold their hot columns), is refused, and
+   spills. One that has spilled still merges its runs a few batches at a time, with nothing left to spill: refused that too,
+   it failed its query (TPC-H q10 on small full nodes: 168 bytes refused to an aggregate that held 4 KB, or "a single record
+   batch of 24 bytes exceeds the available merge memory"). So what the pool refuses a small holder is lent it (a sort's
+   room to merge too, and a join's small build side, which can't spill), counted by consumer and paid back first; a loan
+   is at most half of what is left to lend, so operators that still gather never leave nothing for one that merges. A cap
+   (`MAX_MEMORY`, a retry's half) lends a 64th of itself the same way. A spiller's first batch, with nothing to spill
+   either, has what nobody holds, past the operator's part, up to a 16th of the room (a larger one is a whole state,
+   `array_agg`'s lists, copied beside what is counted: given it, a GROUP BY too big for its node overshot the stop line).
+   `cargo test -p pondra-base ledger::` (`a_spiller_has_what_it_works_in_beside_caches_that_keep_the_line`,
+   `a_spillers_working_room_stands_whatever_the_others_hold`, `a_cap_lends_a_merge_its_room_as_the_line_does`,
+   `a_spillers_first_batch_has_what_nobody_holds`).
 424. **A GROUP BY over medians that ran out of memory is answered from a sort's middle rows, and only then**
    (`frugal::MiddleRows`, retry-only as invariant 422's rule). DataFusion's median holds every value of its group and
    can't spill; on the frugal retry each `median(x)` with no DISTINCT, FILTER, ORDER BY or null handling (none over
