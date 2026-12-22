@@ -11,7 +11,7 @@
 //! subquery's (`carried`): each key is a column its rows have, one the subquery doesn't select under a name of its own
 //! (`HIDDEN`). So the order holds however the rows are split among threads and nodes.
 use crate::optimize::{any_step, expr_down, expr_up, exprs_mapped, inputs_mapped};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Column, Result};
 use datafusion::logical_expr::expr::{AggregateFunction, WindowFunction};
 use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn, Filter, Limit, Projection, Sort, SubqueryAlias, Window};
