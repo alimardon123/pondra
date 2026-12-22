@@ -4970,7 +4970,7 @@ mod tests {
     #[tokio::test]
     async fn an_option_taken_off_is_the_tables_default_again() {
         let lake = Lake::open(&format!("memory://options-off-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        crate::auth::as_node(async {
+        async {
             create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["ts", "Timestamp(Microsecond, None)"]], "key": ["id"], "ttl": "ts:3600", "order_by": "ts", "retention": "30 days"}"#).await.unwrap();
             let set = |o: &[(&str, &str)]| Stmt::SetOptions("t".into(), o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), false);
             let spec = alter_spec(&lake, "t", &set(&[("ttl", ""), ("order_by", ""), ("retention", "")])).await.unwrap().expect("a change");
@@ -4980,7 +4980,7 @@ mod tests {
             assert_eq!((m.ttl, m.order, m.retention_secs), (None, None, None));
             let again = alter_spec(&lake, "t", &set(&[("ttl", "")])).await.unwrap().expect("a change");
             assert_eq!(create_table(&lake, "t", &again).await.unwrap(), j!({"table": "t", "publish": m.publish}), "nothing to take off");
-        })
+        }
         .await;
     }
 
@@ -4990,7 +4990,7 @@ mod tests {
     #[tokio::test]
     async fn tblproperties_keeps_another_engines_key() {
         let lake = Lake::open(&format!("memory://tblprops-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        crate::auth::as_node(async {
+        async {
             create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await.unwrap();
             let set = |tblprops: bool, o: &[(&str, &str)]| Stmt::SetOptions("t".into(), o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), tblprops);
             let spec = alter_spec(&lake, "t", &set(true, &[("owner_team", "fin")])).await.unwrap().expect("a change");
@@ -5005,7 +5005,7 @@ mod tests {
             let comment = alter_spec(&lake, "t", &set(true, &[("comment", "x")])).await.err().expect("refused");
             assert_eq!(crate::codes::of(&comment), "42601", "{comment:#}");
             assert!(format!("{comment:#}").contains("COMMENT ON TABLE"), "{comment:#}");
-        })
+        }
         .await;
     }
 
@@ -5020,7 +5020,7 @@ mod tests {
         use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::common::ScalarValue;
-        crate::auth::as_node(async {
+        async {
             let dir = std::env::temp_dir().join(format!("pondra-vortex-table-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             create_table(&lake, "t", r#"{"columns": [["i", "Int64"], ["s", "Utf8"]], "file_format": "VORTEX"}"#).await?;
@@ -5072,7 +5072,7 @@ mod tests {
             lake.cat.close().await?;
             std::fs::remove_dir_all(&dir)?;
             Ok(())
-        }).await
+        }.await
     }
 
     /// Rows whose columns aren't the table's: 40001 where the table can have moved under them, and XX000, never run again,

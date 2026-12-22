@@ -141,6 +141,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(simplified, Arc::new(DecimalIdentities)); // (just before: the simplifier's `x * 0` and `x % 1` of a DECIMAL)
     rules.insert(simplified, Arc::new(crate::checked::Constants)); // (before the simplifier folds a constant's overflow wrapped)
     rules.push(Arc::new(ScaledLiterals)); // (after the simplifier folds a literal's cast)
+    rules.push(Arc::new(MapKeys)); // (after the simplifier, which makes one read of two)
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)
     rules.push(Arc::new(crate::multiply::Products)); // (a DECIMAL product in native integers when its values are small)
     rules.push(Arc::new(CheapFirst));
@@ -766,7 +767,47 @@ impl OptimizerRule for ScaledLiterals {
     }
 }
 
-/// One pass of a rule that rewrites expressions by their types (`ScaledLiterals`, `multiply::Products`):
+/// A map's key read inside a struct, `s['m']['k']`, stays two reads: the struct's field, then the map's key. DataFusion's
+/// simplifier makes them one `get_field(s, 'm', 'k')`, which its Parquet reader takes for a field `k` of a struct `m` (it
+/// asks only whether `s` itself is a map) and looks for a column the file hasn't: `SELECT s['m']['k']` of a Parquet file
+/// failed, and a top-N of a wide table, whose filter the scan had taken for its own (`WideTopN`), gave rows the filter
+/// refuses.
+#[derive(Debug)]
+struct MapKeys;
+
+impl OptimizerRule for MapKeys {
+    fn name(&self) -> &str {
+        "pondra_map_keys"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        rewrite_typed(plan, |e| path_read(e).is_some(), map_keys_apart)
+    }
+}
+
+/// `e` where it reads a path of two names or more (`get_field(s, 'a', 'b')`).
+fn path_read(e: &Expr) -> Option<&datafusion::logical_expr::expr::ScalarFunction> {
+    match e { Expr::ScalarFunction(f) if f.args.len() > 2 && f.func.name() == "get_field" => Some(f), _ => None }
+}
+
+/// `e`, a path read, as `MapKeys` writes it: each map inside a struct on the path read by itself, then its key. None where
+/// the path meets none.
+fn map_keys_apart(e: &Expr, schema: &DFSchema) -> Option<Expr> {
+    let f = path_read(e)?;
+    let read = |args: Vec<Expr>| f.func.call(args);
+    let (at, map) = (2..f.args.len()).rev().find_map(|at| {
+        let map = read(f.args[..at].to_vec());
+        matches!(map.get_type(schema), Ok(DataType::Map(..))).then_some((at, map))
+    })?;
+    let map = map_keys_apart(&map, schema).unwrap_or(map);
+    Some(read(std::iter::once(map).chain(f.args[at..].iter().cloned()).collect()))
+}
+
+/// One pass of a rule that rewrites expressions by their types (`ScaledLiterals`, `MapKeys`, `multiply::Products`):
 /// where `looks` finds an expression the rule may change, `rewrite` gives its new form, given the schema
 /// its columns have (the plan's inputs', or a scan's own table's for its filters: the copy a pushed
 /// filter leaves in a scan is rewritten too). An expression keeps its name (`NamePreserver`); a grouping
@@ -1878,7 +1919,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(end, Arc::new(MinMaxBounds)); // (after the filters are pushed down)
     let filters = rules.iter().position(|r| r.name() == "FilterPushdown").unwrap_or(0);
     rules.insert(filters + 1, Arc::new(FilterShares { apart: false })); // (again: a filter pushed into a union's parts is a new one, at DataFusion's fifth)
-    rules.insert(filters, Arc::new(WideTopN)); // (before the filters are pushed down: then they go into the scan)
+    rules.insert(filters + 1, Arc::new(WideTopN { kept: true })); // (after: a filter that stays above its scan filters in both places)
+    rules.insert(filters, Arc::new(WideTopN { kept: false })); // (before the filters are pushed down: then they go into the scan)
     rules.insert(rules.iter().position(|r| r.name() == "PushdownSort").unwrap_or(rules.len()), Arc::new(crate::late_rows::LateRows)); // (before DataFusion's sort and dynamic filter pushdown: they then find its narrow top-N's scan)
     let requirements = rules.iter().position(|r| r.name() == "EnsureRequirements").unwrap_or(0);
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
@@ -2167,8 +2209,13 @@ impl PhysicalOptimizerRule for MinMaxBounds {
 /// so its moving bound skipped nothing (ClickBench q24 over 100 files 1.28 s, DuckDB 0.50 s). With
 /// none, the bound skips files and rows as soon as the top-N has its first rows, and DataFusion
 /// reads first the files whose statistics hold the smallest keys.
+///
+/// A filter a file may leave out a part of (`TableFileFormat::applies`) must stay above its scan, so that scan is left as
+/// it is until the filters are pushed down, and reads with the filter too from then on (`kept`).
 #[derive(Debug)]
-struct WideTopN;
+struct WideTopN {
+    kept: bool,
+}
 
 /// The fewest columns a scan has for its top-N to read them late (`late_rows`).
 pub(crate) const WIDE: usize = 16;
@@ -2179,7 +2226,7 @@ impl PhysicalOptimizerRule for WideTopN {
             if !p.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_some()) {
                 return Ok(Transformed::no(p));
             }
-            let child = late(p.children()[0].clone())?;
+            let child = late(p.children()[0].clone(), self.kept)?;
             if Arc::ptr_eq(&child, p.children()[0]) {
                 return Ok(Transformed::no(p));
             }
@@ -2189,7 +2236,7 @@ impl PhysicalOptimizerRule for WideTopN {
     }
 
     fn name(&self) -> &str {
-        "wide_top_n"
+        if self.kept { "wide_top_n_kept" } else { "wide_top_n" }
     }
 
     fn schema_check(&self) -> bool {
@@ -2198,7 +2245,7 @@ impl PhysicalOptimizerRule for WideTopN {
 }
 
 /// `p` with its wide scans filtering as they decode, through nodes that keep rows as they are.
-fn late(p: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+fn late(p: Arc<dyn ExecutionPlan>, kept: bool) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(scan) = p.downcast_ref::<DataSourceExec>() {
         // (its format's way of filtering as it decodes: Parquet's filter pushdown, `file_formats::TableFileFormat::filtering`)
         return Ok(match p.schema().fields().len() >= WIDE {
@@ -2206,10 +2253,13 @@ fn late(p: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
             false => p,
         });
     }
+    if !kept && p.downcast_ref::<FilterExec>().is_some_and(|f| !crate::file_formats::all().all(|x| x.applies(f.predicate(), &f.input().schema()))) {
+        return Ok(p);
+    }
     if !(p.is::<ProjectionExec>() || p.is::<FilterExec>() || p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() || p.is::<UnionExec>()) {
         return Ok(p);
     }
-    let children = p.children().into_iter().map(|c| late(c.clone())).collect::<Result<Vec<_>>>()?;
+    let children = p.children().into_iter().map(|c| late(c.clone(), kept)).collect::<Result<Vec<_>>>()?;
     replace_children_if_necessary(p, children)
 }
 

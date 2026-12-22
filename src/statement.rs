@@ -209,7 +209,7 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     // and temporary tables last to its end.
     let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::Owned::script(&app.lake, who.name())).flatten();
     let tables = Arc::new(req.tables);
-    let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string)));
+    let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string), as_sent));
     let out = match &own {
         Some(s) => temp::SESSION.scope(Some(s.named()), script).await,
         None => script.await,
