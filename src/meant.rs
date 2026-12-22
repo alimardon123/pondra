@@ -6,7 +6,7 @@
 //! its own ORDER BY, which is a constant there and no position (`string_agg(name, ',' ORDER BY 1)` was in the order of the
 //! table's first column). And a cast to `VARCHAR(n)` or `CHAR(n)`, which cuts its text to `n` characters.
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{DataType, Distinct, Expr, Function, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, Value, ValueWithSpan, Visitor, VisitorMut};
+use datafusion::sql::sqlparser::ast::{DataType, Distinct, Expr, Function, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut};
 use regex::Regex;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -104,6 +104,10 @@ impl VisitorMut for Placed {
             }
             return ControlFlow::Continue(());
         }
+        // (a signed whole number is a position too, and none is one a select list has: Postgres refuses it, where DataFusion took it as a constant)
+        if let Some(n) = keys.iter().find_map(|k| negative(&k.expr)) {
+            return ControlFlow::Break(crate::codes::coded("42P10", format!("ORDER BY position -{n} is not in select list")));
+        }
         for k in keys {
             let Some(at) = place(&k.expr) else { continue };
             let Some(SelectItem::UnnamedExpr(e)) = item(&s.projection, at) else { continue };
@@ -156,6 +160,19 @@ fn place(e: &Expr) -> Option<usize> {
     let Expr::Value(v) = e else { return None };
     let Value::Number(n, _) = &v.value else { return None };
     n.parse::<usize>().ok()?.checked_sub(1)
+}
+
+/// The digits of a signed whole number, `-n` (as its unary minus, or written as one number), without the sign.
+fn negative(e: &Expr) -> Option<&str> {
+    let whole = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+    match e {
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match &**expr {
+            Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) if whole(n.as_str()) => Some(n.as_str()),
+            _ => None,
+        },
+        Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) => n.strip_prefix('-').filter(|d| whole(*d)),
+        _ => None,
+    }
 }
 
 /// Whether `f` is an aggregate's call over the rows of a group, not over a window.

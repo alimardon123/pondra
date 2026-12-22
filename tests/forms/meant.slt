@@ -452,3 +452,26 @@ SELECT 'a'::varchar(0)
 
 statement ok
 DROP TABLE cuts
+
+# list_first of one list is its first item, and array_push_front takes the list first, as DuckDB has it.
+query IT
+SELECT list_first([1,2]), array_push_front([1], 0)::text
+----
+1 [0, 1]
+
+# A name that no column has is refused in an EXCLUDE, REPLACE or RENAME of a star.
+statement error 42703 No field named nope. Valid fields are a.
+SELECT * EXCLUDE (nope) FROM (VALUES (1)) t(a)
+
+statement error 42703 No field named nope. Valid fields are a.
+SELECT * REPLACE (1 AS nope) FROM (VALUES (1)) t(a)
+
+statement error 42703 No field named nope. Valid fields are a.
+SELECT * EXCLUDE (nope) RENAME (a AS z) FROM (VALUES (1)) t(a)
+
+# A signed whole number in an ORDER BY is a position, which a select list may not hold: Postgres refuses it.
+statement error 42P10 ORDER BY position -1 is not in select list
+SELECT g, count(*) FROM (VALUES (1, 2)) t(g, x) GROUP BY g ORDER BY -1
+
+statement error 42P10 ORDER BY position -1 is not in select list
+SELECT 1 ORDER BY -1
