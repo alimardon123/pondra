@@ -698,16 +698,22 @@ pub fn json<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Ve
 
 /// The registry's text answers section: how a column of a type whose storage isn't its text (INET's 17 bytes, FILE's struct)
 /// shows in a JSON or CSV answer, asked of its field. The column types fill it (`column_types::show_of`, a floor above this
-/// one); a JSON answer writes a struct as its own object, and an Arrow answer keeps the storage and the type's extension name.
+/// one); a JSON answer writes a struct as its own object, and an Arrow answer keeps the storage and the type's extension name,
+/// which `marked` gives a field that says neither (`max(ip)`, the items of `array_agg(ip)`).
 #[derive(Default)]
-pub struct Shown(Option<fn(&Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>>>);
+pub struct Shown {
+    show_of: Option<ShowOf>,
+    marked: Option<fn(&Field) -> Option<Field>>,
+}
+
+type ShowOf = fn(&Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>>;
 
 impl crate::registry::Section for Shown {
     const NAME: &'static str = "text answers";
 }
 
 impl Shown {
-    pub fn set(&mut self, show_of: fn(&Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>>) { self.0 = Some(show_of) }
+    pub fn set(&mut self, show_of: ShowOf, marked: fn(&Field) -> Option<Field>) { *self = Shown { show_of: Some(show_of), marked: Some(marked) } }
 }
 
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
@@ -716,7 +722,7 @@ impl Shown {
 fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use crate::interval_math::{holds_spans, spans_as_text};
     use std::borrow::Cow;
-    let registered = crate::registry::get().find::<Shown>().and_then(|s| s.0);
+    let registered = crate::registry::get().find::<Shown>().and_then(|s| s.show_of);
     let object = |f: &Field| f.data_type().is_nested() && f.metadata().contains_key(crate::type_names::MARK);
     let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| !(json && object(f)));
     if !b.schema_ref().fields().iter().any(|f| holds_spans(f.data_type()) || show_of(f).is_some()) {
@@ -1176,8 +1182,12 @@ pub fn arrow_schema(schema: &Schema) -> Schema {
 
 /// A field as the encoder sends it (arrow-flight's `prepare_field_for_flight`, in its default, hydrated form):
 /// a dictionary is its values' type, and a string or binary view its string or binary type, at any depth. Its name,
-/// nullability and metadata stay as they are.
-fn sent_field(f: &Field) -> Field { Field::new(f.name(), sent_type(f.data_type()), f.is_nullable()).with_metadata(f.metadata().clone()) }
+/// nullability and metadata stay as they are, with its type's names where its storage alone says it (`Shown`).
+fn sent_field(f: &Field) -> Field {
+    let marked = crate::registry::get().find::<Shown>().and_then(|s| s.marked).and_then(|marked| marked(f));
+    let metadata = marked.as_ref().unwrap_or(f).metadata().clone();
+    Field::new(f.name(), sent_type(f.data_type()), f.is_nullable()).with_metadata(metadata)
+}
 
 /// A type as the encoder sends it (`sent_field`'s). It is also how the Postgres door types a column (`pg::pg_type`).
 pub fn sent_type(t: &DataType) -> DataType {

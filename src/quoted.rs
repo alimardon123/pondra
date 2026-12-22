@@ -13,6 +13,8 @@ use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{cast, ColumnarValue, Documentation, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
+use crate::column_types::own;
+use crate::leaves::is_text;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -56,7 +58,7 @@ fn meant(op: &BinaryOperator, text: &str, t: &DataType, text_first: bool) -> Opt
         },
         // (`tags @> '{a,b}'`, `ids || '{3,4}'`; beside a list of texts `||` adds the text itself, where Postgres reads a list)
         B::AtArrow | B::ArrowAt | B::PGOverlap if t.is_list() => as_type(t),
-        B::StringConcat if crate::united::items(t).is_some_and(|f| !crate::leaves::is_text(f.data_type())) => as_type(t),
+        B::StringConcat if crate::united::items(t).is_some_and(|f| !is_text(f.data_type())) => as_type(t),
         B::Plus | B::Minus => match t {
             DataType::Interval(_) | DataType::Duration(_) => span(),
             // (a point in time minus another; plus only an interval)
@@ -144,12 +146,12 @@ fn read(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(if any { Transformed::yes(e) } else { Transformed::no(e) })
 }
 
-/// The functions whose arguments are of one type with each other: `register`'s.
-pub(crate) const ALIKE: [&str; 4] = ["coalesce", "nullif", "greatest", "least"];
+/// The functions whose arguments are of one type with each other: `register`'s. (`ARRAY[a, b]` is a call of `make_array`.)
+pub(crate) const ALIKE: [&str; 5] = ["coalesce", "nullif", "greatest", "least", "make_array"];
 
-/// `coalesce`, `nullif`, `greatest` and `least`, a text among their values read as the type the others have, where DataFusion
-/// finds the two no type: `coalesce(day, '2024-01-01')`. (Their arguments' types are all they are told, so a text column is
-/// read so too, and a text that isn't a date is refused by its value.)
+/// `ALIKE`'s functions, a text among their values read as the type the others have, where DataFusion finds the two no type:
+/// `coalesce(day, '2024-01-01')`, `ARRAY[ip, '10.0.0.1']`, and `ARRAY[NULL, '\\x00'::bytea]`. (Their arguments' types are all
+/// they are told, so a text column is read so too, and a text that isn't a date is refused by its value.)
 pub fn register(ctx: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
     for name in ALIKE {
@@ -169,8 +171,19 @@ impl ScalarUDFImpl for Beside {
     fn signature(&self) -> &Signature { &self.signature }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { self.inner.return_field_from_args(args) }
-    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> { self.inner.simplify(args, info) }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let Some(typed) = args.arg_fields.iter().find(|f| own(f.data_type()).is_some()) else { return self.inner.return_field_from_args(args) };
+        let read = |f: &FieldRef| if is_text(f.data_type()) { Arc::new(f.as_ref().clone().with_data_type(typed.data_type().clone())) } else { f.clone() };
+        let arg_fields: Vec<FieldRef> = args.arg_fields.iter().map(read).collect();
+        self.inner.return_field_from_args(ReturnFieldArgs { arg_fields: &arg_fields, ..args })
+    }
+    /// The function itself, now that its arguments are of one type: DataFusion's rules know their own `make_array`.
+    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        Ok(match self.inner.simplify(args, info)? {
+            ExprSimplifyResult::Original(args) => ExprSimplifyResult::Simplified(self.inner.call(args)),
+            simplified => simplified,
+        })
+    }
     fn conditional_arguments<'a>(&self, args: &'a [Expr]) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> { self.inner.conditional_arguments(args) }
     fn short_circuits(&self) -> bool { self.inner.short_circuits() }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { self.inner.invoke_with_args(args) }
@@ -178,9 +191,10 @@ impl ScalarUDFImpl for Beside {
         let fields: Vec<FieldRef> = types.iter().map(|t| Arc::new(Field::new("x", t.clone(), true))).collect();
         let own = fields_with_udf(&fields, self.inner.as_ref()).map(|fields| fields.iter().map(|f| f.data_type().clone()).collect());
         own.or_else(|refusal| {
-            let others: Vec<DataType> = types.iter().filter(|t| !t.is_null() && !crate::leaves::is_text(t)).cloned().collect();
+            let others: Vec<DataType> = types.iter().filter(|t| !t.is_null() && !is_text(t)).cloned().collect();
             match crate::united::united(&others) {
-                Some(t) if others.len() < types.len() => Ok(vec![t; types.len()]),
+                // (a text beside a type `own` names stays one: `column_sql::Casts` reads it, which no cast of DataFusion's does)
+                Some(t) if others.len() < types.len() => Ok(types.iter().map(|given| if own(&t).is_some() && is_text(given) { given } else { &t }).cloned().collect()),
                 _ => Err(refusal),
             }
         })
