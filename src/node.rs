@@ -1124,7 +1124,7 @@ mod tests {
             crate::temp::SESSION
                 .scope(crate::temp::named(&lake, Some(s.into())), async {
                     let body = || async { std::future::pending::<anyhow::Result<()>>().await };
-                    let _ = crate::txn::as_one(&app, None, body).now_or_never(); // (polled once, then dropped)
+                    let _ = crate::txn::as_one(&app, None, false, body).now_or_never(); // (polled once, then dropped)
                 })
                 .await;
             assert!(!crate::txn::held(&at, s), "its transaction ended with it");
