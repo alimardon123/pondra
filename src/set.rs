@@ -1883,7 +1883,7 @@ mod tests {
             assert_eq!(executed("SELECT 1"), None);
         });
         #[cfg(feature = "doors")]
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             // (an EXPLAIN's, on the Postgres door: a NULL leaves its placeholder, and a name may be a Parse's)
             let parsed = |name: &str| (name == "sqlx_s_1").then(|| "SELECT a FROM t WHERE a = $1 AND b < $2".to_string());
             assert_eq!(explains("EXECUTE put(6)", parsed).unwrap(), "INSERT INTO t VALUES ((6))");

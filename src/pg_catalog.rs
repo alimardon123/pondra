@@ -2573,7 +2573,7 @@ fn activity(lake: &Lake, l: &Lakes, scope: &crate::rights::Scope) -> Vec<Vec<Sca
                 let active = a.state == "active";
                 let waits = |for_: &str| if active { n() } else { s(for_) };
                 row.extend([s(a.from.ip().to_string()), n(), i4(a.from.port().into()), time(a.since), if active { began.clone() } else { n() }, began, a.changed.map_or_else(n, time),
-                    waits("Client"), waits("ClientRead"), s(a.state), n(), n(), n(), s(text), s("client backend")]);
+                    waits("Client"), waits("ClientRead"), s(a.state), n(), n(), n(), text, s("client backend")]);
             }
         }
         row
