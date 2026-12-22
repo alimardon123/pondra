@@ -173,6 +173,44 @@ SELECT '{nope}'::uuid[]
 query error 22P02 malformed array literal
 SELECT s::int[] FROM (VALUES ('nope')) AS t(s)
 
+# `&&` is whether two arrays share an item, and a bare text beside an array is an array of its type.
+query BBB
+SELECT ARRAY[1, 2] && ARRAY[2, 3], ARRAY[1, NULL] && ARRAY[NULL, 2], ARRAY[1, 2] && '{2}'
+----
+true false true
+
+query T
+SELECT name FROM au WHERE tags && ARRAY['x', 'z']
+----
+ann
+
+query T rowsort
+SELECT name FROM au WHERE tags @> '{x,y}' OR tags = '{y,NULL}'
+----
+ann
+bob
+
+# `= ANY` and `<> ALL` of a bare text: an array of what it is compared with, and an empty one, as psycopg sends a list of
+# nothing.
+query I rowsort
+SELECT id FROM au WHERE id = ANY ('{1,3}')
+----
+1
+3
+
+query I
+SELECT id FROM au WHERE id <> ALL ('{1,3}')
+----
+2
+
+query II
+SELECT count(*) FILTER (WHERE id = ANY ('{}')), count(*) FILTER (WHERE id <> ALL ('{}')) FROM au
+----
+0 3
+
+query error 22P02 malformed array literal
+SELECT id FROM au WHERE id = ANY ('1')
+
 statement ok
 DROP TABLE bk
 

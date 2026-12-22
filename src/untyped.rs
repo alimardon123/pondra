@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 /// `text` read as a `t`, as `'…'::t` reads it: a list's as the list of its items' texts, which is how the front writes a cast
 /// to one (`pg_text::array_literals`).
-fn typed(text: &str, t: &DataType) -> Result<Expr> {
+pub(crate) fn typed(text: &str, t: &DataType) -> Result<Expr> {
     let literal = |s: Option<String>| Expr::Literal(ScalarValue::Utf8(s), None);
     let value = match t {
         DataType::Utf8 => return Ok(literal(Some(text.into()))),

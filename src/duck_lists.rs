@@ -43,9 +43,8 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(named(datafusion::functions_nested::replace::array_replace_all_udf(), Kind::Replaced, "array_replace", vec!["list_replace".into()]));
     let has_all = datafusion::functions_nested::array_has::array_has_all_udf();
     ctx.register_udf(named(has_all, Kind::HasAll, "array_has_all", vec!["list_has_all".into()]));
-    let has_any = datafusion::functions_nested::array_has::array_has_any_udf();
-    ctx.register_udf(named(has_any.clone(), Kind::HasAny, "array_has_any", vec!["list_has_any".into()]));
-    ctx.register_udf(alone(has_any, "arrays_overlap"));
+    ctx.register_udf(has_any());
+    ctx.register_udf(alone(datafusion::functions_nested::array_has::array_has_any_udf(), "arrays_overlap"));
     let intersect = datafusion::functions_nested::set_ops::array_intersect_udf();
     ctx.register_udf(named(intersect.clone(), Kind::Shared, "list_intersect", vec![]));
     ctx.register_udf(alone(intersect, "array_intersect"));
@@ -61,6 +60,9 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     let series = [datafusion::functions_nested::range::range_udf(), datafusion::functions_nested::range::gen_series_udf()];
     series.into_iter().for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Series)); });
 }
+
+/// `array_has_any(a, b)`, which `a && b` is too (`arrays::Operators`).
+pub(crate) fn has_any() -> ScalarUDF { named(datafusion::functions_nested::array_has::array_has_any_udf(), Kind::HasAny, "array_has_any", vec!["list_has_any".into()]) }
 
 /// `inner` under `name` alone, answering as it does.
 pub fn alone(inner: Arc<ScalarUDF>, name: &str) -> ScalarUDF { named(inner, Kind::Same, name, vec![]) }

@@ -6,6 +6,9 @@
 //!   DataFusion plans the query as any scalar subquery (its names, its outer row's columns), and `Rows`, an analyzer rule,
 //!   makes of it the aggregate that lists its rows. One place, so it is the same in a SELECT, a WHERE, a write, and inside
 //!   another function.
+//! - `a && b` of two arrays, whether they share an item, and a bare text beside an array read as an array
+//!   (`tags && '{a,b}'`, `ids @> '{1}'`): `Operators`, a planner of operators.
+//! - `x = ANY ('{1,2}')`, a bare text for an array of x's type: `in_texts`, a pass of the front.
 //! - a text that isn't a literal cast to an array (`t::int[]`): `read`, in `casts::TextCasts`' walk.
 use crate::one_row::beneath;
 use crate::optimize::{expr_up, exprs_mapped, plans_up, settled, wants, Looks};
@@ -25,11 +28,14 @@ use datafusion::functions_nested::make_array::make_array_udf;
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{FetchType, Limit, SkipType};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::ast;
-use std::sync::Arc;
+use datafusion::sql::sqlparser::ast::{self, BinaryOperator};
+use futures::future::BoxFuture;
+use std::ops::ControlFlow;
+use std::sync::{Arc, LazyLock};
 
 /// What the front writes `ARRAY(…)` as, until `Rows` has read it.
 const ROWS: &str = "pondra_rows";
@@ -55,7 +61,66 @@ pub(crate) fn of_rows(e: &mut ast::Expr) -> bool {
 
 fn rows_of(q: Box<ast::Query>) -> ast::Expr { crate::text::function(ROWS, vec![ast::Expr::Subquery(q)]) }
 
-/// What the call above was written for, in a stored text said in Postgres's words again (`pg_casts::in_postgres`).
+fn taken(e: &mut ast::Expr) -> ast::Expr { std::mem::replace(e, ast::Expr::value(ast::Value::Null)) }
+
+/// The front's look for `x = ANY ('{1,2}')` (`passes.rs`), an array's text for a type its place says (`in_texts`).
+pub(crate) fn pass() -> crate::passes::Pass {
+    let marks: Vec<&[&str]> = vec![&["any", "(", "'"], &["any", "(", "(", "'"], &["some", "(", "'"], &["some", "(", "(", "'"], &["all", "(", "'"], &["all", "(", "(", "'"]];
+    crate::passes::Pass { name: "arrays.texts", order: 78, words: vec![], marks, literals: false, run: crate::passes::Run::Wants(any_text) }
+}
+
+fn any_text(sql: &str) -> bool {
+    static ANY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)[=>]\s*(?:any|some|all)\s*\(\s*(?:\(\s*)?'").expect("a regex"));
+    ANY.is_match(sql)
+}
+
+/// Its tree pass (`front::Trees`), before Postgres's casts, which read a uuid's and a jsonb's texts in an IN list.
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "arrays.texts", order: 45, looks: &["arrays.texts"], run: tree } }
+
+fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], _: &'a crate::front::Facts<'_>) -> BoxFuture<'a, anyhow::Result<bool>> {
+    Box::pin(async move {
+        let mut read = false;
+        for s in stmts {
+            let walked = crate::walk::visit_expressions_mut(s, |e| match in_texts(e) {
+                Ok(was) => {
+                    read |= was;
+                    ControlFlow::Continue(())
+                }
+                Err(e) => ControlFlow::Break(e),
+            });
+            if let ControlFlow::Break(e) = walked {
+                return Err(e);
+            }
+        }
+        Ok(read)
+    })
+}
+
+/// Writes `x = ANY ('{1,2}')` as `x IN ('1', '2')` and `x <> ALL ('{1,2}')` as its NOT IN, whose texts are read as x's type, as
+/// Postgres reads the array's. Over `'{}'`, which psycopg sends for a list of nothing, they are false and true for any x, a
+/// NULL too. Whether `e` was one.
+fn in_texts(e: &mut ast::Expr) -> anyhow::Result<bool> {
+    let (x, list, negated) = match e {
+        ast::Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => (left, right, false),
+        ast::Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } => (left, right, true),
+        _ => return Ok(false),
+    };
+    let Some(text) = crate::untyped::quoted(list) else { return Ok(false) };
+    let list: Vec<ast::Expr> = crate::casts::list_literal(text)?.into_iter().map(|i| ast::Expr::value(i.map_or(ast::Value::Null, ast::Value::SingleQuotedString))).collect();
+    let x = Box::new(taken(x));
+    *e = match list.is_empty() {
+        // (x still read, so an unknown column is refused)
+        true => {
+            let op = if negated { BinaryOperator::Or } else { BinaryOperator::And };
+            let known = Box::new(ast::Expr::value(ast::Value::Boolean(negated)));
+            ast::Expr::Nested(Box::new(ast::Expr::BinaryOp { left: Box::new(ast::Expr::IsNull(x)), op, right: known }))
+        }
+        false => ast::Expr::InList { expr: x, list, negated },
+    };
+    Ok(true)
+}
+
+/// What one of the calls above was written for, in a stored text said in Postgres's words again (`pg_casts::in_postgres`).
 pub(crate) fn as_written(f: &ast::Function) -> Option<ast::Expr> {
     let ast::FunctionArguments::List(l) = &f.args else { return None };
     let at = |i: usize| match l.args.get(i) {
@@ -207,7 +272,48 @@ impl ScalarUDFImpl for OrEmpty {
     }
 }
 
-// ---- A text read as an array ----
+// ---- Operators, and a text read as an array ----
+
+/// The planner of `&&` over arrays, and of a bare text beside an array, which is of the array's type (`tags @> '{a}'`), as
+/// `'2024-01-01'` beside a DATE is one.
+#[derive(Debug)]
+pub struct Operators;
+
+impl ExprPlanner for Operators {
+    fn plan_binary_op(&self, mut e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
+        use BinaryOperator::{ArrowAt, AtArrow, Eq, Gt, GtEq, Lt, LtEq, NotEq, PGOverlap, StringConcat};
+        if matches!(e.op, Eq | NotEq | Lt | LtEq | Gt | GtEq | AtArrow | ArrowAt | PGOverlap | StringConcat) {
+            let (left, right) = (array_text(&e.left), array_text(&e.right));
+            let read = match (left, right) {
+                (None, Some(text)) => (None, beside(text, &e.left, schema)?),
+                (Some(text), None) => (beside(text, &e.right, schema)?, None),
+                _ => (None, None),
+            };
+            e.left = read.0.unwrap_or(e.left);
+            e.right = read.1.unwrap_or(e.right);
+        }
+        if e.op != PGOverlap || ![&e.left, &e.right].iter().any(|x| x.get_type(schema).is_ok_and(|t| item(&t).is_some())) {
+            return Ok(PlannerResult::Original(e));
+        }
+        Ok(PlannerResult::Planned(crate::duck_lists::has_any().call(vec![e.left, e.right])))
+    }
+}
+
+/// A bare text that may be an array's.
+fn array_text(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Literal(ScalarValue::Utf8(Some(s)), _) if s.trim_start().starts_with('{') => Some(s),
+        _ => None,
+    }
+}
+
+/// `text` as an array of `other`'s type, where that is an array.
+fn beside(text: &str, other: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    match other.get_type(schema) {
+        Ok(t @ (DataType::List(_) | DataType::FixedSizeList(..))) => crate::untyped::typed(text, &t).map(Some),
+        _ => Ok(None),
+    }
+}
 
 /// Whether `e` is a cast to a list: `casts::TextCasts`' look for `read`.
 pub(crate) fn to_list(e: &Expr) -> bool { matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if item(field.data_type()).is_some()) }
@@ -248,7 +354,6 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::prelude::SessionConfig;
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    use std::ops::ControlFlow;
 
     /// A session as a node's (`engine::session`), with `w(id)`: 1, 2, 3, and `l(u, v, k)`: rows of 1 and 2, one's v NULL.
     async fn session() -> SessionContext {
@@ -260,12 +365,12 @@ mod tests {
         ctx
     }
 
-    /// `sql` as the front writes it: its array literals, `ARRAY(SELECT …)` and `ARRAY[…]`.
+    /// `sql` as the front writes it: its array literals, `= ANY ('{…}')`, then its other forms and `ARRAY[…]`.
     fn written(sql: &str) -> anyhow::Result<String> {
         let mut stmt = Parser::parse_sql(&GenericDialect {}, sql)?.remove(0);
         crate::pg_text::array_literals(&mut stmt)?;
         let form = |e: &mut ast::Expr| -> anyhow::Result<()> {
-            if of_rows(e) {
+            if in_texts(e)? || of_rows(e) {
                 return Ok(());
             }
             if let ast::Expr::Array(a) = e {
@@ -359,6 +464,29 @@ mod tests {
         refused(&ctx, "SELECT ARRAY(SELECT v, k FROM l)", "42601", "one column").await;
     }
 
+    /// Postgres 16's answers: a text beside an array, or after `= ANY`, is an array of its type.
+    #[tokio::test]
+    async fn arrays_overlap_and_a_text_beside_one_is_an_array() {
+        check(&[
+            ("SELECT id FROM w WHERE id = ANY ('{1,3}')", "1|3"),
+            ("SELECT id FROM w WHERE id = ANY ('{}')", ""),
+            ("SELECT id FROM w WHERE id <> ALL ('{1,3}')", "2"),
+            ("SELECT id FROM w WHERE id <> ALL ('{}')", "1|2|3"),
+            ("SELECT id FROM w WHERE id = SOME (('{2,NULL}'))", "2"),
+            ("SELECT id FROM w WHERE id <> ALL ('{2,NULL}')", ""),
+            ("SELECT NULL::int = ANY ('{}'), NULL::int <> ALL ('{}'), 1 = ANY ('{NULL}')", "f,t,"),
+            ("SELECT ARRAY[1, 2] && ARRAY[2, 3], ARRAY[1, 2] && ARRAY[3], ARRAY[1, NULL] && ARRAY[NULL, 2], ARRAY[1, 2] && '{2}', '{5}' && ARRAY[1, 2], ARRAY[1] && '{}'", "t,f,f,t,f,f"),
+            ("SELECT ARRAY['a', 'b'] && '{b,c}', ARRAY['a'] && ARRAY['A'], NULL::int[] && ARRAY[1], ARRAY[1] && NULL", "t,f,,"),
+            ("SELECT ARRAY[1, 2] = '{1,2}', '{1,2}' <> ARRAY[1, 2], ARRAY[1, 2] @> '{1}', '{2}' <@ ARRAY[1, 2], ARRAY['a'] @> '{b}'", "t,f,t,t,f"),
+            (r#"SELECT array_to_string(ARRAY['a'] || '{b,"c d"}', '|'), array_to_string('{1}' || ARRAY[2, 3], '|')"#, "a|b|c d,1|2|3"),
+            ("SELECT w.id, ARRAY(SELECT l.k FROM l WHERE l.u = w.id) && ARRAY[3] FROM w", "1,t|2,f|3,f"),
+        ]).await;
+        let ctx = session().await;
+        refused(&ctx, "SELECT ARRAY[1, 2] && '{x}'", "22P02", "x").await;
+        refused(&ctx, "SELECT id FROM w WHERE id = ANY ('1')", "22P02", "malformed array literal").await;
+        refused(&ctx, "SELECT id FROM w WHERE nope = ANY ('{}')", "42703", "nope").await;
+    }
+
     /// Postgres 16's answers: a column's text cast to an array is read as an array literal is, each item as its type reads a
     /// text (it was a list of the one text). TRY_CAST, which Postgres hasn't, is NULL for a malformed one.
     #[tokio::test]
@@ -378,6 +506,17 @@ mod tests {
         let ctx = session().await;
         refused(&ctx, "SELECT t::int[] FROM (VALUES ('nope')) AS s(t)", "22P02", "malformed array literal: \"nope\"").await;
         refused(&ctx, "SELECT t::int[] FROM (VALUES ('{1,x}')) AS s(t)", "22P02", "x").await;
+    }
+
+    /// The look asks for a tree only where a text stands after `= ANY` or its like.
+    #[test]
+    fn a_text_after_any_is_looked_for() {
+        for sql in ["SELECT 1 WHERE x = ANY ('{1}')", "SELECT 1 WHERE x <> all(('{1}'))", "SELECT 1 WHERE x=some('{}')"] {
+            assert!(any_text(sql), "{sql}");
+        }
+        for sql in ["SELECT 1 WHERE x = ANY ($1)", "SELECT 1 WHERE x = ANY (ARRAY['a'])", "SELECT many('a')", "SELECT x LIKE ANY ('{a}')"] {
+            assert!(!any_text(sql), "{sql}");
+        }
     }
 
     /// A stored text says them in Postgres's words again.
