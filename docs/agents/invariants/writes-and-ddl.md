@@ -293,3 +293,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 504. **Every word of a write statement is carried out or refused by name (0A000)** (`rules/said.rs`): it takes each of
    sqlparser's statements apart with no `..`, so a field sqlparser learns later doesn't build until it is read. `DELETE … LIMIT 1`
    was read as `DELETE …`, and deleted every row. `cargo test --lib rules::said::`, `tests/forms/writes.slt`
+528. **Files written for a table are recorded into that table, or the write is refused (40001)** (`store::Itself`,
+   `write::Files::go_into`): an INSERT … SELECT, a COPY and an Iceberg append write their files outside the lake's lock, for
+   minutes, and a SWAP, a RENAME or a DROP and CREATE may give the name to another table meanwhile: the rows went into that
+   one, or their files lay in a folder of no table for the sweep. A table is itself while its making, its columns' marks and
+   its folder are the same; its rows and options may change. `cargo test --lib a_bulk_write_goes_into`.
