@@ -26,3 +26,182 @@ SELECT id, v FROM t ORDER BY id
 1 100
 2 21
 4 400
+
+# Several columns set at once: a row of values, ROW (…), a query's one row, of an append table and a keyed one, in an UPDATE,
+# an ON CONFLICT and a MERGE. (Read and dropped before: the row changed was deleted.)
+statement ok
+CREATE TABLE a (id INT, v INT, w INT, x INT)
+
+statement ok
+CREATE TABLE k (id INT PRIMARY KEY, v INT, w INT)
+
+statement ok
+INSERT INTO a VALUES (3, 30, 1, 0), (4, 40, 1, 0), (5, 50, 1, 0), (6, 60, 1, 0)
+
+statement ok
+INSERT INTO k VALUES (3, 30, 1), (4, 40, 1)
+
+statement count 1
+UPDATE a SET (v, w) = (1, 2) WHERE id = 4
+
+statement count 1
+UPDATE a SET x = 9, (v, w) = ROW (w + 6, v + 1) WHERE id = 5
+
+statement ok
+CREATE TABLE seen (id INT, v INT, w INT, at INT)
+
+statement ok
+INSERT INTO seen VALUES (3, 7, 8, 1), (3, 77, 88, 2), (4, 5, 6, 1)
+
+statement count 2
+UPDATE a SET (v, w) = (SELECT s.v, s.w FROM seen s WHERE s.id = a.id AND s.at = 1) WHERE id IN (3, 6)
+
+query IIII
+SELECT id, v, w, x FROM a ORDER BY id
+----
+3 7 8 0
+4 1 2 0
+5 7 51 9
+6 NULL NULL 0
+
+statement count 4
+UPDATE a SET (v, w) = (SELECT max(at), min(v) FROM seen)
+
+statement count 1
+UPDATE a SET (v, w) = (SELECT v, w FROM seen ORDER BY at DESC LIMIT 1) WHERE id = 3
+
+statement count 1
+UPDATE a SET (v, w) = (SELECT v, w FROM seen WHERE at = 1 AND id = 3 UNION ALL SELECT 0, 0 FROM seen WHERE at = 9) WHERE id = 4
+
+query III
+SELECT id, v, w FROM a ORDER BY id
+----
+3 77 88
+4 7 8
+5 2 5
+6 2 5
+
+statement count 1
+UPDATE k SET (v, w) = (1, 2) WHERE id = 4
+
+statement ok
+INSERT INTO k VALUES (3, 5, 6) ON CONFLICT (id) DO UPDATE SET (v, w) = (excluded.v + 1, excluded.w + 1)
+
+query III
+SELECT id, v, w FROM k ORDER BY id
+----
+3 6 7
+4 1 2
+
+statement ok
+MERGE INTO k USING seen s ON k.id = s.id AND s.at = 1 WHEN MATCHED THEN UPDATE SET (v, w) = (s.v, s.w)
+
+query III
+SELECT id, v, w FROM k ORDER BY id
+----
+3 7 8
+4 5 6
+
+statement error number of columns does not match number of values
+UPDATE a SET (v, w) = (1, 2, 3)
+
+# What a write says beside its WHERE is refused by its name, and no row is changed: each of these changed or deleted more
+# rows than it says.
+statement error DELETE … LIMIT isn't taken: name the rows in the WHERE
+DELETE FROM a WHERE id > 3 ORDER BY id LIMIT 1
+
+statement error DELETE … LIMIT
+DELETE FROM k LIMIT 1
+
+statement error UPDATE … LIMIT
+UPDATE a SET v = 0 WHERE id > 3 ORDER BY id LIMIT 1
+
+statement error write DELETE FROM a USING other WHERE
+DELETE FROM a JOIN k ON a.id = k.id
+
+statement error write DELETE FROM a WHERE
+TRUNCATE TABLE a PARTITION (id = 3)
+
+statement error UPDATE OR
+UPDATE OR REPLACE a SET v = 0
+
+statement error only a's own columns are set
+UPDATE a SET k.v = 1
+
+statement error INSERT … PARTITION
+INSERT INTO a PARTITION (id = 7) (v) VALUES (9)
+
+statement error MERGE … RETURNING
+MERGE INTO k USING seen s ON k.id = s.id WHEN MATCHED THEN DELETE RETURNING k.id
+
+query III
+SELECT id, v, w FROM a ORDER BY id
+----
+3 77 88
+4 7 8
+5 2 5
+6 2 5
+
+query III
+SELECT id, v, w FROM k ORDER BY id
+----
+3 7 8
+4 5 6
+
+statement count 1
+DELETE FROM a WHERE id IN (SELECT id FROM a WHERE id > 3 ORDER BY id LIMIT 1)
+
+query I
+SELECT id FROM a ORDER BY id
+----
+3
+5
+6
+
+# A write whose RETURNING fails on a row is refused whole.
+statement ok
+CREATE TABLE r (id INT, s TEXT)
+
+statement ok
+CREATE TABLE rk (id INT PRIMARY KEY, s TEXT)
+
+statement ok
+INSERT INTO r VALUES (1, '10'), (2, 'x')
+
+statement ok
+INSERT INTO rk VALUES (1, '10'), (2, 'x')
+
+statement error
+DELETE FROM r WHERE id = 2 RETURNING CAST(s AS INT)
+
+statement error
+INSERT INTO r VALUES (4, 'y') RETURNING CAST(s AS INT)
+
+statement error
+UPDATE r SET s = 'z' WHERE id = 1 RETURNING CAST(s AS INT)
+
+statement error
+DELETE FROM rk WHERE id = 2 RETURNING CAST(s AS INT)
+
+statement error
+INSERT INTO rk VALUES (4, 'y') RETURNING CAST(s AS INT)
+
+statement error
+UPDATE rk SET s = 'z' WHERE id = 1 RETURNING CAST(s AS INT)
+
+query IT
+SELECT id, s FROM r ORDER BY id
+----
+1 10
+2 x
+
+query IT
+SELECT id, s FROM rk ORDER BY id
+----
+1 10
+2 x
+
+query II
+UPDATE r SET (id, s) = (id + 10, '7') WHERE id = 2 RETURNING id, CAST(s AS INT) + 1
+----
+12 8
