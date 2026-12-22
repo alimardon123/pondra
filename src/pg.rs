@@ -2872,9 +2872,15 @@ impl ExtendedQueryHandler for Backend {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
         self.stored.store(true, std::sync::atomic::Ordering::Relaxed); // (a Bind's portal is of a statement a Parse stored)
         let mut message = message;
-        let read = self.in_language(self.language(), &message.query)?; // (its `$1`s are placeholders in the language's grammar too)
+        let read = match self.in_language(self.language(), &message.query) { // (its `$1`s are placeholders in the language's grammar too)
+            Ok(read) => self.noted(&message.query, begins_a_statement(&read)).await.map(|()| read),
+            refused => refused,
+        };
+        if read.is_err() && message.name.is_none() {
+            self.forget_statement(client.portal_store(), &name); // (Postgres lets the unnamed one go before it reads the next)
+        }
+        let read = read?;
         let translated = read != message.query;
-        self.noted(&message.query, begins_a_statement(&read)).await?;
         message.query = read;
         match StoredStatement::parse(client, &message, self.query_parser()).await? {
             Some(mut stmt) => {

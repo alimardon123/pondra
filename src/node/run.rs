@@ -2133,6 +2133,23 @@ mod tests {
         wire.close();
     }
 
+    /// A refused Parse of the unnamed statement leaves none, as Postgres lets the one before it go first: a Bind behind it finds
+    /// no statement, never the older one. One of a name leaves what the name had.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_parse_leaves_no_unnamed_statement() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![parse("", "SELECT 1", &[]), parse("p", "SELECT 2", &[]), SYNC], "1, 1, Z I"),
+            (vec![parse("", "1", &[]), SYNC], "E 42601, Z I"),
+            (vec![bind("", ""), execute("", 0), SYNC], "E 26000, Z I"),
+            (vec![parse("p", "1", &[]), SYNC], "E 42601, Z I"),
+            (vec![bind("", "p"), execute("", 0), SYNC], "2, D 2, C SELECT 1, Z I"),
+            (vec![parse("", "SELECT 3", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, D 3, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
     /// A message whose turn panics ends in an error (XX000), and in a sign-in with the connection, as any error there does:
     /// its task goes on to say so, and to let its session go. (An empty password message: pgwire's SASL reader takes its
     /// fields unseen.)
