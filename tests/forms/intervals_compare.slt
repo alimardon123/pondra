@@ -32,7 +32,7 @@ d
 query TTTT
 SELECT INTERVAL '1 day 2 hours'::text, ('2024-03-01 12:00:00'::timestamp - '2024-02-28 10:30:00'::timestamp)::text, (INTERVAL '-1 mon' * 3)::text, ARRAY[INTERVAL '90 minutes', NULL]::text
 ----
-1 day 02:00:00 2 days 01:30:00 -3 mons [01:30:00, NULL]
+1 day 02:00:00 2 days 01:30:00 -3 mons ['01:30:00', NULL]
 
 query T
 SELECT d::text FROM (SELECT x - y AS d FROM (VALUES ('2024-01-01'::timestamp, '2024-01-02 03:00'::timestamp), ('2024-01-05'::timestamp, NULL), ('2024-01-05'::timestamp, '2024-01-01'::timestamp)) v(x, y)) q ORDER BY d

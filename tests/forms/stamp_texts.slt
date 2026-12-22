@@ -82,3 +82,26 @@ SELECT ''::timestamp
 statement error 22023 time zone "mars/olympus" not recognized
 SELECT '2024-01-05 10:30 Mars/Olympus'::timestamptz
 
+# (a TIMESTAMP(9) keeps nine digits, however the text writes them)
+query TT
+SELECT '2024-01-05 10:30:15.123456789'::timestamp_ns::text, '5 Jan 2024 10:30:15.123456789 UTC'::timestamp(9)::text
+----
+2024-01-05 10:30:15.123456789 2024-01-05 10:30:15.123456789
+
+# (a time's text with a date, or a zone's name)
+query TTTTTT
+SELECT '04:05:06 EST'::time, '2024-1-5 04:05'::time, '1/5/2024 04:05'::time, '2024-01-05 04:05 America/New_York'::time, '04:05:06 gmt+2'::time, '2024-01-05 24:00'::timestamp
+----
+04:05:06 04:05:00 04:05:00 04:05:00 04:05:06 2024-01-06 00:00:00
+
+statement error 22008 date/time field value out of range
+SELECT '2024-13-01 10:30'::time
+
+statement error 22008 date/time field value out of range
+SELECT '2024-02-30 10:00'::time
+
+statement error 22007 invalid input syntax for type time
+SELECT '04:05:06 abc'::time
+
+statement error 22007 invalid input syntax for type time
+SELECT '2024-01-05'::time
