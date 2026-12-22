@@ -929,6 +929,16 @@ pub const UPDATED: &str = "_updated_at";
 /// The change feed's column for who made a change (W1 P4). Not a system column: `NAMES` leaves it out.
 pub const CHANGED_BY: &str = "_changed_by";
 pub const NAMES: [&str; 4] = [ROW_ID, VERSION, CREATED, UPDATED];
+/// What a keyed table's read puts beside its rows (`query::sources`, `store::RESET`, `past.rs`): a column of its own so
+/// named would be read as that.
+const BESIDE: [&str; 4] = ["_ord", "_reset", "_dead_at", "_dead_in"];
+
+/// Refused where a table (`keyed`: one with a key) can't have a column of this name.
+pub fn column_free(column: &str, keyed: bool) -> Result<()> {
+    ensure!(!NAMES.contains(&column) && column != "_old_version", "{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", NAMES.join(", "));
+    ensure!(!keyed || !BESIDE.contains(&column), "a table with a key can't have a column named {column}, which its reads use for themselves: name it something else");
+    Ok(())
+}
 /// Iceberg v3's row lineage: a row's `_row_id` (as Pondra's own is named) and the sequence number of the commit that last
 /// changed it. An Iceberg v3 table's read has them where a query names one (`scan::with_lineage`); `*` leaves them out.
 pub const LAST_UPDATED_SEQUENCE: &str = "_last_updated_sequence_number";

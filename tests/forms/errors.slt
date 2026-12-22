@@ -19,3 +19,24 @@ SELECT CAST('x' AS INT)
 
 statement error 42P07
 CREATE TABLE e (a INT)
+
+# A keyed table's reads put columns of their own beside its rows: a column so named is refused as it is made (it couldn't be read)
+statement error 42P16
+CREATE TABLE placed (id INT PRIMARY KEY, _ord INT)
+
+statement ok
+CREATE TABLE placed (_ord INT, _dead_at INT)
+
+statement ok
+INSERT INTO placed VALUES (1, 2)
+
+query II
+SELECT _ord, _dead_at FROM placed
+----
+1 2
+
+statement ok
+CREATE TABLE placed_key (id INT PRIMARY KEY)
+
+statement error 42P16
+ALTER TABLE placed_key ADD COLUMN _reset BIGINT

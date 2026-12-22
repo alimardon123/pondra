@@ -236,7 +236,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             Ok((c.to_string(), s.trim().parse()?))
         }).transpose()?;
         schema(&columns)?; // validate types
-        ensure!(columns.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str()) && c != "_old_version"), "{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", crate::text::NAMES.join(", "));
+        columns.iter().try_for_each(|(c, _)| crate::text::column_free(c, !key.is_empty()))?;
         ensure!(merge.values().all(|f| ["sum", "count", "min", "max"].contains(&f.as_str()) || crate::finish::parts(f)), "MERGE: sum, count, min or max"); // (moments: a view's variance, `finish.rs`; an ALTER of its table sends them back)
         ensure!(merge.is_empty() || !key.is_empty(), "MERGE needs a key: a merge table combines the rows of each key");
         ensure!(merge.keys().all(|c| columns.iter().any(|(n, _)| n == c)), "MERGE: columns of the table");
@@ -1782,7 +1782,7 @@ pub(crate) async fn column_added(lake: &Lake, name: &str, m: &mut TableMeta, col
     ensure!(m.stored(column).is_none(), crate::rules::alter::has_column(name, column));
     // (what `table_def_as` asks of the definition with the column, which a table that is there met but for it)
     let refused = |why: String| definition(anyhow::anyhow!(why));
-    ensure!(!crate::text::NAMES.contains(&column) && column != "_old_version", refused(format!("{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", crate::text::NAMES.join(", "))));
+    crate::text::column_free(column, !m.key.is_empty()).map_err(|e| refused(e.to_string()))?;
     ensure!(m.merge.is_empty(), refused(format!("a merge table combines every column but its key: {column} needs a merge function too ({column} … MERGE sum|count|min|max)")));
     let shown = match place {
         Some(place) => {
