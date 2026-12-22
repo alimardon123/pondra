@@ -1537,7 +1537,7 @@ mod tests {
     /// statement the one written, so a second apply has nothing to do (it made it again, and was refused, before).
     #[tokio::test]
     async fn a_topic_fed_view_is_a_materialized_view() {
-        crate::auth::as_node(topic_fed()).await
+        topic_fed().await
     }
 
     /// A plain view over a materialized view follows it: an apply that makes the view again drops the plain view first (and makes
@@ -1545,7 +1545,7 @@ mod tests {
     /// still there, as `DROP VIEW` and `DROP MATERIALIZED VIEW` now refuse.
     #[tokio::test]
     async fn a_plain_view_over_a_materialized_view_follows_it() {
-        crate::auth::as_node(async {
+        async {
             let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
             let node = crate::auth::Principal::node();
             crate::write::create_table(&lake, "t", r#"{"columns": [["x", "Int64"]]}"#).await.unwrap();
@@ -1563,7 +1563,7 @@ mod tests {
             let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w")];
             let order: Vec<String> = readers_first(&lake, gone).await.unwrap().into_iter().map(|s| s.name).collect();
             assert_eq!(order, ["w", "pv", "mv", "t"], "each after what reads it");
-        })
+        }
         .await
     }
 
@@ -1571,7 +1571,7 @@ mod tests {
     /// statement that made it has nothing to change.
     #[tokio::test]
     async fn a_partition_of_quoted_names_is_kept_raw_and_applies_as_no_change() {
-        crate::auth::as_node(async {
+        async {
             let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
             let scope = crate::rights::Scope::everything();
             let sql = r#"CREATE TABLE p ("Region" text, "order" date, id bigint) PARTITION BY ("Region", month("order"), bucket(2, ID))"#;
@@ -1581,7 +1581,7 @@ mod tests {
             assert_eq!(m.partition.as_deref(), Some("Region, month(order), bucket(2, id)"));
             let d = Declared { kind: Kind::named("table"), name: "p".into(), sql: sql.into(), file: String::new(), print: String::new() };
             assert_eq!(table_change(&lake, &d, &m, &scope).await.unwrap(), Vec::<String>::new());
-        })
+        }
         .await
     }
 
@@ -1600,7 +1600,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_apply_keeps_the_hand_version_it_replaces() {
-        crate::auth::as_node(async {
+        async {
             let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
             let node = crate::auth::Principal::node();
             let mut files = BTreeMap::new();
@@ -1628,13 +1628,13 @@ mod tests {
             let j = step_json(s);
             assert_eq!(j["drift"], true);
             assert!(j["replaced"].as_str().is_some_and(|r| r.contains('2')), "{j}");
-        })
+        }
         .await
     }
 
     #[tokio::test]
     async fn a_missing_secret_is_made_though_the_record_has_it() {
-        crate::auth::as_node(async {
+        async {
             let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
             let scope = crate::rights::Scope::everything();
             let toml = ("pondra.toml".to_string(), "[project]\nname = \"sales\"\n".to_string());
@@ -1654,7 +1654,7 @@ mod tests {
             let there = plan(&lake, &p, false, false, &scope).await.unwrap();
             assert!(!made(&there) && !dropped(&there));
             assert!(dropped(&plan(&lake, &empty, true, false, &scope).await.unwrap()));
-        })
+        }
         .await
     }
 

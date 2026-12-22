@@ -201,10 +201,6 @@ impl crate::spawns::Carry for Door {
     }
 }
 
-/// `f`: what the unit tests wrapped as the node's own work, when who asks was read from the task (being taken out of them).
-#[cfg(test)]
-pub fn as_node<F: std::future::Future>(f: F) -> F { f }
-
 /// Does node `node` take tokens? (Then nothing it serves is open, attached lakes included.)
 pub fn tokens_on(node: &crate::node_state::NodeState) -> bool { node.tokens.load(std::sync::atomic::Ordering::Relaxed) }
 
