@@ -891,9 +891,15 @@ mod tests {
 
     #[cfg(unix)]
     impl Wire {
-        async fn open() -> Wire {
+        async fn open() -> Wire { Wire::on(crate::node::native(true)).await }
+
+        /// `open`, its node starting with these settings of its own.
+        async fn with(settings: &[(&'static str, &str)]) -> Wire {
+            Wire::on(crate::node::native_with(true, crate::settings::Values::of(settings), None, &Default::default())).await
+        }
+
+        async fn on(node: Arc<crate::node_state::NodeState>) -> Wire {
             let url = format!("memory://pg-wire-{}", uuid::Uuid::new_v4().simple());
-            let node = crate::node::native(true);
             let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
             let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
             let app = crate::node::start_app(lake, alone, None, &crate::node::Start::default()).await.unwrap();
@@ -1991,6 +1997,47 @@ mod tests {
         wire.ask(&[query("ROLLBACK")]).await;
         assert_eq!(wire.sql("SELECT a FROM t ORDER BY a").await, ["0", "1", "2", "3"]);
         wire.close();
+    }
+
+    /// A query whose answer goes in more pieces than its door has room for, so that one read in part waits for its client.
+    #[cfg(unix)]
+    const LONG: &str = "SELECT repeat('x', 100) FROM generate_series(1, 200000)";
+
+    /// Reads `LONG`'s first ten rows in a transaction, and leaves its portal there.
+    #[cfg(unix)]
+    async fn half_read(wire: &mut Wire) {
+        wire.send(&[query("BEGIN"), parse("", LONG, &[]), bind("p", ""), execute("p", 10), SYNC]).await;
+        assert_eq!(wire.heard('Z').await, "C BEGIN, Z T");
+        let read = wire.until('Z').await;
+        assert_eq!((refused(&read), rows_in(&read)), (None, 10));
+    }
+
+    /// The rows left of the portal `half_read` left.
+    #[cfg(unix)]
+    async fn rest_of(wire: &mut Wire) -> (Option<String>, usize) {
+        wire.send(&[execute("p", 0), SYNC]).await;
+        let read = wire.until('Z').await;
+        (refused(&read), rows_in(&read))
+    }
+
+    #[cfg(unix)]
+    fn rows_in(said: &[Message]) -> usize { said.iter().filter(|(kind, _)| *kind == 'D').count() }
+
+    /// Portals read in part on every turn their node has give their turns to who waits, a third client; read on, they take one
+    /// again, one after another where there is one, and go on to their last row (H6).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_read_in_part_gives_its_turn_to_who_waits() {
+        for turns in ["2", "1"] {
+            let mut wire = Wire::with(&[("PONDRA_QUERIES", turns)]).await;
+            let (mut one, mut other) = (wire.beside("u").await, wire.beside("u").await);
+            half_read(&mut one).await;
+            half_read(&mut other).await;
+            assert_eq!(wire.sql("SELECT count(*) FROM generate_series(1, 10)").await, ["10"]);
+            let left = futures::join!(rest_of(&mut one), rest_of(&mut other));
+            assert_eq!(left, ((None, 199_990), (None, 199_990)));
+            wire.close();
+        }
     }
 
     /// What can't be followed (a message of a kind there is none of, a length no message has) ends its connection, and its

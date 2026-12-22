@@ -231,7 +231,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    refused (53300: a client asks again, or another node). A query run inside one this task runs (a
    procedure's, a script's, a probe of DuckDB's spellings) uses its caller's turn (`TURN`), never
    waiting for one its caller holds; the cluster's own calls (a spread query's shares and stages)
-   take none, or a coordinator holding every turn would wait for shares waiting for one.
+   take none, or a coordinator holding every turn would wait for shares waiting for one. A query whose
+   answer nobody takes for a second (a portal read in part, a client that stopped reading) lets go of its
+   turn (`app::rests`, at `query::give`, the one place a plan waits for its door), and stands in line for
+   one again before more of its plan runs: the test is `a_portal_read_in_part_gives_its_turn_to_who_waits`.
    `pondra_queries_running` and `pondra_queries_waiting` count them. `harness.py answers_big`:
    two turns and four slow queries, two at once and the rest refused (53300) or answered after;
    one turn does for a PIVOT, which asks the data first.
@@ -260,11 +263,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the request on the queries' runtime with its session and apply flag (`auth::carried`). A body ends only after its
    last piece was written (`Handed::ended`): a plan that fails, or a client gone, cuts it, and the client sees an
    error, never a short answer. An answer half sent is never run again (`frugally`, `App::query`'s retry), never
-   remembered, and the requests that waited for it run on their own. The turn and the quota are held while the client
-   reads, a client that takes no piece for a minute ends it (57014), and its time in `pondra.history` includes
-   the reading. `harness.py answers_big`: 12M rows as CSV past a 0.25 GB node's memory for queries at a peak of 171 MB
-   (the build before refused it, 53200), a cut answer fails its read, an identical query while another is half read
-   answers at once.
+   remembered, and the requests that waited for it run on their own. The turn is held while the client
+   reads (289), the quota until the end, a client that takes no piece for a minute ends it (57014), and its time in
+   `pondra.history` includes the reading. `harness.py answers_big`: 12M rows as CSV past a 0.25 GB node's memory for
+   queries at a peak of 171 MB (the build before refused it, 53200), a cut answer fails its read, an identical query
+   while another is half read answers at once.
 431. **A table version's planning facts are worked out once** (`query::facts`): its read schema, manifest list, ranges,
    statistics and `hot::known`, kept by the parsed entry's `Arc` (a hit only while its `Weak` upgrades to that same
    `Arc`) and whether system columns are in. `table_view` takes the catalog's `Arc`; a meta of a caller's own goes
