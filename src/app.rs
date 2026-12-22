@@ -334,7 +334,7 @@ impl App {
         if crate::txn::open() {
             return Some(Why::Txn);
         }
-        if crate::set::any() {
+        if crate::spmd::keeps_session(&self.lake).await {
             return Some(Why::Settings);
         }
         if crate::vars::mentioned(query) {
@@ -1018,7 +1018,7 @@ impl App {
         let volatile = asks(query) // (a catalog's answer is kept under its speaker too, or not at all: `version_for`)
             || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
-            || crate::set::any() // (and its settings may change the answer)
+            || crate::set::any() // (and its settings may change the answer; its time zone is in the key: `remembered`)
             || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || catalog_reads(&t).1)) // (and so may a view it reads: `now()`, files, `pondra.parts`)
             || crate::routines::volatile(&self.lake, query, scope).await // (a Python function may answer differently each time)
             || (crate::path::current(&self.lake, scope).is_some() && crate::path::reads_current(&self.lake, query).await) // (a view's current_schema() is its reader's: not one answer for every session)
@@ -1044,11 +1044,17 @@ impl App {
     /// and the bytes to keep and share, when it has them; one that leaves none (an error, or a big
     /// answer) leaves each caller it covered to run on its own. Its own caller takes its answer as it
     /// is: a door that takes rows never decodes the bytes its own run just encoded (`Takes::KeptRows`).
+    /// A session in a time zone of its own asks and keeps under that zone (`set::zone`), so its answers are those of the
+    /// sessions in it alone; every other's are under `key` as it is.
     pub(crate) async fn remembered<T, F, Fut>(&self, key: String, query: &str, version: u64, stale: Option<Duration>, scope: &crate::rights::Scope, run: F) -> anyhow::Result<Kept<T>>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<(Option<bytes::Bytes>, T)>>,
     {
+        let key = match crate::set::zone() {
+            Some(zone) => format!("{zone}\n{key}"),
+            None => key,
+        };
         if let Some(body) = self.results.get(&key, version, stale, &self.lake.cat) {
             crate::chosen::note(|| "remembered".into());
             return Ok(Kept::Bytes(body));

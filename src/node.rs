@@ -1631,6 +1631,59 @@ mod tests {
         .await;
     }
 
+    /// A session in a time zone has its answers remembered as anyone's are, under its zone: one text in two zones and in UTC
+    /// is three answers, each its own when asked again. Its queries keep to their node only until the lake is at
+    /// `format::AUTHORS`, whose every member plans a slice in the zone it carries (`spmd::keeps_session`); DataFusion's other
+    /// settings keep them there, and their answers out, always.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answers_are_remembered_under_their_sessions_time_zone() {
+        use crate::guard::Why;
+        use futures::TryStreamExt;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let inside = |session: &str| crate::temp::named(&app.lake, Some(session.into()));
+            const Q: &str = "SELECT CAST(CAST(tz AS TIMESTAMP) AS VARCHAR) AS wall FROM e WHERE tz >= TIMESTAMPTZ '2024-01-01 22:00:00'";
+            // (the answer as the door sends it, and whether a remembered one: `chosen`'s note)
+            let ask = |session: &str| {
+                let (app, node, session) = (&app, node.clone(), inside(session));
+                crate::temp::SESSION.scope(session, async move {
+                    let req = crate::routines::Request { sql: Q.to_string(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let (answer, chosen) = crate::chosen::recorded(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None })).await;
+                    let body: Vec<bytes::Bytes> = answer.unwrap_or_else(|e| panic!("{e:#}")).expect("an answer").encoded().try_collect().await.unwrap();
+                    (String::from_utf8(body.concat()).unwrap(), chosen.iter().any(|c| c.starts_with("remembered")))
+                })
+            };
+            for sql in ["CREATE TABLE e (tz TIMESTAMPTZ)", "INSERT INTO e VALUES ('2024-01-01 22:30:00+00')"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            // (Postgres 16's answers: the text's own zone moves the WHERE too, 22:00 in Karachi being 17:00 in UTC)
+            let zones = [("in-utc", "UTC", "2024-01-01 22:30:00"), ("in-karachi", "Asia/Karachi", "2024-01-02 03:30:00"), ("in-rome", "Europe/Rome", "2024-01-01 23:30:00"), ("by-offset", "GMT-05:30", "2024-01-02 04:00:00")];
+            for (session, zone, _) in zones {
+                in_session(&app, session, &format!("SET TIME ZONE '{zone}'")).await.unwrap();
+            }
+            for (asked, again) in [("first", false), ("again", true)] {
+                for (session, zone, wall) in zones {
+                    let (answer, remembered) = ask(session).await;
+                    assert!(answer.contains(&format!("\"{wall}\"")), "{zone}, {asked}: {answer}");
+                    assert_eq!(remembered, again, "{zone}, {asked}: its own answer, and no other's");
+                }
+            }
+            let scope = &node.scope;
+            let why = |session: &str| crate::temp::SESSION.scope(inside(session), app.here_only_why(Q, scope));
+            assert!(why("in-utc").await.is_none(), "UTC, the node's own, carries nothing");
+            assert!(matches!(why("in-rome").await, Some(Why::Settings)), "a member may be from before slices carried a zone");
+            crate::format::set(&app.lake, crate::format::AUTHORS).await.unwrap();
+            assert!(why("in-rome").await.is_none(), "every member reads it");
+            in_session(&app, "in-rome", "SET datafusion.execution.batch_size = 100").await.unwrap();
+            assert!(matches!(why("in-rome").await, Some(Why::Settings)), "a setting no slice carries");
+            assert!(!ask("in-rome").await.1, "and its answers are its own");
+            marks.abort();
+        })
+        .await;
+    }
+
     /// An answer whose plan calls a function that moves (`engine::moves`) is never remembered, however its text spells it:
     /// `statement_timestamp()` and `transaction_timestamp()` (planned as `now()`), `pg_sleep` (it waits each time), `random()`;
     /// one whose plan calls only immutable functions is (12-20 audit M2).

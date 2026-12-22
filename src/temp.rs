@@ -133,6 +133,7 @@ pub struct Session {
     pub start: Settings,                                            // those it began with (a Postgres client's startup parameters): what RESET goes back to
     pub tuned: bool,                                                // one of them may be an installed extension's (`set::assign`)
     pub pinned: bool,                                               // they keep its queries to its node (`set::any`), worked out as they change
+    pub zone: Option<String>,                                       // their time zone, where it isn't the node's own (`set::zone`), worked out so too
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
     pub currval: HashMap<String, i64>,                              // each sequence's last value its nextval gave, by the sequence (`seq::own`)
@@ -241,11 +242,12 @@ impl Sessions {
     }
 
     /// Changes a session's settings by `f`, the one place they change (`set::change`, and a transaction's end, `txn::Sets`):
-    /// what follows from them is worked out here (`Session::pinned`), and the change counted (`sets`). It makes no session.
+    /// what follows from them is worked out here (`Session::pinned`, `Session::zone`), and the change counted (`sets`). It
+    /// makes no session.
     pub fn set(&self, session: &str, f: impl FnOnce(&mut Session)) {
         if let Some(x) = self.all.lock().unwrap().get_mut(session) {
             f(x);
-            x.pinned = crate::set::pins(x);
+            (x.pinned, x.zone) = (crate::set::pins(x), crate::set::zone_of(x));
         }
         self.sets.fetch_add(1, std::sync::atomic::Ordering::Release);
     }

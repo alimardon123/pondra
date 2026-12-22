@@ -4,8 +4,10 @@
 //!
 //! - A `datafusion.*` name is one of DataFusion's options (`datafusion.execution.time_zone`,
 //!   `datafusion.execution.batch_size`, …), checked as it is set. The session's queries use it,
-//!   so they run on its node and aren't answered from the result cache. `datafusion.runtime.*` is
+//!   so they run on its node and aren't answered from the result cache (`pins`). `datafusion.runtime.*` is
 //!   the node's (its memory), not a session's.
+//! - The time zone is one of them that keeps neither to itself, since drivers send one on every connection: a query's
+//!   parts carry it to the other nodes (`spmd::Slice::zone`), and an answer is remembered under it (`zone`).
 //! - A session's own settings Pondra reads (`search_path`, `lock_timeout`, …: `SESSION`) and the node's a session may set
 //!   over it (`statement_timeout`, `default_table_format`: `settings::Setting::session`) are entries of the settings
 //!   table, checked as each is set: a value not of its kind, or one Pondra does another way, is refused, and so is a
@@ -914,16 +916,26 @@ fn set(session: &str, variable: &str, value: String, local: bool) -> Result<bool
     })
 }
 
-/// Do session `x`'s settings keep its queries to its node (`any`)? One of DataFusion's does, and an installed extension's
-/// (`h3.resolution`: `tuned`); a time zone that is UTC where the node's is changes nothing, and pgjdbc sends one as it
-/// connects; a setting of the client's own (`my.tenant`) is read by nothing that spreads. Asked as the settings change
-/// (`Sessions::set`).
+/// Do session `x`'s settings keep its queries to its node (`any`)? One of DataFusion's does, but the time zone, which goes
+/// where they go (`zone_of`), and an installed extension's (`h3.resolution`: `tuned`); a setting of the client's own
+/// (`my.tenant`) is read by nothing that spreads. Asked as the settings change (`Sessions::set`).
 pub fn pins(x: &Session) -> bool {
-    let utc = |zone: Option<&str>| crate::zones::is_utc(zone);
-    x.settings.iter().any(|(k, v)| match k.starts_with("datafusion.") {
-        true => k != ZONE || !utc(Some(v)) || !utc(node_option(ZONE).as_deref()),
+    x.settings.keys().any(|k| match k.starts_with("datafusion.") {
+        true => k != ZONE,
         false => x.tuned && k.contains('.'),
     })
+}
+
+/// Session `x`'s time zone, where it isn't its node's own: UTC, but for a node given another (`PONDRA_SQL_OPTIONS`). None:
+/// the node's, whose queries are planned, spread and remembered as a session's with no zone are; pgjdbc sends one on every
+/// connection. Asked as the settings change (`Sessions::set`).
+pub fn zone_of(x: &Session) -> Option<String> {
+    let (zone, node) = (x.settings.get(ZONE)?, node_option(ZONE));
+    let same = match crate::zones::is_utc(Some(zone)) {
+        true => crate::zones::is_utc(node.as_deref()),
+        false => node.as_ref() == Some(zone),
+    };
+    (!same).then(|| zone.clone())
 }
 
 /// Do the current session's settings change how its queries are planned (`pins`)? They then run on its node, planned with
@@ -933,12 +945,31 @@ pub fn any() -> bool {
     crate::temp::current().is_some_and(|s| crate::temp::with(&s, false, |s| Ok(s.pinned)).unwrap_or(false))
 }
 
-/// A query's session with the current session's settings of DataFusion's, where they change anything (`any`). (Spark SQL's
-/// meaning is in the statement itself, its functions and casts turned as it arrives: `sparksql.rs`, `statement::in_language`.)
+tokio::task_local! {
+    /// The time zone what runs here is planned in, whatever session it runs in (`in_zone`; None: the node's own).
+    static IN_ZONE: Option<String>;
+}
+
+/// `work` planned in time zone `zone`: a part of a spread query in the zone of the session it was sent from
+/// (`spmd::Slice::zone`), on its own node and every other alike, and a view's rows in the node's (None), whoever's write
+/// brings them.
+pub fn in_zone<F: std::future::Future>(zone: Option<String>, work: F) -> impl std::future::Future<Output = F::Output> { IN_ZONE.scope(zone, work) }
+
+/// The time zone the current session's queries are planned in, where it isn't the node's own (`zone_of`). What an answer is
+/// kept under and a query's parts carry; None in no session.
+pub fn zone() -> Option<String> {
+    IN_ZONE.try_with(Clone::clone).unwrap_or_else(|_| crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.zone.clone())))
+}
+
+/// A query's session with the current session's settings of DataFusion's, where they change anything (`any`), and the time
+/// zone it is planned in (`zone`), before anything is planned there. (Spark SQL's meaning is in the statement itself, its
+/// functions and casts turned as it arrives: `sparksql.rs`, `statement::in_language`.)
 pub async fn apply(ctx: SessionContext) -> Result<SessionContext> {
-    let own = |x: &Session| x.settings.iter().filter(|(k, _)| k.starts_with("datafusion.")).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
-    let kept = crate::temp::current().map(|s| crate::temp::with(&s, false, |x| Ok(if x.pinned { own(x) } else { vec![] })));
-    for (variable, value) in kept.transpose()?.unwrap_or_default() {
+    let own = |x: &Session| x.settings.iter().filter(|(k, _)| k.starts_with("datafusion.") && *k != ZONE).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+    let kept = crate::temp::current().map(|s| crate::temp::with(&s, false, |x| Ok((if x.pinned { own(x) } else { vec![] }, x.zone.clone()))));
+    let (own, zone) = kept.transpose()?.unwrap_or_default(); // (one look at the session for both: every query's)
+    let zone = IN_ZONE.try_with(Clone::clone).unwrap_or(zone).map(|z| (ZONE.to_string(), z));
+    for (variable, value) in own.into_iter().chain(zone) {
         ctx.execute_logical_plan(LogicalPlan::Statement(Plan::SetVariable(SetVariable { variable, value }))).await?; // (as DataFusion sets one: functions that read it told)
     }
     Ok(ctx)
@@ -1403,23 +1434,49 @@ mod tests {
     }
 
     /// A session's queries keep to its node, and out of the result cache, only for a setting that changes how they are
-    /// planned: a zone that is UTC (what drivers send from a machine that keeps UTC), a client's own setting and Postgres's
-    /// that do nothing here don't, and one put back stops doing so.
+    /// planned: a time zone (which drivers send on every connection, and which goes with its queries: `zone`), a client's own
+    /// setting and Postgres's that do nothing here don't, and one put back stops doing so.
     #[tokio::test]
     async fn only_a_setting_that_changes_a_plan_keeps_queries_to_their_node() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             for (n, v) in [("TimeZone", "UTC"), ("timezone", "Etc/UTC"), ("extra_float_digits", "2"), ("search_path", "crm"), ("my.tenant", "7")] {
                 set(&s, n, v.into(), false).unwrap();
-                assert!(!any(), "{n} = {v}");
+                assert_eq!((any(), zone()), (false, None), "{n} = {v}");
             }
-            for (n, v) in [("TimeZone", "Europe/Rome"), ("datafusion.execution.batch_size", "100")] {
-                set(&s, n, v.into(), false).unwrap();
-                assert!(any(), "{n} = {v}");
-                reset(&s, Some(n), false).unwrap();
-                assert!(!any(), "RESET {n}");
+            for (v, kept, said) in [("Europe/Rome", "Europe/Rome", "Europe/Rome"), ("GMT-02:00", "+02:00", "Etc/GMT-2"), ("-3.5", "-03:30", "GMT+03:30")] {
+                set(&s, "TimeZone", v.into(), false).unwrap();
+                assert_eq!((any(), zone().as_deref()), (false, Some(kept)), "TimeZone = {v}");
+                assert_eq!((now("TimeZone").as_deref(), now(ZONE).as_deref()), (Some(said), Some(kept)), "TimeZone = {v}, as it reads back");
             }
+            set(&s, "datafusion.execution.batch_size", "100".into(), false).unwrap();
+            assert_eq!((any(), zone().as_deref()), (true, Some("-03:30")), "beside another setting, which keeps them here");
+            reset(&s, Some("datafusion.execution.batch_size"), false).unwrap();
+            assert!(!any(), "RESET datafusion.execution.batch_size");
+            reset(&s, Some("TimeZone"), false).unwrap();
+            assert_eq!(zone(), None, "RESET TimeZone");
         });
+        at.end(&s);
+    }
+
+    /// The zone a query is planned in is its session's, or the one it was sent with (`in_zone`: a spread query's part, on a
+    /// member that has no such session), its functions told of it; and a view's rows are the node's, whoever writes them.
+    #[tokio::test]
+    async fn a_query_is_planned_in_its_sessions_zone_or_the_one_it_was_sent_with() {
+        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let day = || async {
+            let ctx = apply(crate::engine::session(Default::default(), Default::default())).await.unwrap();
+            let rows = ctx.sql("SELECT CAST(CAST(TIMESTAMPTZ '2024-01-01 22:30:00+00' AS TIMESTAMP) AS VARCHAR) AS wall, CAST(date_trunc('day', TIMESTAMPTZ '2024-01-01 22:30:00+00') AS VARCHAR) AS day").await.unwrap().collect().await.unwrap();
+            let said = |c: usize| datafusion::arrow::util::display::array_value_to_string(rows[0].column(c), 0).unwrap();
+            (said(0), said(1))
+        };
+        let (utc, karachi) = (("2024-01-01 22:30:00".to_string(), "2024-01-01 00:00:00+00".to_string()), ("2024-01-02 03:30:00".to_string(), "2024-01-02 00:00:00+05".to_string()));
+        assert_eq!(day().await, utc, "no session");
+        assert_eq!(in_zone(Some("Asia/Karachi".into()), day()).await, karachi, "a part sent to a member");
+        let here = Some(crate::temp::Named { name: s.clone(), at: at.clone() });
+        crate::temp::SESSION.sync_scope(here.clone(), || set(&s, "TimeZone", "Asia/Karachi".into(), false)).unwrap();
+        assert_eq!(crate::temp::SESSION.scope(here.clone(), day()).await, karachi, "the session's own");
+        assert_eq!(crate::temp::SESSION.scope(here, in_zone(None, day())).await, utc, "a view's rows its write brings");
         at.end(&s);
     }
 
