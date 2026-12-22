@@ -727,13 +727,30 @@ struct Walk<'a> {
     skip: &'a HashSet<String>,
     scope: &'a Scope,
     world: Option<&'a World>, // (None: collecting)
-    ctes: Vec<Vec<String>>,   // the CTE names of the queries around: `WITH t AS …` makes no table `t`
+    ctes: Vec<With>,          // the CTEs of the queries around: `WITH t AS …` makes no table `t`
     temp: Vec<String>,        // the session's temporary tables and views, and the tables sent with the request
     temp_routines: Vec<String>, // the session's temporary functions
     wanted: Vec<(Fam, String)>,
     changed: bool,
     view: bool,               // inside a stored view's query: its current_* stay, worked out as each reader reads it (`currents`)
     whole: bool,              // this lake's public is written too, which a name is otherwise without (`Whole`)
+}
+
+/// A query's WITH, as the walk goes through it: its names, and how many of its queries are behind. A name is a table's still in its own
+/// query and those before it (`WITH t AS (SELECT * FROM t)` reads the table t), but not in a WITH RECURSIVE.
+struct With {
+    names: Vec<String>,
+    recursive: bool,
+    behind: usize,
+}
+
+impl With {
+    fn of(q: &Query) -> With {
+        let names = q.with.iter().flat_map(|w| &w.cte_tables).map(|c| crate::text::ident(&c.alias.name)).collect();
+        With { names, recursive: q.with.as_ref().is_some_and(|w| w.recursive), behind: 0 }
+    }
+
+    fn has(&self, name: &str) -> bool { self.names.iter().take(if self.recursive { usize::MAX } else { self.behind }).any(|n| n == name) }
 }
 
 impl<'a> Walk<'a> {
@@ -759,7 +776,7 @@ impl<'a> Walk<'a> {
     /// a table as it was (`ext:`, `at:`).
     fn free(&self, parts: &[String], fam: Fam) -> bool {
         let [n] = parts else { return false };
-        let shadowed = fam == Fam::Relation && (self.skip.contains(n) || self.temp.contains(n) || self.ctes.iter().any(|c| c.contains(n)))
+        let shadowed = fam == Fam::Relation && (self.skip.contains(n) || self.temp.contains(n) || self.ctes.iter().any(|c| c.has(n)))
             || fam == Fam::Routine && self.temp_routines.contains(n);
         shadowed || n.starts_with("pg_") || n.contains(['.', '/', ':']) // (a file's or a past's name: `"ext:…"`, `"at:…"`, `"x.parquet"`)
     }
@@ -838,8 +855,8 @@ impl<'a> Walk<'a> {
     /// `nextval('s')`, `currval('s')` and `setval('s', …)`: the sequence's name, a string.
     fn sequence_arg(&mut self, f: &mut ast::Function) {
         let FunctionArguments::List(l) = &mut f.args else { return };
-        let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) = l.args.first_mut() else { return };
-        let Value::SingleQuotedString(s) = &mut v.value else { return };
+        let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) = l.args.first_mut() else { return };
+        let Some(s) = sequence_text(e) else { return };
         let parts = crate::text::parts(s); // (as the call reads it: `"Order_id_seq"` is its own name, `Order_id_seq` lower case)
         if self.free(&parts, Fam::Relation) {
             return;
@@ -861,13 +878,15 @@ impl VisitorMut for Walk<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        let names = q.with.as_ref().map(|w| w.cte_tables.iter().map(|c| crate::text::ident(&c.alias.name)).collect()).unwrap_or_default();
-        self.ctes.push(names);
+        self.ctes.push(With::of(q));
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
         self.ctes.pop();
+        if let Some(around) = self.ctes.last_mut() {
+            around.behind += 1; // (sqlparser walks a WITH's queries first, in their order: past its last, every name is behind)
+        }
         ControlFlow::Continue(())
     }
 
@@ -886,7 +905,9 @@ impl VisitorMut for Walk<'_> {
                     self.name(name, Fam::Relation, false);
                 }
                 Some(a) if name.0.len() == 1 && crate::text::object(name) == "pondra_at" => self.at(a),
-                Some(_) => {}
+                Some(_) => {
+                    self.name(name, Fam::Routine, false); // (`FROM f(3)`: a function of the lake's, where the path has one)
+                }
             }
         }
         ControlFlow::Continue(())
@@ -1072,6 +1093,18 @@ fn one_part(name: &ObjectName) -> Option<String> {
     }
 }
 
+/// The text a call of `nextval` and its kin names its sequence by: `'s'`, or `'s'::regclass`, as Postgres writes one.
+fn sequence_text(e: &mut Expr) -> Option<&mut String> {
+    match e {
+        Expr::Cast { expr, data_type: DataType::Regclass, .. } => sequence_text(expr),
+        Expr::Value(v) => match &mut v.value {
+            Value::SingleQuotedString(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The `current_*` word an expression is (`CURRENT`), called with no arguments or written bare (unquoted). None for
 /// anything else, and for who is asking on the Postgres port, which says its sign-in's name there (`pg_catalog::rewrite`,
 /// as Postgres does, even on a node nobody signs in to).
@@ -1251,6 +1284,38 @@ mod tests {
         // (an index is made in its table's schema, whatever the path: its own name stays as written)
         assert!(rewrite(&crm, &none, "CREATE INDEX i ON s.t (a)").starts_with("CREATE INDEX i ON s.t"));
         assert!(rewrite(&crm, &none, "CREATE INDEX i ON t (a)").starts_with("CREATE INDEX i ON crm.t"));
+    }
+
+    /// A WITH's name is a table's still in its own query and those before it, as in Postgres, which reads the table there; in a
+    /// WITH RECURSIVE it is the WITH's throughout.
+    #[test]
+    fn a_withs_name_is_a_tables_until_its_query_ends() {
+        let crm = parse("lake", "crm");
+        for (sql, said) in [
+            ("WITH t AS (SELECT * FROM t) SELECT * FROM t", "WITH t AS (SELECT * FROM crm.t) SELECT * FROM t"),
+            ("WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a, b", "WITH a AS (SELECT * FROM crm.b), b AS (SELECT * FROM a) SELECT * FROM a, b"),
+            ("WITH t AS (SELECT * FROM t WHERE a IN (SELECT a FROM t)) SELECT * FROM t WHERE a IN (SELECT a FROM t)",
+                "WITH t AS (SELECT * FROM crm.t WHERE a IN (SELECT a FROM crm.t)) SELECT * FROM t WHERE a IN (SELECT a FROM t)"),
+            ("SELECT * FROM t WHERE a IN (WITH t AS (SELECT 1 AS a) SELECT a FROM t)", "SELECT * FROM crm.t WHERE a IN (WITH t AS (SELECT 1 AS a) SELECT a FROM t)"),
+            ("WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t, u", "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t, crm.u"),
+        ] {
+            assert_eq!(rewrite(&crm, &world(&[], &[]), sql), said);
+        }
+    }
+
+    /// A function of the path's is placed in a FROM as it is in an expression, one nothing on the path has is left as written, and a
+    /// sequence is placed however its name is written.
+    #[test]
+    fn a_function_in_a_from_and_a_sequence_by_regclass_are_placed() {
+        let crm = parse("lake", "crm");
+        let has = world(&[(Fam::Routine, "lake", "crm.bigs")], &[]);
+        for (sql, said) in [
+            ("SELECT * FROM bigs(3) AS b, others(1, 2)", "SELECT * FROM crm.bigs(3) AS b, others(1, 2)"),
+            ("SELECT * FROM t WHERE a IN (SELECT id FROM bigs(3))", "SELECT * FROM crm.t WHERE a IN (SELECT id FROM crm.bigs(3))"),
+            ("SELECT nextval('s'::regclass), currval('s')", "SELECT nextval('crm.s'::REGCLASS), currval('crm.s')"),
+        ] {
+            assert_eq!(rewrite(&crm, &has, sql), said);
+        }
     }
 
     #[test]
