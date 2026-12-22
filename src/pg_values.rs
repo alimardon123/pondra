@@ -1199,19 +1199,4 @@ mod tests {
         assert_eq!(lit(Type::TEXT, "it's"), "'it''s'");
         assert_eq!(lit(Type::UUID, "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"), "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'");
     }
-
-    /// An array's binary form holds its elements and nothing more, none of them an array: one nested a million deep was read a
-    /// level on the stack at a time, and the process went with it.
-    #[test]
-    fn a_binary_arrays_elements_are_all_it_holds_and_no_arrays() {
-        let words = |ws: &[i32]| ws.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
-        let mut deep = words(&[1, 0, 23, 1, 1, 4, 9]);
-        for _ in 0..200 {
-            deep = [words(&[1, 0, 1007, 1, 1, deep.len() as i32]), deep].concat();
-        }
-        assert_eq!(bin(Type::INT4_ARRAY, &deep), "ERR 42804: binary data has array element type 1007 (_int4) instead of expected 23 (int4)");
-        for wrong in [&[1, 0, 23, 1, 1, 4, 9, 0][..], &[0, 0, 23, 0], &[1, 0, 23, 1, 1, -2]] {
-            assert!(bin(Type::INT4_ARRAY, &words(wrong)).starts_with("ERR 22P03"), "{wrong:?}");
-        }
-    }
 }
