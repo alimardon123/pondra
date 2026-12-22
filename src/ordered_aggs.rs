@@ -8,7 +8,7 @@ use crate::optimize::{wants, Looks};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion::common::{Column, DFSchema, Result, ScalarValue};
+use datafusion::common::{Column, Result, ScalarValue};
 use datafusion::functions_aggregate::array_agg::ArrayAgg;
 use datafusion::functions_nested::{extract::array_element_udf, sort::array_sort_udf, string::array_to_string_udf};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
