@@ -246,15 +246,26 @@ fn counted(s: Subquery) -> Result<Expr> {
 
 /// `s`, a subquery whose projections stand over a `LIMIT 1`, as one row: `first_value(e ORDER BY …)` over what the
 /// limit's ORDER BY sorts (or over what the limit takes, in no order, when there is none), where `e` is the subquery's
-/// column written in that input's columns, through every projection and alias between. DataFusion plans `ORDER BY t
-/// LIMIT 1` with the columns the order needs projected under the sort and the select list's over it. The one row's
+/// column written in that input's columns, through every projection and alias between (`beneath`). DataFusion plans `ORDER
+/// BY t LIMIT 1` with the columns the order needs projected under the sort and the select list's over it. The one row's
 /// column has a name of its own: the join DataFusion makes groups it by the columns it reads from the outer row, and a
 /// column of the same name beside them would be one twice.
 fn first(s: Subquery) -> Result<Expr> {
     let (qualifier, field) = s.subquery.schema().qualified_field(0);
-    let mut e = Expr::Column(Column::from((qualifier, field)));
-    let (mut p, mut limited) = (s.subquery.as_ref().clone(), false);
-    let (below, order) = loop {
+    let (p, e) = beneath(s.subquery.as_ref().clone(), Expr::Column(Column::from((qualifier, field))))?;
+    let LogicalPlan::Limit(limit) = p else { return Ok(Expr::ScalarSubquery(s)) }; // (as `shape` found one, never)
+    let (p, e) = beneath(Arc::unwrap_or_clone(limit.input), e)?;
+    let (below, order) = match p {
+        LogicalPlan::Sort(sort) if sort.fetch.is_none_or(|n| n >= 1) => (Arc::unwrap_or_clone(sort.input), sort.expr),
+        p => (p, vec![]),
+    };
+    let one = LogicalPlanBuilder::from(below).aggregate(Vec::<Expr>::new(), vec![first_value(e, order).alias(FIRST)])?.build()?;
+    Ok(Expr::ScalarSubquery(Subquery { subquery: Arc::new(one), outer_ref_columns: s.outer_ref_columns, spans: s.spans }))
+}
+
+/// The plan under `p`'s projections and aliases, and `e`, an expression over `p`'s columns, written over that plan's.
+pub(crate) fn beneath(mut p: LogicalPlan, mut e: Expr) -> Result<(LogicalPlan, Expr)> {
+    loop {
         p = match p {
             LogicalPlan::Projection(x) => {
                 let by: HashMap<Column, Expr> = x.schema.columns().into_iter().zip(x.expr.iter().map(|e| e.clone().unalias())).collect();
@@ -266,17 +277,9 @@ fn first(s: Subquery) -> Result<Expr> {
                 e = written_in(e, &by)?;
                 Arc::unwrap_or_clone(x.input)
             }
-            LogicalPlan::Limit(l) if !limited && first_only(&l) => {
-                limited = true;
-                Arc::unwrap_or_clone(l.input)
-            }
-            LogicalPlan::Sort(sort) if limited && sort.fetch.is_none_or(|n| n >= 1) => break (Arc::unwrap_or_clone(sort.input), sort.expr),
-            p if limited => break (p, vec![]),
-            _ => return Ok(Expr::ScalarSubquery(s)), // (no LIMIT 1 under its projections: as `shape` found none, never)
+            p => return Ok((p, e)),
         };
-    };
-    let one = LogicalPlanBuilder::from(below).aggregate(Vec::<Expr>::new(), vec![first_value(e, order).alias(FIRST)])?.build()?;
-    Ok(Expr::ScalarSubquery(Subquery { subquery: Arc::new(one), outer_ref_columns: s.outer_ref_columns, spans: s.spans }))
+    }
 }
 
 /// What the one row of a `LIMIT 1` calls its column.

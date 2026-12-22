@@ -250,8 +250,11 @@ fn labels(e: &mut ast::Expr) -> Option<Vec<ast::Expr>> {
     any.then(|| std::mem::take(&mut of.elem))
 }
 
-/// The cast or the array literal that a call of the engine's stands for. None: it is another's.
+/// The cast or the array that a call of the engine's stands for. None: it is another's.
 fn literal_of(f: &ast::Function) -> Option<ast::Expr> {
+    if let Some(e) = crate::arrays::as_written(f) {
+        return Some(e);
+    }
     let ast::FunctionArguments::List(list) = &f.args else { return None };
     let data_type = match (crate::text::object(&f.name).as_str(), list.args.len()) {
         ("make_array", _) => None,
@@ -672,6 +675,7 @@ mod tests {
                 "SELECT 1 FROM t WHERE m BETWEEN 'ok' AND 'sad' AND CASE m WHEN 'ok' THEN 'a'::VARCHAR ELSE 'b' END = n AND m IS DISTINCT FROM 'sad'"),
             ("SELECT 1 FROM t WHERE m = ANY(make_array('ok'::VARCHAR, 'sad'::VARCHAR)) AND k = ANY(make_array(1, 2))", "SELECT 1 FROM t WHERE m IN ('ok', 'sad') AND k = ANY(ARRAY[1, 2])"),
             ("SELECT CAST(a AS DOUBLE)", "SELECT CAST(a AS DOUBLE PRECISION)"),
+            ("SELECT pondra_rows((SELECT a FROM t ORDER BY a))", "SELECT ARRAY(SELECT a FROM t ORDER BY a)"),
             ("SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t", "SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t"),
         ] {
             let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();

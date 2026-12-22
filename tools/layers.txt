@@ -105,6 +105,7 @@ agent engine
 applies engine # (an apply's record, as the lake keeps it: the project extension makes them)
 apart engine
 app engine
+arrays engine
 asof engine
 audit engine
 auth engine

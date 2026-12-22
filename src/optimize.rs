@@ -340,6 +340,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
     let readers = crate::registry::get().find::<crate::casts::CastReaders>().map(|r| r.0.clone()).unwrap_or_default();
     let before: Vec<Arc<dyn Looks>> = vec![
         Arc::new(WholeLiterals), // (first: FloatsWin and type coercion see whole decimals)
+        Arc::new(crate::arrays::Rows), // (before the rules on a subquery of the outer row, which then see one that is aggregated: ARRAY(SELECT …) lists its rows)
         Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
         Arc::new(crate::untyped::Beside), // (before FloatsWin, which sees the number a bare text is by then, and type coercion, which refuses one beside a CASE's or a UNION's booleans, intervals, byteas or lists)
         Arc::new(FloatsWin),
@@ -4857,6 +4858,7 @@ mod tests {
         }
         let statements = [
             "SELECT 1e3 AS x",                                                                                     // WholeLiterals
+            "SELECT p.id, pondra_rows((SELECT c.price FROM c WHERE c.id = p.id)) AS v FROM p",                     // arrays::Rows
             "SELECT t.id, u.x FROM t CROSS JOIN LATERAL unnest(t.xs) AS u(x)",                                     // Lateral
             "SELECT v FROM (SELECT 1 AS v UNION ALL SELECT 2.5) s",                                                // FloatsWin
             "SELECT p.id, sum((SELECT c.price FROM c WHERE c.id = p.id)) AS s FROM p GROUP BY p.id",               // Lifted

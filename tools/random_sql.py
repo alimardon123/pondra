@@ -24,8 +24,8 @@ whole division over one meant 0.40 to one and 0 to the other (12-20's closing ru
 position with a LIMIT, so their first rows are one bag whatever the ties. One query in six is a set operation of two
 (UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
 it has no ORDER BY. Now and then a boolean or a date is one a bare text gives (`untyped`). One in ten reads a table of its
-own (`Nested`: lists, structs, doubles with both zeros) by a join on those, a `min` beside a `max`, or a struct's field over a
-UNION ALL. A disagreement is kept with its query and both answers.
+own (`Nested`: lists, structs, doubles with both zeros) by a join on those, a `min` beside a `max`, a struct's field over a
+UNION ALL, or an array of a subquery's rows. A disagreement is kept with its query and both answers.
 """
 import argparse, datetime, decimal, io, json, os, random, re, sys, time
 
@@ -174,7 +174,8 @@ class Sets(Gen):
 class Nested(Gen):
     """One query in ten over a table `n` of its own, in the shapes that answered wrong until 12-22 and that the others never
     make: a join whose key's order isn't its equality (a DOUBLE's zeros, a list's or a struct's NULLs), or whose keys are
-    `=` beside IS NOT DISTINCT FROM; a `min` beside a `max` where a part has NULLs alone; a struct's field over a UNION ALL."""
+    `=` beside IS NOT DISTINCT FROM; a `min` beside a `max` where a part has NULLs alone; a struct's field over a UNION ALL;
+    ARRAY(SELECT …), which was always empty."""
 
     KEYS = {"x": "i", "f": "f", "l": None, "s": None}
 
@@ -196,7 +197,7 @@ class Nested(Gen):
         r = self.r
         if r.random() >= 0.1:
             return None
-        return r.choice([self.joined, self.bounds, self.field])()
+        return r.choice([self.joined, self.bounds, self.field, self.listed])()
 
     def joined(self):
         r = self.r
@@ -213,6 +214,13 @@ class Nested(Gen):
         r = self.r
         outside = r.choice(["", f" WHERE q.s['a'] >= {r.randint(0, 3)}", f" WHERE q.x >= {r.randint(0, 3)}"])
         return f"SELECT q.s['a'] AS a, q.x, q.s['b'] AS b FROM (SELECT * FROM n WHERE {self.where()} UNION ALL SELECT * FROM n) q{outside}"
+
+    def listed(self):
+        r = self.r
+        item, own = r.choice(["q.x + 1", "q.s['a']"]), r.choice(["q.x = y.x", "TRUE"])
+        rows = f"ARRAY(SELECT {item} FROM n q WHERE {own} AND {self.where()} ORDER BY 1 {r.choice(['ASC', 'DESC'])} {NULLS})"
+        # (its text: DuckDB's of NULLs alone is a NULL, Postgres's empty)
+        return f"SELECT y.x, coalesce(array_to_string({rows}, ','), '') AS t, len({rows}) AS n, {rows} && [{r.randint(0, 6)}, {r.randint(0, 6)}] AS m FROM n y"
 
 
 def value(v):

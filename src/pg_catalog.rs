@@ -3534,32 +3534,6 @@ fn last_name(name: &ast::ObjectName) -> String { name.0.last().and_then(|p| p.as
 /// grants are in `pondra.grants` and `information_schema.table_privileges`).
 const NO_ACL: &str = "SELECT CAST(NULL AS INT UNSIGNED) AS grantor, CAST(NULL AS INT UNSIGNED) AS grantee, CAST(NULL AS TEXT) AS privilege_type, CAST(NULL AS BOOLEAN) AS is_grantable WHERE false";
 
-/// `ARRAY(SELECT x FROM … WHERE … ORDER BY k)` as `(SELECT array_agg(x ORDER BY k) FROM … WHERE …)`.
-/// DataFusion can't plan a derived table of such a query when its filter uses the outer row (psql's
-/// `\dT+` filters `pg_enum` on the outer `t.oid`: "No field named __a.enumtypid"), and it plans the
-/// aggregate as it does `string_agg`. Only a plain query of one column is changed. The aggregate of no
-/// rows is NULL, so it is coalesced to an empty list: Postgres's `{}`.
-fn array_of_rows(q: &ast::Query) -> Option<ast::Expr> {
-    let ast::SetExpr::Select(select) = q.body.as_ref() else { return None };
-    let item = match select.projection.as_slice() {
-        [ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. }] => item,
-        _ => return None,
-    };
-    let plain = select.distinct.is_none() && select.having.is_none() && select.qualify.is_none() && select.named_window.is_empty()
-        && matches!(&select.group_by, ast::GroupByExpr::Expressions(by, mods) if by.is_empty() && mods.is_empty());
-    if !plain || q.limit_clause.is_some() || q.fetch.is_some() {
-        return None;
-    }
-    let order = q.order_by.as_ref().map(|o| format!(" {}", crate::text::print(o))).unwrap_or_default();
-    let agg = expr(&format!("array_agg({}{order})", crate::text::print(item)))?;
-    let mut out = q.clone();
-    out.order_by = None;
-    if let ast::SetExpr::Select(s) = out.body.as_mut() {
-        s.projection = vec![ast::SelectItem::UnnamedExpr(agg)];
-    }
-    expr(&format!("COALESCE(({}), make_array())", crate::text::print(&out)))
-}
-
 impl VisitorMut for Rewriter<'_> {
     type Break = ();
 
@@ -3859,14 +3833,10 @@ impl VisitorMut for Rewriter<'_> {
                     _ => None,
                 }
             }
-            // `ARRAY(SELECT …)`: its rows as a list (`array_of_rows`), an empty one over what gives none (`gives_nothing`).
+            // (`ARRAY(SELECT …)` over what gives no row (`reads_nothing`): an empty list. Any other is the engine's, `arrays`)
             ast::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("array") && matches!(f.args, ast::FunctionArguments::Subquery(_)) => {
                 let ast::FunctionArguments::Subquery(q) = &f.args else { unreachable!() };
-                match q.body.as_ref() {
-                    ast::SetExpr::Select(select) if reads_nothing(select) => expr("CAST(make_array() AS VARCHAR[])"),
-                    ast::SetExpr::Select(_) => array_of_rows(q),
-                    _ => None,
-                }
+                matches!(q.body.as_ref(), ast::SetExpr::Select(select) if reads_nothing(select)).then(|| expr("CAST(make_array() AS VARCHAR[])")).flatten()
             }
             // (`current_role`, which sqlparser reads as a name, not a call: who signed in, as `current_user` is)
             ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("current_role") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
@@ -4050,7 +4020,7 @@ mod tests {
             ("SELECT 'a''''b'::text", "CAST("),
             ("SELECT 'a''''b'::regclass", "pondra_regclass("),
             ("SELECT CASE WHEN x IN (SELECT 'a''''b') THEN 0 END FROM t", "array_has("),
-            ("SELECT ARRAY(SELECT 'a''''b' FROM pg_class)", "array_agg("),
+            ("SELECT ARRAY(SELECT 'a''''b' FROM pg_class)", "ARRAY(SELECT"),
             ("SELECT (SELECT 'a''''b' || relname FROM pg_class)", "max("),
             ("SELECT generate_subscripts(ARRAY['a''''b'], 1)", "generate_series("),
             ("SELECT (pg_catalog._pg_expandarray(ARRAY['a''''b'])).x", "unnest("),

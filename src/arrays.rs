@@ -1,0 +1,337 @@
+//! What Postgres's arrays do that DataFusion's lists don't, in every dialect of ours:
+//!
+//! - `ARRAY(SELECT …)`: the subquery's rows as one array, in its ORDER BY, its NULLs kept, `{}` where it has no row.
+//!   sqlparser reads it as a call of `array` with a query for its arguments, and DataFusion's planner drops such arguments, so
+//!   it was `array()`, an empty list, whatever the query said. The front writes it `pondra_rows((SELECT …))` (`of_rows`), so
+//!   DataFusion plans the query as any scalar subquery (its names, its outer row's columns), and `Rows`, an analyzer rule,
+//!   makes of it the aggregate that lists its rows. One place, so it is the same in a SELECT, a WHERE, a write, and inside
+//!   another function.
+use crate::one_row::beneath;
+use crate::optimize::{expr_up, exprs_mapped, plans_up, settled, wants, Looks};
+use crate::pg_functions::function;
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, ListArray, Scalar};
+use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::compute::kernels::zip::zip;
+use datafusion::arrow::compute::is_not_null;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::{exec_err, Column, Result, ScalarValue};
+use datafusion::functions_aggregate::expr_fn::array_agg;
+use datafusion::functions_nested::extract::array_slice;
+use datafusion::functions_nested::make_array::make_array_udf;
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::logical_plan::{FetchType, Limit, SkipType};
+use datafusion::logical_expr::{lit, ColumnarValue, Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
+use datafusion::optimizer::analyzer::AnalyzerRule;
+use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast;
+use std::sync::Arc;
+
+/// What the front writes `ARRAY(…)` as, until `Rows` has read it.
+const ROWS: &str = "pondra_rows";
+
+/// The functions the front writes, in a session.
+pub fn register(ctx: &SessionContext) {
+    let one = Signature::any(1, Volatility::Immutable);
+    ctx.register_udf(function(ROWS, one, |t| DataType::new_list(t[0].clone(), true), |_, _| exec_err!("{ROWS} takes a subquery: write ARRAY(SELECT …)")));
+}
+
+// ---- In the front ----
+
+/// Writes `ARRAY(SELECT …)` as `pondra_rows((SELECT …))`. Whether `e` was one.
+pub(crate) fn of_rows(e: &mut ast::Expr) -> bool {
+    let ast::Expr::Function(f) = e else { return false };
+    if !matches!(f.args, ast::FunctionArguments::Subquery(_)) || crate::text::object(&f.name) != "array" {
+        return false;
+    }
+    let ast::FunctionArguments::Subquery(q) = std::mem::replace(&mut f.args, ast::FunctionArguments::None) else { return false };
+    *e = rows_of(q);
+    true
+}
+
+fn rows_of(q: Box<ast::Query>) -> ast::Expr { crate::text::function(ROWS, vec![ast::Expr::Subquery(q)]) }
+
+/// What the call above was written for, in a stored text said in Postgres's words again (`pg_casts::in_postgres`).
+pub(crate) fn as_written(f: &ast::Function) -> Option<ast::Expr> {
+    let ast::FunctionArguments::List(l) = &f.args else { return None };
+    let at = |i: usize| match l.args.get(i) {
+        Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))) => Some(e),
+        _ => None,
+    };
+    match crate::text::object(&f.name).as_str() {
+        ROWS => {
+            let ast::Expr::Subquery(q) = at(0)? else { return None };
+            let mut e = crate::text::function("ARRAY", vec![]);
+            if let ast::Expr::Function(f) = &mut e {
+                f.args = ast::FunctionArguments::Subquery(q.clone());
+            }
+            Some(e)
+        }
+        _ => None,
+    }
+}
+
+// ---- A subquery's rows ----
+
+/// The analyzer rule that reads `pondra_rows((SELECT …))`: the subquery with its rows gathered by an `array_agg`, in its
+/// ORDER BY. It runs before the rules on scalar subqueries (`lateral`, `lifted`, `one_row`), which then see one that is
+/// aggregated, whatever it reads of the outer row.
+#[derive(Debug)]
+pub struct Rows;
+
+/// Whether `e` is `pondra_rows` of a subquery (the rule's look, and its skip).
+fn asked(e: &Expr) -> bool { matches!(e, Expr::ScalarFunction(f) if f.func.name() == ROWS && matches!(f.args[..], [Expr::ScalarSubquery(_)])) }
+
+impl Looks for Rows {
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool { asked(e) }
+}
+
+impl AnalyzerRule for Rows {
+    fn name(&self) -> &str { "pondra_rows" }
+
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        plans_up(plan, &mut |plan| {
+            if !wants(self, &plan, config) {
+                return Ok(Transformed::no(plan));
+            }
+            let names = NamePreserver::new(&plan);
+            let t = exprs_mapped(plan, &mut |e| {
+                let name = names.save(&e);
+                let e = expr_up(e, &mut |e| match e {
+                    Expr::ScalarFunction(mut f) if f.func.name() == ROWS => match f.args.pop() {
+                        Some(Expr::ScalarSubquery(s)) => Ok(Transformed::yes(gathered(s)?)),
+                        other => {
+                            f.args.extend(other);
+                            Ok(Transformed::no(Expr::ScalarFunction(f)))
+                        }
+                    },
+                    e => Ok(Transformed::no(e)),
+                })?;
+                Ok(e.update_data(|e| name.restore(e)))
+            })?;
+            if t.transformed { t.map_data(settled) } else { Ok(t) }
+        })
+    }
+}
+
+/// `s`'s rows as one array: `(SELECT array_agg(v ORDER BY …) FROM …)`, `{}` where that is NULL (`or_empty`). The aggregate
+/// stands on what the ORDER BY sorts, under the subquery's own projection: DataFusion joins such a one to the outer row by the
+/// `=`s of its WHERE, and a sort between them would keep it from it. A LIMIT is taken first, or, where the subquery reads the
+/// outer row, for which DataFusion has no join, cut from the whole array. A subquery of always one row (`ARRAY(SELECT max(x) …)`)
+/// is that row's array, NULL or not: joined to an outer row it finds nothing for, an aggregate of it would say no row.
+fn gathered(s: Subquery) -> Result<Expr> {
+    if one_row(&s.subquery) {
+        return Ok(make_array_udf().call(vec![Expr::ScalarSubquery(s)]));
+    }
+    let (qualifier, field) = s.subquery.schema().qualified_field(0);
+    let (plan, v) = beneath(s.subquery.as_ref().clone(), Expr::Column(Column::from((qualifier, field))))?;
+    let (limit, plan, v) = match plan {
+        LogicalPlan::Limit(l) => {
+            let (plan, v) = beneath(l.input.as_ref().clone(), v)?;
+            (Some(l), plan, v)
+        }
+        plan => (None, plan, v),
+    };
+    let (sorted, order) = match &plan {
+        LogicalPlan::Sort(sort) if sort.fetch.is_none() => (sort.input.as_ref().clone(), sort.expr.clone()),
+        plan => (plan.clone(), vec![]),
+    };
+    let cut = limit.as_ref().filter(|_| !s.outer_ref_columns.is_empty()).and_then(kept);
+    let from = match limit {
+        Some(l) if cut.is_none() => LogicalPlan::Limit(Limit { input: Arc::new(plan), ..l }),
+        _ => sorted,
+    };
+    let one = LogicalPlanBuilder::from(from).aggregate(Vec::<Expr>::new(), vec![array_agg(v).order_by(order).build()?.alias(LISTED)])?.build()?;
+    let one = Expr::ScalarSubquery(Subquery { subquery: Arc::new(one), outer_ref_columns: s.outer_ref_columns, spans: s.spans });
+    let one = match cut {
+        Some((first, last)) => array_slice(one, lit(first), lit(last), None),
+        None => one,
+    };
+    Ok(or_empty().call(vec![one]))
+}
+
+/// What the array's column is called in the aggregate `gathered` makes: a name of its own, beside the columns the join adds.
+const LISTED: &str = "__pondra_rows";
+
+/// The first and the last item, from 1, that a LIMIT and an OFFSET of numbers keep (-1: to the end).
+fn kept(l: &Limit) -> Option<(i64, i64)> {
+    let (Ok(SkipType::Literal(skip)), Ok(FetchType::Literal(fetch))) = (l.get_skip_type(), l.get_fetch_type()) else { return None };
+    let skip = i64::try_from(skip).ok()?;
+    let last = fetch.map_or(Some(-1), |n| skip.checked_add(i64::try_from(n).ok()?))?;
+    Some((skip + 1, last))
+}
+
+/// Whether `p` gives one row, whatever its tables hold: an aggregate with no GROUP BY, or a SELECT with no FROM and no WHERE.
+fn one_row(p: &LogicalPlan) -> bool {
+    match p {
+        LogicalPlan::Projection(x) => one_row(&x.input),
+        LogicalPlan::SubqueryAlias(x) => one_row(&x.input),
+        LogicalPlan::Sort(x) => one_row(&x.input),
+        LogicalPlan::Aggregate(a) => a.group_expr.is_empty(),
+        LogicalPlan::EmptyRelation(r) => r.produce_one_row,
+        _ => false,
+    }
+}
+
+/// `pondra_or_empty`, built for each plan that needs it: not registered in any session, as `one_row`'s isn't, so no SQL names it.
+fn or_empty() -> ScalarUDF { ScalarUDF::new_from_impl(OrEmpty(Signature::any(1, Volatility::Immutable))) }
+
+/// `pondra_or_empty(l)`: the list, an empty one where it is NULL. Not `coalesce`, which DataFusion writes out as a CASE that
+/// works the subquery out twice.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OrEmpty(Signature);
+
+impl ScalarUDFImpl for OrEmpty {
+    fn name(&self) -> &str { "pondra_or_empty" }
+
+    fn signature(&self) -> &Signature { &self.0 }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[0].clone()) }
+
+    /// (A subquery that reads no outer row is one value for every row, and stays one: a column of it would be a copy a row.)
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let filled = |l: &ArrayRef| -> Result<ArrayRef> {
+            let DataType::List(of) = l.data_type() else { return exec_err!("pondra_or_empty takes a list, not {}", l.data_type()) };
+            let none = ListArray::try_new(Arc::clone(of), OffsetBuffer::from_lengths([0]), new_empty_array(of.data_type()), None)?;
+            Ok(zip(&is_not_null(l)?, l, &Scalar::new(none))?)
+        };
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(v) if v.is_null() => ColumnarValue::Scalar(ScalarValue::try_from_array(&filled(&v.to_array()?)?, 0)?),
+            ColumnarValue::Array(l) if l.null_count() > 0 => ColumnarValue::Array(filled(l)?),
+            l => l.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    use std::ops::ControlFlow;
+
+    /// A session as a node's (`engine::session`), with `w(id)`: 1, 2, 3, and `l(u, v, k)`: rows of 1 and 2, one's v NULL.
+    async fn session() -> SessionContext {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (name, rows) in [("w(id)", "(1), (2), (3)"), ("l(u, v, k)", "(1, 'b', 2), (1, 'a', 1), (1, NULL, 3), (2, 'c', 1)")] {
+            let table = name.split('(').next().unwrap();
+            ctx.sql(&format!("CREATE TABLE {table} AS SELECT * FROM (VALUES {rows}) AS {name}")).await.unwrap().collect().await.unwrap();
+        }
+        ctx
+    }
+
+    /// `sql` as the front writes it: its array literals, `ARRAY(SELECT …)` and `ARRAY[…]`.
+    fn written(sql: &str) -> anyhow::Result<String> {
+        let mut stmt = Parser::parse_sql(&GenericDialect {}, sql)?.remove(0);
+        crate::pg_text::array_literals(&mut stmt)?;
+        let form = |e: &mut ast::Expr| -> anyhow::Result<()> {
+            if of_rows(e) {
+                return Ok(());
+            }
+            if let ast::Expr::Array(a) = e {
+                *e = crate::text::function("make_array", std::mem::take(&mut a.elem));
+            }
+            Ok(())
+        };
+        match crate::walk::visit_expressions_mut(&mut stmt, |e| form(e).map_or_else(ControlFlow::Break, ControlFlow::Continue)) {
+            ControlFlow::Break(e) => Err(e),
+            ControlFlow::Continue(()) => Ok(crate::text::sql(&stmt)),
+        }
+    }
+
+    /// `sql`'s rows, sorted: each its columns' texts, a boolean's t or f and a NULL's none, `,` between them and `|` between the
+    /// rows; or the refusal's SQLSTATE and words.
+    async fn answer(ctx: &SessionContext, sql: &str) -> Result<String, String> {
+        let rows = async { anyhow::Ok(crate::engine::sql(ctx, &written(sql)?).await?.collect().await?) }.await.map_err(|e| format!("{} {}", crate::codes::of(&e), crate::codes::words(&e)))?;
+        let mut out = vec![];
+        for b in rows {
+            let text = |c: &ArrayRef, r: usize| -> String {
+                let t = array_value_to_string(c, r).unwrap();
+                if *c.data_type() == DataType::Boolean { t.chars().take(1).collect() } else { t }
+            };
+            out.extend((0..b.num_rows()).map(|r| b.columns().iter().map(|c| text(c, r)).collect::<Vec<_>>().join(",")));
+        }
+        out.sort();
+        Ok(out.join("|"))
+    }
+
+    async fn check(cases: &[(&str, &str)]) {
+        let ctx = session().await;
+        for (sql, wanted) in cases {
+            assert_eq!(answer(&ctx, sql).await.as_deref(), Ok(*wanted), "{sql}");
+        }
+    }
+
+    /// `sql` is refused with `code` and words that hold `said`.
+    async fn refused(ctx: &SessionContext, sql: &str, code: &str, said: &str) {
+        let e = answer(ctx, sql).await.expect_err(sql);
+        assert!(e.starts_with(code) && e.contains(said), "{sql}: {e}");
+    }
+
+    /// Every answer is Postgres 16's: the rows in the subquery's own order, NULLs kept, none an empty array and not a NULL, read
+    /// for each outer row, wherever an array may stand.
+    #[tokio::test]
+    async fn an_array_of_a_subquery_is_its_rows() {
+        check(&[
+            ("SELECT array_to_string(ARRAY(SELECT v FROM l ORDER BY k, v), ',', 'NULL')", "a,c,b,NULL"),
+            ("SELECT array_to_string(ARRAY(SELECT v FROM l ORDER BY k DESC, v), ',', 'NULL')", "NULL,b,a,c"),
+            ("SELECT cardinality(ARRAY(SELECT v FROM l WHERE k > 9))", "0"),
+            ("SELECT cardinality(ARRAY(SELECT v FROM l))", "4"),
+            ("SELECT w.id, array_to_string(ARRAY(SELECT l.v FROM l WHERE l.u = w.id ORDER BY l.k DESC), ',', 'NULL') FROM w", "1,NULL,b,a|2,c|3,"),
+            ("SELECT w.id, cardinality(ARRAY(SELECT l.v FROM l WHERE l.u = w.id)) FROM w", "1,3|2,1|3,0"),
+            ("SELECT w.id, array_to_string(ARRAY(SELECT l.k FROM l WHERE l.u = w.id ORDER BY l.k DESC LIMIT 2), ',') FROM w", "1,3,2|2,1|3,"),
+            ("SELECT w.id, array_to_string(ARRAY(SELECT l.k FROM l WHERE l.u = w.id ORDER BY l.k OFFSET 1), ',') FROM w", "1,2,3|2,|3,"),
+            ("SELECT w.id, array_to_string(ARRAY(SELECT l.k FROM l WHERE l.u = w.id ORDER BY l.k LIMIT 1 OFFSET 1), ',') FROM w", "1,2|2,|3,"),
+            ("SELECT w.id, cardinality(ARRAY(SELECT l.k FROM l WHERE l.u = w.id LIMIT 0)) FROM w", "1,0|2,0|3,0"),
+            ("SELECT array_to_string(ARRAY(SELECT k FROM l ORDER BY k DESC, v LIMIT 2), ',')", "3,2"),
+            ("SELECT cardinality(ARRAY(SELECT k FROM l LIMIT 3))", "3"),
+            ("SELECT array_to_string(ARRAY(SELECT DISTINCT k FROM l ORDER BY k), ',')", "1,2,3"),
+            ("SELECT w.id, array_to_string(ARRAY(SELECT DISTINCT l.u FROM l WHERE l.u = w.id), ',') FROM w", "1,1|2,2|3,"),
+            ("SELECT array_to_string(ARRAY(SELECT count(*) FROM l GROUP BY u ORDER BY 1 DESC), ',')", "3,1"),
+            ("SELECT w.id, array_to_string(ARRAY(SELECT max(l.k) FROM l WHERE l.u = w.id), ',', 'NULL') FROM w", "1,3|2,1|3,NULL"),
+            ("SELECT w.id, array_to_string(ARRAY(SELECT count(*) FROM l WHERE l.u = w.id), ',', 'NULL') FROM w", "1,3|2,1|3,0"),
+            ("SELECT array_to_string(ARRAY(SELECT max(k) FROM l WHERE k > 9), ',', 'NULL')", "NULL"),
+            ("SELECT array_to_string(ARRAY(SELECT 1 UNION ALL SELECT 2 ORDER BY 1 DESC), ',')", "2,1"),
+            ("SELECT w.id, array_to_string(ARRAY(SELECT w.id + 1), ',') FROM w", "1,2|2,3|3,4"),
+            ("SELECT array_to_string(ARRAY(WITH q AS (SELECT k * 2 AS d FROM l) SELECT d FROM q ORDER BY d), ',')", "2,2,4,6"),
+            ("SELECT array_to_string(ARRAY(SELECT s.d FROM (SELECT k + 1 AS d, v FROM l) s ORDER BY s.v, s.d), ',')", "2,3,2,4"),
+            ("SELECT id FROM w WHERE id = ANY (ARRAY(SELECT u FROM l))", "1|2"),
+            ("SELECT id FROM w WHERE id <> ALL (ARRAY(SELECT u FROM l))", "3"),
+            ("SELECT id FROM w WHERE cardinality(ARRAY(SELECT 1 FROM l WHERE l.u = w.id)) > 1", "1"),
+            ("SELECT unnest(ARRAY(SELECT k FROM l ORDER BY k, v))", "1|1|2|3"),
+            ("SELECT x FROM unnest(ARRAY(SELECT k FROM l)) AS t(x) WHERE x > 1", "2|3"),
+            ("SELECT w.id, array_to_string(ARRAY(SELECT l.k FROM l WHERE l.u = w.id AND l.k = ANY (ARRAY(SELECT i.id FROM w i WHERE i.id < 3)) ORDER BY 1), ',') FROM w", "1,1,2|2,1|3,"),
+            ("SELECT array_to_string(ARRAY(SELECT a.id * b.id FROM w a JOIN w b ON b.id > a.id ORDER BY 1), ',')", "2,3,6"),
+            ("SELECT u, array_to_string(ARRAY(SELECT w.id FROM w WHERE w.id = l.u), ',') FROM l GROUP BY u", "1,1|2,2"),
+        ]).await;
+    }
+
+    /// An empty one is an array of its column's type, and a name that isn't there is refused by name, where it was `{}`.
+    #[tokio::test]
+    async fn an_array_of_a_subquery_has_its_columns_type_and_refuses_unknown_names() {
+        let ctx = session().await;
+        let of = |sql: &str| format!("SELECT arrow_typeof(ARRAY({sql})) = arrow_typeof(make_array(v)) FROM l LIMIT 1");
+        assert_eq!(answer(&ctx, &of("SELECT v FROM l WHERE k > 9")).await.as_deref(), Ok("t"));
+        assert_eq!(answer(&ctx, &of("SELECT k FROM l WHERE k > 9")).await.as_deref(), Ok("f"));
+        refused(&ctx, "SELECT ARRAY(SELECT nope FROM l)", "42703", "nope").await;
+        refused(&ctx, "SELECT w.id FROM w WHERE cardinality(ARRAY(SELECT l.k FROM l WHERE l.u = w.nope)) > 0", "42703", "nope").await;
+        refused(&ctx, "SELECT ARRAY(SELECT v FROM nosuch)", "42P01", "nosuch").await;
+        refused(&ctx, "SELECT ARRAY(SELECT v, k FROM l)", "42601", "one column").await;
+    }
+
+    /// A stored text says them in Postgres's words again.
+    #[test]
+    fn a_stored_text_says_them_as_they_were_written() {
+        for (sql, wanted) in [
+            ("ARRAY(SELECT v FROM l)", "ARRAY(SELECT v FROM l)"),
+        ] {
+            let mut e = Parser::new(&GenericDialect {}).try_with_sql(sql).unwrap().parse_expr().unwrap();
+            assert!(of_rows(&mut e), "{sql}");
+            let ast::Expr::Function(f) = &e else { panic!("{e}") };
+            assert_eq!(as_written(f).unwrap().to_string(), wanted);
+        }
+    }
+}
