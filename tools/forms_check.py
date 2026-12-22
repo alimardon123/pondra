@@ -294,6 +294,9 @@ def main():
     # before any node or library starts.)
     os.environ.setdefault("PONDRA_AUDIT", "off")
     os.environ.setdefault("PONDRA_HISTORY", "off")
+    # (the front's own checks, on in a debug build and off in this release one: among them that each tree the front keeps is
+    # its text's parse, as another node or a view reads it. A check that fails panics, so its statement answers an error)
+    os.environ.setdefault("PONDRA_TEST_CHECKS", "1")
     table = json.load(open(os.path.join(REPO, "docs/forms.json")))
     files = sorted(f for f in os.listdir(os.path.join(REPO, "tests/forms")) if f.endswith(".slt"))
     if A.only:
