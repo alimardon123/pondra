@@ -6,7 +6,8 @@
 //!
 //! `kept` reads a statement's plan as it was made (`engine::planned_in`). A sort whose rows' order nothing reads is dropped, as
 //! DataFusion drops it: under a join, a GROUP BY's sums, a DISTINCT, another sort. One under a LIMIT, or whose rows are the
-//! statement's own answer through steps that keep them in turn (a filter, a projection, `*` of a view), stays. And an
+//! statement's own answer through steps that keep them in turn (a filter, a projection, `*` of a view), stays, and so does one
+//! whose rows take a sequence's numbers, in its order. And an
 //! aggregate, a window function or a DISTINCT ON that takes rows in turn, and says no order of its own, is given the
 //! subquery's (`carried`): each key is a column its rows have, one the subquery doesn't select under a name of its own
 //! (`HIDDEN`). So the order holds however the rows are split among threads and nodes.
@@ -61,13 +62,13 @@ impl Keeps {
         use LogicalPlan as P;
         let plan = exprs_mapped(plan, &mut |e| expr_up(e, &mut |e| self.within(e))).data()?;
         let below = match &plan {
-            P::Sort(_) if !turn => {
+            P::Sort(s) if !turn && !numbers(&s.input) => {
                 let P::Sort(Sort { input, .. }) = plan else { unreachable!() };
                 return self.read(Arc::unwrap_or_clone(input), false);
             }
             P::Aggregate(a) if a.aggr_expr.iter().any(aggregates_in_turn) => return self.aggregate(plan),
             P::Window(w) if w.window_expr.iter().any(windows_in_turn) => return self.window(plan, turn),
-            P::Distinct(Distinct::On(d)) if d.sort_expr.is_none() => return self.distinct_on(plan),
+            P::Distinct(Distinct::On(_)) => return self.distinct_on(plan),
             P::Limit(_) => true, // (the first rows of an order are its own)
             P::Projection(_) | P::Filter(_) | P::SubqueryAlias(_) | P::Unnest(_) => turn,
             P::Window(w) => turn && !w.window_expr.iter().any(sorts), // (a window's own order is what its rows come out in)
@@ -142,7 +143,7 @@ impl Keeps {
         Ok(LogicalPlan::Projection(Projection::try_new(columns, Arc::new(made))?))
     }
 
-    /// A `DISTINCT ON` with no ORDER BY of its own: each group's first row in its input's order.
+    /// A `DISTINCT ON`: each group's first row in its own ORDER BY, and among those alike in its input's order.
     fn distinct_on(&mut self, plan: LogicalPlan) -> Result<LogicalPlan> {
         let LogicalPlan::Distinct(Distinct::On(d)) = plan else { return Ok(plan) };
         let input = Arc::unwrap_or_clone(d.input);
@@ -150,9 +151,15 @@ impl Keeps {
             Some((rows, keys)) => {
                 // (the ORDER BY of one starts with its ON's expressions)
                 let on = d.on_expr.iter().map(|e| keys.iter().find(|k| k.expr == *e).cloned().unwrap_or_else(|| e.clone().sort(true, false)));
-                (rows, Some(on.chain(keys.iter().filter(|k| !d.on_expr.contains(&k.expr)).cloned()).collect()))
+                let mut order = d.sort_expr.unwrap_or_else(|| on.collect());
+                for k in &keys {
+                    if !order.iter().any(|o| o.expr == k.expr) {
+                        order.push(k.clone());
+                    }
+                }
+                (rows, Some(order))
             }
-            None => (self.read(input, false)?, None),
+            None => (self.read(input, false)?, d.sort_expr),
         };
         Ok(LogicalPlan::Distinct(Distinct::On(DistinctOn::try_new(d.on_expr, d.select_expr, order, Arc::new(rows))?)))
     }
@@ -171,7 +178,7 @@ impl Keeps {
     fn carried(&mut self, plan: LogicalPlan, stays: bool) -> Result<Option<(LogicalPlan, Vec<SortExpr>)>> {
         use LogicalPlan as P;
         Ok(match plan {
-            P::Sort(s) if stays || s.fetch.is_some() => {
+            P::Sort(s) if stays || s.fetch.is_some() || numbers(&s.input) => {
                 let keys = s.expr.clone();
                 Some((P::Sort(s), keys))
             }
@@ -224,6 +231,14 @@ impl Keeps {
         let keys = keys.into_iter().zip(places).map(|(k, at)| k.with_expr(Expr::Column(Column::from(made.schema().qualified_field(at))))).collect();
         Ok((made, keys))
     }
+}
+
+/// Whether a sort's rows are numbered in its order, so it stays whoever reads them (`numbers_in_turn`).
+fn numbers(_rows: &LogicalPlan) -> bool {
+    #[cfg(feature = "lake")]
+    return crate::numbers_in_turn::numbered_after(_rows);
+    #[cfg(not(feature = "lake"))]
+    false
 }
 
 /// Whether a sort orders a plan's rows, through steps that keep them in turn and that `carried` reads.

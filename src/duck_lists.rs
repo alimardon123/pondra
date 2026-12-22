@@ -95,7 +95,9 @@ fn slice() -> ScalarUDF { wrapped(datafusion::functions_nested::extract::array_s
 
 /// A list's subscripts where DataFusion's planner, which calls its own functions, would refuse them: a text is the number it
 /// spells, as Postgres reads an untyped one (`a['2']`), and a place that isn't a literal of 4 bytes goes through `element` and
-/// `slice` here (`near`).
+/// `slice` here (`near`). And `array_agg(x)[2]` is DataFusion's `nth_value(x, 2)`, which keeps no list, but reads a literal
+/// place alone and takes no notice of a DISTINCT (`(array_agg(DISTINCT x ORDER BY x))[2]` was the second of all, 12-22): those
+/// are the list's items.
 pub fn subscript(e: RawFieldAccessExpr) -> PlannerResult<RawFieldAccessExpr> {
     let RawFieldAccessExpr { expr, field_access } = e;
     let number = |k: Expr| crate::pg_regex::text_of(&k).and_then(|t| t.trim().parse::<i64>().ok()).map_or(k, lit);
@@ -108,9 +110,12 @@ pub fn subscript(e: RawFieldAccessExpr) -> PlannerResult<RawFieldAccessExpr> {
         GetFieldAccess::ListIndex { key } => GetFieldAccess::ListIndex { key: Box::new(number(*key)) },
         GetFieldAccess::ListRange { start, stop, stride } => GetFieldAccess::ListRange { start: Box::new(number(*start)), stop: Box::new(number(*stop)), stride },
     };
+    let nth = |k: &Expr| match &expr {
+        Expr::AggregateFunction(f) => !f.params.distinct && !matches!(k, Expr::Literal(v, _) if v.is_null() || matches!(v.cast_to(&DataType::Int64), Ok(ScalarValue::Int64(Some(0))))),
+        _ => true,
+    };
     match field_access {
-        // (`array_agg(x)[n]` is DataFusion's nth_value)
-        GetFieldAccess::ListIndex { key } if !is_near(&key) && !matches!(expr, Expr::AggregateFunction(_)) => PlannerResult::Planned(element().call(vec![expr, *key])),
+        GetFieldAccess::ListIndex { key } if !(is_near(&key) && nth(&key)) => PlannerResult::Planned(element().call(vec![expr, *key])),
         GetFieldAccess::ListRange { start, stop, stride } if !(is_near(&start) && is_near(&stop)) => PlannerResult::Planned(slice().call(vec![expr, *start, *stop, *stride])),
         field_access => PlannerResult::Original(RawFieldAccessExpr { expr, field_access }),
     }
