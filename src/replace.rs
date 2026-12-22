@@ -291,7 +291,7 @@ const REWRITE_SET: usize = 16 << 20;
 
 /// An error of a replace's steps (or a transaction's CREATE TABLE … AS's, `txn::made_as`), said of the table the statement named: the staged name (`t$new-…`) becomes `t`, and its code
 /// stays. An error that doesn't name the staged table goes on as it is.
-pub(crate) pub(crate) fn named(e: anyhow::Error, staged: &str, name: &str) -> anyhow::Error {
+pub(crate) fn named(e: anyhow::Error, staged: &str, name: &str) -> anyhow::Error {
     if !format!("{e:#}").contains(staged) {
         return e;
     }
