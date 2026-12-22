@@ -10,7 +10,7 @@
 //! and `USING pondra` (taken: layout.rs), and `USING delta` is refused naming 1.1. The list also holds what Postgres has and Pondra doesn't yet: advisory
 //! locks, and LISTEN and NOTIFY. Migration tools send those first, so the answer says what to write instead. A
 //! function is looked for anywhere in a statement, but only one that spells `advisory`, `pg_notify` or a name of `FUNCTIONS`
-//! is tokenised. `FUNCTIONS` are names kept free for 1.1 (`ai_agent`): refused where one is called or made, and as the name
+//! is tokenised. `FUNCTIONS` are names kept free for 1.1 (`ai_agent`), and Postgres's `pg_export_snapshot`: refused where one is called or made, and as the name
 //! of a function a Flight server runs (`POST /functions/<name>`).
 
 use crate::refusals::{Named, Refused, RefusedName, Refusals, Says};
@@ -44,6 +44,12 @@ static FUNCTIONS: &[RefusedName] = &[
         Named::Function,
         "ai_agent",
         "ai_agent(…): comes with models in 1.1; until then, a task calls ai_complete(…) on a SCHEDULE, and an agent outside works through the MCP server",
+    ),
+    // (what `pg_dump --jobs` asks, to give its other connections the first one's)
+    kept_name(
+        Named::Function,
+        "pg_export_snapshot",
+        "pg_export_snapshot(): a transaction's snapshot is its session's alone here, so pg_dump runs without --jobs (-j), over one connection",
     ),
     #[cfg(not(feature = "spark"))]
     spark_absent("spark_sql", "spark_sql(…) runs Spark SQL, which this lean build leaves out (built without the spark feature): use the standard pondra program, which has it and opens the same lake and settings as they are"),
@@ -613,6 +619,8 @@ mod tests {
         assert_eq!(refusal("LISTEN jobs"), Some(LISTEN.replace("{}", "LISTEN")));
         assert_eq!(refusal("notify jobs, 'x'"), Some(LISTEN.replace("{}", "NOTIFY")));
         assert_eq!(refusal("SELECT pg_notify('c', 'p')"), Some(LISTEN.replace("{}", "pg_notify")));
+        let export = refusal("SELECT pg_catalog.pg_export_snapshot()").unwrap(); // (`pg_dump --jobs`)
+        assert!(export.starts_with("pg_export_snapshot()") && export.contains("without --jobs"), "{export}");
         assert!(refusal("LISTEN jobs").unwrap().starts_with("LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1)"));
         assert!(refusal("SELECT pg_advisory_lock(1)").unwrap().contains("a transaction locks a row"));
         // (what a pool sends to reset a connection is done: there is nothing to let go of)
