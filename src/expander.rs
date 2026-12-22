@@ -851,11 +851,14 @@ fn typed(r: &Routine, values: HashMap<String, Expr>) -> Result<HashMap<String, E
 
 /// `CAST(e AS t)`, with `e` never read again as text: a function's expansion holds its
 /// arguments' and those of the functions it calls, and reading each again cost its whole size at
-/// every level.
+/// every level. A text's length says nothing in a function's types, as in Postgres: `RETURNS VARCHAR(3)` cuts no answer.
 fn cast(e: Expr, t: &str) -> Result<Expr> {
     let mut c = parse_expr(&format!("CAST(NULL AS {t})"))?;
-    if let Expr::Cast { expr, .. } = &mut c {
+    if let Expr::Cast { expr, data_type, .. } = &mut c {
         **expr = e;
+        if crate::text::length_of(data_type, true)?.is_some() {
+            *data_type = ast::DataType::Varchar(None);
+        }
     }
     Ok(c)
 }
@@ -1075,7 +1078,7 @@ impl VisitorMut for Expander<'_> {
             Some(ret) => {
                 let cols = columns_of(ret)?;
                 let quoted = crate::text::quoted;
-                let select = cols.iter().map(|(c, t)| format!("CAST({} AS {t}) AS {}", quoted(c), quoted(c))).collect::<Vec<_>>().join(", ");
+                let select = cols.iter().map(|(c, t)| Ok(format!("{} AS {}", cast(parse_expr(&quoted(c))?, t)?, quoted(c)))).collect::<Result<Vec<_>>>()?.join(", ");
                 parse_query(&format!("SELECT {select} FROM ({}) AS \"_f\"({})", crate::text::print(&q), cols.iter().map(|(c, _)| quoted(c)).collect::<Vec<_>>().join(", ")))
             }
             None => Ok(q),
