@@ -2874,10 +2874,11 @@ async fn a_spread_query_that_fails_leaves_nothing_on_a_members_disk() {
             taken
         }).collect();
         for bad in 0..3 {
-            // (the last row of a file can't be read: the batches before it are on its member's disk by then)
+            // (a gather: each member hands on the rows its LIMIT keeps. The last row of a file can't be read: the batches
+            // before it are on its member's disk by then)
             let spilled = || (0..3).filter_map(|m| c.node(m)).map(|n| n.metrics.spilled.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>();
             let before = spilled();
-            let q = format!("SELECT k, repeat('x', 2000) AS pad, CAST(CASE WHEN k = {} THEN 'x' ELSE '1' END AS BIGINT) AS n FROM t", bad * 20_000 + 19_999);
+            let q = format!("SELECT count(*) AS n, sum(k) AS k, sum(v) AS v FROM (SELECT k, v FROM t WHERE CAST(CASE WHEN k = {} THEN 'x' ELSE '1' END AS BIGINT) = 1 LIMIT 1000000) x", bad * 20_000 + 19_999);
             let (status, body) = c.ask(0, "POST", "/sql?spread=1", q.into_bytes()).await.unwrap();
             assert_ne!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
             assert!(spilled() > before, "seed {seed}: file {bad}: a share's rows went to disk before it failed: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
