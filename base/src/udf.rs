@@ -1,6 +1,6 @@
 //! How a function of Pondra's over whole columns meets DataFusion: a body that gets every argument as an array of the rows'
 //! values, and answers one. Every Postgres function is made with these (`pg_functions.rs`, `pg_arrays.rs`, …).
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use datafusion::arrow::array::{ArrayRef, AsArray, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
 use datafusion::common::Result;
