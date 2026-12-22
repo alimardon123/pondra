@@ -1953,6 +1953,46 @@ mod tests {
         wire.close();
     }
 
+    /// A cancel request or a timeout that comes while a write's commit is on its way, an INSERT's or a transaction's, hears what
+    /// the commit answers, as Postgres's does: "canceled" of a row that is in had its client write it again (H7). One that comes
+    /// before the commit stops it, with nothing written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_while_a_commit_is_on_its_way_hears_what_it_answers() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        let app = wire.door.app().clone();
+        let seq = app.seq.clone().expect("it leads its lake");
+        let moment = || tokio::time::sleep(Duration::from_millis(300));
+        for n in 0..4 {
+            let (sql, said) = match n % 2 {
+                0 => (format!("INSERT INTO t VALUES ({n})"), "C INSERT 0 1, Z I"),
+                _ => (format!("BEGIN; INSERT INTO t VALUES ({n}); COMMIT"), "C BEGIN, C INSERT 0 1, C COMMIT, Z I"),
+            };
+            wire.sql(if n < 2 { "SET statement_timeout = 0" } else { "SET statement_timeout = '100ms'" }).await;
+            let held = seq.hold(&["t".to_string()]).await.unwrap(); // (its rows wait at the sequencer until this goes)
+            wire.send(&[query(&sql)]).await;
+            moment().await;
+            if n < 2 {
+                wire.cancel().await;
+                moment().await;
+            }
+            drop(held);
+            assert_eq!(wire.heard('Z').await, said, "{sql}");
+        }
+        wire.sql("SET statement_timeout = 0; BEGIN; INSERT INTO t VALUES (9)").await;
+        let busy = app.lock.lock().await; // (the COMMIT waits for the lake's lock, its commit not made yet)
+        wire.send(&[query("COMMIT")]).await;
+        moment().await;
+        wire.cancel().await;
+        assert!(wire.heard('Z').await.starts_with("E 57014, Z "));
+        drop(busy);
+        moment().await;
+        wire.ask(&[query("ROLLBACK")]).await;
+        assert_eq!(wire.sql("SELECT a FROM t ORDER BY a").await, ["0", "1", "2", "3"]);
+        wire.close();
+    }
+
     /// What can't be followed (a message of a kind there is none of, a length no message has) ends its connection, and its
     /// transaction with it: a row that one had locked is another's to write.
     #[cfg(unix)]

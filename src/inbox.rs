@@ -24,6 +24,7 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
     let (kind, body) = r.inbox()?;
     let id = uuid::Uuid::new_v4();
     let (req, out) = (Path::from(format!("inbox/{id}.{kind}")), Path::from(format!("inbox/{id}.out")));
+    let way = crate::landing::under_way()?; // (there, any leader may take it: whoever stops its statement waits for the answer)
     store.put(&req, body.into()).await?;
     let mut ear = crate::terms::Ear::ring(store, holder, &id.to_string(), node.map(|n| &*n.node.claims)).await;
     let woke = wake.map(|(dir, node)| {
@@ -36,6 +37,7 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
             Ok(r) => {
                 let answer: Value = serde_json::from_slice(&r.bytes().await?)?;
                 let _ = store.delete(&out).await;
+                way.landed();
                 if let Some(w) = woke {
                     // (it answers, then checkpoints and lets go: the caller's next step may need the
                     // lake free, as DROP DATABASE of a branch just unpinned does)

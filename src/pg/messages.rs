@@ -7,6 +7,7 @@
 //! its timeout or a cancel request ends (`Pg::quiet`). What a cancel request says is heard in one place too, across the
 //! messages a COPY takes (`cancel`, in `Pg::messages`).
 use super::*;
+use crate::landing::Landing;
 use bytes::BytesMut;
 use futures::channel::oneshot::Receiver;
 use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
@@ -163,17 +164,15 @@ async fn asked(cancel: &mut Option<Receiver<()>>) {
 }
 
 /// `run`, unless a cancel request came (`cancel`): one that is there already, before anything of it runs, or one that comes
-/// while it does, which drops it.
-async fn unless<T>(cancel: &mut Option<Receiver<()>>, run: impl Future<Output = PgWireResult<T>>) -> PgWireResult<T> {
+/// while it does, which drops it, but not while a commit of it is on its way: then it answers what the commit does
+/// (`crate::landing`; `mark`: its connection's, `Backend::landing`).
+async fn unless<T>(mark: &std::sync::Mutex<Arc<Landing>>, cancel: &mut Option<Receiver<()>>, run: impl Future<Output = PgWireResult<T>>) -> PgWireResult<T> {
     use futures::FutureExt;
     if asked(cancel).now_or_never().is_some() {
         return Err(PgWireError::QueryCanceled);
     }
-    tokio::select! {
-        biased; // (what ran to its end before it was told to stop did so)
-        ran = run => ran,
-        () = asked(cancel) => Err(PgWireError::QueryCanceled),
-    }
+    let mark = Landing::next(&mut mark.lock().unwrap());
+    crate::landing::unless(mark, run, asked(cancel)).await.unwrap_or(Err(PgWireError::QueryCanceled))
 }
 
 impl Pg {
@@ -319,7 +318,7 @@ impl Pg {
                     M::Describe(d) => backend.on_describe(client, d).await?,
                     M::Execute(e) => {
                         *cancel = cancel_of(client).await;
-                        unless(cancel, backend.on_execute(client, e)).await? // (to its last row: one read in parts too, whose rows go with it)
+                        unless(&backend.landing, cancel, backend.on_execute(client, e)).await? // (to its last row: one read in parts too, whose rows go with it)
                     }
                     M::Close(c) => backend.on_close(client, c).await?,
                     M::Flush(f) => backend.on_flush(client, f).await?,
@@ -412,7 +411,7 @@ impl Backend {
         let rest = self.rest.lock().unwrap().take();
         if let Some(mut rest) = rest.filter(|r| r.next < r.statements.len()) { // (nothing is left to stop once a last COPY's rows are in)
             let run = Box::pin(self.each(client, &mut rest));
-            if unless(cancel, run).await? {
+            if unless(&self.landing, cancel, run).await? {
                 *self.rest.lock().unwrap() = Some(rest);
                 return Ok(());
             }
@@ -501,21 +500,31 @@ mod tests {
     use futures::channel::oneshot::channel;
 
     /// What a cancel request came before doesn't start: a Query's next statement, where it came as the COPY ahead of it wrote
-    /// its last rows. What ran to its end isn't told it was stopped, nor what no request was made of.
+    /// its last rows. What ran to its end isn't told it was stopped, nor what no request was made of, nor what commits as it comes.
     #[tokio::test]
     async fn a_cancel_that_is_there_already_stops_what_would_start() {
         let (asks, heard) = channel();
+        let mark = Default::default();
         asks.send(()).unwrap();
-        assert!(matches!(unless(&mut Some(heard), async { Ok(1) }).await, Err(PgWireError::QueryCanceled)));
+        assert!(matches!(unless(&mark, &mut Some(heard), async { Ok(1) }).await, Err(PgWireError::QueryCanceled)));
         let (asks, heard) = channel();
         let run = async move {
             asks.send(()).unwrap();
             Ok(2)
         };
-        assert!(matches!(unless(&mut Some(heard), run).await, Ok(2)));
+        assert!(matches!(unless(&mark, &mut Some(heard), run).await, Ok(2)));
         let (another, heard) = channel();
         drop(another);
-        assert!(matches!(unless(&mut Some(heard), async { Ok(3) }).await, Ok(3)));
-        assert!(matches!(unless(&mut None, async { Ok(4) }).await, Ok(4)));
+        assert!(matches!(unless(&mark, &mut Some(heard), async { Ok(3) }).await, Ok(3)));
+        assert!(matches!(unless(&mark, &mut None, async { Ok(4) }).await, Ok(4)));
+        let (asks, heard) = channel();
+        let run = async move {
+            let way = crate::landing::under_way().unwrap();
+            asks.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            way.landed();
+            Ok(5)
+        };
+        assert!(matches!(unless(&mark, &mut Some(heard), run).await, Ok(5)), "its commit was on its way");
     }
 }

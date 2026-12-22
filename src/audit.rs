@@ -335,6 +335,7 @@ fn refusal(m: &str) -> bool { ["permission denied", "needs a", "needs more right
 /// sent to is in scope while it runs (`ext::rooted`): every door's statement passes here, so each stores a
 /// client's relative LOCATION as the same file of the lake's.
 pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<&Principal>, sql: &str, f: impl Future<Output = std::result::Result<T, E>>) -> std::result::Result<T, E> {
+    crate::landing::goes_on().await; // (a script's next one, a CALL's: a stop that waited for a commit of the one before it stops it here)
     if round() {
         let _reading = crate::readings::running(&app.lake); // (its own, while it runs: `Call`)
         return f.await;
@@ -350,11 +351,14 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
         let _turn = quota.turn().await.map_err(|m| E::refusal("53000", m))?; // (insufficient_resources)
         let flag = Arc::new(AtomicBool::new(false)); // (set if the work is dropped first: a timeout drops it, inside the timeout)
         match quota.timeout {
-            Some(t) => tokio::time::timeout(t, stoppable(flag, f)).await.unwrap_or_else(|_| Err(E::refusal("57014", timed_out(&quota, t)))),
+            Some(t) => crate::landing::unless(crate::landing::Landing::inside(), Box::pin(stoppable(flag, f)), tokio::time::sleep(t)).await.unwrap_or_else(|| Err(E::refusal("57014", timed_out(&quota, t)))),
             None => stoppable(flag, f).await,
         }
     }))))))
     .await;
+    if out.is_ok() {
+        crate::landing::ended();
+    }
     stopped.0 = None;
     let took = start.elapsed();
     let message = out.as_ref().err().map(|e| e.to_string());
@@ -411,6 +415,7 @@ pub struct Held {
 impl Held {
     /// `sql`, the statement as `by` sent it, begun.
     pub async fn new<E: Refusal>(app: &App, by: &Principal, sql: &str) -> std::result::Result<Held, E> {
+        crate::landing::goes_on().await; // (as `statement` does)
         if app.members.cut_off() {
             return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into()));
         }

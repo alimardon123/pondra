@@ -5,10 +5,20 @@
 //! (a CREATE TABLE … AS, a script, a CALL) it is stopped as before its first, and says what it says there.
 //!
 //! What hands a commit over holds an [`UnderWay`] until the answer is in (`Sequencer::enqueue`, `Log::queued`,
-//! `Catalog::write_with`, a follower's posts to its leader), and whoever stops a statement runs it in [`unless`]. The wait ends
-//! as the commit's own does: with the store's last try, the log's end, or a dead leader's connection (its keep-alive). A
-//! statement nobody can stop has no mark. A future dropped whole, its client's connection gone, tells nobody anything.
+//! `Catalog::write_with`, another engine's table's [`commit`], and a follower's [`post`] to its leader), and whoever stops a
+//! statement runs it in [`unless`]. The wait ends as the commit's own does: with the store's last try, the log's end, or a dead leader's
+//! connection (its keep-alive). A statement nobody can stop has no mark. A future dropped whole, its client's connection gone,
+//! tells nobody anything.
+//!
+//! A mark is a count of the commits on their way and four words beside it, in one number, so none of them is read without the
+//! others. `STOPPED`: a stop and a commit handed over on another thread never pass each other. `LANDED`: from a commit's answer
+//! to its statement's there is work yet (a follower waits until it reads its own write, the audit log is written), and a stop
+//! there would say "canceled" of what is in. `ENDED`: a RETURNING's rows may take their client an hour to read, with
+//! nothing left to stop. `ASKED`: a stop that waits is heard where the statement goes on to its next commit (`goes_on`), not
+//! where the next look happens to fall, and by the leader that works a commit out (`post`).
+use crate::calls::{self, Call, Reply};
 use crate::clock::Instant;
+use crate::node_state::NodeState;
 use anyhow::Result;
 use std::future::Future;
 use std::pin::Pin;
@@ -29,8 +39,8 @@ const ASKED: u32 = 1 << 28;
 /// How many of its commits are on their way.
 const COUNT: u32 = ASKED - 1;
 
-/// How long a statement whose commit is in is given to end by itself before it counts as one with more to do (a materialized
-/// view made, then filled), and is stopped there: as long as a follower waits for its own write (`write::seen_here`).
+/// How long a statement whose commit is in is given to end by itself before it counts as one with more to do that doesn't say so
+/// (`goes_on`), and is stopped there: as long as a follower waits for its own write (`write::seen_here`).
 const MOMENT: Duration = Duration::from_secs(5);
 
 /// How often a stop that waits looks again: only while one waits, so the commits wake nobody.
@@ -63,6 +73,9 @@ impl Landing {
         }
         kept.clone()
     }
+
+    /// Does whoever stops it, or one it runs inside, wait for a commit of it?
+    fn asked(&self) -> bool { self.all().any(|m| m.at.load(SeqCst) & ASKED != 0) }
 
     /// It, and those it runs inside.
     fn all(&self) -> impl Iterator<Item = &Landing> { std::iter::successors(Some(self), |m| m.of.as_deref()) }
@@ -107,10 +120,14 @@ impl Landing {
 /// where no commit of it is on its way (`may_stop`): `run` is dropped then.
 pub async fn unless<T>(mark: Arc<Landing>, run: impl Future<Output = T>, stop: impl Future<Output = ()>) -> Option<T> {
     let run = THIS.scope(mark.clone(), run);
+    let stopped = async {
+        stop.await;
+        mark.may_stop().await
+    };
     tokio::select! {
         biased; // (what ran to its end before it was told to stop did so)
         ran = run => Some(ran),
-        () = async { stop.await; mark.may_stop().await } => None,
+        () = tokio::task::coop::unconstrained(stopped) => None, // (heard beside work that never waits, as tokio's `timeout` is)
     }
 }
 
@@ -147,6 +164,17 @@ impl Drop for UnderWay {
     fn drop(&mut self) { self.set(|at| at - 1) }
 }
 
+/// `put`, a commit made in one call (the next file of another engine's table, its catalog's commit), on its way until it says
+/// whether it is in: false where another writer's came first.
+pub async fn commit(put: impl Future<Output = Result<bool>>) -> Result<bool> {
+    let way = under_way()?;
+    let landed = put.await?;
+    if landed {
+        way.landed();
+    }
+    Ok(landed)
+}
+
 /// The answer to a commit handed over, as its receiver gives it, on its way until then (`way`; None: nothing its statement
 /// answers for).
 pub struct Answer<T> {
@@ -170,9 +198,16 @@ impl<T> Future for Answer<T> {
     }
 }
 
-/// The running statement goes on to another statement, or another write of its own: what landed before is no reason to wait.
-pub fn goes_on() {
-    let _ = THIS.try_with(|m| m.set(|at| at & !(LANDED | ENDED)));
+/// The running statement goes on to another statement, or another write of its own: what landed before is no reason to wait, and
+/// a stop that waited for it stops the statement here, between the two.
+pub async fn goes_on() {
+    let on = |m: &Arc<Landing>| {
+        m.set(|at| at & !(LANDED | ENDED));
+        m.asked()
+    };
+    if THIS.try_with(on).unwrap_or(false) {
+        std::future::pending::<()>().await // (dropped by whoever waits: `unless`)
+    }
 }
 
 /// The running statement ended well: with a commit of it in, whoever stops it now is too late, however long its client takes
@@ -181,11 +216,55 @@ pub fn ended() {
     let _ = THIS.try_with(|m| m.set(|at| if at & LANDED != 0 { at | ENDED } else { at }));
 }
 
-/// Ends once whoever stops the running statement waits for a commit of it; never where nobody can stop it. For a commit another
-/// node still works out (`write::post_as`), which only that node can tell is on its way.
-pub async fn asked() {
-    let Some(mark) = this() else { return std::future::pending().await };
-    while mark.all().all(|m| m.at.load(SeqCst) & ASKED == 0) {
+/// The header a commit's post to its leader carries: a name of its own for it, by which a stop reaches it there (`post`).
+pub const NAMED: &str = "x-pondra-named";
+
+/// Sends `call`, a commit its leader works out and hands over (a change, a transaction's COMMIT, a flush), to `to`, and gives its
+/// answer; it is on its way until then. Whether it was handed over yet only the leader can tell, so a stop that waits for it is
+/// passed on to the leader (`tell`), which stops it as it would a statement of its own (`peers::named`): what it answers is then
+/// the truth here too. Nothing more is sent for a statement nobody stops, but its name.
+pub async fn post(node: &NodeState, to: &str, call: Call) -> Result<Reply> {
+    let way = under_way()?;
+    let Some(mark) = way.0.clone() else { return calls::call(node, to, call).await };
+    let name = uuid::Uuid::new_v4().simple().to_string();
+    let mut sent = std::pin::pin!(calls::call(node, to, call.header(NAMED, name.as_str())));
+    let (reply, told) = tokio::select! {
+        biased;
+        reply = &mut sent => (reply?, false),
+        told = tell(node, to, &mark, &name) => {
+            if !told {
+                drop(way); // (it can't be told: the statement is stopped here, whatever becomes of the post, as before)
+                return sent.await;
+            }
+            (sent.await?, true)
+        }
+    };
+    if reply.ok() {
+        way.landed();
+    } else if told && reply.sqlstate.as_deref() == Some("57014") {
+        drop(way); // (stopped there with nothing written: whoever stops it here says so in its own words)
+        std::future::pending::<()>().await;
+    }
+    Ok(reply)
+}
+
+/// Once whoever stops the statement marked `mark` waits, tells the leader at `to` to stop the post named `name`: true once it
+/// heard it. False where it can't be told: a release from before this, or a sign-in that may not (a joined page's).
+async fn tell(node: &NodeState, to: &str, mark: &Landing, name: &str) -> bool {
+    while !mark.asked() {
+        tokio::time::sleep(LOOK * 10).await;
+    }
+    loop {
+        let call = Call::post(format!("/cluster/stop/{name}"), bytes::Bytes::new()).timeout(MOMENT);
+        if let Ok(r) = calls::call(node, to, call).await {
+            if matches!(r.status, 401 | 403 | 404) {
+                return false;
+            }
+            if r.json().await.unwrap_or(false) {
+                return true;
+            }
+        }
+        // (the post isn't there yet, or its answer is on its way; where the leader answers nothing, the post's own error comes)
         tokio::time::sleep(LOOK * 10).await;
     }
 }
@@ -226,9 +305,8 @@ mod tests {
         let two = async {
             commit(3, 1_000).await?;
             handed.fetch_add(1, SeqCst);
-            goes_on(); // (as a script's next statement does)
-            ms(100).await;
-            handed.fetch_add(1, SeqCst);
+            goes_on().await; // (as a script's next statement does)
+            handed.fetch_add(1, SeqCst); // (nothing of it runs, however soon it would hand its own over)
             commit(4, 0).await
         };
         assert!(stopped(two).await.is_none(), "between two: stopped once the first is in");

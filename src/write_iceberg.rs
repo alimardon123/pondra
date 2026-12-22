@@ -31,7 +31,7 @@ async fn columns(lake: &Lake, spec: &crate::ext_names::Spec, scope: &crate::righ
 /// False: another writer made one first.
 async fn make(lake: &Lake, root: &str, columns: &[(String, String)], scope: &crate::rights::Scope) -> Result<bool> {
     let body = crate::iceberg::empty(root, columns, crate::log::now_ms()).context("a column's type has no Iceberg equivalent")?.to_string();
-    if !put_new(lake, &format!("{root}/metadata/v1.metadata.json"), body.into_bytes(), scope).await? {
+    if !crate::landing::commit(put_new(lake, &format!("{root}/metadata/v1.metadata.json"), body.into_bytes(), scope)).await? {
         return Ok(false);
     }
     let (store, hint) = crate::ext::store(lake, &format!("{root}/metadata/version-hint.text"), scope).await?;

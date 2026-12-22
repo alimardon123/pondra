@@ -1235,7 +1235,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
                 let go = CALLER.scope(caller.clone(), crate::statement::run_rows(app, req, crate::statement::How { job: Some(&job), ..crate::statement::How::NONE }, who.clone()));
                 let (out, said) = crate::routines::with_notices(async {
                     match task.with.timeout {
-                        Some(s) => tokio::time::timeout(Duration::from_secs(s), go).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {s} s"))),
+                        Some(s) => crate::landing::unless(crate::landing::Landing::inside(), Box::pin(go), tokio::time::sleep(Duration::from_secs(s))).await.unwrap_or_else(|| Err(anyhow::anyhow!("timed out after {s} s"))),
                         None => go.await,
                     }
                 })

@@ -31,7 +31,7 @@ async fn columns(lake: &Lake, spec: &crate::ext_names::Spec, scope: &crate::righ
 async fn make(lake: &Lake, root: &str, name: &str, columns: &[(String, String)], scope: &crate::rights::Scope) -> Result<bool> {
     let schema = crate::delta::schema_string(columns).context("a column's type has no Delta equivalent")?;
     let actions = [crate::delta::protocol(&schema, false), crate::delta::metadata(&uuid::Uuid::new_v4().to_string(), name, &schema, crate::log::now_ms(), false)];
-    put_new(lake, &format!("{root}/_delta_log/00000000000000000000.json"), actions.iter().map(|a| a.to_string() + "\n").collect::<String>().into_bytes(), scope).await
+    crate::landing::commit(put_new(lake, &format!("{root}/_delta_log/00000000000000000000.json"), actions.iter().map(|a| a.to_string() + "\n").collect::<String>().into_bytes(), scope)).await
 }
 
 /// Writer features handled here (Delta's protocol, writer version 7).
@@ -104,7 +104,7 @@ async fn delta(lake: &Lake, root: &str, rows: Rows, job: &str, replace: bool, sc
         });
         let actions = std::iter::once(json!({"commitInfo": info})).chain([json!({"txn": {"appId": app, "version": 0, "lastUpdated": now}})]).chain(removes).chain(adds.iter().cloned());
         let body = actions.map(|a| a.to_string()).collect::<Vec<_>>().join("\n") + "\n";
-        match put_new(lake, &format!("{root}/_delta_log/{version:020}.json"), body.into_bytes(), scope).await? {
+        match crate::landing::commit(put_new(lake, &format!("{root}/_delta_log/{version:020}.json"), body.into_bytes(), scope)).await? {
             true => return Ok(json!({"rows": rows, "version": version})),
             false => {
                 // Another writer took this version: after it, unless it changed what we wrote for.

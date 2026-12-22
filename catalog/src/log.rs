@@ -8,7 +8,7 @@
 //!   numbers every flush as a log segment and commits them all, with the producers' seqs, in ONE
 //!   catalog write. Producers are acked only after that.
 use crate::calls;
-use crate::landing::{Answer, UnderWay};
+use crate::landing::Answer;
 use crate::store::*;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -257,12 +257,11 @@ impl Flush {
         self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty()
     }
 
-    /// Its statement's commit on its way (`landing::under_way`), where it writes something a statement answers for: not where
-    /// it only takes numbers, ids or a sequence's values, or is a barrier, which a stopped statement leaves behind unused.
-    fn under_way(&self) -> Result<Option<UnderWay>> {
+    /// Does it write something a statement answers for (`landing`)? Not where it only takes numbers, ids or a sequence's
+    /// values, or is a barrier, which a stopped statement leaves behind unused.
+    fn answered_for(&self) -> bool {
         let takes = self.sequence.as_ref().is_none_or(|op| matches!(op, crate::sequencer::Op::Take { .. }));
-        let nothing = takes && self.parts.is_empty() && self.filed.is_empty() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty();
-        if nothing { Ok(None) } else { crate::landing::under_way().map(Some) }
+        !(takes && self.parts.is_empty() && self.filed.is_empty() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty())
     }
 }
 
@@ -481,10 +480,9 @@ impl To {
         match self {
             To::Local(seq) => seq.submit(f).await,
             To::Leader(addr, untaken, node) => {
-                let way = f.under_way()?;
-                let outcome = led(addr, calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?)).await.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await?;
-                way.into_iter().for_each(UnderWay::landed);
-                Ok(outcome)
+                let call = calls::Call::post("/cluster/commit", encode_flush(&f)?);
+                let reply = if f.answered_for() { crate::landing::post(node, addr, call).await } else { calls::call(node, addr, call).await };
+                led(addr, reply.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await
             }
         }
     }
@@ -1036,7 +1034,8 @@ impl Sequencer {
     pub async fn enqueue(&self, f: Flush) -> Result<Answer<Outcome>> {
         let (reply, rx) = oneshot::channel();
         let place = self.tx.reserve().await.map_err(|_| anyhow!("sequencer stopped"))?;
-        let answer = Answer::new(rx, f.under_way()?); // (once queued, it lands whoever waits for it)
+        let way = f.answered_for().then(crate::landing::under_way).transpose()?;
+        let answer = Answer::new(rx, way); // (once queued, it lands whoever waits for it)
         place.send((f, reply));
         Ok(answer)
     }
