@@ -165,10 +165,19 @@ pub struct UnderWay(Option<Arc<Landing>>);
 
 pub fn under_way() -> Result<UnderWay> {
     match this() {
-        Some(mark) if !mark.more() => Err(crate::codes::coded("57014", "canceling statement: it was stopped before its commit")),
+        Some(mark) if !mark.more() => Err(before_its_commit()),
         mark => Ok(UnderWay(mark)),
     }
 }
+
+/// Refused (57014) in what still runs of a statement that was stopped, as a commit of it is (`under_way`): for what a statement
+/// leaves with a transaction, whose COMMIT is another's.
+pub fn stands() -> Result<()> {
+    let stopped = THIS.try_with(|m| m.all().any(|m| m.at.load(SeqCst) & STOPPED != 0)).unwrap_or(false);
+    if stopped { Err(before_its_commit()) } else { Ok(()) }
+}
+
+fn before_its_commit() -> anyhow::Error { crate::codes::coded("57014", "canceling statement: it was stopped before its commit") }
 
 /// Is `e` `under_way`'s refusal: a commit never handed over, as its statement was stopped before?
 pub fn stopped(e: &anyhow::Error) -> bool { crate::codes::of(e) == "57014" }

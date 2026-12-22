@@ -17,7 +17,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    under the lake's lock: the conflict check (40001), then `change::appends` for every table, one
    `change::submit`. Its default is READ COMMITTED: each statement reads the newest commit, and its
    writes take row locks on the leader (ADR-067, invariants 322–325); REPEATABLE READ is the
-   snapshot of its first statement. `tools/harness.py begin`; `tools/bench/pgbench.py`.
+   snapshot of its first statement. A statement writes in its own transaction alone (`txn::its_own`): the one it began in,
+   or one the statements sent with it began since. One begun outside it, or stopped, is refused where it comes to write
+   (`with_own`) and where it keeps its rows (`still`); a new thing a transaction keeps asks the same.
+   `tools/harness.py begin`; `tools/bench/pgbench.py`; `a_statement_keeps_nothing_in_a_transaction_that_isnt_its_own`.
 188. **A session's settings are checked as they are set, and travel with its queries only**
    (`set.rs`, round 31): `SET datafusion.*` is validated against DataFusion's options and
    applied in `query::session_for` (and `write::declared`); a session that has any runs its queries
