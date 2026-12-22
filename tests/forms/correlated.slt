@@ -2260,6 +2260,13 @@ SELECT v, count(*) AS n FROM (SELECT coalesce(g, -0.5) AS v FROM ot) q GROUP BY 
 ----
 -0.5 1
 
+# (a window over a LATERAL join, beside a constant from a subquery: the join answers its own columns alone)
+query I
+SELECT (SELECT count(o) FROM (VALUES (0), (1)) AS v(o)) AS a FROM oc EXCEPT ALL SELECT q.o FROM (SELECT count(*) OVER (PARTITION BY t.g ORDER BY l.x) AS n, 1 AS o FROM ot t LEFT JOIN LATERAL (SELECT 3 AS x FROM oc WHERE oc.a > t.id) l ON true) q ORDER BY 1
+----
+2
+2
+
 statement ok
 DROP TABLE ot
 
