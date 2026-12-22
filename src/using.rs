@@ -270,14 +270,17 @@ pub(crate) fn value(columns: &[Expr]) -> Expr {
 }
 
 /// `part` in the type it has in common with `other`, as a CASE types it, which plans as a cast of the column where one is
-/// needed: Postgres's shared column of an `int` and a `bigint` is a `bigint`. The column itself where the two types are one
-/// or aren't known, and beside a text, which Postgres compares with nothing else.
+/// needed: Postgres's shared column of an `int` and a `bigint` is a `bigint`. A CASE has its first arm's type until the
+/// planner makes its arms' one, and a correlated subquery's join is made for that: so the first, never read, is a COALESCE of
+/// the two, which has the common type from the start. The column itself where the two types are one or aren't known, and
+/// beside a text, which Postgres compares with nothing else.
 fn common(part: &Part, other: &Part) -> Vec<Expr> {
     if [&part.typed, &other.typed].iter().any(|t| t.is_empty() || *t == "text") || part.typed == other.typed {
         return part.of.clone();
     }
-    let when = ast::CaseWhen { condition: Expr::value(ast::Value::Boolean(true)), result: value(&part.of) };
-    vec![Expr::Case { case_token: ast::helpers::attached_token::AttachedToken::empty(), end_token: ast::helpers::attached_token::AttachedToken::empty(), operand: None, conditions: vec![when], else_result: Some(Box::new(value(&other.of))) }]
+    let both: Vec<Expr> = part.of.iter().chain(&other.of).cloned().collect();
+    let never = ast::CaseWhen { condition: Expr::value(ast::Value::Boolean(false)), result: value(&both) };
+    vec![Expr::Case { case_token: ast::helpers::attached_token::AttachedToken::empty(), end_token: ast::helpers::attached_token::AttachedToken::empty(), operand: None, conditions: vec![never], else_result: Some(Box::new(value(&part.of))) }]
 }
 
 fn binary(left: Expr, op: BinaryOperator, right: Expr) -> Expr { Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right) } }
@@ -429,7 +432,7 @@ fn star(o: &WildcardAdditionalOptions, shown: &[Shown]) -> Option<Vec<SelectItem
 /// (`aliased`).
 fn spread(items: &mut Vec<SelectItem>, shown: &[Shown], aliased: &[String]) -> bool {
     let made: HashSet<String> = items.iter().filter_map(|i| if let SelectItem::ExprWithAlias { alias, .. } = i { Some(ident(alias)) } else { None }).collect();
-    let (mut unknown, mut whole) = (false, HashSet::new());
+    let (mut unknown, mut whole) = (false, HashMap::new());
     let mut each = |item: &SelectItem| -> Option<Vec<SelectItem>> {
         let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) = item else { return None };
         let (r, options) = (named(n, shown)?, Options::of(o)?);
@@ -438,9 +441,9 @@ fn spread(items: &mut Vec<SelectItem>, shown: &[Shown], aliased: &[String]) -> b
         if !cols.iter().any(|(c, _)| made.contains(c)) || cols.iter().any(|(c, _)| c.is_empty()) {
             return None;
         }
-        let names: HashSet<&String> = cols.iter().map(|(c, _)| c).collect();
-        if names.len() < cols.len() {
-            whole.extend(names.into_iter().cloned());
+        let times = |c: &String| cols.iter().filter(|(x, _)| x == c).count();
+        if cols.iter().any(|(c, _)| times(c) > 1) {
+            whole.extend(cols.iter().map(|(c, _)| (c.clone(), times(c))));
             return None;
         }
         Some(cols.iter().map(|(c, _)| match options.replaces(c) {
@@ -449,12 +452,13 @@ fn spread(items: &mut Vec<SelectItem>, shown: &[Shown], aliased: &[String]) -> b
         }).collect())
     };
     *items = std::mem::take(items).into_iter().flat_map(|i| each(&i).unwrap_or_else(|| vec![i])).collect();
-    let given = |n: &String| made.contains(n) || shown.iter().any(|s| matches!(s, Shown::Own(r) if r.cols.iter().flatten().any(|(c, _)| c == n)));
+    let own: Vec<&String> = shown.iter().filter_map(|s| if let Shown::Own(r) = s { r.cols.as_ref() } else { None }).flatten().map(|(c, _)| c).collect();
     for item in items {
         let SelectItem::ExprWithAlias { alias, .. } = item else { continue };
         let name = ident(alias);
-        if whole.contains(&name) {
-            let free = (1..).map(|n| format!("{name}_{n}")).find(|n| !given(n) && whole.insert(n.clone()));
+        if let Some(times) = whole.get(&name) {
+            // (past those the relation's own columns of the name may have: `k`, `k_1`)
+            let free = (*times..).map(|n| format!("{name}_{n}")).find(|n| !made.contains(n) && !own.contains(&n));
             *alias = ident_for(&free.unwrap_or(name));
         }
     }
@@ -893,9 +897,9 @@ mod tests {
             ("SELECT K, k + 1, (k) FROM l FULL JOIN r USING (k) WHERE k > 0", "SELECT COALESCE(l.k, r.k) AS k, COALESCE(l.k, r.k) + 1 AS \"k + 1\", (COALESCE(l.k, r.k)) AS \"k_1\" FROM l FULL JOIN r USING(k) WHERE COALESCE(l.k, r.k) > 0"),
             ("SELECT l.k, r.k FROM l FULL JOIN r USING (k)", "SELECT l.k, r.k FROM l FULL JOIN r USING(k)"),
             // (two types: their common one, as a CASE has it; a text and another have none)
-            ("SELECT k FROM l JOIN big USING (k)", "SELECT CASE WHEN true THEN l.k ELSE big.k END AS k FROM l JOIN big USING(k)"),
-            ("SELECT k / 2 FROM (SELECT k AS k FROM big) AS q RIGHT JOIN l AS o USING (k)", "SELECT CASE WHEN true THEN o.k ELSE q.k END / 2 AS \"k / 2\" FROM (SELECT k AS k FROM big) AS q RIGHT JOIN l AS o USING(k)"),
-            ("SELECT k FROM l FULL JOIN big USING (k) JOIN big AS e USING (k)", "SELECT CASE WHEN true THEN COALESCE(l.k, big.k) ELSE e.k END AS k FROM l FULL JOIN big USING(k) JOIN big AS e ON COALESCE(l.k, big.k) = e.k"),
+            ("SELECT k FROM l JOIN big USING (k)", "SELECT CASE WHEN false THEN COALESCE(l.k, big.k) ELSE l.k END AS k FROM l JOIN big USING(k)"),
+            ("SELECT k / 2 FROM (SELECT k AS k FROM big) AS q RIGHT JOIN l AS o USING (k)", "SELECT CASE WHEN false THEN COALESCE(o.k, q.k) ELSE o.k END / 2 AS \"k / 2\" FROM (SELECT k AS k FROM big) AS q RIGHT JOIN l AS o USING(k)"),
+            ("SELECT k FROM l FULL JOIN big USING (k) JOIN big AS e USING (k)", "SELECT CASE WHEN false THEN COALESCE(l.k, big.k, e.k) ELSE COALESCE(l.k, big.k) END AS k FROM l FULL JOIN big USING(k) JOIN big AS e ON COALESCE(l.k, big.k) = e.k"),
             ("SELECT k FROM l JOIN txt USING (k)", "SELECT l.k FROM l JOIN txt USING(k)"),
             // (a chain: a join whose key is already one column of two is by its value)
             ("SELECT k FROM l JOIN r USING (k) JOIN c USING (k) WHERE k > 1", "SELECT l.k FROM l JOIN r USING(k) JOIN c ON l.k = c.k WHERE l.k > 1"),
@@ -913,7 +917,7 @@ mod tests {
             ("SELECT l.*, k FROM l FULL JOIN r USING (k)", "SELECT l.a, l.k, l.x, COALESCE(l.k, r.k) AS \"k_1\" FROM l FULL JOIN r USING(k)"),
             ("SELECT * FROM l FULL JOIN r USING (k), big", "SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k), big.k AS \"k_1\", big.w FROM l FULL JOIN r USING(k), big"),
             // (a relation with the name twice can't be written out by it: it keeps its `*`, and the COALESCE takes the other name)
-            ("SELECT * FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big USING (k)) ON true", "SELECT q.*, COALESCE(r.k, big.k) AS k_1, r.* EXCLUDE (k), big.* EXCLUDE (k) FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big USING(k)) ON true"),
+            ("SELECT * FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big USING (k)) ON true", "SELECT q.*, COALESCE(r.k, big.k) AS k_2, r.* EXCLUDE (k), big.* EXCLUDE (k) FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big USING(k)) ON true"),
             // (ORDER BY reads the answer's column first, and the FROM's inside an expression or by a DISTINCT ON)
             ("SELECT b AS k FROM l RIGHT JOIN r USING (k) ORDER BY k, k + 1", "SELECT b AS k FROM l RIGHT JOIN r USING(k) ORDER BY k, r.k + 1"),
             ("SELECT DISTINCT ON (k) k, b FROM l RIGHT JOIN r USING (k) ORDER BY k, b DESC", "SELECT DISTINCT ON (r.k) r.k, b FROM l RIGHT JOIN r USING(k) ORDER BY r.k, b DESC"),

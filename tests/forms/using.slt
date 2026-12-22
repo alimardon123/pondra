@@ -390,6 +390,18 @@ SELECT m, k / 2 = 1.5 FROM ul FULL JOIN ur USING (k) JOIN un USING (k) JOIN uc U
 3 true
 3 true
 
+# (a subquery beside it reads it in that type)
+query IB rowsort
+SELECT a, j.k / 4 = 0.5 FROM (SELECT a, k FROM ul JOIN un USING (k)) j WHERE EXISTS (SELECT 1 FROM ur WHERE ur.k = j.k)
+----
+20 true
+
+query IB rowsort
+SELECT b, j.k / 4 = 0.75 FROM (SELECT b, k FROM un RIGHT JOIN ur USING (k)) j WHERE EXISTS (SELECT 1 FROM uc WHERE uc.k = j.k)
+----
+300 true
+301 true
+
 # Names in common found among a function's rows, a VALUES list's and a recursive query's own
 query IIT rowsort
 SELECT * FROM ul NATURAL RIGHT JOIN generate_series(2, 3) AS g(k)
