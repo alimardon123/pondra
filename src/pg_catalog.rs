@@ -271,6 +271,7 @@ struct Rel {
     read_as_view: bool, // (a history view: read as a view of its versions, `views::history_view`, so `information_schema` says VIEW)
     columns: Vec<(String, DataType, bool, Option<String>)>, // name, type, not null, default
     key: Vec<String>,
+    key_name: String, // (the key's, where its statement gave it one: `key_called`)
     sql: Option<String>, // a view's definition
     identity: BTreeMap<String, crate::seq::Identity>, // identity columns, by name (`attidentity`)
     constraints: Vec<crate::constraints::Constraint>, // UNIQUE, and keys said NOT ENFORCED (SQL's names)
@@ -294,6 +295,9 @@ impl Rel {
             }
         }
     }
+
+    /// What its key is called (`table_record::pkey`): asked of one with a key.
+    fn key_called(&self) -> String { crate::table_record::pkey(&self.key_name, &self.name) }
 
     /// A view's query as Postgres says one, its `;` with it (pg_dump takes the last character off to write `CREATE VIEW`).
     fn definition(&self) -> Option<String> { self.sql.as_ref().map(|q| format!("{};", q.trim_end().trim_end_matches(';'))) }
@@ -775,7 +779,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
             true => l.columns().filter_map(|(c, _)| Some((c.to_string(), notes.get(&format!("{column_notes}{}", m.stored(c)?))?.clone()))).collect(),
             false => BTreeMap::new(),
         };
-        rels.push(Rel { oid: table_oid(name), schema: schema.into(), name: table.into(), kind, read_as_view: m.history.is_some(), columns: cols, key: l.key.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: m.kept_by().is_none().then(|| rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes }); // (another format keeps its rows: unknown)
+        rels.push(Rel { oid: table_oid(name), schema: schema.into(), name: table.into(), kind, read_as_view: m.history.is_some(), columns: cols, key: l.key.clone(), key_name: l.key_name.clone(), sql: scope.shows_code().then(|| mvs.get(name).cloned()).flatten(), identity: l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: if kind == 'm' { scope.shows_code().then(|| l.constraints.clone()).unwrap_or_default() } else { l.constraints.clone() }, checks: l.checks.clone(), typed, comment, comments, rows: m.kept_by().is_none().then(|| rows + sealed.rows + logged.get(name).copied().unwrap_or(0)), bytes: bytes + sealed.bytes }); // (another format keeps its rows: unknown)
     }
     crate::query::mark("catalog's tables listed");
     let views = crate::ddl::QUERIES.all(&lake.cat).await?;
@@ -809,7 +813,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         };
         let comment = notes.get(&format!("relation/{name}")).cloned();
         let comments = cols.iter().filter_map(|(c, ..)| Some((c.clone(), notes.get(&format!("column/{name}/{c}"))?.clone()))).collect();
-        rels.push(Rel { oid: table_oid(name), schema: schema.into(), name: view.into(), kind: 'v', read_as_view: false, columns: cols, key: vec![], sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), identity: Default::default(), constraints: scope.shows_code().then(|| v.facts.clone()).unwrap_or_default(), checks: vec![], typed: BTreeMap::new(), comment, comments, rows: Some(0), bytes: 0 });
+        rels.push(Rel { oid: table_oid(name), schema: schema.into(), name: view.into(), kind: 'v', read_as_view: false, columns: cols, key: vec![], key_name: String::new(), sql: scope.shows_code().then(|| crate::views::shown(&v.sql)), identity: Default::default(), constraints: scope.shows_code().then(|| v.facts.clone()).unwrap_or_default(), checks: vec![], typed: BTreeMap::new(), comment, comments, rows: Some(0), bytes: 0 });
     }
     crate::query::mark("catalog's views planned");
     // A user granted some tables sees those, and of one granted by columns those columns, by every listing's rule
@@ -860,10 +864,10 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let (temp_tables, temp_views) = crate::temp::listed();
     for (name, meta) in temp_tables {
         // (a temporary table is shown as a lake table is: its key, NOT NULL, defaults and checks)
-        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'r', read_as_view: false, columns: table_columns(&meta, &mut read), key: meta.key.clone(), sql: None, identity: Default::default(), constraints: vec![], checks: meta.checks.clone(), typed: held_types(&meta).collect(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
+        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'r', read_as_view: false, columns: table_columns(&meta, &mut read), key: meta.key.clone(), key_name: meta.key_name.clone(), sql: None, identity: Default::default(), constraints: vec![], checks: meta.checks.clone(), typed: held_types(&meta).collect(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
     }
     for (name, sql) in temp_views {
-        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'v', read_as_view: false, columns: vec![], key: vec![], sql: Some(sql), identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
+        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'v', read_as_view: false, columns: vec![], key: vec![], key_name: String::new(), sql: Some(sql), identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
     }
     // Sequences (`sq/`): relations of their own, which an identity column counts by. One whose options
     // don't make sense (none can be made) is left out.
@@ -1198,7 +1202,7 @@ fn unique_index(r: &Rel, c: &crate::constraints::Constraint) -> u32 { oid("uq", 
 fn unique_of(t: &Rel, columns: &[String]) -> Option<(String, u32)> {
     use crate::constraints::Kind;
     if !t.key.is_empty() && t.key == columns {
-        return Some((format!("{}_pkey", t.name), key_index(t)));
+        return Some((t.key_called(), key_index(t)));
     }
     let c = t.constraints.iter().find(|c| c.kind != Kind::ForeignKey && c.columns == columns)?;
     Some((c.name.clone(), if c.enforced && c.kind == Kind::Unique { unique_index(t, c) } else { 0 }))
@@ -1292,7 +1296,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                 f4(match r.rows { Some(rows) if r.kind != 'v' => rows as f32, _ => -1.0 }), i4(0), o(0), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(false), s(if r.schema == TEMP { "t" } else { "p" }), s(r.kind.to_string()), i2(r.columns.len() as i16), i2(r.checks.len() as i16),
                 b(r.kind == 'v'), b(linked.contains(&r.oid)), b(false), b(false), b(false), b(true), s("d"), b(false), o(0), o(0), o(0), n(), n(), n()]);
             if !r.key.is_empty() {
-                classes.push(vec![o(oid("i", &format!("{}.{}", r.schema, r.name))), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), o(0), o(0), o(owner), o(403), o(0), o(0), i4(1), f4(r.rows.map_or(-1.0, |rows| rows as f32)),
+                classes.push(vec![o(oid("i", &format!("{}.{}", r.schema, r.name))), s(r.key_called()), o(ns(&r.schema)), o(0), o(0), o(owner), o(403), o(0), o(0), i4(1), f4(r.rows.map_or(-1.0, |rows| rows as f32)),
                     i4(0), o(0), b(false), b(false), s("p"), s("i"), i2(r.key.len() as i16), i2(0), b(false), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
             }
         }
@@ -1399,7 +1403,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                 ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(3124)).collect::<Vec<_>>(), &OID)), i2s(&at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
             // (a materialized view's key says no index: Postgres's have an index and no key, so pg_dump writes that alone)
             let by = if r.kind == 'm' { 0 } else { oid("i", &full) };
-            constraints.push(vec![o(oid("c", &full)), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), s("p"), b(false), b(false), b(true), o(r.oid), o(0), o(by), o(0), o(0), s(" "), s(" "), s(" "),
+            constraints.push(vec![o(oid("c", &full)), s(r.key_called()), o(ns(&r.schema)), s("p"), b(false), b(false), b(true), o(r.oid), o(0), o(by), o(0), o(0), s(" "), s(" "), s(" "),
                 b(true), i4(0), b(true), i2s(&at), n(), n(), n(), n(), n(), n(), n(), b(true)]);
         }
         for i in &l.indexes {
@@ -1471,7 +1475,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             rel_rows('r').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty()), b(false), b(linked.contains(&r.oid)), b(false)]).collect()
         });
     let mut listed: Vec<Vec<ScalarValue>> = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| {
-        let index = format!("{}_pkey", r.name);
+        let index = r.key_called();
         vec![s(r.schema.clone()), s(r.name.clone()), s(index.clone()), n(), s(unique_def(&index, r, &r.key))]
     }).collect();
     listed.extend(l.indexes.iter().map(|i| vec![s(i.schema.clone()), s(i.table_name.clone()), s(i.name.clone()), n(), s(i.def.clone())]));
@@ -1737,9 +1741,9 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     // Each table's key, then its declared constraints, as the standard lists them.
     let yes = |b: bool| s(if b { "YES" } else { "NO" });
     let keyed: Vec<&Rel> = l.rels.iter().filter(|r| !r.key.is_empty()).collect();
-    let mut table_constraints: Vec<Vec<ScalarValue>> = keyed.iter().map(|r| vec![db(), s(r.schema.clone()), s(format!("{}_pkey", r.name)), db(), s(r.schema.clone()), s(r.name.clone()), s("PRIMARY KEY"), s("NO"), s("NO"), s("YES"), n()]).collect();
-    let mut key_columns: Vec<Vec<ScalarValue>> = keyed.iter().flat_map(|r| r.key.iter().enumerate().map(move |(i, k)| (r, i, k))).map(|(r, i, k)| vec![db(), s(r.schema.clone()), s(format!("{}_pkey", r.name)), db(), s(r.schema.clone()), s(r.name.clone()), s(k.clone()), i4(i as i32 + 1), n()]).collect();
-    let mut used: Vec<Vec<ScalarValue>> = keyed.iter().flat_map(|r| r.key.iter().map(move |k| (r, k))).map(|(r, k)| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(k.clone()), db(), s(r.schema.clone()), s(format!("{}_pkey", r.name))]).collect();
+    let mut table_constraints: Vec<Vec<ScalarValue>> = keyed.iter().map(|r| vec![db(), s(r.schema.clone()), s(r.key_called()), db(), s(r.schema.clone()), s(r.name.clone()), s("PRIMARY KEY"), s("NO"), s("NO"), s("YES"), n()]).collect();
+    let mut key_columns: Vec<Vec<ScalarValue>> = keyed.iter().flat_map(|r| r.key.iter().enumerate().map(move |(i, k)| (r, i, k))).map(|(r, i, k)| vec![db(), s(r.schema.clone()), s(r.key_called()), db(), s(r.schema.clone()), s(r.name.clone()), s(k.clone()), i4(i as i32 + 1), n()]).collect();
+    let mut used: Vec<Vec<ScalarValue>> = keyed.iter().flat_map(|r| r.key.iter().map(move |k| (r, k))).map(|(r, k)| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(k.clone()), db(), s(r.schema.clone()), s(r.key_called())]).collect();
     let mut referential = vec![];
     for r in &l.rels {
         for c in &r.constraints {
@@ -2014,7 +2018,7 @@ fn reg_objects(l: &Lakes, kind: &str) -> Vec<(u32, String, String, String)> {
     match kind {
         "regclass" => {
             let tables = l.rels.iter().map(|r| plain(r.oid, &r.schema, &r.name));
-            let keys = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| plain(key_index(r), &r.schema, &format!("{}_pkey", r.name)));
+            let keys = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| plain(key_index(r), &r.schema, &r.key_called()));
             let indexes = l.indexes.iter().map(|i| plain(i.oid, &i.schema, &i.name));
             let sequences = l.sequences.iter().map(|q| plain(q.oid, &q.schema, &q.name));
             let unread = l.rights.unread.iter().map(|(oid, schema, name)| plain(*oid, schema, name));
@@ -2632,7 +2636,7 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         Ok(texts_out((0..n).map(|i| declared.get(&(v[i]? as u32)).cloned())))
     }));
     // (an index's definition, or its `n`th key alone: `pg_get_indexdef(index, n, pretty)`, '' for a key it hasn't)
-    let keyed = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), (unique_def(&format!("{}_pkey", r.name), r, &r.key), idents(&r.key))));
+    let keyed = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), (unique_def(&r.key_called(), r, &r.key), idents(&r.key))));
     let indexes: BTreeMap<u32, (String, Vec<String>)> = keyed.chain(l.indexes.iter().map(|i| (i.oid, (i.def.clone(), i.keys.clone())))).collect();
     ctx.register_udf(udf("pg_get_indexdef", to_text, move |a, n| {
         let (v, key) = (int_arg(&a[0])?, a.get(1).map(int_arg).transpose()?);
@@ -4131,7 +4135,7 @@ mod tests {
         Rel {
             oid: oid("r", name), schema: schema.into(), name: table.into(), kind, read_as_view: false,
             columns: vec![("id".into(), DataType::Int64, true, None), ("region".into(), DataType::Utf8, false, None)],
-            key: vec![], sql: None, identity: BTreeMap::new(), constraints: vec![], checks: vec![], typed: BTreeMap::new(),
+            key: vec![], key_name: String::new(), sql: None, identity: BTreeMap::new(), constraints: vec![], checks: vec![], typed: BTreeMap::new(),
             comment: None, comments: BTreeMap::new(), rows: Some(rows), bytes: if kind == 'v' { 0 } else { 4096 },
         }
     }

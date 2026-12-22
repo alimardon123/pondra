@@ -6,10 +6,10 @@
 //!
 //! Every other method is GenericDialect's (`generic!`), and so is its `TypeId`, which sqlparser's `dialect_of!` asks.
 //! The corpus test holds the two to one reading of every text generic reads. Both read a column named `index` or `key`
-//! as a column, where generic reads MySQL's index (`columns_named`).
+//! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT`, which it refuses (`columns_named`).
 use crate::passes::{Hook, Parse};
 use datafusion::sql::sqlparser::ast::{Expr, Statement};
-use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
+use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
@@ -388,7 +388,8 @@ impl Dialect for Generic {
 /// word quoted: None when it has none. The words are MySQL's, and a name like any other in Postgres, whose tables pandas and
 /// others write with an `index` column. GenericDialect reads each as MySQL's index where a column may start: it refused
 /// `index int`, and `key varchar(10)` was an index named `varchar` on a column named 10, so the table was made without it.
-/// MySQL's own forms stay its indexes (`mysql_index`).
+/// MySQL's own forms stay its indexes (`mysql_index`). `ALTER TABLE t RENAME CONSTRAINT a TO b` too, which sqlparser reads in its
+/// Postgres dialect alone: generic reads a column named `constraint` there.
 fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     if !matches!(&p.peek_token_ref().token, Token::Word(w) if matches!(w.keyword, Keyword::CREATE | Keyword::ALTER)) {
         return None;
@@ -403,6 +404,10 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
     }
     at += 1; // (past the table's name)
     let create = r.is(0, Keyword::CREATE);
+    if !create && r.is(at, Keyword::RENAME) && r.is(at + 1, Keyword::CONSTRAINT) && !r.is(at + 2, Keyword::TO) {
+        let as_it_is = r.splice(at, at, vec![]);
+        return spliced(&PostgreSqlDialect {}, p, vec![as_it_is]);
+    }
     if create {
         if *r.token(at) != Token::LParen {
             return None;
@@ -539,6 +544,8 @@ mod tests {
             ("ALTER TABLE t ADD index int, ADD key varchar(10)", r#"ALTER TABLE t ADD "index" INT, ADD "key" VARCHAR(10)"#),
             ("ALTER TABLE IF EXISTS ONLY s.t DROP index", r#"ALTER TABLE IF EXISTS ONLY s.t DROP "index""#),
             ("ALTER TABLE t DROP key CASCADE", r#"ALTER TABLE t DROP "key" CASCADE"#),
+            ("alter table t rename constraint a to \"B c\"", r#"ALTER TABLE t RENAME CONSTRAINT a TO "B c""#),
+            ("SELECT 1; ALTER TABLE IF EXISTS s.t RENAME CONSTRAINT a TO b ; SELECT 2", "SELECT 1; ALTER TABLE IF EXISTS s.t RENAME CONSTRAINT a TO b; SELECT 2"),
         ] {
             assert_eq!(both(sql), reads, "{sql}");
         }
@@ -548,6 +555,7 @@ mod tests {
             "CREATE TABLE t (a int, \"index\" int, key_id int, PRIMARY KEY (a))",
             "CREATE TABLE t AS SELECT f(key, index) FROM (SELECT 1 AS key, 2 AS index)",
             "ALTER TABLE t ADD INDEX k (a), ADD KEY (a), DROP INDEX k, ADD PRIMARY KEY (a)",
+            "ALTER TABLE t RENAME constraint TO b",
         ] {
             let want = Parser::parse_sql(&GenericDialect {}, sql);
             assert_eq!(Parser::parse_sql(&Generic, sql), want, "{sql}");

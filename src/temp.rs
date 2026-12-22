@@ -737,7 +737,7 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
         return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's DEFAULT nextval(…) isn't taken yet")));
     }
     crate::defaults::definition(&columns, &defaults, &checks).await.map_err(crate::write::definition)?; // (checked as CREATE TABLE checks them: 42P16 when wrong)
-    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, ..Default::default() }); entry.key = key; entry.checks = checks; entry.ids = true; entry };
+    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, ..Default::default() }); entry.key = key; entry.key_name = spec["key_name"].as_str().unwrap_or_default().to_string(); entry.checks = checks; entry.ids = true; entry };
     let rules = Arc::new(meta.to_rules()?);
     let on_commit = c.on_commit.filter(|o| *o != ast::OnCommit::PreserveRows); // (PRESERVE ROWS is what a table without one does)
     with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], on_commit, next: 1, version: 0 })))?;
@@ -883,8 +883,8 @@ fn changed(meta: &TableMeta, rules: &Arc<crate::rules::Table>, name: &str, old: 
 }
 
 /// A temporary table's PRIMARY KEY, checked over every row as a change leaves them: no NULL in a key
-/// column (23502), and no two rows with the same key, within one INSERT too (23505, named `{name}_pkey`
-/// as Postgres names it).
+/// column (23502), and no two rows with the same key, within one INSERT too (23505, by the key's
+/// name: `TableMeta::key_called`).
 fn check_key(name: &str, meta: &TableMeta, rows: &[RecordBatch]) -> Result<()> {
     let key = &meta.key;
     if key.is_empty() {
@@ -904,7 +904,7 @@ fn check_key(name: &str, meta: &TableMeta, rows: &[RecordBatch]) -> Result<()> {
                 values.push(datafusion::arrow::util::display::array_value_to_string(c, r)?);
             }
             if !seen.insert(values.clone()) {
-                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &crate::rules::keys::pkey(name), key, values.join(", ")));
+                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &meta.key_called(name), key, values.join(", ")));
             }
         }
     }

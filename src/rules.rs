@@ -634,7 +634,7 @@ async fn shape_body<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, h
         _ => decided(t, name, rows, host).await?,
     };
     if matches!(how, How::Insert) && t.key_checked {
-        keys::once(name, &t.key, &rows)?;
+        keys::once(name, &t.key_name, &t.key, &rows)?;
     }
     Ok(Shaped { rows, table: t.clone(), expected, derived: vec![] })
 }
@@ -682,6 +682,7 @@ mod tests {
             order: cols.iter().map(|c| c.name.clone()).collect(),
             columns: cols,
             key: key.iter().map(|k| k.to_string()).collect(),
+            key_name: String::new(),
             key_checked: !key.is_empty(),
             unique: vec![],
             checks: checks.iter().map(|(n, c)| (n.to_string(), c.to_string())).collect(),

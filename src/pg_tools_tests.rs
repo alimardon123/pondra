@@ -811,4 +811,70 @@ mod tests {
         })
         .await
     }
+
+    /// A PRIMARY KEY keeps the name its statement gives it, as Postgres 16 answers each of these: in the catalog, in a refused
+    /// row's words, to RENAME CONSTRAINT, DROP CONSTRAINT and ALTER INDEX, and once its table has another name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_primary_key_keeps_the_name_it_is_given() {
+        use crate::codes::About;
+        over_the_lake(|app| async move {
+            let app = &app;
+            let done = |sql: &'static str| async move { run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            let refused = |sql: &'static str| async move {
+                let e = run(app, sql).await.expect_err(sql);
+                (crate::codes::of(&e).to_string(), format!("{e:#}"), crate::codes::about(&e).cloned())
+            };
+            done(r#"CREATE TABLE stock (id BIGINT, "Bin" INT, n INT, CONSTRAINT "PK_stock" PRIMARY KEY (id, "Bin"), CONSTRAINT one UNIQUE (n), CONSTRAINT ck CHECK (n > 0))"#).await;
+            done("CREATE TABLE shelf (id BIGINT CONSTRAINT shelf_key PRIMARY KEY)").await;
+            done("INSERT INTO stock VALUES (1, 1, 1)").await;
+            for (sql, answer) in [
+                ("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'p' AND conrelid = 'stock'::regclass", vec![r#"PK_stock|PRIMARY KEY (id, "Bin")"#]),
+                ("SELECT indexdef FROM pg_indexes WHERE tablename = 'stock' AND indexname = 'PK_stock'", vec![r#"CREATE UNIQUE INDEX "PK_stock" ON public.stock USING btree (id, "Bin")"#]),
+                ("SELECT constraint_name, column_name FROM information_schema.key_column_usage WHERE table_name = 'stock' ORDER BY 1, ordinal_position", vec!["PK_stock|id", "PK_stock|Bin", "one|n"]),
+                ("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name IN ('stock', 'shelf') AND constraint_type = 'PRIMARY KEY' ORDER BY 1", vec!["PK_stock", "shelf_key"]),
+                (r#"SELECT relkind FROM pg_class WHERE oid = '"PK_stock"'::regclass"#, vec!["i"]),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+            }
+            for (sql, code, about) in [
+                ("INSERT INTO stock VALUES (1, 1, 2)", "23505", Some(About::constraint("stock", "PK_stock"))),
+                ("INSERT INTO shelf VALUES (1), (1)", "23505", Some(About::constraint("shelf", "shelf_key"))),
+                ("ALTER TABLE stock DROP CONSTRAINT stock_pkey", "42704", None),
+                ("ALTER TABLE stock RENAME CONSTRAINT stock_pkey TO k", "42704", None),
+                (r#"ALTER TABLE stock RENAME CONSTRAINT one TO "PK_stock""#, "42P07", None),
+                ("ALTER TABLE stock RENAME CONSTRAINT ck TO one", "42710", None),
+                (r#"ALTER TABLE stock ADD CONSTRAINT "PK_stock" CHECK (n > 1)"#, "42710", None),
+                ("CREATE TABLE bad (a INT, b INT, CONSTRAINT x PRIMARY KEY (a), CONSTRAINT x UNIQUE (b))", "42P07", None),
+                (r#"ALTER TABLE stock DROP CONSTRAINT "PK_stock""#, "0A000", None), // (Postgres drops it: here a key is how the table keeps its rows)
+            ] {
+                let (its_code, said, its_about) = refused(sql).await;
+                assert_eq!((its_code.as_str(), its_about), (code, about), "{sql}: {said}");
+            }
+            let (_, said, _) = refused("INSERT INTO stock VALUES (1, 1, 2)").await;
+            assert!(said.contains(r#"duplicate key value violates unique constraint "PK_stock""#), "{said}");
+            let (_, said, _) = refused("ALTER TABLE stock RENAME CONSTRAINT stock_pkey TO k").await;
+            assert_eq!(said, r#"constraint "stock_pkey" for table "stock" does not exist"#);
+            done("ALTER TABLE stock RENAME TO held").await;
+            done("ALTER TABLE held RENAME CONSTRAINT one TO two").await;
+            done("ALTER TABLE held RENAME CONSTRAINT ck TO any_n").await;
+            assert_eq!(rows(app, "SELECT conname FROM pg_constraint WHERE conrelid = 'held'::regclass ORDER BY 1", &[]).await, ["PK_stock", "any_n", "two"]);
+            done(r#"ALTER INDEX "PK_stock" RENAME TO held_key"#).await;
+            for (sql, code, name) in [("INSERT INTO held VALUES (1, 1, 2)", "23505", "held_key"), ("INSERT INTO held VALUES (2, 1, 1)", "23505", "two"), ("INSERT INTO held VALUES (2, 1, 0)", "23514", "any_n")] {
+                let (its_code, said, about) = refused(sql).await;
+                assert_eq!((its_code.as_str(), about), (code, Some(About::constraint("held", name))), "{sql}: {said}");
+            }
+            // (SHOW CREATE TABLE's statement makes it again by that name; a key given none has none in it, and goes by its table's)
+            let shown = texts(&done("SHOW CREATE TABLE held").await, &[]).concat();
+            assert!(shown.contains(r#"CONSTRAINT held_key PRIMARY KEY (id, "Bin")"#), "{shown}");
+            done("CREATE TABLE plain (id BIGINT PRIMARY KEY)").await;
+            let shown = texts(&done("SHOW CREATE TABLE plain").await, &[]).concat();
+            assert!(shown.contains("PRIMARY KEY (id)") && !shown.contains("CONSTRAINT"), "{shown}");
+            // (Rails' rename_table: the table, then its key's index, whose name went with it here)
+            done("ALTER TABLE plain RENAME TO simple").await;
+            done("ALTER INDEX plain_pkey RENAME TO simple_pkey").await;
+            assert_eq!(rows(app, "SELECT conname FROM pg_constraint WHERE conrelid = 'simple'::regclass", &[]).await, ["simple_pkey"]);
+            assert_eq!(refused("ALTER INDEX plain_pkey RENAME TO other_pkey").await.0, "42P01");
+        })
+        .await
+    }
 }

@@ -9,6 +9,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// What a table's primary key is called: `given`, the name its statement gave it (`CONSTRAINT pk PRIMARY KEY (…)`), or if it gave
+/// none the one Postgres makes, `{t}_pkey`, `t` the table's name without its schema.
+pub fn pkey(given: &str, table: &str) -> String {
+    match given {
+        "" => format!("{}_pkey", table.rsplit('.').next().unwrap_or(table)),
+        given => given.to_string(),
+    }
+}
+
 /// A table as a write's rules see it, made once a version of it is parsed (`TableMeta::to_rules`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
@@ -18,6 +27,8 @@ pub struct Table {
     pub columns: Vec<Column>,
     /// The primary key's columns, in SQL's names (empty when the table has no key).
     pub key: Vec<String>,
+    /// The name the key's statement gave it, empty when it gave none (`pkey`).
+    pub key_name: String,
     /// Does a plain INSERT check its key (a key, and no merge: `TableMeta::key_checked`).
     pub key_checked: bool,
     /// The enforced UNIQUE constraints: (name, columns in SQL's names).

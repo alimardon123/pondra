@@ -180,6 +180,7 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
             }
             Ok(Some(facts.iter().filter(|f| f.name != *name).cloned().collect()))
         }
+        Change::Rename { name, .. } => bail!("constraint \"{name}\" of relation \"{view}\": a view's fact is renamed by dropping it and adding it again"), // (not parsed: `parse` takes ADD and DROP)
         Change::AddCheck(name, _) | Change::AddRule(crate::rules::Expect { name, .. }) => bail!("constraint \"{name}\" of relation \"{view}\": a materialized view's CHECK is written in its list (CREATE MATERIALIZED VIEW v (CONSTRAINT c CHECK (…)) AS …)"),
     }
 }
@@ -214,7 +215,7 @@ pub async fn apply(lake: &Lake, view: &str, if_exists: bool, change: Change, sco
     }
     let name = match &change {
         Change::Add(c, _) => c.name.clone(),
-        Change::Drop { name, .. } | Change::AddCheck(name, _) | Change::AddRule(crate::rules::Expect { name, .. }) => name.clone(),
+        Change::Drop { name, .. } | Change::Rename { name, .. } | Change::AddCheck(name, _) | Change::AddRule(crate::rules::Expect { name, .. }) => name.clone(),
     };
     let dropped = matches!(change, Change::Drop { .. });
     let changed = if let Some(v) = lake.cat.get::<StoredView>(&query_key(view)).await? {
@@ -385,7 +386,7 @@ pub async fn key_facts_in(lake: &Lake, local: &str) -> Result<Option<Vec<crate::
         let meta = meta.logical_ref();
         let mut facts = meta.constraints.clone();
         if !meta.key.is_empty() && !facts.iter().any(|c| c.kind == Kind::PrimaryKey && c.columns == meta.key) {
-            facts.insert(0, crate::table_record::Constraint { name: format!("{}_pkey", local.rsplit('.').next().unwrap_or(local)), kind: Kind::PrimaryKey, columns: meta.key.clone(), references: None, enforced: true, on: None, full: false, id: String::new() });
+            facts.insert(0, crate::table_record::Constraint { name: meta.key_called(local), kind: Kind::PrimaryKey, columns: meta.key.clone(), references: None, enforced: true, on: None, full: false, id: String::new() });
         }
         return Ok(Some(facts));
     }

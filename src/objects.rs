@@ -551,7 +551,8 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
         format!("{} {ty}{merge}{null}{default}", ident(c))
     }).collect();
     if !m.key.is_empty() {
-        parts.push(format!("PRIMARY KEY ({})", list_sql(&m.key)));
+        let named = if m.key_name.is_empty() { String::new() } else { format!("CONSTRAINT {} ", ident(&m.key_name)) };
+        parts.push(format!("{named}PRIMARY KEY ({})", list_sql(&m.key)));
     }
     parts.extend(m.checks.iter().map(|(n, c)| format!("CONSTRAINT {} CHECK ({c})", ident(n))));
     parts.extend(m.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e)))); // (EXPECT (…), CHECK (…) ON VIOLATION DROP ROW)
@@ -1163,6 +1164,7 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         ("SEQUENCE BY", old.order.clone().unwrap_or_default(), new.order.clone().unwrap_or_default()),
         ("TTL", old.ttl.as_ref().map(|t| span(t.1)).unwrap_or_default(), new.ttl.as_ref().map(|t| span(t.1)).unwrap_or_default()),
         ("publish", old.publish.join(", "), new.publish.join(", ")),
+        ("PRIMARY KEY's name", old.key_name.clone(), new.key_name.clone()),
         ("retention", old.retention_secs.map(span).unwrap_or_default(), new.retention_secs.map(span).unwrap_or_default()),
     ] {
         if was != now {

@@ -45,6 +45,8 @@ enum TableSpec {
         #[serde(default)]
         key: Vec<String>,
         #[serde(default)]
+        key_name: String, // what the key's statement calls it (`TableMeta::key_name`); none: `{table}_pkey`
+        #[serde(default)]
         merge: BTreeMap<String, String>,
         publish: Option<Vec<String>>,
         cluster_by: Option<Vec<String>>, // (None: as it is; sent again, the table keeps its own)
@@ -199,9 +201,9 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             kept_refusal(name, f, &parsed, lake).await?; // (every door's spec: SQL's CREATE asked it already, the HTTP door's hasn't)
         }
     }
-    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, mut constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered) = match parsed {
-        TableSpec::Columns(c) => (c, vec![], BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, None, None, vec![], None, None),
-        TableSpec::Full { columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered } => (columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered),
+    let (columns, key, key_name, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, mut constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered) = match parsed {
+        TableSpec::Columns(c) => (c, vec![], String::new(), BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, None, None, vec![], None, None),
+        TableSpec::Full { columns, key, key_name, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered } => (columns, key, key_name, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered),
     };
     let table_format = table_format.filter(|f| f != "pondra"); // (I9c: the format another than Pondra's that keeps the table; the spec is parsed once)
     // (C2: a table made on another engine's metadata file, checked where its statement was planned: its file read once more here and
@@ -335,7 +337,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 i.sequence = crate::seq::owned(lake, owner, c, None, [vec![crate::seq::Opt::As(as_type.into())], i.declared.clone()].concat()).await?;
                 defaults.insert(c.clone(), crate::rules::create::identity_default(&i.sequence));
             }
-            { let mut entry = TableMeta::made(crate::store::Made { columns, not_null, defaults, identity, enums, sql_types, ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = publish.unwrap_or_else(default_publish); entry.cluster = cluster.unwrap_or_default(); entry.ttl = ttl; entry.partition = partition.filter(|p| !p.is_empty()).map(|p| crate::partition::renamed(&p, |c| c.to_string())); entry.order = order; entry.checks = checks; entry.expect = expect; entry.constraints = constraints; entry.folder = folder; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.made_by = made_by; entry.ids = true; entry.struct_ids = true; entry.properties = properties.unwrap_or_default(); entry.retention_secs = retention; entry.file_format = file_format.unwrap_or_default(); entry.past_from = crate::tier::past_from_making(lake, &entry).await; entry }
+            { let mut entry = TableMeta::made(crate::store::Made { columns, not_null, defaults, identity, enums, sql_types, ..Default::default() }); entry.key = key; entry.key_name = key_name; entry.merge = merge; entry.publish = publish.unwrap_or_else(default_publish); entry.cluster = cluster.unwrap_or_default(); entry.ttl = ttl; entry.partition = partition.filter(|p| !p.is_empty()).map(|p| crate::partition::renamed(&p, |c| c.to_string())); entry.order = order; entry.checks = checks; entry.expect = expect; entry.constraints = constraints; entry.folder = folder; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.made_by = made_by; entry.ids = true; entry.struct_ids = true; entry.properties = properties.unwrap_or_default(); entry.retention_secs = retention; entry.file_format = file_format.unwrap_or_default(); entry.past_from = crate::tier::past_from_making(lake, &entry).await; entry }
         }
         Some(mut m) => {
             if let Some(f) = m.kept_by() {
@@ -375,11 +377,12 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             let (recluster, rettl, reorder) = (cluster.as_ref().is_some_and(|c| *c != l.cluster), ttl.is_some() && ttl != l.ttl, order.is_some() && order != l.order);
             let reprop = properties.as_ref().is_some_and(|p| *p != m.properties);
             let reretain = retention.is_some() && retention != m.retention_secs;
+            let renamed = !key_name.is_empty() && !m.key.is_empty() && key_name != m.key_name; // (CREATE OR ALTER TABLE gives its key a name)
             let reformat = file_format.as_ref().is_some_and(|f| *f != m.file_format); // (files from now on: the ones before keep theirs)
             // (taken off, where the table has it: its default from now on, `alter_spec`)
             let off = |k: &str| off.iter().any(|o| o == k);
             let (ttl_off, order_off, retention_off, format_off) = (off("ttl") && m.ttl.is_some(), off("order_by") && m.order.is_some(), off("retention") && m.retention_secs.is_some(), off("file_format") && !m.file_format.is_empty());
-            if new <= old && !republish && !recluster && !rettl && !reorder && !reprop && !reretain && !respec && !reformat && !(ttl_off || order_off || retention_off || format_off) && shown.is_none() {
+            if new <= old && !republish && !recluster && !rettl && !reorder && !reprop && !reretain && !respec && !reformat && !renamed && !(ttl_off || order_off || retention_off || format_off) && shown.is_none() {
                 return Ok(Def::Made(j!({"table": name, "publish": m.publish})));
             }
             if (reorder || order_off) && holds_rows(lake, name).await? {
@@ -410,6 +413,9 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 let p = p.map(|p| crate::partition::renamed(&p, |c| stored(&c.to_string())));
                 m.specs.insert(m.spec, m.partition.take().unwrap_or_default());
                 (m.spec, m.partition) = (m.spec + 1, p);
+            }
+            if renamed {
+                m.key_name = key_name;
             }
             m.cluster = cluster.unwrap_or(m.cluster);
             m.ttl = ttl.or(m.ttl);
@@ -627,7 +633,7 @@ pub enum Stmt {
     Truncate(Vec<String>, Emptied),                      // TRUNCATE a, b, … [RESTART IDENTITY] [CASCADE]: each one's every row, as its DELETE (`truncate_each`)
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
     SetOptions(String, Vec<(String, String)>, bool),     // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600'); the bool: TBLPROPERTIES (a key that isn't Pondra's is another engine's, kept)
-    AddKey(String, Vec<String>),                          // table, ALTER TABLE … ADD PRIMARY KEY (its columns): made again as a keyed table (`replace::add_key`)
+    AddKey(String, Vec<String>, String),                  // table, ALTER TABLE … ADD [CONSTRAINT n] PRIMARY KEY (its columns), n (empty: none given): made again as a keyed table (`replace::add_key`)
     Ddl(Vec<crate::ddl::Ddl>),                            // schemas, views, drops: the leader's (`ddl.rs`)
     Merge(Box<crate::change::Merge>),                     // MERGE INTO … (`change.rs`)
     Invalid(String),                                      // CREATE PROCEDURE or DROP MACRO, written wrong: why
@@ -701,7 +707,7 @@ impl Stmt {
     pub fn table(&self) -> String {
         match self {
             Stmt::Create(c) => object(&c.name),
-            Stmt::Define(t, _) | Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) | Stmt::CopyInto(t, ..) => t.clone(),
+            Stmt::Define(t, _) | Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) | Stmt::CopyInto(t, ..) => t.clone(),
             Stmt::Ddl(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) => String::new(),
             Stmt::TempView(v, ..) | Stmt::TempSecret(v, ..) | Stmt::TempRoutine(v, ..) => v.clone(),
             Stmt::Merge(m) => m.target.clone(),
@@ -740,7 +746,7 @@ impl Stmt {
         match self {
             Stmt::Insert(_, q) => Stmt::Insert(table, q),
             Stmt::InsertInto(_, c, q) => Stmt::InsertInto(table, c, q),
-            Stmt::AddKey(_, key) => Stmt::AddKey(table, key),
+            Stmt::AddKey(_, key, named) => Stmt::AddKey(table, key, named),
             Stmt::Update(_, set, w) => Stmt::Update(table, set, w),
             Stmt::Delete(_, w) => Stmt::Delete(table, w),
             Stmt::AddColumn(_, c, ty, i, place) => Stmt::AddColumn(table, c, ty, i, place),
@@ -1100,11 +1106,11 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`)
             [ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if !crate::constraints::informational(&p.characteristics) => {
                 match p.columns.iter().map(|i| match &i.column.expr { ast::Expr::Identifier(c) => Some(ident(c)), _ => None }).collect::<Option<Vec<_>>>() {
-                    Some(key) if !key.is_empty() => Stmt::AddKey(object(&a.name), key),
+                    Some(key) if !key.is_empty() => Stmt::AddKey(object(&a.name), key, p.name.as_ref().map(ident).unwrap_or_default()),
                     _ => Stmt::Invalid("ADD PRIMARY KEY: a key is on columns, named".into()),
                 }
             }
-            [op @ (ast::AlterTableOperation::AddConstraint { .. } | ast::AlterTableOperation::DropConstraint { .. })] => match crate::constraints::change(op, &object(&a.name)) {
+            [op @ (ast::AlterTableOperation::AddConstraint { .. } | ast::AlterTableOperation::RenameConstraint { .. } | ast::AlterTableOperation::DropConstraint { .. })] => match crate::constraints::change(op, &object(&a.name)) {
                 Some(Ok(change)) => Stmt::Ddl(vec![Ddl::Constraint { table: object(&a.name), change }]),
                 Some(Err(e)) => Stmt::of_error(&e, format!("{e:#}")),
                 None => return None,
@@ -1391,6 +1397,9 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
     }
     if let Some(f) = table_format {
         spec["table_format"] = f.into();
+    }
+    if !d.key_name.is_empty() {
+        spec["key_name"] = d.key_name.into();
     }
     Ok((spec.to_string(), planned))
 }
@@ -3308,7 +3317,7 @@ pub(crate) async fn drop_made(app: &crate::app::App, name: &str, job: &str, by: 
 
 /// `replace::add_key` on a node: each of its statements runs here, as the caller (`on_node_as`), and its rows are written from
 /// here. A request stopped before its steps answer drops the table it staged (`Undo`), as `create_on_node`'s does.
-async fn add_key_on_node(app: &crate::app::App, table: &str, key: &[String], job: &str, by: &crate::auth::Principal) -> Result<Value> {
+async fn add_key_on_node(app: &crate::app::App, table: &str, key: (&[String], &str), job: &str, by: &crate::auth::Principal) -> Result<Value> {
     let (app_run, job_run, by_run) = (app.clone(), job.to_string(), by.clone());
     let run = move |s: Stmt| -> futures::future::BoxFuture<'static, Result<Value>> {
         let (app, job, by) = (app_run.clone(), job_run.clone(), by_run.clone());
@@ -3633,7 +3642,7 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
 /// replace never lands between a door's change's check and its statements (12-15 audit L9): none for any other statement.
 fn altered(stmt: &Stmt) -> Vec<String> {
     match stmt {
-        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![t.clone()],
+        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) => vec![t.clone()],
         Stmt::Create(c) if c.or_replace => vec![object(&c.name)],
         Stmt::Ddl(ds) => ds.iter().flat_map(|d| match d {
             crate::ddl::Ddl::AlterColumn { table, .. } => vec![table.clone()],
@@ -4049,8 +4058,8 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     if let Stmt::CopyInto(table, from, options) = &stmt {
         return Box::pin(crate::copy::copy_into(app, table, from, options, by)).await; // (files into a table, each once a version)
     }
-    if let Stmt::AddKey(table, key) = &stmt {
-        return Box::pin(add_key_on_node(app, table, key, &job, by)).await; // (the table made again as a keyed one)
+    if let Stmt::AddKey(table, key, named) = &stmt {
+        return Box::pin(add_key_on_node(app, table, (key, named), &job, by)).await; // (the table made again as a keyed one)
     }
     let open = |ctx: SessionContext| if files { crate::engine::with_files(ctx) } else { ctx };
     // CREATE TABLE … AS SELECT, and OR REPLACE: the steps `create_as` takes, on this node.
@@ -5462,7 +5471,7 @@ mod section {
             }
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
-            Some(Stmt::AddKey(t, key)) => format!("add key {t} {key:?}"),
+            Some(Stmt::AddKey(t, key, named)) => format!("add key {t} {key:?} {named}"),
             Some(Stmt::Ddl(d)) => format!("ddl {}", serde_json::to_string(d).unwrap_or_default()),
             Some(Stmt::Merge(m)) => format!("merge {}", m.sql),
             Some(Stmt::Invalid(e)) => format!("invalid {e}"),

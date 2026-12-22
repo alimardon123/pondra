@@ -867,6 +867,11 @@ pub struct TableMeta {
     pub object_id: ObjectId,
     #[serde(default)]
     pub key: Vec<String>, // primary key: non-empty = upsert table (latest row per key wins)
+    /// The name the key's statement gave it (`CONSTRAINT pk PRIMARY KEY (…)`, `RENAME CONSTRAINT`), which a renamed table keeps, as in
+    /// Postgres; empty when it gave none: `{table}_pkey` then (`key_called`). (A node from before that writes the entry again
+    /// drops it, and the key goes by that name.)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_name: String,
     #[serde(default)]
     pub merge: BTreeMap<String, String>, // merge table: rows per key combine (column -> sum|min|max)
     pub files: Vec<DataFile>, // the recent files; older ones of append tables are sealed (`manifest.rs`)
@@ -1520,6 +1525,9 @@ impl TableMeta {
     /// key's rows by design, so it has no such refusal.
     pub fn key_checked(&self) -> bool { !self.key.is_empty() && self.merge.is_empty() }
 
+    /// What the key of this table, called `table`, is called (`table_record::pkey`): asked of a table with a key.
+    pub fn key_called(&self, table: &str) -> String { crate::table_record::pkey(&self.key_name, table) }
+
     /// The FOREIGN KEYs checked on writes: kind ForeignKey, `on` set, `references` set with as many columns as the key
     /// has. The one place that says which constraints are checked links.
     pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
@@ -1552,6 +1560,7 @@ impl TableMeta {
             schema,
             columns,
             key: self.key.iter().map(|c| self.name_of(c).to_string()).collect(),
+            key_name: self.key_name.clone(),
             key_checked: self.key_checked(),
             unique: self
                 .constraints

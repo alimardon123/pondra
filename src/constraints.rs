@@ -20,7 +20,7 @@
 use crate::codes::About;
 use crate::text::quoted;
 use crate::log::{Ack, Append, Outcome, Sequencer, Src, To};
-use crate::rules::keys::{once, pkey, shown, twice, violated};
+use crate::rules::keys::{once, shown, twice, violated};
 use crate::store::{Lake, TableMeta};
 use anyhow::{bail, ensure, Result};
 use datafusion::arrow::array::{Array, RecordBatch};
@@ -105,7 +105,7 @@ pub fn distinct_keys(meta: &TableMeta, table: &str, new: &[RecordBatch]) -> Resu
     let schema = first.schema(); // (an update's rows carry their ids and an insert's don't: conformed to one schema)
     let all = datafusion::arrow::compute::concat_batches(&schema, &rows.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?)?;
     let key = sql_key(meta);
-    once(table, &key, &all).map(|_| ())
+    once(table, &meta.key_name, &key, &all)
 }
 
 /// `key_check`, told what the writer kept of the table for each new row's key (`kept`, as `txn::ByKey::kept` answers): Some(true) a
@@ -119,20 +119,20 @@ pub fn distinct_keys(meta: &TableMeta, table: &str, new: &[RecordBatch]) -> Resu
 pub async fn key_check_over(lake: &Lake, table: &str, meta: &TableMeta, new: &RecordBatch, kept: &[Option<bool>], shaped: bool) -> Result<()> {
     let key = sql_key(meta);
     // (rows `rules::shape` made for a plain INSERT give no key twice: it looked, its step 8)
-    let name = match shaped {
-        true => pkey(table),
-        false => once(table, &key, new)?.0,
-    };
+    if !shaped {
+        once(table, &meta.key_name, &key, new)?;
+    }
+    let refused = |held: String| violated(table, &meta.key_called(table), &key, held);
     let columns = key.iter().map(|c| new.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>()?;
     if let Some(i) = kept.iter().position(|k| *k == Some(true)) {
-        return Err(violated(table, &name, &key, shown(&columns, i)));
+        return Err(refused(shown(&columns, i)));
     }
     // (the key columns, in the table's key order, of the rows whose key is neither: one row per key by now, `twice`)
     let all = RecordBatch::try_from_iter(key.iter().map(String::as_str).zip(columns))?;
     let fresh = datafusion::arrow::compute::filter_record_batch(&all, &datafusion::arrow::array::BooleanArray::from(kept.iter().map(|k| Some(k.is_none())).collect::<Vec<_>>()))?;
     if fresh.num_rows() > 0 {
         if let Some(found) = held(lake, table, meta, &fresh).await? {
-            return Err(violated(table, &name, &key, found));
+            return Err(refused(found));
         }
     }
     Ok(())
@@ -310,9 +310,10 @@ pub enum Change {
     /// A check named or not (an empty name: named here, among the table's, `rules::check_name`): a plain CHECK given no
     /// name, or one that keeps (EXPECT) or leaves out (ON VIOLATION DROP ROW) a row, which `rules::create::listed` reads.
     AddRule(crate::rules::Expect),
+    Rename { name: String, to: String }, // any of the table's, its key too
 }
 
-/// `ALTER TABLE t ADD [CONSTRAINT n] UNIQUE (…) | CHECK (…) | … NOT ENFORCED`, `ALTER TABLE t DROP
+/// `ALTER TABLE t ADD [CONSTRAINT n] UNIQUE (…) | CHECK (…) | … NOT ENFORCED`, `ALTER TABLE t RENAME CONSTRAINT a TO b`, `ALTER TABLE t DROP
 /// CONSTRAINT [IF EXISTS] n` as a change; None for any other ALTER TABLE (an enforced PRIMARY KEY is `write::Stmt::AddKey`).
 pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Change>> {
     let table = table.rsplit('.').next().unwrap_or(table);
@@ -327,6 +328,7 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
             Ok(None) => Err(anyhow::anyhow!("ALTER TABLE … ADD {constraint}: tables take PRIMARY KEY, UNIQUE, CHECK, and FOREIGN KEY said NOT ENFORCED")),
             Err(e) => Err(e),
         },
+        ast::AlterTableOperation::RenameConstraint { old_name, new_name } => Ok(Change::Rename { name: crate::text::ident(old_name), to: crate::text::ident(new_name) }),
         ast::AlterTableOperation::DropConstraint { if_exists, name, .. } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists }),
         _ => return None,
     })
@@ -518,9 +520,9 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     let change = match change {
         Change::AddRule(mut e) => {
             if e.name.is_empty() {
-                e.name = crate::rules::check_name(table.rsplit('.').next().unwrap_or(table), &e.check, e.on, &|n| taken(&m, n)); // (M1)
+                e.name = crate::rules::check_name(table.rsplit('.').next().unwrap_or(table), &e.check, e.on, &|n| taken(table, &m, n)); // (M1)
             }
-            if taken(&m, &e.name) {
+            if taken(table, &m, &e.name) {
                 return Err(crate::codes::coded("42710", format!("constraint \"{}\" for relation \"{table}\" already exists", e.name)));
             }
             match e.on {
@@ -534,10 +536,10 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     let mut puts = vec![]; // (with the entry: a link's findings tables)
     let out = match change {
         Change::Add(mut c, if_not_exists) => {
-            if if_not_exists && taken(&m, &c.name) {
+            if if_not_exists && taken(table, &m, &c.name) {
                 return Ok(serde_json::json!({"table": table, "constraint": c.name, "exists": true, "notice": format!("relation \"{}\" already exists, skipping", c.name)}));
             }
-            ensure!(!taken(&m, &c.name), "constraint \"{}\" for relation \"{table}\" already exists", c.name);
+            ensure!(!taken(table, &m, &c.name), "constraint \"{}\" for relation \"{table}\" already exists", c.name);
             ensure!(c.kind != Kind::PrimaryKey || (m.key.is_empty() && !m.constraints.iter().any(|k| k.kind == Kind::PrimaryKey)), "multiple primary keys for table \"{table}\" are not allowed");
             let stored = c.columns.iter().map(|n| m.stored(n).map(str::to_string).ok_or_else(|| anyhow::anyhow!("column \"{n}\" of relation \"{table}\" does not exist"))).collect::<Result<Vec<_>>>()?;
             link_to(lake, table, &m, &mut c).await?; // (a FOREIGN KEY said NOT ENFORCED: its parent found, an id given)
@@ -594,7 +596,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if let Some(e) = crate::rules::not_a_row_rule(&cond) {
                 return Err(e.context(format!("CONSTRAINT {name}")));
             }
-            if taken(&m, &name) {
+            if taken(table, &m, &name) {
                 return Err(crate::codes::coded("42710", format!("constraint \"{name}\" for relation \"{table}\" already exists")));
             }
             let sql = format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table));
@@ -606,7 +608,30 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             m.checks.push((name.clone(), cond));
             serde_json::json!({"table": table, "constraint": name})
         }
+        Change::Rename { name, to } => {
+            let short = table.rsplit('.').next().unwrap_or(table);
+            // (a key and an enforced UNIQUE are an index in Postgres, whose name is a relation's)
+            let index = |n: &str| is_key(table, &m, n) || m.constraints.iter().any(|c| c.name == n && c.enforced && c.kind == Kind::Unique);
+            if !taken(table, &m, &name) {
+                return Err(crate::codes::coded("42704", format!("constraint \"{name}\" for table \"{short}\" does not exist")));
+            }
+            if taken(table, &m, &to) {
+                return Err(match index(&name) && index(&to) {
+                    true => crate::codes::coded("42P07", format!("relation \"{to}\" already exists")),
+                    false => crate::codes::coded("42710", format!("constraint \"{to}\" for relation \"{short}\" already exists")),
+                });
+            }
+            if is_key(table, &m, &name) {
+                m.key_name = to.clone();
+            }
+            let others = m.constraints.iter_mut().map(|c| &mut c.name).chain(m.checks.iter_mut().map(|(n, _)| n)).chain(m.expect.iter_mut().map(|e| &mut e.name));
+            others.filter(|n| **n == name).for_each(|n| *n = to.clone());
+            serde_json::json!({"table": table, "constraint": name, "renamed": to})
+        }
         Change::Drop { name, if_exists } => {
+            if is_key(table, &m, &name) {
+                return Err(crate::codes::coded("0A000", format!("constraint \"{name}\" of relation \"{table}\" is its PRIMARY KEY, which is how a table keeps its rows, so it isn't dropped in place: a table without one is made of its rows (CREATE TABLE … AS SELECT * FROM {})", crate::write::sql_name(table))));
+            }
             let before = m.constraints.len() + m.checks.len() + m.expect.len();
             m.constraints.retain(|c| c.name != name);
             m.checks.retain(|(c, _)| *c != name);
@@ -617,7 +642,8 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 if !if_exists {
                     return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{table}\" does not exist")));
                 }
-                return Ok(serde_json::json!({"table": table, "constraint": name, "exists": false}));
+                let notice = format!("constraint \"{name}\" of relation \"{table}\" does not exist, skipping");
+                return Ok(serde_json::json!({"table": table, "constraint": name, "exists": false, "notice": notice}));
             }
             serde_json::json!({"table": table, "constraint": name, "dropped": true})
         }
@@ -627,9 +653,12 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     Ok(out)
 }
 
-/// Is `n` the name of one of a table's constraints or checks.
-pub(crate) fn taken(m: &TableMeta, n: &str) -> bool {
-    m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n) || m.expect.iter().any(|e| e.name == n)
+/// Is `n` what the key of `table` is called.
+fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.key_called(table) == n }
+
+/// Is `n` the name of one of a table's constraints or checks, its key's among them.
+pub(crate) fn taken(table: &str, m: &TableMeta, n: &str) -> bool {
+    is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n) || m.expect.iter().any(|e| e.name == n)
 }
 
 /// A plain CHECK given no name (an `AddRule` that fails a write), named on the node that runs the ALTER, from its catalog
@@ -650,7 +679,7 @@ pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
     let check = e.check.clone();
     let (None, name) = crate::ddl::resolve(lake, table).await? else { return Ok(()) };
     let Some(m) = lake.cat.get::<TableMeta>(&crate::store::table_key(&name)).await? else { return Ok(()) };
-    let named = crate::rules::check_name(name.rsplit('.').next().unwrap_or(&name), &check, crate::rules::OnViolation::Fail, &|n| taken(&m, n));
+    let named = crate::rules::check_name(name.rsplit('.').next().unwrap_or(&name), &check, crate::rules::OnViolation::Fail, &|n| taken(&name, &m, n));
     *change = Change::AddCheck(named, check);
     Ok(())
 }
@@ -698,11 +727,11 @@ pub fn unique_index(c: &ast::CreateIndex) -> Result<crate::ddl::Ddl> {
     Ok(crate::ddl::Ddl::Constraint { table, change: Change::Add(constraint, c.if_not_exists) })
 }
 
-/// `DROP INDEX name` of a unique index made as a constraint: the table in `schema` holding a UNIQUE of
-/// that name, if one does.
+/// The table in `schema` whose UNIQUE or key is called `name`, if one is: what `DROP INDEX` and `ALTER INDEX … RENAME` name when no
+/// index has the name, since Postgres keeps an index of it for each.
 pub async fn index_of(lake: &Lake, schema: &str, name: &str) -> Result<Option<String>> {
     for (table, m) in crate::store::TABLES.all(&lake.cat).await? {
-        if crate::text::split(&table).0 == schema && m.constraints.iter().any(|c| c.name == name && c.kind == Kind::Unique) {
+        if crate::text::split(&table).0 == schema && (is_key(&table, &m, name) || m.constraints.iter().any(|c| c.name == name && c.kind == Kind::Unique)) {
             return Ok(Some(table));
         }
     }

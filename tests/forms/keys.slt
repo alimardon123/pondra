@@ -148,3 +148,28 @@ SELECT id, v FROM mv
 2 again
 3 b
 4 c
+
+# A key has the name its statement gives it, in a refusal and to RENAME CONSTRAINT; a renamed table keeps it.
+statement ok
+CREATE TABLE nk (id INT CONSTRAINT my_key PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO nk VALUES (1, 'a')
+
+statement error 23505 "my_key"
+INSERT INTO nk VALUES (1, 'again')
+
+statement ok
+ALTER TABLE nk RENAME CONSTRAINT my_key TO "Its key"
+
+statement error 42704 constraint "nk_pkey" for table "nk" does not exist
+ALTER TABLE nk RENAME CONSTRAINT nk_pkey TO other
+
+statement ok
+ALTER TABLE nk RENAME TO nk2
+
+statement error 23505 "Its key"
+INSERT INTO nk2 VALUES (1, 'again')
+
+statement ok
+DROP TABLE nk2

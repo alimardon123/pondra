@@ -1006,6 +1006,9 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     let list = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap_or_default() };
     let key: Vec<String> = list(&opts["key"]);
     ensure!(key == m.key, "its key is ({}) here and ({}) in the project: another key is another table (make it, and move the rows in a migration)", m.key.join(", "), key.join(", "));
+    if let Some(named) = opts["key_name"].as_str().filter(|n| *n != m.key_name) {
+        sql.push(format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", quoted(&d.name), ident(&m.key_called(&d.name)), ident(named)));
+    }
     let partition = opts["partition_by"].as_str().map(|p| crate::partition::renamed(p, |c| c.to_string())).filter(|p| !p.is_empty());
     let merge: BTreeMap<String, String> = serde_json::from_value(opts["merge"].clone()).unwrap_or_default();
     ensure!(merge == m.merge, "its merge functions can't change in place");

@@ -6042,7 +6042,16 @@ mod tests {
             run("CREATE TABLE named (k BIGINT)").await.unwrap();
             run("ALTER TABLE public.named ADD PRIMARY KEY (k)").await.unwrap();
             let named = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("named")).await.unwrap().unwrap();
-            assert_eq!(named.key, vec!["k".to_string()]);
+            assert_eq!((named.key, named.key_name), (vec!["k".to_string()], String::new()));
+            // (by the name the statement gives it: a refusal's, then the key's)
+            run("CREATE TABLE called (k BIGINT)").await.unwrap();
+            run("INSERT INTO called VALUES (1), (1)").await.unwrap();
+            let (c, said) = code(run("ALTER TABLE called ADD CONSTRAINT \"My PK\" PRIMARY KEY (k)").await);
+            assert_eq!((c.as_str(), said.as_str()), ("23505", "could not create unique index \"My PK\": Key (k)=(1) is duplicated"));
+            run("TRUNCATE called").await.unwrap();
+            run("ALTER TABLE called ADD CONSTRAINT \"My PK\" PRIMARY KEY (k)").await.unwrap();
+            let called = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("called")).await.unwrap().unwrap();
+            assert_eq!((called.key, called.key_name), (vec!["k".to_string()], "My PK".to_string()));
             run("INSERT INTO t (k, v) VALUES (3, 'd')").await.unwrap();
             let (c, said) = code(run("INSERT INTO t (k, v) VALUES (1, 'x')").await);
             assert_eq!(c, "23505", "a key it holds: {said}");
@@ -21616,6 +21625,7 @@ mod tests {
             // (a transaction's CREATE TABLE … AS is made under another name first, and says it of its own: `replace::named`)
             for (sql, code, about) in [
                 ("CREATE TABLE s.x (id BIGINT NOT NULL) AS SELECT CAST(NULL AS BIGINT) AS id", "23502", About::column("s.x", "id")),
+                ("CREATE TABLE s.x (id BIGINT CONSTRAINT x_key PRIMARY KEY) AS SELECT CAST(v AS BIGINT) AS id FROM (VALUES (1), (1)) t (v)", "23505", About::constraint("s.x", "x_key")),
                 ("CREATE TABLE s.x (id BIGINT, CONSTRAINT big CHECK (id > 5)) AS SELECT CAST(1 AS BIGINT) AS id", "23514", About::constraint("s.x", "big")),
             ] {
                 Box::pin(in_session(&app, "s1", "BEGIN")).await.unwrap();
@@ -21624,6 +21634,17 @@ mod tests {
                 assert!(!format!("{e:#}").contains("$new-"), "{e:#}");
                 Box::pin(in_session(&app, "s1", "ROLLBACK")).await.unwrap();
             }
+            // (a key's own name, in a table a transaction made and in a session's)
+            for sql in ["BEGIN", "CREATE TABLE s.y (id BIGINT, CONSTRAINT y_key PRIMARY KEY (id))"] {
+                Box::pin(in_session(&app, "s1", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let e = Box::pin(in_session(&app, "s1", "INSERT INTO s.y VALUES (1), (1)")).await.expect_err("one key twice");
+            assert_eq!(crate::codes::about(&e), Some(&About::constraint("s.y", "y_key")), "{e:#}");
+            for sql in ["ROLLBACK", "CREATE TEMP TABLE own (id BIGINT CONSTRAINT own_key PRIMARY KEY)"] {
+                Box::pin(in_session(&app, "s1", sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let e = Box::pin(in_session(&app, "s1", "INSERT INTO own VALUES (1), (1)")).await.expect_err("one key twice");
+            assert_eq!(crate::codes::about(&e), Some(&About::constraint("pg_temp.own", "own_key")), "{e:#}");
             marks.abort();
         }
         .await
