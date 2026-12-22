@@ -40,6 +40,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (ADR-077 part 2), so what the member runs goes on. An attached lake's stream, which no follow loop keeps, goes on with
    whoever leads there (`members::follow` starts the ids again). `cargo test --lib a_members_stream_ends`,
    `cargo test --lib a_follower_rejoins_beside`.
+517. **A node started beside one that found a newer term follows it without asking its leader first** (`Cluster::join`,
+   `found`). A new leader answers and takes writes once it has its members' copies (`replica::recover`), and this member gives
+   its own once it has started: asking first, each waited for the other, and writes waited 11 s instead of 6 for a leader
+   started again on a slow bucket. A leader gone meanwhile is the follow loop's to pass. `cargo test --lib
+   a_node_beside_follows_the_term_found`, `tools/resilience_check.py restart` (the longest wait).
 11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed,
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
    level-0 file; flushing on every tiering call stalled writes for 9 s at a time (round 6). The WAL

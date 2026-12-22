@@ -409,8 +409,9 @@ impl Node {
         // (a guest that reads begins its lake's open here, beside the term look: the look and the open are each requests to
         // the bucket, and the start waits for the later of them, not for both in turn)
         let mut beside = Beside::start(&dir, guest, &here);
+        let found = handover.as_ref().is_some_and(|h| h.beside == crate::lifecycle::Beside::Follow);
         let cluster = match guest {
-            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, here.clone()).await?,
+            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, here.clone()).await?,
             Some(g) => cluster::Cluster::guest(&store, &dir, g, !store::served(&dir), here.clone()).await.map_err(|e| e.context(dir.clone()))?,
         };
         // (a guest that reads is a reader from here on: no log, whose history and audit lines would go to a leader it doesn't have)

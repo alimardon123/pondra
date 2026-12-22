@@ -396,11 +396,15 @@ impl Ledger {
 
     fn now(&self) -> u64 { self.born.elapsed().as_millis() as u64 }
 
-    /// What a spiller may hold though the caches keep the rest of the whole line: 16 MB, or a 64th of a small line. One that
-    /// has spilled still works in memory: an aggregate or a sort merges its runs a few batches at a time, and has nothing
-    /// left to spill then, so refused that it failed its query. (A 1.5 GB node full of hot columns, which the query's own
-    /// scans held: TPC-H q10's aggregate held 42 KB, asked for 2 MB, and the query was refused, about once in 30 runs.)
-    fn works_in(&self) -> usize { (16 << 20).min(self.line / 64) }
+    /// Whether a spiller may hold `held` with the `additional` it asks for, though the caches keep the rest of the whole line:
+    /// 16 MB of its own, or a 64th of a small line, while all that goes past the line is at most a 16th of it. One that has
+    /// spilled still works in memory: an aggregate or a sort merges its runs a few batches at a time, and has nothing left
+    /// to spill then, so refused that it failed its query. (A 1.5 GB node full of hot columns, which the query's own scans
+    /// held: TPC-H q10's aggregate held 42 KB, asked for 2 MB, and the query was refused, about once in 30 runs.)
+    fn works_in(&self, held: usize, additional: usize) -> bool {
+        let (own, root) = self.over(additional);
+        held <= (16 << 20).min(self.line / 64) && own.max(root) <= self.line / 16
+    }
 
     /// What every lake's queries hold now.
     pub fn reserved(&self) -> usize { self.reserved.load(Relaxed) }
@@ -874,7 +878,7 @@ impl MemoryPool for LakePool {
                     return Err(self.refused(r, additional, available, room));
                 }
             }
-            if short && r.consumer().can_spill() && r.size() > 0 && r.size().saturating_add(additional) > self.ledger.works_in() {
+            if short && r.consumer().can_spill() && r.size() > 0 && !self.ledger.works_in(r.size().saturating_add(additional), additional) {
                 // A spiller spills at once rather than wait on a reader, or grow on beside what the caches keep, once it
                 // holds more than it works in (`works_in`). One that holds nothing yet has nothing to spill (a sort's first
                 // batch would fail its query: "Not enough memory to continue external sort"), and what can't spill (a hash join's build side) would fail its query for a
@@ -1525,7 +1529,7 @@ mod tests {
     }
 
     /// A spiller has what it merges its runs in (`Ledger::works_in`) beside caches that keep the whole line, and no more; a
-    /// small line's is a 64th of it.
+    /// small line's is a 64th of it. Many together have a 16th of the line, and then each spills, as it did before.
     #[test]
     fn a_spiller_has_what_it_works_in_beside_caches_that_keep_the_line() {
         const MB: usize = 1 << 20;
@@ -1540,6 +1544,14 @@ mod tests {
             merge.try_resize(works_in).expect("up to what it works in");
             assert!(merge.try_grow(1).is_err(), "past it, it spills");
             assert_eq!(ledger.reserved(), works_in);
+            let many: Vec<_> = (0..12).map(|i| consumer(&ledger.pool(), &format!("merge {i}"), true)).collect();
+            for m in &many {
+                m.try_grow(1).expect("nothing held yet");
+                let _ = m.try_grow(works_in - 1);
+            }
+            let full = many.iter().filter(|m| m.size() == works_in).count();
+            assert_eq!((full + 1) * works_in, line / 16, "a 16th of the line for all of them, `merge` too");
+            assert!(ledger.reserved() <= line / 16 + 12, "{}", ledger.reserved());
         }
     }
 

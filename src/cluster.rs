@@ -96,8 +96,9 @@ impl Cluster {
     /// Follow a live leader; lead if nobody leads (or the latest term is ours, and we're coming back
     /// from our own restart: `coming_back`). `may_lead` false: our store is another node's (`pondra://`),
     /// which leads its lake; we follow it, and wait for it, and never claim a term (invariant 299). `serves_store`
-    /// is the node's own `--serve-store` (`served.rs`), kept for `cut_off`.
-    pub async fn join(store: &Store, lake: &str, addr: &str, reader: bool, may_lead: bool, serves_store: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
+    /// is the node's own `--serve-store` (`served.rs`), kept for `cut_off`. `found`: the start is beside a node that found a
+    /// newer term led elsewhere, and follows it (`Beside::Follow`).
+    pub async fn join(store: &Store, lake: &str, addr: &str, reader: bool, may_lead: bool, serves_store: bool, mut found: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
         let (mut said, mut taken_back, mut after_a_node) = (false, false, false);
         let leader = loop {
             let now = match holder(store, Some(node.at(lake))).await {
@@ -139,7 +140,10 @@ impl Cluster {
                 // (a leader elsewhere that doesn't answer from here, and didn't mark itself when we rang, is gone: the next
                 // term, once it looks dead. Following it would wait for it instead)
                 Holder::Led(t) => {
-                    if answers(&t, &node).await || !deaf(store, &t, Some(node.at(lake))).await {
+                    // (one just found is followed as it is. It answers once it has its members' copies (`replica::recover`), and
+                    // this node gives its own once it has started: asked first, each waited for the other, and writes for both,
+                    // 11 s for a leader started again on a slow bucket instead of 6. One that is gone, `follow` passes)
+                    if std::mem::take(&mut found) || answers(&t, &node).await || !deaf(store, &t, Some(node.at(lake))).await {
                         break t;
                     }
                 }
@@ -985,6 +989,41 @@ mod tests {
             }
             tasks.iter().for_each(|t| t.abort());
         }
+    }
+
+    /// A node started beside one that found a newer term led elsewhere (`found`) follows that term without asking its leader
+    /// first: the leader answers once it has its members' copies (`replica::recover`), this node's too, which this node gives
+    /// once it has started. Any other start asks.
+    #[tokio::test]
+    async fn a_node_beside_follows_the_term_found_and_asks_nothing() {
+        use super::Call;
+        use crate::calls::{Dial, Reply};
+        use crate::node_state::{Given, NodeState};
+        use futures::future::BoxFuture;
+        use std::sync::{atomic::AtomicUsize, atomic::Ordering::SeqCst, Arc};
+        /// A leader that doesn't answer yet: how often it was asked.
+        #[derive(Default)]
+        struct Asked(AtomicUsize);
+        impl Dial for Asked {
+            fn url(&self, to: &str) -> String { to.into() }
+            fn unreached(&self, _: &anyhow::Error) -> bool { true }
+            fn unsent(&self, _: &anyhow::Error) -> bool { true }
+            fn call<'a>(&'a self, _: &'a NodeState, _: &'a str, _: Call) -> BoxFuture<'a, anyhow::Result<Reply>> {
+                self.0.fetch_add(1, SeqCst);
+                Box::pin(async { anyhow::bail!("not there yet") })
+            }
+        }
+        let store: super::Store = Arc::new(object_store::memory::InMemory::new());
+        let leads = NodeState::unhosted();
+        super::claim(&store, 1, "10.0.0.3:8080", leads.at("memory://found")).await.unwrap().expect("the first term");
+        for (found, asked) in [(true, 0), (false, 1)] {
+            let dial = Arc::new(Asked::default());
+            let given = Given { dial: Some(dial.clone()), ..Default::default() };
+            let node = NodeState::claiming(crate::lifecycle::unhosted(), crate::settings::Values::now(), Default::default(), &given);
+            let c = super::Cluster::join(&store, "memory://found", "10.0.0.2:8080", false, true, false, found, node).await.unwrap();
+            assert_eq!((c.leader.n, c.leader.addr.as_str(), dial.0.load(SeqCst)), (1, "10.0.0.3:8080", asked), "found: {found}");
+        }
+        leads.claims.clear();
     }
 
     /// A leader followers can't reach but that answers its bell keeps its term; one that answered once and then hung is

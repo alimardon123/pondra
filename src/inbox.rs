@@ -18,8 +18,8 @@ use std::time::Duration;
 /// Writer: leave a request and wait for the answer. None if no leader is alive any more (the
 /// caller then leads itself; the request is withdrawn, and a retry of it would be a duplicate).
 /// `wake`: nobody leads the lake at that place, so once the request is in, a process of its own
-/// leads it for a moment and answers it (`Lifecycle::lead_elsewhere`, of the node that asks); one that couldn't fails the
-/// write with why. `holder`: the term whose leader is to answer,
+/// leads it for a moment and answers it (`Lifecycle::lead_elsewhere`, of the node that asks); one that failed is a
+/// [`NotLed`]. `holder`: the term whose leader is to answer,
 /// which is gone if it doesn't mark itself when the bell rings (`terms::Ear`).
 pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_state::NodeState)>, holder: Option<&crate::terms::Term>, node: Option<crate::node_state::At<'_>>) -> Result<Option<Value>> {
     let (kind, body) = r.inbox()?;
@@ -31,11 +31,16 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
         let (dir, life, reaches) = (dir.to_string(), node.life.clone(), node.reaches.clone());
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move { life.lead_elsewhere(&dir, &reaches).await })
     });
+    let mut ended = false; // (the process woken, once seen to have ended)
     for tick in 1.. {
         tokio::time::sleep(Duration::from_millis(500)).await;
         // (while the process woken for it runs, the lake is its own. Asked before the answer is looked for: a leader that let
-        // go has left its answer by then.)
-        let look = woke.as_ref().map_or(tick % 10 == 0, |w| w.is_finished());
+        // go has left its answer by then. Asked as it ends, then every five seconds, as with none woken: another may lead.)
+        let look = match &woke {
+            Some(w) if !w.is_finished() => false,
+            Some(_) if !std::mem::replace(&mut ended, true) => true,
+            _ => tick % 10 == 0,
+        };
         let free = look && matches!(crate::terms::holder(store, node).await?, crate::terms::Holder::Free(_));
         match store.get(&out).await {
             Ok(r) => {
@@ -65,13 +70,25 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
         if free {
             let _ = store.delete(&req).await;
             if let Some(w) = woke {
-                w.await??; // (it couldn't lead the lake: sent again, the write would wake another as far, and wait for ever)
+                w.await?.map_err(|e| NotLed(format!("{e:#}")))?;
             }
             return Ok(None);
         }
     }
     unreachable!()
 }
+
+/// The process woken to lead the lake for a write (`send`) failed, with why, and left no answer. It may have recorded the
+/// write first (killed once the commit was in), so `write::deliver` sends it once more under its own job, which lands once,
+/// and a second failure is an answer lost.
+#[derive(Debug)]
+pub struct NotLed(pub String);
+
+impl std::fmt::Display for NotLed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for NotLed {}
 
 /// Leader: answer the inbox whenever the bell rings (the leader hears it as it marks its term:
 /// `rings`, `terms::listen`), every 30 s anyway, and once at start: requests may have waited
@@ -153,18 +170,38 @@ pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLo
 mod tests {
     use super::*;
 
-    /// A process woken to lead the lake that can't says why, and the write fails with it, its request withdrawn. (Its error
-    /// was dropped: the write woke one after another, every five seconds, and never ended.)
+    /// A process woken to lead the lake that fails is woken once more, with the write under the same job; failing again, the
+    /// write fails with why, as one whose answer was lost (it may have been recorded first), its request withdrawn. (Its
+    /// error was dropped: the write woke one after another, every five seconds, and never ended.)
     #[tokio::test]
     async fn a_write_whose_woken_leader_fails_says_why() {
+        use crate::lifecycle::{Lifecycle, Unhosted};
+        struct Fails(std::sync::atomic::AtomicUsize);
+        impl Lifecycle for Fails {
+            fn stop(&self, why: String) { Unhosted.stop(why) }
+            fn restart(&self, why: &str, carried: &[(&str, String)]) -> ! { Unhosted.restart(why, carried) }
+            fn say(&self, line: &str) { Unhosted.say(line) }
+            fn one_off(&self) -> bool { false }
+            fn owns_process(&self) -> bool { true }
+            fn program(&self) -> anyhow::Result<std::path::PathBuf> { Unhosted.program() }
+            fn lead_elsewhere<'a>(&'a self, _: &'a str, _: &'a crate::reaches::Reaches) -> futures::future::BoxFuture<'a, Result<()>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { anyhow::bail!("no room to lead it") })
+            }
+        }
         let url = format!("memory://inbox-{}", uuid::Uuid::new_v4().simple());
-        let (store, node) = (crate::memory_lake::store(&url), crate::node_state::NodeState::new(crate::lifecycle::unhosted()));
-        let r = Request::Table("t".into(), "a bigint".into());
-        let sent = send(&store, &r, Some((&url, &node)), None, None);
-        let e = tokio::time::timeout(Duration::from_secs(20), sent).await.expect("the write ends").unwrap_err();
-        assert!(format!("{e:#}").contains("leads no other lake"), "{e:#}");
+        let life = Arc::new(Fails(Default::default()));
+        let (store, node) = (crate::memory_lake::store(&url), crate::node_state::NodeState::new(life.clone()));
+        for (job, code) in [(crate::log::auto_job(), "40003"), ("nightly-7".to_string(), "08006")] {
+            let r = Request::Ddl(crate::ddl::Ddl::DropSchema { name: "s".into(), if_exists: false, cascade: false }, Some(job));
+            life.0.store(0, std::sync::atomic::Ordering::SeqCst);
+            let sent = crate::write::send(&url, r, &node);
+            let e = tokio::time::timeout(Duration::from_secs(20), sent).await.expect("the write ends").unwrap_err();
+            assert_eq!((crate::codes::of(&e), life.0.load(std::sync::atomic::Ordering::SeqCst)), (code, 2), "{e:#}");
+            assert!(format!("{e:#}").contains("no room to lead it"), "{e:#}");
+        }
         let left: Vec<_> = store.list(Some(&Path::from("inbox"))).try_collect().await.unwrap();
-        assert!(left.iter().all(|o| !o.location.as_ref().ends_with(".table")), "withdrawn: {left:?}");
+        assert!(left.iter().all(|o| !o.location.as_ref().ends_with(".ddl-once")), "withdrawn: {left:?}");
     }
 
     #[test]
