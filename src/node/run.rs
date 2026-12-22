@@ -1828,6 +1828,11 @@ mod tests {
         assert_eq!(wire.sql("SELECT pg_typeof(ds) FROM t WHERE i = 1").await, ["date[]"]);
         assert_eq!(wire.sql("SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class k ON k.oid = a.attrelid WHERE k.relname = 't' AND a.attname IN ('v', 'ds') ORDER BY a.attnum").await, ["real[]", "date[]"]);
         assert_eq!(wire.sql("SELECT udt_name FROM information_schema.columns WHERE table_name = 't' AND column_name = 'ds'").await, ["_date"]);
+        let said = wire.ask(&[query("SELECT array_agg(v ORDER BY i) FROM t")]).await;
+        let (_, error) = said.iter().find(|(kind, _)| *kind == 'E').expect("a NULL vector refused");
+        let way_out = "FILTER (WHERE v IS NOT NULL)";
+        assert!(field(error, "C") == "2202E" && field(error, "M").contains(way_out), "{}", field(error, "M"));
+        assert_eq!(wire.sql(&format!("SELECT array_agg(v ORDER BY i) {way_out} FROM t")).await, ["{{1,2},{3,4}}"]);
         wire.holds([
             (vec![query("COPY (SELECT named_struct('a', i) FROM t) TO STDOUT")], "H, d, c, C COPY 3, Z I"),
             (vec![query("COPY (SELECT array_agg(v ORDER BY i) FROM t WHERE i < 3) TO STDOUT (FORMAT binary)")], "H, d, c, C COPY 1, Z I"),

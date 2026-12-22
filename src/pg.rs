@@ -1808,9 +1808,13 @@ impl PgArray {
     fn of(mut items: ArrayRef) -> PgWireResult<Self> {
         let mut dims = vec![items.len()];
         while let Some(lists) = items.as_list_opt::<i32>() {
+            // (a NULL among them has no place in an array of two dimensions, and Postgres refuses to make one: said with the way
+            // out, since it is the item type's length that made this an array of two, not the client's)
+            if lists.null_count() > 0 {
+                return Err(plain(crate::codes::coded("2202E", "an array of two dimensions can't hold a NULL list or vector: leave it out, as array_agg(v) FILTER (WHERE v IS NOT NULL) does")));
+            }
             let n = lists.offsets().lengths().next().unwrap_or(0);
-            // (a NULL among them has no place in an array of two dimensions: Postgres refuses to make one, in these words)
-            if lists.null_count() > 0 || lists.offsets().lengths().any(|len| len != n) {
+            if lists.offsets().lengths().any(|len| len != n) {
                 return Err(plain(crate::codes::coded("2202E", "multidimensional arrays must have array expressions with matching dimensions")));
             }
             let within = lists.values().slice(lists.value_offsets()[0] as usize, n * lists.len());
