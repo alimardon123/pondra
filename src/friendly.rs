@@ -4338,7 +4338,7 @@ fn lateral(s: &mut Select, cols: &[Column]) {
             _ => continue,
         };
         if !named.is_empty() {
-            Put::put(&named, e, 0);
+            put(&named, e);
         }
         if let SelectItem::ExprWithAlias { expr, alias } = item {
             if !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&alias.value)) {
@@ -4355,29 +4355,37 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
         return Ok(());
     }
     if let Some(w) = &mut s.selection {
-        Put::put(&used, w, 0);
+        put(&used, w);
     }
     Ok(())
 }
 
-/// Each alias of `named` read in an expression of the select's own (`lateral`, `with_aliases`): the alias's expression in
-/// place of each unquoted name of it, not in a subquery (`depth`), nor where a higher-order function's lambda names it
-/// (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). `held` counts the higher-order
-/// calls the walk is in, whose arguments were done as it reached them.
-struct Put<'a> {
-    named: &'a HashMap<String, Expr>,
-    depth: usize,
-    held: usize,
+/// Each unquoted name of an alias in `named` read in an expression of the select's own (`lateral`, `with_aliases`) as the
+/// alias's expression.
+fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
+    read_as(e, &|i| named.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()).map(|x| Expr::Nested(Box::new(x.clone()))));
 }
 
-impl Put<'_> {
-    fn put(named: &HashMap<String, Expr>, e: &mut Expr, depth: usize) { let _ = crate::walk::visit_mut(e, &mut Put { named, depth, held: 0 }); }
+/// Each name read alone in `node` that `is` knows, as what it is: not in a subquery, nor where a higher-order function's
+/// lambda names it (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). Whether any was.
+pub(crate) fn read_as(node: &mut impl VisitMut, is: &dyn Fn(&Ident) -> Option<Expr>) -> bool {
+    let mut names = ReadAs { is, depth: 0, held: 0, any: false };
+    let _ = crate::walk::visit_mut(node, &mut names);
+    names.any
+}
+
+/// `read_as`'s walk. `held` counts the higher-order calls it is in, whose arguments were done as it reached them.
+struct ReadAs<'a> {
+    is: &'a dyn Fn(&Ident) -> Option<Expr>,
+    depth: usize,
+    held: usize,
+    any: bool,
 }
 
 /// Whether `e` is a higher-order function's call (`HIGHER`).
 fn higher(e: &Expr) -> bool { matches!(e, Expr::Function(f) if HIGHER.contains(&function_name(f).as_str())) }
 
-impl VisitorMut for Put<'_> {
+impl VisitorMut for ReadAs<'_> {
     type Break = ();
     fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
         self.depth += 1;
@@ -4391,17 +4399,16 @@ impl VisitorMut for Put<'_> {
         if !higher(e) {
             return ControlFlow::Continue(());
         }
-        if let (0, Expr::Function(f)) = (self.held, &mut *e) {
+        if let (0, 0, Expr::Function(f)) = (self.depth, self.held, &mut *e) {
             if let FunctionArguments::List(l) = &mut f.args {
                 for (k, a) in l.args.iter_mut().enumerate() {
                     let (FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. }) = a else { continue };
-                    let bound: Vec<String> = match (k > 0).then(|| lambda(x)).flatten() {
-                        Some(Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::One(p), .. })) => vec![p.name.value.to_lowercase()],
-                        Some(Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::Many(ps), .. })) => ps.iter().map(|p| p.name.value.to_lowercase()).collect(),
+                    // (its lambda may still be written as JSON's arrow)
+                    let own = match (k > 0).then(|| lambda(x)).flatten().as_ref().unwrap_or(x) {
+                        Expr::Lambda(l) => lambda_params(l),
                         _ => vec![],
                     };
-                    let free: HashMap<String, Expr> = self.named.iter().filter(|(n, _)| !bound.contains(n)).map(|(n, x)| (n.clone(), x.clone())).collect();
-                    Put::put(&free, x, self.depth);
+                    self.any |= read_as(x, &|i| if own.contains(&i.value.to_lowercase()) { None } else { (self.is)(i) });
                 }
             }
         }
@@ -4412,8 +4419,8 @@ impl VisitorMut for Put<'_> {
         if higher(e) {
             self.held -= 1;
         } else if let (0, 0, Expr::Identifier(i)) = (self.depth, self.held, &*e) {
-            if let Some(x) = self.named.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
-                *e = Expr::Nested(Box::new(x.clone()));
+            if let Some(x) = (self.is)(i) {
+                (*e, self.any) = (x, true);
             }
         }
         ControlFlow::Continue(())
