@@ -297,7 +297,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         {
             let sets = r.section_mut::<Functions>();
             sets.lake("files", crate::files::register); // files('…'), file_read(path)
-            sets.session("sequences", crate::seq::register); // nextval, currval, setval: `currval` is the connection's
+            sets.session("sequences", crate::seq::register); // nextval, currval, lastval, setval: `currval` and `lastval` are the connection's
             sets.lake("secrets", crate::ext::register_secrets); // secrets()
         }
         #[cfg(feature = "lake")] // (what a lake does as it opens: `store::OpenHooks`)
@@ -1181,7 +1181,7 @@ mod tests {
         let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
         use datafusion::execution::FunctionRegistry;
         let (ctx, bare) = (lake.session(), session(SessionConfig::new(), Arc::new(RuntimeEnv::default())));
-        for f in ["nextval", "currval", "setval", "file_read"] {
+        for f in ["nextval", "currval", "lastval", "setval", "file_read"] {
             assert!(ctx.udf(f).is_ok() && bare.udf(f).is_err(), "{f}");
         }
         for f in ["files", "secrets", "extensions"] {

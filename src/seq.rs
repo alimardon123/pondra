@@ -10,8 +10,8 @@
 //! An identity column (`GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`, `serial`, MySQL's
 //! `AUTO_INCREMENT`, Snowflake's `IDENTITY(1, 1)` and `AUTOINCREMENT`) is a sequence its column
 //! owns, as in Postgres: `DEFAULT nextval('{table}_{column}_seq')` and NOT NULL, made with the
-//! table and gone with it (`DROP TABLE … PURGE`; a table kept to be undropped keeps it), and not
-//! an object of its own. `ALWAYS` refuses a value given for it, and an UPDATE of it.
+//! table and gone with it (`DROP TABLE … PURGE`; a table kept to be undropped keeps it, under
+//! another name once its own is wanted, `make_way`), and not an object of its own. `ALWAYS` refuses a value given for it, and an UPDATE of it.
 use crate::log::Ack;
 use crate::store::{Lake, TableMeta};
 use crate::write::Stmt;
@@ -131,6 +131,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
     match c {
         Change::Create { name, declared, replace, if_not_exists } => {
             let name = crate::ddl::new_name(lake, &name).await?;
+            make_way(lake, &name).await?;
             if let Some(s) = lake.cat.get::<Sequence>(&key(&name)).await? {
                 if if_not_exists {
                     return Ok(j!({"sequence": name, "exists": true}));
@@ -203,44 +204,72 @@ async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Sequence)>> {
 /// (as an identity or a default) keeps it going. Checked where values are taken (`next`, `set`,
 /// `currval`), so `DROP SEQUENCE IF EXISTS` still finds it as it is.
 async fn gone_with(lake: &Lake, name: &str, s: &Sequence) -> Result<()> {
-    let Some((table, _)) = s.owned.as_deref().and_then(|o| o.rsplit_once('.')) else { return Ok(()) };
-    if lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await?.is_some() {
-        return Ok(());
-    }
-    for (_, m) in crate::store::TABLES.all(&lake.cat).await? {
-        if m.list().columns.iter().filter_map(|c| c.identity.as_ref()).any(|i| i.sequence == name) {
-            return Ok(());
-        }
-    }
-    if used_by(lake, name).await?.is_some() {
-        return Ok(());
-    }
-    // (Postgres's own words for a missing relation: through `currval`'s UDF the typed code is lost, and
-    // `codes::by_words` reads "relation … does not exist" as 42P01 everywhere)
-    Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist: it went with table {table}; UNDROP TABLE {table} brings both back")))
-}
-
-/// `currval`'s check: a sequence of that name must have a live table (see `gone_with`). A name with no
-/// sequence is left to the session's own answer.
-pub async fn check_current(lake: &Lake, name: &str) -> Result<()> {
-    match find(lake, name).await? {
-        Some((local, s)) => gone_with(lake, &local, &s).await,
+    match table_gone(lake, name, s).await? {
+        // (Postgres's own words for a missing relation: through `currval`'s UDF the typed code is lost, and
+        // `codes::by_words` reads "relation … does not exist" as 42P01 everywhere)
+        Some(table) => Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist: it went with table {table}; UNDROP TABLE {table} brings both back"))),
         None => Ok(()),
     }
 }
 
-/// An identity column's sequence, made with its table (leader): `{table}_{column}_seq`, or the
-/// first `…_seq1`, `…_seq2` no relation or sequence has. Its name, for the column's default.
-pub async fn owned(lake: &Lake, table: &str, column: &str, declared: Vec<Opt>) -> Result<String> {
-    let base = crate::rules::create::identity_sequence(table, column);
-    for i in 0.. {
-        let name = if i == 0 { base.clone() } else { format!("{base}{i}") };
+/// The table the sequence `name` went with, where that one is not live and no live table takes values from it (`gone_with`).
+async fn table_gone<'s>(lake: &Lake, name: &str, s: &'s Sequence) -> Result<Option<&'s str>> {
+    let Some((table, _)) = s.owned.as_deref().and_then(|o| o.rsplit_once('.')) else { return Ok(None) };
+    if lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await?.is_some() {
+        return Ok(None);
+    }
+    for (_, m) in crate::store::TABLES.all(&lake.cat).await? {
+        if m.list().columns.iter().filter_map(|c| c.identity.as_ref()).any(|i| i.sequence == name) {
+            return Ok(None);
+        }
+    }
+    Ok(used_by(lake, name).await?.is_none().then_some(table))
+}
+
+/// The name `name` freed where only a dropped table's sequence has it (leader): in Postgres that one went with its table, so a
+/// table made again under the name counts in `{table}_{column}_seq` again, from its start. Kept for UNDROP, it takes the first
+/// free `…_seq1`, `…_seq2`, and the dropped tables that count in it say so first: a stop between the two is mended when the
+/// name is next asked for. One read where nothing has the name.
+async fn make_way(lake: &Lake, name: &str) -> Result<()> {
+    let Some(s) = lake.cat.get::<Sequence>(&key(name)).await? else { return Ok(()) };
+    if table_gone(lake, name, &s).await?.is_none() {
+        return Ok(());
+    }
+    let to = free(lake, name, 1).await?;
+    let default = crate::rules::create::identity_default(&to);
+    let dropped = crate::records::Of::<crate::ddl::Dropped>::new("dt/");
+    let mut kept = vec![];
+    for (at, mut d) in dropped.all(&lake.cat).await? {
+        if d.meta.renumber(name, &to, &default) {
+            kept.push(dropped.put(&at, &d));
+        }
+    }
+    if !kept.is_empty() {
+        lake.cat.commit(kept, &[]).await?;
+    }
+    submit(lake, Op::Rename { name: name.to_string(), to }).await?;
+    Ok(())
+}
+
+/// The first of `base`, `{base}1`, `{base}2`…, from the `from`th on, that no relation or sequence has.
+async fn free(lake: &Lake, base: &str, from: usize) -> Result<String> {
+    for i in from.. {
+        let name = if i == 0 { base.to_string() } else { format!("{base}{i}") };
         if !relation(lake, &name).await? && lake.cat.get::<Sequence>(&key(&name)).await?.is_none() {
-            submit(lake, Op::Make { name: name.clone(), declared, owned: Some(format!("{table}.{column}")) }).await?;
             return Ok(name);
         }
     }
     unreachable!("a free name")
+}
+
+/// An identity column's sequence, made with its table (leader): `{table}_{column}_seq`, or the
+/// first `…_seq1`, `…_seq2` no relation or live table's sequence has. Its name, for the column's default.
+pub async fn owned(lake: &Lake, table: &str, column: &str, declared: Vec<Opt>) -> Result<String> {
+    let base = crate::rules::create::identity_sequence(table, column);
+    make_way(lake, &base).await?;
+    let name = free(lake, &base, 0).await?;
+    submit(lake, Op::Make { name: name.clone(), declared, owned: Some(format!("{table}.{column}")) }).await?;
+    Ok(name)
 }
 
 /// The sequences a table's identity columns own, dropped with it (leader). A clone shares its
@@ -395,9 +424,43 @@ pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scop
         b.next = b.next.wrapping_add(k as i64 * b.step); // (past the block's end only when it's used up)
     }
     if let (Some(session), Some(last)) = (crate::temp::current(), out.last()) {
-        let _ = crate::temp::with(&session, false, |x| Ok(x.currval.insert(name, *last)));
+        let _ = crate::temp::with(&session, false, |x| {
+            x.currval.insert(own(&name, &s), *last);
+            x.lastval = Some(name);
+            Ok(())
+        });
     }
     Ok(out)
+}
+
+/// What a session keeps the last value of the sequence `s`, named `name`, under: its lasting id, so any name it goes by reads the
+/// same and another made under the name later doesn't (its name, in a lake from before the ids).
+fn own(name: &str, s: &Sequence) -> String { if s.object_id.is_empty() { name.to_string() } else { s.object_id.0.clone() } }
+
+/// `currval(name)`, the session's last `nextval` of the sequence, by whatever name; or `lastval()` (no name), its last of any.
+/// A sequence whose table is gone is refused as `nextval` refuses it (`gone_with`).
+async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) -> Result<i64> {
+    let undefined = |what: &str| crate::codes::coded("55000", format!("{what} is not yet defined in this session"));
+    let last = session.at.with(&session.name, false, |x| Ok(x.lastval.clone())).ok().flatten();
+    let asked = match name {
+        Some(n) => object_of(n),
+        None => last.ok_or_else(|| undefined("lastval"))?,
+    };
+    let (local, s) = match find(lake, &asked).await? {
+        Some((local, s)) if name.is_some() => {
+            gone_with(lake, &local, &s).await?;
+            (local, s)
+        }
+        Some((local, s)) if table_gone(lake, &local, &s).await?.is_none() => (local, s),
+        _ if name.is_none() => return Err(undefined("lastval")), // (dropped since, or its table was: as Postgres says it)
+        _ => return Err(crate::codes::coded("42P01", format!("relation \"{asked}\" does not exist"))),
+    };
+    let own = own(&local, &s);
+    let value = session.at.with(&session.name, false, |x| Ok(x.currval.get(&own).copied())).ok().flatten();
+    value.ok_or_else(|| match name {
+        Some(_) => undefined(&format!("currval of sequence \"{}\"", crate::text::split(&local).1)),
+        None => undefined("lastval"),
+    })
 }
 
 /// `setval('s', value [, is_called])`: the sequence's next value is the one after `value` (or
@@ -503,57 +566,50 @@ impl crate::lake_state::LakeState for Takers {
     fn make() -> Self { Takers::default() }
 }
 
-/// `nextval`, `currval` and `setval` in a query's session. `currval` is the session's: the last
-/// value its `nextval` gave.
+/// `nextval`, `currval`, `lastval` and `setval` in a query's session. `currval` and `lastval` are the session's: the last
+/// value its `nextval` gave, of a sequence or of any.
 pub fn register(ctx: &SessionContext, lake: Arc<Lake>) {
     let session = crate::temp::here();
     let asking = crate::rights::Asking::of(ctx); // (whom they move for: the session's scope, told as the statement's session gets it)
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake: lake.clone(), setval: false, session: session.clone(), asking: asking.clone(), signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
-    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Current { lake: lake.clone(), session: session.clone(), signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
+    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Current { lake: lake.clone(), last: false, session: session.clone(), signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
+    ctx.register_udf(AsyncScalarUDF::new(Arc::new(Current { lake: lake.clone(), last: true, session: session.clone(), signature: Signature::nullary(Volatility::Volatile) })).into_scalar_udf());
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(Counter { lake, setval: true, session: session.clone(), asking, signature: Signature::variadic_any(Volatility::Volatile) })).into_scalar_udf());
 }
 
-/// `currval(name)`: the session's last `nextval` of the sequence. Asynchronous, so a sequence whose
-/// table is gone is refused as `nextval` refuses it (`seq::check_current`).
+/// `currval(name)`, or `lastval()` (`last`): what `current` says. Asynchronous, as it asks the lake for the sequence.
 #[derive(Debug)]
 struct Current {
     lake: Arc<Lake>,
+    last: bool,
     session: Option<crate::temp::Named>,
     signature: Signature,
 }
 
 impl PartialEq for Current {
-    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.lake, &other.lake) }
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.lake, &other.lake) && self.last == other.last }
 }
 impl Eq for Current {}
 impl std::hash::Hash for Current {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { "currval".hash(h) }
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { self.name().hash(h) }
 }
 
 impl ScalarUDFImpl for Current {
-    fn name(&self) -> &str { "currval" }
+    fn name(&self) -> &str { if self.last { "lastval" } else { "currval" } }
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> DfResult<DataType> { Ok(DataType::Int64) }
-    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> DfResult<ColumnarValue> { exec_err!("currval is asynchronous") }
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> DfResult<ColumnarValue> { exec_err!("{} is asynchronous", self.name()) }
 }
 
 #[async_trait::async_trait]
 impl AsyncScalarUDFImpl for Current {
     async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        let Some(session) = crate::temp::here().or(self.session.clone()) else { return exec_err!("currval is a session's: a Postgres connection's, or a client's (x-pondra-session)") };
-        let names = args.args[0].to_array(args.number_rows)?;
-        let names = datafusion::arrow::compute::cast(&names, &DataType::Utf8)?;
-        let names = names.as_string::<i32>();
-        let err = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
+        let Some(session) = crate::temp::here().or(self.session.clone()) else { return exec_err!("{} is a session's: a Postgres connection's, or a client's (x-pondra-session)", self.name()) };
+        let names = args.args.first().map(|a| datafusion::arrow::compute::cast(&a.to_array(args.number_rows)?, &DataType::Utf8).map_err(datafusion::error::DataFusionError::from)).transpose()?;
         let mut out = vec![];
-        for i in 0..names.len() {
-            let name = names.value(i).to_lowercase();
-            check_current(&self.lake, &object_of(&name)).await.map_err(err)?;
-            let got = session.at.with(&session.name, false, |x| Ok(x.currval.get(&name).copied())).ok().flatten();
-            match got {
-                Some(v) => out.push(v),
-                None => return exec_err!("currval of sequence \"{name}\" is not yet defined in this session"),
-            }
+        for i in 0..args.number_rows {
+            let name = names.as_ref().map(|n| n.as_string::<i32>().value(i));
+            out.push(current(&self.lake, &session, name).await.map_err(crate::codes::for_datafusion)?);
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
     }
