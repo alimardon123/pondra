@@ -5795,7 +5795,7 @@ mod tests {
     /// made, and one whose tables changed within its spacing or while it ran.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refresh_a_resume_and_a_tasks_end_wake_the_views_look() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -5857,7 +5857,7 @@ mod tests {
             }
             seen("SELECT count(*) FROM made", "25").await;
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14106,7 +14106,7 @@ mod tests {
     /// the new table's own rows, and the deleted rows stayed). A table altered or written beside it isn't another one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transactions_change_of_a_table_made_again_meanwhile_is_refused_at_commit() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
@@ -14149,7 +14149,7 @@ mod tests {
                 }
             }
             marks.abort();
-        })
+        }
         .await
     }
 
