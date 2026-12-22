@@ -1914,12 +1914,17 @@ pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str,
     let none = || format!("no table {table}");
     if let Some(other) = other {
         // (another database's table: the columns left out take their numbers of that one's sequences, `seq::attached`. Whoever
-        // may not write it is refused here, in the words `across_write` has, before a number of it is taken)
-        let db = table.split('.').next().unwrap_or_default();
-        crate::users::across(lake, &other, db, scope).await?;
-        crate::users::named_there(db, &name, &[crate::rights::Action::Insert], scope)?;
-        let meta = other.cat.meta(&table_key(&name)).await?.with_context(none)?;
-        return whole_rows_of(lake, table, crate::seq::attached(db, &meta)?.as_ref(), names, query, None, scope).await;
+        // may not write it is refused here, in the words `across_write` has, before a number of it is taken. On the heap: an
+        // INSERT into this lake's table holds neither that entry nor its future)
+        return Box::pin(async {
+            let db = table.split('.').next().unwrap_or_default();
+            crate::users::across(lake, &other, db, scope).await?;
+            crate::users::named_there(db, &name, &[crate::rights::Action::Insert], scope)?;
+            let meta = other.cat.meta(&table_key(&name)).await?.with_context(none)?;
+            let named = crate::seq::attached(db, &meta)?;
+            whole_rows_of(lake, table, named.as_ref(), names, query, None, scope).await
+        })
+        .await;
     }
     let meta = match crate::txn::own_in(lake, &name) {
         Some(own) => own.with_context(none)?, // (a table this session's transaction made, or dropped)

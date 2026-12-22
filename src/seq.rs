@@ -1116,10 +1116,9 @@ pub async fn known(lake: &Lake, target: &Lake, db: Option<&str>, table: &str, sq
     if let (true, Some(call)) = (calls(sql), asked.keys().next()) {
         return Err(refused(call));
     }
-    let stored = target.cat.meta(&table_key(table)).await?;
-    let meta = match (db, stored.as_deref()) {
-        (Some(db), Some(m)) => Some(attached(db, m)?),
-        (_, m) => m.map(std::borrow::Cow::Borrowed),
+    let meta = match (db, target.cat.meta(&table_key(table)).await?) {
+        (Some(db), Some(m)) => Some(Arc::new(attached(db, &m)?.into_owned())),
+        (_, m) => m,
     };
     let words = crate::text::words_of(sql);
     let fills = words.contains("insert") || words.contains("default"); // (a MERGE's INSERT; SET c = DEFAULT)
