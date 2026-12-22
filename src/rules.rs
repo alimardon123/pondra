@@ -434,9 +434,9 @@ impl Found {
 /// (when it reads exactly one), and `check`, or `expect` for an EXPECT; a number after it while `taken` says so
 /// (`orders_amount_check`, `orders_check1`). A table's and a view's checks are named by this alone.
 pub fn check_name(object: &str, check: &str, on: OnViolation, taken: &dyn Fn(&str) -> bool) -> String {
-    use datafusion::sql::sqlparser::{ast::Expr, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::ast::Expr;
     let mut read: Vec<String> = vec![];
-    if let Ok(e) = Parser::new(&GenericDialect {}).try_with_sql(check).and_then(|mut p| p.parse_expr()) {
+    if let Ok(e) = crate::parsed::expression(check) {
         let _ = crate::walk::visit_expressions(&e, |x| {
             let c = match x {
                 Expr::Identifier(i) => Some(crate::text::ident(i)),
@@ -463,8 +463,8 @@ pub fn free_name(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
 /// Why a check's condition can't be a row's rule, in Postgres's words and codes: an aggregate (42803; a rule over a whole
 /// table's rows is step 9 Q1b's) or a subquery (0A000; a rule reading another table is Q1c's). None: a row's rule.
 pub fn not_a_row_rule(check: &str) -> Option<anyhow::Error> {
-    use datafusion::sql::sqlparser::{ast::Expr, dialect::GenericDialect, parser::Parser};
-    let e = Parser::new(&GenericDialect {}).try_with_sql(check).and_then(|mut p| p.parse_expr()).ok()?; // (one that doesn't parse is refused by its planning)
+    use datafusion::sql::sqlparser::ast::Expr;
+    let e = crate::parsed::expression(check).ok()?; // (one that doesn't parse is refused by its planning)
     let aggregate = |n: &datafusion::sql::sqlparser::ast::ObjectName| {
         use datafusion::execution::FunctionRegistry;
         let n = n.0.last().map(|p| p.to_string().trim_matches('"').to_lowercase()).unwrap_or_default();

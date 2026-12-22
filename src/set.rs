@@ -165,7 +165,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         set(&session()?, "search_path", schema)?;
         return Ok(Done::Said(Kind::new("SET")));
     }
-    let mut parsed = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let mut parsed = crate::parsed::once(sql)?;
     ensure!(parsed.len() == 1, "one statement at a time");
     Ok(match parsed.remove(0) {
         Statement::Set(Set::SingleAssignment { variable, values, .. }) => {
@@ -228,7 +228,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                         false => (crate::text::sql(&statement), sql.to_string()),
                         true => {
                             let body = crate::routines::expand(lake, &crate::text::sql(&statement), scope).await?;
-                            let Some(answered) = Parser::parse_sql(&GenericDialect {}, &body)?.pop() else { bail!("PREPARE {name}: its statement reads as none") };
+                            let Some(answered) = crate::parsed::once(&body)?.pop() else { bail!("PREPARE {name}: its statement reads as none") };
                             let checked = crate::text::sql(&Statement::Prepare { name: name.clone(), data_types: data_types.clone(), statement: Box::new(answered) });
                             (body, checked)
                         }
@@ -247,14 +247,16 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             let name = name.to_string().to_lowercase();
             let kept = crate::temp::with(&session()?, false, |s| Ok(s.prepared.get(&name).cloned()))?;
             let kept = kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?;
-            let Some(Statement::Prepare { data_types, statement, .. }) = Parser::parse_sql(&GenericDialect {}, &kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
+            let Some(Statement::Prepare { data_types, statement, .. }) = crate::parsed::once(&kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
             let mut statement = *statement;
             let mut args = Arguments { values: parameters, types: data_types, wrong: None };
             let _ = crate::walk::visit_mut(&mut statement, &mut args);
             if let Some(e) = args.wrong {
                 bail!(e);
             }
-            Done::Run(crate::text::sql(&statement)) // (`text::sql`: a value's `''` and `\'` read back as written)
+            let run = crate::text::sql(&statement); // (`text::sql`: a value's `''` and `\'` read back as written)
+            written_as_read(&run)?; // (its PREPARE was asked in the dialect the session had then)
+            Done::Run(run)
         }
         Statement::Execute { .. } => bail!("EXECUTE statement requires a name (EXECUTE name, or EXECUTE name(1, 'a') with its values)"),
         Statement::Deallocate { name, .. } => {
@@ -737,21 +739,80 @@ fn dialect_name() -> Option<String> {
 /// Pondra's reader does: MySQL's `"bob"` a string where Pondra's is a column, its `'a\\b'` the value `a\b` where Pondra's
 /// is `a\\b`. The session's queries plan in its dialect and a write's
 /// rows are picked by Pondra's reading (`write::parse`, `query::for_printed`), so the one condition would pick other rows
-/// in a write than in a query (12-21 audit M1). Asked once, of the text a door sent (`statement::run`): the texts Pondra
-/// writes and runs are its own SQL (`statement::run_rows`), and none of them is asked.
+/// in a write than in a query (12-21 audit M1). Asked of the text a door sent (`statement::run`) before any of it runs, of
+/// each statement of a script a door sent as it is about to (`script::Runner`: a SET before it may have changed the dialect),
+/// and of what an EXECUTE runs: the texts Pondra writes and runs are its own SQL (`statement::run_rows`), a stored body
+/// too, and none of them is asked. A text that holds no row write by its words is not parsed for it (`may_write`), and in a
+/// session with no dialect none is.
 pub fn written_as_read(sql: &str) -> Result<()> {
     use datafusion::sql::sqlparser::dialect::dialect_from_str;
     let Some(name) = dialect_name().filter(|n| !n.eq_ignore_ascii_case("generic")) else { return Ok(()) };
-    let Some(theirs) = dialect_from_str(&name) else { return Ok(()) };
-    let Ok(ours) = crate::parsed::read(sql) else { return Ok(()) }; // (Pondra's reader refuses it: the write path reads it in the session's dialect)
-    let rows = |s: &Statement| matches!(s, Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_));
-    if !ours.iter().any(rows) {
+    if !may_write(sql) {
         return Ok(());
     }
-    match Parser::parse_sql(theirs.as_ref(), sql).map(crate::parsed::signed_all) {
+    let Some(theirs) = dialect_from_str(&name) else { return Ok(()) };
+    let Ok(ours) = crate::parsed::read(sql) else { return Ok(()) }; // (Pondra's reader refuses it: the write path reads it in the session's dialect)
+    if !ours.iter().any(writes_rows) {
+        return Ok(());
+    }
+    match read_in(theirs.as_ref(), sql) {
         Ok(read) if read != ours => Err(crate::codes::coded("0A000", format!("this write reads otherwise in the session's SQL dialect ({name}) than Pondra reads a write, so it could change other rows than the same condition picks in a query: write each string in single quotes without backslash escapes, each name in backticks or bare, or SET datafusion.sql_parser.dialect = 'generic'"))),
         _ => Ok(()),
     }
+}
+
+/// Does `stmt` write rows, itself or in a statement it holds: a WITH's (`WITH … DELETE`, `WITH d AS (DELETE …)`), a PREPARE's,
+/// an EXPLAIN's?
+fn writes_rows(stmt: &Statement) -> bool {
+    struct Write;
+    impl ast::Visitor for Write {
+        type Break = ();
+        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+            match s {
+                Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    crate::walk::visit(stmt, &mut Write).is_break()
+}
+
+/// Whether a statement of `sql` begins with the word of a row write (REPLACE is read as an INSERT), or with that of one that
+/// may hold one and has such a word in it: the first, or one after a `;` of code (`text::stretches`: not one in a string or
+/// a comment). One inside a body (a procedure's) counts too, and costs `written_as_read` its parse alone.
+fn may_write(sql: &str) -> bool {
+    const WRITES: [&str; 5] = ["insert", "update", "delete", "merge", "replace"];
+    let (mut first, mut holds) = (false, false);
+    let mut look = |from: usize| {
+        let head = crate::text::head(&sql[from..]);
+        first |= WRITES.contains(&head.as_str());
+        holds |= ["with", "prepare", "explain"].contains(&head.as_str());
+    };
+    look(0);
+    if sql.contains(';') {
+        crate::text::stretches(sql, |s, r| {
+            if s == crate::text::Stretch::Code {
+                sql[r.clone()].match_indices(';').for_each(|(i, _)| look(r.start + i + 1));
+            }
+        });
+    }
+    first || holds && crate::text::has_word_ci(sql, &WRITES)
+}
+
+/// `sql` as `theirs` reads it, but for its placeholders, read as Pondra reads them: MySQL, Hive and Teradata begin a name
+/// with `$`, so `$1` and `$day` are names to them. Pondra's reader finds a placeholder and writes its value in
+/// (`routines::bind_given`) before the session's dialect reads the text, a query's and a write's alike.
+fn read_in(theirs: &dyn datafusion::sql::sqlparser::dialect::Dialect, sql: &str) -> Result<Vec<Statement>> {
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    let mut tokens = Tokenizer::new(theirs, sql).tokenize_with_location()?;
+    for t in &mut tokens {
+        let name = match &t.token {
+            Token::Word(w) if w.quote_style.is_none() && w.value.starts_with('$') => w.value.clone(),
+            _ => continue,
+        };
+        t.token = Token::Placeholder(name);
+    }
+    Ok(crate::parsed::settled(Parser::new(theirs).with_tokens_with_locations(tokens).parse_statements()?)?)
 }
 
 /// Whether the session's dialect (`dialect`) would read the string value `s`, written into a text as Pondra's own SQL
@@ -788,7 +849,7 @@ pub(crate) fn language_change(one: &str) -> Option<Option<String>> {
     if !["set", "reset", "discard"].iter().any(|h| head.eq_ignore_ascii_case(h)) {
         return None;
     }
-    let mut parsed = Parser::parse_sql(&GenericDialect {}, one).ok()?;
+    let mut parsed = crate::parsed::once(one).ok()?;
     let assigned = |n: &str, value: String| match name(n).as_str() {
         "language" => Some(Some(value)),
         DIALECT => Some(crate::languages::get().named(&value).map(|l| l.name.to_string())),
@@ -912,10 +973,10 @@ pub fn executed(sql: &str) -> Option<String> {
     if !crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().is_some_and(|w| w.eq_ignore_ascii_case("execute")) {
         return None; // (a word read, nothing allocated: the Postgres door asks it of every answer it types, L3)
     }
-    let Some(Statement::Execute { name: Some(name), .. }) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop() else { return None };
+    let Some(Statement::Execute { name: Some(name), .. }) = crate::parsed::once(sql).ok()?.pop() else { return None };
     let name = name.to_string().to_lowercase();
     let kept = crate::temp::peek(&crate::temp::current()?, |s| s.prepared.get(&name).cloned())?; // (read: a session isn't made for it)
-    match Parser::parse_sql(&GenericDialect {}, &kept).ok()?.pop()? {
+    match crate::parsed::once(&kept).ok()?.pop()? {
         Statement::Prepare { statement, .. } => Some(crate::text::sql(&statement)),
         _ => None,
     }
@@ -1134,7 +1195,7 @@ mod tests {
     /// none for a node's own. SHOW says the same, and SHOW ALL lists every setting with it.
     #[tokio::test]
     async fn a_setting_is_now_the_sessions_else_the_nodes_else_its_default() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             for (n, v) in [("search_path", "public"), ("lock_timeout", "0"), ("statement_timeout", "0"), ("default_transaction_read_only", "off"), ("timezone", "UTC"), ("client_encoding", "UTF8")] {
                 assert_eq!(now(n).as_deref(), Some(v), "{n} unset");
@@ -1225,7 +1286,7 @@ mod tests {
     /// Pondra's SQL; a dialect that names none is DataFusion's, read in Pondra's SQL, and the two never stand together.
     #[tokio::test]
     async fn a_session_s_language_is_its_own_or_pondra_s_sql() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             assert_eq!((language(), own_language()), ("pondra", None));
             set(&s, "language", " Spark".into()).unwrap();
@@ -1243,11 +1304,59 @@ mod tests {
         at.end(&s);
     }
 
+    /// A write with placeholders is taken where the session's dialect begins a name with `$` (MySQL, Hive), as in one that
+    /// doesn't (`read_in`): refused with words about its quotes before, though it has none. What those dialects do read
+    /// otherwise beside one is refused still.
+    #[tokio::test]
+    async fn a_write_s_placeholders_are_placeholders_in_every_dialect() {
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            for d in ["mysql", "hive", "postgresql"] {
+                set(&s, DIALECT, d.into()).unwrap();
+                for sql in ["DELETE FROM t WHERE name = $1", "UPDATE t SET name = $1 WHERE name IN ($2, 'a')", "INSERT INTO t VALUES ($1, 'a')", "DELETE FROM t WHERE name < $top"] {
+                    written_as_read(sql).unwrap_or_else(|e| panic!("{d}, {sql}: {e:#}"));
+                }
+            }
+            set(&s, DIALECT, "mysql".into()).unwrap();
+            for sql in [r#"DELETE FROM t WHERE name = $1 OR name = "a""#, r"UPDATE t SET name = $1 WHERE name = 'a\\b'", "DELETE FROM t WHERE name = $a$b$a$"] {
+                assert_eq!(crate::codes::of(&written_as_read(sql).expect_err(sql)), "0A000", "{sql}");
+            }
+        });
+        at.end(&s);
+    }
+
+    /// In a session with its own dialect, `written_as_read` parses only a text one of whose statements begins as a row write
+    /// does, wherever it stands: a read, a setting or a definition isn't parsed for it, nor one whose string or comment
+    /// holds a write's words; a write after another statement or a comment is still read, and refused.
+    #[tokio::test]
+    async fn only_a_text_with_a_write_is_parsed_for_the_sessions_dialect() {
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            set(&s, DIALECT, "mysql".into()).unwrap();
+            for sql in ["SELECT name FROM t WHERE name = 'a'", "SET ack = 'durable'", "CREATE TABLE u (a INT);", "SELECT 1; SELECT 2", "SELECT 'a; DELETE FROM t'", "SELECT 1; -- b; DELETE FROM t\nSELECT 2"] {
+                crate::context::sync_scope(|| {
+                    written_as_read(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    assert!(crate::parsed::already(sql).is_none(), "{sql}: parsed for nothing");
+                });
+            }
+            for sql in ["WITH x AS (SELECT 1 AS a) SELECT a FROM x", "PREPARE p AS SELECT name FROM t WHERE updated = $1", "EXPLAIN SELECT name FROM t"] {
+                assert!(!may_write(sql), "{sql}");
+            }
+            for write in [r#"DELETE FROM t WHERE name = "a""#, r#"update t SET name = "a""#, r#"INSERT INTO t VALUES ("a")"#, r#"REPLACE INTO t VALUES ("a")"#, r#"MERGE INTO t USING u ON t.name = "a" WHEN MATCHED THEN DELETE"#,
+                r"WITH x AS (SELECT 1) DELETE FROM t WHERE name = 'a\\b'", r#"WITH d AS (DELETE FROM t WHERE name = "a" RETURNING *) SELECT * FROM d"#, r#"PREPARE p AS DELETE FROM t WHERE name = "a""#, r"EXPLAIN DELETE FROM t WHERE name = 'a\\b'"] {
+                for sql in [write.to_string(), format!("SELECT 1; {write}"), format!("SELECT ';'; /* b; c */ {write};"), format!("; -- b\n{write}")] {
+                    assert_eq!(crate::codes::of(&written_as_read(&sql).expect_err(&sql)), "0A000", "{sql}");
+                }
+            }
+        });
+        at.end(&s);
+    }
+
     /// An `EXECUTE` is what its PREPARE runs, so a durable session's prepared write waits for the bucket as the write
     /// does (`statement::acked`); any other text, or a name the session didn't prepare, runs nothing kept.
     #[tokio::test]
     async fn an_execute_runs_what_its_session_prepared() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
             assert_eq!(executed("EXECUTE put(6)").as_deref(), Some("INSERT INTO t VALUES ($1)"));
@@ -1264,7 +1373,7 @@ mod tests {
     #[tokio::test]
     async fn an_executes_values_stay_in_their_strings() {
         let lake = Lake::open(&format!("memory://execute-values-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), async {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("del".into(), "PREPARE del AS DELETE FROM t WHERE name = $1".into()))).unwrap();
             for value in ["'x\\'' OR true --'", "'a''''b'"] {
@@ -1278,7 +1387,7 @@ mod tests {
 
     #[tokio::test]
     async fn discard_is_a_sessions() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             let kept = |f: fn(&crate::temp::Session) -> bool| crate::temp::peek(&s, |x| Some(f(x))).unwrap_or(false);
             let fill = || {
@@ -1307,7 +1416,7 @@ mod tests {
     /// a session may ask, and RESET leaves it to the node's again (`SHOW ack` then reads the node's metric).
     #[tokio::test]
     async fn a_session_may_ask_for_durable_acks_alone() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             let node_s = show("SHOW ack").expect("SHOW ack");
             assert!(!durable() && node_s.contains("FROM pondra.metrics WHERE name = 'ack_copies'"), "the node's: {node_s}");

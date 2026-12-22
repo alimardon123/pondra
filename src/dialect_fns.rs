@@ -54,6 +54,10 @@ pub(crate) static OURS: &[RefusedName] = &[
 /// stood stays, and any other error is as it was.
 pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterator<Item = &'a str>) -> datafusion::error::DataFusionError {
     use datafusion::{common::{Column, Diagnostic, SchemaError}, error::DataFusionError};
+    let placed = |plain: DataFusionError| match e.diagnostic().cloned() {
+        Some(d) => plain.with_diagnostic(d),
+        None => plain,
+    };
     // (an Arrow type's name in a cast, `CAST(x AS Utf8)`: its one name, which CAST takes, `text`; another type name is as it was)
     let arrow = match e.find_root() {
         DataFusionError::NotImplemented(said) => said.strip_prefix("Unsupported SQL type "),
@@ -65,10 +69,7 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
             return e;
         }
         let plain = DataFusionError::Plan(format!("type \"{t}\" does not exist: write {named} ({t} is Arrow's name for it)"));
-        return match e.diagnostic().cloned() {
-            Some(d) => plain.with_diagnostic(d),
-            None => plain,
-        };
+        return placed(plain);
     }
     // (a column named alone that isn't there: the ones that are, and the one it may have meant, named as a query writes
     // them, `category` and not `s.category`, where no other has that name)
@@ -82,12 +83,14 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
         }
         let valid_fields = valid_fields.iter().map(|c| if alone(c) { Column::new_unqualified(&c.name) } else { c.clone() }).collect();
         let plain = DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field: field.clone(), valid_fields }), Box::new(None));
-        return match e.diagnostic().cloned() {
-            Some(d) => plain.with_diagnostic(d),
-            None => plain,
-        };
+        return placed(plain);
     }
     let DataFusionError::Plan(said) = e.find_root() else { return e };
+    // (a column beside a GROUP BY that doesn't have it: Postgres's words, where DataFusion's speak of a wildcard)
+    if let Some((column, _)) = said.split_once(": While expanding wildcard, column \"").and_then(|(_, r)| r.split_once("\" must appear in the GROUP BY clause")) {
+        let plain = DataFusionError::Plan(format!("column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function (any_value({column}) takes one row's value)"));
+        return placed(plain);
+    }
     let Some((name, _)) = said.strip_prefix("Invalid function '").and_then(|r| r.split_once('\'')) else { return e };
     let name = name.to_string();
     // (a function the spark set adds, in a build without it: refused by name, not hinted; `kept::spark_function`)
@@ -1147,6 +1150,15 @@ mod duck {
     }
 
     impl Counted {
+        /// Each value of `values`, `times` of its place more; -0.0 and 0.0 are one, as `=` has them.
+        fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> u64) -> Result<()> {
+            let values = crate::zeros_in::zeroed(values);
+            for i in (0..values.len()).filter(|&i| values.is_valid(i)) {
+                *self.counts.entry(ScalarValue::try_from_array(&values, i)?).or_default() += times(i);
+            }
+            Ok(())
+        }
+
         /// The values in order, and their counts.
         fn sorted(&self) -> (Vec<ScalarValue>, Vec<u64>) {
             let mut all: Vec<(&ScalarValue, &u64)> = self.counts.iter().collect();
@@ -1156,20 +1168,13 @@ mod duck {
     }
 
     impl Accumulator for Counted {
-        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-            for i in (0..values[0].len()).filter(|&i| values[0].is_valid(i)) {
-                *self.counts.entry(ScalarValue::try_from_array(&values[0], i)?).or_default() += 1;
-            }
-            Ok(())
-        }
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.add(&values[0], |_| 1) }
         fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
             let (keys, counts) = (states[0].as_list::<i32>(), states[1].as_list::<i32>());
             for row in (0..keys.len()).filter(|&r| keys.is_valid(r)) {
-                let (k, n) = (keys.value(row), counts.value(row));
+                let n = counts.value(row);
                 let n = n.as_primitive::<UInt64Type>();
-                for j in 0..k.len() {
-                    *self.counts.entry(ScalarValue::try_from_array(&k, j)?).or_default() += n.value(j);
-                }
+                self.add(&keys.value(row), |i| n.value(i))?;
             }
             Ok(())
         }

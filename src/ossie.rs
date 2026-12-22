@@ -126,9 +126,9 @@ fn dataset(m: &Model, e: &Entity, said: &mut Vec<String>) -> Result<Y> {
         let mut f = Mapping::new();
         put(&mut f, "name", text(&c.name));
         let expression = match (c.is_measure, &over, &definition) {
-            (false, Some(o), Some(d)) => d.dimensions.iter().find(|(n, _)| n.eq_ignore_ascii_case(&c.name)).map(|(_, x)| plain(x, &o.qualifiers).to_string()),
+            (false, Some(o), Some(d)) => d.dimensions.iter().find(|(n, _)| n.eq_ignore_ascii_case(&c.name)).map(|(_, x)| crate::text::print(&plain(x, &o.qualifiers))),
             (false, _, _) => None,
-            (true, Some(_), Some(d)) => Some(written_out(d, &c.name)?.to_string()),
+            (true, Some(_), Some(d)) => Some(crate::text::print(&written_out(d, &c.name)?)),
             (true, _, _) => Some(format!("AGG(source.{})", crate::measure_query::ident(&c.name))),
         };
         let expression = expression.unwrap_or_else(|| crate::measure_query::ident(&c.name));
@@ -227,7 +227,7 @@ fn over_one_table(d: &Definition, m: &Model) -> Option<Over> {
     qualifiers.extend(alias.as_ref().map(|a| crate::text::ident(&a.name)));
     let source = match &d.select.selection {
         None => full,
-        Some(w) => format!("SELECT * FROM {full}{} WHERE {}", alias.as_ref().map_or(String::new(), |a| format!(" AS {}", a.name)), plain(w, &qualifiers)),
+        Some(w) => format!("SELECT * FROM {full}{} WHERE {}", alias.as_ref().map_or(String::new(), |a| format!(" AS {}", crate::text::print_name(&a.name))), crate::text::print(&plain(w, &qualifiers))),
     };
     Some(Over { source, qualifiers })
 }
@@ -517,7 +517,7 @@ fn expression(x: Option<&Y>) -> Option<(String, Option<String>)> {
 
 fn parsed(x: &str) -> std::result::Result<Expr, String> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(x).map_err(|e| format!("its expression isn't SQL Pondra reads: {e}"))?;
-    let e = p.parse_expr().map_err(|e| format!("its expression isn't SQL Pondra reads: {e}"))?;
+    let e = crate::parsed::next_expression(&mut p).map_err(|e| format!("its expression isn't SQL Pondra reads: {e}"))?;
     match p.peek_token().token {
         datafusion::sql::sqlparser::tokenizer::Token::EOF => Ok(e),
         t => Err(format!("its expression isn't one expression ({t} after it)")),
@@ -621,7 +621,7 @@ fn from_source(source: &str) -> std::result::Result<String, String> {
             return Ok(format!("{name} AS source"));
         }
     }
-    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, source) else { return Err(no()) };
+    let Ok(stmts) = crate::parsed::once(source) else { return Err(no()) };
     let [ast::Statement::Query(q)] = &stmts[..] else { return Err(no()) };
     struct Writes;
     impl ast::Visitor for Writes {
@@ -919,6 +919,19 @@ mod tests {
         assert_eq!(sales["metrics"][0]["expression"]["sql"], text("sum(source.amount)"));
         assert_eq!(sales["metrics"][1]["expression"]["sql"], text("count(*)"));
         assert_eq!(sales["metrics"][2]["expression"]["sql"], text("(sum(source.amount)) / (count(*))"));
+    }
+
+    /// What a document's SQL holds is read again (`from_ossie`), so a string in it is the view's: one with two quotes in a
+    /// row, as one after a backslash, isn't as sqlparser prints it (invariant 495).
+    #[test]
+    fn a_views_strings_are_the_documents() {
+        let mut m = shop();
+        m.entities[2].sql = Some(stored(r"SELECT CASE WHEN o.status = 'a''''b' THEN 1 END AS region, o.day, sum(o.amount) FILTER (WHERE o.status = 'c\''d') AS MEASURE revenue@, count(*) AS MEASURE orders_n@, revenue / orders_n AS MEASURE per_order@ FROM shop.orders AS o WHERE o.status <> 'e''''f'"));
+        let y: serde_yaml::Value = serde_yaml::from_str(&ossie(&m).unwrap()).unwrap();
+        let sales = &y["datasets"][2];
+        assert_eq!(sales["source"], text("SELECT * FROM lake.shop.orders AS o WHERE status <> 'e''''f'"));
+        assert_eq!(sales["fields"][0]["expression"]["sql"], text("CASE WHEN status = 'a''''b' THEN 1 END"));
+        assert_eq!(sales["metrics"][0]["expression"]["sql"], text(r"sum(source.amount) FILTER (WHERE source.status = 'c\''d')"));
     }
 
     #[test]

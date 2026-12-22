@@ -272,7 +272,7 @@ impl TopK {
 
 impl Accumulator for TopK {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let x = &values[0];
+        let x = &crate::zeros_in::zeroed(&values[0]); // (-0.0 and 0.0 are one value, as `=` has them)
         for i in (0..x.len()).filter(|&i| x.is_valid(i)) {
             self.offer(ScalarValue::try_from_array(x, i)?);
         }
@@ -374,7 +374,7 @@ impl AggregateUDFImpl for HistogramExact {
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let key = args.expr_fields[0].data_type().clone();
         let column = match literal(&args.exprs[1], "histogram_exact's bins")? {
-            ScalarValue::List(l) if l.len() == 1 && l.is_valid(0) => cast(&l.value(0), &key)?,
+            ScalarValue::List(l) if l.len() == 1 && l.is_valid(0) => crate::zeros_in::zeroed(&cast(&l.value(0), &key)?), // (a bin of -0.0 is 0.0's, as `=` has them)
             _ => return Err(refuse("22023", "histogram_exact's bins must be a literal list")),
         };
         if column.null_count() > 0 {
@@ -404,7 +404,7 @@ struct Bins {
 
 impl Accumulator for Bins {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let x = &values[0];
+        let x = &crate::zeros_in::zeroed(&values[0]);
         for i in (0..x.len()).filter(|&i| x.is_valid(i)) {
             let slot = self.index.get(&ScalarValue::try_from_array(x, i)?).copied().unwrap_or(self.bins.len());
             self.counts[slot] += 1;

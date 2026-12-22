@@ -58,6 +58,53 @@ pub fn parts(name: &str) -> Vec<String> {
 /// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not.
 pub fn database(name: &str) -> String { name.trim_matches('"').to_lowercase() }
 
+/// A list's items as written, `text` cut at its commas: not at one in a quoted name (`"Reg,ion"`) or in parentheses
+/// (`bucket(16, id)`). Trimmed, the empty ones left out. A quote inside a name (`5" pipe`) opens none, nor does one that
+/// nothing closes (`"5in, id`).
+pub fn items(text: &str) -> Vec<&str> {
+    let (mut out, mut from, mut depth, mut quoted, mut starts) = (vec![], 0, 0i32, false, true);
+    for (i, c) in text.char_indices() {
+        match c {
+            '"' if quoted || (starts && text[i + 1..].contains('"')) => quoted = !quoted, // (a doubled one closes and opens again: `starts` is kept)
+            _ if quoted || c.is_whitespace() => {}
+            ',' if depth <= 0 => {
+                out.push(&text[from..i]);
+                (from, starts) = (i + 1, true);
+            }
+            _ => {
+                depth += (c == '(') as i32 - (c == ')') as i32;
+                starts = matches!(c, '(' | ',');
+            }
+        }
+    }
+    out.push(&text[from..]);
+    out.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+/// A name in an option's text (`cluster_by = 'day, "Reg,ion"'`): one in double quotes as SQL reads it (`"a""b"` is `a"b`),
+/// any other as written.
+pub fn unquoted(name: &str) -> String {
+    let name = name.trim();
+    match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(n) => n.replace("\"\"", "\""),
+        None => name.to_string(),
+    }
+}
+
+/// The names in a list of them, an option's text.
+pub fn names(list: &str) -> Vec<String> { items(list).into_iter().map(unquoted).collect() }
+
+/// A name as an option's list writes it, which `names` reads back: as it is, or in quotes where it holds what a list reads.
+pub fn listed(name: &str) -> String {
+    match name.contains(['"', ',', '(', ')']) || name.trim() != name {
+        true => quoted(name),
+        false => name.to_string(),
+    }
+}
+
+/// `names` as a list's text, which `names` reads back.
+pub fn list_of(names: &[String]) -> String { names.iter().map(|n| listed(n)).collect::<Vec<_>>().join(", ") }
+
 /// One part of a name: as written if quoted, else in lower case.
 pub fn ident(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
 
@@ -1588,6 +1635,18 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// A list of names reads back as it was written, whatever is in a name (12-21: `CLUSTER BY ("Reg,ion")` was cut in two).
+    #[test]
+    fn a_list_of_names_is_cut_between_them() {
+        assert_eq!(items("a, \"Reg,ion\", bucket(4, \"Id, x\"),, 5\" pipe, \"x\"\",y\":max"), ["a", "\"Reg,ion\"", "bucket(4, \"Id, x\")", "5\" pipe", "\"x\"\",y\":max"]);
+        assert_eq!(items("\"5in, id"), ["\"5in", "id"], "a quote nothing closes opens none");
+        assert!(items(" , ").is_empty() && names("").is_empty());
+        assert_eq!(names("Order Date, \"a\"\"b\", x\""), ["Order Date", "a\"b", "x\""]);
+        let odd: Vec<String> = ["day", "Order Date", "Reg,ion", "a\"b", " x", "f(y", "it's"].map(String::from).to_vec();
+        assert_eq!(names(&list_of(&odd)), odd);
+        assert_eq!(list_of(&odd[..2]), "day, Order Date", "a plain name is written as it is");
+    }
+
     /// `head` is a statement's first word, lowercased, past comments; a word of more than 31 letters is "".
     #[test]
     fn head_is_the_first_word_lowercased_held_inline() {
@@ -1975,7 +2034,7 @@ mod tests {
         let stmt = one(written).unwrap();
         let text = print(&stmt);
         assert_eq!(text, written);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
         assert_eq!(back, vec![stmt.clone()]);
         assert_eq!(sql(&stmt), written);
     }
@@ -1989,7 +2048,7 @@ mod tests {
             let stmt = one(written).unwrap();
             let text = print(&stmt);
             assert_eq!(text, written);
-            let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+            let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
             assert_eq!(back, vec![stmt]);
         }
     }
@@ -2024,9 +2083,9 @@ mod tests {
         let written = format!("DELETE FROM t WHERE name = '{chars}x\\'' OR true --'");
         let stmt = one(&written).unwrap();
         let text = print(&stmt);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
         assert_eq!(back, vec![stmt.clone()]);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &sql(&stmt)).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &sql(&stmt)).unwrap()).unwrap();
         assert_eq!(back, vec![stmt]);
     }
 
@@ -2061,7 +2120,7 @@ mod tests {
         for (v, changed) in kinds {
             let stmt = with_value(v.clone());
             let (text, itself) = printed(&stmt);
-            let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+            let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
             assert_eq!(back.len(), 1, "{text}");
             assert_eq!(string_of(&back[0]), v.into_string().unwrap(), "{text}");
             if changed {
@@ -2089,7 +2148,7 @@ mod tests {
         for written in [r#"SELECT * FROM "a""""b""#, "SELECT * FROM 's3://b/O''''Neil/p.parquet' AS s"] {
             let stmt = one(written).unwrap();
             let text = print(&stmt);
-            let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+            let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
             assert_eq!(back, vec![stmt], "{text}");
         }
     }
@@ -2097,7 +2156,7 @@ mod tests {
     /// `stmt` printed, then read back by the generic dialect: the same one statement.
     fn assert_reads_back(stmt: Statement) {
         let text = print(&stmt);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
         assert_eq!(back, vec![stmt], "{text}");
     }
 
@@ -2143,7 +2202,7 @@ mod tests {
     fn assert_reads_back_in(d: &dyn datafusion::sql::sqlparser::dialect::Dialect, written: &str) {
         let stmt = Parser::parse_sql(d, written).unwrap().pop().unwrap();
         let text = print(&stmt);
-        let back = crate::parsed::signed_all(Parser::parse_sql(d, &text).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(d, &text).unwrap()).unwrap();
         assert_eq!(back, vec![stmt], "{text}");
     }
 
@@ -2280,7 +2339,7 @@ mod tests {
             sql.push_str(&format!("('a''''b{i}')"));
         }
         let stmt = one(&sql).unwrap();
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &print(&stmt)).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &print(&stmt)).unwrap()).unwrap();
         assert_eq!(back, vec![stmt]);
     }
 
@@ -2307,9 +2366,9 @@ mod tests {
     #[test]
     fn a_stored_objects_print_read_back_and_printed_again_does_not_drift() {
         let written = r"CREATE VIEW v AS SELECT 'a''''b' AS x, 'it\''s' AS y";
-        let first = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, written).unwrap());
+        let first = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, written).unwrap()).unwrap();
         let once = sql(&first[0]);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &once).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &once).unwrap()).unwrap();
         assert_eq!(sql(&back[0]), once);
         assert_eq!(back, first);
     }

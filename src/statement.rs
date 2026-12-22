@@ -54,7 +54,7 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
     let sent = req.sql.clone();
     let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
     // (boxed: a statement's work held inline made every door's future several MB, and a Flight script's GetFlightInfo
-    // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept` under `auth::reading`. Boxed
+    // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept`. Boxed
     // where it is made, before the scopes take it by value, each holding it again)
     let parent = how.trace.and_then(crate::context::Traceparent::parse); // (read before `how` moves into `run_in`)
     let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope_traced(parent, Box::pin(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
@@ -207,18 +207,13 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     let block = crate::script::is(&req.sql) && routines::split(&req.sql).len() == 1;
     // A script sent without a session is one of its own while it runs: its SET, PREPARE, BEGIN
     // and temporary tables last to its end.
-    let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::of_script(who.name()));
+    let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::Owned::script(&app.lake, who.name())).flatten();
     let tables = Arc::new(req.tables);
-    let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string)));
+    let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string), as_sent));
     let out = match &own {
-        Some(s) => temp::SESSION.scope(temp::named(&app.lake, Some(s.clone())), script).await,
+        Some(s) => temp::SESSION.scope(Some(s.named()), script).await,
         None => script.await,
     };
-    own.inspect(|s| {
-        if let Some(at) = temp::sessions(&app.lake) {
-            at.end(s);
-        }
-    });
     // (a statement's plan's spot, counted in the script's text (`codes::lifted`), is one in the caller's where no
     // language read changed it: E1)
     let out = out.map_err(|e| match as_sent {
@@ -1113,6 +1108,12 @@ pub(crate) fn owner(home: &crate::store::Lake, auth: &crate::auth::Auth, headers
 /// node meanwhile. Each door adds it (HTTP's `held_session`, a page's `lake_sql`).
 pub const HELD_SESSION: (&str, &str) = ("x-pondra-session", "held");
 
+/// The header a client sends once a node told it `HELD_SESSION`, until an answer doesn't: a node that no longer keeps the
+/// session (it restarted, or the session went idle) refuses the request (`SESSION_GONE`, 08006). It would run it without the
+/// session's transaction, settings and temporary tables: half a transaction committed, a write in another schema.
+pub const WAS_HELD: &str = "x-pondra-held";
+pub const SESSION_GONE: &str = "this node doesn't hold this connection's session any more (it restarted, or the session sat unused past PONDRA_SESSION_IDLE_SECS): its transaction, temporary tables, settings and variables are gone, and this statement was not run";
+
 /// The mark that the session a request names is answering its client (`txn::Talking`): an HTTP reply holds it until its
 /// last byte is written (`server::sql`), so its transaction isn't idle meanwhile.
 #[cfg(feature = "doors")]
@@ -1278,10 +1279,11 @@ pub async fn routines_shown(app: &App, scope: &crate::rights::Scope) -> Result<s
 
 /// The CALL of procedure `name` (as `procedures` names it) with `args`, a JSON object of its arguments by parameter name,
 /// each written as SQL (`routines::literal`: JSON's strings, numbers, booleans, null and lists as literals, `{"sql": "…"}`
-/// as the expression it is): Pondra's SQL, which a door runs with `run_rows` (MCP's procedure tools).
+/// as the expression it is): Pondra's SQL, which a door runs with `run_rows` (MCP's procedure tools). A name and a string are
+/// an agent's words, whatever they hold: each is written so that it reads back as itself, never as more of the CALL.
 #[cfg(feature = "doors")]
 pub fn call_sql(name: &str, args: &serde_json::Value) -> Result<String> {
-    let given = args.as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{k} => {}", routines::literal(v)?))).collect::<Result<Vec<_>>>()?;
+    let given = args.as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{} => {}", crate::measure_query::ident(k), crate::text::print(&routines::literal(v)?)))).collect::<Result<Vec<_>>>()?;
     Ok(format!("CALL {name}({})", given.join(", ")))
 }
 
@@ -1476,7 +1478,7 @@ pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) 
 pub fn in_session_now<T>(session: Option<Session>, f: impl FnOnce() -> T) -> T { temp::SESSION.sync_scope(session.and_then(|s| s.named()), f) }
 
 /// A door's statement work (`f`, boxed where it is made: a statement's future is big), as a request's: in `session`
-/// (`in_session`), as its caller (`auth::carried`, which a spawned task would lose), and through `panics::work` on `node`,
+/// (`in_session`), its run's record with it (`auth::carried`, which a spawned task would lose), and through `panics::work` on `node`,
 /// where a panic is its error and the node stays up, the memory watch (`oom.rs`) may stop it, and a long one moves to the
 /// queries' runtime (invariant 231). A statement the node stopped for memory fails its session's transaction, as on HTTP
 /// and Postgres (`Session::failed`). Err: the panic's or the stop's words. (Not `routines::guarded`, a statement's gate.)
@@ -1559,11 +1561,11 @@ pub struct Said {
     pub session: Option<String>,
 }
 
-#[cfg(feature = "doors")]
 impl Said {
     /// Does its session hold anything on `lake`'s node now (`temp::Sessions::holds`: temporary tables, views, settings, a
-    /// transaction)? Its door then says so (`HELD_SESSION`), and the client keeps to this node meanwhile.
-    pub fn held(&self, lake: &crate::store::Lake) -> bool { self.session.as_deref().is_some_and(|s| temp::sessions(lake).is_some_and(|at| at.holds(s))) }
+    /// transaction)? Its door then says so (`HELD_SESSION`), and the node keeps the session from then on (`hold`): the client
+    /// keeps to this node meanwhile.
+    pub fn held(&self, lake: &crate::store::Lake) -> bool { self.session.as_deref().is_some_and(|s| temp::sessions(lake).is_some_and(|at| at.hold(s))) }
 }
 
 /// `f` in the scope a `/sql` request's statement runs in: its session's temporary tables, views and variables (`session`), and
@@ -1708,6 +1710,27 @@ pub(crate) fn big(batches: &[RecordBatch]) -> bool {
 mod tests {
     use super::{in_its_language, in_language, spanned, spoken};
     use crate::codes::Places::{Lost, Sent, Tree};
+
+    /// An MCP tool's arguments are values and names of its CALL, whatever they hold: a quote after a backslash, which
+    /// sqlparser prints as it is held, ended the string, and the rest was read as SQL.
+    #[cfg(feature = "doors")]
+    #[test]
+    fn a_tools_arguments_are_only_values_of_its_call() -> anyhow::Result<()> {
+        use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+        for held in [r"\'); DROP TABLE t; --", "a''b", "it's", "'", ""] {
+            let args = serde_json::json!({"note": held, "tags": [held], "n": -3, "To Do": 1, "x => 1); DROP TABLE t; --": null});
+            let sql = super::call_sql("shop.note_it", &args)?;
+            let stmts = Parser::parse_sql(&GenericDialect {}, &sql)?;
+            let [ast::Statement::Call(ast::Function { args: ast::FunctionArguments::List(given), .. })] = &stmts[..] else { panic!("one CALL: {sql}") };
+            let given = crate::text::args("shop.note_it", &given.args)?;
+            let mut names: Vec<&str> = given.named.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["To Do", "n", "note", "tags", "x => 1); DROP TABLE t; --"], "{sql}");
+            let note = given.named.iter().find(|(n, _)| n == "note").map(|(_, e)| crate::text::print(*e));
+            assert_eq!(note, Some(format!("'{}'", held.replace('\'', "''"))), "{sql}");
+        }
+        Ok(())
+    }
 
     /// A remembered answer's key holds its values exactly (`bound_key`): by name in any order, each with its type, a string
     /// that spells another set's key its own; a list, whose Debug cuts its middle, none (not remembered), nor values past
@@ -1876,12 +1899,9 @@ mod tests {
         let mut req = crate::routines::Request { sql: "SELECT h FROM f".into(), views: [("f".to_string(), r#"SELECT 7 / 2 AS h, "x" AS s"#.to_string())].into(), ..Default::default() };
         in_its_language(Some("spark"), &mut req).unwrap();
         assert_eq!((req.sql.as_str(), req.views["f"].as_str()), ("SELECT h FROM f", "SELECT spark_divide(7, 2) AS h, 'x' AS s"));
-        // (the cluster's own call is read as written, by who sent it (`spoken`), not by the task's caller: a text read for
-        // whoever asks, `spark_sql_text`'s, is read under the nodes' own token too)
+        // (the cluster's own call is read as written, by who sent it: `spoken`)
         use crate::auth::{Principal, Role};
         assert!(spoken(&Principal::token(Role::Admin).scope).is_none() && spoken(&Principal::of(Role::Read).scope).is_some());
-        let theirs = crate::auth::WHO.sync_scope(Principal::token(Role::Admin), || read(r#"SELECT "x""#));
-        assert_eq!(theirs.as_deref(), Some(r#"SELECT 'x' AS "x""#));
         for own in ["SHOW language", "RESET language", "BEGIN", "COMMIT", "CHECKPOINT", "$n = 1", "CREATE SEQUENCE s", "COPY t TO 'x.csv'", "DISCARD ALL", "DECLARE c CURSOR WITH HOLD FOR SELECT x FROM t", "FETCH 1 FROM c", "CLOSE ALL"] {
             assert_eq!(read(own), None, "{own}: Pondra's own, as written");
         }

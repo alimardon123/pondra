@@ -154,7 +154,7 @@ impl Newest {
 /// its keys has one row, or no commit says which is newer) or names no table.
 pub fn with_changed(sql: &str) -> Option<String> {
     use datafusion::sql::sqlparser::ast::{Expr as AstExpr, Ident, ObjectName, SelectItem, SetExpr, TableFactor};
-    let mut stmts = datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, sql).ok()?;
+    let mut stmts = crate::parsed::once(sql).ok()?;
     let [datafusion::sql::sqlparser::ast::Statement::Query(q)] = &mut stmts[..] else { return None };
     if q.with.is_some() || q.limit_clause.is_some() || q.fetch.is_some() {
         return None;
@@ -1394,6 +1394,8 @@ struct Pace {
     /// Those waiting in `REFRESH MATERIALIZED VIEW` (`refresh_here`): its next run starts at once, past its pace,
     /// and tells each how it went.
     asked: Vec<Asked>,
+    /// A look saw more for it to do while its run was going: another follows as it ends (`Turn`'s Drop).
+    again: bool,
     /// The tick (ms), or run of the graph it follows, it last moved for (`Moves`; 0: none here yet).
     tick: u64,
     /// Its newest run's pick here, as `to_run` said it (`pondra.flows.why`; the run log keeps each run's).
@@ -1555,6 +1557,7 @@ fn slower(lake: &Lake, view: &str, r: &Rerun) -> Option<String> {
 /// run though nothing it reads here changed.
 struct Turn {
     job: crate::jobs::Turn<Pace>,
+    runner: Arc<crate::jobs::Runner>, // (asked to look again as it ends: `Pace::again`)
     due: bool,
     waited: std::sync::atomic::AtomicU64, // µs: the run's waits (`waiting`), left out of what it took
     upto: std::sync::atomic::AtomicU64, // the commit the run is as of
@@ -1566,11 +1569,16 @@ struct Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         let waited = Duration::from_micros(self.waited.load(std::sync::atomic::Ordering::Relaxed));
+        let mut again = false;
         self.job.end(|runs| {
             // (what it took, its waits left out; no failure noted: a panic's REFRESHes hear it stopped)
             runs.took = runs.own.started.map_or(Duration::ZERO, |s| s.elapsed().saturating_sub(waited));
             runs.own.ended = crate::log::now_ms();
+            again = std::mem::take(&mut runs.own.again);
         });
+        if again {
+            self.runner.ask(LOOK); // (a commit, a REFRESH, a RESUME or a task's end while it ran: that look found the turn taken)
+        }
     }
 }
 
@@ -1603,24 +1611,42 @@ impl Turn {
 /// such a view has never run, so it runs now, filling it as CREATE waits for (`ddl::filled`), with every tick up to now.
 fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: Option<u64>, first: bool) -> Option<Turn> {
     let kept = lake.state::<Kept>().ok()?;
-    let (mut due, mut took, mut asks) = (false, Duration::ZERO, Vec::new());
+    let runner = lake.state::<crate::jobs::Runner>().ok()?;
+    // (its run is going: another look as it ends, where this one saw what that run didn't start for. Not at any look: idle views,
+    // whose spacing alone starts them, would each ask as they end the look that starts the others, with no commit, for good)
+    kept.pace.with(view, |runs| {
+        let p = &runs.own;
+        let moved = || tick.is_some_and(|t| t > p.tick) || r.moves.is_empty() && changed.is_some_and(|(n, _)| n > p.upto);
+        let left = runs.of() != r.id || !p.asked.is_empty() || !r.suspended && moved();
+        runs.own.again |= runs.running && left;
+    });
+    let (mut due, mut took, mut asks, mut next) = (false, Duration::ZERO, Vec::new(), None);
     let job = kept.pace.take(view, &r.id, |p| Pace { asked: std::mem::take(&mut p.asked), ..Default::default() }, |runs| {
         let p = &mut runs.own;
         let least = Duration::from_secs(r.lag_secs.unwrap_or(0)).max(runs.failed.backoff());
         let spaced = if r.full.is_some() { runs.took * 10 } else { runs.took * 2 }; // (from its start; a full run reads everything)
         let since = p.started.map(|s| s.elapsed());
         let paced = since.is_none_or(|s| s >= spaced.max(least));
+        let soonest = (runs.took * 2).max(least);
         let overtaken = |ms: u64| !p.early || ms <= p.ended; // (after an early run, a change made while it ran)
-        let still = changed.is_some_and(|(n, ms)| n > p.upto && crate::log::now_ms().saturating_sub(ms) >= STILL.as_millis() as u64 && overtaken(ms));
+        let behind = changed.filter(|&(n, ms)| n > p.upto && overtaken(ms)).map(|(_, ms)| STILL.saturating_sub(Duration::from_millis(crate::log::now_ms().saturating_sub(ms)))); // (how long until its tables have been still)
         p.asked.retain(|a| !a.is_closed()); // (a REFRESH that stopped waiting asks nothing)
         let asked = !p.asked.is_empty(); // (REFRESH: now, past its lag, its pace and its schedule)
         let ticked = tick.filter(|&t| t > p.tick); // (a tick, or a run of the graph it follows, it hasn't moved for)
         let moves = match r.moves.is_empty() {
             _ if r.suspended => asked, // (held still: only a REFRESH runs it)
-            true => asked || paced || still && since.is_none_or(|s| s >= (runs.took * 2).max(least)),
-            false => asked || ticked.is_some() || first, // (then only: never as its tables change)
+            true => asked || paced || behind == Some(Duration::ZERO) && since.is_none_or(|s| s >= soonest),
+            false => asked || ticked.is_some() || first && since.is_none_or(|s| s >= least), // (then only: never as its tables change)
         };
         if !moves {
+            if first && !r.suspended {
+                next = since.map(|s| Instant::now() + least.saturating_sub(s)); // (its first run failed: again once its backoff is over)
+            }
+            // (a change its last run didn't read waits for its spacing, not for the runner's next look)
+            if let (true, false, Some(s), Some((n, _))) = (r.moves.is_empty(), r.suspended, since, changed) {
+                let paced = spaced.max(least).saturating_sub(s);
+                next = (n > p.upto).then(|| Instant::now() + behind.map_or(paced, |b| paced.min(b.max(soonest.saturating_sub(s)))));
+            }
             return false;
         }
         p.early = !paced;
@@ -1640,8 +1666,11 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: O
         }
         (took, asks) = (runs.took, std::mem::take(&mut p.asked));
         true
-    })?;
-    Some(Turn { job, due, waited: Default::default(), upto: Default::default(), took, asked: Mutex::new(asks), why: Mutex::new(None) })
+    });
+    if let Some(at) = next {
+        crate::jobs::ask_at(lake, LOOK, at);
+    }
+    Some(Turn { job: job?, runner, due, waited: Default::default(), upto: Default::default(), took, asked: Mutex::new(asks), why: Mutex::new(None) })
 }
 
 /// Why a view's runs keep failing on this node (two in a row), if they do: making it says so
@@ -1662,6 +1691,12 @@ fn failed(kept: &Kept, name: &str, e: anyhow::Error) {
 pub fn why(lake: &Lake, view: &str, of: &str) -> Option<String> {
     lake.state::<Kept>().ok()?.pace.with(view, |runs| (runs.of() == of).then(|| runs.own.why.clone()).flatten()).flatten()
 }
+
+/// The job kind that looks which views are due a run (`run_all`): woken by commits, and asked for by what makes a view due
+/// without one: a view made (`views::forget`), a REFRESH, a RESUME, the end of a task that views follow, the end of a run
+/// during which a look saw more for it to do (`Pace::again`), and the end of a view's spacing (`turn`). (Unasked, each waited for the next commit, or
+/// up to the node's `task_ms`: a REFRESH took 0.9 s over a run of 18 ms, 12-22.)
+pub(crate) const LOOK: &str = "views kept by key";
 
 /// Leader: start a run of every view that runs its query again whose turn it is, each in a task of
 /// its own on the queries' runtime (a run that reads many rows never holds up the others, the
@@ -1693,14 +1728,14 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
                     continue;
                 }
             },
-            (None, [_, ..]) => match after_tick(lake, &name, &job, &r.moves.after).await {
+            (None, [_, ..]) if !r.suspended => match after_tick(lake, &name, &job, &v, &r.moves.after).await {
                 Ok(t) => t,
                 Err(e) => {
                     failed(&kept, &name, e);
                     continue;
                 }
             },
-            (None, []) => None,
+            _ => None, // (as its tables change; or held still, which no task moves)
         };
         let first = !r.moves.is_empty() && lake.cat.get::<u64>(&producer_key(&producer(&job))).await?.is_none();
         let Some(turn) = turn(lake, &name, r, last_change(lake, &follows(&v)), tick, first) else { continue };
@@ -1712,7 +1747,7 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
         };
         let how = crate::runs::Started { by: Some(by), ..crate::runs::Started::of("view.rerun") };
         let (app, seq) = (app.clone(), seq.clone());
-        lake.node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is: `auth::as_node`)
+        lake.node.tasks.aside(crate::spawns::Node, async move { // (the node's own work, as a view's refresh is)
             let ran = async {
                 let out = crate::views::bounded(run(&app, &seq, &name, &v, &turn)).await;
                 match out {
@@ -1810,6 +1845,9 @@ pub async fn suspend(lake: &Lake, name: &str, suspended: bool) -> Result<serde_j
         r.suspended = suspended;
         Ok(Some(json(&w)))
     }).await?;
+    if !suspended {
+        crate::jobs::ask(lake, LOOK); // (one let go catches up now)
+    }
     Ok(serde_json::json!({"view": name, "suspended": suspended}))
 }
 
@@ -1823,6 +1861,7 @@ pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> 
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     lake.state::<Kept>()?.pace.with_new(&name, |runs| runs.own.asked.push(tx));
+    crate::jobs::ask(lake, LOOK);
     match rx.await {
         Ok(Ok(())) => Ok(serde_json::json!({"view": name})),
         Ok(Err(why)) => bail!("REFRESH MATERIALIZED VIEW {name}: its run failed: {why}"),
@@ -1845,21 +1884,27 @@ async fn cron_tick(lake: &Lake, view: &str, job: &str, cron: &str) -> Result<Opt
     Ok(crate::runs::latest(&crate::runs::every(cron)?, since, crate::log::now_ms()))
 }
 
-/// The latest run of the graph that `after` (the tasks a view follows, `runs::ended_well`) may move the view for. A view
+/// The latest run of the graph that `after` (the tasks a view `v` follows, `runs::ended_well`) may move the view for. A view
 /// first seen here (made, or led here since: its in-memory tick is 0) doesn't move for a run its last commit is later
-/// than: it moved for that run already. `runs::Tick` keeps no end time, so the run's start (`at`) is compared.
-async fn after_tick(lake: &Lake, view: &str, job: &str, after: &[String]) -> Result<Option<u64>> {
+/// than, unless a table it reads changed after that commit: it moved for that run already, and has its rows. (`runs::Tick`
+/// keeps no end time, so the run's start, `at`, is compared: a view filled or refreshed while the run went, before its rows
+/// were in, moves for it.) The run it has moved for is kept as its tick, so the log is read for this once.
+async fn after_tick(lake: &Lake, view: &str, job: &str, v: &View, after: &[String]) -> Result<Option<u64>> {
     let Some(at) = crate::runs::ended_well(lake, after).await? else { return Ok(None) };
-    let seen = lake.state::<Kept>()?.pace.with(view, |runs| runs.own.tick).unwrap_or(0);
-    if seen == 0 {
-        if let Some(d) = lake.cat.get::<u64>(&producer_key(&producer(job))).await? {
-            let committed = lake.cat.segments(&seg_key(d), &seg_key(d + 1)).await?.first().map_or(0, |(_, s)| s.ts_ms);
-            if committed > at {
-                return Ok(None);
-            }
-        }
+    let kept = lake.state::<Kept>()?;
+    if kept.pace.with(view, |runs| runs.own.tick).unwrap_or(0) > 0 {
+        return Ok(Some(at));
     }
-    Ok(Some(at))
+    let Some(d) = lake.cat.get::<u64>(&producer_key(&producer(job))).await? else { return Ok(Some(at)) };
+    let since = lake.cat.segments(&seg_key(d), &seg_key(lake.visible() + 1)).await?;
+    let committed = since.first().filter(|(k, _)| *k == seg_key(d)).map_or(0, |(_, s)| s.ts_ms);
+    let follows = follows(v);
+    let behind = since.iter().skip_while(|(k, _)| *k == seg_key(d)).any(|(_, s)| follows.iter().any(|t| moved(s, t)));
+    if committed <= at || behind {
+        return Ok(Some(at));
+    }
+    kept.pace.with_new(view, |runs| runs.own.tick = at);
+    Ok(None)
 }
 
 /// Brings `lake`'s tables' newest changes up to date (`Kept::changed`).
@@ -3150,45 +3195,54 @@ pub(crate) async fn touched(lake: &Lake, v: &View, done: u64, now: u64) -> Resul
     Ok(touched_in(lake, v, &ctx, &plan, done, now, false).await?.0)
 }
 
-/// `touched`, and with `spanned` the span its window's frame reaches from the changed rows (`Frame`, G1e), from the same
+/// `touched`, and with `spanned` the span its windows' frames reach from the changed rows (`Frame`, G1e), from the same
 /// read: a GROUP BY of the keys with their values' least and greatest. None when the view has no such frame, a changed
-/// row has no ORDER BY value (a NULL's frame is its NULL peers), or a bound passes the type's range.
+/// row has no ORDER BY value (a NULL's frame is its NULL peers; and a row of a table joined to the one the value is read
+/// from changes every row of its key), or a bound passes the type's range.
 /// `ctx` and `plan`: the run's session (`run_session`) and the view's query planned there.
 async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalPlan, done: u64, now: u64, spanned: bool) -> Result<(Vec<RecordBatch>, Option<Span>)> {
+    use datafusion::logical_expr::ExprSchemable;
+    const AT: &str = "__at"; // (the frames' ORDER BY value)
     let joins = v.rerun.as_ref().map_or(&[][..], |r| &r.joins);
+    let f = spanned.then(|| Frame::of(plan)).flatten();
+    // (the changed rows' keys, `__k0`…, and with a frame their ORDER BY value; and the session that reads them)
     // (the join rule's case on the keys, `Rerun::joins`: each joined table's changed rows give the keys, no other table read; a GROUP BY or row view of a join reads the others, `after_writes`)
-    if !joins.is_empty() {
+    let (ctx, changed, n) = if !joins.is_empty() {
         // (windows over a join: each table's changed rows' columns equal to the keys, as the keys' types)
         let (by, input) = window(plan).and_then(partitioned).context("a view kept by key over a join is windows within keys")?;
         let tables = joined(input, &by).context("its windows' join is no longer on the columns they partition by: make it again")?;
-        let mut keys: Option<DataFrame> = None;
+        let mut all: Option<DataFrame> = None;
         for (t, cols) in tables {
             let name = scanned(&t).and_then(|t| named(t, joins)).context("its windows join a table the view doesn't follow")?;
             let k = cols.iter().zip(&by).enumerate().map(|(i, (c, k))| Ok(cast(ident(&c.name), input.schema().qualified_field_from_column(k)?.1.data_type().clone()).alias(format!("__k{i}"))));
-            let k = crate::jobs::changed(lake, &crate::jobs::Input::commits(name, done, now)).await?.select(k.collect::<Result<Vec<_>>>()?)?;
-            keys = Some(match keys {
+            // (the value a column of this table, or NULL where another's: see above)
+            let at = f.as_ref().map(|f| Ok(cast(column_of(&f.at, &t).map_or(lit(ScalarValue::Null), |c| ident(&c.name)), f.order.get_type(input.schema())?).alias(AT)));
+            let k = crate::jobs::changed(lake, &crate::jobs::Input::commits(name, done, now)).await?.select(k.chain(at).collect::<Result<Vec<_>>>()?)?;
+            all = Some(match all {
                 Some(all) => all.union(k)?,
                 None => k,
             });
         }
-        return Ok((frame_rows(&lake.node, keys.context("no table")?.distinct()?).await?, None));
-    }
-    // (the lowest key node's keys over the changed rows, through the nodes under it alone: a filter there,
-    // the view's WHERE under a GROUP BY, cuts the keys as it cuts the view's rows)
-    let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
-    let rows = crate::jobs::changed(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?.into_unoptimized_plan();
-    let low = cut_read(&k.low, &table_ref(&v.source), &|read: &LogicalPlan| in_place_of(read, &rows))?;
-    let keys: Vec<Expr> = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}"))).collect();
-    let Some(f) = spanned.then(|| Frame::of(plan)).flatten() else {
-        let p = LogicalPlanBuilder::from(low).project(keys)?.distinct()?.build()?;
-        return Ok((collected(&lake.node, ctx, p).await?, None));
+        let (state, rows) = all.context("no table")?.into_parts();
+        (SessionContext::new_with_state(state), rows, by.len())
+    } else {
+        // (the lowest key node's keys over the changed rows, through the nodes under it alone: a filter there,
+        // the view's WHERE under a GROUP BY, cuts the keys as it cuts the view's rows)
+        let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
+        let rows = crate::jobs::changed(lake, &crate::jobs::Input::commits(&v.source, done, now)).await?.into_unoptimized_plan();
+        let low = cut_read(&k.low, &table_ref(&v.source), &|read: &LogicalPlan| in_place_of(read, &rows))?;
+        let keys = k.low_by.iter().enumerate().map(|(i, g)| g.clone().alias(format!("__k{i}")));
+        let rows = LogicalPlanBuilder::from(low).project(keys.chain(f.as_ref().map(|f| f.order.clone().alias(AT))))?.build()?;
+        (ctx.clone(), rows, k.low_by.len())
+    };
+    let Some(f) = f else {
+        return Ok((collected(&lake.node, &ctx, LogicalPlanBuilder::from(changed).distinct()?.build()?).await?, None));
     };
     use datafusion::arrow::array::AsArray;
     use datafusion::functions_aggregate::expr_fn::{bool_or, max, min};
-    let n = keys.len();
-    let values = [min(f.order.clone()).alias("__lo"), max(f.order.clone()).alias("__hi"), bool_or(f.order.clone().is_null()).alias("__none")];
-    let p = LogicalPlanBuilder::from(low).aggregate(keys, values)?.build()?;
-    let got = collected(&lake.node, ctx, p).await?;
+    let values = [min(ident(AT)).alias("__lo"), max(ident(AT)).alias("__hi"), bool_or(ident(AT).is_null()).alias("__none")];
+    let p = LogicalPlanBuilder::from(changed).aggregate((0..n).map(|i| ident(format!("__k{i}"))), values)?.build()?;
+    let got = collected(&lake.node, &ctx, p).await?;
     let touched = got.iter().map(|b| b.project(&(0..n).collect::<Vec<_>>())).collect::<Result<Vec<_>, _>>()?;
     let column = |i: usize| got.iter().map(|b| b.column(i).clone()).collect::<Vec<ArrayRef>>();
     let none = got.iter().any(|b| b.column(n + 2).as_boolean().true_count() > 0);
@@ -3316,49 +3370,64 @@ impl Reach {
     }
 }
 
-/// A frame whose span alone a run reads (G1e): the view's one key node is a window (no GROUP BY, no window over it) whose
-/// functions are count, min, max or a sum of no float (the same whatever rows a sliding frame passed), all over one RANGE
-/// frame of offsets or CURRENT ROW, ordered by one table column the view selects: an integer, a date or a timestamp.
+/// The frames whose span alone a run reads (G1e): the view's one key node is a window (no GROUP BY, no window over it),
+/// over a table or over tables joined on its keys (`joined`), whose functions are count, min, max, or a sum or an avg that
+/// comes out the same whatever rows a sliding frame passed (a sum of no float, an avg of a DECIMAL), each over a RANGE frame
+/// of offsets or CURRENT ROW (the last day, week and month beside each other), all ordered by one table column the view
+/// selects: an integer, a date or a timestamp.
 struct Frame {
-    /// The ORDER BY column over the window's input, over the table's scan, and the view's column that selects it.
+    /// The ORDER BY column over the window's input, over its table's scan, and the view's column that selects it.
     order: Expr,
     at: Expr,
     name: String,
-    /// The frame of a row of value v, widened to hold v (a change adds or takes out its row): `low` from v to `high` from v.
-    low: Reach,
-    high: Reach,
+    /// Each function's frame of a row of value v, widened to hold v (a change adds or takes out its row): from how far
+    /// below v to how far above it.
+    reaches: Vec<(Reach, Reach)>,
 }
 
 impl Frame {
-    /// `plan`'s frame, when a run may read only its span; else None (its keys' rows read whole, as before).
+    /// `plan`'s frames, when a run may read only their span; else None (its keys' rows read whole, as before).
     fn of(plan: &LogicalPlan) -> Option<Frame> {
-        use datafusion::logical_expr::{ExprSchemable, SortExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition};
+        use datafusion::logical_expr::{ExprSchemable, SortExpr, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition};
         let top = peeled(plan);
         let mut nodes = vec![];
-        stacked(top, &mut nodes).ok()?;
-        let [LogicalPlan::Window(w)] = nodes.as_slice() else { return None };
+        let w = match joined_windows(top) {
+            Some(_) => window(top)?,
+            None => {
+                stacked(top, &mut nodes).ok()?;
+                let &[w] = nodes.as_slice() else { return None };
+                w
+            }
+        };
+        let LogicalPlan::Window(w) = w else { return None };
+        if matches!(&*w.input, LogicalPlan::Window(_)) {
+            return None; // (over a join, windows of two orders)
+        }
         let schema: &DFSchema = w.input.schema();
-        let mut one: Option<(SortExpr, WindowFrame)> = None;
+        let mut one: Option<SortExpr> = None;
+        let mut frames = vec![];
         for e in &w.window_expr {
             let Expr::WindowFunction(f) = e.clone().unalias_nested().data else { return None };
-            // (rank, lag, lead, nth_value count rows, not values; avg and the rest may round by the rows before)
+            // (rank, lag, lead, nth_value count rows, not values; a float's sum and the rest may round by the rows before)
             let WindowFunctionDefinition::AggregateUDF(a) = &f.fun else { return None };
-            let float = f.params.args.iter().any(|x| x.get_type(schema).map_or(true, |t| t.is_floating()));
-            if !["count", "min", "max", "sum"].contains(&a.name()) || (a.name() == "sum" && float) || f.params.order_by.len() != 1 {
-                return None;
+            let args: Vec<DataType> = f.params.args.iter().map(|x| x.get_type(schema)).collect::<Result<_, _>>().ok()?;
+            let same = match a.name() {
+                "count" | "min" | "max" => true,
+                "sum" => !args.iter().any(DataType::is_floating),
+                "avg" => args.iter().all(DataType::is_decimal),
+                _ => false,
+            };
+            let [order] = &f.params.order_by[..] else { return None };
+            if !same || one.as_ref().is_some_and(|o| o != order) || f.params.window_frame.units != WindowFrameUnits::Range {
+                return None; // (ROWS and GROUPS count rows: a row added or taken out moves every frame after it)
             }
-            let frame = (f.params.order_by[0].clone(), f.params.window_frame.clone());
-            if one.as_ref().is_some_and(|o| *o != frame) {
-                return None; // (frames or orders that differ)
-            }
-            one = Some(frame);
+            one = Some(order.clone());
+            frames.push(f.params.window_frame.clone());
         }
-        let (sort, frame) = one?;
-        if frame.units != WindowFrameUnits::Range {
-            return None; // (ROWS and GROUPS count rows: a row added or taken out moves every frame after it)
-        }
+        let sort = one?;
         let Expr::Column(c) = &sort.expr else { return None };
-        let at = to_base(&w.input, &sort.expr).filter(|e| matches!(e, Expr::Column(_)))?;
+        // (a system column isn't one: a row taken out comes with the commit that took it out as its `_version`, not its own)
+        let at = to_base(&w.input, &sort.expr).filter(|e| e.try_as_col().is_some_and(|c| !crate::text::NAMES.contains(&c.name.as_str())))?;
         let i = schema.index_of_column(c).ok()?;
         let name = (0..top.schema().fields().len()).find(|&j| traced(top, j) == Some(i)).map(|j| top.schema().field(j).name().clone())?;
         let ty = schema.field(i).data_type();
@@ -3371,21 +3440,23 @@ impl Frame {
             })
         };
         // (descending, PRECEDING is above a row's value and the frame ends below it)
-        let (low, high) = match sort.asc {
-            true => (reach(&frame.start_bound)?, reach(&frame.end_bound)?),
-            false => (reach(&frame.end_bound)?.back(), reach(&frame.start_bound)?.back()),
-        };
-        let low = match low { Reach::Up(_) => Reach::Still, r => r };
-        let high = match high { Reach::Down(_) => Reach::Still, r => r };
-        Some(Frame { order: sort.expr.clone(), at, name, low, high })
+        let reaches = frames.iter().map(|frame| {
+            let (low, high) = match sort.asc {
+                true => (reach(&frame.start_bound)?, reach(&frame.end_bound)?),
+                false => (reach(&frame.end_bound)?.back(), reach(&frame.start_bound)?.back()),
+            };
+            let low = match low { Reach::Up(_) => Reach::Still, r => r };
+            Some((low, match high { Reach::Down(_) => Reach::Still, r => r }))
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Frame { order: sort.expr.clone(), at, name, reaches })
     }
 
     /// The span of a run whose changed rows' values go from `lo` to `hi`: a row of value o moves when low from o ≤ c ≤
     /// high from o for a changed c, so `out` is lo back by high to hi back by low; their frames `read` from out's first by
-    /// low to its last by high. None past the type's range.
+    /// low to its last by high. The widest of each frame's (`widest`). None past the type's range.
     fn span(&self, lo: &ScalarValue, hi: &ScalarValue) -> Option<Span> {
-        let out = (self.high.back().moved(lo)?, self.low.back().moved(hi)?);
-        let read = (self.low.moved(&out.0)?, self.high.moved(&out.1)?);
+        let out = widest(self.reaches.iter().map(|(low, high)| Some((high.back().moved(lo)?, low.back().moved(hi)?))))?;
+        let read = widest(self.reaches.iter().map(|(low, high)| Some((low.moved(&out.0)?, high.moved(&out.1)?))))?;
         Some(Span { at: self.at.clone(), name: self.name.clone(), out, read })
     }
 }
@@ -3433,7 +3504,7 @@ fn offset(v: &ScalarValue, ty: &DataType) -> Option<ScalarValue> {
 /// their changed rows' least value to their greatest. The view's rows outside stay: neither read nor compared.
 #[derive(Clone, Debug)]
 pub(crate) struct Span {
-    /// The ORDER BY column over the table's scan, and the view's column that selects it.
+    /// The ORDER BY column over its table's scan, and the view's column that selects it.
     at: Expr,
     name: String,
     /// The values of the rows a change may move: worked out and compared.
@@ -3567,7 +3638,7 @@ async fn frame_rows(node: &crate::node_state::NodeState, df: DataFrame) -> Resul
 pub(crate) struct Touched {
     plan: LogicalPlan,
     ranges: Vec<Option<(ScalarValue, ScalarValue)>>,
-    /// With a window's frame, the span of its keys' rows a run reads and works out (`Span`, G1e).
+    /// With its windows' frames, the span of its keys' rows a run reads and works out (`Span`, G1e).
     span: Option<Span>,
     /// A GROUP BY over joins: each table it joins' rows as its run's pick read them (`Work::Keys`), else read in `work_plan`.
     rows: Option<Vec<u64>>,
@@ -3669,8 +3740,14 @@ pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&
 /// keys' groups too.
 fn restrict(plan: &LogicalPlan, touched: &Touched, cuts: Option<&Cuts>) -> Result<LogicalPlan> {
     let plan = peeled(plan); // (rows are a set: the order is left out)
+    // (G1e: the keys' rows within the span read, a filter the scan prunes files by, and of the rows worked out only those
+    // within the span out, whose frames they hold whole)
+    let within_span = |cut: LogicalPlan| match &touched.span {
+        Some(s) => cut_to(&cut, &ident(&s.name), &s.out),
+        None => Ok(cut),
+    };
     if joined_windows(plan).is_some() {
-        return restrict_joined(plan, touched);
+        return within_span(restrict_joined(plan, touched)?);
     }
     let k = keyed(plan).context("a view kept by key is a GROUP BY or windows within keys")?;
     if let Some(c) = cuts {
@@ -3678,12 +3755,20 @@ fn restrict(plan: &LogicalPlan, touched: &Touched, cuts: Option<&Cuts>) -> Resul
         return at_join(plan, &|join: &LogicalPlan| semi(&cut_leaves(join, &c.join, c, touched)?.0, &k.by, touched));
     }
     ensure!(join_under(&k.low).is_none(), "a GROUP BY over joins is cut only where its shape's cuts say");
-    let Some(s) = &touched.span else { return cut_scan(plan, &|scan: &LogicalPlan| semi(scan, &k.by, touched)) };
-    // (G1e: the keys' rows within the span read, a filter the scan prunes files by, and of the rows worked out only those
-    // within the span out, whose frames they hold whole)
-    let cut = cut_scan(plan, &|scan: &LogicalPlan| semi(&cut_to(scan, &s.at, &s.read)?, &k.by, touched))?;
-    cut_to(&cut, &ident(&s.name), &s.out)
+    within_span(cut_scan(plan, &|scan: &LogicalPlan| semi(&spanning(scan, touched)?, &k.by, touched))?)
 }
+
+/// `table` read where the run's span reads it (G1e): whole with no span, and where the span's column is another table's
+/// that it is joined to.
+fn spanning(table: &LogicalPlan, touched: &Touched) -> Result<LogicalPlan> {
+    match &touched.span {
+        Some(s) if column_of(&s.at, table).is_some() => cut_to(table, &s.at, &s.read),
+        _ => Ok(table.clone()),
+    }
+}
+
+/// The column `at` is, where it is `table`'s, one of those a window's rows are joined from (`Frame::at`, `Span::at`).
+fn column_of<'a>(at: &'a Expr, table: &LogicalPlan) -> Option<&'a Column> { at.try_as_col().filter(|c| table.schema().has_column(c)) }
 
 /// `plan` with its first join under its single-input nodes replaced by `f` of it.
 fn at_join(plan: &LogicalPlan, f: &dyn Fn(&LogicalPlan) -> Result<LogicalPlan>) -> Result<LogicalPlan> {
@@ -3747,7 +3832,7 @@ fn rows_under(c: &Cuts, p: &LogicalPlan) -> Option<u64> {
 }
 
 /// `restrict` for windows over tables joined on their keys: each table under the join cut to the
-/// touched keys (`within`).
+/// touched keys (`within`), and the one their frames are ordered by to the span (`spanning`).
 fn restrict_joined(plan: &LogicalPlan, touched: &Touched) -> Result<LogicalPlan> {
     Ok(match plan {
         LogicalPlan::Window(_) => {
@@ -3774,7 +3859,7 @@ fn within(plan: &LogicalPlan, by: &[Expr], touched: &Touched) -> Result<LogicalP
 /// `plan` with each of `tables` cut to its rows of the touched keys.
 fn cut(plan: &LogicalPlan, tables: &[(LogicalPlan, Vec<Column>)], touched: &Touched) -> Result<LogicalPlan> {
     if let Some((_, by)) = tables.iter().find(|(t, _)| t == plan) {
-        return semi(plan, &by.iter().cloned().map(Expr::Column).collect::<Vec<_>>(), touched);
+        return semi(&spanning(plan, touched)?, &by.iter().cloned().map(Expr::Column).collect::<Vec<_>>(), touched);
     }
     let inputs = plan.inputs().into_iter().map(|i| cut(i, tables, touched)).collect::<Result<Vec<_>>>()?;
     Ok(plan.with_new_exprs(plan.expressions(), inputs)?)
@@ -4484,7 +4569,7 @@ mod tests {
         let ctx = SessionContext::new();
         let ticker = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8, true), Field::new("day", DataType::Int64, true), Field::new("price", DataType::Int64, true)]));
         let other = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8, true)]));
-        let events = Arc::new(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true)]));
+        let events = Arc::new(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true), Field::new(VERSION, DataType::Int64, true)]));
         let trips = Arc::new(Schema::new(vec![
             Field::new("rider", DataType::Utf8, true),
             Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
@@ -5048,6 +5133,47 @@ mod tests {
         Ok(())
     }
 
+    /// A look while a view's run goes asks another at its end only for what that run didn't start for: a later change, a
+    /// REFRESH, a later tick. With nothing new, none: idle views kept waking each other so (#1980's review). A view held still
+    /// asks for a REFRESH alone, and a first run that failed waits its backoff out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_views_run_asks_no_other_look() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let made = |id: &str, moves: Moves, suspended: bool| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves, suspended, joins: vec![], newest: None, versions: None, top: None, renamed: None };
+        let nightly = || Moves { cron: Some("0 2 * * *".into()), ..Default::default() };
+        // (whether a run as of commit 7, for tick 7, over which a look sees `changed` and `tick`, asks another as it ends)
+        let asks = |r: &Rerun, changed: u64, tick: Option<u64>, refresh: bool| -> Result<bool> {
+            let kept = lake.state::<Kept>()?;
+            let ((one, _heard), (two, _too)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel());
+            kept.pace.with_new(&r.id, |runs| runs.own.asked = vec![one]); // (a REFRESH starts it, whatever moves it)
+            let t = turn(&lake, &r.id, r, None, None, false).expect("asked: its turn");
+            kept.pace.with(&r.id, |runs| (runs.own.upto, runs.own.tick, runs.own.asked) = (7, 7, refresh.then_some(two).into_iter().collect()));
+            assert!(turn(&lake, &r.id, r, Some((changed, 0)), tick, false).is_none(), "its run is going");
+            crate::jobs::asked_for(&lake, LOOK);
+            drop(t);
+            Ok(crate::jobs::asked_for(&lake, LOOK))
+        };
+        let live = made("live", Moves::default(), false);
+        assert!(!asks(&live, 7, None, false)?, "nothing new");
+        assert!(asks(&live, 8, None, false)? && asks(&live, 7, None, true)?, "a later change, a REFRESH");
+        let daily = made("daily", nightly(), false);
+        assert!(!asks(&daily, 8, Some(7), false)? && asks(&daily, 8, Some(8), false)?, "its ticks alone move it");
+        let held = made("held", Moves::default(), true);
+        assert!(!asks(&held, 8, None, false)? && asks(&held, 8, None, true)?, "held still: a REFRESH alone");
+
+        let new = made("new", nightly(), false);
+        let t = turn(&lake, "new", &new, None, None, true).expect("its first run");
+        t.ended(&Err(anyhow::anyhow!("boom")));
+        drop(t);
+        assert!(turn(&lake, "new", &new, None, None, true).is_none(), "it failed: not again at once");
+        lake.state::<Kept>()?.pace.with("new", |runs| runs.own.started = runs.own.started.and_then(|s| s.checked_sub(runs.failed.backoff())));
+        assert!(turn(&lake, "new", &new, None, None, true).is_some(), "its backoff over");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// M10a: a view of each key's newest row with no sequence_by ranks its rows by the commit that changed each: the greatest
     /// `_version` of the tables its FROM names. A query that isn't one SELECT of rows has none.
     #[test]
@@ -5160,6 +5286,9 @@ mod tests {
         let s = f.span(&int(10), &int(20)).unwrap();
         assert_eq!((s.out, s.read), ((int(10), int(24)), (int(6), int(24))), "descending: 4 to 1 below, widened to the row");
         assert!(f.span(&int(i64::MIN + 2), &int(0)).is_none(), "past BIGINT's range");
+        let two = "sum(price) OVER (PARTITION BY symbol ORDER BY day RANGE BETWEEN 7 PRECEDING AND CURRENT ROW) AS a, avg(CAST(price AS DECIMAL(10, 2))) OVER (PARTITION BY symbol ORDER BY day RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) AS b";
+        let s = frame(&t(two)).await.expect("a frame").span(&int(10), &int(20)).unwrap();
+        assert_eq!((s.out, s.read), ((int(8), int(27)), (int(1), int(29))), "two frames: the widest of each");
         let us = |minutes: i64| ScalarValue::TimestampMicrosecond(Some(minutes * 60_000_000), None);
         let s = frame(&over("ts", "INTERVAL '1 hour'")).await.expect("a frame").span(&us(120), &us(121)).unwrap();
         assert_eq!((s.out, s.read), ((us(120), us(181)), (us(60), us(181))), "an hour back");
@@ -5181,10 +5310,12 @@ mod tests {
             ("GROUPS", win("sum(price)", "day", "GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW")),
             ("a running total", win("sum(price)", "day", "")),
             ("UNBOUNDED FOLLOWING", win("sum(price)", "day", "RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING")),
-            ("two frames", t(&format!("sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS a, sum(price) OVER (PARTITION BY symbol ORDER BY day RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS b"))),
+            ("a system column", "SELECT ts, _version AS v, count(*) OVER (PARTITION BY ts ORDER BY _version RANGE BETWEEN 3 PRECEDING AND CURRENT ROW) AS n FROM events".into()),
+            ("two orders", t(&format!("sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS a, sum(price) OVER (PARTITION BY symbol ORDER BY day DESC {r3}) AS b"))),
+            ("a frame and a running total", t(&format!("sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS a, sum(price) OVER (PARTITION BY symbol ORDER BY day) AS b"))),
             ("a rank", win("rank()", "day", "")),
             ("lag", win("lag(price)", "day", "")),
-            ("avg", win("avg(price)", "day", r3)),
+            ("an integer's avg", win("avg(price)", "day", r3)),
             ("an order worked out", win("sum(price)", "day + 1", r3)),
             ("its order not selected", format!("SELECT symbol, sum(price) OVER (PARTITION BY symbol ORDER BY day {r3}) AS s FROM ticker")),
             ("over a GROUP BY", "SELECT symbol, d, sum(n) OVER (PARTITION BY symbol ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM (SELECT symbol, day AS d, count(*) AS n FROM ticker GROUP BY symbol, day) AS g".into()),

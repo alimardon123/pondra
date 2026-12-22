@@ -188,8 +188,8 @@ fn sqlstate(code: tonic::Code) -> &'static str {
 }
 
 /// How a call's errors are worded: with a routine's code to a caller shown it, without to any other (`codes::answer`). Its
-/// handler makes it from the call's caller (`worded`), and a stream built there moves it in, so no answer is worded from
-/// the task's caller. `PLAIN` is for words made away from any request.
+/// handler makes it from the call's caller (`worded`), and a stream built there moves it in. `PLAIN` is for
+/// words made away from any request.
 #[derive(Clone, Copy)]
 struct Worded(bool);
 
@@ -265,7 +265,7 @@ fn allowed<T>(_: &App, req: &Request<T>, need: Role) -> Result<Role, Status> {
     }
 }
 
-/// Who a call is, from its `authorization`: a token, or a user's token or session (`Bearer`: `users::who_at`); or a name and
+/// Who a call is, from its `authorization`: a token, or a user's token or session (`Bearer`: `users::who_or_why`); or a name and
 /// password (`Basic`: what ADBC's and pyarrow's handshakes send), a token as the password whatever the name. Signed in as
 /// every door signs in (`signin::Attempt`: the lock, the count, 400 ms, the audit). With nothing sent, or on a node
 /// nothing locks, nothing is refused: anyone is the open node's admin, else no one (`Gate` refuses what needs a sign-in).
@@ -359,7 +359,7 @@ async fn query(app: &App, sql: &str, params: Given, who: crate::statement::Who, 
     reads_only(sql)?;
     let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };
     let how = How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: false, trace: trace.as_deref() };
-    let got = crate::auth::reading(statement::run(app, req, how, who, ARROW)).await?; // (nothing it runs moves a sequence: a view's nextval neither)
+    let got = statement::run(app, req, how, who, ARROW).await?;
     let Some(answer) = got else { return Ok(crate::answer::Answer::rows(vec![])) }; // (its answer went to the stream in pieces: `answered` takes those)
     Ok(match answer.settled().await? {
         crate::answer::Settled::Whole(bytes) => kept_bytes(bytes),
@@ -474,6 +474,7 @@ type Work<T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, Stat
 /// GetFlightInfo of a script, on a node with a follower (its query planned for `spmd` too), took over 8 MB of one
 /// worker's stack in those copies and the node died of a stack overflow (CI, PR #1100; `harness.py flight`).
 async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::statement::Lake>, session: Option<Session>, f: Work<T>) -> Result<T, Status> {
+    let _talking = session.as_ref().map(Session::talking); // (its session answers its client while this runs: not idle)
     crate::pages::expire(&lake); // (every Flight call that runs work lets go of the held answers that expired, not only a script's)
     match statement::guarded_work(&lake.node, session, f).await {
         Ok(out) => out,
@@ -938,29 +939,27 @@ fn info(w: Worded, schema: &Schema, ticket: Vec<u8>, descriptor: FlightDescripto
     Ok(Response::new(info))
 }
 
-/// The token Flight's handshake hands back to sign in with from then on, for a sign-in with `password` (`Gate` signed `who`
-/// in with it): the password itself where it is a token every call checks again (a node's; a user's `pt_` or a session's
-/// `ps_` that signs in now, `signin::own_token`), or where nothing here locks; else a session for whom it signed in.
-pub(crate) async fn handed_back(app: &App, password: String, who: &crate::auth::Principal) -> Result<String, Status> {
-    let open = app.open().await;
-    // (a password set before #864 in a token's form is its user's, not a token: it gets a session, as any password does,
-    // never itself back, which no later call would sign in with; 11-28 audit M1)
-    let itself = crate::signin::own_token(app, &password).await;
-    Ok(match app.auth.token_role(&password) {
-        // (a user's token or a session is handed back as itself, which every call checks again: a session made from a token
-        // would outlive a DROP TOKEN and the token's own end by the session's hours, 11-06 audit H2; one made from a session,
-        // again and again, would never end, nor end with its identity provider's DROP, 12-21 audit M2)
-        Role::None if !open && itself => match who.role > Role::None {
-            true => password,
-            false => return Err(refused("28P01", "wrong user name or password")),
-        },
+/// The token Flight's handshake hands back to sign in with from then on, for `user`'s sign-in with `password` (`Gate`
+/// signed `who` in with it): the password itself where it is a token every call checks again (a node's; a user's `pt_` or
+/// a session's `ps_`, `signin::own_token`), or where nothing here locks; else a session for whom it signed in.
+pub(crate) async fn handed_back(app: &App, user: &str, password: String, who: &crate::auth::Principal) -> Result<String, Status> {
+    if app.auth.token_role(&password) > Role::None || app.open().await {
+        return Ok(password);
+    }
+    let wrong = || refused("28P01", "wrong user name or password");
+    if who.role == Role::None {
+        return Err(wrong());
+    }
+    // (a user's token or a session is handed back as itself, which every call checks again: a session made from a token
+    // would outlive a DROP TOKEN and the token's own end by the session's hours, 11-06 audit H2; one made from a session,
+    // again and again, would never end, nor end with its identity provider's DROP, 12-21 audit M2. One that ended since
+    // `Gate` signed it in gets nothing, 12-22 audit L1)
+    match crate::signin::own_token(app, user, &password).await {
+        Some(true) => Ok(password),
         // (a provider's token's sign-in gets a session naming the provider, ADR-074 §5; anyone else's, their user's)
-        Role::None if !open => match who.role > Role::None {
-            true => crate::signin::session_for(&app.lake, who).await.map_err(Worded::of(&who.scope).err())?.0,
-            false => return Err(refused("28P01", "wrong user name or password")),
-        },
-        _ => password,
-    })
+        Some(false) => Ok(crate::signin::session_for(&app.lake, who).await.map_err(Worded::of(&who.scope).err())?.0),
+        None => Err(wrong()),
+    }
 }
 
 /// The Flight SQL service.
@@ -974,8 +973,8 @@ impl FlightSqlService for Sql {
         // (signed in by `Gate` already; here a token is handed back: the password when it is one, a user's
         // `pt_` token included, or anything on a node nothing locks; a session when a user signed in)
         let credential = crate::auth::Credential::of_header(req.metadata().get("authorization").and_then(|v| v.to_str().ok()));
-        let crate::auth::Credential::Password { password, .. } = credential else { return Err(refused("28P01", "wrong user name or password")) };
-        let token = handed_back(&self.0, password, &caller(&req)).await?;
+        let crate::auth::Credential::Password { user, password } = credential else { return Err(refused("28P01", "wrong user name or password")) };
+        let token = handed_back(&self.0, &user, password, &caller(&req)).await?;
         let mut res: Response<Out<HandshakeResponse>> = Response::new(Box::pin(futures::stream::iter([Ok(HandshakeResponse { protocol_version: 0, payload: token.clone().into_bytes().into() })])));
         if let Ok(v) = format!("Bearer {token}").parse() {
             res.metadata_mut().insert("authorization", v);
@@ -1295,64 +1294,58 @@ impl FlightService for Door {
     async fn handshake(&self, req: Request<Streaming<HandshakeRequest>>) -> Result<Response<Self::HandshakeStream>, Status> { self.0.handshake(req).await }
 
     async fn list_flights(&self, req: Request<Criteria>) -> Result<Response<Self::ListFlightsStream>, Status> {
-        let who = caller(&req);
-        crate::auth::WHO.scope(who, async move {
-            let (app, who) = (&self.0 .0, caller(&req));
-            allowed(app, &req, Role::Read)?;
-            let (w, mut infos) = (Worded::of(&who.scope), vec![]);
-            // (each a flight of `SELECT *`: listed for a table it may read every column and row of (`Listed::whole`), as its
-            // ticket would be refused naming none for one granted in part, and its info would be: 11-08 audit M6)
-            let here = crate::objects::lake_name(&app.lake);
-            for o in crate::objects::listed_for(&app.lake, &who.scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here && o.meta.is_some() && o.whole) {
-                let table = o.named(&here);
-                // (the schema its ticket streams, planned as DoGet runs it: a table's strings are Utf8View, not the table's Utf8)
-                let sql = format!("SELECT * FROM {}", crate::text::sql_name(&table));
-                let ticket = serde_json::json!({"sql": sql}).to_string();
-                let schema = plan_schema(app, &sql, &who.scope).await.map_err(w.err())?;
-                infos.push(Ok(FlightInfo::new().try_with_schema(&schema).map_err(w.err())?.with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(ticket))).with_descriptor(FlightDescriptor::new_path(vec![table]))));
-            }
-            Ok(Response::new(Box::pin(futures::stream::iter(infos)) as Self::ListFlightsStream))
-        }).await
+        let (app, who) = (&self.0 .0, caller(&req));
+        allowed(app, &req, Role::Read)?;
+        let (w, mut infos) = (Worded::of(&who.scope), vec![]);
+        // (each a flight of `SELECT *`: listed for a table it may read every column and row of (`Listed::whole`), as its
+        // ticket would be refused naming none for one granted in part, and its info would be: 11-08 audit M6)
+        let here = crate::objects::lake_name(&app.lake);
+        for o in crate::objects::listed_for(&app.lake, &who.scope).await.map_err(w.err())?.into_iter().filter(|o| o.lake == here && o.meta.is_some() && o.whole) {
+            let table = o.named(&here);
+            // (the schema its ticket streams, planned as DoGet runs it: a table's strings are Utf8View, not the table's Utf8)
+            let sql = format!("SELECT * FROM {}", crate::text::sql_name(&table));
+            let ticket = serde_json::json!({"sql": sql}).to_string();
+            let schema = plan_schema(app, &sql, &who.scope).await.map_err(w.err())?;
+            infos.push(Ok(FlightInfo::new().try_with_schema(&schema).map_err(w.err())?.with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(ticket))).with_descriptor(FlightDescriptor::new_path(vec![table]))));
+        }
+        Ok(Response::new(Box::pin(futures::stream::iter(infos)) as Self::ListFlightsStream))
     }
 
     async fn get_flight_info(&self, req: Request<FlightDescriptor>) -> Result<Response<FlightInfo>, Status> {
-        let who = caller(&req);
-        crate::auth::WHO.scope(who, async move {
-            let Some(json) = Json::parse(&req.get_ref().cmd) else { return self.0.get_flight_info(req).await.map_err(coded) };
-            let (app, who) = (&self.0 .0, caller(&req));
-            let (role, trace) = (allowed(app, &req, Role::Read)?, trace_of(&req));
-            let w = Worded::of(&who.scope);
-            let schema = match (&json.sql, &json.table) {
-                // What its ticket answers (`do_get`, `query`): it reads only, and is described as Flight SQL's statement is,
-                // in the session's language (`statement::describe`: 11-30 audit M5)
-                // (boxed, as each future below: one held inline would grow this call's, which is moved whole as it goes)
-                (Some(sql), _) => match Box::pin(statement::describe(app, sql, None, &who.scope)).await.map_err(w.err())? {
-                    // (a query reads only unless it moves a sequence; the rest is checked as its ticket is, before it runs)
-                    statement::Described::Rows(schema) if !statement::moves_sequence(sql) => schema.as_ref().clone(),
-                    described => {
-                        reads_only(sql).map_err(w.err())?;
-                        match described {
-                            statement::Described::Rows(schema) => schema.as_ref().clone(),
-                            // several statements, a SET, a SHOW: known only by running it, so run now, read only, as Flight
-                            // SQL's info runs one (`kept`); its info's ticket reads back that answer, and the JSON ticket isn't run again
-                            _ => return Box::pin(crate::auth::reading(kept(app, sql, Given::new(), crate::statement::Who::signed(who.reading(), role, false), None, req.into_inner(), trace))).await,
-                        }
+        let Some(json) = Json::parse(&req.get_ref().cmd) else { return self.0.get_flight_info(req).await.map_err(coded) };
+        let (app, who) = (&self.0 .0, caller(&req));
+        let (role, trace) = (allowed(app, &req, Role::Read)?, trace_of(&req));
+        let w = Worded::of(&who.scope);
+        let schema = match (&json.sql, &json.table) {
+            // What its ticket answers (`do_get`, `query`): it reads only, and is described as Flight SQL's statement is,
+            // in the session's language (`statement::describe`: 11-30 audit M5)
+            // (boxed, as each future below: one held inline would grow this call's, which is moved whole as it goes)
+            (Some(sql), _) => match Box::pin(statement::describe(app, sql, None, &who.scope)).await.map_err(w.err())? {
+                // (a query reads only unless it moves a sequence; the rest is checked as its ticket is, before it runs)
+                statement::Described::Rows(schema) if !statement::moves_sequence(sql) => schema.as_ref().clone(),
+                described => {
+                    reads_only(sql).map_err(w.err())?;
+                    match described {
+                        statement::Described::Rows(schema) => schema.as_ref().clone(),
+                        // several statements, a SET, a SHOW: known only by running it, so run now, read only, as Flight
+                        // SQL's info runs one (`kept`); its info's ticket reads back that answer, and the JSON ticket isn't run again
+                        _ => return Box::pin(kept(app, sql, Given::new(), crate::statement::Who::signed(who.reading(), role, false), None, req.into_inner(), trace)).await,
                     }
-                },
-                (None, Some(table)) => {
-                    // Its schema names every column: a user needs SELECT on all of them, as its log stream does (checked before the table is looked up, so an unreadable one isn't told apart).
-                    crate::follow::may(&who, table).map_err(|e| w.denied(e))?;
-                    let meta = crate::objects::table_entry(&app.lake, table).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
-                    let full = crate::answer::schema(&meta.logical_columns()).map_err(w.err())?;
-                    let order = meta.sql_order(); // (no columns asked: SQL's order, as the log stream sends them)
-                    let pick = json.columns.as_ref().unwrap_or(&order).iter().filter_map(|c| full.index_of(c).ok()).collect::<Vec<_>>();
-                    full.project(&pick).map_err(w.err())?
                 }
-                _ => return Err(refused("22023", "{\"sql\": …} or {\"table\": …}")),
-            };
-            let cmd = req.get_ref().cmd.to_vec();
-            info(w, &schema, cmd, req.into_inner())
-        }).await
+            },
+            (None, Some(table)) => {
+                // Its schema names every column: a user needs SELECT on all of them, as its log stream does (checked before the table is looked up, so an unreadable one isn't told apart).
+                crate::follow::may(&who, table).map_err(|e| w.denied(e))?;
+                let meta = crate::objects::table_entry(&app.lake, table).await.map_err(w.err())?.ok_or_else(|| refused("42P01", format!("no table {table}")))?;
+                let full = crate::answer::schema(&meta.logical_columns()).map_err(w.err())?;
+                let order = meta.sql_order(); // (no columns asked: SQL's order, as the log stream sends them)
+                let pick = json.columns.as_ref().unwrap_or(&order).iter().filter_map(|c| full.index_of(c).ok()).collect::<Vec<_>>();
+                full.project(&pick).map_err(w.err())?
+            }
+            _ => return Err(refused("22023", "{\"sql\": …} or {\"table\": …}")),
+        };
+        let cmd = req.get_ref().cmd.to_vec();
+        info(w, &schema, cmd, req.into_inner())
     }
 
     // (Not taken, refused by name: the protocol's default says only "Not yet implemented")
@@ -1365,34 +1358,30 @@ impl FlightService for Door {
     }
 
     async fn do_get(&self, req: Request<Ticket>) -> Result<Response<Self::DoGetStream>, Status> {
-        let who = caller(&req);
-        crate::auth::WHO.scope(who, async move {
-            let Some(json) = Json::parse(&req.get_ref().ticket) else { return coded_stream(self.0.do_get(req).await) };
-            let (app, signed) = (&self.0 .0, caller(&req));
-            let (role, trace) = (allowed(app, &req, Role::Read)?, trace_of(&req));
-            let w = Worded::of(&signed.scope);
-            match (json.sql, json.table) {
-                (Some(sql), _) => {
-                    let app = app.clone();
-                    let who = crate::statement::Who::signed(signed.reading(), role, false);
-                    answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, Given::new(), who, trace).await })).await
-                }
-                (None, Some(table)) => {
-                    let name = crate::auth::catalog_name(&table);
-                    crate::follow::may(&signed, &name).map_err(|e| w.denied(e))?; // (a stream of rows: every column, as `/watch` needs)
-                    let header = req.metadata().get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
-                    let operator = signed.operator; // (whoever runs the nodes: their streams end with nothing)
-                    let revoked = crate::follow::until(app.clone(), Some(signed), operator, header, &name);
-                    Ok(Response::new(log_stream(w, app.clone(), table, json.after, json.columns, json.follow, revoked).await?))
-                }
-                _ => Err(refused("22023", "{\"sql\": …} or {\"table\": …}")),
+        let Some(json) = Json::parse(&req.get_ref().ticket) else { return coded_stream(self.0.do_get(req).await) };
+        let (app, signed) = (&self.0 .0, caller(&req));
+        let (role, trace) = (allowed(app, &req, Role::Read)?, trace_of(&req));
+        let w = Worded::of(&signed.scope);
+        match (json.sql, json.table) {
+            (Some(sql), _) => {
+                let app = app.clone();
+                let who = crate::statement::Who::signed(signed.reading(), role, false);
+                answered(w, app.lake.clone(), None, Box::pin(async move { query(&app, &sql, Given::new(), who, trace).await })).await
             }
-        }).await
+            (None, Some(table)) => {
+                let name = crate::auth::catalog_name(&table);
+                crate::follow::may(&signed, &name).map_err(|e| w.denied(e))?; // (a stream of rows: every column, as `/watch` needs)
+                let header = req.metadata().get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
+                let operator = signed.operator; // (whoever runs the nodes: their streams end with nothing)
+                let revoked = crate::follow::until(app.clone(), Some(signed), operator, header, &name);
+                Ok(Response::new(log_stream(w, app.clone(), table, json.after, json.columns, json.follow, revoked).await?))
+            }
+            _ => Err(refused("22023", "{\"sql\": …} or {\"table\": …}")),
+        }
     }
 
     async fn do_put(&self, req: Request<Streaming<FlightData>>) -> Result<Response<Self::DoPutStream>, Status> {
-        let who = caller(&req);
-        crate::auth::WHO.scope(who, async move { coded_stream(self.0.do_put(req).await) }).await
+        coded_stream(self.0.do_put(req).await)
     }
 
     async fn do_action(&self, req: Request<Action>) -> Result<Response<Self::DoActionStream>, Status> {
@@ -1401,8 +1390,7 @@ impl FlightService for Door {
         if !ACTIONS.iter().any(|(name, _)| *name == action) {
             return Err(refused("0A000", format!("DoAction {action}: Pondra doesn't take it (its actions: {})", ACTIONS.map(|(name, _)| name).join(", "))));
         }
-        let who = caller(&req);
-        crate::auth::WHO.scope(who, async move { self.0.do_action(req).await }).await
+        self.0.do_action(req).await
     }
 
     async fn list_actions(&self, _req: Request<Empty>) -> Result<Response<Self::ListActionsStream>, Status> {

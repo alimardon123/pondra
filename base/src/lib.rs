@@ -55,9 +55,6 @@ pub mod walk;
 // Postgres's grouping where the generic dialect groups otherwise: JSON operators, IS DISTINCT FROM's right side.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its text's readers are the lake's doors; the front's regroup is every form's)
 pub mod grouping;
-// A window call that names a WINDOW clause's window, read as that window's whole spec: DataFusion drops its partition.
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites; a node's statements take them too)
-pub mod named_windows;
 // Row values compared as Postgres compares them: `(a, b) = (c, d)`, `(a, b) < (c, d)`, IN and BETWEEN over rows, as AND and OR of their items.
 pub mod row_values;
 // Postgres's interval arithmetic over (months, days, nanoseconds): justify, extract, `*` and `/` by a fraction, avg.
@@ -72,6 +69,7 @@ pub mod pg_matches;
 pub mod array_query;
 // Postgres's array functions that answered wrongly or were missing: remove, replace, append, prepend, length, dims, fill.
 pub mod pg_arrays;
+pub mod balanced;
 pub mod ext_spec;
 pub mod parsed;
 pub mod context;

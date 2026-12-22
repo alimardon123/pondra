@@ -765,6 +765,7 @@ pub fn writer<L: Send + Sync + 'static>(app: &App, table: &'static str, make: cr
             seq += 1;
             for attempt in 0.. {
                 let append = async {
+                    let app = through(&app);
                     let rows = batch(&app, &lines).await?;
                     if !made && app.lake.cat.get::<TableMeta>(&table_key(table)).await?.is_none_or(|m| m.columns().len() < rows.num_columns()) {
                         crate::write::on_node_as(&app, crate::write::Stmt::Ddl(vec![make.clone()]), None, false, &crate::auth::Principal::node()).await?; // (made, or given the columns this build adds)
@@ -786,22 +787,24 @@ pub fn writer<L: Send + Sync + 'static>(app: &App, table: &'static str, make: cr
     tx
 }
 
-/// A lake's log writers (its state, `lake_state.rs`: the history, the audit log, the run log): each one's task, and
-/// whether its node is stopping (`end_writers`). A writer holds its lake until it ends: its node's stop ends it, or a
-/// stop with no drain aborts it (its node's list, `Tasks::abort_all`).
+/// A lake's log writers (its state, `lake_state.rs`: the history, the audit log, the run log): each one's task,
+/// whether its node is stopping (`end_writers`), and the node beside it that serves in its place, if one does (`hand`). A
+/// writer holds its lake until it ends: its node's stop ends it, or a stop with no drain aborts it (its node's list,
+/// `Tasks::abort_all`).
 pub struct Writers {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     ending: tokio::sync::watch::Sender<bool>,
+    heir: std::sync::OnceLock<App>,
 }
 
 impl crate::lake_state::LakeState for Writers {
     const NAME: &'static str = "log_writers";
     const ABOUT: &'static str = "the tasks that write its node's own tables (pondra.history, the audit log, the run log), and whether its node is stopping";
 
-    fn make() -> Self { Writers { tasks: Mutex::new(Vec::new()), ending: tokio::sync::watch::channel(false).0 } }
+    fn make() -> Self { Writers { tasks: Mutex::new(Vec::new()), ending: tokio::sync::watch::channel(false).0, heir: Default::default() } }
 }
 
-/// Starts one of `lake`'s log writers, kept for `end_writers`: the node's own work (`auth::as_node`), whoever's lines
+/// Starts one of `lake`'s log writers, kept for `end_writers`: the node's own work, whoever's lines
 /// it writes.
 pub(crate) fn keep(lake: &Lake, run: impl std::future::Future<Output = ()> + Send + 'static) {
     kept(lake, lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, run));
@@ -812,6 +815,21 @@ fn kept(lake: &Lake, task: tokio::task::JoinHandle<()>) {
     if let Ok(w) = lake.state::<Writers>() {
         w.tasks.lock().unwrap_or_else(|e| e.into_inner()).push(task);
     }
+}
+
+/// The node beside `old`'s serves in its place now, as `to` (ADR-077 part 2): what `old`'s log writers still hold, and what
+/// its last statements send them, goes through `to`'s log. `old`'s own went to a leader that is gone: a statement that
+/// ended between two leaders was in no history and no audit log.
+pub(crate) fn hand(old: &Lake, to: &App) {
+    if let Ok(w) = old.state::<Writers>() {
+        let _ = w.heir.set(to.clone());
+    }
+}
+
+/// The app one of `app`'s log writers appends through: its own, or the one that took its place (`hand`), or that one's.
+pub(crate) fn through(app: &App) -> App {
+    let heir = app.lake.state::<Writers>().ok().and_then(|w| w.heir.get().cloned());
+    heir.map_or_else(|| app.clone(), |heir| through(&heir))
 }
 
 /// A log writer's next line: None once its node is stopping and every line sent before is taken.
@@ -850,7 +868,8 @@ async fn stopped(ending: &mut Option<tokio::sync::watch::Receiver<bool>>) {
 }
 
 /// Writes what `lake`'s log writers were sent, then ends them: `Node::stop`, while the node still
-/// leads, since their rows go through the log. 5 s at most; what is left then is lost, as at a kill.
+/// leads, since their rows go through the log, and `Node::retire`, whose rows go through the log of the node beside it
+/// (`through`). 5 s at most; what is left then is lost, as at a kill.
 pub(crate) async fn end_writers(lake: &Lake) {
     let Ok(w) = lake.state::<Writers>() else { return };
     w.ending.send_replace(true);

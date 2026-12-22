@@ -399,6 +399,18 @@ async fn provider_token(lake: &Lake, token: &str) -> Option<Result<Claimed>> {
 
 // ---------------------------------------------------------------- statements
 
+/// `REVOKE … WHERE c` of a user or role that holds these privileges on `on` by other filters only: refused, naming them,
+/// since the rows they give would still be read after an answer that says "revoked". One that holds none of them is
+/// answered as a privilege not held is: nothing changes.
+fn filter_held(u: &User, who: &str, privileges: &[Privilege], on: &On, rows: &str) -> Result<()> {
+    let held: Vec<&Grant> = u.grants.iter().filter(|x| privileges.contains(&x.privilege) && x.on == *on).collect();
+    if held.is_empty() || held.iter().any(|x| crate::row_filter::same(x.rows.as_deref(), Some(rows))) {
+        return Ok(());
+    }
+    let grants: Vec<String> = held.iter().map(|x| format!("{} {}", x.privilege.word().to_uppercase(), x.rows.as_ref().map_or("of every row".into(), |c| format!("WHERE {c}")))).collect();
+    Err(crate::codes::coded("42704", format!("{who} has no such grant WHERE {rows}, but {}: name that one's condition, or leave WHERE out to take back every one", grants.join(", "))))
+}
+
 /// `GRANT` and `REVOKE`, as a write the leader carries out; None for anything else. (CREATE, ALTER and DROP USER, ROLE
 /// and TOKEN are the statements section's entries, `read`; GRANT is read here until step 6 reads it once.)
 pub fn statement(sql: &str) -> Option<crate::write::Stmt> {
@@ -852,6 +864,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             let mut puts = vec![];
             for n in &from {
                 let mut u = grantee(lake, n).await?;
+                if let Some(rows) = &rows {
+                    filter_held(&u, n, &privileges, &on, rows)?;
+                }
                 for p in &privileges {
                     // (some columns: out of a grant of some columns; none named: the grant goes. `WHERE c`: only the grant
                     // whose filter is `c`, as kept; none: every grant of it, whatever its filter)
@@ -2039,12 +2054,9 @@ pub async fn any(lake: &Lake) -> bool {
 pub async fn provided(lake: &Lake) -> Result<bool> { providers(lake).await.map(|p| !p.is_empty()) }
 
 /// Whom a credential signs in (`auth::Credential`, read alike at every door): a token's role, a user's token or session,
-/// or a user's name and password. None: nobody (refused where a sign-in is needed). For a request from this machine or
-/// with the nodes' authority's certificate (`vouched`) or from anyone else: the nodes' key counts as `nodes_key` says.
-pub async fn who_at(lake: &Lake, auth: &crate::auth::Auth, credential: &crate::auth::Credential, vouched: bool) -> Option<Principal> { who_or_why(lake, auth, credential, vouched).await.ok() }
-
-/// `who_at`, or why it signs nobody in when there is something to say: an identity provider's token says why (expired,
-/// another audience, no such user here). Err(None): nobody, with nothing to say.
+/// or a user's name and password. For a request from this machine or with the nodes' authority's certificate (`vouched`)
+/// or from anyone else: the nodes' key counts as `nodes_key` says. Err: nobody (refused where a sign-in is needed), and
+/// why when there is something to say: an identity provider's token says why (expired, another audience, no such user here).
 pub async fn who_or_why(lake: &Lake, auth: &crate::auth::Auth, credential: &crate::auth::Credential, vouched: bool) -> Result<Principal, Option<String>> {
     who_and_how(lake, auth, credential, vouched).await.map(|(p, _)| p)
 }
@@ -2443,7 +2455,7 @@ mod tests {
             assert_eq!(said(bad), "22023: MAX_MEMORY is a size: '2 GB' (or KB, MB, TB; 0: no limit)", "{bad}");
         }
         assert!(said("ALTER USER bot READ MOSTLY").contains("READ ONLY (it reads, and writes nothing to the lake, whatever it is granted) or READ WRITE"));
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-role-options-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
@@ -2473,7 +2485,7 @@ mod tests {
             assert_eq!(bot.scope.limits(), Some(Limits { max_queries: Some(5), timeout_secs: Some(10), read_only: None, max_rows: Some(500), max_memory: Some(2 << 30), ..Default::default() }), "READ WRITE and 0 take the role's back: its own 5, 500 rows and 2 GB");
             assert!(bot.role == Role::Write && crate::rights::may(&bot, crate::rights::Action::Insert, t).is_ok());
             anyhow::Ok(())
-        })
+        }
         .await
     }
 
@@ -2517,7 +2529,7 @@ mod tests {
         for bad in ["ALTER USER bot WRITES TO BRANCH EXPIRING 5", "ALTER USER bot WRITES TO BRANCH EXPIRING 'soon'"] {
             assert_eq!(said(bad), "22023: EXPIRING is a span: '1 day' (or hours, minutes)", "{bad}");
         }
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-writes-to-branch-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
@@ -2565,7 +2577,7 @@ mod tests {
             assert!(on.value(0));
             assert_eq!(expiring.value(0), span(86400));
             anyhow::Ok(())
-        })
+        }
         .await
     }
 
@@ -2574,7 +2586,7 @@ mod tests {
     /// gives back what it held.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_users_statements_are_held_to_its_max_memory() -> Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-max-memory-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             for sql in ["CREATE ROLE small MAX_MEMORY '1 MB'", "CREATE USER bot PASSWORD 'long enough'", "GRANT small TO bot"] {
@@ -2606,13 +2618,13 @@ mod tests {
             }
             assert_eq!(held()?, Some(0), "what its refused statement held, given back");
             anyhow::Ok(())
-        })
+        }
         .await
     }
 
     #[tokio::test]
     async fn a_grant_checks_its_filter_on_rows_and_revoke_takes_back_that_one() -> Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-grant-rows-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"], ["dept", "Utf8"], ["owner", "Utf8"]]}"#).await?;
@@ -2659,7 +2671,12 @@ mod tests {
             );
             // (REVOKE … WHERE c: the grant whose filter is c's only; without WHERE, every grant of it)
             run("REVOKE SELECT ON t FROM ann WHERE Dept = 'eng'").await?;
-            run("REVOKE SELECT ON t FROM ann WHERE dept = 'hr'").await?; // (none such: nothing changes, as a privilege not held)
+            // (none such while others give rows: refused, not "revoked"; a privilege not held at all changes nothing)
+            assert_eq!(
+                said(run("REVOKE SELECT ON t FROM ann WHERE dept = 'hr'").await),
+                "42704: ann has no such grant WHERE dept = 'hr', but SELECT WHERE owner = current_user, SELECT of every row: name that one's condition, or leave WHERE out to take back every one"
+            );
+            run("REVOKE UPDATE ON t FROM ann WHERE dept = 'hr'").await?;
             assert_eq!(held().await?, vec![("select".into(), "k,dept".into(), "owner = current_user".into()), ("select".into(), "".into(), "".into())]);
             let shown = tables(&lake, &crate::auth::Principal::node().scope).await?;
             let grants = &shown.iter().find(|(n, _)| *n == "grants").expect("pondra.grants").1;
@@ -2667,7 +2684,7 @@ mod tests {
             run("REVOKE SELECT ON t FROM ann").await?;
             assert!(held().await?.is_empty());
             anyhow::Ok(())
-        })
+        }
         .await
     }
 

@@ -506,7 +506,7 @@ async fn write(app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Sent>) {
 async fn flush(app: &App, producer: &str, seq: &mut u64, made: &mut bool, lines: &[Line], dones: Vec<Option<tokio::sync::oneshot::Sender<()>>>) {
     *seq += 1;
     for attempt in 0.. {
-        match append(app, producer, *seq, lines, made).await {
+        match append(&crate::history::through(app), producer, *seq, lines, made).await {
             Ok(()) => {
                 dones.into_iter().flatten().for_each(|d| { let _ = d.send(()); });
                 WRITTEN.notify_waiters();
@@ -842,7 +842,7 @@ pub fn task(p: &mut Parser, sql: &str) -> Result<(String, Task)> {
         bail!("SCHEDULE '…' or AFTER task is missing");
     }
     if p.parse_keyword(Keyword::WHEN) {
-        task.when = Some(crate::text::print(&p.parse_expr()?));
+        task.when = Some(crate::text::print(&crate::parsed::next_expression(p)?));
     }
     if p.parse_keyword(Keyword::WITH) {
         task.with = task_options(p)?;
@@ -936,7 +936,7 @@ pub fn execute_of(sql: &str) -> Option<(String, Vec<(String, String)>)> {
         loop {
             let k = p.parse_identifier().ok()?.value.to_lowercase();
             let _ = p.consume_token(&Token::RArrow) || p.consume_token(&Token::Assignment) || p.consume_token(&Token::Eq);
-            args.push((k, crate::text::print(&p.parse_expr().ok()?)));
+            args.push((k, crate::text::print(&crate::parsed::next_expression(&mut p).ok()?)));
             if p.consume_token(&Token::RParen) {
                 break;
             }
@@ -1177,7 +1177,7 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
         let n = app.lake.node.clone();
         n.tasks.spawn_node(crate::spawns::Vital::Own, async move {
             // (as the task's owner, an asked run only when the owner asked: `Tick::as_owner`; the node's own work, which
-            // no request asked for: `auth::as_node`)
+            // no request asked for)
             crate::ext::scope(as_owner, run_tick(&app, &name, &task, tick, parent)).await;
             drop(ran);
         });
@@ -1185,14 +1185,16 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
     Ok(())
 }
 
-/// A task's tick running on this leader: when it ends, however it ends, the task may run again and what follows it is
-/// looked at (`jobs::ask`, once its turn is given back).
+/// A task's tick running on this leader: when it ends, however it ends, the task may run again and what follows it, tasks
+/// and views, is looked at (`jobs::ask`, once its turn is given back).
 struct Ran(crate::jobs::Turn<()>, Arc<Lake>);
 
 impl Drop for Ran {
     fn drop(&mut self) {
         self.0.end(|_| ());
-        crate::jobs::ask(&self.1, TICKS); // (the look it causes sees the task free)
+        for kind in [TICKS, crate::rerun::LOOK] {
+            crate::jobs::ask(&self.1, kind); // (the look it causes sees the task free)
+        }
     }
 }
 

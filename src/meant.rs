@@ -1,5 +1,5 @@
-//! Forms DataFusion takes and answers wrongly, written as ones it answers as Postgres does: a window that copies a named one
-//! (`named_windows`), row values compared (`row_values`) and `ARRAY(SELECT …)` (`array_query`). Each is a rewrite of the
+//! Forms DataFusion takes and answers wrongly, written as ones it answers as Postgres does: row values compared
+//! (`row_values`) and `ARRAY(SELECT …)` (`array_query`). Each is a rewrite of the
 //! statement's tree in the base crate; this module is where the front runs them: after the casts (a JSON call's rows are an
 //! `unnest` by then) and before DuckDB's forms. One DataFusion refuses is here too: an ORDER BY position of a grouped
 //! SELECT's expression (`placed`). And two in an aggregate's call: `every`, Postgres's name for `bool_and`, and a number in
@@ -16,7 +16,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass {
         name: "meant.forms",
         order: 32,
-        words: vec!["window", "array", "row", "group", "order", "every"],
+        words: vec!["array", "row", "group", "order", "every"],
         // (a row compared, with a row or a query on the other side, and one that `IS NULL`)
         marks: vec![&[")", "="], &[")", "<"], &[")", ">"], &[")", "!"], &[")", "is"], &[")", "in"], &[")", "not"], &[")", "between"]],
         literals: false,
@@ -28,7 +28,7 @@ fn wants(sql: &str) -> bool {
     // (a right side that opens a parenthesis: a comparison of rows whatever its items hold, or one with a subquery)
     static FORMS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\bwindow\b|\brow\s*\(|\barray\s*\(\s*(?:select|with|values|table|from|\()",
+            r"(?i)\brow\s*\(|\barray\s*\(\s*(?:select|with|values|table|from|\()",
             r"|\)\s*(?:<>|!=|[<>]=?|=|is\s+(?:not\s+)?distinct\s+from\b|(?:not\s+)?between\b)\s*\(",
             r"|\)\s*(?:not\s+)?in\s*\(\s*(?:\(|(?:select|with|values|table|from)\b)",
             r"|\bevery\s*\(",
@@ -181,8 +181,7 @@ fn rewrite(s: &mut Statement) -> Result<bool> {
 }
 
 fn written(s: &mut Statement) -> Result<bool> {
-    let mut changed = crate::named_windows::rewrite(s)?;
-    changed |= crate::row_values::rewrite(s)?;
+    let mut changed = crate::row_values::rewrite(s)?;
     changed |= crate::array_query::rewrite(s, &crate::measure_views::is_aggregate)?;
     Ok(placed(s) | changed)
 }

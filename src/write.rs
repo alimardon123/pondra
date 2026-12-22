@@ -939,7 +939,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(sql) => sql,
         Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
     };
-    let parsed = crate::parsed::read(sql).or_else(|e| crate::set::dialect().map_or(Err(e), |d| Parser::parse_sql(d.as_ref(), sql).map(crate::parsed::signed_all))); // (as the front reads it, parsed once for its looks, `parsed.rs`; DuckDB's STRUCT(a INT), …: the session's dialect)
+    let parsed = crate::parsed::read(sql).or_else(|e| crate::set::dialect().map_or(Err(e), |d| Parser::parse_sql(d.as_ref(), sql).and_then(crate::parsed::settled))); // (as the front reads it, parsed once for its looks, `parsed.rs`; DuckDB's STRUCT(a INT), …: the session's dialect)
     let parsed = match parsed {
         Ok(mut s) => s.pop()?,
         Err(_) => return crate::view_clauses::refused(sql).map(|e| Stmt::of_error(&e, format!("{e:#}"))),
@@ -1055,7 +1055,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             }
             [ast::AlterTableOperation::SwapWith { table_name }] => Stmt::Ddl(vec![Ddl::Swap { name: object(&a.name), with: object(table_name) }]),
             // Snowflake's and Databricks' `ALTER TABLE t CLUSTER BY (a, b)`: `SET (cluster_by = 'a, b')`.
-            [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), exprs.iter().flat_map(cluster_names).collect::<Vec<_>>().join(", "))], false),
+            [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), crate::text::list_of(&exprs.iter().flat_map(cluster_names).collect::<Vec<_>>()))], false),
             // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`)
             [ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if !crate::constraints::informational(&p.characteristics) => {
                 match p.columns.iter().map(|i| match &i.column.expr { ast::Expr::Identifier(c) => Some(ident(c)), _ => None }).collect::<Option<Vec<_>>>() {
@@ -1690,7 +1690,6 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
             if options.iter().any(|(k, _)| k == "table_format") {
                 return Err(crate::codes::coded("0A000", format!("ALTER TABLE {table} SET USING …: a table is given to another format by its own database's leader: run it from a node of that database that reaches its leader")));
             }
-            let list = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
             let mut taken = vec![];
             let mut off: Vec<String> = vec![];
             for (k, v) in options {
@@ -1700,7 +1699,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
                     continue; // (Postgres's own, for its heap: kept nowhere, as CREATE TABLE … WITH takes them)
                 }
                 match k.as_str() {
-                    "publish" | "cluster_by" => spec[k] = j!(list(v)),
+                    "publish" | "cluster_by" => spec[k] = j!(crate::text::names(v)),
                     "ttl" | "order_by" | "retention" | "file_format" if v.is_empty() => off.push(k.clone()), // (taken off: `create_table`; `RESET (ttl)` too, `about::read`)
                     "ttl" | "order_by" | "retention" | "file_format" => spec[k.as_str()] = j!(v),
                     "partition_by" => spec[k.as_str()] = j!(v), // ('' for none: `create_table`)
@@ -2132,7 +2131,7 @@ fn values_typed<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema)
     if !values || !target.fields().iter().any(|f| typed(f.data_type())) {
         return sql.into();
     }
-    let parse = |s: &str| Parser::new(&GenericDialect {}).try_with_sql(s).and_then(|mut p| p.parse_query());
+    let parse = |s: &str| crate::parsed::query(s);
     let Ok(mut q) = parse(sql) else { return sql.into() };
     let Some((v, names)) = values_of(&mut q) else { return sql.into() };
     let fields: Vec<Option<&datafusion::arrow::datatypes::Field>> = match names {
@@ -3042,7 +3041,10 @@ pub async fn seen_here(app: &crate::app::App) {
         }
         _ => {
             if let Ok(c) = async { r.checked()?.json::<u64>().await }.await {
-                holds(&app.lake, c, cap).await;
+                let behind = !holds(&app.lake, c, cap).await;
+                if !app.lake.node.behind.swap(behind, std::sync::atomic::Ordering::Relaxed) && behind {
+                    eprintln!("a write is in, and this node's reads don't have it after {} s: they wait for the leader's next flush past commits its stream missed", cap.as_secs());
+                }
             }
         }
     }
@@ -3244,8 +3246,7 @@ struct Undo(Option<(crate::app::App, String, String, crate::auth::Principal)>); 
 impl Drop for Undo {
     fn drop(&mut self) {
         let Some((app, name, job, by)) = self.0.take() else { return };
-        // (carried: the drop runs as the caller that was stopped, with its sign-in and session, which tokio still
-        // holds while a future is dropped)
+        // (as `by`, the caller that was stopped, and in its session, which tokio still holds while a future is dropped)
         let node = app.lake.node.clone();
         node.tasks.spawn_as(crate::auth::caller(), async move {
             if let Err(e) = Box::pin(on_node_as(&app, made_drop(&name, &job), None, false, &by)).await {
@@ -3277,14 +3278,14 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
         let (stmt, placed) = in_sql_order(&app.lake, stmt, &by.scope).await?; // (an INSERT without a column list, into a table that moved a column)
         // (what its columns come from, noted once it ran, under the writer's rights: a refused write, or one its transaction
         // rolls back, notes nothing. A CREATE TABLE … AS's once its table is there: Q3)
-        let fed = crate::column_lineage::write_of(&stmt).or_else(|| crate::column_lineage::made_by(&stmt));
+        let fed = crate::column_lineage::writes_of(&stmt);
         // (each arm's future made in place: one held in a local beside its await would keep a second ~270 KB slot in every
         // write's future. An ALTER's boxed, under the lock it holds, whose own statements take it not again)
         let out = match &defining {
             Some(held) => held.covering(Box::pin(crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)))).await?,
             None => crate::log::placed_as(placed, listed_in_order(app, stmt, job, files, by)).await?,
         };
-        if let Some(w) = fed.and_then(|w| crate::txn::fed_at_commit(w, &by.scope)) {
+        for w in fed.into_iter().filter_map(|w| crate::txn::fed_at_commit(w, &by.scope)) {
             Box::pin(crate::column_lineage::note(app, w, &by.scope)).await;
         }
         Ok(out)
@@ -4016,6 +4017,21 @@ impl Request {
 }
 
 impl Request {
+    /// The producer its leader records it under, by which an answer lost is told (`log::ask_leader`): sent again under a job
+    /// its client named it lands once. Another engine's commit, a table made, or a DDL whose resend its leader wouldn't know
+    /// (`once_mark`) is one of its own.
+    fn producer(&self) -> String {
+        let job = match self {
+            Request::Files(f) => Some(f.job.clone()),
+            Request::Change(_, job, ..) => Some(job.clone()),
+            Request::Ddl(d, job) => job.clone().filter(|_| once_mark(job.as_deref(), d).is_some()),
+            Request::Txn(c) => return c.producer(),
+            Request::Flush(b) => return decode_flush(b.clone()).ok().and_then(|f| f.producer()).unwrap_or_default(),
+            Request::Table(..) | Request::Iceberg(_) | Request::Pointer(_) => None,
+        };
+        job.map_or_else(|| "txn:".into(), |job| format!("sql:{job}"))
+    }
+
     /// The request an older leader takes, when this one can't be carried out whole there: a DDL sent with its job goes
     /// without it (the older leader doesn't know the job, so it runs the DDL as it always did, with no mark). None: nothing older.
     pub(crate) fn older(&self) -> Option<Request> {
@@ -4545,13 +4561,13 @@ async fn across(dir: &str, r: &crate::reaches::Reach, req: Option<Request>, node
 
 pub async fn post(node: &NodeState, addr: &str, r: &Request) -> Result<Value> { post_as(node, addr, r, None).await }
 
-/// What a follower's request tells its leader of who made its rows (W1, `log::By`): `by` once the lake is at
-/// `format::AUTHORS`, whose every node's leader reads it; None before (or when the format can't be read), where a leader
-/// from before refuses whole a transaction's commit or a change that names one (`txn::Commit::sent`'s unknown field, a
-/// change's fourth part).
-pub(crate) async fn to_leader(lake: &Lake, by: Option<crate::log::By>) -> Option<crate::log::By> {
-    let at = by.is_some() && crate::format::of(&lake.cat).await.is_ok_and(|s| s.format >= crate::format::AUTHORS);
-    by.filter(|_| at)
+/// What a follower's request tells its leader beside its rows (who made them, W1, `log::By`; the table a transaction read
+/// them of, `txn::Reads::of`): `told` once the lake is at `format::AUTHORS`, whose every node's leader reads it; None before
+/// (or when the format can't be read), where a leader from before refuses whole a transaction's commit or a change that
+/// carries it (`txn::Commit::sent`'s unknown field, a change's fourth part).
+pub(crate) async fn to_leader<T>(lake: &Lake, told: Option<T>) -> Option<T> {
+    let at = told.is_some() && crate::format::of(&lake.cat).await.is_ok_and(|s| s.format >= crate::format::AUTHORS);
+    told.filter(|_| at)
 }
 
 /// `post`, naming the user a change is for to this lake's own leader, which runs it as them
@@ -4566,7 +4582,7 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     if let Some(user) = user {
         call = call.as_user(user);
     }
-    let res = crate::calls::call(node, addr, call).await?;
+    let res = crate::log::ask_leader(node, addr, call, || r.producer()).await?;
     if res.status == 401 {
         bail!("the leader at {addr} asks for a sign-in: set PONDRA_TOKEN to one of the lake's tokens ({})", res.text().await?);
     }
@@ -4954,7 +4970,7 @@ mod tests {
     #[tokio::test]
     async fn an_option_taken_off_is_the_tables_default_again() {
         let lake = Lake::open(&format!("memory://options-off-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        crate::auth::as_node(async {
+        async {
             create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["ts", "Timestamp(Microsecond, None)"]], "key": ["id"], "ttl": "ts:3600", "order_by": "ts", "retention": "30 days"}"#).await.unwrap();
             let set = |o: &[(&str, &str)]| Stmt::SetOptions("t".into(), o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), false);
             let spec = alter_spec(&lake, "t", &set(&[("ttl", ""), ("order_by", ""), ("retention", "")])).await.unwrap().expect("a change");
@@ -4964,7 +4980,7 @@ mod tests {
             assert_eq!((m.ttl, m.order, m.retention_secs), (None, None, None));
             let again = alter_spec(&lake, "t", &set(&[("ttl", "")])).await.unwrap().expect("a change");
             assert_eq!(create_table(&lake, "t", &again).await.unwrap(), j!({"table": "t", "publish": m.publish}), "nothing to take off");
-        })
+        }
         .await;
     }
 
@@ -4974,7 +4990,7 @@ mod tests {
     #[tokio::test]
     async fn tblproperties_keeps_another_engines_key() {
         let lake = Lake::open(&format!("memory://tblprops-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        crate::auth::as_node(async {
+        async {
             create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await.unwrap();
             let set = |tblprops: bool, o: &[(&str, &str)]| Stmt::SetOptions("t".into(), o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), tblprops);
             let spec = alter_spec(&lake, "t", &set(true, &[("owner_team", "fin")])).await.unwrap().expect("a change");
@@ -4989,7 +5005,7 @@ mod tests {
             let comment = alter_spec(&lake, "t", &set(true, &[("comment", "x")])).await.err().expect("refused");
             assert_eq!(crate::codes::of(&comment), "42601", "{comment:#}");
             assert!(format!("{comment:#}").contains("COMMENT ON TABLE"), "{comment:#}");
-        })
+        }
         .await;
     }
 
@@ -5004,7 +5020,7 @@ mod tests {
         use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::common::ScalarValue;
-        crate::auth::as_node(async {
+        async {
             let dir = std::env::temp_dir().join(format!("pondra-vortex-table-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             create_table(&lake, "t", r#"{"columns": [["i", "Int64"], ["s", "Utf8"]], "file_format": "VORTEX"}"#).await?;
@@ -5056,7 +5072,7 @@ mod tests {
             lake.cat.close().await?;
             std::fs::remove_dir_all(&dir)?;
             Ok(())
-        }).await
+        }.await
     }
 
     /// Rows whose columns aren't the table's: 40001 where the table can have moved under them, and XX000, never run again,

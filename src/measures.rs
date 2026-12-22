@@ -290,14 +290,14 @@ pub fn kept(sql: &str) -> Result<Option<String>> {
     if !sql.contains(MARK) {
         return Ok(None);
     }
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let stmts = crate::parsed::once(sql)?;
     let [Statement::Query(query)] = stmts.as_slice() else { return Err(invalid("a view with measures is one SELECT")) };
     let Some(d) = Definition::of(query)? else { return Err(invalid("a materialized view's measures are in its own SELECT (… AS MEASURE m), not in a subquery")) };
     shape(&d, query)?;
     if d.measures.iter().any(|(n, _)| crate::at::measure_holds_at(&d, n)) {
         return Err(crate::codes::coded("0A000", "a measure with AT (…) in a materialized view isn't taken yet: make it a view with measures, and read it there"));
     }
-    Ok(Some(default_form(&d)?.to_string()))
+    Ok(Some(text::print(&default_form(&d)?)))
 }
 
 fn position(n: usize) -> Expr {
@@ -319,14 +319,14 @@ pub(crate) fn query_of(select: ast::Select) -> ast::Query { as_query(select) }
 
 /// A SELECT of nothing yet, its parts to fill.
 pub(crate) fn empty_select() -> ast::Select {
-    let q = Parser::new(&GenericDialect {}).try_with_sql("SELECT 1").and_then(|mut p| p.parse_query()).expect("SELECT 1 parses");
+    let q = crate::parsed::query("SELECT 1").expect("SELECT 1 parses");
     let SetExpr::Select(s) = *q.body else { unreachable!("SELECT 1 is a SELECT") };
     ast::Select { projection: vec![], ..*s }
 }
 
 /// `count(*)`.
 pub(crate) fn count_star() -> Expr {
-    Parser::new(&GenericDialect {}).try_with_sql("count(*)").and_then(|mut p| p.parse_expr()).expect("count(*) parses")
+    crate::parsed::expression("count(*)").expect("count(*) parses")
 }
 
 /// `MEASURE(name)`, a use of a measure by name.
@@ -473,7 +473,7 @@ fn from_rows(d: &Definition, stored: &Stored, used_dims: &HashSet<String>, used:
             let h = format!("{}.{}", ident_for(alias), hidden(n));
             let merge = crate::finish::merged(kind, &h, t);
             let combine = if counts(&col) { format!("coalesce({merge}, 0)") } else { merge };
-            match Parser::new(&GenericDialect {}).try_with_sql(&combine).and_then(|mut p| p.parse_expr()) {
+            match crate::parsed::expression(&combine) {
                 Ok(c) => {
                     *x = c;
                     replaced += 1;
@@ -510,7 +510,7 @@ fn answers(meta: &crate::store::TableMeta) -> Option<HashMap<String, Expr>> {
     let Some(f) = &meta.finish else {
         return Some(meta.columns().map(|(c, _)| (c.to_string(), Expr::Identifier(ast::Ident::with_quote('"', c)))).collect());
     };
-    let stmts = Parser::parse_sql(&GenericDialect {}, &f.sql).ok()?;
+    let stmts = crate::parsed::once(&f.sql).ok()?;
     let [Statement::Query(q)] = stmts.as_slice() else { return None };
     let SetExpr::Select(s) = q.body.as_ref() else { return None };
     let grouped = matches!(&s.group_by, ast::GroupByExpr::Expressions(g, _) if !g.is_empty());
@@ -1651,7 +1651,7 @@ mod tests {
     }
 
     /// A view's text as it is stored: read as the front reads it, with the fallback dialect's `AS MEASURE name`, printed.
-    fn stored(sql: &str) -> String { crate::parsed::read(sql).expect("reads").iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ") }
+    fn stored(sql: &str) -> String { crate::parsed::read(sql).expect("reads").iter().map(text::sql).collect::<Vec<_>>().join("; ") }
 
     /// `AS MEASURE name` reads as the tree generic reads its stored text as (each measure an alias `"pondra_measure:name"`),
     /// in a view, a subquery, beside another hook's form and an alias named measure, so the kept tree is the stored text's.
@@ -1867,6 +1867,9 @@ mod tests {
         let joined = stored("SELECT o.day, c.region, sum(o.amount) AS MEASURE revenue, count(*) AS MEASURE orders, revenue / orders AS MEASURE per_order FROM orders o JOIN customers c ON o.customer = c.id");
         assert_eq!(kept(&joined).expect("kept").as_deref(), Some("SELECT o.day AS day, c.region AS region, sum(o.amount) AS revenue, count(*) AS orders, (sum(o.amount)) / (count(*)) AS per_order FROM orders o JOIN customers c ON o.customer = c.id GROUP BY 1, 2"));
         assert_eq!(kept("SELECT a, sum(b) FROM t GROUP BY a").expect("no measure"), None);
+        // (kept as text and read again: a string with two quotes in a row is still that string, invariant 495)
+        let quoted = stored("SELECT region, sum(amount) FILTER (WHERE region = 'a''''b') AS MEASURE r FROM sold");
+        assert_eq!(kept(&quoted).expect("kept").as_deref(), Some("SELECT region AS region, sum(amount) FILTER (WHERE region = 'a''''b') AS r FROM sold GROUP BY 1"));
         let no_group = kept(&stored("SELECT region, sum(amount) AS MEASURE r FROM sold GROUP BY region")).expect_err("a GROUP BY is refused");
         assert!(format!("{no_group:#}").contains("has no GROUP BY"), "{no_group:#}");
         assert_eq!(crate::codes::of(&no_group), "42P17", "{no_group:#}");
