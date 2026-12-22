@@ -678,6 +678,21 @@ impl Stmt {
         }
     }
 
+    /// The materialized view it makes, as it names it. None: any other statement.
+    pub(crate) fn makes_view(&self) -> Option<String> {
+        use crate::ddl::Ddl;
+        let Stmt::Ddl(ds) = self else { return None };
+        let [d] = &ds[..] else { return None };
+        match d {
+            Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => match &**then {
+                Ddl::CreateMaterialized { name, .. } => Some(name.clone()),
+                _ => None,
+            },
+            Ddl::CreateMaterialized { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    }
+
     /// The table it writes.
     pub fn table(&self) -> String {
         match self {
@@ -2902,6 +2917,25 @@ pub async fn stamp(lake: &Lake, table: &str, to: Option<&crate::log::To>) -> Res
 
 /// `POST /sql` with a write statement: this node does the work; the leader records it.
 pub async fn on_node(app: &crate::app::App, stmt: Stmt, job: Option<String>, by: &crate::auth::Principal) -> Result<Value> { on_node_as(app, stmt, job, false, by).await }
+
+/// The kind, and the count, a statement of `kind` that answered `out` ends as, where what it did says it and not its words: a
+/// CREATE MATERIALIZED VIEW (`view`: `Stmt::makes_view`) is `SELECT 5` once it holds its query's rows, counted here, and IF NOT
+/// EXISTS that left a table as it was is a `CREATE TABLE AS`, as in Postgres. A topic's view holds none yet, and one whose rows can't
+/// be counted keeps its words: it is made.
+pub(crate) async fn ended_as(app: &crate::app::App, kind: crate::answer::Kind, view: Option<String>, out: &Value, scope: &crate::rights::Scope) -> (crate::answer::Kind, Option<u64>) {
+    use crate::answer::Kind;
+    use datafusion::arrow::{array::AsArray, datatypes::Int64Type};
+    if out["exists"] == true {
+        return (if kind.words() == "SELECT" { Kind::new("CREATE TABLE AS") } else { kind }, None);
+    }
+    let Some(view) = view.filter(|_| out["feed"] != true) else { return (kind, None) };
+    let sql = format!("SELECT count(*) AS n FROM {}", sql_name(&view));
+    let counted = Box::pin(crate::txn::at_once(app.query(&sql, None, scope))).await.ok();
+    match counted.as_ref().and_then(|rows| rows.first()?.column(0).as_primitive_opt::<Int64Type>().filter(|n| n.len() == 1)) {
+        Some(n) => (Kind::new("SELECT"), Some(n.value(0) as u64)),
+        None => (kind, None),
+    }
+}
 
 /// `on_node`; `files`: its SQL may read files on this machine (`FROM 'jan.csv'`: the shell's own
 /// node, `statement::owner`).

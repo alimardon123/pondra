@@ -2711,6 +2711,24 @@ mod tests {
         wire.close();
     }
 
+    /// What a query makes ends as a SELECT of the rows it holds, a materialized view as a table, and in the statement's own words
+    /// where IF NOT EXISTS left what was there, as in Postgres.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_query_makes_ends_as_a_select_of_its_rows() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (id BIGINT, n BIGINT)").await;
+        wire.sql("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").await;
+        wire.holds([
+            (vec![query("CREATE MATERIALIZED VIEW v AS SELECT id, n FROM t WHERE n > 10")], "C SELECT 2, Z I"),
+            (vec![parse("", "CREATE MATERIALIZED VIEW w AS SELECT n, count(*) AS c FROM t GROUP BY n", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, C SELECT 3, Z I"),
+            (vec![query("CREATE MATERIALIZED VIEW IF NOT EXISTS v AS SELECT id, n FROM t")], "C CREATE MATERIALIZED VIEW, Z I"),
+            (vec![query("CREATE TABLE c AS SELECT * FROM t")], "C SELECT 3, Z I"),
+            (vec![query("CREATE TABLE IF NOT EXISTS c AS SELECT * FROM t")], "C CREATE TABLE AS, Z I"),
+        ]).await;
+        wire.close();
+    }
+
     /// VACUUM and DISCARD ALL, which Postgres runs in no transaction block, are refused among several statements sent as one
     /// Query, wherever they stand; alone they run, a comment around them or not.
     #[cfg(unix)]
