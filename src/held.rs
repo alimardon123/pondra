@@ -362,14 +362,29 @@ impl ExecutionPlan for HeldInExec {
 /// 8,192 rows then points into every batch of the runs it merges. The merge above counts each batch's buffers whole,
 /// so 4 partitions of a 10 M-row sort of md5 strings counted 66 MB for about 2 MB of rows, and a 256 MB pool refused
 /// it (`SortPreservingMergeExec`). Passing the batches through `compact` costs a copy only where they are wasteful.
+///
+/// Or (`with_values`) hands up each batch as it is, but none that holds no value of one column: a look at its count of
+/// NULLs (why: `optimize::MinMaxBounds`).
 #[derive(Debug)]
 pub struct LeanExec {
     input: Arc<dyn ExecutionPlan>,
+    valued: Option<usize>, // (the column each batch handed up holds a value of)
+}
+
+impl LeanExec {
+    /// `input` without its batches of no rows, and those whose every row is NULL in `column`.
+    pub(crate) fn with_values(input: Arc<dyn ExecutionPlan>, column: usize) -> LeanExec {
+        LeanExec { input, valued: Some(column) }
+    }
 }
 
 impl DisplayAs for LeanExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "LeanExec")
+        write!(f, "LeanExec")?;
+        match self.valued {
+            Some(c) => write!(f, ": batches with a value of {}", self.input.schema().field(c).name()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -392,7 +407,7 @@ impl ExecutionPlan for LeanExec {
     }
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(LeanExec { input: one_input(children)? }))
+        Ok(Arc::new(LeanExec { input: one_input(children)?, valued: self.valued }))
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -413,12 +428,19 @@ impl ExecutionPlan for LeanExec {
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
-        CardinalityEffect::Equal
+        match self.valued {
+            Some(_) => CardinalityEffect::LowerEqual,
+            None => CardinalityEffect::Equal,
+        }
     }
 
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let s = self.input.execute(p, ctx)?;
         let schema = s.schema();
+        if let Some(c) = self.valued {
+            let out = s.filter(move |item| std::future::ready(item.as_ref().map_or(true, |b| b.column(c).logical_null_count() < b.num_rows())));
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)));
+        }
         let out = s.map(|item| item.map(crate::answer::compact));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)))
     }
@@ -433,7 +455,7 @@ impl PhysicalOptimizerRule for LeanSorts {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|node| {
             if let Some(lean) = node.downcast_ref::<LeanExec>() {
-                if lean.input.is::<LeanExec>() {
+                if lean.valued.is_none() && lean.input.is::<LeanExec>() {
                     return Ok(Transformed::yes(lean.input.clone()));
                 }
                 return Ok(Transformed::no(node));
@@ -441,7 +463,7 @@ impl PhysicalOptimizerRule for LeanSorts {
             let all_rows = node.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_none());
             let strings = node.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Utf8View | DataType::BinaryView));
             if all_rows && strings {
-                let lean: Arc<dyn ExecutionPlan> = Arc::new(LeanExec { input: node });
+                let lean: Arc<dyn ExecutionPlan> = Arc::new(LeanExec { input: node, valued: None });
                 return Ok(Transformed::yes(lean));
             }
             Ok(Transformed::no(node))
