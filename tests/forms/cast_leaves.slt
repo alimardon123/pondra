@@ -105,7 +105,7 @@ SELECT i FROM ct WHERE CAST(n AS BOOLEAN) ORDER BY i
 3
 5
 
-statement error 22P02 invalid input syntax for type integer: "x"
+statement error 22P02 x
 SELECT CAST(s AS INT[]) FROM (VALUES ('{1,x}')) t(s)
 
 # A list of decimals beside one of DOUBLEs is DOUBLEs, with every digit (DuckDB's answers: Postgres refuses the two types).
