@@ -64,7 +64,7 @@ SELECT o.id FROM 'Orders.v2.csv' AS o ORDER BY 1
 1
 2
 
-statement error 42P01 orders
+statement error 42703 orders
 SELECT orders.id FROM 'Orders.v2.csv' AS o
 
 query I
@@ -72,7 +72,7 @@ SELECT count(*) FROM read_csv('Orders.v2.csv') CROSS JOIN read_csv('lines.csv')
 ----
 6
 
-statement error 42P01 read_csv
+statement error 42703 read_csv
 SELECT read_csv.id FROM read_csv('Orders.v2.csv') CROSS JOIN read_csv('lines.csv')
 
 statement ok
@@ -82,7 +82,7 @@ statement ok
 INSERT INTO fnames SELECT orders.id, orders.qty FROM 'Orders.v2.csv'
 
 statement ok
-UPDATE fnames SET qty = 0 FROM 'lines.csv' WHERE lines.id = fnames.id
+UPDATE fnames SET qty = 0 FROM 'lines.csv' WHERE lines.id = fnames.id AND lines.sku = 'a'
 
 statement ok
 MERGE INTO fnames USING 'more.json' ON fnames.id = more.id WHEN MATCHED THEN UPDATE SET qty = 9
