@@ -869,9 +869,13 @@ async fn a_reader_beside_its_old_self_follows_the_next_terms_stream() {
             beside.await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         }
         tokio::time::sleep(Duration::from_secs(10)).await; // (it asks its leader for the stream again)
-        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
-        let took = c.until("the stream brings it", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(4) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        assert!(took < Duration::from_millis(300), "seed {seed}: seen after {took:?}, as a poll of the bucket brings it");
+        // (each at once: a poll of the bucket, every 250 ms, brings one in five of them this soon)
+        for n in 4..10 {
+            c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(count(&c, 1, "t").await, Some(n), "seed {seed}: the stream brings it");
+            tokio::time::sleep(Duration::from_millis(170)).await;
+        }
     }
 }
 
@@ -2860,8 +2864,8 @@ async fn a_spread_query_that_fails_leaves_nothing_on_a_members_disk() {
         let c = Cluster::new(seed, 3);
         c.set_setting("PONDRA_MEMORY_GB", "0.25"); // (their own budgets: the machine's taken would empty the caches of every node in the process)
         let c = up(c, seed).await;
-        dealt_t(&c, seed).await;
-        // (each member's memory is taken but for a little: the rows a share hands on go to its disk, a file's at a time)
+        filled(&c, seed, "t", 3, 20_000, "i, i % 7", 3).await; // (a file for each member, read in three batches)
+        // (each member's memory is taken but for a little: the rows a share hands on go to its disk, a batch at a time)
         let _taken: Vec<MemoryReservation> = (0..3).map(|m| {
             let line = c.node(m).and_then(|n| n.line.get().cloned()).expect("a member's line");
             let pool: std::sync::Arc<dyn MemoryPool> = line.pool();
@@ -2869,36 +2873,40 @@ async fn a_spread_query_that_fails_leaves_nothing_on_a_members_disk() {
             taken.grow(line.line() / 64 * 63); // (`try_grow` keeps one query to its share)
             taken
         }).collect();
-        for bad in 0..4 {
-            // (a file of `t` ends in the row that can't be read, so what its share read before is on disk by then)
-            let q = format!("SELECT k, repeat('x', 20000) AS pad, CAST(CASE WHEN k = {} THEN 'x' ELSE '1' END AS BIGINT) AS n FROM t", bad * 1000 + 999);
+        for bad in 0..3 {
+            // (the last row of a file can't be read: the batches before it are on its member's disk by then)
+            let spilled = || (0..3).filter_map(|m| c.node(m)).map(|n| n.metrics.spilled.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>();
+            let before = spilled();
+            let q = format!("SELECT k, repeat('x', 2000) AS pad, CAST(CASE WHEN k = {} THEN 'x' ELSE '1' END AS BIGINT) AS n FROM t", bad * 20_000 + 19_999);
             let (status, body) = c.ask(0, "POST", "/sql?spread=1", q.into_bytes()).await.unwrap();
             assert_ne!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
+            assert!(spilled() > before, "seed {seed}: file {bad}: a share's rows went to disk before it failed: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
             let left = || (0..3).map(|m| c.node(m).map_or(0, |n| crate::spill::held_by(&n))).collect::<Vec<u64>>();
             c.until("the members' disks are clear", Duration::from_secs(20), || async { left() == [0, 0, 0] }).await.unwrap_or_else(|e| panic!("seed {seed}: file {bad}: {:?}: {e}", left()));
         }
     }
 }
 
-/// 12-22 hunt D7: a member that stops mid-shuffle and is back at its address before the shuffle runs again holds nothing of the
-/// run before, and says so at once: a take of that run's pieces waited there ten minutes for a step nobody runs.
+/// 12-22 hunt D7: a member that stops between two runs of a shuffle's steps, and is back at its address before the second,
+/// holds nothing of the first, and says so at once: the second's takes waited there ten minutes for steps nobody runs.
 #[tokio::test(start_paused = true)]
 async fn a_member_back_mid_shuffle_holds_no_query_up() {
     for seed in seeds() {
-        for point in ["after_shuffle_put", "after_shuffle_step_1_put"] {
-            let c = three(seed).await;
-            dealt_t(&c, seed).await;
-            let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) x GROUP BY 1 ORDER BY 1";
-            let one = answered(&c, "/sql?spread=0", q).await;
-            c.faults(2).stop_at(point, 1.0);
-            let back = async {
-                c.until("member 2 stops", Duration::from_secs(20), || async { !c.up(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-                c.faults(2).calm();
-                c.start(2).await.unwrap();
-            };
-            let (spread, ()) = futures::join!(answered(&c, "/sql?spread=1", q), back); // (no answer in 30 s fails it)
-            assert_eq!(spread, one, "seed {seed}: {point}");
-        }
+        let c = three(seed).await;
+        dealt_t(&c, seed).await;
+        // (a join's step runs once its two sides' have answered: it takes what an earlier run of steps put)
+        let q = "SELECT a.v, count(*) AS n, sum(b.k) AS s FROM t a JOIN t b ON a.k = b.k + 1 GROUP BY a.v ORDER BY a.v";
+        let one = answered(&c, "/sql?spread=0", q).await;
+        c.faults(1).freeze_at("after_shuffle_step_1_put"); // (its answer waits, and the second run of steps with it)
+        let back = async {
+            c.until("member 1 has put its sides", Duration::from_secs(20), || async { c.faults(1).is_frozen() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            tokio::time::sleep(Duration::from_millis(500)).await; // (member 2's are put too, and it has answered)
+            c.kill(2);
+            c.start(2).await.unwrap();
+            c.faults(1).thaw();
+        };
+        let (spread, ()) = futures::join!(answered(&c, "/sql?spread=1", q), back); // (no answer in 30 s fails it)
+        assert_eq!(spread, one, "seed {seed}");
     }
 }
 
