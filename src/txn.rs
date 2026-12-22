@@ -793,6 +793,8 @@ pub const KEY_SEP: &str = "\u{1}";
 /// A statement that may take row locks (`FOR UPDATE`, `FOR SHARE`, and the weaker `FOR NO KEY UPDATE` and `FOR KEY SHARE`,
 /// which take the same locks here): checked before anything is parsed, so a statement without one costs nothing.
 static LOCKING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bfor\s+(?:no\s+key\s+update|key\s+share|update|share)\b").expect("a regex"));
+/// May `sql` take row locks (`locked_read`)? Its words alone are read: a string that holds them says yes too.
+pub(crate) fn may_lock(sql: &str) -> bool { LOCKING.is_match(sql) }
 const NESTED_LOCK: &str = "a row lock in a subquery, a union or a write's query isn't taken here: lock one table's rows, in a SELECT of its own";
 const ONE_TABLE: &str = "FOR UPDATE over a join, GROUP BY, DISTINCT or WITH isn't taken here: lock one table's rows, in a SELECT of its own";
 const MERGE_TABLE: &str = "is a merge table: its rows add up as they're read, so UPDATE and DELETE aren't taken; insert rows that add up to the change";
@@ -3634,12 +3636,12 @@ impl Visitor for Locking {
     }
 }
 
-/// A locking read in a transaction (ADR-067 §3): a single table's `SELECT … FOR UPDATE` (or `FOR SHARE`, the same locks
-/// here) locks the rows it returns. It runs with their keys appended to its columns, so `ORDER BY 1` means what it says.
-/// Outside a transaction, and for any other statement, None: a plain read. `who` asks it: its scope reads the rows, and
-/// it may lock them (`lock_select`).
+/// A locking read (ADR-067 §3): a single table's `SELECT … FOR UPDATE` (or `FOR SHARE`, the same locks here) locks the rows
+/// it returns. It runs with their keys appended to its columns, so `ORDER BY 1` means what it says. Outside a transaction it
+/// is one of its own, as Postgres's is: it waits for whoever holds its rows, or is refused, and lets its locks go as it ends.
+/// Any other statement: None. `who` asks it: its scope reads the rows, and it may lock them (`lock_select`).
 pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines::Who) -> Result<Option<Vec<RecordBatch>>> {
-    if !LOCKING.is_match(sql) {
+    if !may_lock(sql) {
         return Ok(None);
     }
     let scope = &who.scope;
@@ -3649,8 +3651,14 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines
     for stmt in &stmts {
         // (SKIP LOCKED: refused here, and outside a transaction at the front, `dialect_stmts::skip_locked`)
         if let Some((q, lock)) = lock_clause(stmt)? {
-            let Some(open) = with_txn(|t| (t.level, t.read_only, t.snapshot)) else { return Ok(None) }; // (outside one, a locking read is a plain read)
-            return Ok(Some(lock_select(app, open, q, lock, who).await?));
+            let rows = match with_txn(|t| (t.level, t.read_only, t.snapshot)) {
+                Some(open) => lock_select(app, open, q, lock, who).await?,
+                None => {
+                    let alone = || lock_select(app, (Level::Committed, default_read_only(), app.lake.visible()), q, lock, who);
+                    Box::pin(as_one(app, None, false, alone)).await?.unwrap_or_default() // (no job names it, so it is no duplicate)
+                }
+            };
+            return Ok(Some(rows));
         }
     }
     Ok(None)

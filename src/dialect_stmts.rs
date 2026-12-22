@@ -147,7 +147,7 @@ pub(crate) fn skip_locked_pass() -> crate::passes::Pass {
 }
 
 /// Refused (0A000) when a statement of `sql` says SKIP LOCKED, as words (in a string or a comment, or quoted, they are not).
-/// Outside a transaction a locking read is a plain read, but nothing skips a locked row here, whatever the session.
+/// Nothing skips a locked row here, whatever the session.
 fn skip_locked(sql: &str) -> anyhow::Result<()> {
     let Some(tokens) = crate::text::tokens(sql) else { return Ok(()) }; // (the parse reports it)
     match tokens.solid_refs().windows(2).any(|w| word(Some(w[0])).as_deref() == Some("SKIP") && word(Some(w[1])).as_deref() == Some("LOCKED")) {

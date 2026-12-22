@@ -2213,6 +2213,39 @@ mod tests {
         first.close();
     }
 
+    /// A `SELECT … FOR UPDATE` outside a transaction meets a row another one holds as one inside a transaction does: refused with
+    /// NOWAIT or past `lock_timeout` (55P03), else answered once that one ends, as it left the row, with its own locks let go.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_locking_read_alone_waits_for_the_rows_holder() {
+        let mut holder = Wire::open().await;
+        let mut wire = holder.beside("w").await;
+        holder.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").await;
+        holder.sql("INSERT INTO t VALUES (1, 10), (2, 20)").await;
+        holder.holds([(vec![query("SELECT v FROM t WHERE id = 1 FOR UPDATE")], "T, D 10, C SELECT 1, Z I")]).await;
+        holder.sql("BEGIN").await;
+        assert_eq!(holder.sql("SELECT v FROM t WHERE id = 1 FOR UPDATE").await, ["10"]);
+        wire.sql("SET lock_timeout = '50ms'").await;
+        let sent = |sql: &str| vec![parse("", sql, &[]), bound("", 0, &[Some(b"1")], 0), execute("", 0), SYNC];
+        wire.holds([
+            (vec![query("SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT")], "E 55P03, Z I"),
+            (vec![query("SELECT v FROM t WHERE id = 1 FOR SHARE")], "E 55P03, Z I"),
+            (sent("SELECT v FROM t WHERE id = $1 FOR UPDATE"), "1, 2, E 55P03, Z I"),
+            (vec![query("SELECT v FROM t WHERE id = 2 FOR UPDATE NOWAIT")], "T, D 20, C SELECT 1, Z I"),
+            (vec![query("SELECT v FROM t WHERE id = 1")], "T, D 10, C SELECT 1, Z I"),
+            (vec![query("SELECT 'for update'")], "T, D for update, C SELECT 1, Z I"),
+        ]).await;
+        wire.sql("SET lock_timeout = 0").await;
+        wire.send(&[query("SELECT v FROM t WHERE id = 1 FOR UPDATE")]).await;
+        holder.sql("UPDATE t SET v = 11 WHERE id = 1").await;
+        holder.sql("COMMIT").await;
+        assert_eq!(wire.heard('Z').await, "T, D 11, C SELECT 1, Z I");
+        holder.holds([(vec![query("SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT")], "T, D 11, C SELECT 1, Z I")]).await;
+        wire.sql("SET default_transaction_read_only = on").await;
+        assert_eq!(refused(&wire.ask(&[query("SELECT v FROM t WHERE id = 1 FOR UPDATE")]).await).as_deref(), Some("25006"));
+        holder.close();
+    }
+
     /// A Parse of two statements is refused, and neither runs: what is put behind a `;` in a text runs nothing. A lone one's own
     /// `;`, one in a string, and a block's are no second statement.
     #[cfg(unix)]

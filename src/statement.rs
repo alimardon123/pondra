@@ -271,10 +271,10 @@ pub fn takes_values(sql: &str) -> bool { sql.contains('$') && placeholders(sql).
 
 /// One statement sent alone (`single_statement`), run as the script runner would run it but without it, its front
 /// expanded once (`front_of`): a transaction's word as it was sent, from its first word (`routines::one`); in a transaction, a key lookup ahead of the front (`point_in_txn`); a plain read through the plain
-/// path, outside a transaction audited as sent with its remembered answer (`query`), in one as the transaction takes a
-/// statement (`routines::guarded`): a locking read's rows (`txn::locked_read`), else `query` (a transaction's reads
-/// run here: `App::here_only_for`); any other statement as a script's statement is, under its text as sent
-/// (`authored::sent`), by `routines::one`. None: several statements, or an extension's statement, which the script
+/// path, outside a transaction audited as sent with its remembered answer (`query`), in one, or where it may lock rows
+/// (`txn::may_lock`), as the transaction takes a statement (`routines::guarded`): a locking read's rows
+/// (`txn::locked_read`), else `query` (a transaction's reads run here: `App::here_only_for`); any other statement as a
+/// script's statement is, under its text as sent (`authored::sent`), by `routines::one`. None: several statements, or an extension's statement, which the script
 /// runner takes. A plan's error says where it stood in `sql` as the plain path says it (`spanned`, E1). `params`: the
 /// request's, typed (`typed_params`), bound in the plain path's plan; with any, a statement the front makes no plain read,
 /// or one answered from its text, is the script runner's too (None, and `ran_body` binds them into the text first: `routines::bind_given`). So is one whose front
@@ -306,7 +306,8 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         return Ok(None);
     };
     let plain = plain_statement(&one.text);
-    if !params.is_empty() && (!plain || crate::app::postgres_catalog(&one.text) || !routines::binds_typed(&one.text) || placeholders(&one.text) != placeholders(&sent)) {
+    let locks = crate::txn::may_lock(&one.text); // (outside a transaction it is one of its own: run as a statement in one is)
+    if !params.is_empty() && (!plain || locks || crate::app::postgres_catalog(&one.text) || !routines::binds_typed(&one.text) || placeholders(&one.text) != placeholders(&sent)) {
         return Ok(None);
     }
     crate::query::mark("classified");
@@ -317,7 +318,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         true => spanned(sql, &sent, places, e),
         false => e,
     };
-    if plain && !crate::txn::open() {
+    if plain && !locks && !crate::txn::open() {
         crate::query::mark("request read and checked");
         // (the audit log and history keep it as it was sent, any values sent with it bound into its text, as the script
         // runner keeps them; `query` boxed where made, as each layer that takes a future holds it)
@@ -650,11 +651,11 @@ pub(crate) fn plain_statement(one: &str) -> bool {
     !writes_rows(one) && !crate::write::checkpoint(one) && !routines::runs_procedure(one) && crate::write::parse(one).is_none() && !routines::several(one) && crate::text::control(one).is_none() && !crate::set::is(one) && crate::with_writes::of(one).is_none() && crate::cursors::of(one).is_none()
 }
 
-/// Does `sql` only read, as `pondra sql` asks it: one plain statement (`single_statement`, `plain_statement`), or an
-/// export (`COPY … TO`)? Then its process opens a guest that reads (`node::Guest::Reads`), and claims nothing; anything
-/// else may write. The sim's guest asks the same (`sim::cluster::Cluster::guest`).
+/// Does `sql` only read, as `pondra sql` asks it: one plain statement (`single_statement`, `plain_statement`) that locks
+/// nothing (`txn::may_lock`: a lock is the leader's to give), or an export (`COPY … TO`)? Then its process opens a guest
+/// that reads (`node::Guest::Reads`), and claims nothing; anything else may write. The sim's guest asks the same (`sim::cluster::Cluster::guest`).
 pub(crate) fn reads_only(sql: &str) -> bool {
-    single_statement(sql).is_some_and(|one| plain_statement(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
+    single_statement(sql).is_some_and(|one| plain_statement(&one) && !crate::txn::may_lock(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
 }
 
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from

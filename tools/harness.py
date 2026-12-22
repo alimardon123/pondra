@@ -22340,7 +22340,7 @@ def waits():
     closed connection lets its locks go; eight clients' transfers under READ COMMITTED are never refused
     with 40001 and keep the total; REPEATABLE READ's second commit gets 40001; READ ONLY refuses writes.
     Round 35 (ADR-067 §3–§6) adds: READ ONLY through a comment and a WITH; a view's and a merge table's
-    refusals; SELECT … FOR UPDATE (waits, NOWAIT, SKIP LOCKED, plain outside a transaction, REPEATABLE
+    refusals; SELECT … FOR UPDATE (waits, NOWAIT, SKIP LOCKED, alone outside a transaction, REPEATABLE
     READ's changed row, refused shapes, an ORM's read-then-write); a comment before a transaction word,
     over psql and HTTP; leases of 2 s with a session idle 5 s on a follower; the idle end at 2 s (a second
     writer gets the row at once over HTTP and the Postgres port, the idle session's next statements are
@@ -22664,7 +22664,7 @@ def waits():
     checks["SET, then SET TRANSACTION in the same transaction: not refused (SET isn't a query); SHOW says repeatable read"] = set_tx == "ok" and set_tx_shown == "repeatable read"
 
     # (d) SELECT … FOR UPDATE: waits for the holder's COMMIT and reads what it committed; NOWAIT; SKIP LOCKED;
-    # outside a transaction a plain read; the weaker locks; RR's changed row; refused shapes; an ORM's read-then-write.
+    # outside a transaction it waits and is refused as in one; the weaker locks; RR's changed row; refused shapes; an ORM's read-then-write.
     before17 = bal(17)  # (the transfers above may have moved it: compare with what it was before this check)
     c1.execute("BEGIN")
     c1.execute("SELECT balance FROM accounts WHERE id = 17 FOR UPDATE")
@@ -22720,7 +22720,12 @@ def waits():
 
     before20 = bal(20)
     plain = c2.execute("SELECT balance FROM accounts WHERE id = 20 FOR UPDATE").fetchall()
-    checks["SELECT … FOR UPDATE outside a transaction is a plain read: it returns the row"] = plain == [(before20,)]
+    c1.execute("BEGIN"); c1.execute("SELECT balance FROM accounts WHERE id = 20 FOR UPDATE")
+    alone_nowait = code(c2, "SELECT balance FROM accounts WHERE id = 20 FOR UPDATE NOWAIT")
+    c1.execute("COMMIT")
+    alone_after = code(c2, "SELECT balance FROM accounts WHERE id = 20 FOR UPDATE NOWAIT")
+    checks["SELECT … FOR UPDATE outside a transaction returns the row, and NOWAIT refuses one another transaction holds (55P03) until it ends"] = \
+        plain == [(before20,)] and alone_nowait == "55P03" and alone_after == "ok"
 
     c3 = pg()
     c3.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
