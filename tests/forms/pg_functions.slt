@@ -126,3 +126,52 @@ SELECT avg(b - a)::text FROM (VALUES (TIMESTAMP '2024-01-01', TIMESTAMP '2024-01
 ----
 2 days 12:00:00
 
+
+# Brackets: `&&`, `~~`, `[` and a `]` first are plain characters, as in Postgres.
+query BBBBBBT
+SELECT '&' ~ '[a&&b]', '~' ~ '[a~~b]', '[' ~ '[[]', ']' ~ '[^]]', '7' ~ '[[:digit:]]', 'a' ~ '[a&&]', regexp_replace('a[b]', '[][]', 'x', 'g')
+----
+true true true false true true axbx
+
+# POSIX classes know every script: letters of any alphabet, and their negations.
+query BBBBBBB
+SELECT 'Ä' ~ '[[:upper:]]', 'ß' ~ '[[:alpha:]]', 'ж' ~ '^[[:lower:]]$', 'Ж' ~ '^[[:lower:]]$', 'äöü1' ~ '^[[:alnum:]]+$', '- .' ~ '^[^[:alnum:]]+$', '1' ~ '[^[:alnum:]]'
+----
+true true true false true true false
+
+query T
+SELECT regexp_replace('äöü 1', '[^[:alnum:]]', '', 'g')
+----
+äöü1
+
+# A `.` takes a newline in an operator, a function and SIMILAR TO, as in Postgres.
+query BBBBBB
+SELECT E'a\nb' ~ 'a.b', E'a\nb' SIMILAR TO 'a%', regexp_like(E'a\nb', 'a.b'), E'a\nb' ~ 'a[.]b', E'a\nb' ~* 'A.B', E'a\nb' SIMILAR TO 'a_b'
+----
+true true true false true true
+
+# A pattern in a column reads as a literal does: `~`, `~*` and `!~` answer as the functions do, with `\m` and `\M`.
+query BBB
+SELECT s ~ p, s ~* p, s !~ p FROM (VALUES ('hello world', '\mworld'), ('helloworld', '\mworld'), ('HELLO world', '\MHELLO\M')) AS t(s, p) ORDER BY s
+----
+false false true
+true true false
+false false true
+
+# `\y` is a word boundary, and `\b` in a pattern is a backspace, as in Postgres.
+query BBBBT
+SELECT 'a b' ~ '\yb', 'ab' ~ '\Yb', 'x' ~ '\bx', E'\bx' ~ '\bx', regexp_replace('hello world', '\y', '|', 'g')
+----
+true true false true |hello| |world|
+
+# An untyped NULL integer argument is NULL, not 0.
+query ITIT
+SELECT regexp_instr('abc', 'b', 1, 1, NULL), regexp_replace('abc', 'b', 'x', 1, NULL), regexp_count('abc', 'b', NULL), regexp_substr('abc', 'b', NULL)
+----
+NULL NULL NULL NULL
+
+# Group 1 of a pattern with no groups is the whole match; a group above 1 is none.
+query ITT
+SELECT regexp_instr('abc', 'b', 1, 1, 0, '', 1), regexp_substr('abc', 'b', 1, 1, '', 1), regexp_substr('abc', 'b', 1, 1, '', 2)
+----
+2 b NULL
