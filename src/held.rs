@@ -7,7 +7,7 @@
 //! or a function reads, which stay views).
 //! `LeanExec` is the other operator here: a sort's output of strings holds only its own rows' strings (`LeanSorts`), and so
 //! does a join's whose rows another join gathers (`LeanBuilds`).
-use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
@@ -742,7 +742,7 @@ passing!(HeldValuesInExec, |ctx| ctx.session_config().get_extension::<QueryConte
 mod tests {
     use super::*;
     use anyhow::Result as AnyResult;
-    use datafusion::arrow::array::{ArrayRef, Int64Array, StringViewArray};
+    use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, StringViewArray};
     use datafusion::arrow::compute::cast;
     use datafusion::arrow::datatypes::{Field, Int64Type, Schema};
     use datafusion::datasource::MemTable;
