@@ -45,8 +45,11 @@ mod tests {
         .await
     }
 
-    async fn run(app: &App, sql: &str) -> anyhow::Result<Vec<RecordBatch>> {
-        let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+    async fn run(app: &App, sql: &str) -> anyhow::Result<Vec<RecordBatch>> { run_as(app, crate::auth::Principal::node(), sql).await }
+
+    async fn run_as(app: &App, by: crate::auth::Principal, sql: &str) -> anyhow::Result<Vec<RecordBatch>> {
+        let role = by.role;
+        let who = crate::routines::Who::signed(by, role, false);
         let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
         Ok(crate::statement::run_rows(app, req, crate::statement::How::NONE, who).await?.rows)
     }
@@ -58,8 +61,9 @@ mod tests {
     }
 
     /// `asked`'s rows: the `columns` named (none: every one), joined by `|`, a NULL as nothing.
-    async fn rows(app: &App, sql: &str, columns: &[&str]) -> Vec<String> {
-        let batches = asked(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+    async fn rows(app: &App, sql: &str, columns: &[&str]) -> Vec<String> { texts(&asked(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), columns) }
+
+    fn texts(batches: &[RecordBatch], columns: &[&str]) -> Vec<String> {
         let row = |b: &RecordBatch, i: usize| {
             let of = match columns {
                 [] => b.columns().to_vec(),
@@ -201,6 +205,78 @@ mod tests {
             ] {
                 assert_eq!(rows(app, sql, &[]).await, [answer], "{sql}");
             }
+        })
+        .await
+    }
+
+    /// `has_table_privilege` and its kin answer what a user may really do: a table's grants, one column's, a list of privileges
+    /// any of which it holds; a table it knows nothing of isn't there. A BI tool shows by them what its user may read or write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn has_table_privilege_and_its_kin_say_what_a_user_may_do() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE USER bob PASSWORD 'long enough'", "CREATE USER carol PASSWORD 'long enough'", "GRANT SELECT ON orders TO bob", "GRANT INSERT ON customers TO bob", "GRANT SELECT (id) ON crm.notes TO bob"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ask = |user: &'static str, sql: String| async move {
+                let by = crate::users::principal(&app.lake, user).await.unwrap();
+                let sql = crate::pg_catalog::rewrite(&sql, user, "public");
+                crate::pg_catalog::speaking_as(user, true, run_as(app, by, &sql)).await.map(|b| texts(&b, &[]).concat())
+            };
+            for (user, call, answer) in [
+                ("bob", "has_table_privilege('orders', 'select')", "true"),
+                ("bob", "has_table_privilege('orders'::regclass, 'SELECT, UPDATE')", "true"),
+                ("bob", "has_table_privilege('orders', 'update')", "false"),
+                ("bob", "has_table_privilege('orders', 'select with grant option')", "false"),
+                ("bob", "has_table_privilege('customers', 'select')", "false"), // (a write alone: it knows the table, and may not read it)
+                ("bob", "has_table_privilege('customers', 'insert')", "true"),
+                ("bob", "has_table_privilege('customers', 'delete')", "false"),
+                ("bob", "has_table_privilege('crm.notes', 'select')", "false"),
+                ("bob", "has_any_column_privilege('crm.notes', 'select')", "true"),
+                ("bob", "has_any_column_privilege('crm.notes', 'insert')", "false"),
+                ("bob", "has_column_privilege('crm.notes', 'id', 'select')", "true"),
+                ("bob", "has_column_privilege('orders', 2::int2, 'select')", "true"),
+                ("bob", "has_column_privilege('orders', 99::int2, 'select')", ""),
+                ("bob", "has_table_privilege('pg_class', 'select')", "true"),
+                ("bob", "has_table_privilege('pg_class', 'insert')", "false"),
+                ("bob", "has_table_privilege(1::oid, 'select')", ""),
+                ("bob", "has_table_privilege(NULL, 'select')", ""),
+                ("bob", "has_table_privilege('public', 'orders', 'select')", "false"),
+                ("bob", "has_schema_privilege('public', 'usage')", "true"),
+                ("bob", "has_schema_privilege('public', 'create')", "false"),
+                ("bob", "has_database_privilege(current_database(), 'connect')", "true"),
+                ("bob", "has_sequence_privilege('tickets', 'usage')", "true"), // (whoever may write moves a sequence here)
+                ("carol", "has_sequence_privilege('tickets', 'usage')", "false"),
+                ("ann", "has_table_privilege('orders', 'delete')", "true"), // (an admin)
+                ("ann", "has_table_privilege('bob', 'orders', 'select')", "true"),
+                ("ann", "has_table_privilege('bob', 'orders', 'delete')", "false"),
+                ("ann", "has_table_privilege('carol', 'orders', 'select')", "false"),
+                ("ann", "has_schema_privilege('public', 'create')", "true"),
+            ] {
+                let sql = format!("SELECT {call}");
+                let said = match user {
+                    "ann" => rows(app, &sql, &[]).await.concat(),
+                    user => ask(user, sql).await.unwrap_or_else(|e| panic!("{user}: {call}: {e:#}")),
+                };
+                assert_eq!(said, answer, "{user}: {call}");
+            }
+            for (user, call, code, said) in [
+                ("carol", "has_table_privilege('orders', 'select')", "42P01", "relation \"orders\" does not exist"), // (hidden: as if it weren't there)
+                ("bob", "has_table_privilege('nope', 'select')", "42P01", "relation \"nope\" does not exist"),
+                ("bob", "has_table_privilege('orders', 'x')", "22023", "unrecognized privilege type: \"x\""),
+                ("bob", "has_column_privilege('orders', 'nope', 'select')", "42703", "column \"nope\" of relation \"orders\" does not exist"),
+                ("bob", "has_table_privilege('nobody', 'orders', 'select')", "42704", "role \"nobody\" does not exist"),
+                ("bob", "has_schema_privilege('nope', 'usage')", "3F000", "schema \"nope\" does not exist"),
+                ("bob", "has_table_privilege('orders')", "42883", "does not exist"),
+            ] {
+                let e = ask(user, format!("SELECT {call}")).await.expect_err(call);
+                assert!(crate::codes::of(&e) == code && format!("{e:#}").contains(said), "{user}: {call}: {} {e:#}", crate::codes::of(&e));
+            }
+            // (as a BI tool lists what its user may do, over every table of the catalog)
+            let listed = "SELECT string_agg(c.relname || ':' || has_table_privilege(c.oid, 'select') || ':' || has_table_privilege(c.oid, 'insert'), ' ' ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                WHERE c.relkind IN ('r', 'v') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND has_schema_privilege(n.nspname, 'usage')";
+            assert_eq!(ask("bob", listed.to_string()).await.unwrap(), "notes:false:false orders:true:false");
+            assert_eq!(rows(app, "SELECT rolname, has_table_privilege(rolname, 'orders', 'select') FROM pg_roles WHERE rolname IN ('bob', 'carol') ORDER BY 1", &[]).await, ["bob|true", "carol|false"]);
         })
         .await
     }

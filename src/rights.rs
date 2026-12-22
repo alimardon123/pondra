@@ -705,6 +705,19 @@ impl Scope {
         }
     }
 
+    /// The columns of `table` (as the catalog names it; `attached`: another lake's here, `l.t`) whom it is for may use for
+    /// `privilege` with SQL's own statements, as `has_table_privilege` and its kin say: None, none; Some(None), every column;
+    /// Some(these). Its grants', where the gate lets it do so at all (`may_in`: a token's role, READ ONLY, WRITES TO BRANCH).
+    pub fn holds(&self, privilege: &Privilege, table: &str, attached: bool) -> Option<Option<std::collections::HashSet<String>>> {
+        let columns = match attached {
+            true => self.named(privilege, table),
+            false => self.access.as_ref().map_or(Some(None), |a| a.columns(privilege, table)),
+        }?;
+        // (asked only of what its grants give, so it is never told here that a table isn't there: `told_unseen`)
+        let (a, action) = (self.asker.as_deref()?, Action::of(privilege)?);
+        may_in(&a.name, a.role, self, action, Object::Table(table), Via::Sql).is_ok().then_some(columns)
+    }
+
     /// May it use the secret `name` (GRANT USAGE ON SECRET)?
     pub fn secret(&self, name: &str) -> bool { self.access.as_ref().is_none_or(|a| a.secret(name)) }
 
