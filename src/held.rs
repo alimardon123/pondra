@@ -852,7 +852,7 @@ mod tests {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
         assert_eq!(names[at + 1..], ["few_groups"], "{names:?}");
-        assert!(names.contains(&"lean_sorts") && names.contains(&"lean_builds"), "{names:?}");
+        assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 
     /// DataFusion's own physical rules, plus `LeanSorts` when `lean`, and `Windows` last as `physical_rules` ends
