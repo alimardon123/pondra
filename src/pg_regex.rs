@@ -6,20 +6,20 @@
 //! A pattern that is not a literal (`x ~ col`) is not translated and errors as before. `substring(x FROM p)` is planned in
 //! engine.rs to `pondra_substring` (`substring`): the first group of the first match, else the whole match, and NULL where
 //! nothing matches or the group took no part.
-use datafusion::arrow::array::{Array, AsArray, StringBuilder};
+use datafusion::arrow::array::{Array, AsArray, ListBuilder, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::expr::{BinaryExpr, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::{ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
 use std::sync::Arc;
 
 /// The functions whose second argument (index 1) is a pattern.
-const PATTERN_AT_1: &[&str] = &["regexp_like", "regexp_match", "regexp_replace", "regexp_count", "regexp_instr", "regexp_extract_all", "regexp_split_to_array", "string_split_regex", "pondra_substring"];
+const PATTERN_AT_1: &[&str] = &["regexp_like", "regexp_match", "regexp_replace", "regexp_count", "regexp_instr", "regexp_extract_all", "regexp_split_to_array", "string_split_regex", "pondra_substring", "pondra_regexp_matches"];
 
 /// `pondra_substring(x, p)`: Postgres's `substring(x FROM p)` with a text `p`, a regular expression (engine.rs's
 /// `plan_substring` plans to it, and `engine::own` registers it): the text of the first match's first group, or of the whole
@@ -66,6 +66,90 @@ impl ScalarUDFImpl for Substring {
         }
         crate::duck_text::answer(Arc::new(out.finish()), one_row)
     }
+}
+
+/// `pondra_regexp_matches(s, p[, flags])`: the list Postgres's `regexp_matches` is the rows of, an item a match of `p`: its
+/// groups' texts, NULL for one that took no part, or the whole match's where it has no group. The first match alone, or
+/// each where the flags say `g`; none where nothing matches, and NULL where an argument is.
+pub fn matches() -> ScalarUDF {
+    ScalarUDF::new_from_impl(Matches(Signature::one_of(vec![TypeSignature::String(2), TypeSignature::String(3)], Volatility::Immutable)))
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Matches(Signature);
+
+impl ScalarUDFImpl for Matches {
+    fn name(&self) -> &str {
+        "pondra_regexp_matches"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::new_list(DataType::new_list(DataType::Utf8, true), true))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let (cols, one_row) = crate::duck_text::columns(&args, &[DataType::Utf8, DataType::Utf8, DataType::Utf8])?;
+        let cols: Vec<&StringArray> = cols.iter().map(|c| c.as_string::<i32>()).collect();
+        let mut out = ListBuilder::new(ListBuilder::new(StringBuilder::new()));
+        let mut compiled: Option<(&str, &str, (regex::Regex, bool))> = None; // (the last row's, kept for rows that share it)
+        for i in 0..cols[0].len() {
+            if cols.iter().any(|c| c.is_null(i)) {
+                out.append_null();
+                continue;
+            }
+            let (s, p, flags) = (cols[0].value(i), cols[1].value(i), cols.get(2).map_or("", |f| f.value(i)));
+            let (re, every) = match compiled.take() {
+                Some((at, by, re)) if at == p && by == flags => re,
+                _ => with_options(p, flags)?,
+            };
+            let mut from = 0;
+            while let Some(found) = re.captures_at(s, from) {
+                for g in usize::from(found.len() > 1)..found.len() {
+                    out.values().values().append_option(found.get(g).map(|t| t.as_str()));
+                }
+                out.values().append(true);
+                let whole = found.get(0).map_or(from..from, |t| t.range());
+                let past = if whole.is_empty() { s[whole.end..].chars().next().map_or(1, char::len_utf8) } else { 0 }; // (an empty match, as Postgres goes on from one: a character further)
+                from = whole.end + past;
+                if !every || from > s.len() {
+                    break;
+                }
+            }
+            out.append(true);
+            compiled = Some((p, flags, (re, every)));
+        }
+        crate::duck_text::answer(Arc::new(out.finish()), one_row)
+    }
+}
+
+/// The pattern `p` under Postgres's options `flags`, and whether one of them is `g`, every match. A `.` takes a newline too,
+/// and `^` and `$` are the text's ends, unless an option says otherwise.
+fn with_options(p: &str, flags: &str) -> Result<(regex::Regex, bool)> {
+    let refused = |code: &'static str, words: String| crate::codes::for_datafusion(crate::codes::coded(code, words));
+    let (mut every, mut any_case, mut lines, mut dot, mut spaced, mut literal) = (false, false, false, true, false, false);
+    for f in flags.chars() {
+        match f {
+            'g' => every = true,
+            'i' => any_case = true,
+            'c' => any_case = false,
+            'm' | 'n' => (lines, dot) = (true, false),
+            'p' => (lines, dot) = (false, false),
+            's' => (lines, dot) = (false, true),
+            'w' => (lines, dot) = (true, true),
+            'x' => spaced = true,
+            't' => spaced = false,
+            'q' => literal = true,
+            'e' => literal = false,
+            _ => return Err(refused("22023", format!("invalid regular expression option: \"{f}\""))),
+        }
+    }
+    let p = if literal { regex::escape(p) } else { p.to_string() };
+    let re = regex::RegexBuilder::new(&p).case_insensitive(any_case).multi_line(lines).dot_matches_new_line(dot).ignore_whitespace(spaced).build();
+    Ok((re.map_err(|e| refused("2201B", format!("invalid regular expression: {e}")))?, every))
 }
 
 /// A Postgres pattern (ARE) in the `regex` crate's syntax, where it has an escape that crate refuses or misreads (its own
@@ -289,6 +373,41 @@ mod tests {
             }
         }
         Ok(out)
+    }
+
+    /// `regexp_matches`' rows, each match's groups joined, and its refusals: Postgres 16's answers, in a select's list and in a
+    /// FROM (tests/forms/set_functions.slt has the forms around them).
+    #[tokio::test]
+    async fn regexp_matches_answers_a_row_a_match_as_postgres() {
+        let cases: &[(&str, &[&str])] = &[
+            ("'foobarbequebaz', 'ba.', 'g'", &["bar", "baz"]),
+            ("'foobarbequebaz', 'ba.'", &["bar"]),
+            ("'foobarbequebaz', '(ba.)(b..)', 'g'", &["bar,beq"]),
+            ("'foo', 'x', 'g'", &[]),
+            ("'foo', NULL", &[]),
+            ("'foobar', '(x)?b(a)'", &["-,a"]),
+            ("'ab', '(x)?(y)?', 'g'", &["-,-", "-,-", "-,-"]),
+            ("'ab', 'a*', 'g'", &["a", "", ""]),
+            ("'aé', '', 'g'", &["", "", ""]),
+            ("'aa', '^a', 'g'", &["a"]),
+            ("'aXbx', 'x', 'gi'", &["X", "x"]),
+            ("'aXbx', 'x', 'gic'", &["x"]),
+            ("'a.b axb', 'a.b', 'gq'", &["a.b"]),
+            ("E'a\nb', 'a.b'", &["a\nb"]),
+            ("E'a\nb', 'a.b', 'n'", &[]),
+            ("E'a\nb', '^b', 'n'", &["b"]),
+            ("E'a\nb', '^b'", &[]),
+            ("'a b', 'A B', 'xi'", &[]),
+            ("'one two', '\\mt..'", &["two"]),
+        ];
+        for (args, want) in cases {
+            assert_eq!(column(&format!("SELECT array_to_string(regexp_matches({args}), ',', '-')")).await.unwrap(), *want, "a select's {args}");
+            assert_eq!(column(&format!("SELECT array_to_string(m, ',', '-') FROM regexp_matches({args}) AS m")).await.unwrap(), *want, "a FROM's {args}");
+        }
+        for (args, why) in [("'a', 'a', 'z'", "invalid regular expression option: \"z\""), ("'a', '('", "invalid regular expression: ")] {
+            let refused = column(&format!("SELECT regexp_matches({args})")).await.unwrap_err();
+            assert!(refused.contains(why), "{args}: {refused}");
+        }
     }
 
     #[tokio::test]

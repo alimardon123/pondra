@@ -1,0 +1,171 @@
+# Postgres's string_to_table, regexp_split_to_table and regexp_matches, a set of rows each, in a select's list and in a FROM
+# (`dialect_fns::call`, `pg_functions::from_calls`, `pg_regex::matches`), each answer Postgres 16's.
+
+query T rowsort
+SELECT string_to_table('a,b,c', ',')
+----
+a
+b
+c
+
+# A NULL separator is each character, a third argument the text that is NULL
+query T rowsort
+SELECT string_to_table('abc', NULL)
+----
+a
+b
+c
+
+query IT
+SELECT n, x FROM string_to_table('a,b,,c', ',', '') WITH ORDINALITY AS t(x, n) ORDER BY n
+----
+1 a
+2 b
+3 NULL
+4 c
+
+# Its column has its alias's name, or the function's
+query T
+SELECT part FROM string_to_table('b a', ' ') AS part ORDER BY part
+----
+a
+b
+
+query T
+SELECT string_to_table FROM string_to_table('b a', ' ') ORDER BY 1
+----
+a
+b
+
+query T
+SELECT w FROM regexp_split_to_table('one  two three', '\s+') AS s(w) ORDER BY w
+----
+one
+three
+two
+
+statement ok
+CREATE TABLE parts (id INT, s VARCHAR)
+
+statement ok
+INSERT INTO parts VALUES (1, 'a,b'), (2, ''), (3, NULL), (4, 'c')
+
+# A column's, a row of the table for each part: none for an empty text or a NULL
+query IT
+SELECT id, string_to_table(s, ',') AS part FROM parts ORDER BY id, part
+----
+1 a
+1 b
+4 c
+
+query IT
+SELECT p.id, t.part FROM parts p, string_to_table(p.s, ',') AS t(part) ORDER BY 1, 2
+----
+1 a
+1 b
+4 c
+
+query IT
+SELECT p.id, t.part FROM parts p LEFT JOIN LATERAL string_to_table(p.s, ',') AS t(part) ON true ORDER BY 1, 2
+----
+1 a
+1 b
+2 NULL
+3 NULL
+4 c
+
+# A row for each match with 'g', else the first alone: its groups, or the whole match where it has none
+query T
+SELECT array_to_string(regexp_matches('foobarbequebaz', 'ba.', 'g'), ',', 'NULL') AS m ORDER BY m
+----
+bar
+baz
+
+query T
+SELECT array_to_string(regexp_matches('foobarbequebaz', 'ba.'), ',', 'NULL')
+----
+bar
+
+query T
+SELECT array_to_string(regexp_matches('foobarbequebazilbarfbonk', '(b[^b]+)(b[^b]+)', 'g'), ',', 'NULL') AS m ORDER BY m
+----
+bar,beque
+bazil,barf
+
+# No row where nothing matches, a NULL for a group that took no part
+query I
+SELECT count(*) FROM (SELECT regexp_matches('foo', 'x')) AS none
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT regexp_matches('foo', CAST(NULL AS VARCHAR))) AS none
+----
+0
+
+query T
+SELECT array_to_string(regexp_matches('foobar', '(x)?b(a)'), ',', 'NULL')
+----
+NULL,a
+
+query TT
+SELECT m[1], m[2] FROM regexp_matches('foo=bar', '(\w+)=(\w+)') AS m
+----
+foo bar
+
+query T
+SELECT (regexp_matches('foo=bar', '(\w+)=(\w+)'))[2]
+----
+bar
+
+query IT
+SELECT id, m[1] FROM parts, regexp_matches(s, '[a-z]', 'g') AS m ORDER BY 1, 2
+----
+1 a
+1 b
+4 c
+
+# An empty match goes on a character further, as Postgres does; `.` takes a newline, but with 'n'
+query I
+SELECT count(*) FROM regexp_matches('ab', 'x*', 'g')
+----
+3
+
+query IIII
+SELECT (SELECT count(*) FROM regexp_matches(E'a\nb', 'a.b')), (SELECT count(*) FROM regexp_matches(E'a\nb', 'a.b', 'n')), (SELECT count(*) FROM regexp_matches(E'a\nb', '^b')), (SELECT count(*) FROM regexp_matches(E'a\nb', '^b', 'n'))
+----
+1 0 0 1
+
+query I
+SELECT count(*) FROM regexp_matches('aXbx', 'x', 'gi')
+----
+2
+
+statement error 22023
+SELECT regexp_matches('a', 'a', 'z')
+
+statement error 2201B
+SELECT regexp_matches('a', '(')
+
+# In a COLUMNS lambda it is DuckDB's: whether the name matches
+query II
+SELECT COLUMNS(c -> regexp_matches(c, '^a')) FROM (SELECT 1 AS ab, 2 AS ba, 3 AS ac) AS t
+----
+1 3
+
+# Deep inside a query as alone: under CTEs, on either side of a join, in a subquery's condition, and as MERGE's source
+query ITT
+WITH a AS (SELECT id, string_to_table(s, ',') AS part FROM parts), b AS (SELECT a.id, a.part, m[1] AS found FROM a, regexp_matches(a.part || 'x' || a.part, '[bc]', 'g') AS m), c AS (SELECT DISTINCT b.id, b.part, t.w FROM b LEFT JOIN regexp_split_to_table('a b c', ' ') AS t(w) ON t.w = b.found) SELECT id, part, w FROM c WHERE part IN (SELECT string_to_table('b,c,d', ',')) ORDER BY 1, 2
+----
+1 b b
+4 c c
+
+statement ok
+MERGE INTO parts AS p USING (SELECT id + 10 AS id, x FROM parts, string_to_table(s, ',') AS x) AS m ON p.id = m.id AND p.s = m.x WHEN NOT MATCHED THEN INSERT (id, s) VALUES (m.id, m.x)
+
+query IT
+SELECT id, s FROM parts WHERE id > 10 ORDER BY 1, 2
+----
+11 a
+11 b
+14 c
