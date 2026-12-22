@@ -258,7 +258,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    took the request's turn), in a format that streams and not `EXPLAIN`ed, is armed (`query::arm`); once its batches
    pass `PONDRA_STREAM_MB` it writes the first piece, hands the body to the door, and pulls the rest of the plan into
    it two pieces ahead of the client, each batch counted only while it is written. The handler then runs the rest of
-   the request on the queries' runtime with its principal and apply flag (`auth::carried`). A body ends only after its
+   the request on the queries' runtime with its session and apply flag (`auth::carried`). A body ends only after its
    last piece was written (`Handed::ended`): a plan that fails, or a client gone, cuts it, and the client sees an
    error, never a short answer. An answer half sent is never run again (`frugally`, `App::query`'s retry), never
    remembered, and the requests that waited for it run on their own. The turn and the quota are held while the client

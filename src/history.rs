@@ -804,7 +804,7 @@ impl crate::lake_state::LakeState for Writers {
     fn make() -> Self { Writers { tasks: Mutex::new(Vec::new()), ending: tokio::sync::watch::channel(false).0, heir: Default::default() } }
 }
 
-/// Starts one of `lake`'s log writers, kept for `end_writers`: the node's own work (`auth::as_node`), whoever's lines
+/// Starts one of `lake`'s log writers, kept for `end_writers`: the node's own work, whoever's lines
 /// it writes.
 pub(crate) fn keep(lake: &Lake, run: impl std::future::Future<Output = ()> + Send + 'static) {
     kept(lake, lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, run));
