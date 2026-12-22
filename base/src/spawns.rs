@@ -371,11 +371,9 @@ impl Started {
     fn end(&mut self) {
         self.ended = true;
         self.free.clear();
-        #[cfg(not(target_arch = "wasm32"))]
-        let me = tokio::task::try_id();
         for t in std::mem::take(&mut self.tasks).into_iter().flatten() {
             #[cfg(not(target_arch = "wasm32"))]
-            if Some(t.id()) == me {
+            if Some(t.id()) == tokio::task::try_id() {
                 continue;
             }
             t.abort();
