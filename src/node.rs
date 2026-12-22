@@ -20405,6 +20405,10 @@ mod tests {
                 assert_eq!(run("SELECT currval('a'), currval('b'), lastval()").await.unwrap(), now, "{sql}");
             }
             undefined(in_session_rows(&app, "s2", "SELECT currval('a')").await);
+            // (each is STRICT: with a NULL it does nothing and is NULL. `setval('a', NULL)` set 0, and `currval(NULL)` was 42P01)
+            let nulls = "SELECT setval('a', NULL) IS NULL, setval(NULL, 5) IS NULL, setval('a', 5, NULL) IS NULL, currval(NULL) IS NULL, nextval(NULL) IS NULL";
+            assert_eq!(run(nulls).await.unwrap(), "true true true true true");
+            assert_eq!(run("SELECT currval('a'), nextval('a')").await.unwrap(), "10 11");
             marks.abort();
         }
         .await

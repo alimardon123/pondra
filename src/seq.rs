@@ -968,10 +968,10 @@ impl AsyncScalarUDFImpl for Current {
     async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let Some(session) = crate::temp::here().or(self.session.clone()) else { return exec_err!("{} is a session's: a Postgres connection's, or a client's (x-pondra-session)", self.name()) };
         let names = args.args.first().map(|a| datafusion::arrow::compute::cast(&a.to_array(args.number_rows)?, &DataType::Utf8).map_err(datafusion::error::DataFusionError::from)).transpose()?;
-        let mut out = vec![];
-        for i in 0..args.number_rows {
+        let mut out = vec![None; args.number_rows]; // (a NULL name, a NULL value)
+        for i in (0..args.number_rows).filter(|i| names.as_ref().is_none_or(|n| n.is_valid(*i))) {
             let name = names.as_ref().map(|n| n.as_string::<i32>().value(i));
-            out.push(crate::temp::SESSION.scope(Some(session.clone()), current(&self.lake, &session, name)).await.map_err(crate::codes::for_datafusion)?); // (its transaction's own tables: `gone_with`)
+            out[i] = Some(crate::temp::SESSION.scope(Some(session.clone()), current(&self.lake, &session, name)).await.map_err(crate::codes::for_datafusion)?); // (its transaction's own tables: `gone_with`)
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
     }
@@ -1031,10 +1031,10 @@ impl AsyncScalarUDFImpl for Counter {
         }
         let values = crate::casts::into(&arrays[1], &DataType::Int64)?; // (a value with a fraction rounds, as every cast into an integer does: `setval(s, 2.5)` sets 3)
         let called = arrays.get(2).map(|c| datafusion::arrow::compute::cast(c, &DataType::Boolean)).transpose()?;
-        let mut out = vec![];
-        for i in 0..rows {
+        let mut out = vec![None; rows]; // (a NULL among its values sets nothing and gives NULL, as Postgres's: it is STRICT)
+        for i in (0..rows).filter(|i| names.is_valid(*i) && values.is_valid(*i) && called.as_ref().is_none_or(|c| c.is_valid(*i))) {
             let called = called.as_ref().is_none_or(|c| c.as_boolean().value(i));
-            out.push(crate::temp::SESSION.scope(session.clone(), set(&self.lake, &object_of(names.value(i)), values.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(i), called, &scope)).await.map_err(err)?);
+            out[i] = Some(crate::temp::SESSION.scope(session.clone(), set(&self.lake, &object_of(names.value(i)), values.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(i), called, &scope)).await.map_err(err)?);
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
     }
