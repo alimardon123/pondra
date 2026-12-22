@@ -1008,7 +1008,7 @@ pub(crate) fn set_there(table: &str, columns: &[String], set: &[(String, String)
 }
 
 async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    set_there(table, &meta.columns().map(|(n, _)| n.to_string()).collect::<Vec<_>>(), set, scope)?;
+    set_there(table, &crate::rules::rows::row_columns(meta.columns().map(|(n, _)| n.to_string()), &[]), set, scope)?;
     select(lake, table, meta, set, &format!("FROM {} {}", from(table), filter(cond)), upto, scope).await
 }
 
