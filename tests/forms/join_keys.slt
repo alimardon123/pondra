@@ -108,10 +108,31 @@ SELECT x.id AS a, y.id AS b, z.id AS c FROM t x JOIN t y ON x.k IS NOT DISTINCT 
 4 4 4
 
 query II
-SELECT x.id AS a, y.id AS b FROM t x, t y, t z WHERE x.k = y.k AND x.v IS NOT DISTINCT FROM y.v AND z.id = x.id ORDER BY 1, 2
+SELECT x.id AS a, y.id AS b FROM t x, t y, t z WHERE x.k = y.k AND z.id = x.id AND x.v IS NOT DISTINCT FROM y.v ORDER BY 1, 2
 ----
 1 1
 2 2
+
+# the `=` comes to a join that keeps the rows without a match, and to one of two keys
+query II
+SELECT x.id AS a, y.id AS b FROM t x LEFT JOIN (SELECT * FROM t) y ON x.k IS NOT DISTINCT FROM y.k AND x.v = y.v ORDER BY 1, 2
+----
+1 NULL
+2 2
+3 NULL
+4 4
+
+query II
+SELECT x.id AS a, y.id AS b FROM t x JOIN t y ON x.k IS NOT DISTINCT FROM y.k AND x.id IS NOT DISTINCT FROM y.id WHERE x.v + 1 = y.v + 1 ORDER BY 1, 2
+----
+2 2
+4 4
+
+query I
+SELECT x.id FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.k IS NOT DISTINCT FROM x.k AND y.v = x.v) ORDER BY 1
+----
+2
+4
 
 statement ok
 DELETE FROM t WHERE EXISTS (SELECT 1 FROM t x JOIN t y ON x.k IS NOT DISTINCT FROM y.k WHERE x.v = y.v AND x.id = t.id AND x.id <> 2)

@@ -23,7 +23,8 @@ Postgres takes `abs(NULL)` as a DOUBLE (its numeric kind's preferred type, as Po
 whole division over one meant 0.40 to one and 0 to the other (12-20's closing run). Some queries order by all their output columns by
 position with a LIMIT, so their first rows are one bag whatever the ties. One query in six is a set operation of two
 (UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
-it has no ORDER BY. A disagreement is kept with its query and both answers.
+it has no ORDER BY. One in ten reads a table of its own (`Nested`: lists, structs, doubles with both zeros) by a join on
+those, a `min` beside a `max`, or a struct's field over a UNION ALL. A disagreement is kept with its query and both answers.
 """
 import argparse, datetime, decimal, io, json, os, random, re, sys, time
 
@@ -161,6 +162,50 @@ class Sets(Gen):
         return r.choice(["UNION", "INTERSECT", "EXCEPT"]) + r.choice(["", " ALL"]) if r.random() < 1 / 6 else None
 
 
+class Nested(Gen):
+    """One query in ten over a table `n` of its own, in the shapes that answered wrong until 12-22 and that the others never
+    make: a join whose key's order isn't its equality (a DOUBLE's zeros, a list's or a struct's NULLs), or whose keys are
+    `=` beside IS NOT DISTINCT FROM; a `min` beside a `max` where a part has NULLs alone; a struct's field over a UNION ALL."""
+
+    KEYS = {"x": "i", "f": "f", "l": None, "s": None}
+
+    def table(self):
+        r = self.r
+        few = lambda kind: "NULL" if r.random() < 0.2 else {"i": str(r.randint(0, 6)), "f": r.choice(["'-0.0'::DOUBLE", "0.0", "0.5", "-1.25"]), "s": "'" + r.choice(WORDS) + "'"}[kind]
+        row = lambda: f"({few('i')}, {few('f')}, [{few('i')}, {few('i')}], {{'a': {few('i')}, 'b': {few('s')}}})"
+        return ["CREATE TABLE n (x INT, f DOUBLE, l INT[], s STRUCT(a INT, b VARCHAR))",
+                f"INSERT INTO n VALUES {', '.join(row() for _ in range(r.randint(20, 60)))}"]
+
+    def where(self):
+        """A WHERE of none to six conditions (from five on, a scan's rows are filtered by themselves: `keys_below.rs`)."""
+        r = self.r
+        some = ["x >= {}", "x <= {}", "x <> {}", "f > -{}", "x + {} > 1", "x IS NOT NULL", "f IS NOT NULL", "s['a'] >= {}"]
+        return " AND ".join(c.format(r.randint(0, 3)) for c in r.sample(some, r.choice([0, 0, 1, 2, 5, 6]))) or "TRUE"
+
+    def one(self):
+        """A query, or None: another generator's turn."""
+        r = self.r
+        if r.random() >= 0.1:
+            return None
+        return r.choice([self.joined, self.bounds, self.field])()
+
+    def joined(self):
+        r = self.r
+        k = r.choice(list(self.KEYS))
+        more = r.choice(["", f" {r.choice(['AND', 'WHERE'])} q.m {r.choice(['=', 'IS NOT DISTINCT FROM'])} y.x", f" AND q.n > {r.randint(0, 2)}"])
+        side = f"(SELECT {k} AS k, max(x) AS m, count(*) AS n FROM n WHERE {self.where()} GROUP BY {k})" if r.random() < 0.7 else f"(SELECT {k} AS k, x AS m, 1 AS n FROM n WHERE {self.where()})"
+        return f"SELECT q.m, q.n, y.x FROM {side} q {r.choice(['JOIN', 'JOIN', 'LEFT JOIN'])} n y ON q.k {r.choice(['=', 'IS NOT DISTINCT FROM'])} y.{k}{more}"
+
+    def bounds(self):
+        c = self.r.choice(["x", "f", "s['a']"])
+        return f"SELECT min(v) AS lo, max(v) AS hi, count(*) AS n FROM (SELECT {c} AS v FROM n WHERE {self.where()} UNION ALL SELECT {c} FROM n WHERE {c} IS NULL) q"
+
+    def field(self):
+        r = self.r
+        outside = r.choice(["", f" WHERE q.s['a'] >= {r.randint(0, 3)}", f" WHERE q.x >= {r.randint(0, 3)}"])
+        return f"SELECT q.s['a'] AS a, q.x, q.s['b'] AS b FROM (SELECT * FROM n WHERE {self.where()} UNION ALL SELECT * FROM n) q{outside}"
+
+
 def value(v):
     if isinstance(v, (decimal.Decimal, float, int)) and not isinstance(v, bool):
         return round(float(v), 6)
@@ -182,19 +227,21 @@ def pondra(port, sql, spread=False):
 def main():
     rnd = random.Random(A.seed)
     g = Gen(rnd, random.Random(f"extra {A.seed}"))
+    nested = Nested(random.Random(f"nested {A.seed}"), None)  # (its own draws, as `Sets`' below)
     if A.texts:  # (the queries' texts alone, a JSON string a line: `parsed::tests::random_queries_print_as_they_mean`)
         made = 0
         while made < A.texts:
             tables, _ = g.tables()
             for _ in range(min(A.every, A.texts - made)):
                 head, tail, cols = g.query(tables)
-                print(json.dumps(render(head + (f" WHERE {g.pred(cols)}" if rnd.random() < 0.5 else "") + tail, "pondra")))
+                sql = render(head + (f" WHERE {g.pred(cols)}" if rnd.random() < 0.5 else "") + tail, "pondra")
+                print(json.dumps(nested.one() or sql))
                 made += 1
         return 0
     import duckdb
     harness.A = argparse.Namespace(s3=False, keep=False, port=A.port)
     sets = Sets(random.Random(f"sets {A.seed}"), random.Random(f"extra sets {A.seed}"))  # (its own draws: each seed's other queries are as they were)
-    stats = {"queries": 0, "sets": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
+    stats = {"queries": 0, "sets": 0, "nested": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
     for k in KNOWN:  # (each entry whole: an id, a matcher that compiles, its evidence, a real date)
         assert {"id", "match", "evidence", "expires"} <= k.keys() and k["evidence"], k
         re.compile(k["match"]), datetime.date.fromisoformat(k["expires"])
@@ -212,6 +259,7 @@ def main():
                 while len(harness.call(A.port, "GET", "/stats").get("nodes", ())) < A.nodes:
                     time.sleep(0.1)
             tables, made = g.tables()
+            made += nested.table()
             for s in made:
                 harness.call(A.port, "POST", "/sql", s.encode())
                 duck.execute(s)
@@ -225,6 +273,9 @@ def main():
                 if op is not None:  # (a set operation: the query, then the same one with another WHERE)
                     sql = f"({sql}) {op} ({head} WHERE {sets.pred(cols)}{tail})"
                     stats["sets"] += 1
+                if (own := nested.one()) is not None:
+                    sql = own
+                    stats["nested"] += 1
                 stats["queries"] += 1
                 try:
                     theirs = duck.execute(render(sql, "duckdb")).fetchall()
@@ -263,7 +314,7 @@ def main():
                         continue
                     if bag(spread) != bag(mine):
                         found.append({"kind": "wrong", "tables": made, "oracle": "three nodes", "sql": render(sql, "pondra"), "one": str(bag(mine)[:5])[:400], "three": str(bag(spread)[:5])[:400]})
-                if not tail and "DISTINCT" not in head and not sql.startswith("("):  # (ternary logic partitioning: a plain query's rows, split three ways)
+                if not tail and "DISTINCT" not in head and not sql.startswith("(") and own is None:  # (ternary logic partitioning: a plain query's rows, split three ways)
                     p = g.pred(cols)
                     glue = " AND " if where else " WHERE "
                     try:

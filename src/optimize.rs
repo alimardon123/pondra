@@ -114,6 +114,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut() {
         match r.name() {
             "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
+            "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),
             "push_down_leaf_projections" => *r = Arc::new(crate::apart::Leaves(r.clone())),
             _ => {}
         }

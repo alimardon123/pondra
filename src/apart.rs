@@ -1,4 +1,4 @@
-//! Two of DataFusion's logical rules mix up steps they shouldn't, and answered wrongly without a sign. Each is wrapped
+//! Three of DataFusion's logical rules mix up what they shouldn't, and answered wrongly without a sign. Each is wrapped
 //! here (`optimize::rules`), so that it meets the plan without what it mixes up, and every other plan as it was.
 //!
 //! `CrossJoins`: `eliminate_cross_join` gathers the inner joins under a filter, their keys and the filter's own `=`s into
@@ -7,6 +7,10 @@
 //! `t x JOIN t y ON x.k IS NOT DISTINCT FROM y.k WHERE x.v = y.v` paired the rows whose `v` is NULL, and a DELETE by
 //! such a query took rows it must not (12-22). Those joins are set aside while the rule runs, and it runs on each of
 //! their sides by itself.
+//!
+//! `Equals`: `extract_equijoin_predicate` makes a key of each `=` in a join's filter. A join whose NULLs match keeps that word
+//! for all its keys, so an `=` that comes down to it from a WHERE, a pass after its own keys were made, matched NULLs too:
+//! the same query went wrong here as well. Such an `=` still becomes a key, and its left side is asked to be no NULL.
 //!
 //! `Leaves`: `push_down_leaf_projections` works a struct's field, a map's key or a JSON path out beside the scan, so that a
 //! file's other fields aren't read. Into a UNION ALL it hands each side the new column, last where the side ends in a
@@ -17,8 +21,8 @@
 //! columns of one name, the rule fails; it only saves work, so the plan goes on without it there.
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, NullEquality, Result};
-use datafusion::logical_expr::{EmptyRelation, Expr, ExpressionPlacement, LogicalPlan, Projection};
-use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
+use datafusion::logical_expr::{EmptyRelation, Expr, ExpressionPlacement, ExprSchemable, LogicalPlan, Projection};
+use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -78,6 +82,37 @@ impl OptimizerRule for CrossJoins {
 /// Whether `p` is an inner join whose NULL keys match each other.
 fn nulls_match(p: &LogicalPlan) -> bool {
     matches!(p, LogicalPlan::Join(j) if j.join_type == JoinType::Inner && j.null_equality == NullEquality::NullEqualsNull && !j.on.is_empty())
+}
+
+/// `extract_equijoin_predicate`, an `=` it makes a key of beside keys whose NULLs match still true of no NULL (the module's doc).
+#[derive(Debug)]
+pub(crate) struct Equals(pub(crate) Arc<dyn OptimizerRule + Send + Sync>);
+
+impl OptimizerRule for Equals {
+    fn name(&self) -> &str { self.0.name() }
+    fn supports_rewrite(&self) -> bool { true }
+    fn apply_order(&self) -> Option<ApplyOrder> { self.0.apply_order() }
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Join(mut j) = plan else { return self.0.rewrite(plan, config) };
+        if j.null_equality == NullEquality::NullEqualsNothing || j.filter.is_none() {
+            return self.0.rewrite(LogicalPlan::Join(j), config);
+        }
+        let held = j.on.len();
+        if held == 0 {
+            j.null_equality = NullEquality::NullEqualsNothing; // (no key, so the word is of nothing: the rule gives its own)
+            return self.0.rewrite(LogicalPlan::Join(j), config);
+        }
+        let mut out = self.0.rewrite(LogicalPlan::Join(j), config)?;
+        if let LogicalPlan::Join(j) = &mut out.data {
+            for (l, r) in &j.on[held..] {
+                if l.nullable(j.left.schema())? && r.nullable(j.right.schema())? {
+                    let some = l.clone().is_not_null();
+                    j.filter = Some(j.filter.take().map_or(some.clone(), |f| f.and(some)));
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// `push_down_leaf_projections`, each union's sides in one order again after it (the module's doc). It takes the whole
