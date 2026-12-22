@@ -712,7 +712,8 @@ one script's (statements sent together over HTTP).
 |---|---|
 | Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE 'Asia/Singapore'`. A time zone is a name, in any case, or hours east of Greenwich (`SET TIME ZONE 8`), as Postgres's SET reads a number; an offset written as text (`'+08:00'`) is refused, as Postgres reads it west of Greenwich (POSIX's sign), and so is a zone no name has, at the SET |
 | Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` (every setting, with what each is now: [`pondra.settings`](/pondra/sql/system-tables/#settings)). `SHOW name` of a node's own setting is its value there (`SHOW cores`), and `SHOW threads` the threads a query runs on, as DuckDB names it |
-| Set back | `RESET name`, `RESET ALL` |
+| Set for a transaction | `SET LOCAL name = value`: until the open transaction ends, whichever way. Outside one it changes nothing, with a warning (`25P01`), as in Postgres |
+| Set back | `RESET name`, `RESET ALL`: to what the session began with, a Postgres client's startup parameters among it |
 | Use a schema or database | `USE s`, `USE db`, `USE db.s`; `USE DATABASE db`, `USE SCHEMA s` when a name is both |
 | Prepare | `PREPARE p [(type, …)] AS statement`, with `$1`, `$2`, … where the values go |
 | Run | `EXECUTE p [(value, …)]` |
@@ -739,8 +740,13 @@ one script's (statements sent together over HTTP).
   checked against the type the extension declares (`22023`); a name it doesn't declare is refused (`42704`), naming
   those it does. Its calls read them as the session set them, its queries then run on the session's node, and `SHOW ALL`
   lists them.
-- Any other name without a dot is Postgres's (`extra_float_digits`, `application_name`, …): kept,
-  and shown by `SHOW`, since clients set many as they connect.
+- Any other setting of Postgres 16's that a session may set (`extra_float_digits`, `geqo`, …) is kept and shown by
+  `SHOW`, since clients set many as they connect; most do nothing here. One only a server sets (`shared_buffers`) is
+  refused (`55P02`), and so is a name no setting has (`42704`).
+- A name with a dot that no extension declares is a setting of your own: `SET my.tenant = '7'`, which
+  `current_setting('my.tenant', true)` reads (NULL where it isn't set).
+- A `SET` in a transaction is undone with it: by `ROLLBACK`, by a failed `COMMIT`, and by `ROLLBACK TO` a savepoint
+  taken before it.
 - `ack = 'durable'` answers each of the session's writes once it is in the bucket, where its nodes acknowledge a
   write once 2 of them hold it (`--ack auto` in a cluster of 3 or more, `--ack replicated`); a transaction's at its
   `COMMIT`. It is the one value a session may ask for (`22023` for another); `SHOW ack` says what an ack promises in

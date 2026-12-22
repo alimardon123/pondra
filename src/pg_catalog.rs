@@ -1283,9 +1283,11 @@ pub const SETTINGS: &[(&str, &str)] = &[("server_version", "16.0"), ("server_ver
     ("is_superuser", "off"), ("application_name", ""), ("default_transaction_read_only", "off"), ("lc_collate", "C.UTF-8"), ("lc_ctype", "C.UTF-8"),
     ("jit", "off")]; // (no JIT here: asyncpg reads it, and turns it off while it reads the catalog)
 
-/// A setting's value in the current session: the session's own (`SET`, `set_config`), else Postgres's as served here.
-fn setting(n: &str) -> Option<String> {
-    crate::set::shown(n).or_else(|| SETTINGS.iter().find(|(k, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.to_string()))
+/// A setting's value in the current session: the open transaction's or the session's own (`SET`, `set_config`), else
+/// Postgres's as served here, else its default; '' for a setting of Postgres's that has none here. None: no setting's name.
+pub(crate) fn setting(n: &str) -> Option<String> {
+    let served = || SETTINGS.iter().find(|(k, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.to_string());
+    crate::txn::shown(&n.to_lowercase()).or_else(|| crate::set::shown(n)).or_else(served).or_else(|| crate::set::now(n)).or_else(|| crate::set::known(n).then(String::new))
 }
 
 /// The SQL standard's `information_schema`, Postgres's way: its types by Postgres's names.
@@ -1611,6 +1613,12 @@ fn udf(name: &'static str, returns: fn(&[DataType]) -> DataType, body: impl Fn(&
     crate::pg_functions::function(name, Signature::one_of(vec![TypeSignature::Nullary, TypeSignature::VariadicAny], Volatility::Stable), returns, body)
 }
 
+/// An argument as yes or no (NULL is no).
+fn yes_arg(a: &ArrayRef) -> datafusion::error::Result<Vec<bool>> {
+    let c = datafusion::arrow::compute::cast(a, &DataType::Boolean)?;
+    Ok(datafusion::arrow::array::AsArray::as_boolean(&c).iter().map(|v| v == Some(true)).collect())
+}
+
 /// `udf`, whose answers are JSON text: the column they make is marked json, so the port sends it as json.
 fn json_udf(name: &'static str, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
     let signature = Signature::one_of(vec![TypeSignature::Nullary, TypeSignature::VariadicAny], Volatility::Stable);
@@ -1736,15 +1744,26 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
     let here = crate::temp::here();
     let session = here.clone();
     ctx.register_udf(udf("current_setting", to_text, move |a, n| {
-        let names = text_arg(&a[0])?;
-        Ok(crate::temp::SESSION.sync_scope(session.clone(), || texts_out((0..n).map(|i| setting(names[i].as_deref()?)))))
+        let (names, missing_ok) = (text_arg(&a[0])?, a.get(1).map(yes_arg).transpose()?);
+        let read = |i: usize| -> anyhow::Result<Option<String>> {
+            let Some(name) = names[i].as_deref() else { return Ok(None) };
+            let value = setting(name);
+            if value.is_none() && !missing_ok.as_ref().is_some_and(|m| m[i]) {
+                return Err(crate::codes::coded("42704", format!("unrecognized configuration parameter \"{name}\"")));
+            }
+            Ok(value)
+        };
+        let out = crate::temp::SESSION.sync_scope(session.clone(), || (0..n).map(read).collect::<anyhow::Result<Vec<_>>>());
+        Ok(texts_out(out.map_err(crate::codes::for_datafusion)?))
     }));
     ctx.register_udf(crate::pg_functions::function("set_config", Signature::any(3, Volatility::Volatile), to_text, move |a, n| {
-        let (names, values) = (text_arg(&a[0])?, text_arg(&a[1])?);
+        let (names, values, local) = (text_arg(&a[0])?, text_arg(&a[1])?, yes_arg(&a[2])?);
         let set = |i: usize| -> anyhow::Result<Option<String>> {
             let name = names[i].as_deref().ok_or_else(|| crate::codes::coded("22004", "SET requires parameter name"))?;
-            crate::set::config(name, values[i].clone())?;
-            Ok(setting(name))
+            Ok(match crate::set::config(name, values[i].clone(), local[i])? {
+                true => setting(name),
+                false => values[i].clone(), // (a local one outside a transaction: over with its statement, as in Postgres)
+            })
         };
         let out = crate::temp::SESSION.sync_scope(here.clone(), || (0..n).map(set).collect::<anyhow::Result<Vec<_>>>());
         Ok(texts_out(out.map_err(crate::codes::for_datafusion)?))
@@ -3033,10 +3052,18 @@ mod tests {
         assert_eq!(column(&ctx, "SELECT set_config('jit', 'on', false)").await, vec!["on"]);
         assert_eq!(column(&ctx, "SELECT current_setting('jit')").await, vec!["on"]);
         assert_eq!(column(&ctx, "SELECT set_config('jit', NULL, false)").await, vec!["off"], "NULL resets it");
-        assert_eq!(column(&ctx, "SELECT set_config('application_name', 'app', true)").await, vec!["app"], "is_local is SET LOCAL's: SET's here");
-        assert_eq!(crate::temp::SESSION.sync_scope(here, || crate::set::shown("application_name")), Some("app".into()));
+        assert_eq!(column(&ctx, "SELECT set_config('application_name', 'app', true)").await, vec!["app"], "is_local is SET LOCAL's");
+        let shown = |n: &str| crate::temp::SESSION.sync_scope(here.clone(), || crate::set::shown(n));
+        assert_eq!(shown("application_name"), None, "outside a transaction it is over with its statement");
+        assert_eq!(column(&ctx, "SELECT set_config('my.tenant', '7', false)").await, vec!["7"]);
+        assert_eq!((shown("my.tenant").as_deref(), column(&ctx, "SELECT current_setting('my.tenant')").await), (Some("7"), vec!["7".to_string()]), "one of the client's own");
+        assert_eq!(column(&ctx, "SELECT coalesce(current_setting('my.other', true), 'none')").await, vec!["none"], "missing_ok");
+        assert_eq!(column(&ctx, "SELECT current_setting('work_mem')").await, vec![""], "one of Postgres's with no value here");
         let refused = |ctx: SessionContext, sql: &'static str| async move { async { ctx.sql(sql).await?.collect().await }.await.unwrap_err().to_string() };
         assert!(refused(ctx.clone(), "SELECT set_config('datafusion.runtime.memory_limit', '1G', false)").await.contains("is the node's"), "refused as SET refuses it");
+        for sql in ["SELECT current_setting('nosuch')", "SELECT current_setting('nosuch', false)", "SELECT set_config('nosuch', '1', false)"] {
+            assert!(refused(ctx.clone(), sql).await.contains("unrecognized configuration parameter \"nosuch\""), "{sql}");
+        }
         assert!(refused(ctx, "SELECT set_config(NULL, 'x', false)").await.contains("SET requires parameter name"));
         at.end(&s);
         assert!(refused(catalog().await, "SELECT set_config('jit', 'off', false)").await.contains("a session's"), "no session: none to set");

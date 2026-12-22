@@ -342,10 +342,8 @@ impl Startup {
             }
         }
         let settings = startup_settings(client.metadata()).map_err(|why| PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "42601".into(), why))))?;
-        if !settings.is_empty() {
-            let set = async { crate::set::at_start(&settings) };
-            crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(self.backend.who(), set)).await.map_err(said)?;
-        }
+        let set = crate::set::at_start(lake, &settings);
+        crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(self.backend.who(), set)).await.map_err(said)?;
         finish(client, &self.cancels).await
     }
 
@@ -1353,7 +1351,7 @@ fn tag(kind: &Kind, rows: Option<u64>) -> Tag {
 }
 
 /// Postgres's session commands: `SHOW` of a Postgres setting (what the session set, or what
-/// clients expect), and a transaction's word `text::control` declines (COMMIT PREPARED) accepted. A transaction's own words
+/// clients expect; a name no setting has is refused by the front), and a transaction's word `text::control` declines (COMMIT PREPARED) accepted. A transaction's own words
 /// (`text::control`'s) are the statement path's (`routines::one`). (`SET`, `CLOSE`, `DISCARD`
 /// and the rest: `set.rs`, `cursors.rs`.)
 fn session_command(sql: &str) -> Option<Response> {
@@ -1386,16 +1384,11 @@ fn session_command(sql: &str) -> Option<Response> {
             let (name, column) = show_column(sql)?;
             // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
             // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
-            let now = if name == "language" { crate::set::shown(&name) } else { crate::set::now(&column) };
-            setting(&column, &now.unwrap_or_else(|| match name.as_str() {
-                "language" => "pondra".into(),
-                s if s.contains("standard_conforming_strings") => "on".into(),
-                s if s.contains("transaction") => "read committed".into(),
-                s if s.contains("server_version") => "16.0".into(),
-                s if s.contains("encoding") => "UTF8".into(),
-                s if s.contains("zone") => "UTC".into(),
-                _ => String::new(),
-            }))
+            let now = match name.as_str() {
+                "language" => crate::set::shown(&name).or(Some("pondra".into())),
+                _ => crate::set::now(&column).or_else(|| crate::pg_catalog::setting(&column)),
+            };
+            setting(&column, &now.unwrap_or_default())
         }
         _ => None,
     }
@@ -1404,7 +1397,7 @@ fn session_command(sql: &str) -> Option<Response> {
 /// Is `sql` a `SHOW CREATE …` (`objects::show_create`'s, which the front answers)? Two words read, nothing allocated.
 fn shows_create(sql: &str) -> bool { crate::text::first_word(sql).split_whitespace().nth(1).is_some_and(|w| w.eq_ignore_ascii_case("create")) }
 
-/// A `SHOW` that `session_command` answers: the setting's name, and the column its one row comes back in.
+/// A `SHOW` of a setting (`set::known`), as `session_command` answers one: its name, and the column its one row comes back in.
 /// Postgres names that column after the parameter (`SHOW TRANSACTION ISOLATION LEVEL` is
 /// `transaction_isolation`), and pgjdbc and psycopg read the row by that name, so Describe must say it too.
 fn show_column(sql: &str) -> Option<(String, String)> {
@@ -1420,7 +1413,7 @@ fn show_column(sql: &str) -> Option<(String, String)> {
         "time zone" => "timezone".to_string(),
         _ => name.replace(' ', "_"),
     };
-    Some((name, column))
+    crate::set::known(&column).then_some((name, column))
 }
 
 /// Result rows, each column as the Postgres type closest to its Arrow type — encoded a batch at a

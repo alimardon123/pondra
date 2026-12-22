@@ -6219,7 +6219,7 @@ def flight():
     # A script's answer is kept for its ticket and counts in the query memory while it is kept: the gauge rises by the answer's
     # 5 MB at GetFlightInfo (no DoGet), and falls back once the ticket reads it.
     gauge = lambda: metrics_of(port, headers={"authorization": "Bearer a"})["pondra_memory_reserved_bytes"]
-    kept_script = "SET x = 1; SELECT repeat('a', 1000) AS s FROM generate_series(1, 5000)"
+    kept_script = "SET extra_float_digits = 1; SELECT repeat('a', 1000) AS s FROM generate_series(1, 5000)"
     def pb_varint(n):
         out = bytearray()
         while n > 0x7F:
@@ -23589,9 +23589,9 @@ def objects():
     http("PREPARE big (BIGINT) AS SELECT id FROM orders WHERE amount > $1 ORDER BY id", s)
     executed = http("EXECUTE big (25)", s)[2]
     script = q("SET TIME ZONE 2; SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
-    checks["SET, SHOW, RESET, PREPARE, EXECUTE: the session's; a script is a session of its own; an unknown dotted setting is 42704"] = zoned == [{"t": "2026-10-01T08:00:00+08:00"}] \
+    checks["SET, SHOW, RESET, PREPARE, EXECUTE: the session's; a script is a session of its own; an unknown setting is 42704, a dotted one the client's own"] = zoned == [{"t": "2026-10-01T08:00:00+08:00"}] \
         and other == [{"t": "2026-10-01T00:00:00Z"}] and shown == [{"name": "datafusion.execution.time_zone", "value": "+08:00"}] \
-        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aa.bb = 1", s)[1] == "42704" \
+        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aabb = 1", s)[1] == "42704" and http("SET aa.bb = 1", s)[1] is None and http("SHOW aa.bb", s)[2] == [{"aa.bb": "1"}] \
         and http("SET TIME ZONE '+08:00'", s)[1] == "22023"
     spark = q("SELECT format_string('%s x %d', 'tea', 3) AS f, pmod(-7, 3) AS m, arrow_typeof(floor(CAST(1.5 AS DOUBLE))) AS fl")
     http("SET datafusion.sql_parser.dialect = 'spark'", s)
@@ -30793,9 +30793,8 @@ def listings():
             for door, ask_ in doors.items():
                 a, b = ask_(s.format(t=hidden), what in writes), ask_(s.format(t=gone), what in writes)
                 unseen[f"{door}, {what}, {hidden}"] = (a, b)
-                # (Postgres has no SHOW COLUMNS: the port answers it as SHOW of a setting, the same for any table)
                 checks[f"{door}: {what} of {hidden}, which ann holds no privilege on, is answered as of a table that isn't there"] = same(a, b) and "permission denied" not in a \
-                    and "salary" not in a and (a != "answered" or (door, what) == ("Postgres", "SHOW COLUMNS"))
+                    and "salary" not in a and a != "answered"
         # (Postgres's Describe of a statement, not run, as the connection's user: it was planned with no sign-in, which
         # described every table's columns, 11-08 audit M6)
         for what in ("SELECT *", "a key's row"):

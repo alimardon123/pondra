@@ -44,9 +44,10 @@ pub fn session_text(config: &ConfigOptions) -> String {
     config.execution.time_zone.clone().filter(|z| !z.is_empty()).unwrap_or_else(|| "+00:00".to_string())
 }
 
-/// Whether a zone is UTC's: None, empty, '+00:00', '+00', 'UTC' or 'Z'. A session in one keeps Arrow's casts as they are.
+/// Whether a zone is UTC's: None, empty, '+00:00', '+00', 'UTC' or 'Z', or its other names a machine's clock is set to
+/// ('Etc/UTC', a container's; 'GMT'), which pgjdbc sends. A session in one keeps Arrow's casts as they are.
 pub fn is_utc(zone: Option<&str>) -> bool {
-    matches!(zone, None | Some("" | "+00:00" | "+00" | "UTC" | "Z"))
+    matches!(zone, None | Some("" | "+00:00" | "+00" | "UTC" | "Z" | "Etc/UTC" | "GMT" | "Etc/GMT"))
 }
 
 /// The session's zone as a zone (any offset too: SET takes one).

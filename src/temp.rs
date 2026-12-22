@@ -119,13 +119,19 @@ impl Table {
     fn bytes(&self) -> usize { self.rows.iter().map(|b| b.get_array_memory_size()).sum() }
 }
 
+/// A session's settings, each by the name `set.rs` keeps it under.
+pub type Settings = std::collections::BTreeMap<String, String>;
+
 #[derive(Default)]
 pub struct Session {
     tables: HashMap<String, Table>,
     views: HashMap<String, String>,
     routines: HashMap<String, crate::expander::Routine>, // CREATE TEMP MACRO | FUNCTION: SQL's, expanded where called (`routines` below)
     secrets: std::collections::BTreeMap<String, crate::ext::Secret>, // (CREATE TEMPORARY SECRET: in memory only)
-    pub settings: std::collections::BTreeMap<String, String>,       // SET name = value (`set.rs`)
+    pub settings: Settings,                                         // SET name = value (`set.rs`: `Sessions::set` alone changes them)
+    pub start: Settings,                                            // those it began with (a Postgres client's startup parameters): what RESET goes back to
+    pub tuned: bool,                                                // one of them may be an installed extension's (`set::assign`)
+    pub pinned: bool,                                               // they keep its queries to its node (`set::any`), worked out as they change
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
     pub currval: HashMap<String, i64>,                              // each sequence's last value its nextval gave (`seq.rs`)
@@ -227,6 +233,15 @@ impl Sessions {
     /// (a read of a setting must not start a session, as `with` does).
     pub fn peek<T>(&self, session: &str, f: impl FnOnce(&Session) -> Option<T>) -> Option<T> {
         self.all.lock().unwrap().get(session).and_then(f)
+    }
+
+    /// Changes a session's settings by `f`, the one place they change (`set::change`, and a transaction's end, `txn::Sets`):
+    /// what follows from them is worked out here (`Session::pinned`). It makes no session.
+    pub fn set(&self, session: &str, f: impl FnOnce(&mut Session)) {
+        if let Some(x) = self.all.lock().unwrap().get_mut(session) {
+            f(x);
+            x.pinned = crate::set::pins(x);
+        }
     }
 
     /// Does this node hold the session: made, used within the idle time, and not ended? One that has
