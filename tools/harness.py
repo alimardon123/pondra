@@ -7051,7 +7051,7 @@ def copies():
     every result as `COPY (query) TO STDOUT (FORMAT binary)`, gets them as Arrow. `COPY FROM` reads
     the text format as Postgres 16 does (escapes, octal and hex, an escaped delimiter) and loads bytea
     in text and CSV; COPY TO piped back gives the rows; over HTTP the same COPYs are refused by name. The end marker `\\.` ends the data in any chunk, a blank CSV
-    line is a row, and a number out of its type's range is 22003. CSV's options, and HEADER MATCH
+    line is a row, and a number out of its type's range is 22003. CSV's options, HEADER MATCH, and a quoted name
     are as Postgres has them, and an option not taken is refused by name. A row past 64 MB is refused (54000) as it comes, and the
     connection goes on; 40 MB of rows in 64 KB frames loads every row."""
     import io, psycopg, adbc_driver_postgresql.dbapi as adbc
@@ -7178,7 +7178,7 @@ def copies():
                 cp.write(filler[i:i + (1 << 20)])
         big_rows = sorted(r[0] for r in c.execute("SELECT a FROM big").fetchall())
     big_ok = big_rows == sorted(f"row {i}" for i in range(10))
-    # A column list, a refused line's CONTEXT, and what COPY TO writes: each with Postgres 16's answer.
+    # A table's name as SQL writes one, a refused line's CONTEXT, and what COPY TO writes: each with Postgres 16's answer.
     with psycopg.connect(dsn, autocommit=True) as c:
         cur = c.cursor()
 
@@ -7191,10 +7191,11 @@ def copies():
             with cur.copy(copy_sql) as cp:
                 return b"".join(cp)
 
-        for sql in ("CREATE TABLE vv (id INT, s TEXT)", "CREATE TABLE co (a TEXT, b TEXT)", "INSERT INTO co VALUES ('', NULL), ('x,\"y', 'z')"):
+        for sql in ('CREATE TABLE "Vv" ("Id" INT, s TEXT)', "CREATE TABLE vv (id INT, s TEXT)", "CREATE TABLE co (a TEXT, b TEXT)", "INSERT INTO co VALUES ('', NULL), ('x,\"y', 'z')"):
             c.execute(sql)
-        named = [(sent('COPY vv FROM STDIN', "2\tb\n", "SELECT * FROM vv"), [(2, "b")]),
-                 (sent("COPY vv (S, ID) FROM STDIN", "c\t3\n", "SELECT * FROM vv ORDER BY id"), [(2, "b"), (3, "c")])]
+        named = [(sent('COPY "Vv" ("Id", S) FROM STDIN', "1\ta\n", 'SELECT * FROM "Vv"'), [(1, "a")]),
+                 (sent('COPY "public"."vv" FROM STDIN', "2\tb\n", "SELECT * FROM vv"), [(2, "b")]),
+                 (sent("COPY VV (S, ID) FROM STDIN", "c\t3\n", "SELECT * FROM vv ORDER BY id"), [(2, "b"), (3, "c")])]
         try:
             context = sent("COPY vv FROM STDIN CSV", "4,d\n5\n", "SELECT 1")
         except psycopg.Error as e:
@@ -7297,7 +7298,7 @@ def copies():
     node.kill()
     checks = {"COPY FROM STDIN, text and CSV": (text_in, csv_in) == (1000, 1000),
               "COPY FROM's end marker, blank lines, out-of-range values and options as Postgres 16 answers them (rows, or the SQLSTATE with nothing written)": edge_ok,
-              "COPY's column list in any case; a refused line's CONTEXT; "
+              "COPY by a quoted name, a name with its schema and one in capitals; a refused line's CONTEXT; "
               "what COPY TO writes in CSV and text with a header: as Postgres 16": named_ok,
               "COPY FROM over 32 MB: the 10 rows before \\. only, the rows after the marker in later chunks not read": big_ok,
               "COPY FROM a line of another width (22P04) or a value that isn't its type (22P02): refused, nothing written":
