@@ -1,7 +1,7 @@
 //! Postgres's functions that BI tools and drivers send through every door, not only in catalog queries:
 //! array bounds (Grafana, pgjdbc), `format` (Metabase), `quote_*` and `parse_ident` (Grafana),
 //! `to_char`, `to_date` and `to_timestamp` with Postgres's templates (Superset, Metabase), and
-//! `generate_series` over any integers (DataFusion's takes only BIGINT). Registered in every session
+//! `generate_series` over any integers and numerics (DataFusion's takes only BIGINT). Registered in every session
 //! (`engine::session`); the catalog's own are `pg_catalog.rs`'s. The text and templates follow Postgres 16
 //! (`pg_text.rs`, `pg_formats.rs`); this file is only how they meet DataFusion.
 
@@ -12,11 +12,11 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array,
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
-use datafusion::common::{exec_err, Result, ScalarValue};
+use datafusion::common::{exec_err, Result, ScalarValue, UnnestOptions};
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::MemTable;
+use datafusion::datasource::{MemTable, ViewTable};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;
@@ -142,7 +142,7 @@ pub static POSTGRES: crate::registry::BuiltIn = crate::registry::BuiltIn {
 pub fn register(ctx: &SessionContext) {
     for name in ["generate_series", "range"] {
         if let Ok(f) = ctx.table_function(name) {
-            ctx.register_udtf(name, Arc::new(Widened(f.function().clone())));
+            ctx.register_udtf(name, Arc::new(Series { name, inner: f.function().clone() }));
         }
     }
     let pure = |n: usize| Signature::any(n, Volatility::Immutable);
@@ -182,11 +182,26 @@ pub fn register(ctx: &SessionContext) {
 /// `generate_series(1, array_upper(…, 1))`: DataFusion's series take only BIGINT literals, and Postgres's
 /// clients pass INTEGER ones (pgjdbc's type cache, Grafana's schema lookups), so any integer literal is
 /// taken as a BIGINT (and a NULL of one as NULL: no rows, as in Postgres). Its timestamps take only nanoseconds,
-/// so a timestamp literal of any other unit is taken as a nanosecond one of the same zone.
+/// so a timestamp literal of any other unit is taken as a nanosecond one of the same zone. What it hasn't is the list the
+/// function of the same name makes, a row an item (`listed`): numerics (`generate_series(1.1, 4, 1.3)`), and a step by an
+/// interval of parts both ways (`1 day -01:00`), which it took as one going back and gave no rows.
 #[derive(Debug)]
-struct Widened(Arc<dyn TableFunctionImpl>);
+struct Series {
+    name: &'static str,
+    inner: Arc<dyn TableFunctionImpl>,
+}
 
-impl TableFunctionImpl for Widened {
+impl Series {
+    /// The rows of the list that the function of this name makes of `args`; none where it is NULL.
+    fn listed(&self, args: Vec<Expr>, session: &dyn datafusion::catalog::Session) -> Result<Arc<dyn TableProvider>> {
+        let Some(list) = session.scalar_functions().get(self.name) else { return exec_err!("{} takes no such arguments in a FROM", self.name) };
+        let row = LogicalPlanBuilder::empty(true).project([list.call(args).alias("value")])?;
+        let rows = row.unnest_column_with_options("value", UnnestOptions::new().with_preserve_nulls(false))?.build()?;
+        Ok(Arc::new(ViewTable::new(rows, None))) // (its plan is read in its place)
+    }
+}
+
+impl TableFunctionImpl for Series {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let widened = args.exprs().iter().map(|e| match e {
             Expr::Literal(v, _) if v.data_type().is_integer() && (v.is_null() || v.data_type() != DataType::Int64) => {
@@ -198,7 +213,24 @@ impl TableFunctionImpl for Widened {
             }
             e => Ok(e.clone()),
         }).collect::<Result<Vec<_>>>()?;
-        self.0.call_with_args(TableFunctionArgs::new(&widened, args.session()))
+        let step = match widened.get(2) {
+            Some(Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _)) => [v.months.into(), v.days.into(), v.nanoseconds],
+            Some(Expr::Literal(ScalarValue::Int64(Some(n)), _)) => [0, 0, *n],
+            _ => [0, 0, 1], // (none, a NULL, or one the function reads itself)
+        };
+        if step == [0; 3] {
+            return Err(crate::duck_lists::no_step());
+        }
+        let both_ways = step.iter().any(|n| *n < 0) && step.iter().any(|n| *n > 0);
+        if both_ways || widened.iter().any(|e| matches!(e, Expr::Literal(v, _) if v.data_type().is_decimal())) {
+            // (a FROM's series over DATEs is of TIMESTAMPs, where the list is of DATEs)
+            let dated = widened.into_iter().map(|e| match e {
+                Expr::Literal(v, _) if v.data_type() == DataType::Date32 => Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None))?, None)),
+                e => Ok(e),
+            });
+            return self.listed(dated.collect::<Result<Vec<_>>>()?, args.session());
+        }
+        self.inner.call_with_args(TableFunctionArgs::new(&widened, args.session()))
     }
 }
 
@@ -670,7 +702,7 @@ mod tests {
             Expr::Literal(ScalarValue::TimestampMicrosecond(Some(day + 86_400_000_000), None), None),
             Expr::Literal(step, None),
         ];
-        let rows = Widened(series).call_with_args(TableFunctionArgs::new(&exprs, &state)).unwrap();
+        let rows = Series { name: "generate_series", inner: series }.call_with_args(TableFunctionArgs::new(&exprs, &state)).unwrap();
         ctx.register_table("s", rows).unwrap();
         let batches = ctx.sql("SELECT count(*) AS n FROM s").await.unwrap().collect().await.unwrap();
         let b = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
