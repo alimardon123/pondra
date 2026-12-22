@@ -1223,6 +1223,9 @@ impl Backend {
             // asked, at once in a transaction too)
             crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
             let n = c.fills(&placed, &rules, &self.scope()).map_err(self.err())?.len();
+            if crate::temp::outlives_rollback(&placed) {
+                let _ = client.feed(notice(crate::answer::Notice::notice(COPIED_AT_ONCE))).await; // (as below)
+            }
             return Ok((Copy { table: placed, temporary: true, ..c }, n, None));
         }
         crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
@@ -1257,7 +1260,7 @@ impl Backend {
                 Some(_) => Box::pin(crate::txn::made_at_once(&self.app, &[])).await.map_err(self.err())?,
                 None => None,
             };
-            let mut note = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it".to_string();
+            let mut note = COPIED_AT_ONCE.to_string();
             if let Some(ran) = ran {
                 note += &format!(". So did {ran} before it in this transaction");
             }
@@ -2192,6 +2195,9 @@ async fn copy_writer(app: &crate::app::App, who: crate::auth::Principal, table: 
 /// the frame that adds them comes, and the COPY is dropped: one row past it is refused, so the buffer can't grow past
 /// this and one frame.
 const LONGEST_ROW: usize = 64 << 20;
+
+/// The notice of a COPY FROM in a transaction that doesn't keep its rows (`Backend::copy_begun`).
+const COPIED_AT_ONCE: &str = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it";
 
 impl Backend {
     /// Rows a COPY FROM's client sent: gathered, and loaded 32 MB at a time.

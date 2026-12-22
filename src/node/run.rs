@@ -1435,6 +1435,30 @@ mod tests {
         wire.close();
     }
 
+    /// A COPY into a temporary table in a transaction runs at once, and says so where its rows outlive a ROLLBACK: not where its
+    /// ON COMMIT takes them at either end, nor out of a transaction.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_into_a_temporary_table_says_a_rollback_keeps_its_rows() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TEMP TABLE kept (a INT)").await;
+        wire.sql("CREATE TEMP TABLE emptied (a INT) ON COMMIT DELETE ROWS").await;
+        for (table, open, said, rows) in [("kept", true, true, "1"), ("emptied", true, false, "0"), ("kept", false, false, "2")] {
+            if open {
+                wire.sql("BEGIN").await;
+            }
+            let heard = wire.ask(&[query(&format!("COPY {table} FROM STDIN")), data("1\n"), DONE]).await;
+            assert_eq!(line(&heard), "G, C COPY 1");
+            let notices: Vec<String> = heard.iter().filter(|(kind, _)| *kind == 'N').map(|(_, body)| field(body, "M")).collect();
+            assert_eq!(notices.iter().any(|n| n.contains("ROLLBACK won't undo it")), said, "{table}: {notices:?}");
+            if open {
+                wire.sql("ROLLBACK").await;
+            }
+            assert_eq!(wire.sql(&format!("SELECT count(*) FROM {table}")).await, [rows]);
+        }
+        wire.close();
+    }
+
     /// A COPY … TO STDOUT's tag counts its rows, whatever else its messages hold: a header line, a binary COPY's own.
     #[cfg(unix)]
     #[tokio::test]
