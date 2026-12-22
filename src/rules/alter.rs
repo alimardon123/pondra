@@ -126,19 +126,32 @@ fn condition_of(text: &str) -> Option<ast::Expr> {
     (parser.peek_token().token == Token::EOF).then_some(condition) // (an expression is read up to where it ends: the rest must be nothing)
 }
 
-/// Does this query read some table's columns by position: a `*` (`t.*`, `* EXCLUDE …`) or DuckDB's `COLUMNS(…)`, whose
-/// columns come in the table's order? Read by its tokens, so any of Pondra's statements is read, and a `*` that multiplies
-/// or counts (`count(*)`) is not one. A table's column moved (`ALTER COLUMN c AFTER b`) would move such a query's columns.
+/// Does this query read some table's columns as the table has them: a `*` (`t.*`, `* EXCLUDE …`) or DuckDB's `COLUMNS(…)`,
+/// whose columns come in the table's order, or a NATURAL join, which is on every column its sides share (`natural`)? Read
+/// by its tokens, so any of Pondra's statements is read, and a `*` that multiplies or counts (`count(*)`) is not one. A
+/// table's column moved (`ALTER COLUMN c AFTER b`) or added would change what such a query gives.
 pub fn by_position(sql: &str) -> bool {
     use datafusion::sql::sqlparser::tokenizer::Token;
     let Some(tokens) = crate::text::tokens(sql) else { return true }; // (unread: taken as one)
     let tokens = tokens.solid_refs();
-    let word = |t: Option<&&Token>, w: &str| matches!(t, Some(Token::Word(x)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w));
     (0..tokens.len()).any(|i| match tokens[i] {
         Token::Mul => i == 0 || matches!(tokens[i - 1], Token::Comma | Token::Period) || ["SELECT", "DISTINCT", "ALL"].iter().any(|w| word(tokens.get(i - 1), w)),
         Token::Word(_) => word(tokens.get(i), "COLUMNS") && tokens.get(i + 1) == Some(&&Token::LParen),
         _ => false,
-    })
+    }) || natural_at(&tokens)
+}
+
+/// Does this query join two tables on every column they share (`NATURAL JOIN`)? A column added to one of them that the
+/// other has too would be joined on as well.
+pub fn natural(sql: &str) -> bool { crate::text::tokens(sql).is_some_and(|t| natural_at(&t.solid_refs())) }
+
+fn natural_at(tokens: &[&datafusion::sql::sqlparser::tokenizer::Token]) -> bool {
+    tokens.windows(2).any(|t| word(Some(&t[0]), "NATURAL") && ["JOIN", "INNER", "LEFT", "RIGHT", "FULL"].iter().any(|w| word(Some(&t[1]), w)))
+}
+
+/// Is this token the word `w`, unquoted?
+fn word(t: Option<&&datafusion::sql::sqlparser::tokenizer::Token>, w: &str) -> bool {
+    matches!(t, Some(datafusion::sql::sqlparser::tokenizer::Token::Word(x)) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w))
 }
 
 /// Whether SQL text `sql` (a view's) may read column `column` of a table it reads: it won't parse (we can't tell), reads
@@ -784,10 +797,10 @@ mod tests {
     #[test]
     fn a_query_reads_columns_by_position_with_a_star_or_columns() {
         for sql in ["SELECT * FROM t", "SELECT a, * FROM t", "SELECT t.* FROM t JOIN u ON true", "SELECT DISTINCT * FROM t", "SELECT * EXCLUDE (a) FROM t",
-            "WITH x AS (SELECT * FROM t) SELECT a FROM x", "SELECT COLUMNS('a|b') FROM t", "SELECT a FROM t UNION ALL SELECT * FROM u"] {
+            "WITH x AS (SELECT * FROM t) SELECT a FROM x", "SELECT a FROM t natural LEFT JOIN u", "SELECT COLUMNS('a|b') FROM t", "SELECT a FROM t UNION ALL SELECT * FROM u"] {
             assert!(by_position(sql), "{sql}");
         }
-        for sql in ["SELECT a, b FROM t", "SELECT count(*) FROM t", "SELECT a * b, 2 * a FROM t", "SELECT '*' AS s, a FROM t", "SELECT a FROM t -- *", "SELECT x.columns FROM t x"] {
+        for sql in ["SELECT a, b FROM t", "SELECT count(*) FROM t", "SELECT a * b, 2 * a FROM t", "SELECT '*' AS s, a FROM t", "SELECT a FROM t -- *", "SELECT x.columns FROM t x", "SELECT natural FROM t natural"] {
             assert!(!by_position(sql), "{sql}");
         }
     }

@@ -12244,6 +12244,43 @@ mod tests {
         .await
     }
 
+    /// A materialized view that joins by NATURAL goes on joining on the columns it was made with once a table gets one the
+    /// other has too, kept from each change or by key, with a `*` or without, and SHOW CREATE's text makes the same view (12-21 hunt, views 7).
+    #[tokio::test]
+    async fn a_natural_joins_view_keeps_the_columns_it_joined_on() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            for sql in [
+                "CREATE TABLE o (id BIGINT, k BIGINT)",
+                "CREATE TABLE p (k BIGINT, w TEXT)",
+                "INSERT INTO o VALUES (1, 1), (2, 2)",
+                "INSERT INTO p VALUES (1, 'a'), (2, 'b')",
+                "CREATE MATERIALIZED VIEW nat AS SELECT o.id AS oid, w FROM o NATURAL JOIN p",
+                "CREATE MATERIALIZED VIEW every AS SELECT * FROM o NATURAL JOIN p",
+                "CREATE MATERIALIZED VIEW distinct_w AS SELECT k, count(DISTINCT w) AS n FROM o NATURAL JOIN p GROUP BY k",
+                "ALTER TABLE p ADD COLUMN id BIGINT",
+                "INSERT INTO p (k, w) VALUES (2, 'c')",
+            ] {
+                run(sql.into()).await;
+            }
+            run("REFRESH MATERIALIZED VIEW distinct_w".into()).await; // (kept by key: its run comes after the commit)
+            for (view, columns, rows) in [("nat", "oid, w", "1 a\n2 b\n2 c"), ("every", "k, id, w", "1 1 a\n2 2 b\n2 2 c"), ("distinct_w", "k, n", "1 1\n2 2")] {
+                let read = |v: String| run(format!("SELECT {columns} FROM {v} ORDER BY ALL"));
+                assert_eq!(read(view.into()).await, rows, "{view}");
+                let made = run(format!("SHOW CREATE MATERIALIZED VIEW {view}")).await;
+                let query = made.split_once(" AS ").map(|(_, q)| q.trim_end().trim_end_matches(';').replace("\\n", "\n")).unwrap();
+                run(format!("CREATE MATERIALIZED VIEW again_{view} AS {query}")).await;
+                assert_eq!(read(format!("again_{view}")).await, rows, "{view} made again: {query}");
+            }
+        }
+        .await
+    }
+
     /// 11-30 audit M2: a table made in place of one that publishes Delta goes on in the same log, as Delta's own replace
     /// keeps its history, under a Delta table id of its own, by which a share knows the versions before for another
     /// table's (`read_delta::shared_version`). The same table keeps its id from version to version.
