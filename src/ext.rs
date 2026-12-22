@@ -1809,15 +1809,15 @@ pub async fn create(lake: &Lake, name: &str, params: BTreeMap<String, String>, r
     Ok(serde_json::json!({"secret": name}))
 }
 
-/// `DROP SECRET name`: kept sealed, to be undropped. With PURGE, kept nowhere: the copies that earlier drops of the name
+/// `DROP SECRET name`, by `by`: kept sealed, to be undropped. With PURGE, kept nowhere: the copies that earlier drops of the name
 /// kept go in the same commit, so a key that leaked leaves the lake's bucket (a dropped name with PURGE lets those go).
-pub async fn drop(lake: &Lake, name: &str, if_exists: bool, purge: bool) -> Result<serde_json::Value> {
+pub async fn drop(lake: &Lake, name: &str, if_exists: bool, purge: bool, by: &str) -> Result<serde_json::Value> {
     let kept = if purge { crate::undrop::kept_keys(lake, "secret", name).await? } else { vec![] };
     let here = lake.cat.get::<Secret>(&secret_key(name)).await?.is_some();
     if !here && kept.is_empty() {
         ensure!(if_exists, "no secret {name}");
     }
-    let puts = if here && !purge { crate::undrop::aside(lake, "secret", name, &[secret_key(name)]).await? } else { vec![] };
+    let puts = if here && !purge { crate::undrop::aside(lake, "secret", name, &[secret_key(name)], by).await? } else { vec![] };
     let gone: Vec<String> = kept.iter().cloned().chain(here.then(|| secret_key(name))).collect();
     if !gone.is_empty() {
         lake.cat.commit(puts, &gone).await?;

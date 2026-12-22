@@ -1,0 +1,73 @@
+# `a IS [NOT] DISTINCT FROM b` ends where Postgres and DuckDB end it, before an AND, an OR or an IS after it, and so does what
+# stands before it: `p AND a IS DISTINCT FROM b OR c` is `(p AND (a IS DISTINCT FROM b)) OR c`.
+query TTTT
+SELECT 1 = 2 AND 1 IS DISTINCT FROM 1 OR 1 = 1, NOT 1 IS DISTINCT FROM 1 AND false, 1 IS DISTINCT FROM 2 IS NULL, NOT NOT 1 IS NOT DISTINCT FROM 1 OR false
+----
+true false false true
+
+statement ok
+CREATE TABLE pairs (id INT, a INT, b INT)
+
+statement ok
+INSERT INTO pairs VALUES (1, 1, 1), (2, 1, 2), (3, NULL, 1), (4, NULL, NULL)
+
+query I
+SELECT id FROM pairs WHERE id > 2 AND a IS DISTINCT FROM b OR id = 1 ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM pairs WHERE NOT a IS DISTINCT FROM b AND id > 1 ORDER BY id
+----
+4
+
+query I
+SELECT id FROM pairs WHERE id < 0 OR a IS NOT DISTINCT FROM b AND id < 4 OR id = 2 ORDER BY id
+----
+1
+2
+
+# Kept in a view, a write and a join as it is read here.
+statement ok
+CREATE VIEW differ AS SELECT id FROM pairs WHERE id > 2 AND a IS DISTINCT FROM b OR id = 1
+
+query I
+SELECT id FROM differ ORDER BY id
+----
+1
+3
+
+query II
+SELECT p.id, q.id FROM pairs p JOIN pairs q ON p.id < 0 AND p.a IS NOT DISTINCT FROM q.a OR p.id = q.id AND p.id > 2 ORDER BY 1, 2
+----
+3 3
+4 4
+
+statement ok
+DELETE FROM pairs WHERE id > 2 AND a IS DISTINCT FROM b OR id = 1
+
+query I
+SELECT id FROM pairs ORDER BY id
+----
+2
+4
+
+# A JSON field compared so, with more after it.
+statement ok
+CREATE TABLE docs (id INT, doc JSON)
+
+statement ok
+INSERT INTO docs VALUES (1, '{"a": "x"}'), (2, '{"a": "y"}'), (3, '{}')
+
+query I
+SELECT id FROM docs WHERE doc ->> 'a' IS DISTINCT FROM 'x' AND id < 3 ORDER BY id
+----
+2
+
+query IT
+SELECT id, 'x' = doc ->> 'a' IS NOT NULL FROM docs ORDER BY id
+----
+1 true
+2 true
+3 false

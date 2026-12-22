@@ -75,9 +75,10 @@ changes is changed in the view, and a row that no longer matches leaves it (see
 
 A grouped view takes the aggregates you would write by hand: `count`, `sum`, `avg`, `min`, `max`,
 `stddev` and `variance` (and their `_samp` and `_pop` forms), `bool_and` and `bool_or`,
-`approx_distinct` (and its sketches, `hll_accumulate` and `hll_combine`), any expression over them,
-`HAVING`, and `ORDER BY … LIMIT`. Its table keeps running totals as rows arrive (sums, counts, a
-distinct count's sketch, and for an average or a variance the same running state the query itself
+`approx_distinct` (and its sketches, `hll_accumulate` and `hll_combine`), `approx_percentile_cont` and
+`approx_median` (and their sketches, `approx_percentile_accumulate` and `approx_percentile_combine`), any
+expression over them, `HAVING`, and `ORDER BY … LIMIT`. Its table keeps running totals as rows arrive (sums,
+counts, a distinct count's or a percentile's sketch, and for an average or a variance the same running state the query itself
 keeps), and each read works the answers out from them, so they are as current as the rows and
 answer to the last digit as the query would:
 
@@ -108,8 +109,9 @@ counts too, for a query over the same join: the same tables in the same order, e
 and the same `ON` terms, and each joined table one the asker reads whole, that only this lake's commits change.
 `SELECT c.region, sum(o.amount) FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.region` then reads a
 view of that join grouped by region. The query's aggregates are
-`count`, `sum`, `avg`, `min` and `max` of a column, with no `FILTER` or `DISTINCT` and no `GROUPING SETS`, `ROLLUP` or
-`CUBE`. A sum or an average of floating point numbers, or an average of decimals, always reads the table, since summed
+`count`, `sum`, `avg`, `min`, `max`, `approx_distinct`, `approx_percentile_cont` and `approx_median` of a column, with no
+`FILTER` or `DISTINCT` and no `GROUPING SETS`, `ROLLUP` or `CUBE`. A view that keeps one percentile of a column answers
+every percentile of it: give the query's an alias (`approx_percentile_cont(ms, 0.99) AS p99`). A sum or an average of floating point numbers, or an average of decimals, always reads the table, since summed
 in another order its last digits could differ. `EXPLAIN` shows which it reads, and `SET rollups = off` makes a
 session's queries read their tables. A query reads its tables in a `REPEATABLE READ` transaction, in a session that
 parses in another dialect (`SET datafusion.sql_parser.dialect`), when its request sends rows of its own, and inside a
@@ -187,11 +189,12 @@ again from it, or a top N whole. `pondra.flows` says so in its `reason`.
 ### Anything else: run whole
 
 Every other query is a materialized view too: a top N (`ORDER BY … LIMIT`) after an `UPDATE` or `DELETE`, a window over every row,
-`DISTINCT`, a subquery over its own table, a median across a join that moves with every commit, or a filter on `now()`. Its query
+`DISTINCT`, a subquery over its own table, a median across a join that moves with every commit, a filter on `now()`, or a table's changes
+(`changes(t)`) or its past (`t AT (…)`). Its query
 runs whole again after a commit changes a table it reads, at most so often that its runs take a
 tenth of the time (a query of 50 ms is current within half a second; one of 10 s, within 100 s),
 and once those tables have been still for a second it runs then, as long as its runs take at most
-half the time, so the last rows of a burst don't wait out that tenth. A view that calls `now()`, or reads another lake or files, also runs every
+half the time, so the last rows of a burst don't wait out that tenth. A view that calls `now()`, or reads another lake, files, changes or a past, also runs every
 minute, or as its `SCHEDULE` says.
 
 ### When it moves

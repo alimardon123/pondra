@@ -86,7 +86,9 @@ use std::time::Duration;
 /// from before can't plan, and refuses at each change (`SKETCHES`).
 /// 34: who made each commit's rows, on what a follower sends its leader (`txn::Commit::by`, a change's fourth part, W1), which a leader
 /// from before refuses whole (`AUTHORS`).
-pub const FORMAT: u32 = 34;
+/// 35: a materialized view that keeps a percentile's sketch (S2-4: `approx_percentile_accumulate`, merged by
+/// `approx_percentile_combine`), which a node from before can't plan, and refuses at each change (`QUANTILES`).
+pub const FORMAT: u32 = 35;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -254,6 +256,12 @@ pub const SKETCHES: u32 = 33;
 /// (`write::to_leader`). A lake moves to it by itself once every node knows it (`by_itself`), and a new lake starts there.
 /// (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
 pub const AUTHORS: u32 = 34;
+
+/// The format whose materialized views keep a percentile's sketch (S2-4: `approx_percentile_cont` and `approx_median` kept as
+/// `approx_percentile_accumulate`, merged by `approx_percentile_combine` and read by `approx_percentile_estimate`; a view of the
+/// sketches themselves), which a node from before can't plan. A lake moves to it only as such a view is made, as to `SKETCHES`.
+/// (Main's FORMAT + 1 when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
+pub const QUANTILES: u32 = 35;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -634,7 +642,7 @@ mod tests {
     /// starts where its commits name their rows' makers (`by_itself`).
     #[test]
     fn a_lake_moves_to_authors_once_every_node_knows_it() {
-        assert_eq!((by_itself(OBJECT_IDS), by_itself(SKETCHES), by_itself(AUTHORS), by_itself(AUTHORS + 1)), (OBJECT_IDS, OBJECT_IDS, AUTHORS, AUTHORS));
+        assert_eq!((by_itself(OBJECT_IDS), by_itself(SKETCHES), by_itself(AUTHORS), by_itself(QUANTILES)), (OBJECT_IDS, OBJECT_IDS, AUTHORS, AUTHORS));
     }
 
 }

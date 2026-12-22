@@ -2953,7 +2953,7 @@ def serverless():
     def done(p):
         out, err = p.communicate(timeout=300)
         if p.returncode:
-            raise RuntimeError(err[-800:])
+            raise RuntimeError(f"pondra sql ended with {p.returncode}: {err[-800:] or 'it said nothing'}")
         return out.strip()
 
     def timed(q, job=None):
@@ -31220,20 +31220,23 @@ def rollups():
             checks["a new t made after the old one's DROP (by_day's UNDROP tried too): every query answers alike, from t itself"] = \
                 alike("a new t", rolled=False)
         # S2-3: a view whose answers finish as they are read (an average: its own state; a distinct count: its sketch,
-        # `hll_accumulate`, 500 names a region, past its exact 256) is read from the parts its table keeps, "parts:seen".
+        # `hll_accumulate`, 500 names a region, past its exact 256; a percentile: its values' sketch) is read from the parts its table keeps, "parts:seen".
         # Region none's qty and price are all NULL: their averages and sum NULL, count(qty) 0. A FILTER the view doesn't keep,
         # and a transaction left open, read u itself.
         for s in ["CREATE TABLE u (id BIGINT, region VARCHAR, qty BIGINT, who VARCHAR, price DECIMAL(10, 2))",
                   "INSERT INTO u VALUES " + ", ".join(f"({i}, '{REGIONS[i % 4]}', {1 + i % 7}, 'c{i % 2000}', {(i % 13) + 0.25:.2f})" for i in range(2400)),
                   "INSERT INTO u VALUES (5000, 'none', NULL, 'z1', NULL), (5001, 'none', NULL, NULL, NULL)",
                   "CREATE MATERIALIZED VIEW seen AS SELECT region, avg(qty) AS a, avg(price) AS ap, sum(qty) AS s, count(qty) AS c, "
-                  "approx_distinct(who) AS d, count(*) AS n FROM u GROUP BY region"]:
+                  "approx_distinct(who) AS d, approx_percentile_cont(price, 0.5) AS p, count(*) AS n FROM u GROUP BY region"]:
             on.execute(s)
         SPLIT = {
             "averages by region": "SELECT region, avg(qty) AS a, avg(price) AS ap, sum(qty) AS s, count(qty) AS c, count(*) AS n FROM u GROUP BY region ORDER BY region",
             "whole": "SELECT avg(qty), avg(price), sum(qty), count(qty), approx_distinct(who) FROM u",
             "distinct counts by region": "SELECT region, approx_distinct(who) AS d FROM u GROUP BY region ORDER BY region",
             "sketches": "SELECT region, hll_accumulate(who) AS s FROM u GROUP BY region ORDER BY region",
+            # (S2-4: seen keeps one sketch of price's values, which answers every percentile of it, past its exact 1,024 too)
+            "percentiles by region": "SELECT region, approx_percentile_cont(price, 0.9) AS p90, approx_percentile_cont(0.1) WITHIN GROUP (ORDER BY price) AS p10, approx_median(price) FROM u GROUP BY region ORDER BY region",
+            "percentiles, whole": "SELECT approx_percentile_cont(price, 0.99) AS p99, approx_percentile_accumulate(price) AS s FROM u",
             "grouped by position": "SELECT region, approx_distinct(who) AS d, avg(price) AS ap FROM u GROUP BY 1 ORDER BY 1",  # (as BI tools send it)
         }
         FILTERED = "SELECT region, avg(qty) FILTER (WHERE id > 5) AS a FROM u GROUP BY region ORDER BY region"

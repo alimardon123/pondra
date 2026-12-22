@@ -144,7 +144,7 @@ impl Host for Asking {
 }
 
 /// The words an aggregate a rollup answers is called by (`rollups.rs`): a statement with none of them is asked nothing more.
-const ROLLED_UP: [&str; 7] = ["sum", "count", "avg", "min", "max", "approx_distinct", "hll_accumulate"];
+const ROLLED_UP: [&str; 10] = ["sum", "count", "avg", "min", "max", "approx_distinct", "hll_accumulate", "approx_percentile_cont", "approx_median", "approx_percentile_accumulate"];
 
 /// Whether a statement may read rollups at all: not with `SET rollups = off`; not stored SQL (a stored view's query: its
 /// expansion must read the same for every reader, and rollups depend on the reader's scope and session); not a statement

@@ -57,8 +57,8 @@ pub(crate) fn read(w: &mut crate::words::Words) -> Result<Stmt> {
     })
 }
 
-/// Leader: carry one out.
-pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
+/// Leader: carry one out, for `by` (who a dropped type's kept copy says dropped it).
+pub async fn apply(lake: &Lake, c: Change, by: &str) -> Result<Value> {
     match c {
         Change::Create { name, labels, if_not_exists } => {
             let name = crate::ddl::new_name(lake, &name).await?;
@@ -116,7 +116,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             }
             let mut kept = vec![]; // (each kept to be undropped)
             for n in &gone {
-                kept.extend(crate::undrop::aside(lake, "type", n, &[key(n)]).await?);
+                kept.extend(crate::undrop::aside(lake, "type", n, &[key(n)], by).await?);
             }
             lake.cat.commit(kept, &gone.iter().map(|n| key(n)).collect::<Vec<_>>()).await?;
             Ok(j!({"type": gone.first(), "dropped": gone}))
