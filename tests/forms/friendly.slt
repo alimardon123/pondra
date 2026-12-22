@@ -136,8 +136,8 @@ Float64 341.3333 0.5 4.5
 
 # 12-05 audit L7, L10: a later alias in a LATERAL loses to the outer FROM's column, as Postgres reads it (the inner `total`
 # is lt.total, so n is 6, never the alias's 2). A LATERAL of one row runs as a projection of each row (`lateral.rs`); one
-# over a FROM of its own can't be planned with an outer column in its select list yet, so that is refused (0A000) rather
-# than answered 2. And a DESCRIBE after a comment answers DuckDB's six columns
+# over a FROM of its own reads the outer column too, as Postgres does: the alias `total` in the same list doesn't shadow
+# it, so the answer is 6, not 2. And a DESCRIBE after a comment answers DuckDB's six columns
 statement ok
 CREATE TABLE lt (total INT)
 
@@ -149,8 +149,10 @@ SELECT x.n FROM lt, LATERAL (SELECT 1 AS total, total + 1 AS n) x
 ----
 6
 
-statement error 0A000
+query I
 SELECT x.n FROM lt CROSS JOIN LATERAL (SELECT 1 AS total, total + 1 AS n FROM (VALUES (0)) v(z)) x
+----
+6
 
 query I
 SELECT x.n FROM lt, LATERAL (SELECT 1 AS one, one + 1 AS n) x

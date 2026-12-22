@@ -1566,11 +1566,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
     }
     // (a stored view keeps its text: it is expanded as it is read, as its functions are)
     crate::asks::walk(host, stmts, &mut Friendly::default()).await?;
-    // (after the walk above: TOP and FETCH FIRST are LIMIT by now, and `*` and ORDER BY ALL are expanded)
-    for s in stmts.iter_mut().filter(|s| !kept_text(s)) {
-        crate::lateral_join::rewrite(s)?;
-    }
-    Ok(before != stmts) // (a LATERAL join rewritten changes the statement, so it counts here too)
+    Ok(before != stmts)
 }
 
 /// Postgres's and DuckDB's name for the column of `generate_series(…)`, and DuckDB's for `range(…)`, in a FROM: the

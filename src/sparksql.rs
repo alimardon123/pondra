@@ -489,7 +489,7 @@ impl VisitorMut for Turn<'_> {
 
     /// Spark's `range(…)`, its name in any case, is its rows as `id`: a BIGINT from `start` (0) up to `end` by `step`, as
     /// DataFusion's `range` is with its column `value`. A fourth argument, the partitions, says nothing here.
-    /// A LATERAL subquery's equalities are its correlation, which `lateral_join` reads as written; a MERGE's ON, its key
+    /// A LATERAL subquery's equalities are its correlation, whose bare columns a join takes as keys (`pushed`); a MERGE's ON, its key
     /// (`change::Merge::key_sources`): two columns there stay as they are (`zones::before`).
     fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
         self.as_written += u32::from(matches!(t, TableFactor::Derived { lateral: true, .. }));

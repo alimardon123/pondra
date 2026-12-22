@@ -91,13 +91,16 @@ SELECT count(DISTINCT r) FROM (SELECT (SELECT random()) AS r FROM generate_serie
 ----
 1
 
-# An outer column two levels out is no column of the step that holds the subquery: it stays a subquery, refused (0A000),
-# never a wrong answer (Postgres and DuckDB give 11 and 12).
+# An outer column two levels out reads the outer row too: Postgres and DuckDB give 11 and 12, and NULL for the NULL row.
 statement ok
 CREATE TABLE w2 (v INT)
 
 statement ok
 INSERT INTO w2 VALUES (10)
 
-statement error 0A000
+query II rowsort
 SELECT a.n, (SELECT (SELECT a.n + w2.v) FROM w2 LIMIT 1) FROM z a
+----
+1 11
+2 12
+NULL NULL

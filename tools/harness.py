@@ -25758,28 +25758,12 @@ def _jsonfns_spaces(check, http_answer, http_error, port_answer, conn, info):
         check(f"over the port, {name}", lambda s=s, sqlstate=sqlstate, message=message: _refused_port(conn, s, sqlstate, message, info))
 
 
-def _outer_refused_http(http_error, s, column):
-    """A set function over an outer query's column is refused by name over HTTP: 0A000, with the column named."""
-    code, body = http_error(s)
-    return code == "0A000" and column in body and "aren't taken yet" in body
-
-
-def _outer_refused_port(conn, s, column):
-    """The same refusal over the Postgres port."""
-    import psycopg
-    try:
-        conn.execute(s)
-    except psycopg.Error as e:
-        return e.sqlstate == "0A000" and column in str(e) and "aren't taken yet" in str(e)
-    return False
-
-
 def _jsonfns_bare_names(check, http_answer, http_error, port_answer, conn, info):
     """A JSON call's rows named bare, as Postgres 16 reads a name no column has (D4): the name is the row's value, so
     `e ->> 'k'` and `SELECT e` work as `e.value` does, over HTTP and the port. Each expected answer was asked of Postgres 16
     on the same rows (a temporary table of the section's own). An object's elements are an error, so each statement reads
     only the rows that are arrays, or has the WHERE that keeps the others out. A bare e in an EXISTS over an outer column is
-    refused by name, as the e.value form is: Postgres answers both."""
+    answered too, as Postgres answers it."""
     CASES = [
         ("bare name: e ->> 'sku' in a SELECT list, over a FROM call that reads a column (the element is the value)", "SELECT d.id, e ->> 'sku' AS sku FROM docs d, jsonb_array_elements(d.doc -> 'items') AS e ORDER BY 1, 2",
          ['id', 'sku'], [23, 25],
@@ -25802,16 +25786,14 @@ def _jsonfns_bare_names(check, http_answer, http_error, port_answer, conn, info)
         ("bare name: a column named e beats a JSON call's bare name e, as Postgres resolves it", "SELECT e FROM (SELECT 7::int AS e) s, jsonb_array_elements('[1]') e",
          ['e'], [23],
          [[7]]),
+        ("bare name: EXISTS over an outer column, written with the bare name e, over the array rows only", "SELECT id FROM docs AS t WHERE jsonb_typeof(t.doc) = 'array' AND EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e ->> 'a' = '1') ORDER BY 1",
+         ['id'], [23],
+         [[4]]),
     ]
     for name, s, names, types, rows in CASES:
         check(f"over HTTP, {name}", lambda s=s, rows=rows: _same(http_answer(s), [[v for v in row if v is not None] for row in rows], info, s))
     for name, s, names, types, rows in CASES:
         check(f"over the port, {name}", lambda s=s, names=names, types=types, rows=rows: _same(port_answer(conn, s), (names, types, rows), info, s))
-    outer = "SELECT id FROM docs AS t WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e ->> 'k' = 'x')"
-    check("over HTTP, refused by name, naming t.doc: EXISTS over an outer column, written with the bare name e",
-          lambda: _outer_refused_http(http_error, outer, "t.doc"))
-    check("over the port, refused by name, naming t.doc: EXISTS over an outer column, written with the bare name e",
-          lambda: _outer_refused_port(conn, outer, "t.doc"))
 
 
 def extensions():
@@ -26331,9 +26313,8 @@ def jsonfns():
     words. A function in FROM that reads a column of the same query is LATERAL, as Postgres takes it (implicitly, CROSS
     JOIN LATERAL, LEFT JOIN LATERAL … ON true when its outputs are its own unnest's, or read from them by a field, a JSON
     operator or a cast). WITH ORDINALITY numbers each row's elements from 1, as Postgres does; over a record's columns Postgres
-    refuses it (ROWS FROM() is not taken), and so does this. Not taken yet, refused by name where Postgres takes them: a LEFT
-    JOIN LATERAL over a constant (a padded row can't make it NULL), and an expanding function in GROUP BY, ORDER BY, a window
-    or INSERT's VALUES."""
+    refuses it (ROWS FROM() is not taken), and so does this. Not taken yet, refused by name where Postgres takes them: an expanding
+    function in GROUP BY, ORDER BY, a window or INSERT's VALUES."""
     import psycopg
     from psycopg.types.json import JsonbLoader, JsonLoader
     from psycopg.types.string import TextLoader
@@ -26499,6 +26480,18 @@ def jsonfns():
         ("lateral: LEFT JOIN LATERAL jsonb_each_text ON true, the values as text", "SELECT d.id, kv.key, kv.value FROM docs d LEFT JOIN LATERAL jsonb_each_text(d.doc -> 'tags') AS kv ON true ORDER BY d.id, kv.key",
          ['id', 'key', 'value'], [23, 25, 25],
          [[1, 'a', '3'], [1, 'b', '1'], [2, None, None], [3, None, None], [4, None, None]]),
+        ("lateral: LEFT JOIN LATERAL over a constant: a padded row is NULL where the array has no element", "SELECT d.id, s.one FROM docs d LEFT JOIN LATERAL (SELECT 1::int AS one FROM jsonb_array_elements(d.doc -> 'items') e) s ON true ORDER BY 1, 2",
+         ['id', 'one'], [23, 23],
+         [[1, 1], [1, 1], [2, None], [3, None], [4, None]]),
+        ("outer: a count over an outer column, over the array row only", "SELECT id, (SELECT count(*) FROM jsonb_array_elements(t.doc)) FROM docs AS t WHERE t.id = 4",
+         ['id', 'count'], [23, 20],
+         [[4, 4]]),
+        ("outer: EXISTS over an outer column, over the array rows only (a key that one element has)", "SELECT id FROM docs AS t WHERE jsonb_typeof(t.doc) = 'array' AND EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e.value ->> 'a' = '1') ORDER BY 1",
+         ['id'], [23],
+         [[4]]),
+        ("outer: EXISTS over an outer column, over the array rows only (a key none has)", "SELECT id FROM docs AS t WHERE jsonb_typeof(t.doc) = 'array' AND EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e.value ->> 'k' = 'x') ORDER BY 1",
+         ['id'], [23],
+         []),
     ]
     # (name, sql, SQLSTATE, message): refused by Postgres 16 with these words.
     ERRORS = [
@@ -26525,7 +26518,6 @@ def jsonfns():
     ]
     # Refused by name where Postgres 16 takes the call (the words are the ones this engine says, then the SQLSTATE).
     NOT_YET = [
-        ("a LEFT JOIN LATERAL over a constant, not taken yet: a padded row can't make it NULL (Postgres takes it)", "SELECT d.id, s.one FROM docs d LEFT JOIN LATERAL (SELECT 1 AS one FROM jsonb_array_elements(d.doc -> 'items') e) s ON true", "0A000", "LEFT JOIN LATERAL over s is not supported yet"),
         ("an expanding function in GROUP BY, not taken yet (Postgres takes it)", "SELECT 1 FROM docs GROUP BY jsonb_array_elements(doc)", "0A000", "in GROUP BY isn't taken yet"),
         ("an expanding function in ORDER BY, not taken yet (Postgres takes it)", "SELECT 1 FROM docs ORDER BY jsonb_array_elements('[1]')", "0A000", "in ORDER BY isn't taken yet"),
         ("an expanding function in a window's PARTITION BY, not taken yet (Postgres takes it)", "SELECT sum(id) OVER (PARTITION BY jsonb_array_elements('[1]')) FROM docs", "0A000", "in window definitions isn't taken yet"),
@@ -26606,16 +26598,7 @@ def jsonfns():
                 check(f"over the port, refused: {name}", lambda s=s, sqlstate=sqlstate, message=message: _refused_port(conn, s, sqlstate, message, info))
         for name, s, sqlstate, message in NOT_YET:
             check(f"over HTTP, refused by name: {name}", lambda s=s, sqlstate=sqlstate, message=message: _refused_http(http_error(s), sqlstate, message, info, s))
-        # A set function over an outer query's column, in a subquery or EXISTS: Postgres answers these, Pondra refuses them
-        # by name (0A000, the column named), over HTTP and over the port.
-        # (The rows write the element as e.value. A bare e is the same refusal: _jsonfns_bare_names checks it.)
-        OUTER = [("a count over an outer column", "SELECT id, (SELECT count(*) FROM jsonb_array_elements(t.doc)) FROM docs AS t", "t.doc"),
-                 ("EXISTS over an outer column", "SELECT id FROM docs AS t WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e.value ->> 'k' = 'x')", "t.doc")]
-        for name, s, column in OUTER:
-            check(f"over HTTP, refused by name, naming {column}: {name}", lambda s=s, column=column: _outer_refused_http(http_error, s, column))
         with psycopg.connect(url, autocommit=True) as conn:
-            for name, s, column in OUTER:
-                check(f"over the port, refused by name, naming {column}: {name}", lambda s=s, column=column: _outer_refused_port(conn, s, column))
             _jsonfns_spaces(check, http_answer, http_error, port_answer, conn, info)
             _jsonfns_bare_names(check, http_answer, http_error, port_answer, conn, info)
         check("json_keys is DataFusion's list of the keys, as written (DuckDB's name; json_object_keys expands)",
@@ -34397,6 +34380,7 @@ def lateral():
         ("generate_series of a column", "SELECT t.id, g FROM t, generate_series(1, t.n) AS g", None, False),
         ("CROSS JOIN LATERAL unnest", "SELECT t.id, u.x FROM t CROSS JOIN LATERAL unnest(t.xs) AS u(x)", None, False),
         ("LEFT JOIN LATERAL … ON true", "SELECT t.id, u.x FROM t LEFT JOIN LATERAL unnest(t.xs) AS u(x) ON true", None, False),
+        ("LEFT JOIN LATERAL … ON a condition", "SELECT t.id, u.x FROM t LEFT JOIN LATERAL unnest(t.xs) AS u(x) ON u.x > 1", None, False),
         ("two laterals chained", "SELECT t.id, u.x, v.y FROM t, LATERAL (SELECT unnest(t.xs) AS x) u, LATERAL (SELECT unnest(generate_series(1, u.x)) AS y) v",
          "SELECT t.id, u.x, v.y FROM t, LATERAL (SELECT unnest(t.xs) AS x) u CROSS JOIN LATERAL generate_series(1, u.x) AS v(y)", False),
         ("a lateral inside a subquery", "SELECT s.id, s.x FROM (SELECT t.id, u.x FROM t, unnest(t.xs) AS u(x)) s WHERE s.x > 1", None, False),
@@ -34428,7 +34412,6 @@ def lateral():
         "SELECT * (r's columns, then g)": "SELECT r.*, g.generate_series FROM r, generate_series(r.a, r.b) AS g",
     }
     refused = {  # (Pondra's text, SQLSTATE, words the error must have)
-        "LEFT JOIN LATERAL with a condition": ("SELECT t.id, u.x FROM t LEFT JOIN LATERAL unnest(t.xs) AS u(x) ON u.x > 1", "0A000", ["LEFT JOIN LATERAL", "not supported"]),
         "RIGHT JOIN LATERAL": ("SELECT t.id, u.x FROM t RIGHT JOIN LATERAL unnest(t.xs) AS u(x) ON true", "0A000", ["not supported"]),
     }
     random_text = "SELECT count(DISTINCT s.r) AS d, count(*) AS n FROM (SELECT random() AS r, [1, 2, 3] AS xs) s, unnest(s.xs) AS u(x)"
@@ -37591,7 +37574,7 @@ def friendly():
             "SELECT id, CASE WHEN k = 0 THEN NULL ELSE id / k END AS r, 7 AS ms, 123457 AS us, -1 AS back, date_diff('minute', TIMESTAMP '2025-12-31 23:59:30', ts) AS dm, "
             "559 AS dd, d - CAST(dayofweek(d) AS INTEGER) AS w, CAST(date_trunc('week', d) AS DATE) AS iw "
             "FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
-        # (a LATERAL correlated by equalities, as a join: `lateral_join.rs`. The ORDER BY keys are never NULL: DuckDB puts
+        # (a LATERAL correlated by equalities, as a join: `pushed.rs`. The ORDER BY keys are never NULL: DuckDB puts
         # NULLs last in a DESC and Pondra first, so `n` is left out. The same text for both)
         "LEFT JOIN LATERAL … ON true, LIMIT 2 with a WHERE and a tie-breaker (the top two per key)": (
             "SELECT a.k, b.id FROM (SELECT DISTINCT k FROM t) a LEFT JOIN LATERAL (SELECT t.id FROM t WHERE t.k = a.k AND t.x > 50 ORDER BY t.x DESC, t.id LIMIT 2) b ON true",

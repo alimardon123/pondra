@@ -45,8 +45,13 @@ SELECT * FROM lt LEFT JOIN LATERAL (SELECT lt.n * 10 AS v) r ON true
 2 1 10
 3 3 30
 
-statement error 0A000 LEFT JOIN LATERAL
+# The subquery's WHERE keeps no row for id 2, so its padded row is NULL.
+query II rowsort
 SELECT lt.id, r.v FROM lt LEFT JOIN LATERAL (SELECT lt.n AS v WHERE lt.n > 1) r ON true
+----
+1 2
+2 NULL
+3 3
 
 statement ok
 CREATE TABLE lo (lid INT, ts INT, amt INT)

@@ -15,9 +15,10 @@
 //! The same holds for an EXISTS, an IN or an `ANY`/`ALL` subquery in a window or a sort, read or not the outer row
 //! (`ORDER BY p.id IN (SELECT id FROM c)` is refused, and `PARTITION BY EXISTS (…)` left for the physical planner).
 //!
-//! A scalar subquery that reads no outer row is DataFusion's, as before, wherever it is: it runs once. So is one in a
-//! join's ON, and one that compares the outer row by other than `=` (`c.day < p.day`), which DataFusion can't join
-//! anywhere.
+//! A scalar subquery that reads no outer row is DataFusion's, as before, wherever it is: it runs once. One in a join's ON,
+//! and one that compares the outer row by other than `=` (`c.day < p.day`), are `correlated::Correlated`'s, which comes after.
+//!
+//! A sort's subquery may read a column its select list leaves out, `SELECT x FROM t ORDER BY (SELECT … t.k …)`: `reached`.
 //!
 //! A window aggregate's FILTER and arguments, where they work out arithmetic, are worked out under the window the same
 //! way (12-07 audit H1): DataFusion's window evaluates them itself, `+`, `-` and `*` wrapping round past a whole number's
@@ -32,6 +33,8 @@ use datafusion::logical_expr::expr::WindowFunction;
 use datafusion::logical_expr::{Case, Expr, LogicalPlan, Operator, SortExpr, WindowFunctionDefinition};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
+use crate::pushed::{open, project, subquery};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// The analyzer rule. Runs before `OneRow` and type coercion, so what it moves is typed and made one row as before.
@@ -123,14 +126,34 @@ impl AnalyzerRule for Lifted {
                     over(&w.schema, LogicalPlan::Window(Window::try_new(window, below(&w.input, lifted)?)?))?
                 }
                 LogicalPlan::Sort(s) => {
+                    let input = reached(&s)?;
                     let exprs = s.expr.into_iter().map(|o| Ok(SortExpr { expr: lift(o.expr)?, ..o })).collect::<Result<Vec<_>>>()?;
-                    over(s.input.schema(), LogicalPlan::Sort(Sort { expr: exprs, input: below(&s.input, lifted)?, fetch: s.fetch }))?
+                    over(s.input.schema(), LogicalPlan::Sort(Sort { expr: exprs, input: below(&input, lifted)?, fetch: s.fetch }))?
                 }
                 plan => plan, // (`lifts` says which)
             }))
         })
         .data()
     }
+}
+
+/// What `s` sorts, with the columns its subqueries read that the select list leaves out, where that list's own rows have them:
+/// `SELECT x FROM t ORDER BY (SELECT … t.k …)` (the planner reaches past a select list for a sort's own columns alone).
+fn reached(s: &Sort) -> Result<Arc<LogicalPlan>> {
+    let LogicalPlan::Projection(list) = s.input.as_ref() else { return Ok(s.input.clone()) };
+    let mut wants = BTreeSet::new();
+    for o in &s.expr {
+        o.expr.apply(|e| {
+            if let Some(q) = subquery(e) {
+                wants.extend(open(q)?.into_iter().map(|(c, _)| c).filter(|c| !list.schema.has_column(c) && list.input.schema().has_column(c)));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    Ok(match wants.is_empty() {
+        true => s.input.clone(),
+        false => Arc::new(project(list.input.as_ref().clone(), list.expr.iter().cloned().chain(wants.into_iter().map(Expr::Column)).collect())?),
+    })
 }
 
 /// Does `plan` hold a subquery of the outer row where DataFusion can't join it: an aggregate (not one of GROUPING SETS,

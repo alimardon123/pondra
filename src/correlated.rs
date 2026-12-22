@@ -19,7 +19,7 @@ use datafusion::common::{not_impl_err, Column, DFSchema, JoinType, Result};
 use datafusion::functions_aggregate::expr_fn::{bool_or, count};
 use datafusion::logical_expr::expr::{InSubquery, SetQuantifier};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::logical_plan::{Distinct, FetchType, Join, SkipType, Sort};
+use datafusion::logical_expr::logical_plan::{Distinct, FetchType, Join, SkipType};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{lit, not, when, BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator, Subquery};
 use datafusion::optimizer::analyzer::AnalyzerRule;
@@ -87,12 +87,6 @@ fn step(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
             return if marked.is_some() && stock(Asks::Lateral, s, j.left.schema())? { Ok(None) } else { beside(j, s, names) };
         }
     }
-    if let LogicalPlan::Sort(s) = p {
-        if let Some(wider) = reaching(s)? {
-            let sorted = step(&wider, names)?.unwrap_or(wider);
-            return only(sorted, p.schema()).map(Some);
-        }
-    }
     let scope: Vec<&DFSchema> = p.inputs().iter().map(|i| i.schema().as_ref()).collect();
     let on = matches!(p, LogicalPlan::Join(_));
     let mut any = false;
@@ -106,27 +100,6 @@ fn step(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
         LogicalPlan::Join(j) => joined(j, names),
         _ => valued(p, names),
     }
-}
-
-/// `s` over the columns its subqueries read that the select list under it leaves out, where that list's own rows have them:
-/// `SELECT x FROM t ORDER BY (SELECT … t.k …)` (the planner reaches past a select list for a sort's own columns alone).
-fn reaching(s: &Sort) -> Result<Option<LogicalPlan>> {
-    let LogicalPlan::Projection(list) = s.input.as_ref() else { return Ok(None) };
-    let mut wants = vec![];
-    for o in &s.expr {
-        o.expr.apply(|e| {
-            if let Some(s) = subquery(e) {
-                wants.extend(open(s)?.into_iter().map(|(c, _)| c).filter(|c| !list.schema.has_column(c) && list.input.schema().has_column(c)));
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-    }
-    let wants: BTreeSet<Column> = wants.into_iter().collect();
-    if wants.is_empty() {
-        return Ok(None);
-    }
-    let wider = project(list.input.as_ref().clone(), list.expr.iter().cloned().chain(wants.into_iter().map(Expr::Column)).collect())?;
-    Ok(Some(LogicalPlan::Sort(Sort { input: Arc::new(wider), ..s.clone() })))
 }
 
 /// Whether `e` holds a subquery this rule takes, in a step whose inputs have `scope`. DataFusion takes none in a join's ON.

@@ -129,9 +129,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    fails, two types in a column, a session's own settings) is planned. Only how the batch is made changes,
    never where it goes. `cargo test --lib literals` compares both paths value by value.
 403. **A lateral over a function's rows is one unnest pass** (`lateral.rs`): `FROM t, f(t.x)`, `CROSS JOIN
-   LATERAL`, `LEFT JOIN LATERAL … ON true` padded with NULL. Any other lateral stays DataFusion's. A
-   function's rows over an outer query's column are refused by name, never left to the physical planner.
-   `harness.py lateral`.
+   LATERAL`, `LEFT JOIN LATERAL … ON true` padded with NULL. Any other subquery that reads the outer row, a
+   LATERAL's too, is DataFusion's where it joins one right (`correlated::stock`), and else is written to run
+   once for all of the outer rows (`correlated.rs`, `pushed.rs`). Outer rows it reads twice must be the same
+   each time (`steady.rs`), or it is refused. `harness.py lateral`, `tests/forms/correlated.slt`.
 415. **A number with an exponent is a whole decimal, and what a query is said to give is what it gives**
    (`optimize::WholeLiterals`, `query::run_schema`). DataFusion types `1e15` as a decimal of negative scale:
    Arrow's cast to a float divides by `10^scale` (`CAST(1e15 AS DOUBLE)` was `9.999999999999999e14`) and
