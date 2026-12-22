@@ -3608,12 +3608,16 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     };
     kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
     let bytes = |rows: &[RecordBatch]| rows.iter().map(RecordBatch::get_array_memory_size).sum::<usize>();
-    if matches!(stmt, Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Merge(_)) {
-        with_txn(|t| insert_room(t, bytes(&new), || crate::store::memory_limit() / 4)).transpose()?;
-    }
+    let inserts = matches!(stmt, Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Merge(_));
+    with_own(|t| {
+        if let Some(i) = &mut t.implicit {
+            i.held += bytes(&old) + bytes(&new);
+        }
+        if inserts { insert_room(t, bytes(&new), || crate::store::memory_limit() / 4) } else { Ok(()) }
+    })?
+    .transpose()?;
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
-    with_txn(|t| if let Some(i) = &mut t.implicit { i.held += bytes(&old) + bytes(&new) });
     keep(&name, &stored, old, new, writer.rules(), at, keys, &id)?;
     Ok(Some(out))
 }
@@ -3871,10 +3875,14 @@ fn note(r: &mut Reads, keys: Option<Keys>, at: u64, c: Option<&Changes>, by: Opt
         r.floor = Some(r.floor.map_or(at, |f| f.min(at)));
         return;
     };
-    let mut taken = HashSet::new(); // (a table without a key: the ids of its rows the transaction changed)
+    // (a table without a key: which of these rows the transaction took away before. They are looked for in the ids it keeps, no
+    // text made of those: after a DELETE of millions this runs at each statement, under the book's lock)
+    let mut taken = HashSet::new();
     if let (Some(_), None, Some(c)) = (r.floor, by, c) {
-        for ids in c.old.iter().filter_map(|b| b.column_by_name(crate::text::ROW_ID)) {
-            taken.extend(ids.as_primitive::<Int64Type>().iter().flatten().map(|i| i.to_string()));
+        let mut asked: Vec<i64> = keys.iter().filter(|k| !r.keys.contains_key(*k)).filter_map(|k| k[0].parse().ok()).collect();
+        asked.sort_unstable();
+        for ids in c.old.iter().filter(|_| !asked.is_empty()).filter_map(|b| b.column_by_name(crate::text::ROW_ID)) {
+            taken.extend(ids.as_primitive::<Int64Type>().iter().flatten().filter(|i| asked.binary_search(i).is_ok()).map(|i| i.to_string()));
         }
     }
     let changed = |k: &[String]| {
@@ -3885,7 +3893,7 @@ fn note(r: &mut Reads, keys: Option<Keys>, at: u64, c: Option<&Changes>, by: Opt
             }
     };
     for k in keys {
-        let earlier = r.keys.get(&k).copied().or(r.floor.filter(|_| changed(&k))).map_or(at, |p| p.min(at));
+        let earlier = r.keys.get(&k).copied().or_else(|| r.floor.filter(|_| changed(&k))).map_or(at, |p| p.min(at));
         r.keys.insert(k, earlier);
     }
 }
