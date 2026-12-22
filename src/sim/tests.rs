@@ -1565,9 +1565,9 @@ async fn a_followers_change_says_its_sessions_numbers() {
 }
 
 /// A `statement_timeout` that comes at any moment of a write, sent to its leader or to a member that follows it: 57014 is said
-/// only of what was never written, and what is there said it went in. Each bucket call and each call between the members
-/// takes its time, so the timeouts fall before the commits, in them and after them; a follower's change is worked out by its
-/// leader, which its timeout stops there (`landing::post`).
+/// only of what was never written, and what is there said it went in. Working a write out, each bucket call and each call between
+/// the members take their time, so the timeouts fall before the commits, in them and after them; a follower's change is worked
+/// out by its leader, which its timeout stops there (`landing::post`).
 #[tokio::test(start_paused = true)]
 async fn a_write_its_timeout_stopped_was_never_written() {
     for seed in seeds() {
@@ -1586,8 +1586,8 @@ async fn a_write_its_timeout_stopped_was_never_written() {
         for n in 0..90 {
             let (m, session) = (n % 2, format!("the-timed-session-{n:02}"));
             let (before, write) = match n % 3 {
-                0 => ("SELECT 1".to_string(), format!("INSERT INTO t VALUES ({n})")),
-                1 => ("SELECT 1".to_string(), format!("UPDATE u SET v = v + 1 WHERE k = {n}")),
+                0 => ("SELECT 1".to_string(), format!("INSERT INTO t SELECT {n} + length(s) FROM (SELECT pg_sleep(0.1) AS s) AS slept")),
+                1 => ("SELECT 1".to_string(), format!("UPDATE u SET v = v + 1 + length(pg_sleep(0.1)) WHERE k = {n}")),
                 _ => (format!("BEGIN; INSERT INTO t VALUES ({n})"), "COMMIT".to_string()),
             };
             for sql in [before, format!("SET statement_timeout = '{}ms'", 1 + n * 37 % 300)] {

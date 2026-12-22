@@ -961,7 +961,7 @@ pub(crate) async fn unreadable(app: &App, read: &str, scope: &crate::rights::Sco
     };
     match left {
         Ok(text) => text.is_some_and(|text| crate::sys::planned(&text).map_or(true, |text| crate::parsed::refuses(&text))),
-        Err(e) => matches!(e.downcast_ref::<datafusion::error::DataFusionError>(), Some(datafusion::error::DataFusionError::SQL(..))),
+        Err(e) => crate::codes::of(&e) == "42601",
     }
 }
 

@@ -209,7 +209,7 @@ pub fn of_postgres(sql: &str, executes: impl FnOnce(&str) -> anyhow::Result<Stri
                 match (name.as_str(), value.as_str()) {
                     ("format", "text") => json = false,
                     ("format", "json") => json = true,
-                    ("format", "xml" | "yaml") => return Err(coded("0A000", format!("EXPLAIN (FORMAT {value}) isn't given here: FORMAT JSON or TEXT is"))),
+                    ("format", "xml" | "yaml") => return Err(coded("0A000", format!("EXPLAIN (FORMAT {value}) isn't given here: use FORMAT JSON or FORMAT TEXT"))),
                     ("format", _) => return Err(coded("22023", format!("unrecognized value for EXPLAIN option \"format\": \"{value}\""))),
                     ("analyze", _) => analyze = on,
                     ("generic_plan", _) => open = on,
@@ -218,7 +218,7 @@ pub fn of_postgres(sql: &str, executes: impl FnOnce(&str) -> anyhow::Result<Stri
                 }
             }
             if analyze && json {
-                return Err(coded("0A000", "EXPLAIN (ANALYZE, FORMAT JSON) isn't given here: EXPLAIN ANALYZE runs the query and says its numbers as text, FORMAT JSON says its plan"));
+                return Err(coded("0A000", "EXPLAIN (ANALYZE, FORMAT JSON) isn't given here: use EXPLAIN ANALYZE for what its run took, as text, or EXPLAIN (FORMAT JSON) for its plan"));
             }
             head = Some(if analyze { "EXPLAIN ANALYZE " } else { "EXPLAIN " });
         }
@@ -239,7 +239,7 @@ pub fn of_postgres(sql: &str, executes: impl FnOnce(&str) -> anyhow::Result<Stri
     };
     let query = plain(&text, None);
     if json && query.is_none() && operation(&text).is_none() {
-        return Err(coded("0A000", "EXPLAIN (FORMAT JSON) takes a query, or an INSERT, an UPDATE, a DELETE or a MERGE"));
+        return Err(coded("0A000", "EXPLAIN (FORMAT JSON) takes a query, or an INSERT, an UPDATE, a DELETE or a MERGE: give it one of them"));
     }
     Ok(Asked { text, query, json, open })
 }
@@ -286,7 +286,8 @@ pub async fn in_postgres_json(state: &datafusion::execution::SessionState, plan:
 /// `plan` as a step of Postgres's JSON plan, `parent` its relationship to the step above: its kind by Postgres's name for it
 /// (what a plan viewer draws it by), the rows it is expected to give (`rows`) as its cost too, as `in_postgres_shape` says
 /// them, and its columns (`origin`). What only names, picks or filters another step's rows is no step of its own in Postgres,
-/// but said on that one, so the first step of a query that joins is its join.
+/// but said on that one, so the first step of a query that joins is its join; and a table of the lake is one Seq Scan, whatever
+/// steps read it (`of_the_lake`).
 #[cfg(feature = "doors")]
 fn step<'a>(state: &'a datafusion::execution::SessionState, plan: &'a datafusion::logical_expr::LogicalPlan, parent: Option<&'static str>) -> futures::future::BoxFuture<'a, serde_json::Value> {
     use datafusion::common::JoinType;
@@ -297,6 +298,7 @@ fn step<'a>(state: &'a datafusion::execution::SessionState, plan: &'a datafusion
         loop {
             at = match at {
                 P::Projection(p) => p.input.as_ref(),
+                P::SubqueryAlias(a) if of_the_lake(a) => break,
                 P::SubqueryAlias(a) => {
                     alias = Some(a.alias.table());
                     a.input.as_ref()
@@ -311,6 +313,12 @@ fn step<'a>(state: &'a datafusion::execution::SessionState, plan: &'a datafusion
         let mut inputs = at.inputs();
         let mut own = vec![]; // (what a step of its kind says besides)
         let kind = match at {
+            P::SubqueryAlias(a) => {
+                filters.extend(filters_of(a));
+                own.extend([("Relation Name", json!(a.alias.table())), ("Alias", json!(alias.unwrap_or(a.alias.table())))]);
+                inputs = vec![];
+                "Seq Scan".to_string()
+            }
             P::TableScan(s) => {
                 filters.extend(s.filters.iter().map(expression));
                 let table = crate::ext_names::readable(s.table_name.table());
@@ -394,6 +402,52 @@ fn step<'a>(state: &'a datafusion::execution::SessionState, plan: &'a datafusion
     })
 }
 
+/// Is `a` a table of the lake, by the name its FROM gives it? The steps below it (its files, its log's tail, which row of a key
+/// is its last) read tables with no name, by names of their own (`__tail`), and none of the query's.
+#[cfg(feature = "doors")]
+fn of_the_lake(a: &datafusion::logical_expr::SubqueryAlias) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::logical_expr::{LogicalPlan as P, UNNAMED_TABLE};
+    let (mut reads, mut named) = (false, a.alias.table().starts_with("__"));
+    let _ = a.input.apply(|p| {
+        match p {
+            P::TableScan(s) => (reads, named) = (true, named || s.table_name.table() != UNNAMED_TABLE),
+            P::SubqueryAlias(under) => named |= !under.alias.table().starts_with("__"),
+            _ => {}
+        }
+        Ok(if named { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    reads && !named
+}
+
+/// What the steps that read `table`, one of the lake's, keep of its rows by its own columns, each said once by its name.
+#[cfg(feature = "doors")]
+fn filters_of(table: &datafusion::logical_expr::SubqueryAlias) -> Vec<String> {
+    use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+    use datafusion::common::Column;
+    use datafusion::logical_expr::{Expr, LogicalPlan as P};
+    let mut said = vec![];
+    let _ = table.input.apply(|p| {
+        let all = match p {
+            P::TableScan(s) => &s.filters[..],
+            P::Filter(f) => std::slice::from_ref(&f.predicate),
+            _ => &[],
+        };
+        for e in all.iter().filter(|e| e.column_refs().iter().all(|c| table.schema.has_column_with_unqualified_name(&c.name))) {
+            let named = e.clone().transform(|e| Ok(match e {
+                Expr::Column(c) => Transformed::yes(Expr::Column(Column::new(Some(table.alias.clone()), c.name))),
+                e => Transformed::no(e),
+            }));
+            let one = named.map(|e| expression(&e.data)).unwrap_or_default();
+            if !one.is_empty() && !said.contains(&one) {
+                said.push(one);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    said
+}
+
 /// The rows `plan` is expected to give, by the statistics of the plan that would run it; 1000 where nothing is known, as
 /// `in_postgres_shape` says.
 #[cfg(feature = "doors")]
@@ -419,6 +473,7 @@ fn origin(plan: &datafusion::logical_expr::LogicalPlan, i: usize) -> String {
             Expr::Column(c) => p.input.schema().maybe_index_of_column(&c).map_or_else(own, |at| origin(&p.input, at)),
             made => expression(&made),
         },
+        P::SubqueryAlias(a) if of_the_lake(a) => own(),
         P::SubqueryAlias(a) => {
             let mut under = a.input.as_ref();
             while let P::Filter(f) = under {

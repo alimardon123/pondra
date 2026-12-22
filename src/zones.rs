@@ -1363,7 +1363,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_in_utc_has_no_step_of_its_zone() {
         for zone in ["UTC", "+00:00", "Etc/UTC"] {
-            let sql = "SELECT CAST(tz AS DATE), CAST(tz AS TIMESTAMP), CAST(s AS TIMESTAMPTZ), date_trunc('day', tz), tz + INTERVAL '1 day', tz - ts FROM t WHERE tz > ts AND tz >= DATE '2024-03-01'";
+            let sql = "SELECT CAST(tz AS DATE) AS a, CAST(tz AS TIMESTAMP) AS b, CAST(s AS TIMESTAMPTZ) AS c, date_trunc('day', tz), tz + INTERVAL '1 day', tz - ts FROM t WHERE tz > ts AND tz >= DATE '2024-03-01'";
             let plan = plan_in(zone, sql).await;
             assert!(!plan.contains("pondra_session") && !plan.contains("pondra_at_time_zone"), "{zone}: {plan}");
         }

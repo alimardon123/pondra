@@ -215,12 +215,13 @@ fn type_function(t: &PgType, f: &str) -> String {
     }
 }
 
-/// Every type function `pg_type` names, as rows of `pg_proc` in `pg_catalog`: Npgsql joins
+/// Every function `pg_type` and `pg_am` name, as rows of `pg_proc` in `pg_catalog`: Npgsql joins
 /// `pg_proc` on a type's `typreceive` to learn which types are arrays (`array_recv`).
 fn type_functions() -> Vec<String> {
     let mut all: Vec<String> = TYPES.iter().flat_map(|t| ["in", "out", "recv", "send"].map(|f| type_function(t, f))).collect();
     all.extend(["array_in", "array_out", "array_recv", "array_send"].map(String::from));
     all.extend(["enum_in", "enum_out", "enum_recv", "enum_send"].map(String::from)); // (an enum type's, `types.rs`)
+    all.extend(["heap_tableam_handler", "bthandler"].map(String::from)); // (`pg_am`'s, which pg_dump casts to regproc)
     all.sort();
     all.dedup();
     all

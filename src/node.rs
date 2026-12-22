@@ -16512,12 +16512,12 @@ mod tests {
             let (failed, set) = both("SELECT pg_sleep(1); SELECT 1/0", "SET lock_timeout = '3s'").await;
             assert!(failed.is_err() && set.is_ok(), "{failed:?}, {set:?}");
             assert_eq!(now("SHOW lock_timeout").await, "3s", "the other request's error undoes none of it");
-            let (_, tenant) = both("SET LOCAL lock_timeout = '1s'; SELECT pg_sleep(1)", "SELECT pg_sleep(1); SET LOCAL app.tenant = 'b'; SELECT current_setting('app.tenant')").await;
+            let (_, tenant) = both("SET LOCAL lock_timeout = '1s'; SELECT pg_sleep(1)", "SELECT pg_sleep(1); SET LOCAL app.tenant = 'b'; SHOW app.tenant").await;
             assert_eq!(tenant.unwrap(), "b", "its own block outlasts the other's");
             let (_, set) = both("SET LOCAL lock_timeout = '1s'; SELECT pg_sleep(1)", "SET timezone = 'Europe/Amsterdam'").await;
             set.unwrap();
             assert_eq!((now("SHOW lock_timeout").await.as_str(), now("SHOW timezone").await.as_str()), ("3s", "Europe/Amsterdam"), "an end puts back what its own request SET");
-            assert_eq!(now("SELECT current_setting('app.tenant')").await, "");
+            assert_eq!(now("SHOW app.tenant").await, "");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
