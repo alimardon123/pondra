@@ -326,6 +326,9 @@ pub async fn keep(lake: &Lake, path: &str, bytes: &bytes::Bytes, by: &str) -> an
                 eprintln!("{path}: saved again, but its deletion's note not let go: {e:#}"); // (`deleted` passes a file that is there by)
             }
         }
+        if let Err(e) = let_go_in_time(&lake).await {
+            eprintln!("the files deleted long ago not let go: {e:#}");
+        }
     });
     Ok(())
 }
@@ -441,6 +444,7 @@ pub struct Deleted {
     pub at_ms: u64,
     pub by: String,
     pub bytes: u64, // (its newest version's, which UNDROP FILE brings back)
+    version: String, // (that version's id, its note's name)
 }
 
 impl Deleted {
@@ -463,7 +467,7 @@ pub async fn deleted(lake: &Lake) -> anyhow::Result<Vec<Deleted>> {
             }
         }
     }
-    let read = |(path, (_, at)): (String, (String, object_store::path::Path))| async move {
+    let read = |(path, (version, at)): (String, (String, object_store::path::Path))| async move {
         use object_store::ObjectStoreExt;
         let file = format!("files/{path}");
         let (there, note) = futures::join!(lake.version(&file), async { lake.store.get(&at).await?.bytes().await });
@@ -477,11 +481,49 @@ pub async fn deleted(lake: &Lake) -> anyhow::Result<Vec<Deleted>> {
                 return None;
             }
         };
-        Some(Deleted { path, at_ms: note.at, by: note.by, bytes: note.bytes })
+        Some(Deleted { path, at_ms: note.at, by: note.by, bytes: note.bytes, version })
     };
     let mut out: Vec<Deleted> = futures::stream::iter(newest).map(read).buffer_unordered(16).filter_map(|d| async { d }).collect().await;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+/// When this node last looked for a lake's deleted files whose time is up (`let_go_in_time`).
+#[derive(Default)]
+pub(crate) struct Looked(std::sync::atomic::AtomicU64);
+
+impl crate::lake_state::LakeState for Looked {
+    const NAME: &'static str = "deleted_files";
+    const ABOUT: &'static str = "when its deleted files were last looked through for those kept long enough (after a save, hourly at most)";
+    fn make() -> Self { Looked::default() }
+}
+
+/// The deleted files kept long enough go after a save (`keep`), as a file's oldest versions do, looked for once an hour at
+/// most: nothing lists the notes on a schedule (principle 7).
+async fn let_go_in_time(lake: &Lake) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = crate::log::now_ms();
+    if lake.state::<Looked>()?.0.fetch_update(Relaxed, Relaxed, |was| (was + 3_600_000 <= now).then_some(now)).is_ok() {
+        let_go_deleted(lake, now).await?;
+    }
+    Ok(())
+}
+
+/// The deleted files whose time is up at `now` (`Deleted::kept_until`) let go: every version up to the one the note names,
+/// then the note. A version saved since is the file's next life, and stays. It answers which went.
+async fn let_go_deleted(lake: &Lake, now: u64) -> anyhow::Result<Vec<String>> {
+    use object_store::ObjectStoreExt;
+    let mut gone = vec![];
+    for d in deleted(lake).await?.into_iter().filter(|d| d.kept_until() <= now) {
+        let path = format!("files/{}", d.path);
+        for v in versions(lake, &path).await?.iter().filter(|v| !v.id.contains('/') && v.id <= d.version) {
+            lake.store.delete(&object_store::path::Path::from(format!("{}{}", kept_at(&path), v.id))).await?;
+        }
+        lake.store.delete(&object_store::path::Path::from(format!("{}{}", noted_at(&path), d.version))).await?;
+        forget_deleted(lake, &path, &d.version).await?; // (and its earlier deletions')
+        gone.push(d.path);
+    }
+    Ok(gone)
 }
 
 /// `UNDROP FILE 'path'`: a deleted file's newest version made the file again (kept as its newest save, as `?restore=`
@@ -571,5 +613,17 @@ mod tests {
         forget_deleted(&lake, "files/notes/a.txt", &second).await.unwrap();
         let gone = deleted(&lake).await.unwrap();
         assert_eq!((gone.len(), gone[0].bytes), (1, 5), "the later deletion's note, of the third version (5 bytes)");
+
+        // (12-22 hunt G4: kept for its days, then let go with every version, but for one saved since)
+        remove(&lake, "b.txt", by).await.unwrap();
+        let until = deleted(&lake).await.unwrap().iter().map(Deleted::kept_until).max().unwrap();
+        let kept = |path: &'static str| { let lake = &lake; async move { versions(lake, path).await.unwrap().into_iter().map(|v| v.who).collect::<Vec<_>>() } };
+        assert_eq!(let_go_deleted(&lake, gone[0].kept_until() - 1).await.unwrap(), Vec::<String>::new());
+        let since = format!("{}{:013}.later", kept_at("files/b.txt"), crate::log::now_ms() + 1_000);
+        lake.store.put(&object_store::path::Path::from(since), bytes::Bytes::from_static(b"again").into()).await.unwrap();
+        assert_eq!(let_go_deleted(&lake, until).await.unwrap(), ["b.txt", "notes/a.txt"]);
+        assert!(deleted(&lake).await.unwrap().is_empty() && noted().await == 0, "no note is left");
+        assert!(kept("files/notes/a.txt").await.is_empty(), "nor a version of it");
+        assert_eq!(kept("files/b.txt").await, ["later"], "one saved since is its next life's");
     }
 }

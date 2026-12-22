@@ -352,6 +352,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::auth::Guesses>();
             states.add::<crate::app::Retention>();
             states.add::<crate::backup::Tended>();
+            states.add::<crate::files::Looked>();
             states.add::<crate::host::MeasureViews>();
             states.add::<crate::ddl::Attached>();
             states.add::<crate::audit::Audit>();
