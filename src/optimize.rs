@@ -24,6 +24,17 @@ use datafusion::prelude::SessionConfig;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// The node's own values of DataFusion's options (`PONDRA_SQL_OPTIONS`, `name=value` with commas between), read and parsed once
+/// a process, whose setting it is: a session is made with them (`config`), and what no plan reads, a point UPDATE's zone, a
+/// COPY's batch, a key looked up, asks them for itself at each (`set::clock`), for no look at the environment.
+pub fn options() -> &'static [(String, String)] {
+    static OPTIONS: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| options_in(&crate::env::get("PONDRA_SQL_OPTIONS").unwrap_or_default()));
+    &OPTIONS
+}
+
+/// The options a text writes, in its order: where one is written twice, the last is the one a session keeps.
+fn options_in(text: &str) -> Vec<(String, String)> { text.split(',').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect() }
+
 /// Engine settings, before the user's own (`PONDRA_SQL_OPTIONS`, DataFusion's names):
 /// - `0.06 + 0.01` is the exact decimal 0.07, as in the SQL standard (and DuckDB, Postgres), not a
 ///   float a hair below it;
@@ -32,7 +43,6 @@ use std::sync::Arc;
 /// - a join whose smaller side is under 128 MB and 4 million rows builds one hash table that every thread probes,
 ///   instead of shuffling both sides by key (`SharedBuilds` hashes the ones whose sides are close in size).
 pub fn config(mut config: SessionConfig) -> SessionConfig {
-    let user = crate::env::get("PONDRA_SQL_OPTIONS").unwrap_or_default();
     let defaults = format!("datafusion.sql_parser.parse_float_as_decimal=true,\
         datafusion.sql_parser.collect_spans=true,\
         datafusion.execution.time_zone=+00:00,\
@@ -74,8 +84,9 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     // 179 ms, not 137. TPC-H's partial aggregates hold fewer (lineitem by order 25%) and run as they did; of TPC-DS's 99,
     // q47 and q65 skip now, 2-4% faster. `logs/round36/partial-aggregation.json`. A spread query's stages keep DataFusion's
     // 80%, `spmd::stage_ctx`)
-    for (k, v) in defaults.split(',').chain(user.split(',')).filter_map(|kv| kv.trim().split_once('=')) {
-        if k.trim() == "datafusion.sql_parser.dialect" && crate::languages::get().named(v).is_some() {
+    let own = options().iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    for (k, v) in defaults.split(',').filter_map(|kv| kv.trim().split_once('=')).chain(own) {
+        if k == "datafusion.sql_parser.dialect" && crate::languages::get().named(v).is_some() {
             continue; // (`spark`: the node's language, whose statements are read as they arrive, `set::language`; DataFusion reads their print)
         }
         config = config.set_str(k, v);
@@ -3630,6 +3641,16 @@ mod tests {
     use super::*;
     use datafusion::arrow::datatypes::Schema;
     use datafusion::prelude::{col, lit};
+
+    /// The node's options are parsed once, for its sessions and for what asks one outside a plan (`set::clock`, each point
+    /// UPDATE's): the same list each time, its names and values without the spaces round them.
+    #[test]
+    fn the_nodes_options_are_read_once() {
+        assert!(std::ptr::eq(options(), options()));
+        let two = options_in("datafusion.execution.time_zone = Asia/Karachi, x.y=a=b,,nothing");
+        assert_eq!(two, [("datafusion.execution.time_zone".to_string(), "Asia/Karachi".to_string()), ("x.y".into(), "a=b".into())]);
+        assert!(options_in("").is_empty());
+    }
 
     /// The shared looks find a step anywhere: `any_step` a join in a subquery's plan (`eliminate_join`'s look,
     /// `query::KeepGuarded`), `any_exec` a node under others. `FloatsWin` says whether it changed a plan (`Looked` asks its

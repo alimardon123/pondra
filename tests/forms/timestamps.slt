@@ -130,3 +130,45 @@ query I
 SELECT count(*) FROM written WHERE ts = '2024-01-02 03:04:05+02' AND iv = CAST('5' AS INTERVAL)
 ----
 1
+
+# A time of day begins again each day, so the first and the last time a file or a batch holds say nothing of the times of day
+# between them (03-01 09:00 to 03-02 08:00 was read as 09:00 to 08:00, which holds none); nor do a number's as a boolean
+
+statement ok
+CREATE TABLE days (k INT, ts TIMESTAMP, n INT)
+
+statement ok
+INSERT INTO days VALUES (1, '2024-03-01 09:00', -5), (2, '2024-03-01 10:00', 0), (3, '2024-03-02 08:00', 5)
+
+query I
+SELECT k FROM days WHERE ts::time = '10:00'
+----
+2
+
+query I
+SELECT k FROM days WHERE ts::time >= '09:00' ORDER BY k
+----
+1
+2
+
+query I
+SELECT k FROM days WHERE n::boolean IS NOT DISTINCT FROM false
+----
+2
+
+query I
+SELECT k FROM days WHERE ts::date = '2024-03-02'
+----
+3
+
+query I
+SELECT k FROM (SELECT * FROM days ORDER BY ts LIMIT 3) d ORDER BY ts::time
+----
+3
+1
+2
+
+query TT
+SELECT CAST(min(ts::time) AS VARCHAR), CAST(max(ts::time) AS VARCHAR) FROM days
+----
+08:00:00 10:00:00

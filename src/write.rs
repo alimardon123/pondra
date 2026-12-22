@@ -1331,11 +1331,22 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
     // (what the statement declares, read from its AST alone: `rules/create.rs`, refused in the order a node always has)
     let mut d = crate::rules::create::declared(c)?;
     if let Some(zone) = crate::set::clock() {
-        // (a time a DEFAULT writes is the instant its maker's session reads: a DEFAULT is worked out in UTC for every writer)
+        // (a time a DEFAULT or a CHECK writes is the instant its maker's session reads: both are worked out in UTC for every
+        // writer)
         for (c, text) in d.defaults.iter_mut() {
             let told = columns.iter().find(|(n, _)| n == c).and_then(|(_, t)| crate::zones::default_in(text, t, &zone));
             if let Some(told) = told {
                 *text = told;
+            }
+        }
+        let checks: Vec<&mut String> = d.checks.iter_mut().map(|(_, c)| c).chain(d.expect.iter_mut().map(|e| &mut e.check)).collect();
+        if !checks.is_empty() {
+            let schema = crate::answer::schema(&columns)?;
+            let schema = datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
+            for check in checks {
+                if let Some(told) = Box::pin(condition_told(from, &schema, check, &zone)).await {
+                    *check = told;
+                }
             }
         }
     }
@@ -3511,27 +3522,116 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<S
     Ok(crate::txn::as_one(app, job, false, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
 }
 
-/// `stmt` with the time an ALTER … SET DEFAULT writes for a TIMESTAMPTZ column as the instant this session reads it at, as a
-/// CREATE TABLE's (`create_spec`): what keeps it, the leader or this transaction, isn't told the session's zone.
-async fn default_told(lake: &Lake, mut stmt: Stmt) -> Result<Stmt> {
+/// `stmt` with each time it keeps for others to read as the instant this session reads it at, as Postgres keeps a constant: one
+/// an ALTER … SET DEFAULT writes for a TIMESTAMPTZ column (as a CREATE TABLE's, `create_spec`), and those in a view's query, a
+/// CHECK, a grant's filter and a partial index's condition (`zones::Constants`). What keeps them, the leader or this transaction, isn't told the session's
+/// zone, and who reads them is in another. (A routine's and a task's text is a program, read in the zone of whoever runs it.)
+async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal) -> Result<Stmt> {
+    use crate::constraints::Change as Rule;
     use crate::ddl::{Change, Ddl};
+    use crate::users::{Change as Right, On};
+    fn innermost(d: &mut Ddl) -> &mut Ddl {
+        match d {
+            Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => innermost(then),
+            d => d,
+        }
+    }
     let Stmt::Ddl(ds) = &mut stmt else { return Ok(stmt) };
     for d in ds {
-        let Ddl::AlterColumn { table, column, change: Change::Default(Some(text)) } = d else { continue };
         let Some(zone) = crate::set::clock() else { break };
-        let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue }; // (the ALTER says why)
-        let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
-        let told = meta.stored(column).and_then(|c| meta.col(c)).and_then(|c| crate::zones::default_in(text, &c.dtype, &zone));
-        if let Some(told) = told {
-            *text = told;
+        match innermost(d) {
+            Ddl::AlterColumn { table, column, change: Change::Default(Some(text)) } => {
+                let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue }; // (the ALTER says why)
+                let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
+                let told = meta.stored(column).and_then(|c| meta.col(c)).and_then(|c| crate::zones::default_in(text, &c.dtype, &zone));
+                if let Some(told) = told {
+                    *text = told;
+                }
+            }
+            Ddl::Constraint { table, change: Rule::AddCheck(_, check) | Rule::AddRule(crate::rules::Expect { check, .. }) }
+            | Ddl::Index(crate::index::Change::Create { table, predicate: Some(check), .. })
+            | Ddl::Users(Right::Grant { on: On::Table(table), rows: Some(check), .. } | Right::Revoke { on: On::Table(table), rows: Some(check), .. }) => {
+                let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
+                let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
+                let columns = crate::answer::schema_of(meta.star().iter().map(|(c, t)| (c.as_str(), t.as_str())))?;
+                let columns = datafusion::common::DFSchema::try_from(columns.as_ref().clone())?;
+                if let Some(told) = Box::pin(condition_told(lake, &columns, check, &zone)).await {
+                    *check = told;
+                }
+            }
+            Ddl::CreateView { sql, text, .. } => Box::pin(view_told(lake, sql, text, None, &zone, &by.scope)).await,
+            Ddl::CreateMaterialized { sql, text, options, .. } => Box::pin(view_told(lake, sql, text, options.get_mut("expect"), &zone, &by.scope)).await,
+            _ => {}
         }
     }
     Ok(stmt)
 }
 
+/// `condition` (a CHECK's, a grant's filter) over a table's `columns`, its times as the instants a session in `zone` reads
+/// (`zones::Constants`). None: as it is, a condition that doesn't plan too, which what keeps it refuses in its own words.
+async fn condition_told(lake: &Lake, columns: &datafusion::common::DFSchema, condition: &str, zone: &str) -> Option<String> {
+    let constants = crate::zones::Constants::of(condition, zone)?;
+    let ctx = crate::set::planned_in(crate::row_filter::filters_ctx(&lake.session_with(1)), zone).await.ok()?;
+    let e = ctx.parse_sql_expr(&crate::row_filter::read_by_none(&constants.stood_in()).ok()?, columns).ok()?;
+    let e = crate::rules::fit::analyzed(&ctx, e, columns).ok()?;
+    let mut texts = std::collections::HashSet::new();
+    crate::zones::constants_in(&e, &mut texts).ok()?;
+    constants.told(&constants.read(&texts))
+}
+
+/// A view's query `sql`, its author's `text` of it (`authored.rs`) and a materialized view's `checks` on its rows (its option,
+/// JSON), their times as the instants this session, in `zone`, reads (`zones::Constants`). A query that doesn't plan is as it
+/// is: what makes the view refuses it in its own words. A `text` whose times don't stand as the query's do is left too, and
+/// then isn't the query's (`authored::proved`): the view is shown as its query reads.
+pub(crate) async fn view_told(lake: &Lake, sql: &mut String, text: &mut Option<String>, checks: Option<&mut String>, zone: &str, scope: &crate::rights::Scope) {
+    let asked = sql.clone();
+    let mut constants = crate::zones::Constants::of(&asked, zone);
+    let checks = checks.filter(|c| c.contains('\''));
+    if constants.is_none() && checks.is_none() {
+        return;
+    }
+    let mut plan = analyzed_view(lake, constants.as_ref().map_or_else(|| asked.clone(), |c| c.stood_in()), scope).await;
+    if plan.is_err() && constants.is_some() {
+        // (a query that groups by a condition on a time writes it twice, and means one)
+        constants = constants.map(|c| c.alike());
+        plan = analyzed_view(lake, constants.as_ref().map_or_else(|| asked.clone(), |c| c.stood_in()), scope).await;
+    }
+    let Ok(plan) = plan else { return };
+    if let Some(checks) = checks {
+        let mut all: Vec<crate::rules::Expect> = serde_json::from_str(checks).unwrap_or_default();
+        for e in all.iter_mut() {
+            if let Some(told) = condition_told(lake, plan.schema(), &e.check, zone).await {
+                e.check = told;
+            }
+        }
+        if let (false, Ok(told)) = (all.is_empty(), serde_json::to_string(&all)) {
+            *checks = told;
+        }
+    }
+    let Some(constants) = constants else { return };
+    let read = constants.read(&crate::zones::constants_of(&plan));
+    if let Some(told) = constants.told(&read) {
+        let theirs = text.as_deref().and_then(|t| crate::zones::Constants::of(t, zone).filter(|c| c.same_as(&constants))?.told(&read));
+        if theirs.is_some() {
+            *text = theirs;
+        }
+        *sql = told;
+    }
+}
+
+/// A view's query as its session analyzes it, for its columns and the types its constants are read as (`view_told`).
+async fn analyzed_view(lake: &Lake, sql: String, scope: &crate::rights::Scope) -> Result<datafusion::logical_expr::LogicalPlan> {
+    let expanded = crate::routines::expand(lake, &sql, scope).await?;
+    let planned = crate::sys::planned(&expanded)?;
+    let ctx = crate::query::for_printed(session_for(lake, &planned, "", None, scope).await?);
+    let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
+    let state = ctx.state();
+    Ok(state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?)
+}
+
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
-    let stmt = default_told(&app.lake, stmt).await?;
+    let stmt = constants_told(&app.lake, stmt, by).await?;
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.
     // (a CREATE TABLE in a transaction, and the DROP TABLE of one it made: the transaction's own until COMMIT)
@@ -4760,20 +4860,20 @@ pub(crate) async fn to_leader(lake: &Lake, by: Option<crate::log::By>) -> Option
 /// The change `sql` for `target`'s leader, which plans it as this session would: with who made its rows, and what the session
 /// set that can change what it writes (`set::sent`). `DELETE FROM t WHERE at < '2024-01-02 00:00'` planned in UTC removes other
 /// rows than a session in Karachi means, and `ORDER BY v LIMIT 1` picks another row where NULLs come last. A leader from before
-/// `format::AUTHORS` refuses a body that says any of it (`to_leader`), and would plan the change by none of it: there a change
-/// that a setting may read otherwise is refused, and any other goes as it always did. Where nobody leads the lake, this
-/// build does for the moment (`deliver`), which reads it all.
+/// `format::ZONES` refuses a body that says a setting, and would plan the change by none: there a change that a setting may read
+/// otherwise is refused, and any other goes as it always did, naming its author as `to_leader` does. Where nobody leads the
+/// lake, this build does for the moment (`deliver`), which reads it all.
 pub(crate) async fn change_for(target: &Lake, sql: String, job: &str, sent: crate::change::Sent, by: Option<crate::log::By>) -> Result<Request> {
-    let set = crate::set::sent(target).await?;
-    if crate::format::at_authors(&target.cat).await {
+    let (set, by) = (crate::set::sent(target).await?, to_leader(target, by).await);
+    if set.is_empty() || crate::format::at_zones(&target.cat).await {
         return Ok(Request::Change(sql, job.into(), sent, by, set));
     }
     let other = set.keys().find(|k| *k != crate::set::ZONE); // (each can change any statement: only the zone is looked for in this one)
-    if set.is_empty() || (other.is_none() && !may_read_the_zone(target, &sql).await?) {
-        return Ok(Request::Change(sql, job.into(), sent, None, Default::default()));
+    if other.is_none() && !may_read_the_zone(target, &sql).await? {
+        return Ok(Request::Change(sql, job.into(), sent, by, Default::default()));
     }
     if !matches!(holder(&target.store, Some(target.node.at(&target.url))).await?, Holder::Led(_)) {
-        return Ok(Request::Change(sql, job.into(), sent, None, set));
+        return Ok(Request::Change(sql, job.into(), sent, by, set));
     }
     let (how, or) = match other {
         Some(k) => (format!("is planned with its session's {k}"), format!("after RESET {k}")),

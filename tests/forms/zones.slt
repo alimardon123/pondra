@@ -460,3 +460,131 @@ SELECT CAST(unnest(generate_series(TIMESTAMPTZ '2024-03-09 12:00', TIMESTAMPTZ '
 
 statement ok
 SET TIME ZONE 'UTC'
+
+# A TIMESTAMPTZ's time of day in the session's zone (UTC+5) picks its rows, whatever the file's first and last times are
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement ok
+CREATE TABLE zd (k INT, tz TIMESTAMPTZ)
+
+statement ok
+INSERT INTO zd VALUES (1, '2024-03-01 09:00'), (2, '2024-03-01 10:00'), (3, '2024-03-02 08:00')
+
+query I
+SELECT k FROM zd WHERE tz::time = '10:00'
+----
+2
+
+query I
+SELECT k FROM zd WHERE tz::time >= '09:00' ORDER BY k
+----
+1
+2
+
+statement ok
+SET TIME ZONE 'UTC'
+
+# A file's times that name their zone are a TIMESTAMPTZ, the same instants in every session; those that name none are a
+# TIMESTAMP, the session's clock where it becomes a TIMESTAMPTZ; a column of both is text, each read on its own
+put moments.csv
+k,at,plain,both
+1,2024-03-01T00:00:00Z,2024-03-01 00:00:00,2024-03-01T00:00:00Z
+2,2024-03-01 00:00:00+02,2024-03-01 00:00:00,2024-03-01 00:00:00
+
+query TTT
+SELECT DISTINCT typeof(at), typeof(plain), typeof(both) FROM 'moments.csv'
+----
+TIMESTAMP WITH TIME ZONE TIMESTAMP_S VARCHAR
+
+query II
+SELECT k, CAST(extract(epoch FROM at) AS BIGINT) FROM 'moments.csv' ORDER BY k
+----
+1 1709251200
+2 1709244000
+
+statement ok
+CREATE TABLE zf (k INT, at TIMESTAMPTZ, plain TIMESTAMPTZ, both TIMESTAMPTZ)
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+query II
+SELECT k, CAST(extract(epoch FROM at) AS BIGINT) FROM 'moments.csv' ORDER BY k
+----
+1 1709251200
+2 1709244000
+
+statement ok
+INSERT INTO zf SELECT * FROM read_csv('moments.csv')
+
+query IIII
+SELECT k, CAST(extract(epoch FROM at) AS BIGINT), CAST(extract(epoch FROM plain) AS BIGINT), CAST(extract(epoch FROM both) AS BIGINT) FROM zf ORDER BY k
+----
+1 1709251200 1709233200 1709251200
+2 1709244000 1709233200 1709233200
+
+statement ok
+SET TIME ZONE 'UTC'
+
+# a time in a view's query is its maker's: the same rows whatever zone it is read in (Postgres 16.15 keeps the instant)
+statement ok
+CREATE TABLE zk (k INT, at TIMESTAMPTZ, d DATE)
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement ok
+INSERT INTO zk VALUES (1, '2024-03-01 02:00', '2024-03-01'), (2, '2024-02-29 22:00', '2024-02-29')
+
+statement ok
+CREATE VIEW zkv AS SELECT k FROM zk WHERE at >= '2024-03-01' AND d = '2024-03-01'
+
+statement ok
+CREATE TEMP VIEW zkt AS SELECT k FROM zk WHERE at >= '2024-03-01'
+
+statement ok
+SET TIME ZONE 'America/New_York'
+
+query I
+SELECT k FROM zkv
+----
+1
+
+query I
+SELECT k FROM zkt
+----
+1
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query I
+SELECT k FROM zkv
+----
+1
+
+query I
+SELECT k FROM zkt
+----
+1
+
+# a FROM's function reads its arguments on the session's clock
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+query T
+SELECT CAST(s AS VARCHAR) FROM generate_series(date_trunc('day', TIMESTAMPTZ '2024-03-01 10:00')::timestamp, (TIMESTAMPTZ '2024-03-02 10:00')::timestamp, INTERVAL '1 day') AS g(s) ORDER BY 1
+----
+2024-03-01 00:00:00
+2024-03-02 00:00:00
+
+query T
+SELECT CAST(s AS VARCHAR) FROM generate_series((TIMESTAMPTZ '2024-03-01 20:00Z')::date::timestamp, TIMESTAMP '2024-03-03', INTERVAL '1 day') AS g(s) ORDER BY 1
+----
+2024-03-02 00:00:00
+2024-03-03 00:00:00
+
+statement ok
+SET TIME ZONE 'UTC'

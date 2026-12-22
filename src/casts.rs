@@ -21,19 +21,23 @@
 //! A text cast to a TIMESTAMP with no zone is read as the wall-clock time it writes, any zone after it dropped (`local_text`):
 //! `CAST('2024-01-02 03:04:05+02' AS TIMESTAMP)` is `2024-01-02 03:04:05`, as in Postgres and DuckDB.
 //!
+//! A cast that keeps no order says so (`unordered`): a TIMESTAMP's time of day begins again each day, but DataFusion takes a
+//! cast between any two types that aren't text as keeping its values' order, and left out files whose first and last times
+//! of day stood on either side of `ts::time = '10:00'`.
+//!
 //! In Spark SQL (a session's `SET language = 'spark'`, and `spark_sql('…')`) a cast to an integer is written as a cast of
 //! `pondra_truncate(x)` as the statement arrives (`sparksql.rs`): the fraction is cut toward zero, as Spark and Polars
 //! cast (`CAST(2.7 AS INT)` is 2 and `CAST(-2.7 AS INT)` is -2), and `Rounds` leaves a value already cut alone.
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
-use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
 use datafusion::prelude::SessionContext;
@@ -280,10 +284,13 @@ fn decimal<T: DecimalType>(a: &PrimitiveArray<T>, rounds: bool) -> Result<Primit
 /// in a cast of a timestamp, a time, a float or an interval to text; and `pondra_local_text(x)` (`local_text`, at `[4]`),
 /// what `Rounds` puts in a cast of a text to a TIMESTAMP with no zone. One static holds them (`tools/per_node_check.py`
 /// lists this one, and a second would need its own entry there); and `pondra_interval_text(x)` (at `[5]`, and its lenient
-/// `pondra_try_interval_text(x)` at `[6]`), what `Rounds` puts in a cast of a text to an INTERVAL.
-static WHOLE: LazyLock<[Arc<ScalarUDF>; 7]> = LazyLock::new(|| {
-    let interval = |lenient| Arc::new(ScalarUDF::new_from_impl(IntervalText { lenient, signature: Signature::any(1, Volatility::Immutable) }));
-    [udf(false), udf(true), text_udf(false), text_udf(true), Arc::new(ScalarUDF::new_from_impl(LocalText(Signature::any(1, Volatility::Immutable)))), interval(false), interval(true)]
+/// `pondra_try_interval_text(x)` at `[6]`), what `Rounds` puts in a cast of a text to an INTERVAL; and
+/// `pondra_unordered(x)` (`Unordered`, at `[7]`), what it puts in a cast that keeps no order.
+static WHOLE: LazyLock<[Arc<ScalarUDF>; 8]> = LazyLock::new(|| {
+    let one = || Signature::any(1, Volatility::Immutable);
+    let interval = |lenient| Arc::new(ScalarUDF::new_from_impl(IntervalText { lenient, signature: one() }));
+    let (local, unordered) = (Arc::new(ScalarUDF::new_from_impl(LocalText(one()))), Arc::new(ScalarUDF::new_from_impl(Unordered(one()))));
+    [udf(false), udf(true), text_udf(false), text_udf(true), local, interval(false), interval(true), unordered]
 });
 
 /// `pondra_interval_text(x)`: each text read as Postgres reads an interval's text and written as the text Arrow's cast reads
@@ -376,6 +383,20 @@ impl ScalarUDFImpl for LocalText {
             }),
         })
     }
+}
+
+/// `pondra_unordered(x)`: `x` itself. What reads an order or a range through a cast (the pruning of files, manifests, batches
+/// and row groups, a sort left out, a column's least and greatest value) reads none through a function, so a cast of it is
+/// worked out on every row (`unordered`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Unordered(Signature);
+
+impl ScalarUDFImpl for Unordered {
+    fn name(&self) -> &str { "pondra_unordered" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[0].clone()) }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { Ok(args.arg_fields[0].clone()) } // (never NULL where `x` never is)
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> { Ok(args.args.swap_remove(0)) }
 }
 
 fn udf(truncate: bool) -> Arc<ScalarUDF> {
@@ -851,7 +872,7 @@ fn unescaped(s: &str) -> String {
     out
 }
 
-/// Registers `pondra_whole`, `pondra_truncate`, `pondra_nested_text`, `pondra_leaf_text`, `pondra_local_text`, `pondra_interval_text` and `pondra_try_interval_text` in a session (`engine.rs`), for plans that name them.
+/// Registers `pondra_whole`, `pondra_truncate`, `pondra_nested_text`, `pondra_leaf_text`, `pondra_local_text`, `pondra_interval_text`, `pondra_try_interval_text` and `pondra_unordered` in a session (`engine.rs`), for plans that name them.
 pub fn register(ctx: &SessionContext) {
     for f in WHOLE.iter() {
         ctx.register_udf(f.as_ref().clone());
@@ -863,14 +884,16 @@ pub fn register(ctx: &SessionContext) {
 /// adds round too. `arrow_cast(x, 'Int64')` becomes the cast it stands for here (the optimizer's
 /// simplifier would make it one later, past this rule). A list, a struct or a map cast to text is a cast of its
 /// `pondra_nested_text` (`listed`), and a text cast to a TIMESTAMP with no zone a cast of its `pondra_local_text`
-/// (`localized`), and a text cast to an INTERVAL a cast of its `pondra_interval_text` (`intervaled`).
+/// (`localized`), and a text cast to an INTERVAL a cast of its `pondra_interval_text` (`intervaled`), and a cast that keeps no
+/// order one of `pondra_unordered` (`unordered`).
 #[derive(Debug)]
 pub struct Rounds;
 
 /// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, or to an INTERVAL, a text that names a
-/// zone to a DATE or a TIME, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
+/// zone to a DATE or a TIME, or to a type some values reach out of their order, or compares a map's literal key: what
+/// `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || zoned_literal(e)
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || zoned_literal(e) || may_disorder(e)
 }
 
 impl Looks for Rounds {
@@ -894,7 +917,7 @@ impl AnalyzerRule for Rounds {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
+                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| unordered(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
@@ -1074,6 +1097,65 @@ fn intervaled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(Transformed::yes(match e {
         Expr::Cast(c) => Expr::Cast(Cast::new_from_field(read(*c.expr), c.field)),
         Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(read(*c.expr), c.field)),
+        e => e,
+    }))
+}
+
+/// Does a cast from `from` to `to` give values in another order than its own? DataFusion takes every cast between two types
+/// that aren't text as keeping it (`verify_support_type_for_prune`, `is_order_preserving_cast_family`), and three kinds
+/// don't: a time of day begins again each day, a number is false at 0 alone and true on both its sides, and an integer's
+/// bytes come lowest first. (A number to a number, a date or a time to another, a TIMESTAMP to another unit or zone and an
+/// interval to another do keep it, or refuse the value.)
+fn disorders(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::Dictionary(_, from), to) => disorders(from, to),
+        (from, DataType::Dictionary(_, to)) => disorders(from, to),
+        (from, DataType::Time32(_) | DataType::Time64(_)) => matches!(from, DataType::Timestamp(..) | DataType::Date64),
+        (from, DataType::Boolean) => from.is_numeric(),
+        (from, DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_)) => from.is_integer(),
+        _ => false,
+    }
+}
+
+/// DataFusion's functions its simplifier turns into casts, after every rule here.
+const CASTING: [&str; 4] = ["arrow_cast", "arrow_try_cast", "cast_to_type", "try_cast_to_type"];
+
+/// Is `e` a cast to a type that some values reach out of their order (`disorders`), or a function that may be one?
+fn may_disorder(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => {
+            let to = match field.data_type() {
+                DataType::Dictionary(_, to) => to.as_ref(),
+                to => to,
+            };
+            matches!(to, DataType::Time32(_) | DataType::Time64(_) | DataType::Boolean | DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_))
+        }
+        Expr::ScalarFunction(f) => CASTING.contains(&f.func.name()),
+        _ => false,
+    }
+}
+
+/// A cast that keeps no order (`disorders`) as a cast of its value's `pondra_unordered`: `ts::time = '10:00'` over a file with
+/// times from 03-01 09:00 to 03-02 08:00 was tested as 09:00 <= 10:00 <= 08:00, and the file left out. A constant has no order
+/// to keep, and is left for the simplifier to fold.
+fn unordered(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let value = match &e {
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if may_disorder(&e) => expr.as_ref(),
+        Expr::ScalarFunction(f) if may_disorder(&e) && !f.args.is_empty() => &f.args[0],
+        _ => return Ok(Transformed::no(e)),
+    };
+    let done = matches!(value, Expr::Literal(..)) || matches!(value, Expr::ScalarFunction(f) if f.func.name() == "pondra_unordered");
+    if done || !matches!((value.get_type(schema), e.get_type(schema)), (Ok(from), Ok(to)) if disorders(&from, &to)) {
+        return Ok(Transformed::no(e));
+    }
+    let mark = |v: Expr| WHOLE[7].call(vec![v]);
+    Ok(Transformed::yes(match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(mark(*c.expr)), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(mark(*c.expr)), c.field)),
+        Expr::ScalarFunction(mut f) => {
+            f.args[0] = mark(std::mem::take(&mut f.args[0]));
+            Expr::ScalarFunction(f)
+        }
         e => e,
     }))
 }
@@ -1513,6 +1595,52 @@ mod tests {
             assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), text, "{sql}");
         }
         assert_eq!((local_text("2026-01-31"), local_text("2026-01-31 soon"), local_text("soon")), ("2026-01-31", "2026-01-31 soon", "soon"), "no zone in any");
+    }
+
+    /// A cast that keeps no order (`disorders`) leaves out no rows, whoever wrote it (`arrow_cast` too), and sorts what it is
+    /// asked to; one that keeps it still prunes. A plan analyzed twice holds one mark a cast.
+    #[tokio::test]
+    async fn a_cast_that_keeps_no_order_leaves_no_rows_out() {
+        use datafusion::common::{pruning::PrunableStatistics, stats::Precision, tree_node::TreeNodeRecursion, ColumnStatistics, Statistics};
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let rows = "SELECT * FROM (VALUES (TIMESTAMP '2024-03-01 09:00:00', -5), (TIMESTAMP '2024-03-01 10:00:00', 0), (TIMESTAMP '2024-03-02 08:00:00', 5)) v(ts, n)";
+        let rows = ctx.sql(rows).await.unwrap().collect().await.unwrap().remove(0);
+        ctx.register_batch("t", rows.clone()).unwrap();
+        let at = |c: usize, i: usize| Precision::Exact(ScalarValue::try_from_array(rows.column(c), i).unwrap());
+        let ends = |c: usize| ColumnStatistics { min_value: at(c, 0), max_value: at(c, 2), null_count: Precision::Exact(0), ..ColumnStatistics::new_unknown() };
+        let file = Statistics { num_rows: Precision::Exact(3), total_byte_size: Precision::Absent, column_statistics: vec![ends(0), ends(1)] };
+        let stats = PrunableStatistics::new(vec![Arc::new(file)], rows.schema());
+        for (filter, kept, count) in [
+            ("ts::time = '10:00:00'", true, 1),
+            ("ts::time >= '09:00:00'", true, 2),
+            ("TRY_CAST(ts AS TIME) = '10:00:00'", true, 1),
+            ("arrow_cast(ts, 'Time64(Microsecond)') = '10:00:00'", true, 1),
+            ("n::boolean IS NOT DISTINCT FROM false", true, 1),
+            ("ts::date = '2024-03-01'", true, 2),
+            ("ts::date = '2024-03-03'", false, 0),
+            ("n::double > 5.5", false, 0),
+        ] {
+            let df = ctx.sql(&format!("SELECT * FROM t WHERE {filter}")).await.unwrap_or_else(|e| panic!("{filter}: {e}"));
+            let mut asked = vec![];
+            df.clone().into_optimized_plan().unwrap().apply(|p| {
+                if let LogicalPlan::Filter(f) = p {
+                    asked.push(f.predicate.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            }).unwrap();
+            assert_eq!(asked.len(), 1, "{filter}");
+            assert_eq!(crate::scan::may_match(&stats, &asked, &rows.schema()), [kept], "{filter}: {}", asked[0]);
+            assert_eq!(df.count().await.unwrap(), count, "{filter}");
+        }
+        let sorted = ctx.sql("SELECT n FROM (SELECT * FROM t ORDER BY ts LIMIT 3) ORDER BY ts::time").await.unwrap().collect().await.unwrap();
+        let sorted: Vec<i64> = sorted.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+        assert_eq!(sorted, [5, -5, 0], "by the time of day, not as the rows stood");
+        let (state, mut plan) = (ctx.state(), ctx.sql("SELECT n FROM t WHERE ts::time = '10:00:00'").await.unwrap().into_unoptimized_plan());
+        for _ in 0..2 {
+            plan = Rounds.analyze(plan, state.config_options()).unwrap();
+        }
+        let text = plan.display_indent().to_string();
+        assert_eq!(text.matches("pondra_unordered").count(), 1, "{text}");
     }
 
     /// DuckDB's `MAP(K, V)` as a cast's type (`column_sql::Named`), typed as `MAP {…}` types one, and a map's value a map too.

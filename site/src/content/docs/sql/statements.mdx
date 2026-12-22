@@ -61,7 +61,9 @@ A session reads and writes a `TIMESTAMPTZ` in its own time zone, as Postgres doe
 becomes a `TIMESTAMPTZ`: in an `INSERT`, a `COPY`, a `WHERE` or a cast. A cast to `DATE`, `TIME` or text,
 `date_trunc` and `extract` read the clock there, and a day added is a day on that clock, also when the clocks
 change. A table keeps the instant, so another session reads the same row in its own zone. A materialized view's rows
-are worked out in UTC, whoever makes it, and a plain view is read in its reader's zone.
+are worked out in UTC, whoever makes it, and a plain view is read in its reader's zone. A time you write in a view's
+query, a `CHECK` or a `GRANT … WHERE` after `SET TIME ZONE` is kept as the instant it is to you, and is shown as one
+(`'2024-02-29T19:00:00Z'`), so everyone gets the same rows. In a view made in UTC, write the zone in the time.
 
 A value that doesn't cast to its column's type is refused, and the error names the value: `'abc'` into
 a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is refused with Postgres's

@@ -20,7 +20,9 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    those coercion adds. A text, a `TIMESTAMP` or a `DATE` cast to a `TIMESTAMPTZ` is the instant the session's clock reads
    it at; a `TIMESTAMPTZ` cast to one of them is the session's wall clock; a function is given it labelled with the
    session's zone; a day or a month is added on the wall clock. Each expression keeps its type. `zones::Paired` goes before
-   coercion for the two pairs coercion would match in UTC: a `DATE` beside a `TIMESTAMPTZ`, and a difference.
+   coercion for the two pairs coercion would match in UTC: a `DATE` beside a `TIMESTAMPTZ`, and a difference. The arguments of
+   a `FROM`'s function are worked out before any rule runs, so a zoned session reads them by the same two as it plans the
+   `FROM` (`zones::Arguments`).
 2. **A statement's rows carry the zone.** They are cast to the columns' types outside any plan, so their fields are marked
    (`zones::given`) and `fit::strict_from` reads them by the same functions. A batch with no mark is in UTC: an append's, a
    log's.
@@ -28,11 +30,28 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    `TIMESTAMP` column beside an instant is turned round to the bare column, but within two days of a clock change.
 4. **What is kept doesn't say who made it.** A table's types are `+00:00`. A `CHECK`, a `DEFAULT`, a generated column, a
    grant's filter and a materialized view's rows are worked out in the node's zone. The time a `DEFAULT` writes is its maker's
-   instant, as Postgres keeps it. A rollup answers no query of a zoned session that reads a clock.
+   instant, as Postgres keeps it, and so is a time that a view's query, a `CHECK`, a grant's filter or a partial index's
+   condition compares or casts to a `TIMESTAMPTZ`: made in a zoned session, it is written `'2024-02-29T19:00:00Z'` in the
+   text that is kept, and in the author's own text of a view beside it. Which constants those are only a plan knows, so the
+   text is planned with a stand-in for each (`zones::Constants`); a `DATE`'s and a text's stay as written. A view made in a
+   session in UTC keeps its text as it is, so its reader's zone reads a time in it that names none; `…Z` says it there. A
+   function's, a task's and a verified question's text is a program, read in the zone of whoever runs it, as Postgres reads
+   a function's body. A rollup answers no query of a zoned session that reads a clock.
 5. **`to_timestamp` and its kind answer a `TIMESTAMPTZ` in a zoned session**, as Postgres's does. A `TIMESTAMP` on UTC's
    clock would be another instant as soon as it met a `TIMESTAMPTZ` there. In a session in UTC they answer a `TIMESTAMP`,
    as they did.
 6. **A session in UTC pays nothing:** neither rule looks at its plans, and its rows carry no mark.
+7. **A file's type is the file's, whoever reads it.** Arrow's CSV reader typed `2024-03-01T00:00:00Z` a `TIMESTAMP` and moved
+   it to UTC's clock, which a session elsewhere then read as its own. A column whose sampled texts name their zone is a
+   `TIMESTAMPTZ` (`ext_names::csv_schema`), in a UTC session too, as DuckDB has it. Where some do and some don't it is text,
+   and what takes it reads each value on its own; DuckDB makes that a `TIMESTAMPTZ`, but a file's type can't be one session's
+   clock. COPY INTO reads such columns as text for the same reason (`copy::read_as`). A Parquet `INT96` says nothing of a
+   zone, and stays the `TIMESTAMP` in UTC it was: only Spark's custom makes it an instant.
+
+8. **The zone and the settings have a lake format of their own** (`format::ZONES`, 36). Builds of main read who made a row
+   (`format::AUTHORS`, 34) before a slice said its zone: such a node ignores it and groups its share by UTC's days. So until
+   every node knows 36, to which the lake then moves by itself, a zoned session's queries stay on their node, and a change
+   from a follower that its zone or another setting may read otherwise is refused by name.
 
 ## Turned down
 

@@ -1633,7 +1633,7 @@ mod tests {
 
     /// A session in a time zone has its answers remembered as anyone's are, under its zone: one text in two zones and in UTC
     /// is three answers, each its own when asked again. Its queries keep to their node only until the lake is at
-    /// `format::AUTHORS`, whose every member plans a slice in the zone it carries (`spmd::keeps_session`); DataFusion's other
+    /// `format::ZONES`, whose every member plans a slice in the zone it carries (`spmd::keeps_session`); DataFusion's other
     /// settings keep them there, and their answers out, always.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn answers_are_remembered_under_their_sessions_time_zone() {
@@ -1674,7 +1674,9 @@ mod tests {
             let why = |session: &str| crate::temp::SESSION.scope(inside(session), app.here_only_why(Q, scope));
             assert!(why("in-utc").await.is_none(), "UTC, the node's own, carries nothing");
             assert!(matches!(why("in-rome").await, Some(Why::Settings)), "a member may be from before slices carried a zone");
-            crate::format::set(&app.lake, crate::format::AUTHORS).await.unwrap();
+            crate::format::set(&app.lake, crate::format::ZONES - 1).await.unwrap();
+            assert!(matches!(why("in-rome").await, Some(Why::Settings)), "a member built from main names its rows' authors, and plans a slice in UTC");
+            crate::format::set(&app.lake, crate::format::ZONES).await.unwrap();
             assert!(why("in-rome").await.is_none(), "every member reads it");
             in_session(&app, "in-rome", "SET datafusion.execution.batch_size = 100").await.unwrap();
             assert!(matches!(why("in-rome").await, Some(Why::Settings)), "a setting no slice carries");
@@ -1746,6 +1748,89 @@ mod tests {
             in_session_as(&app, "anns", &ann, "SET TIME ZONE 'Asia/Karachi'").await.unwrap();
             let shown = crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("anns".into())), run_sql(&app, &ann, "SELECT id, CAST(CAST(tz AS DATE) AS VARCHAR) AS day FROM ev")).await.unwrap();
             assert_eq!(shown, "1 2024-03-02", "the filter's day is the node's, the query's its session's");
+            marks.abort();
+        }
+        .await;
+    }
+
+    /// The time a view's query, a CHECK or a grant's filter writes is the instant its maker's session reads, whoever reads it
+    /// after, as Postgres keeps such a constant: not UTC's reading of it, nor each reader's (`write::constants_told`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_conditions_time_is_its_makers_whoever_reads_it() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "SET TIME ZONE 'Asia/Karachi'",
+                "CREATE TABLE ev (id BIGINT PRIMARY KEY, tz TIMESTAMPTZ, d DATE)",
+                "INSERT INTO ev VALUES (1, '2024-03-01 02:00', '2024-03-01'), (2, '2024-02-29 22:00', '2024-02-29')", // (21:00 and 17:00 on the 29th, in UTC)
+                "CREATE VIEW since AS SELECT id FROM ev WHERE tz >= '2024-03-01' AND d >= '2024-03-01'",
+                "CREATE VIEW by_half AS SELECT tz >= '2024-03-01' AS late, count(*) AS n FROM ev GROUP BY tz >= '2024-03-01'",
+                "CREATE MATERIALIZED VIEW kept AS SELECT id FROM ev WHERE tz >= '2024-03-01'",
+                "CREATE MATERIALIZED VIEW held (CONSTRAINT late CHECK (tz >= '2024-03-01') ON VIOLATION DROP ROW) AS SELECT id, tz FROM ev",
+                "CREATE TABLE made (id BIGINT, tz TIMESTAMPTZ, CONSTRAINT late CHECK (tz >= '2024-03-01'))",
+                "CREATE TABLE altered (id BIGINT, tz TIMESTAMPTZ)",
+                "ALTER TABLE altered ADD CONSTRAINT late CHECK (tz >= '2024-03-01')",
+                "CREATE USER ann PASSWORD 'ann-password-1'",
+                "GRANT SELECT ON ev TO ann WHERE tz >= '2024-03-01'",
+            ] {
+                in_session(&app, "in-karachi", sql).await.unwrap();
+            }
+            while crate::views::filling(&app.lake, "ev").await.unwrap().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            for sql in ["SELECT id FROM since", "SELECT id FROM kept", "SELECT id FROM held", "SELECT n FROM by_half WHERE late"] {
+                assert_eq!(run_sql(&app, &node, sql).await.unwrap(), "1", "{sql}, in UTC");
+                assert_eq!(in_session_rows(&app, "in-karachi", sql).await.unwrap(), "1", "{sql}, in its maker's session");
+            }
+            let shown = run_sql(&app, &node, "SHOW CREATE VIEW since").await.unwrap();
+            assert!(shown.contains("tz >= '2024-02-29T19:00:00Z' AND d >= '2024-03-01'"), "a DATE's stays as it is: {shown}");
+            for table in ["made", "altered"] {
+                run_sql(&app, &node, &format!("INSERT INTO {table} VALUES (1, '2024-02-29 19:00')")).await.unwrap();
+                let refused = run_sql(&app, &node, &format!("INSERT INTO {table} VALUES (2, '2024-02-29 18:59')")).await.expect_err("before the 1st in Karachi");
+                assert!(format!("{refused:#}").contains("late"), "{table}: {refused:#}");
+            }
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            assert_eq!(run_sql(&app, &ann, "SELECT id FROM ev").await.unwrap(), "1", "the rows its granter's own query shows");
+            in_session(&app, "in-karachi", "REVOKE SELECT ON ev FROM ann WHERE tz >= '2024-03-01'").await.unwrap();
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            assert!(run_sql(&app, &ann, "SELECT id FROM ev").await.is_err(), "the same words take the grant");
+            marks.abort();
+        }
+        .await;
+    }
+
+    /// A file's times that name their zone are the same instants whichever way a session elsewhere loads them, and one that names
+    /// none is that session's (ADR-086). COPY INTO writes a time into a TIMESTAMP as the file has it, as Postgres's COPY does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_files_times_are_the_instants_they_name_in_any_session() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let outside = std::env::temp_dir().join(format!("pondra-zoned-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            let file = |name: &str, lines: &str| {
+                std::fs::write(outside.join(name), lines).unwrap();
+                outside.join(name).display().to_string()
+            };
+            let named = file("named.csv", "id,tz,ts\n1,2024-03-01T00:00:00Z,2024-03-01T10:00:00Z\n2,2024-03-01 00:00:00+02,2024-03-01 10:00:00+02\n");
+            let bare = file("bare.csv", "id,tz,ts\n3,2024-03-01 00:00:00,2024-03-01 10:00:00\n");
+            for table in ["copied", "queried"] {
+                run_sql(&app, &node, &format!("CREATE TABLE {table} (id INT, tz TIMESTAMPTZ, ts TIMESTAMP)")).await.unwrap();
+            }
+            in_session(&app, "in-karachi", "SET TIME ZONE 'Asia/Karachi'").await.unwrap();
+            for from in [&named, &bare] {
+                for load in [format!("COPY INTO copied FROM '{from}'"), format!("INSERT INTO queried SELECT * FROM read_csv('{from}')")] {
+                    crate::ext::scope(true, in_session(&app, "in-karachi", &load)).await.unwrap_or_else(|e| panic!("{e:#}"));
+                }
+            }
+            for table in ["copied", "queried"] {
+                let rows = run_sql(&app, &node, &format!("SELECT id, CAST(tz AS VARCHAR) AS tz FROM {table} ORDER BY id")).await.unwrap();
+                assert_eq!(rows, "1 2024-03-01 00:00:00+00\n2 2024-02-29 22:00:00+00\n3 2024-02-29 19:00:00+00", "{table}");
+            }
+            let written = run_sql(&app, &node, "SELECT DISTINCT CAST(ts AS VARCHAR) AS ts FROM copied").await.unwrap();
+            assert_eq!(written, "2024-03-01 10:00:00", "the time each text writes");
+            std::fs::remove_dir_all(&outside).ok();
             marks.abort();
         }
         .await;
@@ -3815,8 +3900,10 @@ mod tests {
             let by = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };
             assert!(crate::write::to_leader(&lake, Some(by.clone())).await.is_none(), "a lake before AUTHORS names nobody");
             crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
-            assert_eq!(crate::write::to_leader(&lake, Some(by.clone())).await, Some(by), "at AUTHORS it does");
+            assert_eq!(crate::write::to_leader(&lake, Some(by.clone())).await, Some(by.clone()), "at AUTHORS it does");
             assert!(crate::write::to_leader(&lake, None).await.is_none());
+            let change = crate::write::change_for(&lake, "DELETE FROM t".into(), "j", vec![], Some(by.clone())).await.unwrap();
+            assert!(matches!(change, crate::write::Request::Change(_, _, _, Some(b), set) if b == by && set.is_empty()), "a change too, its settings not yet");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         }
@@ -3847,7 +3934,7 @@ mod tests {
     }
 
     /// A change for the leader says the session's settings that can change what it writes, DataFusion's and an installed
-    /// extension's, once the lake is at `format::AUTHORS` (`set::sent`); before, it is refused (0A000) while a node of an
+    /// extension's, once the lake is at `format::ZONES` (`set::sent`); before, it is refused (0A000) while a node of an
     /// earlier release may lead the lake, and says them where nobody does, as this build leads it for the moment. What a
     /// session sets of how its queries run, of its dialect or of its own (`my.tenant`) says nothing, and is never refused.
     #[tokio::test]
@@ -3866,11 +3953,12 @@ mod tests {
             led_elsewhere(&lake).await;
             assert_eq!(change_says(&lake, &[], sql).await, as_set(&[]));
             assert_eq!(change_says(&lake, &not, sql).await, as_set(&[]), "none of them changes what it writes");
+            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap(); // (a leader built from main names authors, and reads no settings)
             for set in says {
                 let (code, words) = change_says(&lake, &[set], sql).await.unwrap_err();
                 assert!(code == "0A000" && words.contains(&format!("or after RESET {}", set.0)), "{}: {code} {words}", set.0);
             }
-            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
+            crate::format::set(&lake, crate::format::ZONES).await.unwrap();
             assert_eq!(change_says(&lake, &both, sql).await, as_set(&says));
             assert_eq!(change_says(&lake, &not, sql).await, as_set(&[]));
             marks.abort();
@@ -3879,7 +3967,7 @@ mod tests {
         .await
     }
 
-    /// A change for the leader says its session's time zone once the lake is at `format::AUTHORS` (`write::change_for`), or where
+    /// A change for the leader says its session's time zone once the lake is at `format::ZONES` (`write::change_for`), or where
     /// nobody leads it. Before, where the leader would plan it in UTC, one that may read the zone is refused (0A000): by a type
     /// or a function it says, a TIMESTAMPTZ column it names or reads unnamed, a default it may take, or a relation that isn't a
     /// table. Any other goes as it always did, one of a table with such a column it doesn't name and one whose names only sound
@@ -3933,6 +4021,7 @@ mod tests {
                 assert_eq!(told(karachi, sql).await, "Asia/Karachi", "{sql}: nobody leads the lake, so this build will");
             }
             led_elsewhere(&lake).await;
+            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap(); // (a leader built from main names authors, and reads no zone)
             for sql in reads {
                 assert_eq!(told(karachi, sql).await, "0A000", "{sql}");
                 assert_eq!(told(None, sql).await, "none", "{sql}: in the node's own zone");
@@ -3940,7 +4029,7 @@ mod tests {
             for sql in not {
                 assert_eq!(told(karachi, sql).await, "none", "{sql}: reads alike in any zone");
             }
-            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
+            crate::format::set(&lake, crate::format::ZONES).await.unwrap();
             for sql in reads.into_iter().chain(not) {
                 assert_eq!(told(karachi, sql).await, "Asia/Karachi", "{sql}");
                 assert_eq!(told(None, sql).await, "none", "{sql}");

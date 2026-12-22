@@ -1030,8 +1030,25 @@ pub async fn apply(ctx: SessionContext) -> Result<SessionContext> {
     let (own, zone) = kept.transpose()?.unwrap_or_default(); // (one look at the session for both: every query's)
     let zone = IN_ZONE.try_with(Clone::clone).unwrap_or(zone).map(|z| (ZONE.to_string(), z));
     for (variable, value) in own.into_iter().chain(zone) {
-        ctx.execute_logical_plan(LogicalPlan::Statement(Plan::SetVariable(SetVariable { variable, value }))).await?; // (as DataFusion sets one: functions that read it told)
+        told(&ctx, variable, value).await?;
     }
+    Ok(ctx)
+}
+
+/// `ctx`'s option `variable` set as DataFusion sets one: the functions that read it are told, and a time zone's the arguments
+/// of a FROM's functions too (`zones::Arguments`).
+async fn told(ctx: &SessionContext, variable: String, value: String) -> Result<()> {
+    if variable == ZONE {
+        ctx.register_relation_planner(std::sync::Arc::new(crate::zones::Arguments))?;
+    }
+    ctx.execute_logical_plan(LogicalPlan::Statement(Plan::SetVariable(SetVariable { variable, value }))).await?;
+    Ok(())
+}
+
+/// `ctx`, a session of the node's own, planning in time zone `zone`: a condition read as its maker's session reads it
+/// (`write::condition_told`), by none of its other settings.
+pub(crate) async fn planned_in(ctx: SessionContext, zone: &str) -> Result<SessionContext> {
+    told(&ctx, ZONE.into(), zone.into()).await?;
     Ok(ctx)
 }
 
@@ -1074,10 +1091,8 @@ pub const ZONE: &str = "datafusion.execution.time_zone";
 
 const DIALECT: &str = "datafusion.sql_parser.dialect";
 
-/// The node's own value of DataFusion's option `name` (`PONDRA_SQL_OPTIONS`).
-fn node_option(name: &str) -> Option<String> {
-    crate::env::get("PONDRA_SQL_OPTIONS")?.split(',').find_map(|kv| Some(kv.trim().split_once('=').filter(|(k, _)| *k == name)?.1.trim().to_string()))
-}
+/// The node's own value of DataFusion's option `name` (`optimize::options`).
+fn node_option(name: &str) -> Option<String> { crate::optimize::options().iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()) }
 
 /// The node's DataFusion dialect (`node_option`).
 fn node_dialect() -> Option<String> { node_option(DIALECT) }
