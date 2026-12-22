@@ -600,6 +600,29 @@ type Scope<'a> = (Vec<Relation<'a>>, Vec<String>);
 type Relation<'a> = (Option<ast::ObjectName>, Option<&'a [String]>);
 
 impl<'a> Expander<'a> {
+    /// Names each file a FROM reads and doesn't name (`ext_names::called`), so `FROM 'orders.csv' JOIN 'lines.csv' ON orders.id =
+    /// lines.id` finds its columns. A name that two of them, or one and a table (`target`: the one written), would share is given to
+    /// neither: no column is read by a name that could mean another's.
+    fn name_files(&self, target: Option<&TableFactor>, from: &mut [ast::TableWithJoins]) { self.name_each(target, from.iter_mut().flat_map(|t| std::iter::once(&mut t.relation).chain(t.joins.iter_mut().map(|j| &mut j.relation))).collect()) }
+
+    fn name_each(&self, target: Option<&TableFactor>, from: Vec<&mut TableFactor>) {
+        let own: Vec<Option<String>> = from.iter().map(|t| crate::ext_names::called(t, self.outside, self.formats)).collect();
+        if own.iter().all(Option::is_none) {
+            return;
+        }
+        let known = |t: &TableFactor| match t {
+            TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } | TableFactor::Function { alias: Some(a), .. } | TableFactor::UNNEST { alias: Some(a), .. } => Some(ident(&a.name)),
+            TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(ident),
+            _ => None,
+        };
+        let names: Vec<Option<String>> = from.iter().zip(&own).map(|(t, own)| own.clone().or_else(|| known(t))).chain(target.map(known)).collect();
+        for (t, own) in from.into_iter().zip(own) {
+            if let (TableFactor::Table { alias, .. }, true) = (t, own.is_some() && names.iter().filter(|n| **n == own).count() == 1) {
+                *alias = own.map(|n| ast::TableAlias { explicit: true, name: ast::Ident::with_quote('"', n), columns: vec![], at: None });
+            }
+        }
+    }
+
     /// The relations `from` reads, as an argument's columns are found in them.
     fn relations(&self, from: &[ast::TableWithJoins], ctes: &[String]) -> Scope<'a> {
         let columns = self.columns;
@@ -870,6 +893,21 @@ impl VisitorMut for Expander<'_> {
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<Self::Break> {
         self.own = own_values(s);
+        match s {
+            Statement::Update(u) => {
+                if let Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)) = &mut u.from {
+                    self.name_files(Some(&u.table.relation), f);
+                }
+            }
+            Statement::Delete(d) => {
+                let (ast::FromTable::WithFromKeyword(f) | ast::FromTable::WithoutKeyword(f)) = &d.from;
+                if let (Some(using), [t]) = (&mut d.using, &f[..]) {
+                    self.name_files(Some(&t.relation), using);
+                }
+            }
+            Statement::Merge(m) => self.name_each(Some(&m.table), vec![&mut m.source]),
+            _ => {}
+        }
         let from = match s {
             Statement::Update(u) => std::iter::once(u.table.clone()).chain(match &u.from {
                 Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)) => f.clone(),
@@ -884,7 +922,15 @@ impl VisitorMut for Expander<'_> {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<Self::Break> {
+        self.name_files(None, &mut s.from); // (a UNION's branches too)
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<Self::Break> {
+        if let ast::SetExpr::Select(s) = &mut *q.body {
+            self.name_files(None, &mut s.from); // (before its scope is read)
+        }
         let ctes: Vec<String> = q.with.iter().flat_map(|w| &w.cte_tables).map(|c| ident(&c.alias.name)).collect();
         let scope = match &*q.body {
             ast::SetExpr::Select(s) => Some(self.relations(&s.from, &ctes)),
