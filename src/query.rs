@@ -3241,7 +3241,8 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
     let asked: Arc<str> = Arc::from(""); // (a view granted in part: its refusals name no column)
     // (one copy of the session's state for every view: its catalog is the session's, so each view registered is seen by
     // those planned after it. `sql` made two copies of all of it for each view: 40% of registering 100 views)
-    let state = ctx.state();
+    let mut state = ctx.state();
+    crate::untyped::listen(&mut state, views.iter().map(|(_, sql)| sql.as_str()))?;
     while !views.is_empty() {
         let before = views.len();
         let mut left = vec![];

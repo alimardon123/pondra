@@ -45,6 +45,15 @@ SELECT * FROM generate_series(1.5, 4, 0)
 query error 22007 soon
 SELECT * FROM generate_series(TIMESTAMP '2024-01-01', 'soon', '1 day')
 
+# (and a stored view's, planned with the views it is registered with)
+statement ok
+CREATE VIEW un_hours AS SELECT s FROM generate_series('2024-01-01 10:00'::timestamp, '2024-01-01 12:00', '1 hour') AS g(s)
+
+query TI
+SELECT CAST(min(s) AS VARCHAR), count(*) FROM un_hours
+----
+2024-01-01 10:00:00 3
+
 # a list of texts is read text by text
 query T
 SELECT CAST(t AS VARCHAR) FROM unnest(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05']::timestamp[]) AS u(t)

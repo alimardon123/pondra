@@ -47,9 +47,59 @@ fn typed(text: &str, t: &DataType) -> Result<Expr> {
 
 /// A FROM's function given its arguments as a statement's own expressions are read: `generate_series('2008-03-01
 /// 00:00'::timestamp, '2008-03-04 12:00', '10 hours')`, and `date_trunc('day', now())::timestamp` as the session's midnight.
-/// Every session has it, and it answers a FROM's item that calls no function with one look.
+/// A plan has it where its text may call one (`listen`): DataFusion hands a session's planners every FROM's item, each made
+/// anew, so a statement that calls none would pay for it.
 #[derive(Debug)]
 pub struct Arguments;
+
+/// `state`, a statement's own copy, with `Arguments` where one of `texts`, which it plans, may call a function in a FROM.
+pub(crate) fn listen<'a>(state: &mut SessionState, texts: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    match texts.into_iter().any(may_call) {
+        true => state.register_relation_planner(Arc::new(Arguments)),
+        false => Ok(()),
+    }
+}
+
+/// Whether `sql`, a query, may call a function in a FROM, by its text alone: a name and a `(` just after a FROM, a JOIN or a
+/// LATERAL, or after a comma or a `(` anywhere past the first FROM. What the text doesn't tell says yes (a comment, a quoted
+/// name, a text too long to be worth the look): one missed would be read by DataFusion's casts, and a yes for none costs a
+/// move or two an item.
+fn may_call(sql: &str) -> bool {
+    const LONG: usize = 1 << 14;
+    const BEFORE: [&[u8]; 3] = [b"from", b"join", b"lateral"];
+    const NO_NAME: [&[u8]; 2] = [b"values", b"lateral"]; // (`(VALUES (1))`, `LATERAL (SELECT …)`)
+    if sql.len() > LONG {
+        return true;
+    }
+    let Some(from) = first_from(sql.as_bytes()) else { return false };
+    let sql = &sql[from..];
+    let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | 0x80..);
+    let one_of = |word: &[u8], words: &[&[u8]]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
+    let last = |text: &[u8]| text.iter().rposition(|b| !part(b)).map_or(0, |i| i + 1); // (where the word a text ends with begins)
+    let called = |(at, _): (usize, &str)| {
+        let named = sql.as_bytes()[..at].trim_ascii_end();
+        let (before, name) = named.split_at(last(named));
+        let ahead = before.trim_ascii_end();
+        match ahead.last() {
+            Some(b'"' | b'`' | b']') if ahead.len() == before.len() => true,
+            _ if name.is_empty() || one_of(name, &NO_NAME) => false, // (a list, a subquery, a row)
+            Some(b',' | b'(' | b'.') => true,
+            Some(b) if part(b) => one_of(&ahead[last(ahead)..], &BEFORE),
+            _ => name.starts_with(b"."),
+        }
+    };
+    sql.contains('(') && (sql.match_indices('(').any(called) || sql.contains("--") || sql.contains("/*"))
+}
+
+/// Where a text first says FROM. Every statement pays for this look, so it goes 32 places at a time for an `fr`, a loop that
+/// compiles to a few instructions: a tenth of a microsecond for a query of 400 bytes.
+fn first_from(sql: &[u8]) -> Option<usize> {
+    (0..sql.len()).step_by(32).find_map(|at| {
+        let block = &sql[at..sql.len().min(at + 35)];
+        let near = block.iter().zip(&block[1..]).fold(false, |near, (a, b)| near | ((a | 0x20 == b'f') & (b | 0x20 == b'r')));
+        near.then(|| block.windows(4).position(|w| w.eq_ignore_ascii_case(b"from"))).flatten().map(|i| at + i)
+    })
+}
 
 impl RelationPlanner for Arguments {
     fn plan_relation(&self, relation: TableFactor, context: &mut dyn RelationPlannerContext) -> Result<RelationPlanning> {
@@ -624,6 +674,46 @@ mod tests {
              WHERE a.d IN (SELECT CAST(s AS DATE) FROM {series}) GROUP BY a.d, a.b ORDER BY a.d"
         );
         agree(&session("+00:00"), &[(sql, &["2024-07-01|false|3", "2024-07-02|true|2"])]).await;
+    }
+
+    /// A FROM with no function has no planner of ours to pay for, and every spelling of one that calls a function has it.
+    #[test]
+    fn a_plan_listens_only_where_its_text_may_call_a_function_in_a_from() {
+        for sql in [
+            "SELECT * FROM generate_series(1, 2)",
+            "select * from\n\tgenerate_series (1, 2)",
+            "SELECT * FROM a, b AS c, f(1)",
+            "SELECT * FROM a JOIN f(1) ON true",
+            "SELECT * FROM a, LATERAL f(a.x)",
+            "SELECT * FROM a CROSS JOIN LATERAL unnest(a.x)",
+            "SELECT * FROM (f(1) CROSS JOIN b)",
+            "SELECT * FROM ROWS FROM (f(1), g(1))",
+            "SELECT * FROM \"f\"(1)",
+            "SELECT * FROM s.f(1)",
+            "SELECT * FROM \"s\" . f(1)",
+            "SELECT * FROM/* é */f(1)",
+            "SELECT * FROM -- its rows\nf(1)",
+            "SELECT (SELECT max(n) FROM f(1) AS g(n))",
+            "PREPARE p AS SELECT x.n FROM t, f($1) AS x(n)",
+        ] {
+            assert!(may_call(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "SELECT count(*), sum(x + (y)) FROM t WHERE k IN (1, 2) AND lower(s) = 'é'",
+            "SELECT CASE WHEN f(x) > 1 THEN 'a' ELSE s END FROM t GROUP BY 1 HAVING count(*) > 1",
+            "SELECT * FROM (SELECT 1 AS x) AS a JOIN (SELECT 2 AS x) AS b USING (x)",
+            "SELECT * FROM (VALUES (1), (2)) AS v(k), LATERAL (SELECT v.k) AS w",
+            "WITH a(x) AS (SELECT 1) SELECT * FROM a UNION ALL (SELECT 2)",
+            "INSERT INTO t (k, s) VALUES (1, 'a'), (2, 'b')",
+        ] {
+            assert!(!may_call(sql), "{sql}");
+        }
+        // (wherever the FROM falls in the places it is looked for)
+        for n in 0..70 {
+            assert_eq!(first_from(format!("{}fRom t", "f".repeat(n)).as_bytes()), Some(n));
+            assert_eq!(first_from(format!("{}free fro m", " ".repeat(n)).as_bytes()), None);
+        }
     }
 
     #[test]
