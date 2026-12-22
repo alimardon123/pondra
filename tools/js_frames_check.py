@@ -351,6 +351,11 @@ def check_client(report, got, py_row, py_sql):
     same("routines", got.get("routines"), {"value": 42, "listed": True},
          "createFunction (SQL): twice(21) is 42, and routines() lists it")
     same("procedure", got.get("procedure"), [5], "createProcedure (SQL): CALL add_row(5) wrote its row")
+    same("bigIntegers", got.get("bigIntegers"), {"ids": [3, "9007199254740993", "9007199254740992"], "inner": {"l": ["9007199254740993"], "s": 'a ",9007199254740993,', "n": 1},
+         "byText": [{"v": 1}], "byBigInt": [{"v": 1}], "lookup": "9007199254740993", "liveFirst": [{"id": "9007199254740993"}],
+         "watched": ["3", "9007199254740992", "9007199254740993"], "sent": {"n": "NaN", "i": "-Infinity", "b": True},
+         "appended": [{"id": "9007199254740995"}], "nan": "v: NaN has no JSON form (NaN and the infinities are not sent)"},
+         "integers past 2^53 as text (a Number can't hold them), in a list and a string's own text too; bytes, NaN and BigInt as parameters; an append of BigInt and NaN")
     vt = obj("viewTemporary")
     temp_ok = vt.get("answer") == {"view": "js_tv", "temporary": True} and vt.get("mine") == [{"x": 7}] and bool(vt.get("otherError"))
     report.check(temp_ok, "temporary view: the node answers the CREATE; this connection reads it as a table, a second connection doesn't" if temp_ok

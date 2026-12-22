@@ -229,6 +229,27 @@ async function client(url, tlsUrl, dir) {
     return (await db.sql("SELECT a FROM js_procs")).map((r) => Number(r.a));
   });
 
+  await check("bigIntegers", async () => {
+    await db.sql("CREATE TABLE js_big (id BIGINT, v DOUBLE, PRIMARY KEY (id))");
+    await db.sql("INSERT INTO js_big VALUES (9007199254740993, 1), (9007199254740992, 2), (3, 0.5)");
+    const ids = (await db.sql("SELECT id FROM js_big ORDER BY v")).map((r) => r.id); // (past 2^53 as text, not a Number)
+    const inner = (await db.sql("SELECT [9007199254740993] AS l, 'a \",9007199254740993,' AS s, 1 AS n"))[0];
+    const byText = await db.sql("SELECT v FROM js_big WHERE id = $id", { id: ids[1] });
+    const byBigInt = await db.sql("SELECT v FROM js_big WHERE id = $id", { id: 9007199254740993n });
+    const lookup = (await db.lookup("js_big", "9007199254740993")).id;
+    const live = db.live("SELECT id FROM js_big WHERE v = $v", { params: { v: 1 } });
+    const liveFirst = (await live.next()).value;
+    await live.return();
+    const watch = db.watch("js_big", { after: 0 });
+    const watched = [(await watch.next()).value, (await watch.next()).value, (await watch.next()).value].map((r) => String(r.id)).sort();
+    await watch.return();
+    const sent = (await db.sql("SELECT CAST($n AS VARCHAR) AS n, CAST($i AS VARCHAR) AS i, $b = X'00ff' AS b", { n: NaN, i: -Infinity, b: new Uint8Array([0, 255]) }))[0];
+    await db.append("js_big", [{ id: 9007199254740995n, v: 4 }]);
+    const appended = await db.sql("SELECT CAST(id AS VARCHAR) AS id FROM js_big WHERE v = 4");
+    const nan = await db.append("js_big", [{ id: 4, v: NaN }]).then(() => "appended", (e) => e.message);
+    return { ids, inner, byText, byBigInt, lookup, liveFirst, watched, sent, appended, nan };
+  });
+
   await check("viewTemporary", async () => {
     const answer = await db.view("js_tv", "SELECT 7 AS x", { temporary: true }); // (the node's answer for the CREATE)
     const mine = await db.table("js_tv").rows(); // (the view, read as a table)

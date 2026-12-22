@@ -457,6 +457,53 @@ def keeps(con):
     return checks
 
 
+def literals(con):
+    """A Python value as SQL, as a frame's `lit` and as a `$name` parameter (ADR-023): an aware datetime keeps its offset,
+    bytes, numpy scalars and arrays, enums, UUIDs, paths, times and NULL-like pandas values are what they stand for, and
+    a value with no SQL form is refused by name."""
+    import enum, numpy as np, pathlib, uuid
+
+    class E(str, enum.Enum):
+        A = "x"
+
+    con.sql("CREATE TABLE lit_at (id INT, at TIMESTAMPTZ)")
+    con.sql("INSERT INTO lit_at VALUES (1, TIMESTAMPTZ '2024-01-01 07:00:00+00'), (2, TIMESTAMPTZ '2024-01-01 10:00:00+00'), "
+            "(3, TIMESTAMPTZ '2024-01-01 12:00:00+00')")
+    at = dt.datetime(2024, 1, 1, 12, tzinfo=dt.timezone(dt.timedelta(hours=5)))  # the same instant as id 3
+    t = con.table("lit_at")
+    checks = {
+        "an aware datetime, as a literal, is the instant it names (its offset kept): equal": [r["id"] for r in t.filter(col("at") == at).sort("id").rows()] == [1],
+        "an aware datetime, as a literal: later than": [r["id"] for r in t.filter(col("at") > at).sort("id").rows()] == [2, 3],
+    }
+    cases = [
+        (bytearray(b"\0\xff"), b"\0\xff"), (memoryview(b"\0\xff"), b"\0\xff"),
+        (np.array([1.5, 2.5]), [1.5, 2.5]), (np.float64(1.5), 1.5),
+        (E.A, "x"), (uuid.UUID(int=1), str(uuid.UUID(int=1))), (pathlib.PurePosixPath("a/b"), "a/b"),
+        (dt.time(3, 4, 5), dt.time(3, 4, 5)), (pd.NaT, None), (pd.NA, None),
+        ([dt.date(2024, 1, 1), None], [dt.date(2024, 1, 1), None]),
+    ]
+    for v, want in cases:
+        name = type(v).__name__
+        checks[f"{name} as a literal: {want!r}"] = con.sql("SELECT 1 AS one").select(lit(v).alias("v")).item() == want
+        checks[f"{name} as a parameter: {want!r}"] = con.sql("SELECT $v AS v", v=v).item() == want
+    for v in ({"a": 1}, {1}, object()):
+        name = type(v).__name__
+        msg = f"{name} isn't a SQL value here"
+        checks[f"{name} as a literal: refused by name"] = _refused(lambda: con.sql("SELECT 1 AS one").select(lit(v).alias("v")).item(), TypeError, msg)
+        checks[f"{name} as a parameter: refused by name"] = _refused(lambda: con.sql("SELECT $v AS v", v=v).item(), TypeError, msg)
+    con.sql("DROP TABLE lit_at")
+    return checks
+
+
+def _refused(f, kind, text):
+    """Does `f` raise `kind` with a message starting with `text`?"""
+    try:
+        f()
+    except kind as e:
+        return str(e).startswith(text)
+    return False
+
+
 def _made_again(con, name):
     """Is `name` a materialized view? Making another under its name says it exists already; a
     stored view of that name is refused as one ("is a (stored) view")."""
@@ -518,6 +565,9 @@ def main():
         kept.update(named)
         kept.update(filed)
         kept.update(held)
+        valued = literals(con)
+        print(json.dumps({"literals": valued}), flush=True)
+        kept.update(valued)
         if not only:  # (PySpark's own examples, on a node of their own; its ratchet is in spark_golden/baseline.json)
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check.py"), "--port", str(A.port + 10)])
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0

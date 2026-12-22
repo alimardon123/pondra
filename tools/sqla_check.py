@@ -686,6 +686,20 @@ def non_finite_params(url):
     return a != a and b == float("inf") and c == float("-inf"), f"NaN, inf and -inf as parameters: {got}"
 
 
+def exact_params(url):
+    """A parameter keeps what it is: an integer past 2^53 its digits, an aware datetime its offset, bytes as bytes, and a list
+    of decimals as decimals (each item as it is)."""
+    con = dbapi.connect(url)
+    con.autocommit = True
+    cur = con.cursor()
+    at = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=5)))
+    cur.execute("SELECT $1 AS big, $2 AS at, $3 AS b, $4 AS l", (99999999999999999999, at, memoryview(b"\0\xff"), [decimal.Decimal("1.10"), None]))
+    got = cur.fetchall()
+    con.close()
+    want = (decimal.Decimal("99999999999999999999"), at, b"\0\xff", [decimal.Decimal("1.10"), None])
+    return got == [want], f"an integer past 2^53, an aware datetime, bytes and a list of decimals as parameters: {got}"
+
+
 # What a cursor reads, as text: each answer's column names, type codes and rows (`rows_without_pyarrow`).
 ROWS_PROBE = r"""
 import json, sys
@@ -719,6 +733,17 @@ def rows_without_pyarrow(url):
         return False, "; ".join(f"{how}: {first_line(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else r.returncode)}" for how, r in said.items())
     got = {how: json.loads(r.stdout) for how, r in said.items()}
     return got["with"] == got["without"], f"without pyarrow {got['without'][:2]}" + ("" if got["with"] == got["without"] else f", with it {got['with'][:2]}")
+
+
+def lists_without_pyarrow(url):
+    """Without pyarrow a list's items read as their typed JSON says: an integer past 2^53 as an int, a decimal as a Decimal."""
+    query = "SELECT [9007199254740993, 1] AS i, [CAST('1.10' AS DECIMAL(9, 2)), NULL] AS d"
+    env = {**os.environ, "PYTHONPATH": os.path.join(os.path.dirname(HERE), "python")}
+    said = subprocess.run([sys.executable, "-c", ROWS_PROBE, url, "without", query], capture_output=True, text=True, env=env, timeout=120)
+    if said.returncode:
+        return False, first_line(said.stderr.strip().splitlines()[-1] if said.stderr.strip() else said.returncode)
+    got = json.loads(said.stdout)[0][2]
+    return got == "[([9007199254740993, 1], [Decimal('1.10'), None])]", f"lists without pyarrow: {got}"
 
 
 def echo_off(url):
@@ -815,7 +840,9 @@ DBAPI_CHECKS = [
     ("dbapi.positional_parameters", positional_params),
     ("dbapi.numpy_scalars_as_parameters", numpy_params),
     ("dbapi.non_finite_floats_as_parameters", non_finite_params),
+    ("dbapi.exact_parameters", exact_params),
     ("dbapi.rows_without_pyarrow", rows_without_pyarrow),
+    ("dbapi.lists_without_pyarrow", lists_without_pyarrow),
     ("dbapi.echo_off_by_default", echo_off),
     ("dbapi.node_gone_is_operational_error", dead_node),
 ]

@@ -11,6 +11,9 @@ pub use crate::routines::{Request, Who};
 /// A row of Arrow values as a request's parameters (`routines::arrow_params`): a Flight SQL prepared statement's.
 #[cfg(feature = "doors")]
 pub use crate::routines::arrow_params;
+/// A JSON number's digits as sent (`routines::keep_digits`): the MCP door reads its tool arguments with them.
+#[cfg(feature = "doors")]
+pub(crate) use crate::routines::keep_digits;
 use crate::answer::Takes;
 pub use crate::app::App;
 /// The node's lake as a door is handed it (`App::lake`), and each lake attached to it (`Lake::attached`): a door that says

@@ -102,7 +102,7 @@ await db.close();
 | `await db.measures(view, measures, { by, where, order, limit })` | a view's measures by name, broken down by its columns, as the rows of [`pondra.measures`](/pondra/guides/measures/#ask-for-measures-by-name). `measures`, `by` and `order` are a name or a list of names: `await db.measures("sales", "revenue", { by: "region", order: "revenue DESC", limit: 2 })` |
 | `await db.rowsBehind(measure, cell, { where, limit })` | the rows one number of a measure is made of, each with its `_table`, `_row_id` and `_version`, as the rows of [`pondra.rows_behind`](/pondra/guides/measures/#the-rows-behind-a-number). `measure` is `"view.measure"`, the measure last after the view's name as FROM writes it (or `"view.*"` for every measure of the view); `cell` is an object of the view's columns and their values, the WHERE (`null` is `IS NULL`): `await db.rowsBehind("sales.revenue", { region: "north" }, { limit: 10 })`. A frame has `rowsBehind(cell, { where, limit })` on its own query, as Python's frame does |
 
-A parameter is a JSON value: a number, string, boolean, `null` or an array.
+A parameter is a number, a `BigInt`, a string, a boolean, `null`, a `Date`, bytes (`Uint8Array`, `ArrayBuffer`) or an array of them.
 
 | Method | Returns |
 |---|---|
@@ -143,7 +143,7 @@ console.log(await db.run("SELECT $x + 1 AS y", { x: 41 }));
 [ { y: 42 } ]
 ```
 
-A null is left out of its row. `SELECT NULL AS x, 1 AS y` gives an object with no `x` key.
+A null is left out of its row. `SELECT NULL AS x, 1 AS y` gives an object with no `x` key. An integer past 2^53 comes as text (`"9007199254740993"`), which a Number can't hold: give it back as it is or as `BigInt(row.id)`. A DECIMAL is a Number: `CAST(x AS VARCHAR)` for all its digits.
 
 ```js
 import { connect } from "pondra";
@@ -165,7 +165,7 @@ Read a missing key as `null`: `row.x ?? null`. This client doesn't put the nulls
 
 | Method | Returns |
 |---|---|
-| `await db.append(table, rows)` | appends an array of objects exactly once: a retry after a lost answer is recognised and not applied twice. Answers with `{ seg, duplicate, conflict, row, ms, block }`, as the [Python client](/pondra/reference/python/#writing-rows) explains them. A node that is down, or turns the request away before running it, hands the append to the next node, for up to `retrySecs`. Any other refusal, such as `23514` for a CHECK, is thrown at once |
+| `await db.append(table, rows)` | appends an array of objects exactly once: a retry after a lost answer is recognised and not applied twice. A `BigInt` is sent in full; NaN and the infinities are refused. Answers with `{ seg, duplicate, conflict, row, ms, block }`, as the [Python client](/pondra/reference/python/#writing-rows) explains them. A node that is down, or turns the request away before running it, hands the append to the next node, for up to `retrySecs`. Any other refusal, such as `23514` for a CHECK, is thrown at once |
 | `await db.lookup(table, key)` | the current row of one key of a keyed table, or `null` |
 
 Other writes are SQL: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`.

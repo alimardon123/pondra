@@ -100,7 +100,8 @@ another node takes over. A node that has just started answers queries `503` with
 
 The body is SQL text. To send parameters, send JSON with `Content-Type: application/json`:
 `{"sql": "…", "params": {"min": 5}}`. Parameters are `$name` in the SQL; a value is JSON, or
-`{"sql": "DATE '2026-09-27'"}` for one that JSON has no type for. `views` (a map of a name to a
+`{"sql": "DATE '2026-09-27'"}` for one that JSON has no type for. A number keeps the digits it is sent with, however many.
+`views` (a map of a name to a
 query) and `tables` are for clients that send frames and data along; the clients build them.
 
 | Query parameter | Meaning |
@@ -134,7 +135,7 @@ columns may share a name (a join's). `sql` is the column's type by its one name,
 MCP's answers say it: a uuid, json or jsonb column (or a cast to one) by its own, as the Postgres port
 sends it, and an expression over one by its value's type (`upper(u)` is `text`). It holds the first 10,000 rows (`&rows=N` for another number,
 1 to 100,000: the console's rows a page), and `total` says how many there were. Decimals come as text
-with all their digits (`"1.50"`), and so do integers past 2^53, which JavaScript can't hold exactly.
+with all their digits (`"1.50"`), inside a list, a struct or a map too, and so do integers past 2^53, which JavaScript can't hold exactly.
 
 An answer of more rows than that is kept on the node a while, and `pages` is its id (else `null`).
 `GET /sql/pages/{id}?from=10000&rows=10000` answers more of its rows, in the same form: the same rows

@@ -1330,18 +1330,31 @@ fn agent_rows(b: &RecordBatch) -> Result<Vec<Vec<u8>>> {
         .collect())
 }
 
-/// A column as JavaScript can hold it exactly: decimals as their digits (`1.50`), and 64-bit
-/// integers past 2^53 as text.
-fn exact(c: &datafusion::arrow::array::ArrayRef) -> anyhow::Result<datafusion::arrow::array::ArrayRef> {
-    use datafusion::arrow::{array::AsArray, compute, datatypes::{DataType, Int64Type, UInt64Type}};
+/// The type JavaScript can hold `c` in exactly, at any depth: text for decimals (their digits, `1.50`) and for 64-bit integers past 2^53.
+fn exact_type(c: &ArrayRef) -> DataType {
+    use datafusion::arrow::{array::AsArray, compute, datatypes::{Int64Type, UInt64Type}};
     const SAFE: i64 = (1 << 53) - 1;
-    let text = match c.data_type() {
-        DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) | DataType::Decimal256(..) => true,
-        DataType::Int64 => compute::min(c.as_primitive::<Int64Type>()).is_some_and(|m| m < -SAFE) || compute::max(c.as_primitive::<Int64Type>()).is_some_and(|m| m > SAFE),
-        DataType::UInt64 => compute::max(c.as_primitive::<UInt64Type>()).is_some_and(|m| m > SAFE as u64),
-        _ => false,
-    };
-    Ok(if text { compute::cast(c, &DataType::Utf8)? } else { c.clone() })
+    let of = |f: &Arc<Field>, c: &ArrayRef| Arc::new(f.as_ref().clone().with_data_type(exact_type(c)));
+    match c.data_type() {
+        DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) | DataType::Decimal256(..) => DataType::Utf8,
+        DataType::Int64 if compute::min(c.as_primitive::<Int64Type>()).is_some_and(|m| m < -SAFE) || compute::max(c.as_primitive::<Int64Type>()).is_some_and(|m| m > SAFE) => DataType::Utf8,
+        DataType::UInt64 if compute::max(c.as_primitive::<UInt64Type>()).is_some_and(|m| m > SAFE as u64) => DataType::Utf8,
+        DataType::List(f) => DataType::List(of(f, c.as_list::<i32>().values())),
+        DataType::LargeList(f) => DataType::LargeList(of(f, c.as_list::<i64>().values())),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(of(f, c.as_fixed_size_list().values()), *n),
+        DataType::Struct(fs) => DataType::Struct(fs.iter().zip(c.as_struct().columns()).map(|(f, c)| of(f, c)).collect()),
+        DataType::Map(f, sorted) => DataType::Map(of(f, &(Arc::new(c.as_map().entries().clone()) as ArrayRef)), *sorted),
+        t => t.clone(),
+    }
+}
+
+/// `c` as JavaScript can hold it exactly (`exact_type`); a column with nothing to change as it is.
+fn exact(c: &ArrayRef) -> Result<ArrayRef> {
+    fn written(c: &ArrayRef, to: &DataType) -> datafusion::common::Result<ArrayRef> {
+        if c.data_type() == to { return Ok(c.clone()) }
+        if to == &DataType::Utf8 { Ok(datafusion::arrow::compute::cast(c, to)?) } else { crate::nested::rebuilt(c, to, &written) }
+    }
+    Ok(written(c, &exact_type(c))?)
 }
 
 /// Batches as an Arrow IPC stream.
@@ -1519,7 +1532,12 @@ pub fn fixed_name(t: &DataType, fixed: bool) -> String {
 /// `t` without its nested fields' metadata (Parquet's field ids: an Iceberg struct's, map's), which a type's text can't
 /// say: Arrow's parser reads none back (`dtype`), and a table whose column's type it named was unreadable, every column of it.
 fn unmarked(t: &DataType) -> DataType {
-    let field = |f: &Arc<Field>| Arc::new(Field::new(f.name(), unmarked(f.data_type()), f.is_nullable()));
+    renamed(t, &|n| n.to_string())
+}
+
+/// `t` with each nested field's name as `name` gives it (`unmarked`'s walk: the same types, NULLs and nesting).
+fn renamed(t: &DataType, name: &dyn Fn(&str) -> String) -> DataType {
+    let field = |f: &Arc<Field>| Arc::new(Field::new(name(f.name()), renamed(f.data_type(), name), f.is_nullable()));
     match t {
         DataType::Struct(fs) => DataType::Struct(fs.iter().map(field).collect()),
         DataType::List(f) => DataType::List(field(f)),
@@ -1657,9 +1675,32 @@ pub fn dtype(t: &str) -> Result<DataType> {
         Some(item) => DataType::List(Arc::new(Field::new("item", dtype(item)?, true))),
         None => match t.to_uppercase().as_str() {
             "VARIANT" | "JSON" => DataType::Utf8,
+            _ if t.contains('\\') => escaped(t).ok_or_else(|| anyhow::anyhow!("unknown column type {t}"))?,
             _ => t.parse::<DataType>().map_err(|e| anyhow::anyhow!("unknown column type {t}: {e}"))?,
         },
     })
+}
+
+/// `dtype` of a text with a backslash in it. Arrow writes a nested field's name with Rust's escapes and its parser undoes none of
+/// them, so they are undone first, a quote and a backslash as marks (noncharacters, which a name's text has only escaped) put back once it is read.
+fn escaped(t: &str) -> Option<DataType> {
+    const QUOTE: char = '\u{fdd0}'; const SLASH: char = '\u{fdd1}';
+    let (mut text, mut chars) = (String::with_capacity(t.len()), t.chars());
+    while let Some(c) = chars.next() {
+        text.push(match c {
+            '\\' => match chars.next()? {
+                '"' => QUOTE, '\\' => SLASH,
+                'n' => '\n', 'r' => '\r', 't' => '\t', '0' => '\0',
+                'u' => {
+                    let hex: String = chars.by_ref().skip(1).take_while(|c| *c != '}').collect(); // (`{301}`)
+                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?).filter(|c| ![QUOTE, SLASH].contains(c))?
+                }
+                c => c,
+            },
+            c => c,
+        });
+    }
+    Some(renamed(&text.parse::<DataType>().ok()?, &|n| n.replace(QUOTE, "\"").replace(SLASH, "\\")))
 }
 
 /// The element type a list column's stored type names: `T` of `T[]`, and of a fixed-size list
@@ -1667,7 +1708,7 @@ pub fn dtype(t: &str) -> Result<DataType> {
 pub fn list_item(t: &str) -> Option<String> {
     match t.strip_suffix("[]") {
         Some(item) => Some(item.to_string()),
-        None if t.starts_with("FixedSizeList(") => match t.parse() {
+        None if t.starts_with("FixedSizeList(") => match dtype(t) {
             Ok(DataType::FixedSizeList(f, _)) => Some(f.data_type().to_string()),
             _ => None,
         },
@@ -1840,6 +1881,31 @@ mod tests {
         let typed: Value = serde_json::from_slice(&typed(&[sample(2)], SHOWN, &|_| None)?)?;
         let columns: Vec<(&str, &str, &str)> = typed["columns"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["type"].as_str().unwrap(), c["sql"].as_str().unwrap())).collect();
         assert_eq!(columns, vec![("n", "Int64", "bigint"), ("s", "Utf8", "text"), ("f", "Float64", "double precision")]);
+        Ok(())
+    }
+
+    /// A number inside a list, a struct or a map comes exact as the column does (`exact_type`, finding 17): a decimal as its
+    /// digits, an integer past 2^53 as text; a NULL row stays NULLs.
+    #[test]
+    fn the_consoles_answer_keeps_inner_numbers_exact() -> Result<()> {
+        use datafusion::arrow::array::{new_null_array, Decimal128Array, Int64Builder, ListArray, MapBuilder, StringBuilder, StructArray};
+        use datafusion::arrow::buffer::OffsetBuffer;
+        use datafusion::arrow::datatypes::Int64Type;
+        let decimals = Decimal128Array::from(vec![99_999_999_999_999_999_999i128]).with_precision_and_scale(38, 3)?;
+        let decimal_list = ListArray::new(Arc::new(Field::new_list_field(DataType::Decimal128(38, 3), true)), OffsetBuffer::from_lengths([1]), Arc::new(decimals) as ArrayRef, None);
+        let big_list = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(9007199254740993i64)])]);
+        let struct_x = StructArray::try_from(vec![("x", Arc::new(Decimal128Array::from(vec![110i128]).with_precision_and_scale(9, 2)?) as ArrayRef)])?;
+        let mut m = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        (m.keys().append_value("a"), m.values().append_value(9007199254740993));
+        m.append(true)?;
+        let small_list = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1), Some(2)])]);
+        let row = RecordBatch::try_from_iter([
+            ("d", Arc::new(decimal_list) as ArrayRef), ("b", Arc::new(big_list) as ArrayRef), ("s", Arc::new(struct_x) as ArrayRef),
+            ("m", Arc::new(m.finish()) as ArrayRef), ("l", Arc::new(small_list) as ArrayRef),
+        ])?;
+        let nulls = RecordBatch::try_new(row.schema(), row.columns().iter().map(|c| new_null_array(c.data_type(), 1)).collect())?;
+        let answer: Value = serde_json::from_slice(&typed(&[row, nulls], SHOWN, &|_| None)?)?;
+        assert_eq!(answer["rows"], j!([[["99999999999999999.999"], ["9007199254740993"], {"x": "1.10"}, {"a": "9007199254740993"}, [1, 2]], [null, null, null, null, null]]));
         Ok(())
     }
 
@@ -2177,6 +2243,20 @@ mod tests {
         assert_eq!(Status { said: said(4), rows: Some(10), ..Default::default() }.written(), Some(4), "a write's count first");
         assert_eq!(Status { said: Some(j!({"job": "x"})), ..Default::default() }.written(), None, "said, but no rows");
         assert_eq!(Status::default().written(), None, "a query, a CALL");
+    }
+
+    /// A field's name with a quote or a backslash in it reads back as it was (`escaped`): Arrow writes the name with Rust's
+    /// escapes, and every type that holds it reads back as the type it was.
+    #[test]
+    fn a_field_name_with_a_quote_or_a_backslash_reads_back() {
+        for name in ["q\"t", "a\\b", "\\", "ends\\", "\\\"", "x'y", "a, b): c", "a\tb", "a\nb", "a\0b", "é", "\"\u{301}x\""] {
+            let inner = DataType::Struct(Fields::from(vec![Field::new(name, DataType::Int64, true), Field::new("b", DataType::Struct(Fields::from(vec![Field::new(name, DataType::Utf8, true)])), true)]));
+            let list = DataType::List(Arc::new(Field::new("item", inner.clone(), true)));
+            let entries = Field::new("key_value", DataType::Struct(Fields::from(vec![Field::new("key", DataType::Utf8, false), Field::new("value", inner.clone(), true)])), false);
+            for t in [inner.clone(), list, DataType::Map(Arc::new(entries), false)] {
+                assert_eq!(dtype(&type_name(&t)).unwrap(), t, "{name:?}: {}", type_name(&t));
+            }
+        }
     }
 
     /// A nested field's metadata (an Iceberg struct's and map's field ids, as Parquet carries them) is left out of a type's

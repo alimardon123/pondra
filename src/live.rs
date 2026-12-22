@@ -39,7 +39,7 @@ struct One {
     id: String,
     sql: String,
     #[serde(default)]
-    params: serde_json::Map<String, serde_json::Value>,
+    params: Option<Box<serde_json::value::RawValue>>,
     session: Option<String>,
 }
 
@@ -98,9 +98,9 @@ pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<a
                 Some(v) => h.insert("x-pondra-session", v),
                 None => h.remove("x-pondra-session"),
             };
-            let one = serde_json::to_vec(&serde_json::json!({"sql": q.sql, "params": q.params})).unwrap_or_default();
+            let one = format!("{{\"sql\":{},\"params\":{}}}", serde_json::Value::from(q.sql), q.params.as_deref().map_or("{}", |p| p.get())); // (not json!: it would read the numbers as doubles again)
             let (tag, shows) = (format!("\"id\":{},", serde_json::Value::from(q.id)), who.scope.shows_code());
-            all.push(match watch(&app, &who, signed, &h, None, "application/json", &one, every, tag.clone()).await {
+            all.push(match watch(&app, &who, signed, &h, None, "application/json", one.as_bytes(), every, tag.clone()).await {
                 Ok(w) => lines(w).boxed(),
                 Err(e) => futures::stream::once(async move { vec![error(e, &tag, shows)] }).boxed(),
             });
