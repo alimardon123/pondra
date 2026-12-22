@@ -434,6 +434,13 @@ mod tests {
                 let said = locked(user, sql.to_string()).await;
                 assert!(said.starts_with(answer), "{user}: {sql}: {said}");
             }
+            // (a name alone is the path's, as a query's is)
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("crm's dump".into())), async {
+                for sql in ["SET search_path = crm", "BEGIN", "LOCK TABLE notes IN ACCESS SHARE MODE", "ROLLBACK"] {
+                    run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            })
+            .await;
         })
         .await
     }

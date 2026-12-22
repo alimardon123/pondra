@@ -1004,6 +1004,11 @@ impl VisitorMut for Walk<'_> {
                     self.name(&mut x.name, Fam::Relation, false);
                 }
             }
+            Statement::Lock(l) => {
+                for t in l.tables.iter_mut() {
+                    self.name(&mut t.name, Fam::Relation, false);
+                }
+            }
             Statement::Comment { object_type, object_name, .. } => match object_type {
                 CommentObject::Column => self.column_table(object_name),
                 CommentObject::Table | CommentObject::View | CommentObject::MaterializedView | CommentObject::Sequence | CommentObject::Index => {
@@ -1256,6 +1261,7 @@ mod tests {
         assert!(rewrite(&crm, &none, "DROP TABLE t").contains("DROP TABLE crm.t"));
         assert!(rewrite(&crm, &none, "COMMENT ON COLUMN t.a IS 'x'").contains("crm.t.a"));
         assert!(rewrite(&crm, &none, "TRUNCATE TABLE t").contains("TRUNCATE TABLE crm.t"));
+        assert_eq!(rewrite(&crm, &none, "LOCK TABLE t, ONLY s.u IN ACCESS SHARE MODE"), "LOCK TABLE crm.t, ONLY s.u IN ACCESS SHARE MODE");
         assert!(rewrite(&crm, &none, "SHOW COLUMNS FROM t").contains("crm.t"), "SHOW COLUMNS names its table");
         // (a FOREIGN KEY's parent is placed as a table's name is: under the path, where the path has it)
         let has = world(&[(Fam::Relation, "lake", "crm.customers")], &[]);
