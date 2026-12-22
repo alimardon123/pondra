@@ -16,7 +16,7 @@ use crate::app::App;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Fields, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, IntervalMonthDayNanoType, IntervalUnit, Schema, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
+use datafusion::arrow::datatypes::{DataType, Date32Type, FieldRef, Fields, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, IntervalMonthDayNanoType, IntervalUnit, Schema, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, ExactNumberInfo, Expr, UnaryOperator, Value};
 use futures::{stream, Sink, SinkExt};
@@ -24,7 +24,7 @@ use pgwire::api::auth::{DefaultServerParameterProvider, StartupHandler};
 use pgwire::api::portal::{Format, Portal, PortalExecutionState};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::copy::CopyHandler;
-use pgwire::api::results::{CopyCsvOptions, CopyEncoder, CopyResponse, CopyTextOptions, DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
+use pgwire::api::results::{CopyEncoder, CopyResponse, DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
 use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::cancel::{CancelHandler, DefaultCancelHandler};
 use pgwire::api::store::{Entry, PortalStore};
@@ -528,18 +528,6 @@ impl Debug for App {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("App") }
 }
 
-/// A COPY line the CSV reader refused, as Postgres words it: a line of another width is 22P04 (`pg_copy::width`),
-/// with the reader's words after. Anything else is as the reader says it. The reader reads every field as text
-/// (`load`), so a value its column can't take is refused by `pg_copy::typed`, not here.
-fn copy_refused(given: &[String], e: datafusion::arrow::error::ArrowError) -> anyhow::Error {
-    static FIELDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"incorrect number of fields for line \d+, expected (\d+) got (\d+)").expect("a pattern"));
-    let said = e.to_string();
-    match FIELDS.captures(&said).and_then(|c| c[2].parse::<usize>().ok()) {
-        Some(got) => crate::codes::coded("22P04", format!("{} ({said})", crate::pg_copy::width(given, got))),
-        None => e.into(),
-    }
-}
-
 /// An error's words as the client reads them, for the audit log.
 fn said(e: &PgWireError) -> String {
     match e {
@@ -563,6 +551,17 @@ fn written_before(e: PgWireError, rows: u64) -> PgWireError {
     match e {
         PgWireError::UserError(mut info) if rows > 0 => {
             info.detail = Some(format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes"));
+            PgWireError::UserError(info)
+        }
+        e => e,
+    }
+}
+
+/// A COPY's error, with the line of its data that it is about as its CONTEXT, as Postgres gives it (`pg_copy::Refused`).
+fn in_line(e: PgWireError, line: String) -> PgWireError {
+    match e {
+        PgWireError::UserError(mut info) => {
+            info.where_context = Some(line);
             PgWireError::UserError(info)
         }
         e => e,
@@ -1017,33 +1016,39 @@ impl Backend {
         };
         // (typed as RowDescription types an answer, so binary COPY sends a jsonb's version byte and a uuid's 16 bytes)
         let schema = crate::pg_types::typed(&schema, &crate::pg_types::columns(&self.app.lake, &ran, &scope).await); // (the text it ran: its names placed, so a table found under the session's search path is typed)
-        let format = if c.format == "binary" { FieldFormat::Binary } else { FieldFormat::Text };
-        let (info, types) = fields(&schema, &|_| format);
+        let binary = c.format == "binary";
+        let (info, types) = fields(&schema, &|_| if binary { FieldFormat::Binary } else { FieldFormat::Text });
         let pg_types: Vec<Type> = info.iter().map(|f| f.datatype().clone()).collect();
-        let mut enc = match c.format.as_str() {
-            "binary" => CopyEncoder::new_binary(info.clone()),
-            "csv" => CopyEncoder::new_csv(info.clone(), CopyCsvOptions { delimiter: c.delimiter.unwrap_or(',').to_string().as_str().into(), null_string: c.null.clone().unwrap_or_default().as_str().into(), ..Default::default() }),
-            _ => CopyEncoder::new_text(info.clone(), CopyTextOptions { delimiter: c.delimiter.unwrap_or('\t').to_string().as_str().into(), null_string: c.null.clone().unwrap_or("\\N".into()).as_str().into() }),
+        let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+        c.lines.names(&names).map_err(self.err())?;
+        let mut header = bytes::BytesMut::new();
+        if c.lines.header != crate::pg_copy::Header::No {
+            names.iter().enumerate().for_each(|(i, name)| c.lines.write(&mut header, (i, names.len()), Some(name.as_bytes()), false));
+        }
+        let quoted = names.iter().map(|n| c.lines.quotes(n));
+        let mut out = CopyRows {
+            binary: binary.then(|| CopyEncoder::new_binary(info.clone())),
+            columns: pg_types.iter().cloned().zip(quoted).collect(),
+            lines: c.lines,
+            at: 0,
+            value: Default::default(),
+            line: Default::default(),
         };
-        let mut header = (c.header && c.format == "csv").then(|| {
-            let names = schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(&c.delimiter.unwrap_or(',').to_string());
-            bytes::Bytes::from(names + "\n")
-        });
         let marked = schema.fields().clone();
         let mut rows = batches.into_iter().flat_map(move |b| each_row(&b, &marked, &types, |cols, i| {
             for (col, t) in cols.iter().zip(&pg_types) {
-                field!(&mut enc, col, i, t)?;
+                field!(&mut out, col, i, t)?;
             }
-            Ok(enc.take_copy())
+            Ok(out.take())
         }));
         // The header goes in with the first row: COPY's count is of messages, and it isn't a row.
-        let first = match (header.take(), rows.next()) {
-            (Some(h), Some(Ok(row))) => Some(Ok(CopyData::new([h, row.data].concat().into()))),
-            (Some(h), None) => Some(Ok(CopyData::new(h))),
-            (_, row) => row,
+        let first = match rows.next() {
+            Some(Ok(row)) if !header.is_empty() => Some(Ok(CopyData::new([header.freeze(), row.data].concat().into()))),
+            None if !header.is_empty() => Some(Ok(CopyData::new(header.freeze()))),
+            row => row,
         };
         let data = stream::iter(first.into_iter().chain(rows));
-        Ok(Response::CopyOut(CopyResponse::new(if c.format == "binary" { 1 } else { 0 }, schema.fields().len(), data)))
+        Ok(Response::CopyOut(CopyResponse::new(if binary { 1 } else { 0 }, schema.fields().len(), data)))
     }
 
     /// A `COPY … TO STDOUT`'s query's rows, as the statement path runs a plain query (`statement::plain_of`: its `$name`s
@@ -1072,7 +1077,7 @@ impl Backend {
         let (copy, n, kept) = begun.inspect_err(|e| held.end(Some(said(e))))?;
         let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `on_query`, `on_execute`)
         let left = held.left();
-        *self.copy.lock().unwrap() = Some(Pending { copy, data: vec![], ends: Default::default(), rows: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, _talking: crate::txn::talking(self.named()), kept, kept_bytes: 0 });
+        *self.copy.lock().unwrap() = Some(Pending { ends: crate::pg_copy::RowEnds::of(&copy.lines), copy, data: vec![], rows: 0, lines: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, _talking: crate::txn::talking(self.named()), kept, kept_bytes: 0 });
         if let Some(left) = left {
             self.app.lake.node.tasks.spawn_as(crate::auth::Door, stop_copy_at(self.me.clone(), left)); // (its timeout, while its client is quiet)
         }
@@ -1090,10 +1095,6 @@ impl Backend {
     /// `copy_in`'s checks: the COPY with its table resolved, how many columns it sends, and the open transaction that keeps
     /// its rows (`txn::copy_kept`), if one does.
     async fn copy_begun<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, c: Copy) -> PgWireResult<(Copy, usize, Option<String>)> {
-        let refuse = |why: &str| Err(self.err()(anyhow::anyhow!("{why}")));
-        if c.query.is_some() || c.format == "binary" {
-            return refuse("COPY FROM STDIN takes a table, in text or CSV");
-        }
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
         let placed = crate::path::table(&self.app.lake, &c.table, &self.scope()).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
         crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
@@ -1114,7 +1115,7 @@ impl Backend {
                 let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
             }
             let writer = copy_writer(&self.app, self.who(), &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
-            let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
+            let n = c.fills(&placed, writer.rules(), &self.scope()).map_err(self.err())?.len();
             return Ok((Copy { table: placed, ..c }, n, None));
         }
         // (into a table this transaction renamed: its renames at once first, and the COPY kept as into any table: T3c)
@@ -1137,7 +1138,7 @@ impl Backend {
         // (the caller's rights first, as every row door asks them (`writer::may`), and again for each chunk (`load`): a
         // keyed table's rows replace their keys', UPDATE too; a `_deleted` column named may delete them: S11)
         let writer = copy_writer(&self.app, self.who(), &table, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
-        let n = if c.columns.is_empty() { writer.rules().width() } else { c.columns.len() };
+        let n = c.fills(&table, writer.rules(), &self.scope()).map_err(self.err())?.len();
         Ok((Copy { table, ..c }, n, kept))
     }
 
@@ -1148,11 +1149,10 @@ impl Backend {
             return Ok(());
         }
         let err = self.err();
-        let csv = p.copy.format == "csv";
-        let cut = if all { p.data.len() } else { p.ends.end(&p.data, csv) };
+        let cut = if all { p.data.len() } else { p.ends.end(&p.data, p.copy.format == "csv") };
         let mut chunk: Vec<u8> = p.data.drain(..cut).collect();
         p.ends.taken(cut);
-        if let Some(end) = crate::pg_copy::data_end(&chunk, csv).map_err(&err)? {
+        if let Some(end) = crate::pg_copy::data_end(&chunk, &p.copy.lines).map_err(&err)? {
             chunk.truncate(end);
             p.ended = true;
             p.data.clear(); // (what comes after the marker is not read)
@@ -1160,71 +1160,57 @@ impl Backend {
         if chunk.is_empty() {
             return Ok(()); // (no whole line yet, or the marker comes first)
         }
-        let header = p.copy.header && p.seq == 0;
         // (both formats read Postgres's UTF-8 only: a chunk that isn't is refused before any line is read)
         let text = crate::pg_bytea::checked_utf8(&chunk).map_err(|b| err(crate::codes::coded(b.code, b.message)))?;
         // Each chunk is written by the caller as it is now: signed in again once who may do what changed (`signed`: one
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
         let author = p.held.author(&who); // (who made these rows, under the COPY's statement id, W1: `txn::copied`, and its Src)
-        let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &p.copy.table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
+        let scope = who.scope.clone();
+        let table = p.copy.table.clone();
+        let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
         let rules = writer.rules().clone();
-        let table = rules.schema.clone(); // (SQL's names: ADR-022)
-        let given: Vec<String> = if p.copy.columns.is_empty() { rules.order.iter().filter(|c| *c != "_deleted").cloned().collect() } else { p.copy.columns.clone() }; // (as `SELECT *` shows it)
-        let schema = Arc::new(Schema::new(given.iter().map(|c| table.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>().map_err(|e| err(e.into()))?));
-        let null = p.copy.null.clone().unwrap_or(if csv { String::new() } else { "\\N".into() });
-        let delimiter = p.copy.delimiter.unwrap_or(if csv { ',' } else { '\t' }) as u8;
+        let given = p.copy.fills(&table, &rules, &scope).map_err(&err)?;
+        let schema = Arc::new(Schema::new(given.iter().map(|c| rules.schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>().map_err(|e| err(e.into()))?)); // (SQL's names: ADR-022)
         // each chunk as text columns, read as its format says; `pg_copy::typed` makes them the table's types
-        let sets: Vec<Vec<ArrayRef>> = match csv {
-            true => {
-                let null = regex::Regex::new(&format!("^{}$", regex::escape(&null))).map_err(|e| err(e.into()))?;
-                let as_text = Arc::new(Schema::new(schema.fields().iter().map(|f| Field::new(f.name(), DataType::Utf8, true)).collect::<Vec<_>>()));
-                let reader = datafusion::arrow::csv::ReaderBuilder::new(as_text.clone()).with_header(header).with_delimiter(delimiter).with_null_regex(null);
-                let lines = crate::pg_copy::csv_blank_lines(text);
-                let batches = reader.build(std::io::Cursor::new(lines.as_bytes())).map_err(|e| err(copy_refused(&given, e)))?.collect::<Result<Vec<_>, _>>().map_err(|e| err(copy_refused(&given, e)))?;
-                // (one set for the chunk, as text's: the reader's 1,024-row batches were each a commit of their own, waited for
-                // in turn, and a row refused left the ones before it written: 12-01 audit M3)
-                match batches.is_empty() {
-                    true => vec![],
-                    false => vec![datafusion::arrow::compute::concat_batches(&as_text, &batches).map_err(|e| err(e.into()))?.columns().to_vec()],
-                }
-            }
-            false => vec![crate::pg_copy::text_columns(text, &given, delimiter, &null, header).map_err(&err)?],
-        };
-        for cols in sets {
-            // (a set with no rows is nothing to load: the CSV reader gives no batch for it)
-            if cols.first().is_none_or(|c| c.is_empty()) {
-                continue;
-            }
-            let b = crate::pg_copy::typed(cols, &schema).map_err(&err)?;
-            let b = crate::rules::typed::spelled(&rules, b, true).map_err(&err)?; // (`'A0EE…'` in a uuid column as Postgres reads it)
-            let left_out = crate::rules::left_out(&rules, &given); // (the columns not given take their DEFAULT, or are null)
-            let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: Some(author.clone()) };
-            // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's
-            // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
-            // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
-            // audit M1)
-            let placed = p.copy.columns.is_empty().then(|| (p.copy.table.clone(), writer.meta().placed()));
-            let rows = match &p.kept {
-                // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
-                // table's each replacing its key's: `txn::copied`)
-                Some(id) => {
-                    let shaped = writer.shape(crate::rules::Rows::Named(b, left_out)).await.map_err(|r| err(r.into()))?;
-                    let rows = shaped.rows().num_rows() as u64;
-                    let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &p.copy.table, shaped, writer.rules(), id, &mut p.kept_bytes, &author));
-                    crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
-                    rows
-                }
-                None => {
-                    let queued = crate::log::placed_as(placed, writer.put(crate::rules::Rows::Named(b, left_out), src)).await.map_err(|r| err(r.into()))?;
-                    let rows = queued.rows.rows().num_rows() as u64;
-                    queued.ack.await.map_err(&err)?;
-                    rows
-                }
-            };
-            p.rows += rows;
-            p.seq += 1;
+        let columns = crate::pg_copy::columns(text, &given, &p.copy.lines, p.lines == 0).map_err(|r| {
+            let line = r.context(&table, p.lines);
+            in_line(err(r.error), line)
+        })?;
+        if !all {
+            p.lines += crate::pg_copy::lines_in(&chunk);
         }
+        if columns.first().is_none_or(|c| c.is_empty()) {
+            return Ok(()); // (a header alone is nothing to load)
+        }
+        let b = crate::pg_copy::typed(columns, &schema).map_err(&err)?;
+        let b = crate::rules::typed::spelled(&rules, b, true).map_err(&err)?; // (`'A0EE…'` in a uuid column as Postgres reads it)
+        let left_out = crate::rules::left_out(&rules, &given); // (the columns not given take their DEFAULT, or are null)
+        let rows = crate::rules::Rows::Named(b, left_out);
+        // (each chunk is one set, committed as it comes: a COPY of up to 32 MB is written whole or not at all, as Postgres's
+        // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
+        // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
+        // audit M1)
+        let placed = p.copy.columns.is_empty().then(|| (table.clone(), writer.meta().placed()));
+        p.rows += match &p.kept {
+            // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
+            // table's each replacing its key's: `txn::copied`)
+            Some(id) => {
+                let shaped = writer.shape(rows).await.map_err(|r| err(r.into()))?;
+                let n = shaped.rows().num_rows() as u64;
+                let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &table, shaped, writer.rules(), id, &mut p.kept_bytes, &author));
+                crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
+                n
+            }
+            None => {
+                let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: Some(author.clone()) };
+                let queued = crate::log::placed_as(placed, writer.put(rows, src)).await.map_err(|r| err(r.into()))?;
+                let n = queued.rows.rows().num_rows() as u64;
+                queued.ack.await.map_err(&err)?;
+                n
+            }
+        };
+        p.seq += 1;
         Ok(())
     }
 
@@ -1813,6 +1799,41 @@ impl pgwire::types::ToSqlText for PgUuid {
     }
 }
 
+/// A COPY TO's rows, a field at a time (`field!`): in binary by pgwire's encoder, in text and CSV each value's text, as its
+/// type writes it in a DataRow, by `pg_copy::Lines::write`.
+struct CopyRows {
+    binary: Option<CopyEncoder>,
+    lines: crate::pg_copy::Lines,
+    columns: Vec<(Type, bool)>, // (… and is it in quotes whatever its value: FORCE_QUOTE)
+    at: usize,
+    value: bytes::BytesMut,
+    line: bytes::BytesMut,
+}
+
+impl CopyRows {
+    fn encode_field<T: postgres_types::ToSql + pgwire::types::ToSqlText>(&mut self, value: &T) -> PgWireResult<()> {
+        if let Some(binary) = &mut self.binary {
+            return binary.encode_field(value);
+        }
+        let (t, quoted) = &self.columns[self.at];
+        self.value.clear();
+        let null = value.to_sql_text(t, &mut self.value, &Default::default())?;
+        let value = matches!(null, postgres_types::IsNull::No).then_some(&self.value[..]);
+        self.lines.write(&mut self.line, (self.at, self.columns.len()), value, *quoted);
+        self.at += 1;
+        Ok(())
+    }
+
+    /// The row whose fields were given, as its COPY message.
+    fn take(&mut self) -> CopyData {
+        self.at = 0;
+        match &mut self.binary {
+            Some(binary) => binary.take_copy(),
+            None => CopyData::new(self.line.split().freeze()),
+        }
+    }
+}
+
 /// A `COPY` to or from the client, as it asked for it.
 struct Copy {
     table: String,
@@ -1820,62 +1841,55 @@ struct Copy {
     query: Option<String>, // COPY (query) TO STDOUT
     to: bool,
     format: String, // text, csv or binary
-    header: bool,
-    delimiter: Option<char>,
-    null: Option<String>,
+    lines: crate::pg_copy::Lines,
 }
 
 impl Copy {
     /// `sql` as a COPY to STDOUT or from STDIN (None: not a COPY).
     fn of(sql: &str) -> Option<PgWireResult<Copy>> {
-        use datafusion::sql::sqlparser::ast::{CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopySource, CopyTarget, Statement};
         if !crate::text::first_word(sql).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("copy")) {
             return None;
         }
         if matches!(crate::ext::copy(sql), Ok(crate::write::Stmt::CopyTo(..))) {
             return None; // (`COPY … TO 's3://…'`: files anywhere, the statement every door runs: ADR-026)
         }
-        let parse = |sql: &str| datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql);
-        let parsed = parse(sql).or_else(|e| copy_booleans(sql).map_or(Err(e), |again| parse(&again))); // (`FREEZE on`: pgbench -i's)
-        let Ok(Some(Statement::Copy { source, to, target, options, legacy_options, .. })) = parsed.map(|mut s| s.pop()) else {
-            return Some(Err(plain(crate::pg_copy::not_one_byte(sql).unwrap_or_else(|| anyhow::anyhow!("COPY: can't read {sql}")))));
-        };
-        if !matches!((to, &target), (true, CopyTarget::Stdout) | (false, CopyTarget::Stdin)) {
-            return Some(Err(plain(anyhow::anyhow!("COPY reads and writes the client's files: psql's \\copy, or COPY … TO STDOUT / FROM STDIN"))));
-        }
-        let mut c = Copy { table: String::new(), columns: vec![], query: None, to, format: "text".into(), header: false, delimiter: None, null: None };
-        match source {
-            CopySource::Table { table_name, columns } => (c.table, c.columns) = (table_name.to_string(), columns.iter().map(crate::text::ident).collect()), // (`A` is a, `"A"` is A, as Postgres folds them)
-            CopySource::Query(q) => c.query = Some(crate::text::print(&*q)), // (as written, its values' quotes too: `text::print`)
-        }
-        for o in options {
-            match o {
-                CopyOption::Format(f) => c.format = f.value.to_lowercase(),
-                CopyOption::Header(h) => c.header = h,
-                CopyOption::Delimiter(d) => c.delimiter = Some(d),
-                CopyOption::Null(n) => c.null = Some(n),
-                _ => {}
-            }
-        }
-        for o in legacy_options {
-            match o {
-                CopyLegacyOption::Binary => c.format = "binary".into(),
-                CopyLegacyOption::Csv(opts) => (c.format, c.header) = ("csv".into(), c.header || opts.iter().any(|o| matches!(o, CopyLegacyCsvOption::Header))),
-                CopyLegacyOption::Delimiter(d) => c.delimiter = Some(d),
-                CopyLegacyOption::Null(n) => c.null = Some(n),
-                _ => {}
-            }
-        }
-        Some(Ok(c))
+        Some(Copy::read(sql).map_err(plain))
     }
-}
 
-/// A COPY with Postgres's other words for an option's boolean (`FREEZE on`, as pgbench -i sends it; `HEADER 1`) in the
-/// words the parser takes, TRUE and FALSE; None when it has none. FREEZE is Postgres's heap's, and taken as nothing here.
-fn copy_booleans(sql: &str) -> Option<String> {
-    static WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(FREEZE|HEADER)\s+(ON|OFF|1|0)\b").expect("a regex"));
-    let word = |c: &regex::Captures| format!("{} {}", &c[1], if c[2].eq_ignore_ascii_case("on") || &c[2] == "1" { "TRUE" } else { "FALSE" });
-    WORDS.is_match(sql).then(|| WORDS.replace_all(sql, word).into_owned())
+    fn read(sql: &str) -> anyhow::Result<Copy> {
+        use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, keywords::Keyword, parser::{IsOptional, Parser}, tokenizer::Token};
+        let mut p = Parser::new(&PostgreSqlDialect {}).try_with_sql(sql)?;
+        p.expect_keyword(Keyword::COPY)?;
+        let (mut table, mut columns, mut query) = (String::new(), vec![], None);
+        if p.consume_token(&Token::LParen) {
+            query = Some(crate::text::print(&*p.parse_query()?)); // (as written, its values' quotes too: `text::print`)
+            p.expect_token(&Token::RParen)?;
+        } else {
+            table = p.parse_object_name(false)?.to_string();
+            columns = p.parse_parenthesized_column_list(IsOptional::Optional, false)?.iter().map(crate::text::ident).collect(); // (`A` is a, `"A"` is A, as Postgres folds them)
+        }
+        let to = p.expect_one_of_keywords(&[Keyword::FROM, Keyword::TO])? == Keyword::TO;
+        if query.is_some() && !to {
+            return Err(crate::codes::coded("42601", "syntax error at or near \"FROM\": COPY FROM STDIN takes a table"));
+        }
+        if p.parse_one_of_keywords(&[Keyword::STDIN, Keyword::STDOUT]).is_none() { // (Postgres takes either word either way)
+            anyhow::bail!("COPY reads and writes the client's files: psql's \\copy, or COPY … TO STDOUT / FROM STDIN");
+        }
+        let (format, lines) = crate::pg_copy::options(&mut p, to)?;
+        Ok(Copy { table, columns, query, to, format, lines })
+    }
+
+    /// The columns of `table` that a COPY FROM's fields fill, in order: its column list's, checked as an INSERT's are, or
+    /// without one every column but `_deleted` (as `SELECT *` shows it).
+    fn fills(&self, table: &str, rules: &crate::rules::Table, scope: &crate::rights::Scope) -> anyhow::Result<Vec<String>> {
+        let mut columns = crate::rules::rows::row_columns(rules.order.iter().cloned(), &self.columns);
+        if !self.columns.is_empty() {
+            crate::rules::rows::named(table, &columns, &self.columns, scope)?;
+            columns = self.columns.clone();
+        }
+        self.lines.names(&columns)?;
+        Ok(columns)
+    }
 }
 
 /// Does a COPY name `_deleted`, so its rows may delete (S11)? Then it asks DELETE before its first row.
@@ -1888,6 +1902,7 @@ struct Pending {
     data: Vec<u8>,
     ends: crate::pg_copy::RowEnds,
     rows: u64,
+    lines: usize, // (… and of its lines read, for an error's CONTEXT)
     seq: u64,
     job: String,
     ended: bool,
@@ -3056,6 +3071,7 @@ fn trace() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Field;
 
     /// A portal's texts, its values written into them, go with it: twenty Bind and Execute rounds of a long prepared INSERT,
     /// each run in its portal's context, leave its statement's context holding its own text alone, which each portal's
@@ -3132,7 +3148,7 @@ mod tests {
     /// A COPY option's boolean in Postgres's other words (`FREEZE on`, pgbench -i's; `HEADER 1`, `HEADER off`) reads as TRUE and FALSE do.
     #[test]
     fn copy_takes_postgres_booleans() {
-        let read = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| (c.table, c.format, c.header));
+        let read = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| (c.table, c.format, c.lines.header == crate::pg_copy::Header::Yes));
         assert_eq!(read("copy pgbench_accounts from stdin with (freeze on)"), Some(("pgbench_accounts".into(), "text".into(), false)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER 1)"), Some(("t".into(), "csv".into(), true)));
         assert_eq!(read("COPY t FROM STDIN WITH (FORMAT csv, HEADER off, FREEZE 0)"), Some(("t".into(), "csv".into(), false)));
@@ -3144,6 +3160,23 @@ mod tests {
     fn a_copys_columns_fold_as_postgres_names() {
         let columns = |sql: &str| Copy::of(sql).and_then(|c| c.ok()).map(|c| c.columns);
         assert_eq!(columns("COPY t (Id, NAME, \"Mixed\") FROM STDIN"), Some(vec!["id".into(), "name".into(), "Mixed".into()]));
+    }
+
+    /// A COPY that is none, or that asks for what isn't taken, is refused with its SQLSTATE: never read as another COPY.
+    #[test]
+    fn a_copy_that_cant_be_read_says_why() {
+        let read = |sql: &str| match Copy::of(sql).expect("a COPY") {
+            Ok(c) => (c.format, c.table),
+            Err(PgWireError::UserError(e)) => (e.code.clone(), e.message.clone()),
+            Err(e) => panic!("{sql}: {e}"),
+        };
+        assert_eq!(read("COPY \"public\".\"Vv\" (\"Id\") FROM STDIN CSV"), ("csv".into(), "\"public\".\"Vv\"".into()));
+        assert_eq!(read("COPY (SELECT 1) TO STDOUT (FORMAT \"binary\")").0, "binary");
+        let (code, words) = read("COPY t FROM STDIN BINARY");
+        assert_eq!((code.as_str(), words.contains("binary format isn't taken")), ("0A000", true), "{words}");
+        assert_eq!(read("COPY (SELECT 1) FROM STDIN").0, "42601");
+        assert_eq!(read("COPY t FROM STDIN (FORMAT csv").0, "42601");
+        assert_eq!(read("COPY t FROM STDIN (FORMAT nope)"), ("22023".into(), "COPY format \"nope\" not recognized".into()));
     }
 
     /// A dictionary is typed as its values, as Arrow's answer sends it (`pg_type`): a Hive partition's column is TEXT, and a

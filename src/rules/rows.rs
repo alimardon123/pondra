@@ -239,15 +239,15 @@ pub(crate) fn rows_for_parsed(table: &str, columns: &[String], names: &[String],
     Ok(whole_unchecked(table, columns, names, query, parsed, default)?.sql())
 }
 
-/// The names of an INSERT's column list, as the table has them: 42703 for a column it hasn't, 42701 for one named twice.
-fn named(table: &str, columns: &[String], names: &[String], scope: &crate::rights::Scope) -> Result<()> {
+/// The names of an INSERT's column list, or a COPY's, as the table has them: 42703 for a column it hasn't, 42701 for one named twice.
+pub(crate) fn named(table: &str, columns: &[String], names: &[String], scope: &crate::rights::Scope) -> Result<()> {
     if let Some(n) = names.iter().find(|n| !columns.contains(n)) {
         // (its columns, unless the scope is a user's with grants: they may be ones it may not read, which no answer names)
         let listed = if scope.whole() { format!(" (its columns: {})", columns.join(", ")) } else { String::new() };
         return Err(crate::codes::coded("42703", format!("column \"{n}\" of relation \"{table}\" does not exist{listed}")));
     }
     if let Some((_, n)) = names.iter().enumerate().find(|(i, n)| names[..*i].contains(n)) {
-        return Err(crate::codes::coded("42701", format!("column \"{n}\" specified more than once (INSERT INTO {table})")));
+        return Err(crate::codes::coded("42701", format!("column \"{n}\" specified more than once")));
     }
     Ok(())
 }
