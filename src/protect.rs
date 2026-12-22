@@ -142,6 +142,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
             crate::ddl::Step::Swap | crate::ddl::Step::Drop | crate::ddl::Step::Unmake { .. } => vec![],
         }).collect(),
         Ddl::Unless { then, .. } => ddl_touches(then),
+        Ddl::Remade { views } => views.iter().flat_map(ddl_touches).collect(),
         Ddl::Object(crate::objects::Op::OrAlterTable { name, .. }) => object(name),
         Ddl::Object(crate::objects::Op::Comment { .. }) | Ddl::About(_) | Ddl::Question(_) => vec![], // (a comment, what a column means, or a question it answers, changes no object's definition)
         Ddl::Uses { .. } => vec![], // (a workspace file's save: its uses are its text, no object's definition)

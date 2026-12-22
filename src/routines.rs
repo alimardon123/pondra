@@ -1558,6 +1558,14 @@ async fn steps(app: &App, sql: &str, who: Who, job: Option<&str>) -> Result<Opti
     Ok(Some(parts))
 }
 
+/// The change that `sql`, a definition sent with `params`, makes: read as one a script sends is (`prepare`).
+pub(crate) async fn defined(lake: &Lake, sql: &str, params: &HashMap<String, Value>, scope: &Scope) -> Result<Ddl> {
+    match one_part(&prepare(lake, sql, params, &HashMap::new(), scope).await?)? {
+        Stmt::Ddl(mut ds) if ds.len() == 1 => Ok(ds.remove(0)),
+        _ => bail!("{sql}: not one definition"),
+    }
+}
+
 /// One part of a statement taken apart (`steps`, `explained_drop`) as the statement it is: `write::parse`'s answer, with
 /// the code a refusal or a bad statement carries.
 fn one_part(part: &str) -> Result<Stmt> {

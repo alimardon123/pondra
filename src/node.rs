@@ -17267,6 +17267,76 @@ mod tests {
         .unwrap();
     }
 
+    /// `pondra apply` changes views that others follow all together or not at all (`Ddl::Remade`): each keeps its comments, a changed
+    /// view's follower may read what is new in it, and one that can't be made, or fails on the rows there, leaves every view and its
+    /// rows as they were (they were dropped one by one before, and stayed gone).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_apply_changes_views_and_what_follows_them_or_changes_nothing() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let apply = |views: &str| {
+                let files = [("pondra.toml", "[project]\nname = \"sales\"\n".to_string()), ("objects/a.sql", format!("CREATE TABLE t (id INT, v INT);\n{views}"))];
+                let ask = crate::apply::Ask { files: files.into_iter().map(|(p, t)| (p.to_string(), t)).collect(), ..Default::default() };
+                crate::apply::ask(&app, crate::apply::Verb::Apply, ask, crate::routines::Who::signed(node.clone(), node.role, false))
+            };
+            let as_is = || async {
+                let mut all: Vec<String> = crate::apply::current(&app.lake).await.unwrap().into_values().map(|c| c.sql).collect();
+                for v in ["pv", "mv", "mw", "top", "seen", "alone"] {
+                    all.push(run_sql(&app, &node, &format!("SELECT * FROM {v} ORDER BY 1")).await.unwrap());
+                }
+                all.push(run_sql(&app, &node, "SELECT name, comment FROM pondra.objects WHERE comment IS NOT NULL ORDER BY name").await.unwrap());
+                all.push(run_sql(&app, &node, "SELECT object, name, comment FROM pondra.parts WHERE comment IS NOT NULL ORDER BY 1, 2").await.unwrap());
+                all
+            };
+            let first = "CREATE VIEW pv AS SELECT id, v FROM t WHERE v > 0;
+                -- what each id has
+                CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id, count(*) AS n FROM pv GROUP BY id;
+                CREATE MATERIALIZED VIEW mw AS SELECT v, count(*) AS n FROM t GROUP BY v;
+                CREATE MATERIALIZED VIEW top AS SELECT mv.id, mv.n, mw.n AS w FROM mv JOIN mw ON mv.id = mw.v;
+                CREATE VIEW seen AS SELECT id, n FROM top;
+                CREATE MATERIALIZED VIEW alone AS SELECT id, sum(v) AS s FROM t GROUP BY id;\n";
+            apply(first).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, 2), (1, 3), (2, 1), (3, 0)").await.unwrap();
+            for said in ["MATERIALIZED VIEW mv IS 'ids'", "COLUMN mv.n IS 'rows'", "MATERIALIZED VIEW top IS 'both'", "VIEW seen IS 'shown'", "MATERIALIZED VIEW alone IS 'sums'"] {
+                run_sql(&app, &node, &format!("COMMENT ON {said}")).await.unwrap();
+            }
+            let comments = |all: &[String]| all[all.len() - 2..].to_vec();
+            let was = as_is().await;
+            assert!(comments(&was)[0].contains("both") && comments(&was)[1].contains("rows"), "{:?}", comments(&was));
+
+            // What can't be made changes nothing: the view changed, one that follows it, one no other follows, and one whose first run
+            // fails on a row there.
+            let more = first.replace("count(*) AS n FROM pv", "count(*) AS n, max(v) AS m FROM pv");
+            for (what, wrong) in [
+                ("the view", more.replace("max(v)", "max(vv)")),
+                ("what follows it", more.replace("SELECT mv.id, mv.n,", "SELECT mv.id, mv.n, mv.mm,")),
+                ("a view alone", first.replace("sum(v)", "sum(vv)")),
+                ("a row", first.replace("count(*) AS n FROM pv", "count(*) AS n, max(1 / (v - 3)) AS m FROM pv")),
+            ] {
+                let e = apply(&wrong).await.map(|a| a.to_string()).expect_err(what);
+                assert_eq!(as_is().await, was, "{what}: {e:#}");
+            }
+
+            // A view, with a new one that reads what is new in it and one of its followers reading that.
+            let more = format!("{more}CREATE VIEW newer AS SELECT id, m FROM mv;\n").replace("SELECT mv.id, mv.n,", "SELECT mv.id, newer.m, mv.n,").replace("FROM mv JOIN mw", "FROM mv JOIN newer USING (id) JOIN mw");
+            let done = apply(&more).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id, m, n, w FROM top ORDER BY id").await.unwrap(), "1 3 2 1\n2 1 1 1", "{done}");
+            assert_eq!(comments(&as_is().await), comments(&was));
+            assert_eq!(apply(&more).await.unwrap()["steps"], serde_json::json!([]), "applied again, nothing changes");
+
+            // Two views with one follower, and the plain view one of them was made from.
+            let two = first.replace("count(*) AS n FROM pv", "count(*) AS n1 FROM pv").replace("SELECT v, count(*) AS n FROM t", "SELECT v, count(*) AS n2 FROM t").replace("mv.n, mw.n AS w", "mv.n1 AS n, mw.n2");
+            apply(&two.replace("v > 0", "v > 2")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id, n, n2 FROM top ORDER BY id").await.unwrap(), "1 1 1");
+            apply(first).await.unwrap();
+            let back = as_is().await;
+            assert_eq!(comments(&back)[0], comments(&was)[0]); // (mv.n's went with the column)
+            marks.abort();
+        }
+        .await
+    }
+
     /// An own table is the project's in apply and export: listed, planned as unchanged, and an ALTER of it refused in the plan.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_is_the_projects_table_in_apply_and_export() {

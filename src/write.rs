@@ -4351,7 +4351,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
             // told apart by their ops, `once_mark`. The staged view's steps keep the statement's, and are never marked)
             _ => sent_one(app, d.clone(), &format!("{job}#ddl{i}"), named, files, by).await,
         };
-        if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. }) {
+        if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. } | crate::ddl::Ddl::Remade { .. }) {
             let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
         }
         out = done?;
