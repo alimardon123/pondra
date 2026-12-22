@@ -1271,7 +1271,7 @@ impl Backend {
         let cut = if all { p.data.len() } else { p.ends.end(&p.data, p.copy.format == "csv") };
         let mut chunk: Vec<u8> = p.data.drain(..cut).collect();
         p.ends.taken(cut);
-        if let Some(end) = crate::pg_copy::data_end(&chunk, &p.copy.lines).map_err(&err)? {
+        if let Some(end) = crate::pg_copy::data_end(&chunk, &p.copy.lines, p.ends.cr).map_err(&err)? {
             chunk.truncate(end);
             p.ended = true;
             p.data.clear(); // (what comes after the marker is not read)
@@ -1298,8 +1298,9 @@ impl Backend {
         };
         let given = p.copy.fills(&table, &rules, &scope).map_err(&err)?;
         let schema = Arc::new(Schema::new(given.iter().map(|c| rules.schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>().map_err(|e| err(e.into()))?)); // (SQL's names: ADR-022)
-        // each chunk as text columns, read as its format says; `pg_copy::typed` makes them the table's types
-        let columns = crate::pg_copy::columns(text, &given, &p.copy.lines, p.lines == 0).map_err(|r| {
+        // each chunk as text columns, read as its format says (`pg_copy::Chunk`); `pg_copy::typed` makes them the table's types
+        let data = crate::pg_copy::Chunk { text, how: &p.copy.lines, first: p.lines == 0, cr: p.ends.cr };
+        let columns = data.columns(&given).map_err(|r| {
             let line = r.context(&table, p.lines);
             in_line(err(r.error), line)
         })?;

@@ -1,5 +1,5 @@
 //! COPY's rows as Postgres reads and writes them: a COPY's options, in either spelling (`options`), the lines, fields,
-//! escapes and quotes of its text and CSV formats (`columns`, `Lines::write`), where its whole rows and its data end
+//! escapes and quotes of its text and CSV formats (`Chunk`, `Lines::write`), where its whole rows and its data end
 //! (`RowEnds`, `data_end`), and each field's text as its column's type (`typed`), a bytea's as Postgres reads one.
 
 use crate::codes::coded;
@@ -292,33 +292,45 @@ pub(crate) fn lines_in(data: &[u8]) -> usize {
     }
 }
 
-/// The rows of `chunk`, whole lines of a COPY's data written as `how` says, as one text array per column (`names`, which
-/// says how many), read as Postgres reads them: a line a row, and a field that is the NULL text as written is NULL. `first`:
-/// the data starts here, with its header line if it has one.
-pub(crate) fn columns(chunk: &str, names: &[String], how: &Lines, first: bool) -> Result<Vec<ArrayRef>, Refused> {
-    let mut columns: Vec<StringBuilder> = names.iter().map(|_| StringBuilder::new()).collect();
-    let mut r = Reader::new(chunk, how);
-    let refused = |start: usize, error: anyhow::Error| {
-        let line = chunk[start..].split(['\r', '\n']).next().unwrap_or_default();
-        let cut = (0..=100).rev().find(|i| line.is_char_boundary(*i)).filter(|i| *i < line.len()); // (as much of it as Postgres shows)
-        Refused { error, line: lines_in(&chunk.as_bytes()[..start]), text: cut.map_or(line.to_string(), |i| format!("{}...", &line[..i])) }
-    };
-    if first && how.header != Header::No {
-        r.header(names).map_err(|e| refused(0, e))?;
-    }
-    while r.at < chunk.len() {
-        let start = r.at;
-        let mut left = columns.iter_mut();
-        let read = r.line(|value| match left.next() {
-            Some(column) => Ok(column.append_option(value)),
-            None => Err(coded("22P04", "extra data after last expected column")),
-        });
-        let short = || names.get(names.len() - left.len()).map(|name| coded("22P04", format!("missing data for column \"{name}\"")));
-        if let Some(e) = read.err().or_else(short) {
-            return Err(refused(start, e));
+/// Whole lines of a COPY's data, written as `how` says.
+pub(crate) struct Chunk<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) how: &'a Lines,
+    /// The data starts here, with its header line if it has one.
+    pub(crate) first: bool,
+    /// Does each line end at a `\r` alone, as the data's first one did (`RowEnds::cr`)? None: no line's end was seen yet.
+    pub(crate) cr: Option<bool>,
+}
+
+impl Chunk<'_> {
+    /// Its rows as one text array per column (`names`, which says how many), read as Postgres reads them: a line a row, and a
+    /// field that is the NULL text as written is NULL.
+    pub(crate) fn columns(&self, names: &[String]) -> Result<Vec<ArrayRef>, Refused> {
+        let (chunk, how) = (self.text, self.how);
+        let mut columns: Vec<StringBuilder> = names.iter().map(|_| StringBuilder::new()).collect();
+        let mut r = Reader::new(self);
+        let refused = |start: usize, error: anyhow::Error| {
+            let line = chunk[start..].split(['\r', '\n']).next().unwrap_or_default();
+            let cut = (0..=100).rev().find(|i| line.is_char_boundary(*i)).filter(|i| *i < line.len()); // (as much of it as Postgres shows)
+            Refused { error, line: lines_in(&chunk.as_bytes()[..start]), text: cut.map_or(line.to_string(), |i| format!("{}...", &line[..i])) }
+        };
+        if self.first && how.header != Header::No {
+            r.header(names).map_err(|e| refused(0, e))?;
         }
+        while r.at < chunk.len() {
+            let start = r.at;
+            let mut left = columns.iter_mut();
+            let read = r.line(|value| match left.next() {
+                Some(column) => Ok(column.append_option(value)),
+                None => Err(coded("22P04", "extra data after last expected column")),
+            });
+            let short = || names.get(names.len() - left.len()).map(|name| coded("22P04", format!("missing data for column \"{name}\"")));
+            if let Some(e) = read.err().or_else(short) {
+                return Err(refused(start, e));
+            }
+        }
+        Ok(columns.iter_mut().zip(names).map(|(column, name)| Arc::new(how.forced(column.finish(), name)) as ArrayRef).collect())
     }
-    Ok(columns.iter_mut().zip(names).map(|(column, name)| Arc::new(how.forced(column.finish(), name)) as ArrayRef).collect())
 }
 
 impl Lines {
@@ -345,7 +357,7 @@ struct Reader<'a> {
     at: usize,
     /// The bytes that end a piece of a field, by their number: a delimiter, a line's end, CSV's quote and text's backslash.
     ends: [bool; 256],
-    /// CSV: does a line end at a `\r` alone, as the chunk's first one did?
+    /// Does a line end at a `\r` alone, as the data's first one did (`Chunk::cr`, or as the chunk's first does)?
     cr: Option<bool>,
     /// A CSV field without its quotes, while it is given.
     unquoted: String,
@@ -354,11 +366,10 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(chunk: &'a str, how: &'a Lines) -> Reader<'a> {
+    fn new(&Chunk { text, how, cr, .. }: &Chunk<'a>) -> Reader<'a> {
         let mut ends = [false; 256];
-        let stops = if how.csv { [how.delimiter, b'\n', b'\r', how.quote] } else { [how.delimiter, b'\n', b'\\', b'\\'] };
-        stops.iter().for_each(|b| ends[usize::from(*b)] = true);
-        Reader { chunk, how, at: 0, ends, cr: None, unquoted: String::new(), unescaped: vec![] }
+        [how.delimiter, b'\n', b'\r', if how.csv { how.quote } else { b'\\' }].iter().for_each(|b| ends[usize::from(*b)] = true);
+        Reader { chunk: text, how, at: 0, ends, cr, unquoted: String::new(), unescaped: vec![] }
     }
 
     /// The line at `at`, each of its fields given to `field` in turn (None: NULL), and `at` past it.
@@ -387,19 +398,18 @@ impl<'a> Reader<'a> {
 
     /// `line` in text format: fields split at the delimiter except where a backslash escapes it, then `\b \f \n \r \t \v`,
     /// a backslash and one to three octal digits, `\x` and one or two hex digits (a byte each), and a backslash before
-    /// anything else, a newline too, is that thing. A `\r` right before the line's `\n` is no part of the field.
+    /// anything else, a newline too, is that thing.
     #[inline(always)]
     fn text_line(&mut self, mut field: impl FnMut(Option<&str>) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut i = self.at;
         loop {
-            let (start, mut from) = (i, i); // (the field's start, and that of its piece since its last escape)
+            let start = i;
             i = self.piece(i);
             let escaped = self.is(i, b'\\');
             if escaped {
-                (from, i) = self.past_escapes(i);
+                i = self.past_escapes(i);
             }
-            let cr = i > from && self.is(i, b'\n') && self.is(i - 1, b'\r');
-            let raw = &self.chunk[start..if cr { i - 1 } else { i }];
+            let raw = &self.chunk[start..i];
             field(match raw == self.how.null {
                 true => None,
                 false if escaped => {
@@ -409,23 +419,20 @@ impl<'a> Reader<'a> {
                 false => Some(raw),
             })?;
             if !self.is(i, self.how.delimiter) {
-                self.at = i + 1;
-                return Ok(());
+                return self.line_end(i);
             }
             i += 1;
         }
     }
 
     /// Past the escapes from the backslash at `i`, each of which takes the byte after it (the chunk's last is itself): where
-    /// the last one ends, and the piece after it.
+    /// the piece after the last one ends.
     #[inline(never)] // (most fields have none: their loop is kept short)
-    fn past_escapes(&self, mut i: usize) -> (usize, usize) {
-        let mut from = i;
+    fn past_escapes(&self, mut i: usize) -> usize {
         while self.is(i, b'\\') {
-            from = (i + 2).min(self.chunk.len());
-            i = self.piece(from);
+            i = self.piece((i + 2).min(self.chunk.len()));
         }
-        (from, i)
+        i
     }
 
     /// `line` in CSV: fields split at the delimiter outside quotes, a field without a quote being NULL where it is the NULL
@@ -489,15 +496,15 @@ impl<'a> Reader<'a> {
         Ok(i)
     }
 
-    /// `at` past the CSV line that ends at `i`: at a `\n` or a `\r\n`, or at a `\r` alone in a chunk whose first line ends at
-    /// one. The other of the two outside quotes is no line's end but a value that needed quotes, refused as Postgres refuses it.
+    /// `at` past the line that ends at `i`: at a `\n` or a `\r\n`, or at a `\r` alone in data whose first line ends at one. The
+    /// other of the two is no line's end but a value that needed quotes, or a backslash, refused as Postgres refuses it.
     #[inline(always)]
     fn line_end(&mut self, i: usize) -> anyhow::Result<()> {
         let two = self.is(i, b'\r') && self.is(i + 1, b'\n');
         let cr = self.is(i, b'\r') && !two;
         self.at = i + if two { 2 } else { 1 };
         if i < self.chunk.len() && *self.cr.get_or_insert(cr) != cr {
-            return Err(coded("22P04", if cr { "unquoted carriage return found in data" } else { "unquoted newline found in data" }));
+            return Err(coded("22P04", format!("{} {} found in data", if self.how.csv { "unquoted" } else { "literal" }, if cr { "carriage return" } else { "newline" })));
         }
         Ok(())
     }
@@ -562,10 +569,12 @@ fn unescape(raw: &[u8], out: &mut Vec<u8>) {
 fn unescaped(data: &[u8], at: usize) -> bool { data[..at].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 0 }
 
 /// Where the whole rows of a COPY's data end, found as the data comes: each byte is looked at once. A row ends after
-/// a newline that ends no row's data: in text format one that no backslash escapes, in CSV one outside quotes (`quote`
+/// a newline that is no value's: in text format one that no backslash escapes, in CSV one outside quotes (`quote`
 /// opens and closes them, but for one that `escape` escapes within them). `scanned` bytes of the data have been looked at,
 /// `end` is where the last whole row ends (0 when none), and `quoted` and `escaped` (the next byte is) the state at `scanned`.
 pub(crate) struct RowEnds {
+    /// Is that newline a `\r` alone, as the one that ended the first row? None: none has ended yet.
+    pub(crate) cr: Option<bool>,
     quote: u8,
     escape: u8,
     scanned: usize,
@@ -575,18 +584,22 @@ pub(crate) struct RowEnds {
 }
 
 impl RowEnds {
-    pub(crate) fn of(how: &Lines) -> RowEnds { RowEnds { quote: how.quote, escape: how.escape, scanned: 0, end: 0, quoted: false, escaped: false } }
+    pub(crate) fn of(how: &Lines) -> RowEnds { RowEnds { cr: None, quote: how.quote, escape: how.escape, scanned: 0, end: 0, quoted: false, escaped: false } }
 
     /// The end of the last whole row in `data` (0 when none), scanning only the bytes after the last call's.
     pub(crate) fn end(&mut self, data: &[u8], csv: bool) -> usize {
         // (a quote that is its own escape needs no look at the next byte: a doubled one closes the quotes and opens them again)
         let (quote, escape) = if csv { (self.quote, self.escape) } else { (b'\\', b'\\') };
-        let next = |rest: &[u8]| match quote == escape {
-            true => rest.iter().position(|&b| b == b'\n' || b == escape),
-            false => rest.iter().position(|&b| b == b'\n' || b == escape || b == quote),
+        let next = |rest: &[u8], cr: Option<bool>| {
+            let ends = if cr == Some(true) { b'\r' } else { b'\n' };
+            match quote == escape {
+                _ if cr.is_none() => rest.iter().position(|b| [b'\n', b'\r', escape, quote].contains(b)),
+                true => rest.iter().position(|&b| b == ends || b == escape),
+                false => rest.iter().position(|&b| b == ends || b == escape || b == quote),
+            }
         };
         let mut at = self.scanned;
-        while let Some(p) = next(&data[at..]) {
+        while let Some(p) = next(&data[at..], self.cr) {
             let b = data[at + p];
             at += p + 1;
             if std::mem::take(&mut self.escaped) && p == 0 {
@@ -594,9 +607,15 @@ impl RowEnds {
             }
             if csv && b == quote {
                 self.quoted = !self.quoted;
-            } else if b == b'\n' {
-                if !self.quoted {
-                    self.end = at;
+            } else if b == b'\n' || b == b'\r' {
+                match data.get(at) {
+                    _ if self.quoted => {}
+                    Some(b'\n') if b == b'\r' && self.cr.is_none() => {} // (the two are one end, and the `\n` says so)
+                    None if b == b'\r' && self.cr.is_none() => {
+                        self.scanned = at - 1; // (looked at again once the byte after it comes, which says which end it is)
+                        return self.end;
+                    }
+                    _ => (self.cr, self.end) = (Some(b == b'\r'), at),
                 }
             } else if self.quoted || !csv {
                 self.escaped = true;
@@ -629,17 +648,17 @@ fn next_dot(data: &[u8], mut from: usize) -> Option<usize> {
     None
 }
 
-/// Where COPY's end marker `\.` starts in `data`, whole rows written as `how` says, or None: in text format an unescaped one
-/// followed by a newline or the data's end (other text after it is 22P04), in CSV one that is a line of its own outside
-/// quotes; any other `\.` is data.
-pub(crate) fn data_end(data: &[u8], how: &Lines) -> anyhow::Result<Option<usize>> {
+/// Where COPY's end marker `\.` starts in `data`, whole rows written as `how` says and ended as `cr` does (`RowEnds::cr`), or
+/// None: in text format an unescaped one followed by a newline or the data's end (other text after it is 22P04), in CSV one
+/// that is a line of its own outside quotes; any other `\.` is data.
+pub(crate) fn data_end(data: &[u8], how: &Lines, cr: Option<bool>) -> anyhow::Result<Option<usize>> {
     if !data.contains(&b'\\') {
         return Ok(None); // (no backslash, no marker: a fast check first, since most COPY data has no escapes)
     }
-    let (mut at, mut rows) = (0, RowEnds::of(how));
+    let (mut at, mut rows) = (0, RowEnds { cr, ..RowEnds::of(how) });
     while let Some(i) = next_dot(data, at) {
         let after = &data[i + 2..];
-        let ends = after.is_empty() || after.starts_with(b"\n") || after.starts_with(b"\r\n");
+        let ends = matches!(after, [] | [b'\n', ..] | [b'\r', b'\n', ..]) || (cr != Some(false) && after[0] == b'\r');
         if how.csv {
             if ends && rows.end(&data[..i], true) == i {
                 return Ok(Some(i));
@@ -692,9 +711,12 @@ mod tests {
     /// The columns of `text` (delimited by `delimiter`), each as its values: None for a NULL.
     fn columns(text: &str, delimiter: u8) -> Vec<Vec<Option<String>>> { read(&format!("(DELIMITER '{}')", char::from(delimiter)), text, &names()).expect("columns") }
 
+    /// All the data of a COPY FROM.
+    fn chunk<'a>(text: &'a str, how: &'a Lines) -> Chunk<'a> { Chunk { text, how, first: true, cr: None } }
+
     /// `columns` of a COPY FROM's data under the options `with`, or its SQLSTATE and words.
     fn read(with: &str, text: &str, names: &[String]) -> Result<Vec<Vec<Option<String>>>, (&'static str, String)> {
-        let given = super::columns(text, names, &how(with), true).map_err(|r| (crate::codes::of(&r.error), r.error.to_string()))?;
+        let given = chunk(text, &how(with)).columns(names).map_err(|r| (crate::codes::of(&r.error), r.error.to_string()))?;
         Ok(given.iter().map(|c| c.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect()).collect())
     }
 
@@ -757,7 +779,11 @@ b
     /// Text format or CSV, as a COPY that says no more has it.
     fn form(csv: bool) -> Lines { how(if csv { "CSV" } else { "" }) }
 
-    fn data_end(data: &[u8], csv: bool) -> anyhow::Result<Option<usize>> { super::data_end(data, &form(csv)) }
+    fn data_end(data: &[u8], csv: bool) -> anyhow::Result<Option<usize>> {
+        let mut rows = RowEnds::of(&form(csv));
+        rows.end(data, csv);
+        super::data_end(data, &form(csv), rows.cr)
+    }
 
     /// `data` loaded as frames of the given sizes (cycled), each as `load` cuts it: the cut is checked against one
     /// scan of what is kept, and the rows taken from the front are what comes back.
@@ -771,7 +797,7 @@ b
             kept.extend_from_slice(&data[at..to]);
             at = to;
             let cut = ends.end(&kept, csv);
-            assert_eq!(cut, scan(&kept, csv), "the cut after {at} bytes");
+            assert_eq!(cut, RowEnds { cr: ends.cr, ..RowEnds::of(&form(csv)) }.end(&kept, csv), "the cut after {at} bytes");
             taken.extend(kept.drain(..cut));
             ends.taken(cut);
         }
@@ -781,9 +807,14 @@ b
     #[test]
     fn row_ends_in_frames_are_the_one_scans() {
         // (text with escaped newlines and backslash runs, odd and even; CSV with quoted newlines and doubled quotes)
-        let samples: [(&[u8], bool); 2] = [
+        // (and rows that end at a `\r`, alone or with its `\n`, quoted and escaped ones too)
+        let samples: [(&[u8], bool); 6] = [
             (b"1\tx\\\n2\ty\n\\\\\n3\tz\\\\\\\n4\tw", false),
             (b"\"a\nb\"\"c\"\n1,\"x\ny\"\n2,z", true),
+            (b"1\tx\\\ry\r2\tz\r\\\\\r3", false),
+            (b"1\tx\\\r\r\n2\ty\r\n3", false),
+            (b"\"a\rb\"\r1,\"x\ny\"\r2,z", true),
+            (b"\"a\r\nb\"\r\n1,\"x\ry\"\r\n2,z", true),
         ];
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         for (data, csv) in samples {
@@ -816,6 +847,25 @@ b
 ";
         assert_eq!(scan(data, false), data.len());
         assert_eq!(scan(b"1\tx", false), 0);
+    }
+
+    /// A `\r` alone ends the rows of data whose first row ends at one, and no other's: each is Postgres 16's answer.
+    #[test]
+    fn rows_that_end_at_a_carriage_return() {
+        assert_eq!((scan(b"1\ta\r2\tb\r3", false), scan(b"1,a\r\"\r\n\"\r3", true)), (8, 9));
+        assert_eq!((scan(b"1\ta\r", false), scan(b"1\ta\r\n2\tb\r3", false)), (0, 5)); // (a `\n` may come yet; and the first row ended at one)
+        let text = |text: &str| read("", text, &names());
+        assert_eq!(text("1\ta\r2\tb\\\rc\r"), Ok(vec![sv(&[Some("1"), Some("2")]), sv(&[Some("a"), Some("b\rc")])]));
+        assert_eq!(text("1\ta\n2\tb\rc\n"), Err(("22P04", "literal carriage return found in data".to_string())));
+        assert_eq!(text("1\ta\r2\tb\n"), Err(("22P04", "literal newline found in data".to_string())));
+        // (a later chunk's rows end as the first's did)
+        let later = Chunk { first: false, cr: Some(true), ..chunk("2,b\n", &how("CSV")) }.columns(&names()).map_err(|r| r.error.to_string());
+        assert_eq!(later.expect_err("refused"), "unquoted newline found in data");
+        // (and the end marker's line)
+        assert_eq!(data_end(b"1\ta\r\\.\r2\tb\r", false).unwrap(), Some(4));
+        assert_eq!(data_end(b"1,a\r\\.\r2,b\r", true).unwrap(), Some(4));
+        assert_eq!(data_end(b"\\.\r", false).unwrap(), Some(0));
+        assert_eq!(crate::codes::of(&data_end(b"1\ta\n\\.\r2\tb\n", false).expect_err("a line of another end")), "22P04");
     }
 
     #[test]
@@ -892,7 +942,7 @@ b
     /// A refused line is named by its number in all the data, and shown up to its end or its hundredth byte.
     #[test]
     fn a_refused_lines_context() {
-        let context = |with: &str, text: &str, before: usize| super::columns(text, &names(), &how(with), true).map(|_| ()).expect_err("refused").context("vv", before);
+        let context = |with: &str, text: &str, before: usize| chunk(text, &how(with)).columns(&names()).map(|_| ()).expect_err("refused").context("vv", before);
         assert_eq!(context("CSV", "1,a\n2\n3,b\n", 0), "COPY vv, line 2: \"2\"");
         assert_eq!(context("CSV HEADER", "id,s\n1,\"a\nb\"\n2\r\n", 10), "COPY vv, line 14: \"2\"");
         assert_eq!(context("", "1\ta\n2\n", 0), "COPY vv, line 2: \"2\"");
@@ -912,7 +962,7 @@ b
         assert_eq!(wrong("id,S\n"), ("22P04", "column name mismatch in header line field 2: got \"S\", expected \"s\"".to_string()));
         assert_eq!(wrong("id,\n"), ("22P04", "column name mismatch in header line field 2: got null value (\"\"), expected \"s\"".to_string()));
         // (only the data's first line is one)
-        let later = super::columns("1,a\n", &names(), &how("CSV HEADER"), false).map_err(|r| r.error).expect("a later chunk");
+        let later = Chunk { first: false, ..chunk("1,a\n", &how("CSV HEADER")) }.columns(&names()).map_err(|r| r.error).expect("a later chunk");
         assert_eq!(later[0].len(), 1);
     }
 
@@ -1033,7 +1083,7 @@ b
                 assert_eq!(ends.end(data.as_bytes(), true), end, "{with} split at {split}");
             }
         }
-        assert_eq!(super::data_end(b"'a\n\\.\n'\n\\.\n", &how("CSV QUOTE ''''")).expect("read"), Some(8));
+        assert_eq!(super::data_end(b"'a\n\\.\n'\n\\.\n", &how("CSV QUOTE ''''"), Some(false)).expect("read"), Some(8));
     }
 
     #[test]
