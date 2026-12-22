@@ -63,6 +63,9 @@ impl PhysicalExpr for Unsure {
 fn bared(p: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
     let mut capped: Vec<Arc<dyn PhysicalExpr>> = vec![];
     for c in split_conjunction(&p) {
+        if c.is::<Unsure>() {
+            continue; // (a filter that changes as it runs: what it is now says nothing of what it will be)
+        }
         let mut named: Vec<Arc<dyn PhysicalExpr>> = vec![];
         let at_nan = Arc::clone(c).transform_down(|e| Ok(match e.downcast_ref::<Unsure>() {
             Some(Unsure { of, nan: Some(nan) }) => {
