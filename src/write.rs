@@ -4335,6 +4335,18 @@ pub(crate) fn once_mark(job: Option<&str>, d: &crate::ddl::Ddl) -> Option<String
     Some(format!("ddl:{job}:{op}"))
 }
 
+/// Did DDL of this job's statement run one by one before, each leaving its own mark (`once_mark`: `{job}#ddl{i}`, `ddl_listed`,
+/// or `{job}:{i}#ddl…`, `routines::run_steps`)? The first mark of each kind says so.
+pub(crate) async fn ran_apart(lake: &Lake, job: &str) -> Result<bool> {
+    for (from, to) in [('#', '$'), (':', ';')] {
+        let key = |c: char| producer_key(&format!("ddl:{job}{c}"));
+        if !lake.cat.scan_first(&key(from), &key(to), 1).await?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 tokio::task_local! {
     /// A key a request to another lake's leader goes with instead of this process's token: a
     /// branch's key in its base (`branch::keyed`).

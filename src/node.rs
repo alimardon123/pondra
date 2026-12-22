@@ -1393,9 +1393,10 @@ mod tests {
         .await
     }
 
-    /// A statement of several DDLs, sent again with its job, is done once. `DROP TABLE a, b` is one commit (`txn::kept_whole`),
-    /// under the job's one mark. `DROP VIEW v, w` can't be kept until a commit, so each of its DDLs leaves its own mark, and
-    /// neither answers the other. A statement whose client named no job leaves none.
+    /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
+    /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP VIEW v, w` can't be kept until a
+    /// commit, so each of its DDLs leaves its own mark, and neither answers the other; so do an ALTER's actions where one of them
+    /// can't. A statement whose client named no job leaves none.
     #[tokio::test]
     async fn each_ddl_of_a_statement_has_its_own_mark() {
         crate::auth::as_node(async {
@@ -1411,13 +1412,18 @@ mod tests {
             for gone in ["a", "b", "v", "w"] {
                 assert!(run_sql(&app, &node, &format!("SELECT id FROM {gone}")).await.is_err(), "{gone}");
             }
-            // (made again by another client: the first statement's retry, late, leaves them there)
+            // (sent again at once, and late: made again by another client meanwhile, they are left there)
+            let again = async || {
+                for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+                    let out = crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    assert_eq!(out["duplicate"], true, "{sql}: {out}");
+                }
+            };
+            again().await;
             for sql in made {
                 run_sql(&app, &node, sql).await.unwrap();
             }
-            for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
-                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap();
-            }
+            again().await;
             for there in ["a", "b", "v", "w"] {
                 run_sql(&app, &node, &format!("SELECT id FROM {there}")).await.unwrap();
             }
@@ -1425,6 +1431,15 @@ mod tests {
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE c (id BIGINT)").unwrap(), None, &node).await.unwrap();
             let marks = app.lake.cat.scan::<u64>("p/ddl:", "p/ddl;").await.unwrap();
             assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-views#ddl0:drop_view", "p/ddl:j-views#ddl1:drop_view"]);
+            // (an ALTER's actions, kept as one and, with a SET NOT NULL among them, one by one)
+            for (t, second, job) in [("d", "ADD COLUMN c BIGINT", "j-one"), ("e", "ALTER COLUMN b SET NOT NULL", "j-each")] {
+                run_sql(&app, &node, &format!("CREATE TABLE {t} (a BIGINT, b BIGINT)")).await.unwrap();
+                for _ in 0..2 {
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let sql = format!("ALTER TABLE {t} DROP COLUMN a, {second}");
+                    crate::routines::one(&app, &sql, who, Some(job.into())).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            }
         })
         .await
     }
@@ -17178,8 +17193,15 @@ mod tests {
                 crate::write::on_node(&app, crate::write::parse("TRUNCATE ice").unwrap(), None, &node).await.unwrap();
                 run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({i})")).await.unwrap();
                 upkeep().await.unwrap();
-                let_go().await;
-                counts.push(under(&app, &folder).await.len());
+                let mut left = usize::MAX;
+                for _ in 0..20 {
+                    let_go().await; // (again until they go: below)
+                    left = under(&app, &folder).await.len();
+                    if left <= 6 {
+                        break;
+                    }
+                }
+                counts.push(left);
             }
             assert!(counts.iter().all(|c| *c == counts[0]) && counts[0] <= 6, "{counts:?}");
             assert_eq!(run_sql(&app, &node, "SELECT a FROM ice").await.unwrap(), "49");

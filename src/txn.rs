@@ -689,6 +689,11 @@ where
     if open() || whole() || leader_needed(app).is_err() {
         return Ok(None);
     }
+    if let Some(j) = &job {
+        if crate::write::ran_apart(&app.lake, j).await? {
+            return Ok(None); // (sent again, and run one by one the first time: each finds its own mark, where run as one the first would miss what it dropped)
+        }
+    }
     match WHOLE.scope((), as_one(app, job, body)).await {
         Err(e) if e.chain().any(|c| c.is::<NotKept>()) => Ok(None),
         out => out.map(Some),
@@ -3909,7 +3914,8 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
 /// What a job names a transaction of its own (`alone`): its commit is producer `txn:{this}:{table}`.
 fn as_job(job: &str) -> String { format!("job-{job}") }
 
-/// Did a job's transaction of its own (`alone`) commit its changes to `table`? (As this node's catalog has it.)
+/// Did a job's transaction of its own (`alone`) commit its changes to `table`, or with "", its changes of what the lake holds
+/// (`write_changes_in_body`'s own mark)? (As this node's catalog has it.)
 pub async fn committed(lake: &Lake, job: &str, table: &str) -> Result<bool> {
     Ok(lake.cat.get::<u64>(&crate::store::producer_key(&format!("txn:{}:{table}", as_job(job)))).await?.unwrap_or(0) > 0)
 }
@@ -3941,6 +3947,11 @@ where
     Fut: Future<Output = Result<T>>,
 {
     leader_needed(app)?;
+    if let Some(j) = &job {
+        if committed(&app.lake, j, "").await? {
+            return Ok(None); // (its commit's own mark, `write_changes_in_body`: asked before the body, which would miss a table it dropped)
+        }
+    }
     let caller = crate::temp::current();
     let s = caller.clone().unwrap_or_else(|| crate::temp::of_script("")); // (a session of its own, which no client names)
     let job = job.map(|j| as_job(&j));
@@ -4064,6 +4075,15 @@ fn write_changes_in<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commi
 
 /// `write_changes_in`'s body, as its box polls it.
 async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>, done: &mut Done) -> Result<Value> {
+    // A job's commit that changes more than rows leaves a mark of its own, `txn:job-{job}:`, put with the rest: the rows' producers'
+    // marks say that a commit of rows was sent before, and a `DROP TABLE a, b` has none, so sent again it dropped the tables another
+    // client had made under those names since (12-22).
+    let own_mark = c.job.as_ref().filter(|_| !c.rows_alone()).map(|j| format!("txn:{j}:"));
+    if let Some(p) = &own_mark {
+        if lake.cat.get::<u64>(&producer_key(p)).await?.is_some() {
+            return Ok(j!({"committed": true, "duplicate": true}));
+        }
+    }
     // The own tables it wrote (I9t), first, before anything else is worked out: each still at the metadata its first INSERT read
     // (40001 otherwise, and nothing is written), its entry moved to the metadata its last INSERT wrote in the commit below
     // (`puts`, written whole or not at all), with a mark of no rows, as `adopt::file`'s, that makes this COMMIT sent again a
@@ -4362,6 +4382,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     puts.extend(moved);
     puts.extend(alter_puts);
     puts.extend(pointed); // (the own tables' moved entries, I9t)
+    puts.extend(own_mark.iter().flat_map(|p| crate::log::own_mark(p, crate::log::now_ms())));
     let gone: Vec<String> = drops.iter_mut().flat_map(|d| std::mem::take(&mut d.gone)).chain(moved_gone).chain(followed_gone).chain(rules_gone).collect();
     // The indexes it kept (`KeptIndex`), put with the rest, before the deletes are filtered (so one that reuses a name a dropped
     // table's index had keeps its put): each on its table's entry as the commit leaves it (`defined`, `altered`, a staged CREATE
