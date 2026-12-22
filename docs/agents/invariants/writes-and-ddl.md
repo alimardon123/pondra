@@ -63,7 +63,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 125. **A change to another lake's table is its leader's, with everything it reads that the leader
    can't read sent along** (`change::for_leader`: this lake's tables, files here, the session's
    temporary tables, as `__sent_N`). `harness.py across`: that lake has tables of the same names
-   with other rows, so a relation not sent reads the wrong rows.
+   with other rows, so a relation not sent reads the wrong rows. That leader carries it out as its node, so what the
+   caller may do is asked here: another table of that lake is left to it only where the caller reads all of it, and is
+   read here by the caller's grants otherwise (test: 510's).
 127. **A folder named relatively is where the node runs, made absolute** (`ddl::full`: canonical if
    it exists, otherwise absolute with `.` and `..` removed, since object stores refuse them).
    Delta and Iceberg tables written to one (`write_delta("out/x")`) and read back

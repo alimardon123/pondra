@@ -1946,9 +1946,9 @@ pub type Sent = Vec<(String, String)>;
 /// `sql`, a change of `target`'s table written `written` (`local` in that lake), for that lake's
 /// leader: the target as that lake names it, and each other relation it reads that the leader
 /// can't — another lake's table or view, a file or table function here, this session's temporary
-/// tables — read here and sent with it, as `__sent_1`, … (under the name the statement gave it); and
-/// this session's `currval` and `lastval()` as the numbers they are (`seq::known`). Another database's leader is told of its own
-/// sequences by their names there, and of none of this lake's (`seq::for_its_leader`).
+/// tables — or that the caller may not read all of there, read here and sent with it, as `__sent_1`, … (under the name the
+/// statement gave it); and this session's `currval` and `lastval()` as the numbers they are (`seq::known`). Another database's
+/// leader is told of its own sequences by their names there, and of none of this lake's (`seq::for_its_leader`).
 pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str, sql: &str, files: bool, scope: &crate::rights::Scope) -> Result<(String, Sent)> {
     use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
     use std::collections::{HashMap, HashSet};
@@ -1993,11 +1993,13 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
             false if crate::temp::mentioned(&n) => true, // (the session's own)
             false if crate::path::session_view(query, &n, scope).await => true, // (a view whose current_schema() is this session's: its leader would read it as public's)
             false => match crate::ddl::resolve(query, &n).await {
-                Ok((Some(o), t)) if std::ptr::eq(&*o, target) => {
+                // (that lake's leader reads its own; but it carries the change out as its node, which reads every table of it: one the
+                // caller may not read all of is read here, by the caller's grants, or refused by them)
+                Ok((Some(o), t)) if std::ptr::eq(&*o, target) && scope.reads_all_named(&format!("{}.{t}", db.unwrap_or_default())) => {
                     renamed.insert(k, t);
                     continue;
                 }
-                Ok((Some(_), _)) => true, // (a third lake's)
+                Ok((Some(_), _)) => true, // (a third lake's, or that one)
                 Ok((None, t)) if !same => query.cat.get_raw(&crate::store::table_key(&t)).await?.is_some() || query.cat.get_raw(&crate::ddl::query_key(&t)).await?.is_some(),
                 _ => false, // (the leader's own, or none: it says so)
             },
