@@ -64,6 +64,8 @@ pub mod row_values;
 pub mod udf;
 // `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
 pub mod array_query;
+// Postgres's array functions that answered wrongly or were missing: remove, replace, append, prepend, length, dims, fill.
+pub mod pg_arrays;
 pub mod ext_spec;
 pub mod parsed;
 pub mod context;
