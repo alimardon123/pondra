@@ -229,7 +229,11 @@ pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeS
     if let Some(f) = meta.kept_by() {
         return Err(TableMeta::kept_elsewhere(&table, f, "an index on it isn't taken yet")); // (I12a: its files are its format's; an index is kept from Pondra's own)
     }
-    let stored = |n: &str| meta.stored(n).map(str::to_string).with_context(|| format!("column \"{n}\" does not exist in {table}"));
+    let stored = |n: &str| match (meta.stored(n), meta.output_kept(n)) {
+        (Some(s), Some(_)) => Ok(s.to_string()),
+        (None, Some(_)) => Err(crate::codes::coded("0A000", format!("{table} works {n} out as it is read, so an index can't be on it: index a column the view groups by, or make a table from the view (CREATE TABLE t AS SELECT * FROM {table})"))),
+        (_, None) => Err(crate::codes::coded("42703", crate::rules::alter::no_column(&table, n))),
+    };
     let mut kept = vec![];
     for k in &keys {
         kept.push(Key { expr: rewrite(&k.expr, true, &stored)?, rest: k.rest.clone() });

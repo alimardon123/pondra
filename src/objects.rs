@@ -816,7 +816,7 @@ async fn there(lake: &Lake, key: &str) -> Result<bool> {
         "relation" => !crate::sys::hidden(name) && (has(table_key(name)).await? || has(crate::ddl::query_key(name)).await? || has(crate::seq::key(name)).await? || has(crate::index::key(name)).await?),
         "column" => match name.rsplit_once('/') {
             Some((t, c)) => match lake.cat.get::<TableMeta>(&table_key(t)).await? {
-                Some(m) => m.live().any(|(s, _, _)| s == c),
+                Some(m) => m.live().any(|(s, _, _)| s == c) || m.finish.as_ref().is_some_and(|f| f.columns.iter().any(|(n, _)| n == c)),
                 None => has(crate::ddl::query_key(t)).await?, // (a view's: SHOW CREATE shows those of the columns it has)
             },
             None => false,
@@ -847,13 +847,13 @@ async fn comment(lake: &Lake, word: &str, name: &str, text: Option<String>, if_e
             let table = local(lake, table, "relation").await?;
             let meta = lake.cat.get::<TableMeta>(&table_key(&table)).await?.filter(|_| !crate::sys::hidden(&table));
             let stored = match &meta {
-                Some(m) => m.stored(column).map(str::to_string),
+                Some(m) => m.output_kept(column).map(str::to_string),
                 None => view_columns(lake, &table, scope).await?.and_then(|c| c.into_iter().find(|c| c == column)),
             };
             match stored {
                 Some(s) => format!("column/{table}/{s}"),
                 None if if_exists => return Ok(j!({"column": name, "exists": false})),
-                None => bail!("no column {column} in {table}"),
+                None => return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&table, column))),
             }
         }
         w => {

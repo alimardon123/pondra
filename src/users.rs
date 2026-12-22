@@ -1065,13 +1065,13 @@ async fn there(lake: &Lake, n: &str) -> Result<bool> {
 }
 
 /// The columns of table `n` (as `resolved` names it, here or in a database attached here) a filter on its rows may read:
-/// a table's, as SQL names them. A view's rows are its query's: refused.
+/// a table's or a materialized view's, as SQL reads them. A plain view's rows are its query's: refused.
 async fn columns_of(lake: &Lake, n: &str) -> Result<datafusion::arrow::datatypes::SchemaRef> {
     let (other, local) = crate::ddl::resolve(lake, n).await?;
     let Some(meta) = other.as_deref().unwrap_or(lake).table_meta_if(&local).await? else {
         return Err(crate::codes::coded("0A000", format!("{n} is a view: a filter on rows is a table's (GRANT SELECT ON t TO r WHERE …, t a table the view reads)")));
     };
-    crate::answer::schema_of(meta.star().iter().map(|(c, t)| (c.as_str(), t.as_str())))
+    crate::answer::schema_of(meta.star_as_read().iter().map(|(c, t)| (c.as_str(), t.as_str())))
 }
 
 /// What a grant is on, named as the catalog names it, and there.

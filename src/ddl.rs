@@ -4081,8 +4081,7 @@ async fn carried_readers_body(lake: &Lake, renames: &[(&str, &str)], said: &[(&s
 /// `name`'s columns as a rename's readers plan them: a table's, or a view's outputs (`answer::type_name`).
 async fn star_of(lake: &Lake, name: &str) -> Result<Vec<(String, String)>> {
     if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
-        // (a view that works its answers out as it is read, avg or HAVING, stores partial columns: its outputs are the described ones)
-        return Ok(if m.finish.is_some() { m.described().star() } else { m.star() });
+        return Ok(m.star_as_read());
     }
     let v = lake.cat.get::<StoredView>(&query_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table or view {name}"))?;
     Ok(view_outputs(lake, &v.sql).await?.into_iter().map(|(n, t, _)| (n, crate::answer::type_name(&t))).collect())
