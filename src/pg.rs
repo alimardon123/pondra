@@ -92,7 +92,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), sets: Default::default(), told: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), sets: Default::default(), told: Default::default(), stored: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancel.clone()), session))
     }
@@ -160,6 +160,7 @@ struct Backend {
     sessions: Option<Arc<crate::temp::Sessions>>, // (its node's, whose count of settings changed says when to look: `report`)
     sets: std::sync::atomic::AtomicU64,           // (that count, when its client was last told)
     told: std::sync::Mutex<[Option<String>; REPORTED.len()]>, // (what it was told each of `REPORTED` is)
+    stored: std::sync::atomic::AtomicBool, // (pgwire's store ever held a statement or a portal of its: a client that sends only Queries takes none of the store's locks)
 }
 
 /// The settings a session can change that Postgres 16 tells its client of, as the connection opens and whenever one changes
@@ -707,8 +708,11 @@ impl Backend {
     /// as long as it likes, Postgres's default, and in a transaction, which has a limit of its own.
     fn idle_limit(&self) -> Option<std::time::Duration> {
         let ms = self.idle.load(std::sync::atomic::Ordering::Relaxed);
-        (ms > 0 && crate::txn::failing(&self.named()).is_none()).then(|| std::time::Duration::from_millis(ms))
+        (ms > 0 && self.failing().is_none()).then(|| std::time::Duration::from_millis(ms))
     }
+
+    /// Its session's transaction, as a ReadyForQuery says it (`txn::failing`): one look in the book, nothing made for it.
+    fn failing(&self) -> Option<bool> { self.sessions.as_ref().and_then(|at| crate::txn::failing(at, &self.session)) }
 
     /// Those of `REPORTED` that aren't what the client was last told, each with what it is now, which it is told next.
     fn untold(&self) -> Vec<(&'static str, String)> {
@@ -2561,6 +2565,7 @@ impl ExtendedQueryHandler for Backend {
     {
         if let Some(name) = message.name.clone().filter(|_| message.target_type == TARGET_TYPE_BYTE_PORTAL) {
             if client.portal_store().get_portal(&name).is_none() {
+                self.stored.store(true, std::sync::atomic::Ordering::Relaxed);
                 crate::temp::SESSION.sync_scope(self.named(), || cursor_portal(&*client, name));
             }
         }
@@ -2590,6 +2595,7 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
+        self.stored.store(true, std::sync::atomic::Ordering::Relaxed); // (a Bind's portal is of a statement a Parse stored)
         let mut message = message;
         let read = self.in_language(self.language(), &message.query)?; // (its `$1`s are placeholders in the language's grammar too)
         let translated = read != message.query;

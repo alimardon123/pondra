@@ -358,12 +358,12 @@ impl Backend {
     /// transaction every portal ends here, as Postgres's do with theirs: one read in part lets go of its query's turn.
     async fn ready(&self, client: &mut Client) -> PgWireResult<()> {
         let _answered = Answered(&self.taken);
-        let status = match crate::txn::failing(&self.named()) {
+        let status = match self.failing() {
             None => TransactionStatus::Idle,
             Some(false) => TransactionStatus::Transaction,
             Some(true) => TransactionStatus::Error,
         };
-        if status == TransactionStatus::Idle {
+        if status == TransactionStatus::Idle && self.stored.load(std::sync::atomic::Ordering::Relaxed) {
             client.portal_store().clear_portals();
         }
         self.report(client).await?;
@@ -374,8 +374,10 @@ impl Backend {
 
     /// A simple Query: its statements one after another (`go_on`). It ends the unnamed statement and portal, as Postgres's does.
     async fn query(&self, client: &mut Client, query: String, cancel: &mut Option<Receiver<()>>) -> PgWireResult<()> {
-        client.portal_store().rm_statement(pgwire::api::DEFAULT_NAME);
-        client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        if self.stored.load(std::sync::atomic::Ordering::Relaxed) {
+            client.portal_store().rm_statement(pgwire::api::DEFAULT_NAME);
+            client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        }
         let statements = crate::routines::split(&query);
         if statements.is_empty() {
             client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?; // (nothing but comments or blanks)

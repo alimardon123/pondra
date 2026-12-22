@@ -2160,9 +2160,8 @@ fn idle_from_now(book: &mut Book, s: &str, idle: Idle) {
 /// What the Postgres protocol says of a session's transaction in each ReadyForQuery: None out of one, else whether it takes
 /// nothing more but its end (a statement failed in it, or it ended while idle).
 #[cfg(feature = "doors")]
-pub fn failing(named: &Option<crate::temp::Named>) -> Option<bool> {
-    let n = named.as_ref()?;
-    n.at.book.lock().unwrap().txns.get(&n.name).map(|t| t.failed.is_some() || t.state != State::Open)
+pub fn failing(at: &crate::temp::Sessions, s: &str) -> Option<bool> {
+    at.book.lock().unwrap().txns.get(s).map(|t| t.failed.is_some() || t.state != State::Open)
 }
 
 /// The error session `s`'s suspended portal gets where its transaction takes nothing more but its end (`failing`): it failed
