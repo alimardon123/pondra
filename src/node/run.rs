@@ -1241,7 +1241,7 @@ mod tests {
         let (varchar, int4, int8) = (1043, 23, 20);
         assert_eq!(wire.described("", "INSERT INTO q (s, i) VALUES ($1, $2)", &[varchar]).await.0, ["varchar", "int4"]);
         assert_eq!(wire.described("", "SELECT i FROM p WHERE i = $1", &[int8]).await.0, ["int8"]);
-        for sql in ["SELECT $1", "VALUES ($1)", "UPDATE q SET x = x RETURNING x + $1"] {
+        for sql in ["SELECT $1", "VALUES ($1)", "UPDATE q SET x = x RETURNING x + $1", "SELECT max($1)", "SELECT min($1) FROM q", "SELECT $1::int4", "SELECT max($1) OVER ()"] {
             assert_eq!(wire.described("", sql, &[int4]).await, (vec!["int4".to_string()], vec!["int4".to_string()]), "{sql}");
         }
         wire.close();

@@ -20,8 +20,8 @@ use std::sync::Arc;
 pub(crate) struct Stands {
     /// It is a LIMIT's, an OFFSET's or a FETCH's count: a bigint.
     pub(crate) count: bool,
-    /// Its own type is an answer's, or one is worked out from it (`SELECT i + $1`), or a division's answer is (`$1 / 2`): the
-    /// digits of a value alone would be a bigint's (`pg_values::exact`).
+    /// Its own type is an answer's, or one is worked out from it (`SELECT i + $1`, `max($1)`), or a division's answer is
+    /// (`$1 / 2`): the digits of a value alone would be a bigint's (`pg_values::exact`).
     pub(crate) computed: bool,
     /// It stands anywhere in an answer but beside what it is compared with (`round($1, 2)`): a numeric is one there,
     /// whatever its digits. Beside a column they stay bare, as a key lookup reads them.
@@ -46,6 +46,11 @@ pub(crate) fn stands(statement: &Statement) -> Vec<Stands> {
     let _ = crate::walk::visit(statement, &mut read);
     read.stands
 }
+
+/// The functions whose answer is of their arguments' type, or a list of it: an int4's `max($1)` is an int4. (Another's stay as
+/// a run has them: `round(n, $1)` reads its digits as a constant, which a cast isn't.)
+const AS_ITS_ARGUMENT: [&str; 18] = ["coalesce", "greatest", "least", "nullif", "abs", "max", "min", "any_value", "array_agg", "first_value", "last_value", "nth_value", "lag", "lead",
+    "bit_and", "bit_or", "bit_xor", "mod"];
 
 #[derive(Default)]
 struct Read {
@@ -92,7 +97,7 @@ impl Read {
                 Expr::UnaryOp { expr, .. } => self.mark(param(expr), Stands::worked_out),
                 Expr::Array(a) => self.mark(a.elem.iter().filter_map(param), Stands::worked_out),
                 Expr::Case { conditions, else_result, .. } => self.mark(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).filter_map(param), Stands::worked_out),
-                Expr::Function(f) if ["coalesce", "greatest", "least", "nullif", "abs"].iter().any(|n| f.name.to_string().eq_ignore_ascii_case(n)) => {
+                Expr::Function(f) if AS_ITS_ARGUMENT.iter().any(|n| f.name.to_string().eq_ignore_ascii_case(n)) => {
                     self.mark(args(f).unwrap_or_default().into_iter().filter_map(param), Stands::worked_out);
                 }
                 _ => {}
@@ -694,6 +699,7 @@ mod tests {
         assert_eq!(read("SELECT i FROM (SELECT i FROM t LIMIT $1) x FETCH FIRST $2 ROWS ONLY", count), [0, 1]);
         assert_eq!(read("SELECT i FROM t WHERE i + $1 > 2 LIMIT $2 OFFSET $3", shown), [0usize; 0], "beside what it is compared with, or a count");
         assert_eq!(read("SELECT $1, i + $2, coalesce($3, i), length($4) FROM t", computed), [0, 1, 2]);
+        assert_eq!(read("SELECT max($1), MIN($2) OVER (), round(n, $3), array_agg($4 ORDER BY i) FROM t HAVING max($5) > 1", computed), [0, 1, 3]);
         assert_eq!(read("SELECT $1, round($2, 2), CASE WHEN n > $3 THEN n END, n IN ($4, $5), $6 = ANY(l), sum(n) FILTER (WHERE n BETWEEN $7 AND 9) FROM t WHERE n = $8", shown), [0, 1]);
         assert_eq!(read("SELECT $1 FROM t WHERE n = $1", shown), [0], "in one of its places");
         assert_eq!(read("UPDATE t SET i = i + $1, n = $2 / 2", computed), [1]);
