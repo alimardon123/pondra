@@ -460,3 +460,28 @@ SELECT CAST(unnest(generate_series(TIMESTAMPTZ '2024-03-09 12:00', TIMESTAMPTZ '
 
 statement ok
 SET TIME ZONE 'UTC'
+
+# A TIMESTAMPTZ's time of day in the session's zone (UTC+5) picks its rows, whatever the file's first and last times are
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement ok
+CREATE TABLE zd (k INT, tz TIMESTAMPTZ)
+
+statement ok
+INSERT INTO zd VALUES (1, '2024-03-01 09:00'), (2, '2024-03-01 10:00'), (3, '2024-03-02 08:00')
+
+query I
+SELECT k FROM zd WHERE tz::time = '10:00'
+----
+2
+
+query I
+SELECT k FROM zd WHERE tz::time >= '09:00' ORDER BY k
+----
+1
+2
+
+statement ok
+SET TIME ZONE 'UTC'
