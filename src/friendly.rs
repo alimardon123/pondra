@@ -1533,7 +1533,13 @@ struct Friendly {
     froms: Vec<Vec<(String, bool)>>,
     /// The enclosing FROM items' columns that a select's later alias must lose to (parallel to `selects`).
     outer: Vec<Vec<Column>>,
+    /// Whether what is visited is a MATCH_RECOGNIZE's (`NAVIGATIONS`).
+    matching: bool,
 }
+
+/// MATCH_RECOGNIZE's own calls, which its clause reads its match with: no other database's names for a function there. (Only
+/// an EMIT FINAL view still holds a clause here, whose matches are worked out as they end; any other is SQL by now.)
+const NAVIGATIONS: [&str; 6] = ["first", "last", "prev", "next", "classifier", "match_number"];
 
 /// The front's tree pass (`front::Trees`): DuckDB's and Snowflake's forms (`rewrite`), last.
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "friendly.rewrite", order: 60, looks: &["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"], run: tree } }
@@ -1725,7 +1731,13 @@ impl VisitorMut for Friendly {
         })())
     }
 
+    fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
+        self.matching |= matches!(t, TableFactor::MatchRecognize { .. });
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
+        self.matching &= !matches!(t, TableFactor::MatchRecognize { .. });
         match t {
             TableFactor::Pivot { value_source, value_column, table, .. } => {
                 let dynamic = match value_source {
@@ -1763,7 +1775,7 @@ impl VisitorMut for Friendly {
     }
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
-        if self.asks.collecting() {
+        if self.asks.collecting() || self.matching && matches!(e, Expr::Function(f) if NAVIGATIONS.contains(&function_name(f).as_str())) {
             return ControlFlow::Continue(());
         }
         or_break(expression(e))
@@ -5103,6 +5115,17 @@ mod tests {
         let SetExpr::Select(select) = &*q.body else { panic!("a select") };
         let pivoted = crate::text::print(&pivot(&select.from[0].relation, None).unwrap());
         assert_eq!(pivoted.matches("'x''''y'").count(), 2, "{pivoted}");
+    }
+
+    /// `last(x)` is DuckDB's name for last_value outside a MATCH_RECOGNIZE's clause, and the clause's own LAST inside it, which an
+    /// EMIT FINAL view keeps here (#1968's CI: written last_value, the matches' query nested one in another).
+    #[test]
+    fn a_pattern_clauses_own_calls_keep_their_names() {
+        let mut f = Friendly { asks: Asks::answered(vec![]), ..Default::default() };
+        let clause = "t MATCH_RECOGNIZE(PARTITION BY k ORDER BY ts MEASURES FIRST(a.x) AS f, LAST(b.x) AS l PATTERN (a b+) DEFINE b AS b.x > PREV(b.x))";
+        let mut stmts = crate::parsed::read(&format!("SELECT last(m.f), first(m.l) FROM {clause} AS m")).unwrap();
+        assert!(crate::walk::visit_mut(&mut stmts[0], &mut f).is_continue());
+        assert_eq!(crate::text::print(&stmts[0]), format!("SELECT last_value(m.f) AS \"last(m.f)\", first_value(m.l) AS \"first(m.l)\" FROM {clause} AS m"));
     }
 
     /// A literal holding `''` keeps its value through a TABLESAMPLE, a USING SAMPLE over one relation, a dynamic PIVOT's

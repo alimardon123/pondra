@@ -268,6 +268,8 @@ impl Parts {
     /// What stands for the aggregate `f` in the finish.
     fn of(&mut self, f: &ast::Function) -> Result<ast::Expr> {
         let fname = lower(&f.name);
+        let at = percentile(f); // (a percentile's call as one over its values alone, `WITHIN GROUP (ORDER BY x)` too, and which one)
+        let f = at.as_ref().map_or(f, |(values, _)| values);
         if distinct(f) || !f.within_group.is_empty() {
             bail!("{fname}(DISTINCT …) needs every row, not a running total: keep {} in a view, and work it out when you read (a stored view)", ChangeRules::get().kept());
         }
@@ -312,12 +314,44 @@ impl Parts {
                 };
                 expr(&if root { format!("sqrt({var})") } else { var })?
             }
+            Partial::Sketch { merge: "approx_percentile_combine", .. } if at.is_none() => return Err(needs()), // (one descending, or at no number)
             Partial::Sketch { partial, merge, finish } => {
                 let c = self.column(renamed(partial), merge);
-                expr(&format!("{finish}(\"{c}\")"))?
+                let at = at.as_ref().map_or(String::new(), |(_, p)| format!(", {p}"));
+                expr(&format!("{finish}(\"{c}\"{at})"))?
             }
             Partial::State => return Err(needs()),
         })
+    }
+}
+
+/// A call of `approx_percentile_cont` or `approx_median` as the same call over its values alone (its FILTER kept), and the
+/// percentile it asks for, a number as written: a sketch of the values answers every percentile. `approx_percentile_cont(x, p)`
+/// (its third argument, the centroids of a t-digest, is not used), and `approx_percentile_cont(p) WITHIN GROUP (ORDER BY x)`.
+/// None for any other call, one in descending order, and one whose percentile is no plain number.
+pub(crate) fn percentile(f: &ast::Function) -> Option<(ast::Function, String)> {
+    let (given, unnamed) = (args(f), matches!(&f.args, ast::FunctionArguments::List(l) if l.args.len() == args(f).len()));
+    let (x, p) = match (lower(&f.name).as_str(), &f.within_group[..], &given[..]) {
+        _ if !unnamed => return None,
+        ("approx_median", [], [x]) => (x.clone(), "0.5".to_string()),
+        ("approx_percentile_cont", [], [x, p]) => (x.clone(), a_number(p)?),
+        ("approx_percentile_cont", [], [x, p, c]) => (x.clone(), a_number(c).and(a_number(p))?),
+        ("approx_percentile_cont", [by], [p]) if by.options.asc != Some(false) && by.with_fill.is_none() => (by.expr.clone(), a_number(p)?),
+        _ => return None,
+    };
+    let mut values = f.clone();
+    values.within_group.clear();
+    if let ast::FunctionArguments::List(l) = &mut values.args {
+        l.args = vec![ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x))];
+    }
+    Some((values, p))
+}
+
+/// A plain number's text.
+fn a_number(e: &ast::Expr) -> Option<String> {
+    match e {
+        ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Number(n, _), .. }) => Some(n.to_string()),
+        _ => None,
     }
 }
 
@@ -541,6 +575,26 @@ mod tests {
         assert_eq!(s.finish(&Schema::empty(), &[]), "SELECT \"k\" AS \"k\", hll_estimate(\"__hll_combine_1\") AS \"d\", hll_estimate(\"__hll_combine_2\") AS \"f\" FROM __partial");
         assert_eq!(s.columns.iter().map(|(_, _, kind)| *kind).collect::<Vec<_>>(), ["hll_combine", "hll_combine", "count"]);
         assert!(split("SELECT k, hll_accumulate(x) AS s, hll_combine(y) AS c FROM t GROUP BY k", &["k".into(), "s".into(), "c".into()], &aggregates, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_percentile_keeps_its_values_sketch() {
+        // (S2-4: one sketch of a column answers each percentile asked of it, in either spelling; a FILTER is the sketch's own)
+        let aggregates: HashSet<String> = ["count", "approx_percentile_cont", "approx_median", "approx_percentile_accumulate"].map(String::from).into();
+        let of = |sql: &str, names: &[&str]| split(sql, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>(), &aggregates, true);
+        let s = of(
+            "SELECT k, approx_percentile_cont(x, 0.9) AS a, approx_median(x) AS b, approx_percentile_cont(0.25) WITHIN GROUP (ORDER BY x) AS c, approx_percentile_cont(x, 0.5, 200) FILTER (WHERE x > 0) AS d FROM t GROUP BY k",
+            &["k", "a", "b", "c", "d"],
+        ).unwrap().unwrap();
+        assert_eq!(s.partial, "SELECT k AS \"k\", approx_percentile_accumulate(x) AS \"__approx_percentile_combine_1\", \
+            approx_percentile_accumulate(x) FILTER (WHERE x > 0) AS \"__approx_percentile_combine_2\", count(*) AS \"__count\" FROM t GROUP BY 1");
+        assert_eq!(s.finish(|_| false, &[]), "SELECT \"k\" AS \"k\", approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.9) AS \"a\", \
+            approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.5) AS \"b\", approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.25) AS \"c\", \
+            approx_percentile_estimate(\"__approx_percentile_combine_2\", 0.5) AS \"d\" FROM __partial");
+        assert!(of("SELECT k, approx_percentile_accumulate(x) AS s FROM t GROUP BY k", &["k", "s"]).unwrap().is_none());
+        for other in ["approx_percentile_cont(0.25) WITHIN GROUP (ORDER BY x DESC)", "approx_percentile_cont(x, y)", "approx_median(DISTINCT x)"] {
+            assert!(of(&format!("SELECT k, {other} AS a FROM t GROUP BY k"), &["k", "a"]).is_err(), "{other} is worked out from every row");
+        }
     }
 
     #[test]
