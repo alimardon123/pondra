@@ -111,6 +111,9 @@ applies engine # (an apply's record, as the lake keeps it: the project extension
 apart engine
 app engine
 asof engine
+correlated engine
+pushed engine
+steady engine
 audit engine
 auth engine
 origins engine
@@ -217,11 +220,11 @@ same_names engine
 kept engine
 refusals engine
 lateral engine
-lateral_join engine
 tried engine
 list_reduce engine
 leaves engine
 narrowed engine
+quantified engine
 quoted engine
 sort_by engine
 late_rows engine

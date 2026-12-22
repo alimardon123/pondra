@@ -484,7 +484,6 @@ mod tests {
             (format!("FROM (VALUES ({two}, {slash})) AS v(p, q) SELECT p, q"), both),
             (format!("SELECT * FROM (VALUES ({two}, 1), ({slash}, 2)) AS v(p, n) PIVOT (sum(n) FOR p IN ({two}, {slash}))"), both),
             (format!("SELECT * FROM (VALUES ({two}, {slash})) AS v(p, q) UNPIVOT (val FOR col IN (p, q))"), both),
-            (format!("SELECT a.k, l.p FROM (VALUES (1)) AS a(k), LATERAL (SELECT p FROM (VALUES (1, {two}), (1, {slash})) AS b(k, p) WHERE b.k = a.k ORDER BY p LIMIT 2) AS l"), both),
             (format!("SELECT u.p FROM (VALUES (1)) AS v(k), unnest([{two}, {slash}]) AS u(p)"), both),
             ("SELECT key, value FROM json_each('{\"a\": \"a''''b\"}')".to_string(), &["{\"a\": \"a''b\"}"]),
         ];

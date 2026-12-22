@@ -67,6 +67,9 @@ use pondra_catalog::file_formats;
 pub use pondra_catalog::lake_files;
 pub use pondra_catalog::sketch;
 mod asof;
+mod correlated;
+mod pushed;
+mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
@@ -119,9 +122,9 @@ mod lateral;
 mod unnest_deep;
 mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
-mod lateral_join;
 mod leaves;
 mod narrowed;
+mod quantified;
 mod quoted;
 mod tried;
 mod list_reduce;

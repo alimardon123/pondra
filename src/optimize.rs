@@ -152,8 +152,8 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
     rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
-    let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").map_or(0, |i| i + 1);
-    rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's scalar subqueries become joins: it makes one)
+    let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").unwrap_or(0);
+    rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's own marks for a WHERE, and before its scalar subqueries become joins: it makes one)
     rules.insert(0, Arc::new(InListOfRows)); // (before DataFusion's simplifier meets two lists of one column)
     #[cfg(feature = "lake")] // (first: the filters and projections after it see the join it makes; a node's only, like frugal.rs)
     rules.insert(0, Arc::new(crate::frugal::WholePartition));
@@ -349,6 +349,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
         Arc::new(crate::untyped::Beside), // (before WiderWins, which sees the number a bare text is by then, and type coercion, which refuses one beside a CASE's or a UNION's booleans, intervals, byteas or lists)
         Arc::new(WiderWins),
+        Arc::new(crate::quantified::Quantified), // (before the rules that read a subquery: `= ANY` and `<> ALL` over one are IN and NOT IN)
         Arc::new(crate::lifted::Lifted), // (just before: a subquery of the outer row in an aggregate or a window, worked out in a projection under it)
         Arc::new(crate::one_row::OneRow), // (a scalar subquery that reads the outer row and isn't aggregated, or ends in LIMIT 1: one DataFusion runs)
         Arc::new(crate::set_all::SetsAll), // (INTERSECT ALL and EXCEPT ALL count copies: before type coercion casts the join's columns)
@@ -360,6 +361,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::column_sql::Casts), // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
         Arc::new(crate::sql_order::Peers), // (before type coercion, which refuses a window's RANGE frame over an interval or a struct)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
+        Arc::new(crate::correlated::Correlated), // (after OneRow, and after the rules that read a step's marks: a subquery that reads the outer row, one DataFusion makes no join of)
     ];
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
     let rest: Vec<Arc<dyn Looks>> = vec![
@@ -1708,8 +1710,8 @@ impl OptimizerRule for InListOfRows {
 /// DataFusion leaves them, and planning failed ("Physical plan does not support logical expression
 /// InSubquery"). A mark is true or false, but `x IN (…)` is NULL where no row matches and `x`, or a
 /// value the subquery gave, is NULL (`1 IN (2, NULL)`): where either may be NULL, a second mark
-/// says whether some row's comparison was NULL. A subquery that can't be pulled up stays, and fails
-/// as before.
+/// says whether some row's comparison was NULL. A WHERE's `IN` is marked here too where a NULL one isn't as good as a
+/// false one (`filter_marked`). A subquery that can't be pulled up stays, and fails as before.
 #[derive(Debug)]
 struct SubqueriesMarked;
 
@@ -1724,6 +1726,12 @@ impl OptimizerRule for SubqueriesMarked {
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let plan = plan.map_subqueries(|s| s.transform_down(|p| self.rewrite(p, config)))?.data;
+        if let LogicalPlan::Filter(f) = &plan {
+            return Ok(match filter_marked(f, config)? {
+                Some(p) => Transformed::yes(p),
+                None => Transformed::no(plan),
+            });
+        }
         if !matches!(plan, LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_)) {
             return Ok(Transformed::no(plan));
         }
@@ -1741,13 +1749,7 @@ impl OptimizerRule for SubqueriesMarked {
         let mut exprs = Vec::new();
         for e in plan.expressions() {
             let name = names.save(&e);
-            let e = e.transform_up(|e| match marks(&input, &e, config)? {
-                Some((joined, mark)) => {
-                    input = joined;
-                    Ok(Transformed::yes(mark))
-                }
-                None => Ok(Transformed::no(e)),
-            })?;
+            let e = marked(e, &mut input, config)?;
             changed |= e.transformed;
             exprs.push(name.restore(e.data));
         }
@@ -1755,6 +1757,45 @@ impl OptimizerRule for SubqueriesMarked {
             return Ok(Transformed::no(plan));
         }
         Ok(Transformed::yes(plan.with_new_exprs(exprs, vec![input])?))
+    }
+}
+
+/// `e` with each `IN` and `EXISTS` subquery in it as its mark, joined to `input`.
+fn marked(e: Expr, input: &mut LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<Expr>> {
+    e.transform_up(|e| {
+        let Some((joined, mark)) = marks(input, &e, config)? else { return Ok(Transformed::no(e)) };
+        *input = joined;
+        Ok(Transformed::yes(mark))
+    })
+}
+
+/// A WHERE whose terms hold an `IN` that says more than true or false (`nulls_tell`), those terms over its marks. None: it
+/// has none.
+fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<LogicalPlan>> {
+    let terms = split_conjunction(&f.predicate);
+    let whole = |e: &Expr| matches!(e, Expr::InSubquery(_)) || matches!(e, Expr::Not(e) if matches!(e.as_ref(), Expr::InSubquery(_)));
+    let tells = |e: &Expr| !whole(e) && nulls_tell(e); // (a whole term is a semi or an anti join of DataFusion's)
+    if !terms.iter().any(|e| tells(e)) {
+        return Ok(None);
+    }
+    let (mut input, mut changed, mut kept) = (f.input.as_ref().clone(), false, vec![]);
+    for e in terms {
+        let e = if tells(e) { marked(e.clone(), &mut input, config)? } else { Transformed::no(e.clone()) };
+        changed |= e.transformed;
+        kept.push(e.data);
+    }
+    let Some(by) = conjunction(kept).filter(|_| changed) else { return Ok(None) };
+    LogicalPlanBuilder::from(input).filter(by)?.project(f.input.schema().columns().into_iter().map(Expr::Column))?.build().map(Some)
+}
+
+/// Whether a WHERE's `e` may hold otherwise where an `IN (SELECT …)` in it is NULL than where it is false: `x NOT IN (…) OR
+/// b`, `(x IN (…)) IS NULL`. DataFusion's marks for a WHERE are never NULL.
+fn nulls_tell(e: &Expr) -> bool {
+    match e {
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => nulls_tell(&b.left) || nulls_tell(&b.right),
+        Expr::IsTrue(e) | Expr::IsNotTrue(e) => nulls_tell(e),
+        Expr::InSubquery(x) => x.negated,
+        e => any_in(e, &mut |e| matches!(e, Expr::InSubquery(_))),
     }
 }
 
@@ -4816,6 +4857,7 @@ mod tests {
             "SELECT 1e3 AS x",                                                                                     // WholeLiterals
             "SELECT t.id, u.x FROM t CROSS JOIN LATERAL unnest(t.xs) AS u(x)",                                     // Lateral
             "SELECT v FROM (SELECT 1 AS v UNION ALL SELECT 2.5) s",                                                // WiderWins
+            "SELECT p.id FROM p WHERE p.id = ANY (SELECT c.id FROM c)",                                            // Quantified
             "SELECT p.id, sum((SELECT c.price FROM c WHERE c.id = p.id)) AS s FROM p GROUP BY p.id",               // Lifted
             "SELECT p.id, (SELECT c.price FROM c WHERE c.id = p.id) AS v FROM p",                                  // OneRow
             "SELECT x FROM a INTERSECT ALL SELECT x FROM b",                                                       // SetsAll
@@ -4826,6 +4868,8 @@ mod tests {
             r"SELECT substring('foo bar' FROM '\m(b..)') AS s",                                                     // PgRegex, a pattern substring plans
             "SELECT CAST('10.0.0.1' AS INET) AS ip",                                                               // column_types Casts
             "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
+            "SELECT p.id, (SELECT max(c.price) FROM c WHERE c.id < p.id) AS v FROM p",                             // Correlated
+            "SELECT p.id, l.n FROM p CROSS JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.id < p.id) l",         // Correlated, a LATERAL
             "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // SqlOrder
             "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // SqlOrder, a sort
             "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // SqlOrder
@@ -4868,20 +4912,14 @@ mod tests {
         Ok(())
     }
 
-    /// A function's rows over an outer column are refused by name (`stray_outer`, SQLSTATE 0A000) through the checked rules
-    /// as they are without them: the refusal is Lateral's, not a look's.
+    /// A function's rows over an outer column answer through the checked rules as they do without them.
     #[tokio::test]
-    async fn a_lateral_refusal_still_refuses() -> anyhow::Result<()> {
+    async fn a_functions_rows_over_an_outer_column_answer_checked() -> anyhow::Result<()> {
         let ctx = checked(crate::optimize::config(SessionConfig::new())).await?;
-        ctx.register_table("t", ctx.sql("SELECT * FROM (VALUES (1, make_array(1, 2, 3))) AS t(id, xs)").await?.into_view())?;
-        let sql = "SELECT t.id, (SELECT count(*) FROM unnest(t.xs)) FROM t";
-        let err = match crate::engine::sql(&ctx, sql).await {
-            Ok(df) => anyhow::Error::from(df.collect().await.expect_err(sql)),
-            Err(e) => e,
-        };
-        assert_eq!(crate::codes::of(&err), "0A000", "{sql}");
-        let words = crate::codes::words(&err);
-        assert!(words.contains("aren't taken yet") && !words.contains("look missed"), "{sql}: {words}");
+        ctx.register_table("t", ctx.sql("SELECT * FROM (VALUES (1, make_array(1, 2, 3)), (2, make_array(7))) AS t(id, xs)").await?.into_view())?;
+        let rows = crate::engine::sql(&ctx, "SELECT t.id, (SELECT count(*) FROM unnest(t.xs)) AS n FROM t ORDER BY id").await?.collect().await?;
+        let text = datafusion::arrow::util::pretty::pretty_format_batches(&rows)?.to_string();
+        assert!(text.contains("| 1  | 3 |") && text.contains("| 2  | 1 |"), "{text}");
         Ok(())
     }
 }
