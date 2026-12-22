@@ -133,9 +133,12 @@ pub(crate) async fn session_for_write(lake: &Lake, sql: &str, upto: Option<u64>,
 
 /// Does a query a write runs itself read Postgres's catalog: the request speaks Postgres and its text does (`wanted`), or
 /// the text holds a call only `rewrite` writes (`REGS`), as a change a leader works out for another node's door does? Such
-/// a query runs where it is, never spread (`write::everywhere`): another node's part has no catalog.
+/// a query runs where it is, never spread (`write::everywhere`): another node's part has no catalog. So a word that only
+/// holds one of the catalog's (a column `jpg_url`), or a string that does, is none of it: a load of such a table stays
+/// spread, and lists no catalog.
 pub(crate) fn of_write(sql: &str) -> bool {
-    (POSTGRES.try_with(|_| ()).is_ok() && wanted(sql)) || ["pondra_reg", "pondra_oid("].iter().any(|w| crate::text::contains_ci(sql, w))
+    static WITHIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[a-z0-9_]*[a-z0-9]pg_").expect("a regex"));
+    (POSTGRES.try_with(|_| ()).is_ok() && wanted(sql) && wanted(&WITHIN.replace_all(&code(sql), "_"))) || ["pondra_reg", "pondra_oid("].iter().any(|w| crate::text::contains_ci(sql, w))
 }
 
 /// The session's current schema as Postgres's catalog says it, by its search path (`path::current`): `public` with none.
@@ -3827,6 +3830,22 @@ mod tests {
             "SELECT * FROM information_schema.df_settings", "SELECT 'information_schema.tables'", "SELECT * FROM \"INFORMATION_SCHEMA\".tables", "SELECT tables FROM information_schema_x.tables"] {
             assert!(!names_catalog(sql), "{sql}");
         }
+    }
+
+    /// A write's own query reads Postgres's catalog where it names something of it, not where a name or a string holds its words.
+    #[tokio::test]
+    async fn a_writes_query_reads_the_catalog_by_its_names() {
+        speaking_as("ann", true, async {
+            for sql in ["SELECT id, jpg_url FROM photos", "SELECT mpg_city + epg_id AS jpg_ FROM cars", "SELECT * FROM t WHERE s = 'pg_class'", "SELECT 'current_setting'"] {
+                assert!(!of_write(sql), "{sql}");
+            }
+            for sql in ["SELECT jpg_url, relname FROM photos, pg_class", "SELECT oid FROM pg_catalog.pg_class", "SELECT current_setting('timezone')", "SELECT pondra_regclass('t')", "SELECT 't'::regclass",
+                "SELECT CAST('t' AS regclass)", "SELECT table_name FROM information_schema.tables"] {
+                assert!(of_write(sql), "{sql}");
+            }
+        })
+        .await;
+        assert!(!of_write("SELECT oid FROM pg_class") && of_write("SELECT pondra_regclass('t')"), "a request that doesn't speak Postgres");
     }
 
     /// The words a catalog query's tables are found by are its code's: not a string's or a comment's, and a quoted name's too.
