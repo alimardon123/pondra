@@ -119,6 +119,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
             "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),
             "push_down_leaf_projections" => *r = Arc::new(crate::apart::Leaves(r.clone())),
+            "rewrite_set_comparison" => *r = Arc::new(crate::apart::Compared(r.clone())),
             _ => {}
         }
     }
@@ -1093,7 +1094,12 @@ fn values_widest(v: Values) -> Result<Transformed<LogicalPlan>> {
     let width = v.schema.fields().len();
     let empty = DFSchema::empty();
     let column = |j: usize| v.schema.field(j).data_type().clone();
+    // (a value's name is nobody's: a rule before this one kept `1e14`'s)
     let bare = |e: &Expr, t: &DataType| -> Option<DataType> {
+        let e = match e {
+            Expr::Alias(a) => a.expr.as_ref(),
+            e => e,
+        };
         let e = match e {
             Expr::Cast(c) if c.field.data_type() == t => c.expr.as_ref(),
             Expr::Literal(v, _) if v.is_null() => return Some(DataType::Null), // (the builder gave it the column's type)
@@ -1118,7 +1124,7 @@ fn values_widest(v: Values) -> Result<Transformed<LogicalPlan>> {
     let values = v.values.into_iter().map(|row| row.into_iter().enumerate().map(|(j, e)| match &wanted[j] {
         Some(w) => {
             let t = v.schema.field(j).data_type();
-            let e = match e {
+            let e = match e.unalias() {
                 Expr::Cast(c) if c.field.data_type() == t => *c.expr,
                 e => e,
             };

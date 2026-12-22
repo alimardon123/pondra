@@ -294,6 +294,7 @@ statements engine
 core_statements engine
 connections catalog
 string_agg engine
+ordered_aggs engine
 sys engine
 signin engine
 similar_to engine

@@ -300,7 +300,8 @@ fn own_values(s: &Statement) -> usize {
 ///   has another column that may have that name (a `*`, or another of its items), as written
 ///   (`ts::DATE`), as Snowflake and DuckDB name every cast;
 /// - a column the SELECT has again (`SELECT id, *`, `SELECT id, id`) is named `id_1`, as DuckDB
-///   names the second in a frame (only the item named can be: a `*`'s columns are the table's);
+///   names the second in a frame (only the item named can be: a `*`'s columns are the table's; one its
+///   EXCLUDE takes out, `SELECT id, * EXCLUDE (id)`, isn't again);
 /// - a scalar subquery DataFusion would name as another item (it names one by its column: two of
 ///   `count(*)`, `max(q)` beside `(SELECT max(q) FROM t)`), and an expression written again
 ///   (`q + 1, q + 1`, or but for a cast: `q * 2, q::DOUBLE * 2`), are named as written, as DuckDB
@@ -485,11 +486,13 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
     match body {
         ast::SetExpr::Select(s) => {
             use ast::SelectItem::{ExprWithAlias, QualifiedWildcard, UnnamedExpr, Wildcard};
-            let star = s.projection.iter().any(|i| matches!(i, Wildcard(_)));
-            let stars: Vec<String> = s.projection.iter().filter_map(|i| match i {
-                QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), _) => n.0.last().and_then(|p| p.as_ident()).map(plain),
+            // (each `*`, and each `t.*` by its `t`, with the columns its EXCLUDE takes out of it: it hasn't those)
+            let stars: Vec<(Option<String>, Vec<String>)> = s.projection.iter().filter_map(|i| match i {
+                Wildcard(o) => Some((None, crate::pg_trace::excluded(o))),
+                QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) => Some((Some(n.0.last()?.as_ident().map(plain)?), crate::pg_trace::excluded(o))),
                 _ => None,
             }).collect();
+            let starred = |q: &Option<String>, n: &String| stars.iter().any(|(of, without)| (of.is_none() || of == q) && !without.contains(n));
             let named = |i: &ast::SelectItem| match i {
                 UnnamedExpr(e) => column(e).map(|c| c.1).or_else(|| cast(e)),
                 ExprWithAlias { alias, .. } => Some(plain(alias)),
@@ -502,10 +505,10 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
                 let Some(n) = names[k].clone() else { continue };
                 let again = |j: usize| j != k && names[j].as_deref() == Some(n.as_str());
                 let name = match (cast(e).is_some(), column(e)) {
-                    (true, _) if star || !stars.is_empty() || (0..names.len()).any(again) || sorted.contains(&n) => e.to_string(),
+                    (true, _) if !stars.is_empty() || (0..names.len()).any(again) || sorted.contains(&n) => e.to_string(),
                     (true, _) => n.clone(),
                     // (a `*` leaves out the system columns, an Iceberg v3 table's lineage, and a keyed table's `_deleted`: `sys::hide`)
-                    (false, Some((q, _))) if ((star || q.as_ref().is_some_and(|q| stars.contains(q))) && !crate::text::NAMES.contains(&n.as_str()) && !crate::text::LINEAGE.contains(&n.as_str()) && n != "_deleted") || (0..k).any(again) => {
+                    (false, Some((q, _))) if (starred(&q, &n) && !crate::text::NAMES.contains(&n.as_str()) && !crate::text::LINEAGE.contains(&n.as_str()) && n != "_deleted") || (0..k).any(again) => {
                         (1..).map(|i| format!("{n}_{i}")).find(|m| !names.iter().any(|x| x.as_deref() == Some(m.as_str()))).expect("a free name")
                     }
                     _ => continue,

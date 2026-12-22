@@ -464,6 +464,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::avg::register(&ctx); // avg(DECIMAL): as sum / count answers it
     crate::hll::register(&ctx); // approx_distinct, hll_accumulate, hll_combine, hll_estimate: Pondra's own, over the stable hash (before dialect_fns: duck_list_aggs copies the session's approx_distinct)
     crate::quantile_sketch::register(&ctx); // approx_percentile_cont and approx_median (over DataFusion's), approx_percentile_accumulate, approx_percentile_combine, approx_percentile_estimate: Pondra's own sketch (before dialect_fns, as hll's)
+    crate::ordered_aggs::register(&ctx); // array_agg: a DISTINCT one in the order it asks for
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::sql_order::register(&ctx); // max and min whose order is SQL's (a NaN in a group), pondra_order_key(x): what a query compares and sorts by
     pondra_base::any_of::functions().into_iter().for_each(|f| ctx.register_udf(f)); // pondra_any(x, list, op), pondra_all: x op ANY(list) and x op ALL(list)

@@ -28,6 +28,11 @@ pub trait Runs: Any + Debug + Send + Sync {
     /// How `plan`, the same operator changed, runs this way; None where it runs as it is.
     fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>>;
 
+    /// The same, where only its inputs changed and each says of its rows what the one before it did.
+    fn over_alike(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        self.again(plan)
+    }
+
     /// A part of what `shown`, the operator, puts out.
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream>;
 
@@ -159,8 +164,17 @@ impl ExecutionPlan for ShownExec {
         self.shown.children()
     }
 
+    /// (Inputs that say what those before did leave what this says as it is: worked out again, it would be for every step
+    /// above too, at each rule that changes a scan.)
+    fn replace_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>, options: ReplaceChildrenOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        let alike = options.children_properties == ChildrenPropertiesMode::Keep;
+        let shown = self.shown.clone().replace_children(children, options)?;
+        let runs = if alike { self.runs.over_alike(&shown)? } else { self.runs.again(&shown)? };
+        Ok(ShownExec::over(shown, runs))
+    }
+
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        self.again(self.shown.clone().replace_children(children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))?)
+        self.replace_children(children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))
     }
 
     /// A fresh run's operator (a recursive query's next round): what the last run left in it is gone, as its own

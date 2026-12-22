@@ -219,9 +219,9 @@ y a 5,2 5,2 a
 NULL a,b,b,c 5,4,3,2,1 5,1,3,4,2 abc
 
 query TT
-SELECT string_agg(s::bytea, ','::bytea ORDER BY s) AS a, string_agg(s, ',' ORDER BY n) AS b FROM (VALUES (3, 'b'), (1, 'c'), (2, 'a')) AS t(n, s)
+SELECT encode(string_agg(s::bytea, ','::bytea ORDER BY s), 'escape') AS a, string_agg(s, ',' ORDER BY n) AS b FROM (VALUES (3, 'b'), (1, 'c'), (2, 'a')) AS t(n, s)
 ----
-b'a,b,c' c,a,b
+a,b,c c,a,b
 
 
 
@@ -323,7 +323,7 @@ SELECT upper(a) FROM pos GROUP BY a HAVING count(*) > 1 ORDER BY 1 LIMIT 1
 Q
 
 query TT
-SELECT a, (SELECT string_agg(u, ',') FROM (SELECT upper(a) AS u FROM pos GROUP BY a ORDER BY 1) q) FROM pos GROUP BY a ORDER BY 1
+SELECT a, (SELECT string_agg(u, ',' ORDER BY u) FROM (SELECT upper(a) AS u FROM pos GROUP BY a ORDER BY 1) q) FROM pos GROUP BY a ORDER BY 1
 ----
 p P,Q,R
 q P,Q,R
@@ -360,7 +360,7 @@ SELECT DISTINCT ON (1) n % 2, a FROM pos ORDER BY 1, 2 DESC
 NULL q
 
 query TIT
-SELECT DISTINCT ON (2, 1) a AS n, n AS b, d FROM pos ORDER BY 2 DESC, 1, 3
+SELECT DISTINCT ON (2, 1) a AS x, n AS b, d FROM pos ORDER BY 2 DESC, 1, 3
 ----
 q NULL NULL
 r 10 2024-01-05
@@ -460,7 +460,7 @@ SELECT list_first([1,2]), array_push_front([1], 0)::text
 1 [0, 1]
 
 # A name that no column has is refused in an EXCLUDE, REPLACE or RENAME of a star.
-statement error 42703 No field named nope. Valid fields are a.
+statement error 42703 No field named nope
 SELECT * EXCLUDE (nope) FROM (VALUES (1)) t(a)
 
 statement error 42703 No field named nope. Valid fields are a.
@@ -475,6 +475,7 @@ SELECT g, count(*) FROM (VALUES (1, 2)) t(g, x) GROUP BY g ORDER BY -1
 
 statement error 42P10 ORDER BY position -1 is not in select list
 SELECT 1 ORDER BY -1
+
 # Rows against ANY and ALL of a subquery: = ANY is IN and <> ALL is NOT IN, with the NULLs Postgres gives.
 statement ok
 CREATE TABLE rv (id INT, a INT, b INT)

@@ -175,6 +175,7 @@ query ITT
 SELECT regexp_instr('abc', 'b', 1, 1, 0, '', 1), regexp_substr('abc', 'b', 1, 1, '', 1), regexp_substr('abc', 'b', 1, 1, '', 2)
 ----
 2 b NULL
+
 # to_char's backslash outside quotes: `\"` prints a quote, any other backslash prints as itself, as in Postgres
 query T
 SELECT '[' || to_char(12, '99\"') || ']' || '[' || to_char(12, '9\9') || ']' || '[' || to_char(12, '9\\9') || ']' || '[' || to_char(12, '\9') || ']' || '[' || to_char(12, '9\"9') || ']'
@@ -202,3 +203,22 @@ SELECT format('%I', NULL)
 
 statement error 22023 not a valid identifier
 SELECT parse_ident('a b')
+
+# A length below 0 pads to nothing, over a column too (it panicked).
+query TT
+SELECT rpad(t, n), lpad(t, n, 'é') FROM (VALUES ('abc', -3), ('abc', 5), ('abc', NULL)) v(t, n) ORDER BY n
+----
+(empty) (empty)
+abc   ééabc
+NULL NULL
+
+query TTT
+SELECT lpad('a,b', -3, NULL::text), lpad('abc', -1), rpad('abc', -2147483648, 'x')
+----
+NULL (empty) (empty)
+
+query I
+SELECT sum(length(rpad(t, n))) FROM (VALUES ('abc', -2147483648), ('abc', 5)) v(t, n)
+----
+5
+

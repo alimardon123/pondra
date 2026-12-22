@@ -109,10 +109,10 @@ impl AggregateUDFImpl for Capped {
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let inner = match of_bytes(args.expr_fields) {
-            true => bytes_accumulator(args)?,
-            false => self.0.accumulator(args)?,
-        };
+        let inner = crate::ordered_aggs::upright(args, |args| match of_bytes(args.expr_fields) {
+            true => bytes_accumulator(args),
+            false => self.0.accumulator(args),
+        })?;
         Ok(Box::new(One { inner, cap: self.1 }))
     }
 
