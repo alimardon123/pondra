@@ -252,6 +252,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod envs;
 #[cfg(feature = "lake")] mod git;
 #[cfg(feature = "lake")] mod hot;
+#[cfg(feature = "lake")] mod narrow;
 #[cfg(feature = "lake")] mod index;
 #[cfg(feature = "lake")] mod types;
 #[cfg(feature = "lake")] mod undrop;

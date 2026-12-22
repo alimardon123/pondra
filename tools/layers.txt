@@ -217,6 +217,7 @@ locks engine
 median engine
 morsels engine
 multiply engine
+narrow engine
 once engine
 one_row engine
 oom engine
