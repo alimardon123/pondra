@@ -2614,9 +2614,11 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
             Ok(Arc::new((0..n).map(|i| oids[i].map(|o| !hidden.contains(&(o as u32)))).collect::<datafusion::arrow::array::BooleanArray>()))
         }));
     }
-    // An enum type is hidden the same way (`\dT` lists the visible ones).
-    let hidden_types: Arc<std::collections::HashSet<u32>> = Arc::new(l.types.iter().filter(|t| l.visible.hidden(Fam::Type, &t.schema, &t.name)).flat_map(|t| [t.oid, t.array])
-        .chain(l.rels.iter().filter(|r| hidden.contains(&r.oid)).map(row_type)).collect()); // (a row type is hidden as its relation is)
+    // An enum type is hidden the same way (`\dT` lists the visible ones), and a row type as its relation is. Made at the first
+    // call, as `said` is below.
+    let made = l.clone();
+    let hidden_types = std::sync::LazyLock::new(move || made.types.iter().filter(|t| made.visible.hidden(Fam::Type, &t.schema, &t.name)).flat_map(|t| [t.oid, t.array])
+        .chain(made.rels.iter().filter(|r| hidden.contains(&r.oid)).map(row_type)).collect::<std::collections::HashSet<u32>>());
     ctx.register_udf(udf("pg_type_is_visible", to_bool, move |a, n| {
         let oids = int_arg(&a[0])?;
         Ok(Arc::new((0..n).map(|i| oids[i].map(|o| !hidden_types.contains(&(o as u32)))).collect::<datafusion::arrow::array::BooleanArray>()))
@@ -2789,9 +2791,13 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
             })
         })))
     }));
-    // What an index can do, each a btree as Postgres describes one: EF Core asks whether its keys have an order.
-    let options: BTreeMap<u32, Vec<i16>> = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), vec![0; r.key.len()])).chain(l.indexes.iter().map(|i| (i.oid, i.options.clone()))).collect();
-    let (options, by_name) = (Arc::new(options), rels.clone());
+    // What an index can do, each a btree as Postgres describes one: EF Core asks whether its keys have an order. Made at the
+    // first call, as `said` is below.
+    let (made, by_name) = (l.clone(), rels.clone());
+    let options = Arc::new(std::sync::LazyLock::new(move || {
+        let keys = made.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), vec![0; r.key.len()]));
+        keys.chain(made.indexes.iter().map(|i| (i.oid, i.options.clone()))).collect::<BTreeMap<u32, Vec<i16>>>()
+    }));
     let object = move |a: &ArrayRef| -> datafusion::error::Result<Vec<Option<u32>>> { // (said by its oid, or by its name)
         Ok(match a.data_type().is_integer() {
             true => int_arg(a)?.into_iter().map(|o| o.map(|o| o as u32)).collect(),
@@ -2813,7 +2819,8 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         Ok(yes_or_no((0..n).map(|i| key_has(*options.get(&oids[i]?)?.get(usize::try_from(places[i]? - 1).ok()?)?, asked[i].as_deref()?))))
     }));
     // (a table's columns can be written, a view's can't: Npgsql asks it of each column of an answer)
-    let written: Arc<std::collections::HashSet<u32>> = Arc::new(l.rels.iter().filter(|r| r.kind == 'r').map(|r| r.oid).collect());
+    let made = l.clone();
+    let written = Arc::new(std::sync::LazyLock::new(move || made.rels.iter().filter(|r| r.kind == 'r').map(|r| r.oid).collect::<std::collections::HashSet<u32>>()));
     let (of, tables) = (object.clone(), written.clone());
     ctx.register_udf(udf("pg_column_is_updatable", to_bool, move |a, n| {
         let (oids, places) = (of(&a[0])?, int_arg(&a[1])?);
