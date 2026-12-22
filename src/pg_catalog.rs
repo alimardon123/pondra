@@ -2112,10 +2112,6 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         let (tables, columns) = (text_arg(&a[0])?, text_arg(&a[1])?);
         Ok(texts_out((0..n).map(|i| serial_sequence(&lk, tables[i].as_deref()?, columns[i].as_deref()?))))
     }));
-    // A json a catalog query makes inside a CASE or a scalar subquery, marked as one (`marked`).
-    for (name, mark) in [("pondra_json", "json"), ("pondra_jsonb", "jsonb")] {
-        ctx.register_udf(crate::pg_functions::marked(name, Signature::any(1, Volatility::Immutable), |_| TEXT, Some(mark), |a, _| Ok(datafusion::arrow::compute::cast(&a[0], &TEXT)?)));
-    }
     // The identity options `identity_of` puts in place of SQLAlchemy's subquery: (attrelid, attname, attidentity).
     ctx.register_udf(json_udf("identity_options", move |a, n| {
         let (relids, columns, kinds) = (int_arg(&a[0])?, text_arg(&a[1])?, text_arg(&a[2])?);
@@ -2387,8 +2383,6 @@ struct Rewriter<'a> {
 
 fn is_pg_table(name: &str) -> bool { CATALOG.iter().any(|(n, _)| *n == name) }
 
-/// The catalog's true/false columns (`indisprimary`, `attnotnull`…), which clients compare to
-/// `'t'` and `'f'` as Postgres lets them.
 /// A column that names a function (Postgres's `regproc`), kept here as its name.
 fn regproc(e: &ast::Expr) -> bool {
     let name = match e {
@@ -2517,8 +2511,9 @@ fn mark_of(e: &ast::Expr) -> Option<&'static str> {
     }
 }
 
-/// `e`, whose value one of `kind`'s is (a CASE's branch, a scalar subquery's column under its `max`), marked as `kind`: the
-/// expression around a function drops the mark the function gives its column.
+/// `e`, whose value one of `kind`'s is (a CASE's branch, a scalar subquery's column under its `max`), marked as `kind` by the
+/// function a cast to it is (`pondra_regclass`, `pondra_json`): the expression around a function drops the mark the function
+/// gives its column.
 fn marked(e: &ast::Expr, kind: &str) -> Option<ast::Expr> { expr(&format!("pondra_{kind}({})", crate::text::print(e))) }
 
 /// The catalog's own tables' columns, by table, as `tables` (`pg_catalog`'s) and `information_schema` make them, and the
@@ -2552,6 +2547,8 @@ pub(crate) fn columns_of(name: &str) -> Option<Vec<String>> {
     }
 }
 
+/// One of the catalog's true/false columns (`indisprimary`, `attnotnull`…), which clients compare to `'t'` and `'f'` as
+/// Postgres lets them.
 fn boolean(e: &ast::Expr) -> bool {
     let name = match e {
         ast::Expr::Identifier(i) => i.value.to_lowercase(),
@@ -3264,12 +3261,21 @@ mod tests {
     async fn catalog() -> SessionContext {
         let l = Arc::new(sample());
         let ctx = SessionContext::new();
-        for (name, t) in tables(&l, &|_| true).unwrap().into_iter().chain(information_schema(&l, &|_| true).unwrap()) {
+        let pg = Arc::new(MemorySchemaProvider::new()); // (`pg_catalog.pg_class`, as `rewrite` names a table; by its bare name too)
+        for (name, t) in tables(&l, &|_| true).unwrap() {
+            pg.register_table(name.to_string(), t.clone()).unwrap();
+            ctx.register_table(name, t).unwrap();
+        }
+        ctx.catalog("datafusion").unwrap().register_schema("pg_catalog", pg).unwrap();
+        for (name, t) in information_schema(&l, &|_| true).unwrap() {
             ctx.register_table(name, t).unwrap();
         }
         register_functions(&ctx, l);
         ctx
     }
+
+    /// What a client of user `u` is answered over the sample lake: `sql` rewritten as the port rewrites it.
+    async fn says(ctx: &SessionContext, sql: &str) -> Vec<String> { column(ctx, &rewrite(sql, "u", "public")).await }
 
     /// The first column of `sql`'s rows as text (NULL as `NULL`).
     async fn column(ctx: &SessionContext, sql: &str) -> Vec<String> {
@@ -3281,6 +3287,58 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A value of `regclass` and its kin is its object's name where a client reads it, whatever else its query names, through a
+    /// CASE, an aggregate, a subquery, a derived table and a CTE; compared, or cast to an oid, it is the oid.
+    #[tokio::test]
+    async fn an_oid_of_a_reg_type_is_shown_by_name_and_compared_as_an_oid() {
+        let ctx = catalog().await;
+        let (sales, crm) = (oid("r", "sales").to_string(), oid("n", "crm").to_string());
+        for (sql, answer) in [
+            ("SELECT 'sales'::regclass", "sales"),
+            ("SELECT 'sales'::regclass FROM pg_class LIMIT 1", "sales"),
+            ("SELECT 'Public.SALES'::regclass", "sales"), // (each part as SQL reads it, and shown bare on the search path)
+            ("SELECT CAST('crm.customers' AS regclass)", "crm.customers"),
+            ("SELECT 'pg_catalog.pg_class'::pg_catalog.regclass", "pg_class"),
+            ("SELECT 'sales'::regclass::oid", sales.as_str()),
+            ("SELECT 'sales'::regclass::text", "sales"),
+            ("SELECT 'sales'::regclass || '!'", "sales!"),
+            ("SELECT relname FROM pg_class WHERE oid = 'sales'::regclass", "sales"),
+            ("SELECT relname FROM pg_class WHERE oid::regclass = 'crm.customers'", "customers"),
+            ("SELECT count(*) FROM pg_class WHERE oid::regclass IN ('sales', 'mv')", "2"),
+            ("SELECT CASE WHEN relkind = 'r' THEN oid::regclass END FROM pg_class WHERE relname = 'sales'", "sales"),
+            ("SELECT max(oid::regclass) FROM pg_class WHERE relname = 'sales'", "sales"),
+            ("SELECT (SELECT oid::regclass FROM pg_class WHERE relname = 'sales')", "sales"),
+            ("SELECT x FROM (SELECT oid::regclass AS x FROM pg_class WHERE relname = 'mv') AS t", "mv"),
+            ("WITH w AS (SELECT oid::regclass AS x FROM pg_class WHERE relname = 'mv') SELECT * FROM w ORDER BY x", "mv"),
+            ("SELECT 0::regclass", "-"),
+            ("SELECT 7::regclass", "7"),
+            ("SELECT 'integer'::regtype", "integer"),
+            ("SELECT 'integer'::regtype::oid", "23"),
+            ("SELECT 'int8[]'::regtype", "bigint[]"),
+            ("SELECT atttypid::regtype FROM pg_attribute WHERE attrelid = 'sales'::regclass AND attnum = 2", "text"),
+            ("SELECT 'crm'::regnamespace::oid", crm.as_str()),
+            ("SELECT relnamespace::regnamespace FROM pg_class WHERE relname = 'customers'", "crm"),
+            ("SELECT 'analyst'::regrole", "analyst"),
+            ("SELECT 'pg_catalog.array_in'::regproc", "array_in"),
+            ("SELECT count(*) > 0 FROM pg_type WHERE typinput = 'array_in'::regproc", "true"),
+            ("SELECT to_regclass('sales')", "sales"),
+            ("SELECT to_regclass('nosuch')", "NULL"),
+            ("SELECT to_regtype('int4')", "integer"),
+        ] {
+            assert_eq!(says(&ctx, sql).await, [answer], "{sql}");
+        }
+        for (sql, refusal) in [("SELECT 'nosuch'::regclass", "relation \"nosuch\" does not exist"), ("SELECT 'nosuch'::regtype", "type \"nosuch\" does not exist"),
+            ("SELECT 'nosuch'::regnamespace", "schema \"nosuch\" does not exist"), ("SELECT 'nosuch'::regrole", "role \"nosuch\" does not exist")] {
+            let said = async { ctx.sql(&rewrite(sql, "u", "public")).await?.collect().await }.await.unwrap_err().to_string();
+            assert!(said.contains(refusal), "{sql}: {said}");
+        }
+        assert_eq!(rewrite("SELECT nextval('sales_seq'::regclass)", "u", "public"), "SELECT nextval('sales_seq')", "a sequence by its name, as `seq.rs` reads it");
+        // (asked of the text as the client sent it and, where it runs, as it was rewritten)
+        for sql in ["SELECT 'sales'::regclass", "SELECT CAST('int4' AS regtype)", "SELECT to_regclass('sales')", "SELECT 'integer'::regtype::oid", "SELECT '{int4}'::regtype[]"] {
+            assert!(wanted(sql) && wanted(&rewrite(sql, "u", "public")), "{sql}");
+        }
     }
 
     /// Every database's encoding is UTF8, as `pg_encoding_to_char` names each encoding: one answer a row, none over no rows.
