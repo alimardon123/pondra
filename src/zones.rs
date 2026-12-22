@@ -82,12 +82,27 @@ fn zone_text(z: &str) -> Result<Zone> {
     z.parse::<Tz>().map(Zone::Named).map_err(|_| not_recognized(z))
 }
 
+/// An offset written after UTC or GMT as Postgres's SET reads it, in seconds east: by POSIX's sign, so `GMT-02:00` is two
+/// hours east (what pgjdbc sends as it connects from a JVM whose zone is `GMT+02:00`), and `UTC+5` or `UTC5` five west. Its
+/// minutes are two digits at most, under 60. None: not one.
+#[cfg(feature = "lake")]
+fn posix_offset(z: &str) -> Option<i64> {
+    z.get(..3).filter(|w| w.eq_ignore_ascii_case("UTC") || w.eq_ignore_ascii_case("GMT"))?;
+    let (east, rest) = match z[3..].strip_prefix('-') {
+        Some(rest) => (1, rest),
+        None => (-1, z[3..].strip_prefix('+').unwrap_or(&z[3..])),
+    };
+    let number = |s: &str| s.parse::<i64>().ok().filter(|_| s.len() <= 2 && s.bytes().all(|b| b.is_ascii_digit()));
+    let (h, m) = rest.split_once(':').unwrap_or((rest, "0"));
+    Some(east * (number(h)? * 3600 + number(m).filter(|m| *m < 60)? * 60))
+}
+
 /// A zone a session sets (`SET TIME ZONE`, `SET timezone`) as Postgres's SET reads it, in the text the session keeps
-/// (Arrow's): a number of hours (`5`, `-3.5`) is east of Greenwich (`+05:00`, `-03:30`); an offset written with a sign or
-/// after UTC or GMT is refused as AT TIME ZONE refuses one (Postgres reads `+05:00` west, POSIX's sign), but in Spark SQL
-/// (`spark`), whose `+05:00` is east as Arrow reads it. DEFAULT and LOCAL are UTC, the default, and a name is its own in
-/// any case (`america/new_york`). Anything else is refused in Postgres's words at the SET (12-08 audit L8), not at the
-/// next query.
+/// (Arrow's): a number of hours (`5`, `-3.5`) is east of Greenwich (`+05:00`, `-03:30`), and an offset after UTC or GMT is
+/// POSIX's (`posix_offset`); one with a sign alone is refused as AT TIME ZONE refuses one (Postgres reads `+05:00` west),
+/// but in Spark SQL (`spark`), whose `+05:00` is east as Arrow reads it. DEFAULT and LOCAL are UTC, the default, and a name
+/// is its own in any case (`america/new_york`). Anything else is refused in Postgres's words at the SET (12-08 audit L8),
+/// not at the next query. `shown` says it back.
 #[cfg(feature = "lake")]
 pub fn setting(z: &str, spark: bool) -> anyhow::Result<String> {
     let t = z.trim();
@@ -95,8 +110,8 @@ pub fn setting(z: &str, spark: bool) -> anyhow::Result<String> {
         return Ok("UTC".into());
     }
     let invalid = || crate::codes::coded("22023", format!("invalid value for parameter \"TimeZone\": \"{t}\""));
-    if let Some(hours) = t.parse::<f64>().ok().filter(|h| h.is_finite() && !spark) {
-        let secs = (hours * 3600.0).round() as i64;
+    let hours = t.parse::<f64>().ok().filter(|h| h.is_finite()).map(|h| (h * 3600.0).round() as i64);
+    if let Some(secs) = hours.or_else(|| posix_offset(t)).filter(|_| !spark) {
         if secs % 60 != 0 || secs.abs() >= 86_400 {
             return Err(invalid());
         }
@@ -105,7 +120,7 @@ pub fn setting(z: &str, spark: bool) -> anyhow::Result<String> {
     }
     match written_offset(t) {
         Some(true) => return Ok("+00:00".into()),
-        Some(false) if !spark => {
+        Some(false) if !spark && t.starts_with(['+', '-']) => {
             let why = format!("a time zone written as an offset ('{t}') reads as west of Greenwich in Postgres (POSIX's sign) and east in ISO 8601's: name the zone ('Asia/Karachi'), or give its hours east (SET TIME ZONE 5)");
             return Err(crate::codes::coded("22023", why));
         }
@@ -119,6 +134,26 @@ pub fn setting(z: &str, spark: bool) -> anyhow::Result<String> {
     }
     // (Spark's offset, as Arrow reads it)
     t.parse::<Tz>().map(|_| t.to_string()).map_err(|_| invalid())
+}
+
+/// A zone a session keeps (`setting`) as `SHOW`, `current_setting` and a Postgres client are told it: a name as it is, and
+/// an offset in a spelling that means the same zone to whoever reads it back, since Postgres's SET reads `+05:00` west and
+/// pgjdbc takes it, and Postgres's own `<+05>-05`, for no zone it knows (so UTC). Whole hours are the zone database's name,
+/// `Etc/GMT-5` for five hours east (POSIX's sign), which Postgres, pgjdbc and Python's zoneinfo read alike (pgjdbc reads
+/// `GMT-05:00` west). An offset with no such name (a half hour, 15 hours) is `GMT-05:30`, as Postgres shows it.
+#[cfg(feature = "lake")]
+pub fn shown(z: String) -> String {
+    let parts = |z: &str| -> Option<(u32, u32)> {
+        let (h, m) = z.strip_prefix(['+', '-'])?.split_once(':')?;
+        Some((h.parse().ok()?, m.parse().ok()?))
+    };
+    let Some(offset) = parts(&z) else { return z };
+    let (sign, named) = if z.starts_with('+') { ('-', 14) } else { ('+', 12) }; // (the database's names go that far each way)
+    match offset {
+        (0, 0) => "UTC".into(),
+        (h, 0) if h <= named => format!("Etc/GMT{sign}{h}"),
+        (h, m) => format!("GMT{sign}{h:02}:{m:02}"),
+    }
 }
 
 /// An INTERVAL zone (its months, days and nanoseconds): a fixed offset of hours and minutes, east positive.
@@ -402,12 +437,50 @@ mod tests {
     fn a_zone_set_reads_as_postgres_set_reads_it() {
         // (12-08 audit L8, psql 16: SET TIME ZONE 5 is +05, '-3.5' -03:30, '+05:00' and 'UTC+5' are -05 (POSIX's sign);
         // a name in any case; LOCAL the default; a zone no name or number reads was taken and failed at the next query)
+        // (a JVM's own zone, `GMT+02:00`, comes from pgjdbc as 'GMT-02:00', and its connection was refused: 12-22)
         let set = |z: &str| setting(z, false).map_err(|e| format!("{} {e}", crate::codes::of(&e)));
         assert_eq!((set("5"), set("-3.5"), set("+05"), set("0")), (Ok("+05:00".into()), Ok("-03:30".into()), Ok("+05:00".into()), Ok("+00:00".into())));
         assert_eq!((set("utc"), set("america/new_york"), set("LOCAL"), set("UTC+0")), (Ok("UTC".into()), Ok("America/New_York".into()), Ok("UTC".into()), Ok("+00:00".into())));
         assert!(set("+05:00").unwrap_err().starts_with("22023 a time zone written as an offset ('+05:00')"));
-        assert!(set("GMT-2").is_err() && set("5.51").is_err() && set("30").is_err());
+        assert!(set("5.51").is_err() && set("30").is_err());
         assert_eq!(set("Mars/Base"), Err("22023 invalid value for parameter \"TimeZone\": \"Mars/Base\"".into()));
         assert_eq!(setting("+05:00", true).ok(), Some("+05:00".into()), "Spark SQL's offset is east, as Arrow reads it");
+        assert!(setting("GMT-02:00", true).is_err(), "no POSIX sign in Spark SQL");
+    }
+
+    /// Each spelling with an offset, the offset a session keeps of it (Postgres 16.15's, each asked of it), and the zone it is
+    /// told it has: a spelling that sets the same zone again, here and in Postgres.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn an_offset_after_utc_or_gmt_is_posixs_and_is_shown_as_it_reads_back() {
+        let table = [
+            ("GMT-02:00", "+02:00", "Etc/GMT-2"),
+            ("GMT+02:00", "-02:00", "Etc/GMT+2"),
+            ("UTC+5", "-05:00", "Etc/GMT+5"),
+            ("gmt+3", "-03:00", "Etc/GMT+3"),
+            ("UTC5", "-05:00", "Etc/GMT+5"),
+            ("GMT-5:3", "+05:03", "GMT-05:03"),
+            ("UTC-05:30", "+05:30", "GMT-05:30"),
+            ("GMT-14", "+14:00", "Etc/GMT-14"),
+            ("GMT-15", "+15:00", "GMT-15:00"),
+            ("GMT+13", "-13:00", "GMT+13:00"),
+            ("GMT0", "+00:00", "UTC"),
+            ("GMT+00:00", "+00:00", "UTC"),
+            ("5", "+05:00", "Etc/GMT-5"),
+            ("-3.5", "-03:30", "GMT+03:30"),
+            ("Etc/GMT-5", "Etc/GMT-5", "Etc/GMT-5"),
+            ("Europe/Rome", "Europe/Rome", "Europe/Rome"),
+        ];
+        let east = |z: &str| z.parse::<Tz>().unwrap().offset_from_utc_datetime(&Default::default()).fix().local_minus_utc();
+        for (sent, kept, told) in table {
+            assert_eq!(setting(sent, false).unwrap(), kept, "{sent}");
+            assert_eq!(shown(kept.into()), told, "{sent}");
+            assert_eq!(east(&setting(told, false).unwrap()), east(kept), "{told}, set again");
+        }
+        for wrong in ["UTC-5:60", "UTC-530", "UTC++5", "UTC+", "GMT-24", "GMT-5foo"] {
+            let why = setting(wrong, false).unwrap_err();
+            assert_eq!((crate::codes::of(&why), why.to_string()), ("22023", format!("invalid value for parameter \"TimeZone\": \"{wrong}\"")));
+        }
+        assert!(zone_text("GMT-02:00").is_err(), "AT TIME ZONE's words are its own");
     }
 }

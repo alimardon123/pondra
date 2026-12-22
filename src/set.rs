@@ -1207,8 +1207,11 @@ pub fn shown(n: &str) -> Option<String> {
 }
 
 /// A setting session `s` of `at` set (`shown`), read where it isn't the current session (a statement's end: `txn::Busy`).
+/// Postgres's time zone is said as a client can set it again (`zones::shown`); by DataFusion's own name, as it is kept.
 pub fn shown_by(at: &crate::temp::Sessions, s: &str, n: &str) -> Option<String> {
-    at.peek(s, |x| x.settings.get(&*key(n)).cloned()).filter(|v| !v.eq_ignore_ascii_case("default")) // (a peek: reading a setting makes no session)
+    let kept = key(n);
+    let v = at.peek(s, |x| x.settings.get(&*kept).cloned()).filter(|v| !v.eq_ignore_ascii_case("default"))?; // (a peek: reading a setting makes no session)
+    Some(if &*kept == ZONE && !n.eq_ignore_ascii_case(ZONE) { crate::zones::shown(v) } else { v })
 }
 
 /// `EXECUTE`'s arguments put where `$1`, `$2`, … are.

@@ -712,7 +712,7 @@ one script's (statements sent together over HTTP).
 
 | Statement | Syntax |
 |---|---|
-| Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE 'Asia/Singapore'`. A time zone is a name, in any case, or hours east of Greenwich (`SET TIME ZONE 8`), as Postgres's SET reads a number; an offset written as text (`'+08:00'`) is refused, as Postgres reads it west of Greenwich (POSIX's sign), and so is a zone no name has, at the SET |
+| Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE 'Asia/Singapore'`. A time zone is a name, in any case, or hours east of Greenwich (`SET TIME ZONE 8`), as Postgres's SET reads a number, or an offset after `UTC` or `GMT` by POSIX's sign, as Postgres reads one (`'GMT-08:00'` is eight hours east, which `SHOW TimeZone` calls `Etc/GMT-8` to a Postgres client); an offset with a sign alone (`'+08:00'`) is refused, as Postgres reads it west of Greenwich, and so is a zone no name has, at the SET |
 | Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` (every setting, with what each is now: [`pondra.settings`](/pondra/sql/system-tables/#settings)). `SHOW name` of a node's own setting is its value there (`SHOW cores`), and `SHOW threads` the threads a query runs on, as DuckDB names it |
 | Set for a transaction | `SET LOCAL name = value`: until the open transaction ends, whichever way. Outside one it changes nothing, with a warning (`25P01`), as in Postgres |
 | Set back | `RESET name`, `RESET ALL`: to what the session began with, a Postgres client's startup parameters among it |
