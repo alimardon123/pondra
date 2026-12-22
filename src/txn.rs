@@ -6249,6 +6249,14 @@ mod tests {
         assert_eq!(ids(&made), Some("e2".into()), "mixed: the one both met");
         made.and(&with(&["e3"]));
         assert_eq!(ids(&made), Some("".into()), "none all of them met");
+        // (a rule added since, which the rows so far were checked against as it was: they met it too)
+        let mut made = MadeFor::default();
+        made.meets("k");
+        assert_eq!(ids(&made), None, "no rows: none to have met it");
+        made.and(&with(&["e1"]));
+        made.meets("k");
+        made.and(&with(&["e1", "k"]));
+        assert_eq!(ids(&made), Some("e1,k".into()));
     }
 
     /// A statement still running when another of its transaction fails (an older one whose lock wait it took over, as when

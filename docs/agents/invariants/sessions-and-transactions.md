@@ -76,9 +76,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    it with the rest of `Kept`; its statements read it through `Kept::named` alone, which gives each parent the name the
    transaction has for it, so no hidden name is ever said. COMMIT writes the keys first (`write_links`), before the rows whose
    counts go by their ids, and its renames name the parents (`ddl::follow`), so the entries are those the same statements
-   make outside one. No leader that would drop them unread is sent one (`links_sent`). `cargo test --lib
-   node::tests::a_foreign_key_to_a_table_made_in_the_same_transaction`, `a_transactions_foreign_key`; `clients_check.py`,
-   "a migration's transaction".
+   make outside one. No leader that would drop them unread is sent one (`links_sent`), and a CREATE TABLE … AS, which the
+   leader writes whole, takes none by a name only the transaction has (`parents_there`: the entry would keep that name).
+   `cargo test --lib node::tests::a_foreign_key_to_a_table_made_in_the_same_transaction`, `a_transactions_`;
+   `clients_check.py`, "a migration's transaction".
 500. **A session its node lost is refused, never replaced by an empty one** (`temp::of`, `statement::WAS_HELD`,
    ADR-084). A client told `x-pondra-session: held` says so with each request (`x-pondra-held`), and a node that doesn't
    keep that session any more answers 08006 before anything runs: run without it, half a transaction was committed and an

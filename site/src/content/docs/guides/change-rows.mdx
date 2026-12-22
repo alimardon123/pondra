@@ -648,7 +648,8 @@ sequence before `COMMIT`, and `ROLLBACK` drops it with the table.
 A `FOREIGN KEY` between tables the transaction makes belongs to it too, written in the `CREATE TABLE` or added
 by `ALTER TABLE … ADD CONSTRAINT`, so two tables may each reference the other. The rows the transaction writes
 are checked against it at once, `COMMIT` writes it with the tables, and `ROLLBACK`, or a `ROLLBACK TO` before
-it, leaves none. As outside a transaction, it says `NOT ENFORCED`:
+it, leaves none. A `CREATE TABLE … AS` takes no `FOREIGN KEY` to a table its transaction made or renamed
+(`0A000`): add it with the next statement. As outside a transaction, the key says `NOT ENFORCED`:
 
 ```sql
 BEGIN;
