@@ -1797,7 +1797,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
 
 /// An added column's type (`ADD COLUMN c sql_type`) as its table's entry holds it: the type its rows are stored in, and how
 /// they are held (a uuid, a VARCHAR(n), an INET: `rules::create::sql_type`), or the enum it takes its labels from.
-async fn column_type(lake: &Lake, column: &str, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
+async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let ctx = SessionContext::new_with_config(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
     let declared = Parser::new(&GenericDialect {}).try_with_sql(sql_type).and_then(|mut p| p.parse_data_type());
@@ -1811,7 +1811,7 @@ async fn column_type(lake: &Lake, column: &str, sql_type: &str) -> Result<(Strin
     };
     let fixed = crate::format::fixed(lake).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
     let sql_type = if enumerated.is_some() || held.is_some() { "VARCHAR" } else { sql_type }; // (an enum, a uuid or a VARCHAR(n) column holds text)
-    ctx.sql(&format!("CREATE TABLE t ({column} {sql_type})")).await?;
+    ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
     let planned = match held.as_deref().and_then(crate::column_types::stored) {
         Some(s) => crate::answer::type_name(&s), // (INET: its bytes)
         None => crate::answer::fixed_name(ctx.table("t").await?.schema().field(0).data_type(), fixed),

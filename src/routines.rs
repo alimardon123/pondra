@@ -1610,7 +1610,7 @@ pub fn several(sql: &str) -> bool {
     if !takes_apart(sql) {
         return false;
     }
-    match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
+    match crate::parsed::generic(sql).as_deref() {
         Ok([Statement::AlterTable(a)]) => a.operations.len() > 1,
         Ok([Statement::Drop { cascade, .. }]) => *cascade,
         Ok([Statement::DropFunction(f)]) => f.drop_behavior == Some(ast::DropBehavior::Cascade),
@@ -1621,7 +1621,7 @@ pub fn several(sql: &str) -> bool {
 
 /// `ALTER TABLE t a1, a2, …` as one statement per action, when there is more than one.
 fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
-    let Ok(mut stmts) = Parser::parse_sql(&GenericDialect {}, sql) else { return None };
+    let Ok(mut stmts) = crate::parsed::generic(sql) else { return None };
     let [Statement::AlterTable(a)] = &mut stmts[..] else { return None };
     if a.operations.len() < 2 {
         return None;

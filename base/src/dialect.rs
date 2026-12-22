@@ -5,7 +5,8 @@
 //! refuses, and says which (`Parse::reads`, held to it by a test).
 //!
 //! Every other method is GenericDialect's (`generic!`), and so is its `TypeId`, which sqlparser's `dialect_of!` asks.
-//! The corpus test holds the two to one reading of every text generic reads.
+//! The corpus test holds the two to one reading of every text generic reads. Both read a column named `index` or `key`
+//! as a column, where generic reads MySQL's index (`columns_named`).
 use crate::passes::{Hook, Parse};
 use datafusion::sql::sqlparser::ast::{Expr, Statement};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
@@ -350,6 +351,9 @@ impl Dialect for Fallback {
     }
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
+        if let Some(read) = columns_named(self, parser) {
+            return Some(read);
+        }
         for (name, h) in &self.hooks {
             let Hook::Statement(read) = h.hook else { continue };
             if let Some(read) = read(self, parser) {
@@ -366,7 +370,7 @@ impl Dialect for Fallback {
 /// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
 /// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
 /// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
-/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`).
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`.
 #[derive(Debug, Default)]
 pub struct Generic;
 
@@ -375,7 +379,64 @@ impl Dialect for Generic {
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser) }
 
+    fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> { columns_named(self, parser) }
+
     generic_methods!();
+}
+
+/// A CREATE TABLE or ALTER TABLE at `p`'s place whose column is named `index`, `key`, `fulltext` or `spatial`, read with the
+/// word quoted: None when it has none. The words are MySQL's, and a name like any other in Postgres, whose tables pandas and
+/// others write with an `index` column. GenericDialect reads each as MySQL's index where a column may start: it refused
+/// `index int`, and `key varchar(10)` was an index named `varchar` on a column named 10, so the table was made without it.
+/// MySQL's own forms stay its indexes (`mysql_index`).
+fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
+    if !matches!(&p.peek_token_ref().token, Token::Word(w) if matches!(w.keyword, Keyword::CREATE | Keyword::ALTER)) {
+        return None;
+    }
+    let r = Rest::of(p);
+    let mut at = 1 + (1..=4).find(|&i| r.is(i, Keyword::TABLE))?; // (CREATE OR REPLACE TEMP TABLE)
+    while [Keyword::IF, Keyword::NOT, Keyword::EXISTS, Keyword::ONLY].iter().any(|&k| r.is(at, k)) {
+        at += 1;
+    }
+    while *r.token(at + 1) == Token::Period {
+        at += 2;
+    }
+    at += 1; // (past the table's name)
+    let create = r.is(0, Keyword::CREATE);
+    if create {
+        if *r.token(at) != Token::LParen {
+            return None;
+        }
+        at += 1;
+    }
+    let mut edits = Vec::new();
+    let mut begins = true; // (a column of the list, or an action of the ALTER)
+    for i in r.level(at) {
+        if std::mem::replace(&mut begins, *r.token(i) == Token::Comma) {
+            // (`DROP index` ends there, or in CASCADE or RESTRICT: MySQL's DROP INDEX names one)
+            let ends = |i| matches!(r.token(i), Token::EOF | Token::Comma) || r.is(i, Keyword::CASCADE) || r.is(i, Keyword::RESTRICT);
+            let named = match create {
+                true => Some(i),
+                false if r.is(i, Keyword::ADD) || (r.is(i, Keyword::DROP) && ends(i + 2)) => Some(i + 1),
+                false => None,
+            };
+            let named = named.filter(|&i| [Keyword::INDEX, Keyword::KEY, Keyword::FULLTEXT, Keyword::SPATIAL].iter().any(|&k| r.is(i, k)) && !mysql_index(&r, i));
+            if let Some(i) = named {
+                edits.push(r.splice(i, i + 1, vec![Piece::Text(crate::text::quoted(&r.token(i).to_string().to_lowercase()))]));
+            }
+        }
+    }
+    spliced(d, p, edits)
+}
+
+/// Whether the word at `i` (`columns_named`'s) starts MySQL's index: `INDEX (a)`, `KEY k (a)`, `INDEX k USING BTREE (a)`,
+/// `FULLTEXT KEY k (a)`. A type's parentheses hold a number (`key varchar(10)`), but for the few that hold types or names.
+fn mysql_index(r: &Rest, i: usize) -> bool {
+    const HOLD: [&str; 6] = ["struct", "map", "array", "union", "geometry", "geography"];
+    let n = i + 1;
+    let kind = !r.is(i, Keyword::INDEX) && !r.is(i, Keyword::KEY) && (r.is(n, Keyword::INDEX) || r.is(n, Keyword::KEY));
+    let listed = matches!(r.token(n + 2), Token::Word(_)) && *r.token(n + 1) == Token::LParen && !HOLD.iter().any(|t| r.named(n, t));
+    kind || listed || *r.token(n) == Token::LParen || r.is(n, Keyword::USING) || r.is(n + 1, Keyword::USING)
 }
 
 /// sqlparser 0.62's `Parser::parse_prefix` reads an expression's first token as a type before anything else, for a typed
@@ -455,4 +516,42 @@ mod tests {
         }
     }
 
+    /// A column named as MySQL's INDEX, KEY, FULLTEXT or SPATIAL is the column Postgres reads, wherever one starts, in the
+    /// front's parse and the fallback alike; MySQL's own forms stay the indexes GenericDialect reads.
+    #[test]
+    fn a_column_named_index_or_key_is_a_column() {
+        use super::*;
+        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
+        let both = |sql: &str| {
+            let read = Parser::parse_sql(&Generic, sql);
+            assert_eq!(read, Parser::parse_sql(&fallback, sql), "{sql}");
+            read.unwrap_or_else(|e| panic!("{sql}: {e}")).iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ")
+        };
+        for (sql, reads) in [
+            ("CREATE TABLE t (index int, key text)", r#"CREATE TABLE t ("index" INT, "key" TEXT)"#),
+            // (each of these parsed, and made the table without the column)
+            ("create table t (key varchar(10))", r#"CREATE TABLE t ("key" VARCHAR(10))"#),
+            ("CREATE TABLE t (a int, INDEX numeric(10,2), b int)", r#"CREATE TABLE t (a INT, "index" NUMERIC(10,2), b INT)"#),
+            ("CREATE TABLE t (fulltext varchar(5), spatial char(1))", r#"CREATE TABLE t ("fulltext" VARCHAR(5), "spatial" CHAR(1))"#),
+            ("CREATE TEMP TABLE IF NOT EXISTS s.t (Key text NOT NULL PRIMARY KEY, a int[] DEFAULT ARRAY[1, 2])", r#"CREATE TEMPORARY TABLE IF NOT EXISTS s.t ("key" TEXT NOT NULL PRIMARY KEY, a INT[] DEFAULT ARRAY[1, 2])"#),
+            ("CREATE TABLE t (index geometry(Point, 4326), key time(3))", r#"CREATE TABLE t ("index" geometry(Point, 4326), "key" TIME(3))"#),
+            ("SELECT 1; CREATE TABLE t (key text); SELECT 2", r#"SELECT 1; CREATE TABLE t ("key" TEXT); SELECT 2"#),
+            ("ALTER TABLE t ADD index int, ADD key varchar(10)", r#"ALTER TABLE t ADD "index" INT, ADD "key" VARCHAR(10)"#),
+            ("ALTER TABLE IF EXISTS ONLY s.t DROP index", r#"ALTER TABLE IF EXISTS ONLY s.t DROP "index""#),
+            ("ALTER TABLE t DROP key CASCADE", r#"ALTER TABLE t DROP "key" CASCADE"#),
+        ] {
+            assert_eq!(both(sql), reads, "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t (a int, INDEX (a), KEY k (a), INDEX k USING BTREE (a), INDEX USING BTREE (a), KEY k (a(10), b))",
+            "CREATE TABLE t (a text, FULLTEXT (a), FULLTEXT k (a), FULLTEXT KEY k (a), SPATIAL INDEX (a))",
+            "CREATE TABLE t (a int, \"index\" int, key_id int, PRIMARY KEY (a))",
+            "CREATE TABLE t AS SELECT f(key, index) FROM (SELECT 1 AS key, 2 AS index)",
+            "ALTER TABLE t ADD INDEX k (a), ADD KEY (a), DROP INDEX k, ADD PRIMARY KEY (a)",
+        ] {
+            let want = Parser::parse_sql(&GenericDialect {}, sql);
+            assert_eq!(Parser::parse_sql(&Generic, sql), want, "{sql}");
+            assert_eq!(Parser::parse_sql(&fallback, sql), want, "{sql}");
+        }
+    }
 }
