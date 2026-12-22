@@ -218,6 +218,17 @@ SELECT to_char(tz, 'YYYY-MM-DD HH24:MI') FROM z ORDER BY k
 2024-03-01 05:00
 2024-03-01 01:00
 
+# (1 mon 2 days on UTC's calendar)
+query II
+SELECT CAST(extract(month FROM age(x, y)) AS BIGINT), CAST(extract(day FROM age(x, y)) AS BIGINT) FROM (SELECT TIMESTAMPTZ '2024-03-31 22:00:00Z' AS x, TIMESTAMPTZ '2024-02-29 22:00:00Z' AS y) AS q
+----
+1 0
+
+query TII
+SELECT CAST(make_timestamptz(2024, 3, 1, 0, 0, 0) AS VARCHAR), CAST(extract(epoch FROM make_timestamptz(2024, 3, 1, 0, 0, 0)) AS BIGINT), CAST(extract(epoch FROM make_timestamptz(2024, 3, 1, 0, 0, 0, 'UTC')) AS BIGINT)
+----
+2024-03-01 00:00:00+05 1709233200 1709251200
+
 query TT
 SELECT CAST(CAST(ts AS TIMESTAMPTZ) AS VARCHAR), CAST(CAST(d AS TIMESTAMPTZ) AS VARCHAR) FROM z ORDER BY k
 ----
@@ -427,6 +438,14 @@ SELECT k, CAST(tz + INTERVAL '1 month' AS VARCHAR) FROM zc ORDER BY k
 1 2024-04-10 03:30:00-04
 2 2024-12-03 01:30:00-05
 3 2024-12-03 01:30:00-05
+
+# a series steps on the session's clock too (Postgres gives these rows from its set-returning generate_series)
+query T
+SELECT CAST(unnest(generate_series(TIMESTAMPTZ '2024-03-09 12:00', TIMESTAMPTZ '2024-03-11 12:00', INTERVAL '1 day')) AS VARCHAR)
+----
+2024-03-09 12:00:00-05
+2024-03-10 12:00:00-04
+2024-03-11 12:00:00-04
 
 statement ok
 SET TIME ZONE 'UTC'
