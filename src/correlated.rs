@@ -7,24 +7,27 @@
 //! `Correlated` (an analyzer rule) takes each that DataFusion doesn't (`stock` says which it does, and those keep their
 //! plans): `pushed::Rows` writes the subquery to run once for all of the outer rows, and a join gives each outer row its
 //! own (`attach` a value, `matching` a WHERE's EXISTS, IN, ANY or ALL, `beside` a LATERAL's rows). The innermost first, so a
-//! subquery that reads a row two queries out is a step of the one between by the time that one's turn comes.
+//! subquery that reads a row two queries out is a step of the one between by the time that one's turn comes. `OuterTypes`: the
+//! types of what those left to DataFusion read of the outer row.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::FieldRef;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{not_impl_err, Column, DataFusionError, DFSchema, JoinType, NullEquality, Result};
+use datafusion::common::{not_impl_err, Column, DataFusionError, DFSchema, DFSchemaRef, JoinType, NullEquality, Result};
 use datafusion::functions_aggregate::expr_fn::{bool_or, count};
 use datafusion::logical_expr::expr::{Case, SetQuantifier};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn, FetchType, Join, SkipType};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{lit, not, when, BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, Subquery};
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::optimizer::analyzer::AnalyzerRule;
 
-use crate::optimize::{any_expr, any_in, any_step, Looks};
+use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, settled as settled_step, Looks};
 use crate::pushed::{join, lateral, matched, name, open, or_empty, project, subquery, Names, Pushed, Rows};
 use crate::steady::steady;
 
@@ -55,6 +58,100 @@ impl Looks for Correlated {
                 Some(p) => Transformed::yes(p),
                 None => Transformed::no(p),
             })
+        })
+    }
+}
+
+/// An outer row's column that a subquery still reads (one left to DataFusion), typed as the outer step gives it once type
+/// coercion has settled that step. The planner types it before: of `CASE WHEN a THEN an_int ELSE -0.5 END AS v` it says the
+/// first value's INT, the step then gives a DECIMAL, and `EXISTS (SELECT 1 FROM c WHERE c.big > q.v)` compared with `v` cut to a
+/// whole number, or was refused. Last of the rules before type coercion, which reads the types this one says.
+#[derive(Debug)]
+pub struct OuterTypes;
+
+impl Looks for OuterTypes {
+    fn looks(&self, step: &LogicalPlan, config: &ConfigOptions) -> bool { Correlated.looks(step, config) }
+
+    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool { Correlated.looks_in(e, config) }
+
+    fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
+        plan.transform_up(|p| {
+            if !crate::optimize::wants(self, &p, config) {
+                return Ok(Transformed::no(p));
+            }
+            // (a LATERAL reads the join's left side, any other subquery what its step reads)
+            let outer: Vec<&LogicalPlan> = match &p {
+                LogicalPlan::Join(j) if lateral(&j.right).is_some() => vec![&j.left],
+                p => p.inputs(),
+            };
+            let settled = |o: &LogicalPlan| TypeCoercion::new().analyze(o.clone(), config).map(|o| o.schema().clone());
+            let Ok(types) = outer.into_iter().filter(|o| makes(o)).map(settled).collect::<Result<_>>().map(Types) else {
+                return Ok(Transformed::no(p)); // (type coercion's to refuse, in its turn)
+            };
+            let read = |s: LogicalPlan| -> Result<Transformed<LogicalPlan>> {
+                let t = types.told(s)?;
+                let known = t.transformed;
+                let mut t = self.analyze_told(t.data, config)?; // (and the subqueries inside it, of its own steps)
+                t.transformed |= known;
+                Ok(t)
+            };
+            match p {
+                LogicalPlan::Join(mut j) if lateral(&j.right).is_some() => {
+                    let right = read(j.right.as_ref().clone())?;
+                    if !right.transformed {
+                        return Ok(Transformed::no(LogicalPlan::Join(j)));
+                    }
+                    j.right = Arc::new(right.data);
+                    LogicalPlan::Join(j).recompute_schema().map(Transformed::yes)
+                }
+                p => p.map_subqueries(read)?.map_data(settled_step),
+            }
+        })
+    }
+}
+
+impl AnalyzerRule for OuterTypes {
+    fn name(&self) -> &str { "pondra_outer_types" }
+
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> { self.analyze_told(plan, config).data() }
+}
+
+/// Whether a step of `p` makes columns, whose types type coercion may change; a table's own stay as they are.
+fn makes(p: &LogicalPlan) -> bool {
+    let keeps = |p: &LogicalPlan| matches!(p, LogicalPlan::TableScan(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Filter(_) | LogicalPlan::Join(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_));
+    p.exists(|p| Ok(!keeps(p))).unwrap_or(true)
+}
+
+/// The outer row's columns, with the types they have.
+struct Types(Vec<DFSchemaRef>);
+
+impl Types {
+    /// The column a subquery's reads, as it is; None where it is known as that already, or isn't one of these.
+    fn other(&self, f: &FieldRef, c: &Column) -> Option<FieldRef> {
+        let t = self.0.iter().find_map(|s| Some(s.field(s.maybe_index_of_column(c)?).data_type()))?;
+        (t != f.data_type()).then(|| Arc::new(f.as_ref().clone().with_data_type(t.clone())))
+    }
+
+    /// `s`, a subquery, with each of these columns that it reads as it is, those a subquery inside it reads too.
+    fn told(&self, s: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let stale = any_step(&s, &mut |p| any_expr(p, &mut |e| matches!(e, Expr::OuterReferenceColumn(f, c) if self.other(f, c).is_some())));
+        if !stale {
+            return Ok(Transformed::no(s));
+        }
+        s.transform_up_with_subqueries(|p| {
+            let p = exprs_mapped(p, &mut |e| {
+                expr_up(e, &mut |e| match &e {
+                    Expr::OuterReferenceColumn(f, c) => Ok(match self.other(f, c) {
+                        Some(f) => Transformed::yes(Expr::OuterReferenceColumn(f, c.clone())),
+                        None => Transformed::no(e),
+                    }),
+                    _ => Ok(Transformed::no(e)),
+                })
+            })?.data;
+            Ok(Transformed::yes(match p {
+                LogicalPlan::Subquery(s) => LogicalPlan::Subquery(Subquery { outer_ref_columns: s.subquery.all_out_ref_exprs(), ..s }),
+                p => settled_step(p)?,
+            }))
         })
     }
 }
