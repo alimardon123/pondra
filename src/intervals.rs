@@ -2,8 +2,8 @@
 //! 2.5`, `INTERVAL '1 day' / 3`, which DataFusion refuses. An interval scaled as Postgres scales one
 //! (`interval_mul`): what a fraction of a month leaves goes to days (30 a month), what a fraction of
 //! a day leaves goes to time (24 hours a day). One that no interval holds is refused (22008), as
-//! Postgres and DuckDB refuse it: it was the largest interval, silently. And `DATE '…' + INTERVAL '1 hour'`: a TIMESTAMP, as
-//! Postgres and DuckDB answer it, where DataFusion kept a DATE and dropped the hour (`on_a_date`).
+//! Postgres and DuckDB refuse it: it was the largest interval, silently. And `DATE '…' + INTERVAL '1 hour'`, `d + i`: a
+//! TIMESTAMP, as Postgres and DuckDB answer it, where DataFusion kept a DATE and dropped the hour (`on_a_date`).
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Float64Array, IntervalMonthDayNanoArray};
 use datafusion::arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalUnit};
 use datafusion::arrow::datatypes::TimeUnit;
@@ -43,28 +43,42 @@ impl ExprPlanner for Arithmetic {
     }
 }
 
-/// A DATE plus or minus an interval that names hours, minutes or seconds (a literal of one, scaled or not: `INTERVAL '1
-/// hour'`, `n * INTERVAL '30 minutes'`), with the date read as a TIMESTAMP at its midnight, as Postgres and DuckDB read it:
-/// DataFusion kept a DATE and dropped the time (`DATE '2026-01-01' + INTERVAL '25 hours'` was 2026-01-02). A DATE plus
-/// days or months stays a DATE, as before; so does one plus an interval whose time can't be seen as it is planned (a
-/// column of intervals, `INTERVAL '1 day' / 3`).
+/// A DATE plus or minus an interval, with the date read as a TIMESTAMP at its midnight, as Postgres and DuckDB read it:
+/// DataFusion kept a DATE and dropped the time (`d + i` of six hours was d, `DATE '2026-01-01' + INTERVAL '25 hours'`
+/// 2026-01-02). Only one whose interval is seen to hold no time as it is planned (`whole_days`: `INTERVAL '1 month'`,
+/// `n * INTERVAL '1 day'`) stays a DATE, where Postgres and DuckDB answer its midnight.
 fn on_a_date(mut e: RawBinaryExpr, schema: &DFSchema, interval: &dyn Fn(&Expr) -> bool) -> RawBinaryExpr {
     let date = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Date32 | DataType::Date64));
-    let time = |x: &Expr| {
-        interval(x)
-            && crate::optimize::any_in(x, &mut |y| match y {
-                Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _) => v.nanoseconds != 0,
-                Expr::Literal(ScalarValue::IntervalDayTime(Some(v)), _) => v.milliseconds != 0,
-                _ => false,
-            })
-    };
+    let timed = |x: &Expr| interval(x) && !whole_days(x, schema);
     let at_midnight = |x: Expr| cast(x, DataType::Timestamp(TimeUnit::Microsecond, None)); // (microseconds, as DuckDB keeps them: every DATE has one, where nanoseconds end in 2262)
     match e.op {
-        BinaryOperator::Plus | BinaryOperator::Minus if date(&e.left) && time(&e.right) => e.left = at_midnight(e.left),
-        BinaryOperator::Plus if time(&e.left) && date(&e.right) => e.right = at_midnight(e.right),
+        BinaryOperator::Plus | BinaryOperator::Minus if date(&e.left) && timed(&e.right) => e.left = at_midnight(e.left),
+        BinaryOperator::Plus if date(&e.right) && timed(&e.left) => e.right = at_midnight(e.right),
         _ => {}
     }
     e
+}
+
+/// Is `x`, an interval, seen to hold no hours, minutes or seconds as it is planned? A literal of days or months, one
+/// negated, two added, or one times an integer. What a column, a function or a subquery holds is known only as it runs,
+/// and a part of a day (`INTERVAL '1 day' / 3`, `1.5 * INTERVAL '1 day'`) is hours.
+fn whole_days(x: &Expr, schema: &DFSchema) -> bool {
+    match x {
+        Expr::Literal(ScalarValue::IntervalYearMonth(Some(_)), _) => true,
+        Expr::Literal(ScalarValue::IntervalDayTime(Some(v)), _) => v.milliseconds == 0,
+        Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _) => v.nanoseconds == 0,
+        Expr::Cast(c) => match &*c.expr {
+            Expr::Literal(v, _) => v.cast_to(c.field.data_type()).is_ok_and(|v| whole_days(&lit(v), schema)), // (`'1 day'::interval`)
+            inner => whole_days(inner, schema), // (as `interval_mul` takes one; a cast of anything but an interval is none of these)
+        },
+        Expr::Negative(x) => whole_days(x, schema),
+        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus) && whole_days(&b.left, schema) && whole_days(&b.right, schema),
+        Expr::ScalarFunction(f) if f.func.name() == SCALE.name() => {
+            let integer = matches!(&f.args[1], Expr::Cast(n) if n.expr.get_type(schema).is_ok_and(|t| t.is_integer()));
+            integer && whole_days(&f.args[0], schema)
+        }
+        _ => false,
+    }
 }
 
 static SCALE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(Scale(Signature::exact(vec![DataType::Interval(IntervalUnit::MonthDayNano), DataType::Float64], Volatility::Immutable)))));
@@ -295,6 +309,37 @@ mod tests {
         let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         let batches = crate::engine::sql(&ctx, sql).await.unwrap().collect().await.unwrap();
         batches.iter().flat_map(|b| (0..b.num_rows()).map(|r| array_value_to_string(b.column(0), r).unwrap())).collect()
+    }
+
+    /// A DATE and an interval make a TIMESTAMP, with Postgres's hours, whatever holds the interval; one written as whole days
+    /// or months keeps the DATE (`whole_days`; tests/forms/dates_moved.slt).
+    #[tokio::test]
+    async fn a_date_keeps_the_hours_of_an_interval() {
+        let from = "FROM (VALUES (DATE '2024-01-31', INTERVAL '6 hours', 3, 1.5)) v(d, i, n, f)";
+        for (sql, want) in [
+            ("d + i", "2024-01-31T06:00:00"),
+            ("d - i", "2024-01-30T18:00:00"),
+            ("i + d", "2024-01-31T06:00:00"),
+            ("d + i * 0", "2024-01-31T00:00:00"),
+            ("d + n * i", "2024-01-31T18:00:00"),
+            ("d + -i", "2024-01-30T18:00:00"),
+            ("d + (i + INTERVAL '1 day')", "2024-02-01T06:00:00"),
+            ("d + INTERVAL '1 day' + i", "2024-02-01T06:00:00"),
+            ("d + coalesce(NULL, i)", "2024-01-31T06:00:00"),
+            ("d + (SELECT INTERVAL '6 hours')", "2024-01-31T06:00:00"),
+            ("d + '6 hours'::interval", "2024-01-31T06:00:00"),
+            ("d + f * INTERVAL '1 day'", "2024-02-01T12:00:00"),
+            ("d + INTERVAL '1 day' / 2", "2024-01-31T12:00:00"),
+            ("d + INTERVAL '1 day'", "2024-02-01"),
+            ("INTERVAL '1 month' + d", "2024-02-29"),
+            ("d - INTERVAL '1 month'", "2023-12-31"),
+            ("d + -INTERVAL '1 day'", "2024-01-30"),
+            ("d + (INTERVAL '1 month' - INTERVAL '2 days')", "2024-02-27"),
+            ("d + n * INTERVAL '1 day'", "2024-02-03"),
+            ("d + '1 day'::interval", "2024-02-01"),
+        ] {
+            assert_eq!(row(&format!("SELECT {sql} {from}")).await, [want], "{sql}");
+        }
     }
 
     /// Intervals compare by span in every comparison form, as Postgres does (tests/forms/intervals_compare.slt).

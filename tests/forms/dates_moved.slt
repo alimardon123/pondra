@@ -1,0 +1,81 @@
+# A DATE plus or minus an INTERVAL (`intervals::on_a_date`), each time as Postgres 16 answers it: a TIMESTAMP, whose hours a
+# DATE lost. Only an interval seen to be whole days or months as it is written (`INTERVAL '1 day'`) keeps the DATE.
+
+statement ok
+CREATE TABLE moved (id INT, d DATE, i INTERVAL)
+
+statement ok
+INSERT INTO moved VALUES (1, DATE '2024-01-31', INTERVAL '6 hours'), (2, DATE '2024-01-31', INTERVAL '1 day'), (3, DATE '2024-03-01', INTERVAL '1 month -2 hours'), (4, NULL, INTERVAL '1 hour'), (5, DATE '2024-01-01', NULL)
+
+query ITTT
+SELECT id, CAST(d + i AS VARCHAR), CAST(d - i AS VARCHAR), CAST(i + d AS VARCHAR) FROM moved ORDER BY id
+----
+1 2024-01-31 06:00:00 2024-01-30 18:00:00 2024-01-31 06:00:00
+2 2024-02-01 00:00:00 2024-01-30 00:00:00 2024-02-01 00:00:00
+3 2024-03-31 22:00:00 2024-02-01 02:00:00 2024-03-31 22:00:00
+4 NULL NULL NULL
+5 NULL NULL NULL
+
+query I
+SELECT id FROM moved WHERE d + i > d ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM moved WHERE d + i = TIMESTAMP '2024-01-31 06:00:00'
+----
+1
+
+query TT
+SELECT CAST(max(d + i) AS VARCHAR), CAST(min(d - i) AS VARCHAR) FROM moved
+----
+2024-03-31 22:00:00 2024-01-30 00:00:00
+
+# A part of a day, a subquery's and a function's interval
+query TTTT
+SELECT CAST(DATE '2024-01-31' + INTERVAL '1 day' / 2 AS VARCHAR), CAST(DATE '2024-01-31' + 1.5 * INTERVAL '1 day' AS VARCHAR), CAST(DATE '2024-01-31' + (SELECT INTERVAL '6 hours') AS VARCHAR), CAST(DATE '2024-01-31' - coalesce(NULL, INTERVAL '6 hours') AS VARCHAR)
+----
+2024-01-31 12:00:00 2024-02-01 12:00:00 2024-01-31 06:00:00 2024-01-30 18:00:00
+
+# Whole days and months as they are written: a DATE still, where Postgres answers its midnight
+query TTTT
+SELECT CAST(DATE '2024-01-31' + INTERVAL '1 day' AS VARCHAR), CAST(DATE '2024-01-31' - INTERVAL '1 month' AS VARCHAR), CAST(DATE '2024-01-31' + 2 * INTERVAL '1 day' AS VARCHAR), CAST(DATE '2024-01-31' + CAST('1 week' AS INTERVAL) AS VARCHAR)
+----
+2024-02-01 2023-12-31 2024-02-02 2024-02-07
+
+# A view, a table made of one, and a view kept as its table changes
+statement ok
+CREATE VIEW moves AS SELECT id, d + i AS at FROM moved
+
+statement ok
+CREATE TABLE moves_made AS SELECT * FROM moves
+
+statement ok
+CREATE MATERIALIZED VIEW moves_kept AS SELECT id, d - i AS at FROM moved
+
+statement ok
+INSERT INTO moved VALUES (6, DATE '2024-05-01', INTERVAL '30 minutes')
+
+statement ok
+DELETE FROM moved WHERE id = 1
+
+query TTT
+SELECT (SELECT CAST(at AS VARCHAR) FROM moves WHERE id = 6), (SELECT CAST(at AS VARCHAR) FROM moves_made WHERE id = 1), (SELECT CAST(at AS VARCHAR) FROM moves_kept WHERE id = 6)
+----
+2024-05-01 00:30:00 2024-01-31 06:00:00 2024-04-30 23:30:00
+
+query I
+SELECT count(*) FROM moves_kept WHERE id = 1
+----
+0
+
+# Written into a DATE column, it is that day, as Postgres's cast of an assignment has it
+statement ok
+UPDATE moved SET d = d + INTERVAL '30 hours' WHERE id = 2
+
+query T
+SELECT CAST(d AS VARCHAR) FROM moved WHERE id = 2
+----
+2024-02-01

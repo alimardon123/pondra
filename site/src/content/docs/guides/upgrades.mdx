@@ -79,7 +79,10 @@ time while it takes writes. What follows is what you may have to change.
   zero. A decimal rounds half away from zero (`CAST(2.5 AS INT)` is 3, `CAST(-2.5 AS INT)` is -3), a float
   half to even (`2.5::DOUBLE::INT` is 2). A value written into an integer column rounds the same way.
 - **A `DATE` plus hours, minutes or seconds is a `TIMESTAMP`**: `DATE '2026-01-01' + INTERVAL '25 hours'` is
-  `2026-01-02 01:00:00`, where 0.33 dropped the time. A date plus days or months is still a `DATE`.
+  `2026-01-02 01:00:00`, where 0.33 dropped the time. So is one plus an interval a column, a parameter, a function or
+  a subquery holds. A date plus days or months written out (`INTERVAL '1 day'`, `n * INTERVAL '1 month'`) is still a
+  `DATE`. A materialized view made before keeps the `DATE` column it has, and its new rows are cut to their day: make
+  it again to have the time.
 - **Text written into a `BYTEA` column is read as Postgres reads it:** `'\x00ff'` is two bytes, where 0.33
   kept the text's six.
 - **A string compared with a `jsonb` column is compared as JSON**, so `j = '{"b": 1, "a": 2}'` finds the
