@@ -859,8 +859,11 @@ impl LakePool {
 impl Part {
     /// What `r` may grow by within `room`, by `FairSpillPool`'s rules: what can't spill takes what all the others leave, and
     /// a spiller its even part of what can't spill leaves. One that holds nothing yet has nothing to spill, and refused its
-    /// first batch it fails its query, so it may take what nobody holds, and is held to its part at its next grow. (By the
-    /// reservation, not the operator: a merge's part for each of its runs starts with one, and takes no more than is free.)
+    /// first batch it fails its query, so it may take what nobody holds, up to a 16th of the room, and is held to its part at
+    /// its next grow. (By the reservation, not the operator: a merge's part for each of its runs starts with one, and takes no
+    /// more than is free. A larger one is no batch of rows but a whole state, `array_agg`'s lists, which are copied beside
+    /// what is counted: given what was free, a GROUP BY too big for a 1 GB node took it to 1.4 GB before the watch's stop
+    /// took hold, where it had reached 1.15.)
     fn leaves(&self, room: usize, r: &MemoryReservation) -> usize {
         let left = room.saturating_sub(self.unspillable);
         let free = left.saturating_sub(self.spillable);
@@ -868,7 +871,7 @@ impl Part {
             (false, _) => free,
             (true, held) => {
                 let part = left.checked_div(self.spillers).unwrap_or(left).saturating_sub(held);
-                if held == 0 { part.max(free) } else { part }
+                if held == 0 { part.max(free.min(room / 16)) } else { part }
             }
         }
     }
@@ -1681,20 +1684,24 @@ mod tests {
         }
     }
 
-    /// A spiller's first batch, larger than its even part, has what nobody holds; its next grow is held to its part. (A sort
-    /// refused its first batch fails its query: "Not enough memory to continue external sort".)
+    /// A spiller's first batch, larger than its even part, has what nobody holds, up to a 16th of the room; its next grow is
+    /// held to its part. (A sort refused its first batch fails its query: "Not enough memory to continue external sort".)
     #[test]
     fn a_spillers_first_batch_has_what_nobody_holds() {
         let ledger = Ledger::new(1000, 1000);
         let a = ledger.pool();
-        let quiet: Vec<_> = (0..9).map(|i| consumer(&a, &format!("quiet {i}"), true)).collect();
-        let sort = consumer(&a, "sort", true);
-        assert!(quiet[0].try_grow(50).is_ok());
-        sort.try_grow(951).expect_err("more than the free room");
-        sort.try_grow(350).expect("its part is 100, and 950 are free");
+        let quiet: Vec<_> = (0..39).map(|i| consumer(&a, &format!("quiet {i}"), true)).collect();
+        let (join, sort) = (consumer(&a, "join", false), consumer(&a, "sort", true));
+        assert!(quiet[0].try_grow(24).is_ok());
+        sort.try_grow(63).expect_err("more than a 16th of the room is no batch, but a whole state");
+        sort.try_grow(62).expect("its part is 25, and 976 are free");
         assert!(sort.try_grow(1).is_err(), "holding more than its part, it spills");
         sort.free();
-        sort.try_grow(350).expect("and again from nothing");
+        sort.try_grow(62).expect("and again from nothing");
+        sort.free();
+        join.try_grow(926).expect("the join's");
+        sort.try_grow(51).expect_err("more than the free room");
+        sort.try_grow(50).expect("all that is free");
     }
 
     /// A hot load's decode holds its estimate on the line while it runs (`Hot::load`, 11-07 audit L6): a grow meanwhile
