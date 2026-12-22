@@ -1554,6 +1554,11 @@ mod tests {
                 ("BEGIN; DELETE FROM t WHERE id = 5; UPDATE k SET v = v + 1; COMMIT; INSERT INTO t VALUES (5, 1)", "SELECT t.id, t.v, k.v AS kv FROM t LEFT JOIN k ON t.id = k.id"),
                 ("BEGIN; CREATE TABLE n (a BIGINT); INSERT INTO n VALUES (1); COMMIT; INSERT INTO n VALUES (2)", "SELECT a FROM n"),
                 ("BEGIN; INSERT INTO t VALUES (5, 1); ROLLBACK; INSERT INTO t VALUES (6, 1)", "SELECT id, v FROM t"),
+                // (a DROP … CASCADE takes what reads the table as it runs, not what the script made on a new one of its name)
+                ("CREATE VIEW w AS SELECT id FROM t; DROP TABLE t, k CASCADE; CREATE TABLE t (a BIGINT)", "SELECT a FROM t"),
+                ("DROP TABLE t CASCADE; CREATE TABLE t (a BIGINT); CREATE MATERIALIZED VIEW mv AS SELECT a, count(*) AS n FROM t GROUP BY a; INSERT INTO t VALUES (7)", "SELECT a, n FROM mv"),
+                ("CREATE SCHEMA IF NOT EXISTS s; DROP SCHEMA s CASCADE; CREATE SCHEMA s; CREATE TABLE s.a (x BIGINT); CREATE VIEW o AS SELECT x FROM s.a; INSERT INTO s.a VALUES (1)", "SELECT x FROM o"),
+                ("CREATE SCHEMA s; CREATE TABLE s.a (x BIGINT); CREATE VIEW o AS SELECT x FROM s.a; DROP SCHEMA s CASCADE; CREATE SCHEMA s; CREATE TABLE s.a (y BIGINT)", "SELECT y FROM s.a"),
             ]
             .into_iter()
             .enumerate()
@@ -1579,8 +1584,8 @@ mod tests {
                 run_sql(&app, &node, "CREATE TABLE not_there (a BIGINT)").await.unwrap();
                 send(&stopped, &job).await.unwrap_or_else(|e| panic!("{script}: {e:#}"));
                 assert_eq!(holds().await, first, "{script}");
-                for t in ["t", "k", "n", "m", "not_there"] {
-                    run_sql(&app, &node, &format!("DROP TABLE IF EXISTS {t}")).await.unwrap();
+                for of in ["SCHEMA IF EXISTS s", "TABLE IF EXISTS t", "TABLE IF EXISTS k", "TABLE IF EXISTS n", "TABLE IF EXISTS m", "TABLE IF EXISTS not_there"] {
+                    run_sql(&app, &node, &format!("DROP {of} CASCADE")).await.unwrap();
                 }
             }
             // (a job this node or a client's own retry made leaves no mark for a write of nothing: nothing sends it again later)

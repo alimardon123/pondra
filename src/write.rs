@@ -4495,6 +4495,13 @@ pub(crate) async fn ran_apart(lake: &Lake, job: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Did `stmt`, one DDL, run before under `job` (`once_mark`)?
+pub(crate) async fn ran(lake: &Lake, stmt: &Stmt, job: &str) -> Result<bool> {
+    let Stmt::Ddl(ds) = stmt else { return Ok(false) };
+    let Some(mark) = ds.first().and_then(|d| once_mark(Some(job), d)) else { return Ok(false) };
+    Ok(lake.cat.get::<u64>(&producer_key(&mark)).await?.is_some())
+}
+
 tokio::task_local! {
     /// A key a request to another lake's leader goes with instead of this process's token: a
     /// branch's key in its base (`branch::keyed`).
