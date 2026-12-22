@@ -5,7 +5,7 @@
 //! term alive when it rang, records every request and leaves the answer in `inbox/<id>.out`. A
 //! leader that doesn't mark itself in a few seconds is gone, and the writer leads (`terms::deaf`).
 //! Answers nobody collected are deleted after an hour.
-use crate::log::Sequencer;
+use crate::log::{Refusal, Sequencer};
 use crate::store::{Lake, Store};
 use crate::write::{handle, Request};
 use anyhow::Result;
@@ -20,12 +20,17 @@ use std::time::Duration;
 /// `wake`: nobody leads the lake at that place, so once the request is in, a process of its own
 /// leads it for a moment and answers it (`Lifecycle::lead_elsewhere`, of the node that asks); one that failed is a
 /// [`NotLed`]. `holder`: the term whose leader is to answer,
-/// which is gone if it doesn't mark itself when the bell rings (`terms::Ear`).
+/// which is gone if it doesn't mark itself when the bell rings (`terms::Ear`). Once the request may be in the bucket a leader
+/// may take it, whatever this machine sees after: a bucket that doesn't answer then is an answer lost (`log::Refusal`).
 pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_state::NodeState)>, holder: Option<&crate::terms::Term>, node: Option<crate::node_state::At<'_>>) -> Result<Option<Value>> {
     let (kind, body) = r.inbox()?;
     let id = uuid::Uuid::new_v4();
     let (req, out) = (Path::from(format!("inbox/{id}.{kind}")), Path::from(format!("inbox/{id}.out")));
-    store.put(&req, body.into()).await?;
+    let lost = |e: anyhow::Error| Refusal { why: format!("its answer, through the bucket, was lost ({e:#})"), lost: true }.told(&r.producer());
+    store.put(&req, body.into()).await.map_err(|e| match e {
+        object_store::Error::Generic { .. } => lost(e.into()), // (a PUT that timed out may be in)
+        e => e.into(),
+    })?;
     let mut ear = crate::terms::Ear::ring(store, holder, &id.to_string(), node.map(|n| &*n.node.claims)).await;
     let woke = wake.map(|(dir, node)| {
         let (dir, life, reaches) = (dir.to_string(), node.life.clone(), node.reaches.clone());
@@ -41,10 +46,10 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
             Some(_) if !std::mem::replace(&mut ended, true) => true,
             _ => tick % 10 == 0,
         };
-        let free = look && matches!(crate::terms::holder(store, node).await?, crate::terms::Holder::Free(_));
+        let free = look && matches!(crate::terms::holder(store, node).await.map_err(lost)?, crate::terms::Holder::Free(_));
         match store.get(&out).await {
             Ok(r) => {
-                let answer: Value = serde_json::from_slice(&r.bytes().await?)?;
+                let answer: Value = serde_json::from_slice(&r.bytes().await.map_err(|e| lost(e.into()))?)?;
                 let _ = store.delete(&out).await;
                 if let Some(w) = woke {
                     // (it answers, then checkpoints and lets go: the caller's next step may need the
@@ -54,7 +59,7 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
                 return read(&answer).map(Some);
             }
             Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(lost(e.into())),
         }
         // (a leader elsewhere that didn't mark itself when we rang is gone: withdraw, and the caller leads)
         if let Some(e) = &ear {
