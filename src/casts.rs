@@ -28,7 +28,7 @@
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type, TimeUnit};
+use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type, TimeUnit};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
@@ -39,6 +39,7 @@ use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
 use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
+use crate::united::items;
 use std::sync::{Arc, LazyLock};
 
 /// Can a value of this type hold a fraction that a cast to an integer would drop: a float, or a
@@ -280,55 +281,9 @@ fn decimal<T: DecimalType>(a: &PrimitiveArray<T>, rounds: bool) -> Result<Primit
 /// a cast of a list, a struct or a map to text; and `pondra_leaf_text(x)` (`leaf_texts`, at `[3]`), what `TextCasts` puts
 /// in a cast of a timestamp, a time, a float or an interval to text; and `pondra_local_text(x)` (`local_text`, at `[4]`),
 /// what `Rounds` puts in a cast of a text to a TIMESTAMP with no zone. One static holds them (`tools/per_node_check.py`
-/// lists this one, and a second would need its own entry there); and `pondra_interval_text(x)` (at `[5]`, and its lenient
-/// `pondra_try_interval_text(x)` at `[6]`), what `Rounds` puts in a cast of a text to an INTERVAL.
-static WHOLE: LazyLock<[Arc<ScalarUDF>; 7]> = LazyLock::new(|| {
-    let interval = |lenient| Arc::new(ScalarUDF::new_from_impl(IntervalText { lenient, signature: Signature::any(1, Volatility::Immutable) }));
-    [udf(false), udf(true), text_udf(false), text_udf(true), Arc::new(ScalarUDF::new_from_impl(LocalText(Signature::any(1, Volatility::Immutable)))), interval(false), interval(true)]
-});
-
-/// `pondra_interval_text(x)`: each text read as Postgres reads an interval's text and written as the text Arrow's cast reads
-/// as that interval (`interval_text::canonical`); a text that is none is refused (22007, or 22015 past a field's range).
-/// `pondra_try_interval_text(x)` (`lenient`, under a TRY_CAST) gives NULL for it instead.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct IntervalText {
-    lenient: bool,
-    signature: Signature,
-}
-
-impl IntervalText {
-    fn read(&self, s: &str) -> Result<Option<String>> {
-        match crate::interval_text::canonical(s) {
-            Ok(text) => Ok(Some(text)),
-            Err(_) if self.lenient => Ok(None),
-            Err(e) => Err(external(e.clone(), crate::interval_text::code(&e))),
-        }
-    }
-}
-
-impl ScalarUDFImpl for IntervalText {
-    fn name(&self) -> &str { if self.lenient { "pondra_try_interval_text" } else { "pondra_interval_text" } }
-    fn signature(&self) -> &Signature { &self.signature }
-    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[0].clone()) }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        use datafusion::arrow::array::{LargeStringArray, StringViewArray};
-        let read = |v: Option<&str>| v.map(|s| self.read(s)).transpose().map(Option::flatten);
-        Ok(match &args.args[0] {
-            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(match v {
-                ScalarValue::Utf8(s) => ScalarValue::Utf8(read(s.as_deref())?),
-                ScalarValue::LargeUtf8(s) => ScalarValue::LargeUtf8(read(s.as_deref())?),
-                ScalarValue::Utf8View(s) => ScalarValue::Utf8View(read(s.as_deref())?),
-                v => v.clone(),
-            }),
-            ColumnarValue::Array(a) => ColumnarValue::Array(match a.data_type() {
-                DataType::Utf8 => Arc::new(a.as_string::<i32>().iter().map(read).collect::<Result<StringArray>>()?),
-                DataType::LargeUtf8 => Arc::new(a.as_string::<i64>().iter().map(read).collect::<Result<LargeStringArray>>()?),
-                DataType::Utf8View => Arc::new(a.as_string_view().iter().map(read).collect::<Result<StringViewArray>>()?),
-                _ => a.clone(),
-            }),
-        })
-    }
-}
+/// lists this one, and a second would need its own entry there).
+static WHOLE: LazyLock<[Arc<ScalarUDF>; 5]> =
+    LazyLock::new(|| [udf(false), udf(true), text_udf(false), text_udf(true), Arc::new(ScalarUDF::new_from_impl(LocalText(Signature::any(1, Volatility::Immutable))))]);
 
 /// A timestamp's text without the zone it names, as Postgres and DuckDB read a TIMESTAMP's text: `2024-01-02 03:04:05+02`,
 /// `…05Z`, `…05.5-05:30`, `…05 UTC` and `…05 America/New_York` are all the wall-clock time they write, `2024-01-02 03:04:05`
@@ -338,13 +293,14 @@ impl ScalarUDFImpl for IntervalText {
 pub fn local_text(s: &str) -> &str {
     let Some(colon) = s.find(':') else { return s };
     let cut = colon + s[colon..].bytes().take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b'.')).count();
-    let zone = s[cut..].trim();
+    if zone(s[cut..].trim()) { s[..cut].trim_end() } else { s }
+}
+
+/// Whether `zone` names a zone, as a text does after its time.
+pub(crate) fn zone(zone: &str) -> bool {
     let offset = |z: &[u8]| z.len() > 1 && matches!(z[0], b'+' | b'-') && z[1..].iter().all(|c| c.is_ascii_digit() || *c == b':');
     let region = |z: &str| z.contains('/') && z.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'));
-    match ["z", "utc", "gmt"].iter().any(|n| zone.eq_ignore_ascii_case(n)) || offset(zone.as_bytes()) || region(zone) {
-        true => s[..cut].trim_end(),
-        false => s,
-    }
+    ["z", "utc", "gmt"].iter().any(|n| zone.eq_ignore_ascii_case(n)) || offset(zone.as_bytes()) || region(zone)
 }
 
 /// `pondra_local_text(x)`: `local_text` of each text. An array none of whose texts name a zone is returned as it was.
@@ -434,8 +390,8 @@ impl ScalarUDFImpl for Text {
         &self.signature
     }
 
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8)
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        Ok(if self.leaf { leaf_texts_type(&args[0]) } else { DataType::Utf8 })
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -656,14 +612,22 @@ fn leaf_text(a: &dyn Array, text: String) -> String {
 }
 
 /// A float's text with its exponent as Postgres and DuckDB write it: a sign and at least two digits (`1e+20`, `1e-07`,
-/// `1.2345678901234568e+17`, where Arrow writes `1e20`, `1e-7`). A text with no exponent is as it is.
+/// `1.2345678901234568e+17`, where Arrow writes `1e20`, `1e-7`), and one below 0.0001 has one (`1.25e-05`, where Arrow writes
+/// `0.0000125`). Any other text is as it is.
 fn exponent(text: String) -> String {
-    let Some(e) = text.find('e') else { return text };
-    let (digits, sign) = match text[e + 1..].strip_prefix('-') {
-        Some(d) => (d, '-'),
-        None => (text[e + 1..].trim_start_matches('+'), '+'),
-    };
-    format!("{}e{sign}{digits:0>2}", &text[..e])
+    if let Some(e) = text.find('e') {
+        let (digits, sign) = match text[e + 1..].strip_prefix('-') {
+            Some(d) => (d, '-'),
+            None => (text[e + 1..].trim_start_matches('+'), '+'),
+        };
+        return format!("{}e{sign}{digits:0>2}", &text[..e]);
+    }
+    let (minus, size) = text.strip_prefix('-').map_or(("", text.as_str()), |t| ("-", t));
+    let Some(after) = size.strip_prefix("0.0000") else { return text };
+    let digits = after.trim_start_matches('0');
+    let Some(first) = digits.get(..1) else { return text };
+    let point = if digits.len() > 1 { "." } else { "" };
+    format!("{minus}{first}{point}{}e-{:02}", &digits[1..], after.len() - digits.len() + 5)
 }
 
 /// A zoned timestamp's offset as Postgres and DuckDB write it: `Z` (Arrow's UTC) is `+00`, `+05:00` is `+05`, `-05:00` is
@@ -699,8 +663,11 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
 
 /// A timestamp's, a time's, a float's or an interval's text at the top level (`pondra_leaf_text`): `leaf`'s, with no quotes (those are for items
 /// inside a list), and a float's infinities and NaN as Postgres writes them (`Infinity`, `-Infinity`, `NaN`; DuckDB writes
-/// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL.
+/// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL. A list keeps its shape, each of its items as its text.
 pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
+    if items(a.data_type()).is_some() {
+        return crate::nested::rebuilt(a, &leaf_texts_type(a.data_type()), &|c, _| leaf_texts(c));
+    }
     let f = ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default())?;
     let mut out = StringBuilder::with_capacity(a.len(), a.len() * 24);
     for i in 0..a.len() {
@@ -711,6 +678,17 @@ pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
         out.append_value(postgres_float(a.as_ref(), leaf(a.as_ref(), &f, i)?));
     }
     Ok(Arc::new(out.finish()))
+}
+
+/// The type of `leaf_texts` of a column of `t`: text, or a list of texts.
+fn leaf_texts_type(t: &DataType) -> DataType {
+    let texts = |f: &FieldRef| Arc::new(f.as_ref().clone().with_data_type(leaf_texts_type(f.data_type())));
+    match t {
+        DataType::List(f) => DataType::List(texts(f)),
+        DataType::LargeList(f) => DataType::LargeList(texts(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(texts(f), *n),
+        _ => DataType::Utf8,
+    }
 }
 
 /// A leaf's text (`leaf`'s) with a float's infinities and NaN as Postgres writes them: `Infinity`, `-Infinity`, `NaN`.
@@ -852,7 +830,7 @@ fn unescaped(s: &str) -> String {
     out
 }
 
-/// Registers `pondra_whole`, `pondra_truncate`, `pondra_nested_text`, `pondra_leaf_text`, `pondra_local_text`, `pondra_interval_text` and `pondra_try_interval_text` in a session (`engine.rs`), for plans that name them.
+/// Registers `pondra_whole`, `pondra_truncate`, `pondra_nested_text`, `pondra_leaf_text` and `pondra_local_text` in a session (`engine.rs`), for plans that name them.
 pub fn register(ctx: &SessionContext) {
     for f in WHOLE.iter() {
         ctx.register_udf(f.as_ref().clone());
@@ -866,16 +844,17 @@ pub fn register(ctx: &SessionContext) {
 /// adds round too. `arrow_cast(x, 'Int64')` becomes the cast it stands for here (the optimizer's
 /// simplifier would make it one later, past this rule). A list, a struct or a map cast to text is a cast of its
 /// `pondra_nested_text` (`listed`), and a text cast to a TIMESTAMP with no zone a cast of its `pondra_local_text`
-/// (`localized`), and a text cast to an INTERVAL a cast of its `pondra_interval_text` (`intervaled`). A cast to a list, a struct
+/// (`localized`), and a text cast to an INTERVAL or a TIME a cast of its `pondra_interval_text` or `pondra_time_text`
+/// (`leaves::spelled`). A cast to a list, a struct
 /// or a map is one of its `pondra_leaves` where a leaf needs it (`leaves::read`), a decimal's to fewer places its
 /// `pondra_narrowed` (`narrowed::rounded`), and a number's to a BOOLEAN is `number <> 0` (`truth`).
 #[derive(Debug)]
 pub struct Rounds;
 
-/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, to an INTERVAL, to a decimal, to a
+/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, to an INTERVAL or a TIME, to a decimal, to a
 /// BOOLEAN or to a nested type, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || crate::leaves::to_spelled(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
 }
 
 impl Looks for Rounds {
@@ -899,7 +878,7 @@ impl AnalyzerRule for Rounds {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema)))?;
+                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
@@ -1017,11 +996,15 @@ pub(crate) fn leaf_written(t: &DataType) -> bool {
     matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_) | DataType::Duration(_))
 }
 
-/// Does `e` join the texts of what it is given: `x || y`, `concat(x, …)`, `string_agg(x, ',')`?
+/// What the lists of `t` hold, at the bottom of them; None where it's no list.
+fn in_lists(t: &DataType) -> Option<&DataType> { items(t).map(|f| in_lists(f.data_type()).unwrap_or(f.data_type())) }
+
+/// Does `e` join the texts of what it is given (`x || y`, `concat(x, …)`, `array_to_string(list, ',')`, `string_agg(x, ',')`), or
+/// quote one (`quote_literal(x)`)?
 fn joins(e: &Expr) -> bool {
     match e {
         Expr::BinaryExpr(b) => b.op == Operator::StringConcat,
-        Expr::ScalarFunction(f) => matches!(f.func.name(), "concat" | "concat_ws"),
+        Expr::ScalarFunction(f) => matches!(f.func.name(), "concat" | "concat_ws" | "array_to_string" | "quote_literal" | "quote_nullable"),
         Expr::AggregateFunction(f) => f.func.name() == "string_agg",
         _ => false,
     }
@@ -1030,7 +1013,8 @@ fn joins(e: &Expr) -> bool {
 /// `e`, which `joins`, with each value of a type `leaf_written` says given as its `pondra_leaf_text`: `'at ' || ts`. An `||` of
 /// no text is another operator (`list || ts` adds an element), and is left alone.
 fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| leaf_written(&t));
+    let lists = matches!(&e, Expr::ScalarFunction(f) if f.func.name() == "array_to_string");
+    let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| leaf_written(&t) || lists && in_lists(&t).is_some_and(leaf_written));
     let mut any = false;
     let mut write = |e: &mut Expr| {
         if leaf(e) {
@@ -1119,35 +1103,6 @@ fn localized(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(Transformed::yes(match e {
         Expr::Cast(c) => Expr::Cast(Cast::new_from_field(local(*c.expr), c.field)),
         Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(local(*c.expr), c.field)),
-        e => e,
-    }))
-}
-
-/// Is `e` a cast to an INTERVAL?
-fn to_interval(e: &Expr) -> bool {
-    match e {
-        Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => matches!(field.data_type(), DataType::Interval(_)),
-        _ => false,
-    }
-}
-
-/// A cast of a text to an INTERVAL as a cast of its `pondra_interval_text` (`pondra_try_interval_text` under a TRY_CAST): the
-/// text read as Postgres reads it (`'5'` is 5 seconds, `'3 days 04:05:06'` what it says), where Arrow's cast refused the
-/// clock forms and read `'5'` as 5 months. A cast coercion adds (`ts + '1 day'`) is one too.
-fn intervaled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    let (value, lenient) = match &e {
-        Expr::Cast(c) if to_interval(&e) => (c.expr.as_ref(), false),
-        Expr::TryCast(c) if to_interval(&e) => (c.expr.as_ref(), true),
-        _ => return Ok(Transformed::no(e)),
-    };
-    let text = value.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
-    if !text || matches!(value, Expr::ScalarFunction(f) if matches!(f.func.name(), "pondra_interval_text" | "pondra_try_interval_text")) {
-        return Ok(Transformed::no(e));
-    }
-    let read = |v: Expr| Box::new(WHOLE[if lenient { 6 } else { 5 }].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(read(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(read(*c.expr), c.field)),
         e => e,
     }))
 }
@@ -1344,6 +1299,13 @@ mod tests {
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::prelude::SessionConfig;
+
+    #[test]
+    fn a_floats_exponent_is_both_databases() {
+        for (arrow, want) in [("1e20", "1e+20"), ("1e-7", "1e-07"), ("0.00001", "1e-05"), ("-0.0000125", "-1.25e-05"), ("0.0000990", "9.90e-05"), ("0.0001", "0.0001"), ("0.0", "0.0"), ("0.00000", "0.00000"), ("12.5", "12.5"), ("inf", "inf")] {
+            assert_eq!(exponent(arrow.into()), want, "{arrow}");
+        }
+    }
 
     #[test]
     fn decimals_round_half_away_from_zero_and_floats_half_to_even() {

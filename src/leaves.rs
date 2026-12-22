@@ -6,7 +6,7 @@
 //!
 //! A write's values go through it (`rules::fit::strict`), and a query's casts wherever a leaf is inside a list, a struct or a
 //! map, or a text is to be a list (`read`, in `casts::Rounds`): `CAST(['5'] AS INTERVAL[])` holds what `CAST('5' AS INTERVAL)`
-//! is. A query's cast of a value that has no parts keeps its own function (`casts::intervaled`, `casts::localized`).
+//! is. A query's cast of a value that has no parts keeps its own function (`spelled`, `casts::localized`).
 use crate::casts::{external, fractional, into};
 use pondra_base::columnar::function;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, ListBuilder, StringArray, StringBuilder};
@@ -28,7 +28,7 @@ fn is_list(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::Lar
 /// Whether Arrow's cast of a `from` to a `to` reads another value than Postgres's and DuckDB's do.
 fn misread(from: &DataType, to: &DataType) -> bool {
     match is_text(from) {
-        true => matches!(to, DataType::Timestamp(..) | DataType::Interval(_)) || is_bytes(to) || is_list(to),
+        true => matches!(to, DataType::Timestamp(..)) || spelling(to).is_some() || is_bytes(to) || is_list(to),
         false => to.is_integer() && fractional(from) || crate::narrowed::misses(from, to),
     }
 }
@@ -81,8 +81,8 @@ pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
         t if is_text(from) && is_list(t) => return cast_as(&lists(c, lenient)?, to, lenient),
         DataType::Timestamp(_, None) if is_text(from) => with_seconds(&local(c)?)?,
         DataType::Timestamp(..) if is_text(from) => with_seconds(c)?, // ('… 10:00')
-        DataType::Interval(_) if is_text(from) => intervals(c, lenient)?,
         t if is_text(from) && is_bytes(t) => bytes(c, lenient)?,
+        t if is_text(from) && spelling(t).is_some() => spelling(t).map_or_else(|| Ok(c.clone()), |s| s.texts(c, lenient))?,
         t if crate::narrowed::misses(from, t) => return crate::narrowed::nearest(c, t),
         _ => parts(c, to, lenient)?,
     };
@@ -136,15 +136,64 @@ fn local(c: &ArrayRef) -> Result<ArrayRef> {
     Ok(Arc::new(cast(c, &DataType::Utf8)?.as_string::<i32>().iter().map(|s| s.map(crate::casts::local_text)).collect::<StringArray>()))
 }
 
-/// Text meant as INTERVALs, each read as Postgres reads it and written as the text Arrow's cast reads as the same interval
-/// (`interval_text::canonical`, as a query's cast reads it: `casts::intervaled`), else refused in Postgres's words (22007,
-/// 22015 past a field's range): Arrow's cast read `'5'` as 5 months, and refused `'1 day 02:00:00'`, the text Pondra writes.
-fn intervals(c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
-    let read = |s: Option<&str>| match s.map(crate::interval_text::canonical) {
-        Some(Err(why)) if !lenient => Err(external(why.clone(), crate::interval_text::code(&why))),
-        s => Ok(s.and_then(std::result::Result::ok)),
+/// How texts are read as a type whose texts Arrow's cast reads otherwise: Arrow read `'5'` as an INTERVAL of 5 months and
+/// refused `'1 day 02:00:00'`, the text Pondra writes, and read `'040506'` as a TIME of 40,506 nanoseconds.
+struct Spelling {
+    of: fn(&DataType) -> bool,
+    /// Its function in a cast, and in a TRY_CAST.
+    names: [&'static str; 2],
+    /// A text as the one Arrow's cast reads as the value Postgres reads there, or Postgres's refusal.
+    canonical: fn(&str) -> Result<String, String>,
+    /// A refusal's SQLSTATE.
+    code: fn(&str) -> &'static str,
+}
+
+const SPELLINGS: &[Spelling] = &[
+    Spelling { of: |t| matches!(t, DataType::Interval(_)), names: ["pondra_interval_text", "pondra_try_interval_text"], canonical: crate::interval_text::canonical, code: crate::interval_text::code },
+    Spelling { of: |t| matches!(t, DataType::Time32(_) | DataType::Time64(_)), names: ["pondra_time_text", "pondra_try_time_text"], canonical: crate::time_text::canonical, code: crate::time_text::code },
+];
+
+fn spelling(t: &DataType) -> Option<&'static Spelling> { SPELLINGS.iter().find(|s| (s.of)(t)) }
+
+impl Spelling {
+    /// Each text of `c` as `canonical` writes it; a text it refuses is an error, or NULL when `lenient`.
+    fn texts(&self, c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
+        let read = |s: Option<&str>| match s.map(self.canonical) {
+            Some(Err(why)) if !lenient => Err(external(why.clone(), (self.code)(&why))),
+            s => Ok(s.and_then(std::result::Result::ok)),
+        };
+        Ok(Arc::new(cast(c, &DataType::Utf8)?.as_string::<i32>().iter().map(read).collect::<Result<StringArray>>()?))
+    }
+}
+
+/// The spelling of the type `e` casts to, and whether it is a TRY_CAST.
+fn spelled_as(e: &Expr) -> Option<(usize, bool)> {
+    let (field, lenient) = match e {
+        Expr::Cast(c) => (&c.field, false),
+        Expr::TryCast(c) => (&c.field, true),
+        _ => return None,
     };
-    Ok(Arc::new(cast(c, &DataType::Utf8)?.as_string::<i32>().iter().map(read).collect::<Result<StringArray>>()?))
+    SPELLINGS.iter().position(|s| (s.of)(field.data_type())).map(|at| (at, lenient))
+}
+
+/// Whether `e` casts to an INTERVAL or a TIME: what `spelled` may change.
+pub(crate) fn to_spelled(e: &Expr) -> bool { spelled_as(e).is_some() }
+
+/// A cast of a text to an INTERVAL or a TIME as a cast of its `pondra_interval_text` or `pondra_time_text`: the text read as
+/// Postgres reads it (`'5'` is 5 seconds, `'040506'` is 04:05:06). A cast coercion adds (`ts + '1 day'`) is one too.
+pub(crate) fn spelled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let Some((at, lenient)) = spelled_as(&e) else { return Ok(Transformed::no(e)) };
+    let (Expr::Cast(Cast { expr: value, .. }) | Expr::TryCast(TryCast { expr: value, .. })) = &e else { return Ok(Transformed::no(e)) };
+    let read = matches!(value.as_ref(), Expr::ScalarFunction(f) if SPELLINGS[at].names.contains(&f.func.name()));
+    if read || !value.get_type(schema).is_ok_and(|t| is_text(&t)) {
+        return Ok(Transformed::no(e));
+    }
+    let text = |v: Expr| Box::new(LEAVES[1 + at][usize::from(lenient)].call(vec![v]));
+    Ok(Transformed::yes(match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(text(*c.expr), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
+        e => e,
+    }))
 }
 
 /// Text meant as timestamps, the ones without seconds given them (`optimize::seconds`).
@@ -159,8 +208,9 @@ fn with_seconds(c: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// `pondra_leaves(x, NULL::t)`, and `pondra_try_leaves(x, NULL::t)` under a TRY_CAST: `parts` of x on its way to t, or the
-/// list that a text is (`read` puts it under the cast to t).
-static LEAVES: LazyLock<[Arc<ScalarUDF>; 2]> = LazyLock::new(|| {
+/// list that a text is (`read` puts it under the cast to t); then each of `SPELLINGS`' two, `pondra_interval_text(x)` and
+/// `pondra_time_text(x)`: x's texts as Arrow's cast is to read them (`spelled` puts it under the cast).
+static LEAVES: LazyLock<Vec<[Arc<ScalarUDF>; 2]>> = LazyLock::new(|| {
     let made = |name, lenient| {
         let body = move |a: &[ArrayRef], _| {
             let to = a[1].data_type();
@@ -168,11 +218,12 @@ static LEAVES: LazyLock<[Arc<ScalarUDF>; 2]> = LazyLock::new(|| {
         };
         Arc::new(function(name, Signature::any(2, Volatility::Immutable), |t| towards(&t[0], &t[1]), body))
     };
-    [made("pondra_leaves", false), made("pondra_try_leaves", true)]
+    let texts = |s: &'static Spelling| [false, true].map(|lenient| Arc::new(function(s.names[usize::from(lenient)], Signature::any(1, Volatility::Immutable), |_| DataType::Utf8, move |a: &[ArrayRef], _| s.texts(&a[0], lenient))));
+    std::iter::once([made("pondra_leaves", false), made("pondra_try_leaves", true)]).chain(SPELLINGS.iter().map(texts)).collect()
 });
 
 pub fn register(ctx: &SessionContext) {
-    for f in LEAVES.iter() {
+    for f in LEAVES.iter().flatten() {
         ctx.register_udf(f.as_ref().clone());
     }
 }
@@ -194,7 +245,7 @@ pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         return Ok(Transformed::no(e));
     }
     let to = Expr::Literal(ScalarValue::try_from(to)?, None);
-    let ready = |v: Expr| Box::new(LEAVES[lenient as usize].call(vec![v, to]));
+    let ready = |v: Expr| Box::new(LEAVES[0][usize::from(lenient)].call(vec![v, to]));
     Ok(Transformed::yes(match e {
         Expr::Cast(c) => Expr::Cast(Cast::new_from_field(ready(*c.expr), c.field)),
         Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(ready(*c.expr), c.field)),

@@ -198,6 +198,7 @@ row_values engine
 index engine
 intervals engine
 interval_text engine
+time_text engine
 json_rows engine
 keys_below engine
 same_names engine

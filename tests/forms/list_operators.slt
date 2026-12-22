@@ -1,0 +1,65 @@
+# The list operators: @>, <@ and && give NULL for a NULL list and find no NULL item, and || adds an item or a list.
+statement ok
+CREATE TABLE lops (id INT PRIMARY KEY, x INT[], y INT[], tags TEXT[])
+
+statement ok
+INSERT INTO lops VALUES (1, ARRAY[1, 2], ARRAY[2], ARRAY['a', 'b']), (2, NULL, ARRAY[1], ARRAY['b']), (3, ARRAY[1], NULL, NULL), (4, ARRAY[]::int[], ARRAY[]::int[], ARRAY[]::text[]), (5, ARRAY[NULL, 1], ARRAY[NULL]::int[], ARRAY['c', NULL])
+
+query IBBBT
+SELECT id, x @> y, x <@ y, x && y, x || y FROM lops ORDER BY id
+----
+1 true false true [1, 2, 2]
+2 NULL NULL NULL [1]
+3 NULL NULL NULL [1]
+4 true true false []
+5 false false false [NULL, 1, NULL]
+
+query IBBBB
+SELECT id, x @> ARRAY[1], ARRAY[1, 2] @> x, ARRAY[1, 2] && x, x && ARRAY[]::int[] FROM lops ORDER BY id
+----
+1 true true true false
+2 NULL NULL NULL NULL
+3 true true true false
+4 false true false false
+5 true false true false
+
+query I
+SELECT id FROM lops WHERE tags && ARRAY['a', 'c'] ORDER BY id
+----
+1
+5
+
+query I
+SELECT id FROM lops WHERE tags @> '{b}' OR x <@ '{1}' ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM lops WHERE NOT x @> y ORDER BY id
+----
+5
+
+query BBBB
+SELECT '{}'::int[] @> NULL::int[], '{1}'::int[] @> NULL, NULL::int[] && '{1}'::int[], '{1,NULL}'::int[] @> '{NULL}'::int[]
+----
+NULL NULL NULL false
+
+query ITTTT
+SELECT id, x || 3, 0 || x, x || NULL::int, x || NULL FROM lops ORDER BY id
+----
+1 [1, 2, 3] [0, 1, 2] [1, 2, NULL] [1, 2]
+2 [3] [0] [NULL] NULL
+3 [1, 3] [0, 1] [1, NULL] [1]
+4 [3] [0] [NULL] []
+5 [NULL, 1, 3] [0, NULL, 1] [NULL, 1, NULL] [NULL, 1]
+
+query TTTB
+SELECT ARRAY[1, 2] || 3.5, ARRAY[1, 2] || '{3,4}', ARRAY[[1, 2]] || ARRAY[3, 4], ARRAY[1, 2] @> ARRAY[2]::int[]
+----
+[1, 2, 3.5] [1, 2, 3, 4] [[1, 2], [3, 4]] true
+
+statement ok
+DROP TABLE lops
