@@ -741,14 +741,18 @@ pub async fn copy(lake: &Lake, over: &Over, me: &str, sql: &str, target: &crate:
     let wrote = futures::future::join_all(runs).await;
     // (a member that can't be asked may be writing its share still, and nobody can tell it to stop: written again from here,
     // its rows were there twice once its files came)
-    let cut = |out: &Result<u64>| out.as_ref().is_err_and(|e| !crate::calls::unsent(&lake.node, e)); // (one that never reached it wrote nothing)
-    for (node, _) in shares.iter().zip(&wrote).filter(|((node, _), out)| *node != me && cut(out)).map(|(s, _)| s) {
+    let unheard = |out: &Result<u64>| out.as_ref().is_err_and(|e| unheard(&lake.node, e));
+    for (node, _) in shares.iter().zip(&wrote).filter(|((node, _), out)| *node != me && unheard(out)).map(|(s, _)| s) {
         if may_run(&lake.node, node).await {
             return Err(crate::codes::coded("40003", format!("COPY … TO {}: {node} stopped answering while it wrote its share, which may still come: look at the folder once {node} is back or gone for good, then run it again (OVERWRITE replaces what is there)", target.to)));
         }
     }
     Ok(Some(wrote.into_iter().sum::<Result<u64>>()?))
 }
+
+/// Did what was asked of a member end with no word of it, so that it may have been done, or be running there still: the member
+/// stopped answering (`while_answers`), or its answer was lost? Not when it refused, nor when it was never reached.
+fn unheard(here: &NodeState, e: &anyhow::Error) -> bool { e.downcast_ref::<Quiet>().is_some() || !crate::calls::unsent(here, e) }
 
 /// Whether what was asked of `host` may be running there still, though its answer won't come: not when it answers, as its
 /// caller's connection has ended there, nor when its machine says nothing listens at its address.
@@ -2042,6 +2046,16 @@ const ASK_EVERY: Duration = Duration::from_millis(2500);
 /// while its leader drops it from the cluster in.
 const GONE_AFTER: Duration = Duration::from_secs(10);
 
+/// A member that stopped answering while it ran what it was asked (`while_answers`): it may run on, once it is back.
+#[derive(Debug)]
+struct Quiet(String);
+
+impl std::fmt::Display for Quiet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Quiet {}
+
 /// `work` with member `host` (a step it runs, the pieces taken from it), given up once `host` stops answering at all: no
 /// `/healthz` answer for `GONE_AFTER`, asked every `ASK_EVERY` while the work lasts. A member frozen (SIGSTOP, a long
 /// pause, a network that drops without a reset) fails no call, so its shuffle waited as long as it was frozen (step 11.5d:
@@ -2062,7 +2076,7 @@ pub(crate) async fn while_answers<T>(here: &NodeState, host: &str, work: impl st
     tokio::select! {
         biased;
         out = work => out,
-        quiet = stopped => bail!("{host} stopped answering: no /healthz answer in {:.1} s", quiet.as_secs_f64()),
+        quiet = stopped => Err(Quiet(format!("{host} stopped answering: no /healthz answer in {:.1} s", quiet.as_secs_f64())).into()),
     }
 }
 
@@ -3787,6 +3801,7 @@ async fn write_last(lake: &Lake, job: &Job, top: &Arc<dyn ExecutionPlan>, w: &Wr
     let parts = (0..top.output_partitioning().partition_count()).map(|p| Arc::new(Made { plan: top.clone(), p, task: task.clone(), schema: top.schema() }) as Arc<dyn datafusion::physical_plan::streaming::PartitionStream>).collect();
     let rows = datafusion::catalog::streaming::StreamingTable::try_new(top.schema(), parts)?;
     let df = ctx.read_table(Arc::new(rows))?;
+    let df = datafusion::prelude::DataFrame::new(crate::engine::state_of(&ctx), df.into_parts().1); // (its `now()` the statement's: a column's DEFAULT now())
     crate::write::write_rows(lake, &ctx, &w.table, df, w.stamp).await
 }
 
@@ -4025,8 +4040,15 @@ pub async fn bucket(lake: &Lake, id: &str, exchange: usize, to: usize, part: Opt
     Ok((pieces::one(kept, part), Taken(job))) // (what `pieces::Members` keeps)
 }
 
-/// A job whose pieces a member takes, held until they are sent: its files stay till then (`Job::stale`).
+/// A job whose pieces a member takes, or whose last step's rows its coordinator does (`answering`), held until they are sent:
+/// its files stay till then (`Job::stale`).
 pub struct Taken(Arc<Job>);
+
+/// The job that step `s` of a shuffle ran in here, held while its answer is sent: the last step's rows may be on this disk.
+pub fn answering(lake: &Lake, s: &Slice) -> Option<Taken> {
+    let key = s.shuffle.as_ref()?.key();
+    held(lake, |held| Ok(held.jobs.get(&key).cloned())).ok().flatten().map(Taken)
+}
 
 impl Drop for Taken {
     fn drop(&mut self) { self.0.touch() }
@@ -4319,6 +4341,16 @@ impl ShareExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// By the program's own dial too: a member that stopped answering may have done what it was asked, and may do it yet; one that
+    /// refused it hasn't.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_that_stops_answering_is_unheard() {
+        let here = crate::node::native(true);
+        let e = while_answers(&here, "http://127.0.0.1:1", std::future::pending::<Result<()>>()).await.unwrap_err();
+        assert!(unheard(&here, &e.context("its share")));
+        assert!(!unheard(&here, &anyhow::anyhow!("refused")));
+    }
 
     /// 12-22 hunt D6: a kept shuffle job goes half a minute after its last step or take here, or an hour when it isn't done, and
     /// never while something here works with it: from its opening it was, so one that ran over ten minutes lost its pieces.

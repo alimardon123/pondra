@@ -216,7 +216,8 @@ async fn stage(State(app): State<App>, who: Option<axum::Extension<crate::auth::
     // (from before it runs: a share that fails, or whose coordinator goes, leaves nothing on this disk either)
     let done = slice.shuffle.is_none().then(|| crate::spill::Gone(slice.id.clone(), app.lake.node.clone()));
     let (shape, parts) = crate::spmd::stage(&app.lake, &slice, &who.scope).await?;
-    Ok(Body::from_stream(crate::spmd::reply(&shape, parts, (done, part))).into_response())
+    let job = crate::spmd::answering(&app.lake, &slice);
+    Ok(Body::from_stream(crate::spmd::reply(&shape, parts, (done, part, job))).into_response())
 }
 
 /// A shuffle's job opened here, its part planned, none of its steps run: its coordinator's word as it plans its own part

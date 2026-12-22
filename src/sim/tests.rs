@@ -2698,11 +2698,16 @@ async fn a_spread_insert_of_a_group_by_is_written_by_every_member_and_each_group
     }
 }
 
-/// `q` answers over three members (`spread=1`) as on one node (`spread=0`), which answers some rows.
-async fn alike(c: &Cluster, seed: u64, q: &str) {
-    let (one, spread) = (answered(c, "/sql?spread=0", q).await, answered(c, "/sql?spread=1", q).await);
+/// `q` answers over three members (`spread=1`) as on one node (`spread=0`), which answers some rows, and ran over them: member
+/// 0's counter of joins read by ranges of a key (`ranged`), or gone broadcast after all, says so (one that can't be spread runs on one node, and answers alike whatever the members would).
+async fn alike(c: &Cluster, seed: u64, q: &str, ranged: bool) {
+    let node = c.node(0).expect("member 0 is up");
+    let count = || if ranged { &node.metrics.ranged } else { &node.metrics.joins_broadcast }.load(std::sync::atomic::Ordering::Relaxed);
+    let (one, before) = (answered(c, "/sql?spread=0", q).await, count());
+    let spread = answered(c, "/sql?spread=1", q).await;
     assert!(!rows(&one).is_empty(), "seed {seed}: {q} answers rows");
     assert_eq!(spread, one, "seed {seed}: {q}");
+    assert!(count() > before, "seed {seed}: {q} ran as the test means it to");
 }
 
 /// 12-22 hunt D1: each group of a ROLLUP, a CUBE or GROUPING SETS once over a join whose tables are read by ranges of its key:
@@ -2713,14 +2718,14 @@ async fn a_spread_grouping_set_or_count_of_copies_is_one_nodes() {
     for seed in seeds() {
         let c = three(seed).await;
         three_tables(&c, seed).await;
-        for q in [
+        for (i, q) in [
             "SELECT total, count(*) AS groups, sum(n) AS n FROM (SELECT grouping(t.k) AS total, t.k, count(*) AS n FROM t JOIN w USING (k) GROUP BY ROLLUP (t.k)) g GROUP BY total ORDER BY total",
             "SELECT t.k, t.v, count(*) AS n FROM t JOIN w USING (k) WHERE t.k % 500 = 3 GROUP BY CUBE (t.k, t.v) ORDER BY 1, 2, 3",
             "SELECT t.k, t.v, sum(w.v) AS n FROM t JOIN w USING (k) WHERE t.k % 500 = 3 GROUP BY GROUPING SETS ((t.k), (t.v), ()) ORDER BY 1, 2, 3",
             "SELECT v, count(*) AS n FROM (SELECT t.v FROM t JOIN (SELECT k FROM u WHERE k + v < 6) x ON t.v = x.k EXCEPT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
             "SELECT v, count(*) AS n FROM (SELECT t.v FROM t JOIN (SELECT k FROM u WHERE k + v < 6) x ON t.v = x.k INTERSECT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
-        ] {
-            alike(&c, seed, q).await;
+        ].into_iter().enumerate() {
+            alike(&c, seed, q, i < 3).await;
         }
     }
 }
@@ -2733,7 +2738,8 @@ async fn a_spread_statement_has_one_now() {
         let c = three(seed).await;
         dealt_t(&c, seed).await;
         c.sql(0, "CREATE TABLE made (k BIGINT, at TIMESTAMPTZ)").await.unwrap();
-        for (i, q) in ["SELECT k, now() FROM t", "SELECT k % 500, now() FROM t GROUP BY 1"].into_iter().enumerate() {
+        c.sql(0, "ALTER TABLE made ALTER COLUMN at SET DEFAULT now()").await.unwrap();
+        for (i, q) in ["SELECT k, now() FROM t", "SELECT k % 500, now() FROM t GROUP BY 1", "(k) SELECT k FROM t", "(k) SELECT k % 500 FROM t GROUP BY 1"].into_iter().enumerate() {
             answered(&c, "/sql?spread=1", &format!("INSERT INTO made {q}")).await;
             let times = c.sql(0, "SELECT count(DISTINCT at) AS n FROM made").await.unwrap();
             assert_eq!(rows(&times)[0]["n"], i + 1, "seed {seed}: {q}");
@@ -2802,6 +2808,27 @@ async fn a_spread_copy_that_starts_over_leaves_anothers_files() {
         let (a, b) = futures::join!(answered(&c, "/sql?spread=1", &copy), answered(&c, "/sql?spread=1", &copy));
         assert!(!c.faults(0).losing(), "seed {seed}: a member's answer was lost: {a}, {b}");
         assert_eq!(folder.holds(&c).await, (8000, 4000), "seed {seed}: each row twice, once by each");
+    }
+}
+
+/// A member that stops answering while it writes its share of a COPY … TO may write it still, once it is back: the statement
+/// ends with 40003, whose client knows to look, and isn't written again from here, which left its rows there twice (D4).
+#[tokio::test(start_paused = true)]
+async fn a_spread_copy_ends_unsure_when_a_member_stops_answering() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.owned();
+        for m in 0..3 {
+            c.restart(m).await.unwrap();
+        }
+        dealt_t(&c, seed).await;
+        let folder = Folder::new();
+        c.faults(2).freeze();
+        let (status, body) = c.ask(0, "POST", "/sql?spread=1", format!("COPY t TO '{}/' (FORMAT csv, HEADER true)", folder.0.display()).into_bytes()).await.unwrap();
+        let said = String::from_utf8_lossy(&body);
+        assert!(status != 200 && said.contains("stopped answering while it wrote its share"), "seed {seed}: {status}: {said}");
+        c.faults(2).thaw();
+        c.until("its share comes", Duration::from_secs(20), || async { std::fs::read_dir(&folder.0).is_ok_and(|d| d.count() > 0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
 }
 

@@ -245,9 +245,9 @@ struct Named<T: ?Sized> {
 }
 
 impl<T: ?Sized> Named<T> {
+    // (its folder as it is: made again from its text, `Path::from` would escape `city=Z%C3%BCrich`'s own escapes)
     fn name(&self, at: &object_store_df::path::Path) -> object_store_df::path::Path {
-        let (dir, file) = at.as_ref().rsplit_once('/').unwrap_or(("", at.as_ref()));
-        object_store_df::path::Path::from(dir).join(format!("{}{file}", self.tag))
+        at.parent().unwrap_or_default().join(format!("{}{}", self.tag, at.filename().unwrap_or_default()))
     }
 }
 
@@ -266,6 +266,7 @@ impl object_store_df::ObjectStore for Named<dyn object_store_df::ObjectStore> {
     async fn put_opts(&self, at: &object_store_df::path::Path, payload: object_store_df::PutPayload, options: object_store_df::PutOptions) -> object_store_df::Result<object_store_df::PutResult> { self.inner.put_opts(&self.name(at), payload, options).await }
     async fn put_multipart_opts(&self, at: &object_store_df::path::Path, options: object_store_df::PutMultipartOptions) -> object_store_df::Result<Box<dyn object_store_df::MultipartUpload>> { self.inner.put_multipart_opts(&self.name(at), options).await }
     async fn get_opts(&self, at: &object_store_df::path::Path, options: object_store_df::GetOptions) -> object_store_df::Result<object_store_df::GetResult> { self.inner.get_opts(at, options).await }
+    async fn get_ranges(&self, at: &object_store_df::path::Path, ranges: &[std::ops::Range<u64>]) -> object_store_df::Result<Vec<bytes::Bytes>> { self.inner.get_ranges(at, ranges).await }
     fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store_df::Result<object_store_df::path::Path>>) -> futures::stream::BoxStream<'static, object_store_df::Result<object_store_df::path::Path>> { self.inner.delete_stream(at) }
     fn list(&self, under: Option<&object_store_df::path::Path>) -> futures::stream::BoxStream<'static, object_store_df::Result<object_store_df::ObjectMeta>> { self.inner.list(under) }
     async fn list_with_delimiter(&self, under: Option<&object_store_df::path::Path>) -> object_store_df::Result<object_store_df::ListResult> { self.inner.list_with_delimiter(under).await }
