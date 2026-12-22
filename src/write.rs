@@ -620,7 +620,7 @@ pub enum Stmt {
     InsertInto(String, Vec<String>, String),             // INSERT INTO t (b, a) …: the columns it names (`whole_rows`)
     Update(String, Vec<(String, String)>, Option<String>), // table, column = expression, WHERE
     Delete(String, Option<String>),                      // table, WHERE
-    Truncate(Vec<String>),                               // TRUNCATE a, b, …: each one's every row, as its DELETE (`truncate_each`)
+    Truncate(Vec<String>, bool),                         // TRUNCATE a, b, …: each one's every row, as its DELETE (`truncate_each`); the bool: RESTART IDENTITY
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
     SetOptions(String, Vec<(String, String)>, bool),     // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600'); the bool: TBLPROPERTIES (a key that isn't Pondra's is another engine's, kept)
     AddKey(String, Vec<String>),                          // table, ALTER TABLE … ADD PRIMARY KEY (its columns): made again as a keyed table (`replace::add_key`)
@@ -656,7 +656,7 @@ impl Stmt {
             Stmt::Update(..) => return Kind::new("UPDATE"),
             Stmt::Delete(..) if words.first().is_some_and(|w| w == "TRUNCATE") => return Kind::new("TRUNCATE TABLE"),
             Stmt::Delete(..) => return Kind::new("DELETE"),
-            Stmt::Truncate(_) => return Kind::new("TRUNCATE TABLE"),
+            Stmt::Truncate(..) => return Kind::new("TRUNCATE TABLE"),
             Stmt::Merge(_) if words.first().is_some_and(|w| w == "MERGE") => return Kind::new("MERGE"),
             Stmt::Merge(_) if words.first().is_some_and(|w| w == "INSERT") => return Kind::new("INSERT"),
             Stmt::Merge(_) => return Kind::new(words.first().cloned().unwrap_or_default()),
@@ -701,7 +701,7 @@ impl Stmt {
             Stmt::Ddl(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) => String::new(),
             Stmt::TempView(v, ..) | Stmt::TempSecret(v, ..) | Stmt::TempRoutine(v, ..) => v.clone(),
             Stmt::Merge(m) => m.target.clone(),
-            Stmt::Truncate(ts) => ts.first().cloned().unwrap_or_default(), // (the first: each is asked and written as its own, `truncate_each`)
+            Stmt::Truncate(ts, _) => ts.first().cloned().unwrap_or_default(), // (the first: each is asked and written as its own, `truncate_each`)
         }
     }
 
@@ -1120,9 +1120,9 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 None => Stmt::Delete(relation(&t.first()?.relation)?, where_(&d.selection)),
             }
         }
-        Statement::Truncate(t) => match &t.table_names[..] {
-            [one] => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
-            many => Stmt::Truncate(many.iter().map(|t| object(&t.name)).collect()), // (pgbench -i's: `truncate_each`)
+        Statement::Truncate(t) => match (&t.table_names[..], matches!(t.identity, Some(ast::TruncateIdentityOption::Restart))) {
+            ([one], false) => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
+            (many, restart) => Stmt::Truncate(many.iter().map(|t| object(&t.name)).collect(), restart), // (pgbench -i's: `truncate_each`)
         },
         Statement::CreateSchema { schema_name: ast::SchemaName::Simple(n) | ast::SchemaName::NamedAuthorization(n, _), if_not_exists, with, .. } => {
             // (`WITH (default_table_format = …, default_file_format = …)`: the schema's defaults for a new table (`set::format_default`))
@@ -1895,7 +1895,7 @@ pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
             ensure!(deletes, "DELETE needs an upsert table with a Boolean _deleted column");
             Ok(select(&|c: &str| if c == "_deleted" { "true".into() } else { q(c) }, t, cond))
         }
-        Stmt::Create(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) | Stmt::Ddl(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::InsertInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) | Stmt::Truncate(_) => unreachable!("not a row write here"),
+        Stmt::Create(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) | Stmt::Ddl(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::InsertInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) | Stmt::Truncate(..) => unreachable!("not a row write here"),
     }
 }
 
@@ -1936,12 +1936,35 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
     let order = crate::rules::rows::row_columns(meta.sql_order(), names); // (SQL's order: what a row without a column list gives, first to last)
     let names = if names.is_empty() { implicit(&order, crate::rules::rows::query_width(parsed)) } else { names }; // (`INSERT INTO t VALUES (1, DEFAULT)`: the columns its rows give)
     let default = |c: &str| crate::rules::rows::default_sql(meta, c);
-    if meta.list().columns.iter().filter_map(|c| c.default.as_ref()).any(|d| crate::seq::calls(d)) && crate::rules::rows::values_of(parsed).is_some() {
+    let numbers = meta.list().columns.iter().filter_map(|c| c.default.as_ref()).any(|d| crate::seq::calls(d));
+    let values = crate::rules::rows::values_of(parsed).filter(|_| numbers);
+    // (what a `currval` or `lastval()` in the rows answers goes by where it stands among the numbers taken here: `seq::places`)
+    let asked = match numbers && crate::seq::asks(query) {
+        true if values.is_some() => Box::pin(crate::seq::asked_of(lake, parsed, scope)).await?,
+        true if !crate::seq::calls(query) => Box::pin(crate::seq::asked_of(lake, parsed, scope)).await.unwrap_or_default(), // (one a column names is worked out as the rows are)
+        _ => Default::default(),
+    };
+    if let Some(v) = values {
         // (`nextval` in rows of VALUES: taken here, in the rows' order: `seq::taken`)
         let used = std::cell::RefCell::new(vec![]);
         crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).inspect(|d| used.borrow_mut().push(d.clone())), scope)?;
-        let taken = std::cell::RefCell::new(crate::seq::taken(lake, &used.into_inner(), scope).await?);
-        return crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).map(|d| crate::seq::put(&d, &mut taken.borrow_mut())), scope);
+        let used = used.into_inner();
+        let places = if asked.is_empty() { vec![] } else { crate::seq::places(meta, v, names, &columns, &asked) };
+        let before = crate::seq::before(lake, &asked, &crate::seq::from_before(&places)).await?;
+        let taken = crate::seq::taken(lake, &used, scope).await?;
+        let answered = crate::seq::answered(v, &places, &before, &taken);
+        let taken = std::cell::RefCell::new(taken);
+        let mut whole = crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).map(|d| crate::seq::put(&d, &mut taken.borrow_mut())), scope)?;
+        whole.fill(names, answered);
+        return Ok(whole);
+    }
+    if !asked.is_empty() {
+        // (a query's rows are worked out before the numbers its table takes for them)
+        let numbers = crate::seq::before(lake, &asked, &asked.keys().collect::<Vec<_>>()).await?;
+        let mut told = parsed.clone();
+        crate::seq::written(&mut told, &numbers);
+        let sql = crate::rules::rows::whole_for(table, &columns, names, &crate::text::print(&told), &told, &default, scope)?.sql();
+        return Ok(crate::rules::rows::Whole::Sql(sql));
     }
     crate::rules::rows::whole_for(table, &columns, names, query, parsed, &default, scope)
 }
@@ -1949,7 +1972,8 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
 /// A plain INSERT (no column list) into a table that moved a column (`TableMeta::set_order`), as the INSERT that names the
 /// columns its rows fill: SQL's first ones, as `SELECT *` lists them. Below the doors, a query without a column list
 /// fills the columns as stored (`rows_sql`, `write_rows`), so this is the one place SQL's order is put in. Every other
-/// statement, and every INSERT into a table that never moved a column, as it is. With it, for a plain INSERT into this
+/// statement, and every INSERT into a table that never moved a column, as it is, but for one whose rows ask for a number of
+/// the session's where the table takes some (`seq::asks_among`). With it, for a plain INSERT into this
 /// lake's table: the table and the order its values go by (`TableMeta::placed`), which the leader checks
 /// (`log::placed_for`). A MERGE that puts values by position (`Merge::by_position`: an `INSERT … ON CONFLICT` or `INSERT OR …`
 /// without a column list) puts SQL's order in itself, and is checked the same way: its node may not have seen a move either
@@ -1964,7 +1988,7 @@ pub(crate) async fn in_sql_order(lake: &Lake, stmt: Stmt, scope: &crate::rights:
     let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok((stmt, None)) };
     let placed = other.is_none().then(|| (name, meta.placed())); // (another lake's leader records its own: not checked)
     let Stmt::Insert(t, q) = &stmt else { return Ok((stmt, placed)) };
-    if !meta.moved() {
+    if !meta.moved() && !(placed.is_some() && crate::seq::asks_among(&meta, q)) {
         return Ok((stmt, placed));
     }
     let names = filled(lake, &meta, t, q, scope).await?;
@@ -3454,8 +3478,8 @@ impl Drop for Undo {
 #[inline(never)]
 fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
-        if let Stmt::Truncate(tables) = stmt {
-            return Box::pin(truncate_each(app, tables, job, files, by)).await; // (its transaction's future on the heap: every statement's stays as it was)
+        if let Stmt::Truncate(tables, restart) = stmt {
+            return Box::pin(truncate_each(app, tables, restart, job, files, by)).await; // (its transaction's future on the heap: every statement's stays as it was)
         }
         let stmt = crate::protect::door(&app.lake, stmt, &by.name).await?; // (a project's objects in a protected database: an apply's only)
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
@@ -3536,8 +3560,17 @@ pub(crate) async fn defining(app: &crate::app::App, tables: Vec<&str>) -> Result
 /// its DELETE of every row, kept, so its COMMIT writes them with the rest; outside one, the same in a transaction of its own
 /// (`txn::as_one`, the job naming its commit), so `TRUNCATE a, nope` empties no table. Each DELETE goes through every door's
 /// checks (`on_node_listed`: a temporary table's, a protected one's), after the caller's rights on every table were asked
-/// (`rights::may_write`). Sent with others and no BEGIN, it runs as outside a transaction (`txn::apart`).
-async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+/// (`rights::may_write`). Sent with others and no BEGIN, it runs as outside a transaction (`txn::apart`). `restart`: RESTART IDENTITY,
+/// said of one table too, which is its DELETE once `seq::restartable` finds nothing to restart.
+async fn truncate_each(app: &crate::app::App, tables: Vec<String>, restart: bool, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    if restart {
+        for table in &tables {
+            crate::seq::restartable(&app.lake, table).await?;
+        }
+        if let [one] = &tables[..] {
+            return on_node_listed(app, Stmt::Delete(one.clone(), None), job, files, by).await;
+        }
+    }
     let all = || async {
         let mut rows = 0;
         for table in &tables {
@@ -5152,7 +5185,7 @@ mod section {
             Some(Stmt::InsertInto(t, c, q)) => format!("insert into {t} {c:?} {q}"),
             Some(Stmt::Update(t, set, w)) => format!("update {t} {set:?} {w:?}"),
             Some(Stmt::Delete(t, w)) => format!("delete {t} {w:?}"),
-            Some(Stmt::Truncate(ts)) => format!("truncate {ts:?}"),
+            Some(Stmt::Truncate(ts, restart)) => format!("truncate {ts:?}{}", if *restart { " restart" } else { "" }),
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
             Some(Stmt::AddKey(t, key)) => format!("add key {t} {key:?}"),
@@ -5214,11 +5247,14 @@ mod section {
         Ok(())
     }
 
-    /// `TRUNCATE a, b` (pgbench -i's) names each table, in its order (`truncate_each`); one table's is its DELETE of every row.
+    /// `TRUNCATE a, b` (pgbench -i's) names each table, in its order (`truncate_each`); one table's is its DELETE of every row,
+    /// but where it says RESTART IDENTITY, which is asked of the table first (`seq::restartable`).
     #[test]
     fn truncate_names_each_table() {
         assert_eq!(shown(&super::parse("TRUNCATE a, b, c")), r#"truncate ["a", "b", "c"]"#);
         assert_eq!(shown(&super::parse("TRUNCATE TABLE a")), "delete a None");
+        assert_eq!(shown(&super::parse("TRUNCATE a CONTINUE IDENTITY")), "delete a None");
+        assert_eq!(shown(&super::parse("TRUNCATE a RESTART IDENTITY CASCADE")), r#"truncate ["a"] restart"#);
     }
 
     /// The forms the parser refused before PR 8, each now its family's reader's, in the family's form.

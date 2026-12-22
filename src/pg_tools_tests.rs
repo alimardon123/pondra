@@ -526,6 +526,7 @@ mod tests {
                 ("bob", "has_table_privilege('pg_class', 'insert')", "false"),
                 ("bob", "has_table_privilege(1::oid, 'select')", ""),
                 ("bob", "has_table_privilege(NULL, 'select')", ""),
+                ("bob", "has_sequence_privilege('orders'::regclass, 'select')", ""),
                 ("bob", "has_table_privilege('public', 'orders', 'select')", "false"),
                 ("bob", "has_schema_privilege('public', 'usage')", "true"),
                 ("bob", "has_schema_privilege('public', 'create')", "false"),
@@ -580,6 +581,11 @@ mod tests {
                 ("bob", "has_table_privilege('nobody', 'orders', 'select')", "42704", "role \"nobody\" does not exist"),
                 ("bob", "has_schema_privilege('nope', 'usage')", "3F000", "schema \"nope\" does not exist"),
                 ("bob", "has_table_privilege('orders')", "42883", "does not exist"),
+                // (another kind of relation is no sequence: it answered true to who may write the table)
+                ("bob", "has_sequence_privilege('orders', 'usage')", "42809", "\"orders\" is not a sequence"),
+                ("bob", "has_sequence_privilege('bob', 'public.orders', 'select')", "42809", "\"public.orders\" is not a sequence"),
+                ("bob", "has_sequence_privilege('pg_class', 'usage')", "42809", "\"pg_class\" is not a sequence"),
+                ("carol", "has_sequence_privilege('orders', 'usage')", "42P01", "relation \"orders\" does not exist"), // (hidden still)
             ] {
                 let e = ask(user, format!("SELECT {call}")).await.expect_err(call);
                 assert!(crate::codes::of(&e) == code && format!("{e:#}").contains(said), "{user}: {call}: {} {e:#}", crate::codes::of(&e));

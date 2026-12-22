@@ -18,7 +18,7 @@ use crate::store::{json, table_key, Lake, ObjectId, TableMeta};
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context};
 use datafusion::arrow::array::{Array, AsArray, Int64Array};
-use datafusion::arrow::datatypes::{DataType, Int64Type};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{exec_err, Result as DfResult};
 use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
@@ -200,8 +200,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             };
             if let Some(to) = rename {
                 ensure!(s.owned.is_none(), "sequence {name} numbers {}: it is named with its table", s.owned.unwrap_or_default());
-                if let Some(c) = used_by(lake, &name).await? {
-                    bail!("cannot rename sequence {name}: {c} takes its DEFAULT from it by name");
+                if let Some((t, c)) = used_by(lake, &name).await? {
+                    bail!("cannot rename sequence {name}: {t}.{c} takes its DEFAULT from it by name");
                 }
                 let to = crate::ddl::new_name(lake, &to).await?;
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
@@ -223,8 +223,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 match there(lake, &n).await? {
                     Some((name, s)) => {
                         ensure!(s.owned.is_none(), "sequence {name} numbers {}: it goes with its table (DROP TABLE … PURGE)", s.owned.unwrap_or_default());
-                        if let Some(c) = used_by(lake, &name).await? {
-                            bail!("cannot drop sequence {name}: {c} takes its DEFAULT from it");
+                        if let Some((t, c)) = used_by(lake, &name).await? {
+                            bail!("cannot drop sequence {name}: {t}.{c} takes its DEFAULT from it");
                         }
                         submit(lake, Op::Drop { name: name.clone() }).await?;
                         dropped.push(name);
@@ -284,13 +284,13 @@ async fn meant(lake: &Lake, name: &str) -> Result<(String, Sequence)> {
     let Some((name, s)) = find(lake, name).await? else {
         return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist (CREATE SEQUENCE {name})")));
     };
-    let Some((table, its)) = gone_with(lake, &name, &s).await? else { return Ok((name, s)) };
+    let Some((with, its)) = gone_with(lake, &name, &s).await? else { return Ok((name, s)) };
     if let Some(its) = its {
         if let Some(s) = lake.cat.get::<Sequence>(&key(&its)).await? {
             return Ok((its, s));
         }
     }
-    Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist: it went with table {table}; UNDROP TABLE {table} brings both back")))
+    Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist: it went with {with}")))
 }
 
 /// `meant`, for a statement that changes sequences (IF EXISTS): None where there is none.
@@ -301,13 +301,14 @@ async fn there(lake: &Lake, name: &str) -> Result<Option<(String, Sequence)>> {
     }
 }
 
-/// The table the sequence `name` went with, once no table counts in it: not the one it was made with (dropped, or made again
-/// since, counting in another: that one's name), nor one renamed, cloned or with a DEFAULT that names it. None: it is there
-/// still, or is no table's. The tables are the ones the statement reads, its transaction's own first (`txn::own_in`).
+/// What the sequence `name` went with (its table or its column, in words), once no table counts in it: not the one it was made with
+/// (dropped, or without the column, or made again since, counting in another: that one's name), nor one renamed, cloned or with a
+/// DEFAULT that names it. None: it is there still, or is no table's. The tables are the ones the statement reads, its
+/// transaction's own first (`txn::own_in`).
 async fn gone_with(lake: &Lake, name: &str, s: &Sequence) -> Result<Option<(String, Option<String>)>> {
     let Some((table, column)) = s.owned.as_deref().and_then(|o| o.rsplit_once('.')) else { return Ok(None) };
     let live = read_as(lake, table).await?;
-    if live.as_ref().is_some_and(|m| m.list().columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| i.sequence == name))) {
+    if live.as_ref().is_some_and(|m| columns(m).any(|c| c.identity.as_ref().is_some_and(|i| i.sequence == name))) {
         return Ok(None);
     }
     for t in takers(lake, name).await?.into_iter().chain(crate::txn::own_tables_in(lake).0) {
@@ -315,9 +316,16 @@ async fn gone_with(lake: &Lake, name: &str, s: &Sequence) -> Result<Option<(Stri
             return Ok(None);
         }
     }
-    let its = live.and_then(|m| m.list().columns.iter().find(|c| c.stored_name() == column)?.identity.as_ref().map(|i| i.sequence.clone()));
-    Ok(Some((table.to_string(), its)))
+    let its = live.as_ref().and_then(|m| columns(m).find(|c| c.stored_name() == column)?.identity.as_ref().map(|i| i.sequence.clone()));
+    let with = match live {
+        Some(_) => format!("column {column} of table {table}"),
+        None => format!("table {table}; UNDROP TABLE {table} brings both back"),
+    };
+    Ok(Some((with, its)))
 }
+
+/// A table's columns but the dropped ones, which the entry keeps (`TableMeta::drop_column`) with the sequence each counted in.
+fn columns(m: &TableMeta) -> impl Iterator<Item = &crate::store::Col> { m.list().columns.iter().filter(|c| !c.dropped) }
 
 /// The table `name` as the statement reads it: its transaction's own, else the lake's.
 async fn read_as(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
@@ -374,7 +382,7 @@ pub async fn again(lake: &Lake, made: &[&str], puts: &mut Vec<(String, Vec<u8>)>
     for table in made {
         let Some(at) = puts.iter().position(|(k, _)| *k == table_key(table)) else { continue };
         let mut m: TableMeta = serde_json::from_slice(&puts[at].1)?;
-        let identities: Vec<(String, String)> = m.list().columns.iter().filter_map(|c| Some((crate::rules::create::identity_sequence(table, c.stored_name()), c.identity.as_ref()?.sequence.clone()))).collect();
+        let identities: Vec<(String, String)> = columns(&m).filter_map(|c| Some((crate::rules::create::identity_sequence(table, c.stored_name()), c.identity.as_ref()?.sequence.clone()))).collect();
         for (own, its) in identities {
             let next = its.strip_prefix(own.as_str()).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             if !next || !lake.cat.get::<Sequence>(&key(&own)).await?.is_some_and(|s| s.owned.is_some()) || still_counted(lake, [&own, &its], at, puts, gone).await? {
@@ -469,22 +477,22 @@ pub async fn owned(lake: &Lake, table: &str, column: &str, named: Option<&str>, 
     Ok(name)
 }
 
-/// The sequences a table's identity columns own, dropped with it (leader). A clone shares its
-/// source's sequence, so one a table still numbers by (live, or kept to be undropped) stays. `swaps`: the sequences that
-/// exchanged their names in the commit that dropped it (`again`).
+/// The sequences a table's identity columns own, dropped with it, or with the column of it that was dropped (leader, once the
+/// commit that drops it is in): `meta` is its entry then. One a table still numbers by (a clone shares its source's; a DEFAULT
+/// names one), live or kept to be undropped, stays. `swaps`: the sequences that exchanged their names in the commit that dropped
+/// it (`again`).
 pub async fn drop_owned(lake: &Lake, meta: &TableMeta, swaps: &[(String, String)]) -> Result<()> {
     let now = |n: &str| swaps.iter().find_map(|(a, b)| if n == a { Some(b) } else { (n == b).then_some(a) }).cloned().unwrap_or_else(|| n.to_string());
     let owned: Vec<String> = meta.list().columns.iter().filter_map(|c| Some(now(&c.identity.as_ref()?.sequence))).collect();
     if owned.is_empty() {
         return Ok(());
     }
-    let numbered = |t: &TableMeta| t.list().columns.iter().filter_map(|c| Some(c.identity.as_ref()?.sequence.clone())).collect::<Vec<_>>();
     let mut used: std::collections::HashSet<String> = Default::default();
     for (_, t) in crate::store::TABLES.all(&lake.cat).await? {
-        used.extend(numbered(&t));
+        used.extend(takes_from(&t));
     }
     for (_, d) in crate::ddl::dropped(lake).await? {
-        used.extend(numbered(&d.meta));
+        used.extend(takes_from(&d.meta));
     }
     for name in owned {
         if !used.contains(&name) && lake.cat.get::<Sequence>(&key(&name)).await?.is_some_and(|s| s.owned.is_some()) {
@@ -492,6 +500,32 @@ pub async fn drop_owned(lake: &Lake, meta: &TableMeta, swaps: &[(String, String)
         }
     }
     Ok(())
+}
+
+/// `column` of table `name` (its entry `m`, as the statement reads it) may be dropped: where it is an identity, its sequence goes
+/// with it, so no other column's DEFAULT may take from that one, as in Postgres (2BP01). Asked as the DROP COLUMN is said; one
+/// given meanwhile keeps the sequence (`drop_owned`).
+pub async fn droppable(lake: &Lake, name: &str, m: &TableMeta, column: &str) -> Result<()> {
+    let Some(sequence) = m.stored(column).and_then(|c| m.col(c)?.identity.as_ref()).map(|i| &i.sequence) else { return Ok(()) };
+    match used_by(lake, sequence).await? {
+        Some((table, c)) => Err(crate::codes::coded("2BP01", format!("cannot drop column {column} of table {name} because other objects depend on it: the DEFAULT of {table}.{c} takes from its sequence {sequence} (ALTER TABLE {table} ALTER COLUMN {c} DROP DEFAULT first)"))),
+        None => Ok(()),
+    }
+}
+
+/// `TRUNCATE … RESTART IDENTITY` of `table`, as the statement names it: refused (0A000) where it has an identity, whose numbers
+/// went on as if the words weren't there. A restart has to land in the commit that takes the rows out, and the INSERTs after it in
+/// its transaction to count anew before that, which numbers handed out by the block on every node don't do.
+pub(crate) async fn restartable(lake: &Lake, table: &str) -> Result<()> {
+    if crate::temp::own(&Stmt::Delete(table.to_string(), None)) {
+        return Ok(()); // (the session's own: it has no identity, and hides a table of the lake by its name)
+    }
+    let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { return Ok(()) }; // (the TRUNCATE says why)
+    let Some(m) = crate::write::entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) };
+    let Some((column, sequence)) = columns(&m).find_map(|c| Some((&c.name, &c.identity.as_ref()?.sequence))) else { return Ok(()) };
+    let there = if other.is_some() { " on a node of its own database" } else { "" };
+    let restart = format!("ALTER SEQUENCE {} RESTART", crate::text::name_text(sequence));
+    Err(crate::codes::coded("0A000", format!("TRUNCATE … RESTART IDENTITY of {table} is not supported yet: the numbers of its column {column} would go on. Run the TRUNCATE without RESTART IDENTITY, then {restart}{there}")))
 }
 
 /// Does `sql` call `nextval` or `setval`? (A materialized view can't: its fill and every write
@@ -504,13 +538,20 @@ pub fn calls(sql: &str) -> bool {
 static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bnextval\s*\(\s*'((?:[^']|'')*)'\s*(?:::\s*regclass\s*)?\)").expect("a regex"));
 
 /// `nextval('s')` in a default, or Postgres's `nextval('s'::regclass)`: the names it takes values from.
-pub(crate) fn named(expr: &str) -> Vec<String> { NAMED.captures_iter(expr).map(|c| object_of(&c[1].replace("''", "'"))).collect() }
+pub(crate) fn named(expr: &str) -> Vec<String> { NAMED.captures_iter(expr).map(|c| named_in(&c[1])).collect() }
+
+/// The sequence a string in SQL's text names (its quotes doubled), as the catalog has it: `public` said or not, as a dump says it.
+fn named_in(quoted: &str) -> String {
+    let name = object_of(&quoted.replace("''", "'"));
+    let (schema, own) = crate::text::split(&name);
+    crate::text::join(schema, own)
+}
 
 /// A default that takes a sequence's value as Postgres shows one, `nextval('s'::regclass)`, the sequence with its schema unless its
 /// name alone (`bare`, of a schema and a name) reads as it. None: it takes none.
 pub(crate) fn shown(expr: &str, bare: impl Fn(&str, &str) -> bool) -> Option<String> {
     let said = NAMED.replace_all(expr, |c: &regex::Captures| {
-        let name = object_of(&c[1].replace("''", "'"));
+        let name = named_in(&c[1]);
         let (schema, short) = crate::text::split(&name);
         let own = crate::objects::ident(short);
         let own = if bare(schema, short) { own } else { format!("{}.{own}", crate::objects::ident(schema)) };
@@ -539,7 +580,7 @@ pub async fn taken(lake: &Lake, defaults: &[String], scope: &crate::rights::Scop
 
 /// A default with each `nextval('s')` replaced by the next value taken for it.
 pub fn put(expr: &str, taken: &mut HashMap<String, std::collections::VecDeque<i64>>) -> String {
-    NAMED.replace_all(expr, |c: &regex::Captures| match taken.get_mut(&object_of(&c[1].replace("''", "'"))).and_then(|q| q.pop_front()) {
+    NAMED.replace_all(expr, |c: &regex::Captures| match taken.get_mut(&named_in(&c[1])).and_then(|q| q.pop_front()) {
         Some(v) => v.to_string(),
         None => c[0].to_string(),
     }).into_owned()
@@ -554,11 +595,16 @@ pub async fn named_exist(lake: &Lake, expr: &str) -> Result<()> {
     Ok(())
 }
 
-/// A table's column whose default takes values from the sequence (`table.column`), if one does.
-async fn used_by(lake: &Lake, name: &str) -> Result<Option<String>> {
-    for (table, m) in crate::store::TABLES.all(&lake.cat).await? {
-        if let Some(c) = m.list().columns.iter().find(|c| c.identity.is_none() && c.default.as_ref().is_some_and(|e| named(e).iter().any(|n| n == name))) {
-            return Ok(Some(format!("{table}.{}", c.name)));
+/// A table and its column whose default takes values from the sequence, as the statement reads them (`read_as`), if one does.
+async fn used_by(lake: &Lake, name: &str) -> Result<Option<(String, String)>> {
+    let mut tables = takers(lake, name).await?;
+    tables.extend(crate::txn::own_tables_in(lake).0);
+    for table in tables {
+        let Some(m) = read_as(lake, &table).await? else { continue };
+        let takes = columns(&m).find(|c| c.identity.is_none() && c.default.as_ref().is_some_and(|e| named(e).iter().any(|n| n == name)));
+        if let Some(c) = takes {
+            let column = c.name.clone();
+            return Ok(Some((table, column)));
         }
     }
     Ok(None)
@@ -635,19 +681,22 @@ pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scop
         b.next = b.next.wrapping_add(k as i64 * b.step); // (past the block's end only when it's used up)
     }
     if let (Some(session), Some(last)) = (crate::temp::here(), out.last()) {
-        Moved { sequence: name, id: s.object_id, value: *last }.kept(&session);
+        Moved { sequence: name, id: s.object_id, value: *last, set: false }.kept(&session);
     }
     Ok(out)
 }
 
-/// A sequence a session's `nextval` moved: the last value it gave, for `currval`, and the last of the session's (`Session::moved`)
-/// for `lastval`.
+/// A sequence a session moved: the last value its `nextval` gave or its `setval` set as given, for `currval`, and the last one its
+/// `nextval` moved (the last of `Session::moved`) for `lastval`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Moved {
     pub sequence: String,
     #[serde(default, skip_serializing_if = "ObjectId::is_empty")]
     pub id: ObjectId,
     pub value: i64,
+    /// `setval`'s, with no `nextval` of the session's before it: `lastval()`, the last of `nextval`'s, doesn't answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub set: bool,
 }
 
 impl Moved {
@@ -661,11 +710,19 @@ impl Moved {
         }
     }
 
-    /// `session` keeps it, as the last it moved, in place of what it kept of the same sequence.
+    /// `session` keeps it, as the last it moved, in place of what it kept of the same sequence; a `setval`'s value (`set`) in the
+    /// place of the one kept, or before every one `nextval` moved: as in Postgres, it says what `lastval()` answers only where the
+    /// session's last `nextval` was of the same sequence.
     pub fn kept(self, session: &crate::temp::Named) {
         let _ = session.at.with(&session.name, false, |x| {
-            x.moved.retain(|m| !m.of(&self.sequence, &self.id));
-            x.moved.push(self);
+            match (self.set, x.moved.iter_mut().find(|m| m.of(&self.sequence, &self.id))) {
+                (true, Some(there)) => there.value = self.value,
+                (true, None) => x.moved.insert(0, self),
+                (false, _) => {
+                    x.moved.retain(|m| !m.of(&self.sequence, &self.id));
+                    x.moved.push(self);
+                }
+            }
             Ok(())
         });
     }
@@ -697,69 +754,282 @@ pub fn told(answer: &mut Value, ours: bool) {
     }
 }
 
-/// `currval('s')` and `lastval()` in `stmts`, the change `sql` of `table` for the leader (`change::for_leader`), written in as the
-/// numbers this session has: there it runs in a session of its own (`telling`), which has the numbers the change takes alone.
-/// Refused (0A000) where the change itself moves the sequence asked of (`own`: the table is this lake's, whose sequences are the
-/// session's): what each row would answer goes by the order they are taken in, which only the leader knows.
-pub async fn known(lake: &Lake, own: bool, table: &str, sql: &str, mut stmts: Vec<ast::Statement>, scope: &crate::rights::Scope) -> Result<Vec<ast::Statement>> {
-    if !crate::text::contains_any_ci(sql, &["currval", "lastval"]) {
-        return Ok(stmts);
-    }
-    fn asked(e: &ast::Expr) -> Option<&ast::Function> {
-        let ast::Expr::Function(f) = e else { return None };
-        let name = &f.name.0.last()?.as_ident()?.value;
-        ["currval", "lastval"].iter().any(|n| name.eq_ignore_ascii_case(n)).then_some(f)
-    }
-    let mut said: Vec<(String, String)> = vec![]; // (each call, and the name it gives)
-    let _ = crate::walk::visit_expressions(&stmts, |e| {
-        if let Some(f) = asked(e) {
-            let (call, name) = (crate::text::print(e), crate::text::print(&f.args));
+/// Does this text name `currval` or `lastval` (or hold a string that does)? The look every INSERT that takes numbers has, before any
+/// at its tree.
+pub(crate) fn asks(sql: &str) -> bool { crate::text::contains_any_ci(sql, &["currval", "lastval"]) }
+
+/// A call of `currval(…)` or `lastval()`. (`currval()` and `lastval('s')` are neither's: the planner refuses them.)
+fn asking(e: &ast::Expr) -> Option<&ast::Function> {
+    let ast::Expr::Function(f) = e else { return None };
+    let bare = matches!(&f.args, ast::FunctionArguments::List(l) if l.args.is_empty());
+    let name = &f.name.0.last()?.as_ident()?.value;
+    name.eq_ignore_ascii_case(if bare { "lastval" } else { "currval" }).then_some(f)
+}
+
+/// The calls of `currval` and `lastval()` in `of`, each once by its text, with the text of its argument (`lastval()`'s: `()`).
+fn asked_in<V: ast::Visit>(of: &V) -> Vec<(String, String)> {
+    let mut said: Vec<(String, String)> = vec![];
+    let _ = crate::walk::visit_expressions(of, |e| {
+        if let Some(f) = asking(e) {
+            let call = crate::text::print(e);
             if !said.iter().any(|(c, _)| *c == call) {
-                said.push((call, if name == "()" { "NULL".into() } else { name }));
+                said.push((call, crate::text::print(&f.args)));
             }
         }
         ControlFlow::<()>::Continue(())
     });
-    if said.is_empty() {
-        return Ok(stmts); // (a name or a string alone)
+    said
+}
+
+/// What a call asks of.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Asked {
+    /// `lastval()`: whichever sequence moved last.
+    Last,
+    /// `currval`'s sequence, as the catalog has it.
+    Of(String),
+    /// `currval(NULL)`: NULL.
+    Null,
+}
+
+/// What each call `of` has asks of, by its text: an argument is read as SQL reads it (`pg_get_serial_sequence('t', 'id')`).
+pub(crate) async fn asked_of<V: ast::Visit>(lake: &Lake, of: &V, scope: &crate::rights::Scope) -> Result<HashMap<String, Asked>> {
+    let (last, named): (Vec<_>, Vec<_>) = asked_in(of).into_iter().partition(|(_, name)| name == "()");
+    let mut asks: HashMap<String, Asked> = last.into_iter().map(|(call, _)| (call, Asked::Last)).collect();
+    if named.is_empty() {
+        return Ok(asks);
     }
-    let words = crate::text::words_of(sql);
-    let (any, moves) = match own {
-        true if calls(sql) => (true, vec![]),
-        true if words.contains("insert") || words.contains("default") => (false, lake.cat.meta(&table_key(table)).await?.map(|m| takes_from(&m)).unwrap_or_default()),
-        _ => (false, vec![]),
-    };
-    let read = said.iter().enumerate().map(|(i, (call, name))| format!("{call} AS v{i}, CAST({name} AS TEXT) AS n{i}")).collect::<Vec<_>>().join(", ");
+    let read = named.iter().enumerate().map(|(i, (_, name))| format!("CAST({name} AS TEXT) AS n{i}")).collect::<Vec<_>>().join(", ");
     let read = format!("SELECT {read}");
     let ctx = crate::query::session_for(lake, &read, "", None, scope).await?;
     let rows = ctx.sql(&crate::sys::planned(&read)?).await?.collect().await?;
-    let row = rows.iter().find(|b| b.num_rows() > 0).context("a row of the session's numbers")?;
-    let mut numbers: HashMap<String, i64> = HashMap::new();
-    for (i, (call, _)) in said.into_iter().enumerate() {
-        let names = datafusion::arrow::compute::cast(row.column(2 * i + 1), &DataType::Utf8)?;
-        let moved = match names.is_valid(0) {
-            true => moves.contains(&meant(lake, &object_of(names.as_string::<i32>().value(0))).await?.0),
-            false => !moves.is_empty(),
+    let row = rows.iter().find(|b| b.num_rows() > 0).context("a row of the sequences' names")?;
+    for (i, (call, _)) in named.into_iter().enumerate() {
+        let name = datafusion::arrow::compute::cast(row.column(i), &DataType::Utf8)?;
+        let asked = match name.is_valid(0) {
+            true => Asked::Of(meant(lake, &object_of(name.as_string::<i32>().value(0))).await?.0),
+            false => Asked::Null,
         };
-        if any || moved {
-            return Err(crate::codes::coded("0A000", format!("{call} in a change that takes a number of its own from a sequence, sent to the lake's leader: which of the two it means goes by the order they are taken in. SELECT {call} before it and write that number, or run it on the leader")));
-        }
-        numbers.insert(call, row.column(2 * i).as_primitive::<Int64Type>().value(0));
+        asks.insert(call, asked);
     }
-    let _ = crate::walk::visit_expressions_mut(&mut stmts, |e| {
-        if let Some(v) = asked(e).and_then(|_| numbers.get(&crate::text::print(&*e))) {
-            let digits = ast::Expr::value(ast::Value::Number(v.unsigned_abs().to_string(), false));
-            *e = match *v < 0 {
-                true => ast::Expr::Nested(Box::new(ast::Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr: Box::new(digits) })),
-                false => digits,
+    Ok(asks)
+}
+
+/// Where a call in an INSERT's rows of `VALUES` finds its number (`places`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Number {
+    /// The session's, from before the statement.
+    Before,
+    /// The `n`th (from 0) the statement takes of a sequence for a DEFAULT, in the order `taken` has them.
+    Taken(String, usize),
+    /// One of a `nextval` or `setval` written in the rows, known as they run.
+    Theirs,
+}
+
+/// A call in an INSERT's rows: its row, its place in the row as written, its text, and where its number is.
+pub(crate) type Place = (usize, usize, String, Number);
+
+/// Where each call in `v`, rows of `VALUES` for `m`, finds its number, as Postgres works them out: a lone row column by column in
+/// the table's order, a DEFAULT's `nextval` in its column's turn, so `lastval()` before a serial key is the parent's and
+/// after it the row's own; several rows one after another, each as written and then the columns it leaves out, so a row's
+/// `lastval()` is the number of the row before it. `names`: the columns the rows give; `columns`: the order the rows are made whole in
+/// (`rules::rows::whole_for`), which `taken` hands its numbers out by; `asked`: `asked_of` the rows.
+pub(crate) fn places(m: &TableMeta, v: &ast::Values, names: &[String], columns: &[String], asked: &HashMap<String, Asked>) -> Vec<Place> {
+    let order = crate::rules::rows::row_columns(m.sql_order(), names);
+    let default = |c: &str| crate::rules::rows::default_sql(m, c);
+    let given = |c: &str| names.iter().position(|n| n == c);
+    // (a key GENERATED ALWAYS too: DEFAULT is all several rows may give it, and Postgres takes it for left out)
+    let left_out = |c: &str| given(c).is_none() || m.stored(c).and_then(|s| m.col(s)?.identity.as_ref()).is_some_and(|i| i.always);
+    let (mut handed, mut out): (HashMap<String, usize>, Vec<Place>) = Default::default();
+    // (the session's last, each sequence the rows moved so far, and any other one)
+    let (mut last, mut moved, mut other) = (Number::Before, HashMap::<String, Number>::new(), Number::Before);
+    for (n, row) in v.rows.iter().enumerate() {
+        let mut takes: HashMap<&str, Vec<(String, usize)>> = HashMap::new(); // (what each column's DEFAULT takes in this row)
+        for c in columns.iter().filter(|c| given(c).is_none_or(|i| crate::rules::rows::holds_default(&row[i]))) {
+            for s in default(c).iter().flat_map(|d| named(d)) {
+                let nth = handed.entry(s.clone()).or_default();
+                takes.entry(c.as_str()).or_default().push((s, *nth));
+                *nth += 1;
+            }
+        }
+        let turns: Vec<&String> = match v.rows.len() {
+            1 => order.iter().collect(),
+            _ => names.iter().filter(|c| !left_out(c)).chain(order.iter().filter(|c| left_out(c))).collect(),
+        };
+        for c in turns {
+            if let Some(i) = given(c).filter(|i| !crate::rules::rows::holds_default(&row[*i])) {
+                if calls(&crate::text::print(&row[i])) {
+                    (last, other) = (Number::Theirs, Number::Theirs);
+                    moved.clear();
+                }
+                for (call, _) in asked_in(&row[i]) {
+                    let number = match asked.get(&call) {
+                        Some(Asked::Last) => last.clone(),
+                        Some(Asked::Of(s)) => moved.get(s).unwrap_or(&other).clone(),
+                        Some(Asked::Null) | None => Number::Before,
+                    };
+                    out.push((n, i, call, number));
+                }
+            }
+            for (s, nth) in takes.remove(c.as_str()).into_iter().flatten() {
+                last = Number::Taken(s.clone(), nth);
+                moved.insert(s.clone(), Number::Taken(s, nth));
+            }
+        }
+    }
+    out
+}
+
+/// The session's own numbers now, for the `calls` among `asked`: NULL for `currval(NULL)`; 55000 for one that has none.
+pub(crate) async fn before(lake: &Lake, asked: &HashMap<String, Asked>, calls: &[&String]) -> Result<HashMap<String, Option<i64>>> {
+    let mut numbers = HashMap::new();
+    for call in calls.iter().copied() {
+        let (Some(asks), false) = (asked.get(call), numbers.contains_key(call)) else { continue };
+        let session = crate::temp::here().with_context(|| format!("{call} is a session's: a Postgres connection's, or a client's (x-pondra-session)"))?;
+        let number = match asks {
+            Asked::Null => None,
+            Asked::Last => Some(current(lake, &session, None).await?),
+            Asked::Of(s) => Some(current(lake, &session, Some(&crate::text::name_text(s))).await?),
+        };
+        numbers.insert(call.clone(), number);
+    }
+    Ok(numbers)
+}
+
+/// The calls answered from before the statement (`before`).
+pub(crate) fn from_before(places: &[Place]) -> Vec<&String> { places.iter().filter(|p| p.3 == Number::Before).map(|p| &p.2).collect() }
+
+/// The values of `v`'s rows that ask (`places`), each with its row and its place there and its numbers written in: the session's
+/// (`before`), and those the statement took (`taken`). One without a number here keeps its call.
+pub(crate) fn answered(v: &ast::Values, places: &[Place], before: &HashMap<String, Option<i64>>, taken: &HashMap<String, std::collections::VecDeque<i64>>) -> Vec<(usize, usize, ast::Expr)> {
+    let mut each: std::collections::BTreeMap<(usize, usize), HashMap<String, Option<i64>>> = Default::default();
+    for (row, i, call, number) in places {
+        let number = match number {
+            Number::Before => before.get(call).copied(),
+            Number::Taken(s, nth) => taken.get(s).and_then(|q| q.get(*nth)).map(|v| Some(*v)),
+            Number::Theirs => None,
+        };
+        if let Some(number) = number {
+            each.entry((*row, *i)).or_default().insert(call.clone(), number);
+        }
+    }
+    let one = |((row, i), numbers): ((usize, usize), HashMap<String, Option<i64>>)| {
+        let mut e = v.rows[row][i].clone();
+        written(&mut e, &numbers);
+        (row, i, e)
+    };
+    each.into_iter().map(one).collect()
+}
+
+/// `of` with each call that has a number in `numbers` as that number.
+pub(crate) fn written<V: ast::VisitMut>(of: &mut V, numbers: &HashMap<String, Option<i64>>) {
+    let _ = crate::walk::visit_expressions_mut(of, |e| {
+        if let Some(v) = asking(e).and_then(|_| numbers.get(&crate::text::print(&*e))) {
+            let digits = |v: i64| ast::Expr::value(ast::Value::Number(v.unsigned_abs().to_string(), false));
+            *e = match *v {
+                None => ast::Expr::value(ast::Value::Null),
+                Some(v) if v < 0 => ast::Expr::Nested(Box::new(ast::Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr: Box::new(digits(v)) })),
+                Some(v) => digits(v),
             };
         }
         ControlFlow::<()>::Continue(())
     });
+}
+
+/// Do `query`'s rows, an INSERT's without a column list, ask for a number where its table `m` takes some for its DEFAULTs? Then each
+/// value's place says which it is (`places`), so its columns are named (`write::in_sql_order`).
+pub(crate) fn asks_among(m: &TableMeta, query: &str) -> bool { columns(m).any(|c| c.default.as_deref().is_some_and(calls)) && asks(query) }
+
+/// `currval('s')` and `lastval()` in `stmts`, the change `sql` of `table` for the leader (`change::for_leader`), written in as the
+/// numbers this session has: there it runs in a session of its own (`telling`), which has the numbers the change takes alone.
+/// In an INSERT's rows of VALUES, one that is the number of a DEFAULT before it (`places`) stays for the leader, which takes them
+/// (`write::whole_of`). Refused (0A000) is what goes by the order the change's own numbers are taken in, which only the leader knows
+/// (`own`: the table is this lake's, whose sequences are the session's): one beside a `nextval` written in the change, and one outside
+/// an INSERT's rows of a sequence the change takes from.
+pub async fn known(lake: &Lake, own: bool, table: &str, sql: &str, mut stmts: Vec<ast::Statement>, scope: &crate::rights::Scope) -> Result<Vec<ast::Statement>> {
+    if !asks(sql) {
+        return Ok(stmts);
+    }
+    let asked = asked_of(lake, &stmts, scope).await?;
+    if asked.is_empty() {
+        return Ok(stmts); // (a name or a string alone)
+    }
+    let refused = |call: &str| crate::codes::coded("0A000", format!("{call} in a change that takes a number of its own from a sequence, sent to the lake's leader: which of the two it means goes by the order they are taken in. SELECT {call} before it and write that number, or run it on the leader"));
+    if let (true, Some(call)) = (own && calls(sql), asked.keys().next()) {
+        return Err(refused(call));
+    }
+    let meta = if own { lake.cat.meta(&table_key(table)).await? } else { None };
+    let words = crate::text::words_of(sql);
+    let fills = words.contains("insert") || words.contains("default"); // (a MERGE's INSERT; SET c = DEFAULT)
+    // (an INSERT's rows have an order of their own: they are taken out, and put back once the rest of the statement is written)
+    let mut rows = None;
+    let moves = match (stmts.as_mut_slice(), &meta) {
+        ([ast::Statement::Insert(insert)], Some(m)) => match insert.source.take() {
+            Some(mut query) => {
+                let moves = in_rows(lake, m, &insert.columns, &mut query, &asked).await?;
+                rows = Some(query);
+                moves
+            }
+            None => vec![],
+        },
+        (_, Some(m)) if fills => takes_from(m),
+        _ => vec![],
+    };
+    let rest = asked_in(&stmts);
+    for (call, _) in &rest {
+        let moved = match &asked[call] {
+            Asked::Last => !moves.is_empty(),
+            Asked::Of(s) => moves.contains(s),
+            Asked::Null => false,
+        };
+        if moved {
+            return Err(refused(call));
+        }
+    }
+    let numbers = before(lake, &asked, &rest.iter().map(|(call, _)| call).collect::<Vec<_>>()).await?;
+    written(&mut stmts, &numbers);
+    if let (Some(rows), [ast::Statement::Insert(insert)]) = (rows, stmts.as_mut_slice()) {
+        insert.source = Some(rows);
+    }
     Ok(stmts)
 }
 
-/// `currval(name)`, the session's last `nextval` of the sequence, by whatever name; or `lastval()` (no name), its last of any.
+/// The session's numbers written into the rows `query` of an INSERT into `m` that names the columns `list` (`known`), where they are
+/// its answers. The sequences the rows' DEFAULTs take from. (A query's rows are worked out before their DEFAULTs, `whole_of`.)
+async fn in_rows(lake: &Lake, m: &TableMeta, list: &[ast::ObjectName], query: &mut ast::Query, asked: &HashMap<String, Asked>) -> Result<Vec<String>> {
+    use crate::rules::rows;
+    let list: Vec<String> = list.iter().map(crate::text::object).collect();
+    let order = rows::row_columns(m.sql_order(), &list);
+    let names = if list.is_empty() { crate::write::implicit(&order, rows::query_width(query)).to_vec() } else { list };
+    let default = |c: &str| rows::default_sql(m, c);
+    let Some(v) = rows::values_of(query) else {
+        let rows = asked_in(query);
+        let calls: Vec<&String> = rows.iter().map(|(call, _)| call).collect();
+        let numbers = before(lake, asked, &calls).await?;
+        written(query, &numbers);
+        return Ok(order.iter().filter(|c| !names.contains(c)).filter_map(|c| default(c)).flat_map(|d| named(&d)).collect());
+    };
+    let takes = |c: &String| match names.iter().position(|n| n == c) {
+        Some(i) => v.rows.iter().any(|r| r.get(i).is_some_and(rows::holds_default)),
+        None => true,
+    };
+    let moves = order.iter().filter(|c| takes(c)).filter_map(|c| default(c)).flat_map(|d| named(&d)).collect();
+    if v.rows.iter().any(|r| r.len() != names.len()) {
+        return Ok(moves); // (the leader says it, 42601)
+    }
+    let columns = rows::row_columns(m.logical_columns().into_iter().map(|(c, _)| c), &names);
+    let places = places(m, v, &names, &columns, asked);
+    let numbers = before(lake, asked, &from_before(&places)).await?;
+    let told = answered(v, &places, &numbers, &HashMap::new());
+    if let ast::SetExpr::Values(v) = query.body.as_mut() {
+        for (row, i, e) in told {
+            v.rows[row][i] = e;
+        }
+    }
+    Ok(moves)
+}
+
+/// `currval(name)`, the session's last `nextval` of the sequence or `setval` to a value given, by whatever name; or `lastval()` (no name), its last of any.
 /// A sequence whose table is gone is refused as `nextval` refuses it (`meant`).
 async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) -> Result<i64> {
     if session.name == crate::temp::SENT {
@@ -774,7 +1044,7 @@ async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) 
             let last = moved.iter().rfind(|m| m.of(&name, &s.object_id));
             last.map(|m| m.value).ok_or_else(|| undefined(&format!("currval of sequence \"{}\"", crate::text::split(&name).1)))
         }
-        None => match moved.last() {
+        None => match moved.last().filter(|m| !m.set) {
             Some(last) if stands(lake, last).await? => Ok(last.value),
             _ => Err(undefined("lastval")), // (nothing moved, or that one was dropped since, or its table: as Postgres says it)
         },
@@ -817,12 +1087,16 @@ pub(crate) async fn row(lake: &Lake, name: &str, scope: &crate::rights::Scope) -
 pub(crate) fn read_by<'a>(scope: &crate::rights::Scope, tables: impl IntoIterator<Item = &'a str>) -> bool { scope.whole() || tables.into_iter().any(|t| scope.knows(t)) }
 
 /// `setval('s', value [, is_called])`: the sequence's next value is the one after `value` (or
-/// `value` itself when not called). Every node's block from before goes.
+/// `value` itself when not called). Every node's block from before goes. A value set as given is the session's `currval`, as in
+/// Postgres; one yet to be given leaves it as it was.
 async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::rights::Scope) -> Result<i64> {
     let (name, s) = meant(lake, name).await?;
     may_move(lake, &name, &s, true, scope).await?;
     submit(lake, Op::Set { name: name.clone(), value, called }).await?;
     lake.state::<Blocks>()?.0.lock().await.remove(&name);
+    if let (true, Some(session)) = (called, crate::temp::here()) {
+        Moved { sequence: name, id: s.object_id, value, set: true }.kept(&session);
+    }
     Ok(value)
 }
 
@@ -927,8 +1201,7 @@ async fn in_takers<T>(lake: &Lake, read: impl FnOnce(&HashMap<String, Vec<String
 
 /// The sequences a table takes values from: its identity columns' and those its defaults name.
 fn takes_from(m: &TableMeta) -> Vec<String> {
-    let columns = m.list().columns.iter();
-    let mut of: Vec<String> = columns.flat_map(|c| c.identity.iter().map(|i| i.sequence.clone()).chain(c.default.iter().flat_map(|e| named(e)))).collect();
+    let mut of: Vec<String> = columns(m).flat_map(|c| c.identity.iter().map(|i| i.sequence.clone()).chain(c.default.iter().flat_map(|e| named(e)))).collect();
     of.sort();
     of.dedup();
     of
@@ -987,10 +1260,10 @@ impl AsyncScalarUDFImpl for Current {
     async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
         let Some(session) = crate::temp::here().or(self.session.clone()) else { return exec_err!("{} is a session's: a Postgres connection's, or a client's (x-pondra-session)", self.name()) };
         let names = args.args.first().map(|a| datafusion::arrow::compute::cast(&a.to_array(args.number_rows)?, &DataType::Utf8).map_err(datafusion::error::DataFusionError::from)).transpose()?;
-        let mut out = vec![];
-        for i in 0..args.number_rows {
+        let mut out = vec![None; args.number_rows]; // (a NULL name, a NULL value)
+        for i in (0..args.number_rows).filter(|i| names.as_ref().is_none_or(|n| n.is_valid(*i))) {
             let name = names.as_ref().map(|n| n.as_string::<i32>().value(i));
-            out.push(crate::temp::SESSION.scope(Some(session.clone()), current(&self.lake, &session, name)).await.map_err(crate::codes::for_datafusion)?); // (its transaction's own tables: `gone_with`)
+            out[i] = Some(crate::temp::SESSION.scope(Some(session.clone()), current(&self.lake, &session, name)).await.map_err(crate::codes::for_datafusion)?); // (its transaction's own tables: `gone_with`)
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
     }
@@ -1050,10 +1323,10 @@ impl AsyncScalarUDFImpl for Counter {
         }
         let values = crate::casts::into(&arrays[1], &DataType::Int64)?; // (a value with a fraction rounds, as every cast into an integer does: `setval(s, 2.5)` sets 3)
         let called = arrays.get(2).map(|c| datafusion::arrow::compute::cast(c, &DataType::Boolean)).transpose()?;
-        let mut out = vec![];
-        for i in 0..rows {
+        let mut out = vec![None; rows]; // (a NULL among its values sets nothing and gives NULL, as Postgres's: it is STRICT)
+        for i in (0..rows).filter(|i| names.is_valid(*i) && values.is_valid(*i) && called.as_ref().is_none_or(|c| c.is_valid(*i))) {
             let called = called.as_ref().is_none_or(|c| c.as_boolean().value(i));
-            out.push(crate::temp::SESSION.scope(session.clone(), set(&self.lake, &object_of(names.value(i)), values.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(i), called, &scope)).await.map_err(err)?);
+            out[i] = Some(crate::temp::SESSION.scope(session.clone(), set(&self.lake, &object_of(names.value(i)), values.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(i), called, &scope)).await.map_err(err)?);
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
     }
@@ -1148,7 +1421,7 @@ mod tests {
         let change = async {
             let here = crate::temp::here().expect("a session");
             assert!(!Arc::ptr_eq(&here.at, &nodes), "a map of its own");
-            super::Moved { sequence: "s".into(), id: Default::default(), value: 3 }.kept(&here);
+            super::Moved { sequence: "s".into(), id: Default::default(), value: 3, set: false }.kept(&here);
             for name in [None, Some("s")] {
                 let e = super::current(&lake, &here, name).await.expect_err("the change's own number is not the asker's");
                 assert_eq!(crate::codes::of(&e), "0A000", "{name:?}: {e:#}");

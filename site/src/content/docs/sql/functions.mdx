@@ -586,9 +586,9 @@ read it and move it.
 | Function | Returns |
 |---|---|
 | `nextval('s')` | the next value of sequence `s`, and moves the sequence on |
-| `currval('s')` | the value this session's last `nextval('s')` gave, whichever of its names each says (`s`, `public.s`). It is an error (`55000`) before that session's first `nextval`, and outside a session |
-| `lastval()` | the value this session's last `nextval` gave, of any sequence: the key an `INSERT` just took from its default, as Postgres's drivers ask for it. It is an error (`55000`) before the first, and once that sequence is dropped. An upsert into a table that numbers its own rows refuses it (`0A000`) on a node that isn't the leader: name the sequence, `currval('s')` |
-| `setval('s', n)` | `n`, and the next value becomes the one after `n`. `setval('s', n, false)` returns `n` too, and the next value is `n` |
+| `currval('s')` | the value this session's last `nextval('s')` gave, or its last `setval('s', n)` set, whichever of its names each says (`s`, `public.s`). It is an error (`55000`) before that session's first of either, and outside a session |
+| `lastval()` | the value this session's last `nextval` gave, of any sequence: the key an `INSERT` just took from its default, as Postgres's drivers ask for it. It is an error (`55000`) before the first, and once that sequence is dropped. In an `INSERT`'s row it is worked out in its place, as in Postgres: before the column that takes a number it is the number from before (a parent's key), after it the row's own. The `DO UPDATE` of an upsert that takes a number refuses it (`0A000`) on a node that isn't the leader: name the sequence, `currval('s')` |
+| `setval('s', n)` | `n`, and the next value becomes the one after `n`. `setval('s', n, false)` returns `n` too, the next value is `n`, and `currval` stays as it was |
 
 A session is a Postgres connection, or a client that sends an `x-pondra-session` header (of 8 to
 128 letters, digits, `-` or `_`). A Python connection is one session, so `currval` works on the

@@ -2059,7 +2059,7 @@ mod tests {
             let kept = |f: fn(&crate::temp::Session) -> bool| crate::temp::peek(&s, |x| Some(f(x))).unwrap_or(false);
             let fill = || {
                 set(&s, "language", "spark".into(), false).unwrap();
-                crate::seq::Moved { sequence: "s".into(), id: Default::default(), value: 1 }.kept(&crate::temp::here().unwrap());
+                crate::seq::Moved { sequence: "s".into(), id: Default::default(), value: 1, set: false }.kept(&crate::temp::here().unwrap());
             };
             fill();
             discard(&s, ast::DiscardObject::SEQUENCES).unwrap();
