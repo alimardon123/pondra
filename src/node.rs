@@ -6454,6 +6454,43 @@ mod tests {
         .await
     }
 
+    /// A row read by its key, or followed from the log, shows an INET as its text, as a query does (`TableMeta::marked`,
+    /// `Point::new`): each door that reads rows of a table by these had the address as its 17 bytes.
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_row_read_by_its_key_or_followed_shows_an_inet_as_its_text() {
+        use futures::TryStreamExt;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE leases (k INT PRIMARY KEY, ip INET)",
+                "INSERT INTO leases VALUES (1, '10.0.0.1')",
+                "CREATE TABLE tops (k INT PRIMARY KEY, ip INET, ts BIGINT) WITH (order_by = 'ts')",
+                "INSERT INTO tops VALUES (1, '10.0.0.1', 5)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let by_key = crate::statement::key_row(&app.lake, "leases", "1", &node).await.unwrap();
+            assert_eq!(String::from_utf8(crate::answer::json_lines(&by_key).unwrap()).unwrap(), "{\"k\":1,\"ip\":\"10.0.0.1\"}\n");
+            let by_key = crate::statement::key_row(&app.lake, "tops", "1", &node).await.unwrap();
+            assert_eq!(String::from_utf8(crate::answer::json_lines(&by_key).unwrap()).unwrap(), "{\"k\":1,\"ip\":\"10.0.0.1\",\"ts\":5}\n");
+            for kind in [crate::follow::Kind::Rows, crate::follow::Kind::Changes] {
+                let rows = crate::follow::read(&app.lake, "leases", 0, app.lake.visible(), kind).await.unwrap();
+                let text = String::from_utf8(crate::answer::json_lines(&rows).unwrap()).unwrap();
+                assert!(text.contains("\"ip\":\"10.0.0.1\""), "{kind:?}: {text}");
+            }
+            let req = crate::routines::Request { sql: "SELECT ip AS a FROM leases WHERE k = 1".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("json"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            assert_eq!(String::from_utf8(answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap(), "[{\"a\":\"10.0.0.1\"}]");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A column named with a double quote (`b"c`, written `"b""c"`) reads and writes in every kind of table: plain, keyed (an
     /// UPDATE by it too), merge (two INSERTs of one key, their sum shown) and ordered (`order_by`). Each of the keyed, merge and
     /// ordered ones was refused or read wrong, as its name went into SQL text in double quotes with its own unescaped.
