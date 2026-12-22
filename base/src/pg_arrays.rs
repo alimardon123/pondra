@@ -162,12 +162,12 @@ fn coerce_remove(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     let [a, x] = arity::<2>(t, "array_remove")?;
     let a = list_type(&a, "array_remove", t)?;
     let e = item_of(&a);
-    // (a nested array is refused by its values, when one has items: `remove`)
-    if is_list(&e) {
-        return Ok(vec![a, x]);
+    // (Postgres refuses every array of arrays; an inner array is removed whole here)
+    if is_list(&e) && !is_list(&x) && !x.is_null() {
+        return Err(coded("0A000", "removing elements from multidimensional arrays is not supported"));
     }
     let u = union(&[e, x])?;
-    Ok(vec![with_leaf(&a, &u), u])
+    Ok(vec![DataType::new_list(u.clone(), true), u])
 }
 
 fn coerce_replace(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
@@ -177,25 +177,26 @@ fn coerce_replace(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     Ok(vec![with_leaf(&a, &u), u.clone(), u])
 }
 
+/// The items' type of an array of `e` with `x` put to it: an array takes an array of the same kind as an item, as DuckDB's
+/// does, and nothing else.
+fn pushed(e: DataType, x: DataType) -> anyhow::Result<DataType> {
+    if is_list(&e) && !is_list(&x) && !x.is_null() {
+        return Err(coded("22000", "argument must be empty or one-dimensional array"));
+    }
+    union(&[e, x])
+}
+
 fn coerce_append(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     let [a, x] = arity::<2>(t, "array_append")?;
     let a = list_type(&a, "array_append", t)?;
-    let e = item_of(&a);
-    if is_list(&e) {
-        return Err(coded("22000", "argument must be empty or one-dimensional array"));
-    }
-    let u = union(&[e, x])?;
+    let u = pushed(item_of(&a), x)?;
     Ok(vec![DataType::new_list(u.clone(), true), u])
 }
 
 fn coerce_prepend(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     let [x, a] = arity::<2>(t, "array_prepend")?;
     let a = list_type(&a, "array_prepend", t)?;
-    let e = item_of(&a);
-    if is_list(&e) {
-        return Err(coded("22000", "argument must be empty or one-dimensional array"));
-    }
-    let u = union(&[e, x])?;
+    let u = pushed(item_of(&a), x)?;
     Ok(vec![u.clone(), DataType::new_list(u, true)])
 }
 
@@ -331,12 +332,6 @@ fn same(vals: &dyn Array, x: &dyn Array) -> anyhow::Result<BooleanArray> {
 
 fn body_remove(args: &[ArrayRef]) -> anyhow::Result<ArrayRef> {
     let top = compact(list_arg(&args[0])?)?;
-    if is_list(&top.value_type()) {
-        if (0..top.len()).any(|i| top.is_valid(i) && top.value_length(i) > 0) {
-            return Err(coded("0A000", "removing elements from multidimensional arrays is not supported"));
-        }
-        return list_from(vec![0; top.len() + 1], top.values().slice(0, 0), top.nulls().cloned());
-    }
     let rows = rows_of(top.value_offsets());
     let eq = same(normal(top.values()).as_ref(), normal(&pick(&args[1], &rows)?).as_ref())?;
     // (a NULL row's items go: they are not the row's)
