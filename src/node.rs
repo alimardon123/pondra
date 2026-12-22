@@ -216,7 +216,7 @@ pub struct Native {
     settings: crate::settings::Values, // (the node's, which the processes it starts are handed: `lead_elsewhere`)
     host: Option<Host>, // (who is told of its failures and restarts, and takes its lake's moves: `Options::host`)
     claims: Arc<crate::node_state::Claims>, // (the node's: its restart says in them that it is coming back, `restart_with`)
-    node: std::sync::OnceLock<std::sync::Weak<crate::node_state::NodeState>>, // (the node it is the lifecycle of: its restart lets its requests answer first)
+    node: std::sync::OnceLock<(std::sync::Weak<crate::node_state::NodeState>, crate::spawns::End)>, // (the node it is the lifecycle of: its restart lets its requests answer first; and that node's end, which outlives it: `retired`)
     handed: AtomicBool, // (a node beside it leads or follows now: its own trouble ends it alone, never the node its host runs now)
 }
 
@@ -229,18 +229,17 @@ pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: 
     let claims = Arc::<crate::node_state::Claims>::default();
     let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default(), handed: Default::default() });
     let node = crate::node_state::NodeState::claiming(native.clone(), settings, claims, given);
-    let _ = native.node.set(Arc::downgrade(&node));
+    let _ = native.node.set((Arc::downgrade(&node), node.tasks.end()));
     node
 }
 
 impl Native {
     /// Is this node no longer the one its host runs? A node beside it leads or follows now (`handed`), or it was halted (its work ended:
     /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
-    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
-    fn retired(&self) -> bool {
-        // (a lifecycle whose node was never set is not retired: a test's Native; a node dropped or halted is)
-        self.handed.load(SeqCst) || self.node.get().is_some_and(|w| w.upgrade().is_none_or(|n| n.tasks.ended()))
-    }
+    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now. A node let
+    /// go of and never halted is not retired: `pondra sql` keeps only its guest's lifecycle to run again by, and a server of
+    /// many lakes the one its own loops stop the process by.
+    fn retired(&self) -> bool { self.handed.load(SeqCst) || self.node.get().is_some_and(|(_, end)| end.came()) }
 }
 
 impl crate::lifecycle::Lifecycle for Native {
@@ -257,7 +256,7 @@ impl crate::lifecycle::Lifecycle for Native {
             // was: nothing starts again here)
             std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
         }
-        let node = self.node.get().and_then(std::sync::Weak::upgrade);
+        let node = self.node.get().and_then(|(node, _)| node.upgrade());
         restart_with(self.guest, &self.claims, why, carried, self.host.as_ref(), node.as_deref())
     }
     fn hand_over(&self, why: &str, beside: crate::lifecycle::Beside) -> bool {
@@ -6327,13 +6326,45 @@ mod tests {
             let meta = crate::store::TableMeta::with_columns(vec![("x".into(), "Int64".into())]);
             let mut keys = vec![];
             for _ in 0..3 {
-                let (puts, _, aside) = crate::ddl::set_aside(&lake, "z", &meta, true, false, false).await.unwrap();
+                let (puts, _, aside) = crate::ddl::set_aside(&lake, "z", &meta, true, false, false, "pondra").await.unwrap();
                 lake.cat.commit(puts, &[]).await.unwrap();
                 keys.push(aside.expect("kept"));
             }
             let kept = crate::ddl::dropped(&lake).await.unwrap().into_iter().filter(|(n, _)| n == "z").count();
             assert_eq!(kept, 3, "each copy kept: {keys:?}");
             marks.abort();
+        })
+        .await
+    }
+
+    /// A table's kept copy says who set it aside (`ddl::Dropped::by`): the statement's own principal, never the task's caller,
+    /// here the node's own. So for a DROP, a CREATE OR REPLACE, an ALTER … SET USING, and a transaction's DROP: at its COMMIT,
+    /// with rows or alone, and at once before DDL that isn't kept (`txn::made_at_once`). The node's own drop says `pondra`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tables_kept_copy_names_who_set_it_aside() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let ann = crate::auth::Principal { name: "ann".into(), ..crate::auth::Principal::node() }.at("http", None);
+            for t in ["dropped", "replaced", "given", "alone", "with_rows", "at_once", "nodes", "stays"] {
+                run_sql(&app, &node, &format!("CREATE TABLE {t} (a INT)")).await.unwrap();
+            }
+            for (by, sql) in [
+                (&ann, "DROP TABLE dropped"),
+                (&ann, "CREATE OR REPLACE TABLE replaced (b INT)"),
+                (&ann, "ALTER TABLE given SET USING iceberg"),
+                (&ann, "BEGIN; DROP TABLE alone; COMMIT"),
+                (&ann, "BEGIN; INSERT INTO stays VALUES (1); DROP TABLE with_rows; COMMIT"),
+                (&ann, "BEGIN; DROP TABLE at_once; CREATE VIEW v AS SELECT 1 AS one; COMMIT"),
+                (&node, "BEGIN; DROP TABLE nodes; COMMIT"),
+            ] {
+                run_sql(&app, by, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let kept: Vec<(String, String)> = crate::ddl::dropped(&app.lake).await.unwrap().into_iter().map(|(n, d)| (n, d.by)).collect();
+            let want = [("alone", "ann"), ("at_once", "ann"), ("dropped", "ann"), ("given", "ann"), ("nodes", "pondra"), ("replaced", "ann"), ("with_rows", "ann")];
+            assert_eq!(kept, want.map(|(n, by)| (n.to_string(), by.to_string())));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
     }
@@ -12634,6 +12665,28 @@ mod tests {
         assert!(elsewhere.to_string().contains("s3://b/l"), "{elsewhere}");
     }
 
+    /// A lifecycle may be kept past its node: `pondra sql` runs a fenced statement again by one, and a server of many lakes
+    /// stops by one. A node only let go of still restarts and stops through it (each was silent from 12-20 to 12-22: the
+    /// fenced `pondra sql` ended with 101, nothing written and nothing said). A node that was halted first tells its host
+    /// nothing, gone or not.
+    #[test]
+    fn a_lifecycle_kept_past_its_node_still_restarts_unless_it_was_halted() {
+        for halted in [false, true] {
+            let (host, mut told) = super::Host::beside();
+            let node = super::native_with(false, crate::settings::Values::now(), Some(host), &Default::default());
+            let life = node.life.clone();
+            if halted {
+                node.tasks.abort_all();
+            }
+            drop(node);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> () { life.restart("a test's restart", &[]) })).expect_err("a restart doesn't return");
+            assert!(unwound.downcast_ref::<super::Restarting>().is_some(), "it unwinds with Restarting");
+            assert_eq!(matches!(told.events.try_recv(), Ok(super::Event::Restart(_))), !halted, "halted {halted}: is its host told of the restart?");
+            life.stop("a test's stop".into());
+            assert_eq!(matches!(told.events.try_recv(), Ok(super::Event::Failed(_))), !halted, "halted {halted}: is its host told of the stop?");
+        }
+    }
+
     /// A table's checks that don't fail a write (`TableMeta::expect`): `small` keeps a row it fails and counts it, `positive`
     /// leaves it out and keeps it in `pondra$rejects`. Given by hand, as no SQL words say them yet: the table's entry, the
     /// expectations' table, and the rejects' table, committed together.
@@ -18048,7 +18101,7 @@ mod tests {
             let written = crate::ddl::give_written(&app.lake, "t", "iceberg", &giving).await.unwrap();
             let committed = tokio::time::timeout(std::time::Duration::from_secs(30), run_sql(&app, &node, "BEGIN; INSERT INTO t VALUES (2); COMMIT")).await;
             committed.expect("the transaction ends: no hold kept across the give-out's gap").unwrap();
-            let out = crate::ddl::give_committed(&app.lake, &app.lock, "t", "iceberg", giving, written).await.unwrap();
+            let out = crate::ddl::give_committed(&app.lake, &app.lock, "t", "iceberg", giving, written, "pondra").await.unwrap();
             assert_eq!(out["kept_by"], "iceberg", "{out}");
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t ORDER BY a").await.unwrap(), "1\n2", "the row committed in its gap, given with the rest");
             marks.abort();

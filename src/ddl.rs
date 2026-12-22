@@ -793,10 +793,10 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             }
         }
         Ddl::Object(op) => crate::objects::apply(lake, op, &by.scope, &|d| apply(lake, d, by)).await,
-        Ddl::Entry { words, tree, .. } => crate::statements::carry_out(lake, &words, tree).await,
+        Ddl::Entry { words, tree, .. } => crate::statements::carry_out(lake, &words, tree, &by.user()).await,
         Ddl::Sequence(c) => crate::seq::apply(lake, c).await,
         Ddl::Index(c) => crate::index::apply(lake, c).await,
-        Ddl::Type(c) => crate::types::apply(lake, c).await,
+        Ddl::Type(c) => crate::types::apply(lake, c, &by.user()).await,
         Ddl::Constraint { table, change } => {
             let (other, table) = resolve(lake, &table).await?;
             ensure!(other.is_none(), "{table} is an attached lake's: change its constraints from a node of that lake");
@@ -838,11 +838,12 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
                 let outside = read_from_outside(lake, &name).await?;
                 ensure!(outside.is_empty(), still_used(&format!("schema {name}"), "read", &outside, None));
             }
+            let by = &by.user();
             // (each kept in its own record, and named in the schema's, so UNDROP SCHEMA brings them back with it)
             let (mut with, mut lost, mut keep_ms) = (vec![], vec![], KEEP_MS);
             for r in &routines {
                 let kind = lake.cat.get::<crate::expander::Routine>(&crate::routines::key(r)).await?.map(|r| r.kind_name());
-                crate::routines::drop(lake, r, true, Removal::Schema).await?;
+                crate::routines::drop(lake, r, true, Removal::Schema(by)).await?;
                 with.extend(kind.map(|k| (k.to_string(), r.clone())));
             }
             for v in &views {
@@ -850,7 +851,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
                     drop_view(lake, v, true, Removal::Replaced).await?;
                     continue;
                 }
-                match drop_view(lake, v, true, Removal::Schema).await? {
+                match drop_view(lake, v, true, Removal::Schema(by)).await? {
                     (_, Some(kind)) => with.push((kind.to_string(), v.clone())),
                     (out, None) if out["dropped"] == true => lost.push(j!({"kind": "view", "name": v, "why": "a topic's view isn't kept (its offsets would start over): make it again from its topic"})),
                     _ => {}
@@ -860,14 +861,14 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             // EMIT FINAL view's groups table already does. A user's `{v}_final` is the schema's own table)
             for t in tables.iter().filter(|t| !views.iter().any(|v| *t == v)) {
                 let meta = lake.cat.get::<TableMeta>(&table_key(t)).await?;
-                drop_table(lake, t, true, false, None, &tables).await?;
+                drop_table(lake, t, true, false, None, &tables, by).await?;
                 if let Some(m) = meta.filter(|m| keeps(t, m, false)) {
                     keep_ms = keep_ms.max(m.retention_secs.map_or(KEEP_MS, |s| s * 1000));
                     with.push(("table".to_string(), t.clone()));
                 }
             }
             let mut kept = crate::undrop::kept_as_long(lake, &with, keep_ms).await?; // (its views and routines as long as it)
-            kept.extend(crate::undrop::aside_with(lake, "schema", &name, &[schema_key(&name)], with, lost.clone(), keep_ms).await?);
+            kept.extend(crate::undrop::aside_with(lake, "schema", &name, &[schema_key(&name)], with, lost.clone(), keep_ms, by).await?);
             lake.cat.commit(kept, &[schema_key(&name)]).await?;
             let mut out = j!({"schema": name, "dropped": true});
             if !lost.is_empty() {
@@ -875,7 +876,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             }
             Ok(out)
         }
-        Ddl::DropTable { name, if_exists, purge, made_by } => drop_table(lake, &name, if_exists, purge, made_by.as_deref(), &[]).await,
+        Ddl::DropTable { name, if_exists, purge, made_by } => drop_table(lake, &name, if_exists, purge, made_by.as_deref(), &[], &by.user()).await,
         Ddl::Undrop { name } => undrop(lake, &new_name(lake, &name).await?, by).await,
         Ddl::UndropKept { kind, name } if kind == "database" => undrop_database(lake, &name.to_lowercase(), by).await,
         Ddl::UndropKept { kind, name } => crate::undrop::undrop(lake, &kind, &crate::undrop::named(lake, &kind, &name).await?, by).await,
@@ -895,7 +896,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             let name = new_name(lake, &name).await?;
             materialized(lake, &name, sql, options, text, by).await
         }
-        Ddl::DropView { name, if_exists } => Ok(drop_view(lake, &name, if_exists, Removal::User).await?.0),
+        Ddl::DropView { name, if_exists } => Ok(drop_view(lake, &name, if_exists, Removal::User(&by.user())).await?.0),
         Ddl::Attach { name, dir, read_only, endpoint } => {
             let had = lake.cat.get::<Attachment>(&attachment_key(&name)).await?;
             if !(had.is_some() && name.eq_ignore_ascii_case(EXTENSIONS_SCHEMA)) {
@@ -988,7 +989,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             }
             // (kept to be undropped, its folder as it was, under a mark: `undrop::LAKE_MARK`. A branch's pins in its
             // bases stay as long, so their files do: its base's sweep lets them go once its folder is gone)
-            let by = crate::auth::name();
+            let by = by.user();
             let dropped = match (lake.node.settings.get("PONDRA_SERVER_URL").map(str::to_string), &bases, &target) {
                 (Some(server), ..) => {
                     // (the server names a database by its folder: a branch's is `{here}_{name}`, not `name`)
@@ -1013,7 +1014,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             let attachment = [attachment_key(&name)];
             if lake.cat.get::<Attachment>(&attachment[0]).await?.is_some() {
                 let kept = match dropped["kept_until"].is_u64() {
-                    true => crate::undrop::aside(lake, "database", &name, &attachment).await?,
+                    true => crate::undrop::aside(lake, "database", &name, &attachment, &by).await?,
                     false => vec![],
                 };
                 lake.cat.commit(kept, &attachment).await?;
@@ -1027,17 +1028,17 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::AlterColumn { table, column, change } => alter_column(lake, &table, &column, change).await,
         Ddl::RenameTable { name, to, stays, binding } => rename(lake, &name, &to, stays, binding).await,
         Ddl::Swap { name, with } => swap(lake, &name, &with).await,
-        Ddl::ReplaceTable { name, staged, rewrite } => crate::replace::replace(lake, &name, &staged, rewrite.as_ref()).await,
+        Ddl::ReplaceTable { name, staged, rewrite } => crate::replace::replace(lake, &name, &staged, rewrite.as_ref(), &by.user()).await,
         Ddl::GiveOut { name, .. } => bail!("ALTER TABLE {name} SET USING …: given out on the leader, under its lock (`write::apply_once`)"),
         Ddl::CreateRoutine { name, routine, replace } => crate::routines::create(lake, &name, routine, replace, &by.scope).await,
-        Ddl::DropRoutine { name, if_exists } => crate::routines::drop(lake, &name, if_exists, Removal::User).await,
+        Ddl::DropRoutine { name, if_exists } => crate::routines::drop(lake, &name, if_exists, Removal::User(&by.user())).await,
         Ddl::CreateSecret { name, params, replace, if_not_exists } => crate::ext::create(lake, &name, params, replace, if_not_exists).await,
-        Ddl::DropSecret { name, if_exists, purge } => crate::ext::drop(lake, &name, if_exists, purge).await,
+        Ddl::DropSecret { name, if_exists, purge } => crate::ext::drop(lake, &name, if_exists, purge, &by.user()).await,
         Ddl::InstallExtension { name, record } => crate::extension::install(lake, &name, record).await,
         Ddl::UninstallExtension { name, if_exists } => crate::extension::uninstall(lake, &name, if_exists).await,
         Ddl::FetchExtension { name, .. } => anyhow::bail!("INSTALL {name} FROM is read by the node the statement reached, not the leader"),
         Ddl::CreateTask { name, task, replace } => crate::runs::create_task(lake, &name, task, replace).await,
-        Ddl::DropTask { name, if_exists } => crate::runs::drop_task(lake, &name, if_exists).await,
+        Ddl::DropTask { name, if_exists } => crate::runs::drop_task(lake, &name, if_exists, &by.user()).await,
         Ddl::ExecuteTask { name, params } => crate::runs::execute_task(lake, &name, params).await,
         Ddl::AlterTask { name, suspended } => crate::runs::alter_task(lake, &name, suspended).await,
         Ddl::RefreshView { name } => crate::rerun::refresh_here(lake, &name).await, // (outside the lake's lock: `write::ddl_here`)
@@ -1670,13 +1671,14 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
 /// `made_by` (a failed `CREATE TABLE … AS SELECT`'s undo): only a table that job made is dropped. The leader decides it
 /// here, under the lake's lock: a follower may not see the table yet, and another statement's table under the name stays.
 /// `with`: the tables the same drop also drops (a DROP SCHEMA's, a transaction's), whose links to it go too (`droppable`).
+/// `by`: who drops it, which its kept copy says (`Principal::user`).
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-pub(crate) fn drop_table<'a>(lake: &'a Lake, name: &'a str, if_exists: bool, purge: bool, made_by: Option<&'a str>, with: &'a [String]) -> futures::future::BoxFuture<'a, Result<Value>> {
-    Box::pin(drop_table_body(lake, name, if_exists, purge, made_by, with))
+pub(crate) fn drop_table<'a>(lake: &'a Lake, name: &'a str, if_exists: bool, purge: bool, made_by: Option<&'a str>, with: &'a [String], by: &'a str) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(drop_table_body(lake, name, if_exists, purge, made_by, with, by))
 }
 
 /// `drop_table`'s body, as its box polls it.
-async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, made_by: Option<&str>, with: &[String]) -> Result<Value> {
+async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, made_by: Option<&str>, with: &[String], by: &str) -> Result<Value> {
     if let Some(job) = made_by {
         if lake.cat.get::<TableMeta>(&table_key(name)).await?.and_then(|m| m.made_by).as_deref() != Some(job) {
             return Ok(j!({"table": name, "dropped": false, "kept": true}));
@@ -1686,7 +1688,7 @@ async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, 
         ensure_unread(lake, name, "read", Some(format!("DROP TABLE {name} CASCADE"))).await?; // (DROP TABLE is the one caller that reaches an external table here)
         let kept = match purge {
             true => vec![],
-            false => crate::undrop::aside(lake, "external table", name, &[query_key(name)]).await?,
+            false => crate::undrop::aside(lake, "external table", name, &[query_key(name)], by).await?,
         };
         lake.cat.commit(kept, &[query_key(name)]).await?; // (CREATE EXTERNAL TABLE's: its files stay)
         return Ok(j!({"table": name, "dropped": true}));
@@ -1695,7 +1697,7 @@ async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, 
         ensure!(if_exists, "no table {name}");
         return Ok(j!({"table": name, "dropped": false}));
     };
-    let mut d = dropping(lake, name, &meta, purge, with).await?;
+    let mut d = dropping(lake, name, &meta, purge, with, by).await?;
     lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
     d.dropped(lake).await
 }
@@ -1727,8 +1729,8 @@ pub(crate) struct Dropping {
     _held: Option<crate::log::Hold>, // (until it's gone: rows sent since are sent again, to whichever table has the name then)
 }
 
-/// `name`'s drop (`Dropping`), its entry `meta` as the leader read it.
-pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: bool, with: &[String]) -> Result<Dropping> {
+/// `name`'s drop by `by` (`Dropping`), its entry `meta` as the leader read it.
+pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: bool, with: &[String], by: &str) -> Result<Dropping> {
     droppable(lake, name, with).await?;
     let kept = keeps(name, meta, purge);
     let deleted = crate::sys::deleted(name);
@@ -1739,7 +1741,7 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
         (false, _) => None,
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
-    let (puts, from, _) = set_aside(lake, name, &meta, kept, false, purge).await?;
+    let (puts, from, _) = set_aside(lake, name, &meta, kept, false, purge, by).await?;
     let publish: &[String] = if meta.kept_by().is_some() { &[] } else { &meta.publish }; // (a kept table's metadata is its format's, none of ours to delete: I9)
     let copies = Copies::of(lake, name, meta.folder(name), publish).await?; // (their states go in this commit)
     let mut gone: Vec<String> = [table_key(name), table_key(&deleted)].into_iter().chain(copies.keys()).collect(); // (and its replaced rows)
@@ -2147,7 +2149,8 @@ pub(crate) fn released_key(folder: &str) -> String { RELEASED_FOLDERS.key(&folde
 /// not kept is set aside too, for none (`keep_ms` 0, I9e): the next round deletes its folder whole (`tier::expire_with`), and until then
 /// its entry keeps the folder from a new table. `given`: ALTER TABLE … SET USING keeps the entry the table had (I12a, `give_out`), marked so (`Dropped::given`).
 /// `purge`: the drop's PURGE (`Dropped::purge`), which a registered table's expiry needs to tell a hand-back from a delete.
-pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: bool, given: bool, purge: bool) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Option<String>)> {
+/// `by`: whose statement it is (`Dropped::by`).
+pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: bool, given: bool, purge: bool, by: &str) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>, Option<String>)> {
     let mut puts = vec![];
     let mut aside = None;
     if kept || meta.kept_by().is_some() {
@@ -2162,7 +2165,7 @@ pub(crate) async fn set_aside(lake: &Lake, name: &str, meta: &TableMeta, kept: b
         let keep_ms = if kept { meta.retention_secs.map_or(KEEP_MS, |s| s * 1000) } else { 0 }; // (I9e: an own table purged)
         let deleted = lake.cat.get::<TableMeta>(&table_key(&crate::sys::deleted(name))).await?;
         let key = format!("dt/{name}/{at_ms:020}");
-        puts.push((key.clone(), json(&Dropped { at_ms, keep_ms, meta: meta.clone(), deleted, by: crate::auth::name(), given, purge })));
+        puts.push((key.clone(), json(&Dropped { at_ms, keep_ms, meta: meta.clone(), deleted, by: by.to_string(), given, purge })));
         aside = Some(key);
     }
     let (unshared, from) = crate::shares::tables_moved(lake, &[(name, None)]).await?; // (UNDROP doesn't share it again)
@@ -2195,7 +2198,7 @@ pub struct Dropped {
     pub meta: TableMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted: Option<TableMeta>, // (its changed rows' old versions: `{t}$deleted`)
-    /// Who dropped it (`auth::name`; empty: a release before 2026-11-08 kept it).
+    /// Who dropped it (`Principal::user`; empty: a release before 2026-11-08 kept it).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub by: String,
     /// Kept aside by ALTER TABLE … SET USING (I12a, `give_out`): the table is there still, its format's now, and what it was before reads
@@ -2375,13 +2378,13 @@ async fn to_files_body(lake: &Lake, tables: &[String]) -> Result<()> {
 /// otherwise: its grants, tags, comments, meaning and column ids (its Iceberg field ids, `iceberg::fields`) stay. Given already:
 /// unchanged (a retry, or one another give-out beat, at any of its looks: `to_give`). Refused by name: `given_refused`. A resend finds
 /// it given, so it takes no once-mark.
-pub(crate) async fn give_out(lake: &Lake, lock: &crate::lake_lock::LakeLock, name: &str, format: &str) -> Result<Value> {
+pub(crate) async fn give_out(lake: &Lake, lock: &crate::lake_lock::LakeLock, name: &str, format: &str, by: &str) -> Result<Value> {
     let giving = match give_ready(lake, lock, name, format).await? {
         std::ops::ControlFlow::Continue(giving) => giving,
         std::ops::ControlFlow::Break(out) => return out,
     };
     let written = give_written(lake, name, format, &giving).await?;
-    give_committed(lake, lock, name, format, giving, written).await
+    give_committed(lake, lock, name, format, giving, written, by).await
 }
 
 /// A table `give_out` gives, as its look under the lake's lock and its appends' hold left it (`give_read`): its entry, and the bytes
@@ -2451,7 +2454,7 @@ fn giver(name: &str, format: &str) -> Result<for<'a> fn(&'a Lake, &'a str, &'a T
 
 /// `give_out`'s last step, under the lake's lock with the table's appends held till its end: the commit, of what `written` wrote if
 /// the table is as `giving` read it, else of the first two steps again, here.
-pub(crate) async fn give_committed(lake: &Lake, lock: &crate::lake_lock::LakeLock, name: &str, format: &str, giving: Giving, written: Written) -> Result<Value> {
+pub(crate) async fn give_committed(lake: &Lake, lock: &crate::lake_lock::LakeLock, name: &str, format: &str, giving: Giving, written: Written, by: &str) -> Result<Value> {
     use std::ops::ControlFlow::{Break, Continue};
     let (key, deleted) = (table_key(name), crate::sys::deleted(name));
     let _guard = lock.lock().await;
@@ -2473,7 +2476,7 @@ pub(crate) async fn give_committed(lake: &Lake, lock: &crate::lake_lock::LakeLoc
         }
     };
     given_refused(lake, name, &meta, format).await?; // (what may list, follow, share or index it, made meanwhile)
-    let (mut puts, _, aside) = set_aside(lake, name, &meta, keeps(name, &meta, false), true, false).await?;
+    let (mut puts, _, aside) = set_aside(lake, name, &meta, keeps(name, &meta, false), true, false, by).await?;
     let mut own = meta.clone();
     own.ext = Some(crate::table_record::Spec { format: format.into(), urls: vec![path], options: Default::default() });
     // (its files are its format's now: the entry kept aside keeps what Pondra's named, its garbage too)
@@ -4820,12 +4823,26 @@ pub(crate) async fn failed_after_drop(lake: &Lake, name: &str, e: anyhow::Error,
 
 /// Why a view, function or table goes. A user's DROP refuses while something still reads it (2BP01, `still_used`); a
 /// schema's DROP CASCADE takes its own objects together, so nothing refuses; a replace (`CREATE OR REPLACE`, or a view
-/// made and then refused) puts the object back, so it is not kept to be undropped. Only `User` refuses.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Removal {
-    User,
-    Schema,
+/// made and then refused) puts the object back, so it is not kept to be undropped. Only `User` refuses. The two that keep a
+/// copy carry who drops it (`Principal::user`), which the copy says.
+#[derive(Clone, Copy)]
+pub(crate) enum Removal<'a> {
+    User(&'a str),
+    Schema(&'a str),
     Replaced,
+}
+
+impl<'a> Removal<'a> {
+    /// Who drops it, which the copy kept to be undropped says; None for a replace, which keeps none.
+    pub(crate) fn by(self) -> Option<&'a str> {
+        match self {
+            Removal::User(by) | Removal::Schema(by) => Some(by),
+            Removal::Replaced => None,
+        }
+    }
+
+    /// Is it a user's DROP of the object itself, the one that refuses while something reads it?
+    pub(crate) fn is_users(self) -> bool { matches!(self, Removal::User(_)) }
 }
 
 /// A live materialized view `name`: its entry's name and its `View` (`v/{name}`, or for an EMIT FINAL view `{name}$open`, which
@@ -4882,15 +4899,15 @@ impl ViewDropping {
 
 /// `drop_view`'s work for materialized view (or topic's view) `name`, up to its commit; None for neither.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
-fn view_dropping<'a>(lake: &'a Lake, name: &'a str, removal: Removal) -> futures::future::BoxFuture<'a, Result<Option<ViewDropping>>> {
+fn view_dropping<'a>(lake: &'a Lake, name: &'a str, removal: Removal<'a>) -> futures::future::BoxFuture<'a, Result<Option<ViewDropping>>> {
     Box::pin(view_dropping_body(lake, name, removal))
 }
 
 /// `view_dropping`'s body, as its box polls it.
-async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal) -> Result<Option<ViewDropping>> {
-    let keep = removal != Removal::Replaced;
+async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal<'_>) -> Result<Option<ViewDropping>> {
+    let by = removal.by(); // (None: a replace's, nothing kept)
     if feed_of(lake, name).await?.is_some() {
-        if removal == Removal::User {
+        if removal.is_users() {
             ensure_unread(lake, name, "read", Some(format!("DROP VIEW {name} CASCADE"))).await?;
         }
         let offsets = feed_offsets(lake, name).await?;
@@ -4913,7 +4930,7 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal) -> Result
     tables.insert(1 + usize::from(kept.is_some()), crate::sys::deleted(name)); // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
     // (the lasting ids a kept copy keeps for UNDROP: the view's entry's, and its table's, read below)
     let mut ids: Vec<(String, String)> = vec![];
-    if keep {
+    if by.is_some() {
         if let Some(id) = lake.cat.get::<serde_json::Value>(&crate::views::view_key(name)).await?.as_ref().and_then(|v| v.get(crate::store::OBJECT_ID)).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             ids.push((crate::views::view_key(name), id.to_string()));
         }
@@ -4921,7 +4938,7 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal) -> Result
     let mut copies = vec![];
     for table in &tables {
         if let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? {
-            if keep && table.as_str() == name && !meta.object_id.is_empty() {
+            if by.is_some() && table.as_str() == name && !meta.object_id.is_empty() {
                 ids.push((table_key(table), meta.object_id.0.clone())); // (the view's own table: the first of `tables`)
             }
             let published = Copies::of(lake, table, meta.folder(table), &meta.publish).await?; // (as `drop_table`'s)
@@ -4934,27 +4951,29 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal) -> Result
     let (mut unshared, from) = crate::shares::tables_moved(lake, &leaving).await?;
     unshared.extend(crate::views::unlooked(lake, name, &view).await?); // (the tables it joins: plain appends again, unless another joins them)
     // (kept as the statement that makes it again: its rows are worked out from its sources, as they are when it comes back)
-    if keep {
+    if let Some(by) = by {
         let made = made_again(lake, shown, &view).await?;
-        unshared.extend(crate::undrop::aside_made(lake, "materialized view", shown, made, ids).await?);
+        unshared.extend(crate::undrop::aside_made(lake, "materialized view", shown, made, ids, by).await?);
     }
-    Ok(Some(ViewDropping { puts: unshared, gone, copies, producers, out: left_shares(j!({"view": shown, "dropped": true}), from), kind: keep.then_some("materialized view") }))
+    Ok(Some(ViewDropping { puts: unshared, gone, copies, producers, out: left_shares(j!({"view": shown, "dropped": true}), from), kind: by.map(|_| "materialized view") }))
 }
 
 /// `DROP VIEW` or `DROP MATERIALIZED VIEW`: a stored view, or a live one with its tables and state
 /// (and out of the shares that hand them out). Unless `Replaced`, its definition is kept to be undropped, and the kind it is
 /// kept as comes back with what it answers. A topic's view isn't kept: its offsets start over when it is made again.
-pub(crate) async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -> Result<(Value, Option<&'static str>)> {
-    let keep = removal != Removal::Replaced;
+pub(crate) async fn drop_view(lake: &Lake, name: &str, if_exists: bool, removal: Removal<'_>) -> Result<(Value, Option<&'static str>)> {
     if let Some(v) = lake.cat.get::<StoredView>(&query_key(name)).await? {
-        if removal == Removal::User {
+        if removal.is_users() {
             ensure_unread(lake, name, "read", Some(format!("DROP VIEW {name} CASCADE"))).await?;
         }
         made_from(lake, name, "drop", &[]).await?;
         let kind = if v.external { "external table" } else { "view" };
-        let kept = if keep { crate::undrop::aside(lake, kind, name, &[query_key(name)]).await? } else { vec![] };
+        let kept = match removal.by() {
+            Some(by) => crate::undrop::aside(lake, kind, name, &[query_key(name)], by).await?,
+            None => vec![],
+        };
         lake.cat.commit(kept, &[query_key(name)]).await?;
-        return Ok((j!({"view": name, "dropped": true}), keep.then_some(kind)));
+        return Ok((j!({"view": name, "dropped": true}), removal.by().map(|_| kind)));
     }
     let Some(mut d) = view_dropping(lake, name, removal).await? else {
         ensure!(if_exists, "no view {name}");
@@ -5045,11 +5064,11 @@ async fn reorder_only(lake: &Lake, here: &str, then: &Ddl, said: &[crate::about:
 /// What follows materialized view `entry` (`shown`, its name) and so refuses its drop (`view_dropping`, and a staged replace before it
 /// makes anything, `make_staged`): a materialized view or a task reading it or its kept table, and for a user's DROP a plain view too.
 /// Refused (2BP01) while one does.
-async fn followers_refuse(lake: &Lake, entry: &str, view: &crate::views::View, shown: &str, removal: Removal) -> Result<()> {
+async fn followers_refuse(lake: &Lake, entry: &str, view: &crate::views::View, shown: &str, removal: Removal<'_>) -> Result<()> {
     let kept = crate::views::kept_table(entry, view); // (what it keeps once, if it keeps anything)
     let mut followers = view_followers(lake, entry, shown, kept.as_deref()).await?;
-    followers.retain(|r| removal == Removal::User || !r.starts_with("view "));
-    let cascade = (removal == Removal::User).then(|| format!("DROP MATERIALIZED VIEW {shown} CASCADE"));
+    followers.retain(|r| removal.is_users() || !r.starts_with("view "));
+    let cascade = removal.is_users().then(|| format!("DROP MATERIALIZED VIEW {shown} CASCADE"));
     ensure!(followers.is_empty(), still_used(shown, "followed", &followers, cascade));
     Ok(())
 }

@@ -619,7 +619,7 @@ pub(crate) fn history_written(sql: &str) -> Option<(&str, &str)> {
 
 /// `CREATE MATERIALIZED VIEW`: its expectations, its options and its query.
 pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<&TableMeta>) -> String {
-    // (its expectations, then its key facts (ADR-065 §2): one list, which `facts::parse` reads back)
+    // (its expectations, then its key facts (ADR-065 §2): one list, which `view_clauses.rs` reads back)
     let newest = v.rerun.as_ref().and_then(|r| r.newest.as_ref()); // (each key's newest row, M10a)
     let key = meta.and_then(|m| m.history.as_ref()).map(|h| &h.key).or(newest.map(|n| &n.key));
     let mut expect: Vec<String> = key.map(|k| format!("PRIMARY KEY ({})", k.iter().map(|k| ident(k)).collect::<Vec<_>>().join(", "))).into_iter().collect();

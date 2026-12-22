@@ -413,6 +413,9 @@ pub struct Source {
     /// Whether it moves at ticks (`SCHEDULE`, `AFTER`, a lag: `Moves::words`): a GROUP BY over joins is kept by key only
     /// then (J8 piece 2, Q6).
     pub ticks: bool,
+    /// Why no write's rows say what its query gives next, if they don't: it reads a table's changes, or a table as it was
+    /// (`views::reads_apart`).
+    pub apart: Option<String>,
     /// What the view's table keeps as rows come (`views::finished`, then `views::merges`): the plan it keeps (its partial
     /// query's, when reads finish it) and how each aggregate column merges; or why it can't, as made words it (a reason
     /// takes the words to their first colon).
@@ -537,6 +540,9 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
     let src = &source.meta;
     let whole = |why: String, step: Step, cause: String| (Rule::Whole, Some(format!("{why}: the whole query is run again")), Some(step), Some(cause));
     // (what can't be followed only by running its query again, and why)
+    if let Some(what) = &source.apart {
+        return whole(what.clone(), Step::Across, what.clone());
+    }
     if src.finish.is_some() {
         let why = format!("{name} works its columns out as it is read (avg, HAVING, …), from partial rows a view can't follow");
         return whole(why.clone(), Step::Source, why);
@@ -1105,7 +1111,7 @@ mod tests {
         let doubling = BuiltIn { name: "doubling", requires: &["engine"], register: |r| r.section_mut::<ChangeRules>().add_node(&NodeRule { kind: "Doubled", rule: Rule::OnChange, words: "doubled rows", extension: "doubling" }) };
         let (bare, with) = (Registry::build(&[&engine]), Registry::build(&[&engine, &doubling]));
         let plan = LogicalPlan::Extension(datafusion::logical_expr::Extension { node: Arc::new(Doubled { input: planned("SELECT id, g FROM o").await? }) });
-        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, kept: Ok((plan.clone(), BTreeMap::new())) };
+        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, apart: None, kept: Ok((plan.clone(), BTreeMap::new())) };
 
         let way = way_in(bare.section::<ChangeRules>(), &plan, &source);
         assert_eq!((way.refresh(), way.reason.as_deref()), ("full", Some("Doubled over o looks across its rows: the whole query is run again")));
@@ -1145,7 +1151,7 @@ mod tests {
         }.await.map_err(|e| e.to_string());
         // (made's own `can` and `checks`: the test shapes carry no options, so only what the lake says stops one)
         let can = !partial && meta.finish.is_none() && meta.history.is_none() && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids);
-        let source = Source { name, meta, upstream, replaced_by, joins, ticks: false, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        let source = Source { name, meta, upstream, replaced_by, joins, ticks: false, apart: None, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
         // (made reads what it looks up only once `way` keeps the view from each change: a view run again, a keyed one's
         // wrapped query among them, may read what no plan of its tables holds)
         let changes = matches!(way(&plan, &source).view, Rule::OnChange | Rule::AddsUp | Rule::Join);
