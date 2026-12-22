@@ -234,7 +234,7 @@ mod tests {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let s: SchemaRef = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
         let rows = [RecordBatch::try_new(s.clone(), vec![Arc::new(Int64Array::from(vec![1, 2, 3]))])?];
-        let (_, out) = crate::auth::as_node(run(&lake, "t", s.clone(), &rows, "SELECT sum(x) AS n FROM t", "", Ok)).await?;
+        let (_, out) = run(&lake, "t", s.clone(), &rows, "SELECT sum(x) AS n FROM t", "", Ok).await?;
         assert_eq!(out.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
         assert_eq!(lake.state::<Plans>()?.0.lock().unwrap().len(), 1, "the plan is kept");
         let charged = lake.ledger().map(|l| l.held_by_name()).unwrap_or_default();
@@ -266,7 +266,7 @@ mod tests {
         let sql = "SELECT g.k, g.n FROM (SELECT k FROM t WHERE v > 100) f JOIN (SELECT k, count(*) AS n FROM t GROUP BY k) g ON f.k = g.k";
         let runs = [([1, 2, 3, 1], [500, 0, 0, 0], (1, 2)), ([1, 2, 3, 2], [0, 500, 0, 0], (2, 2)), ([3, 2, 3, 3], [900, 0, 0, 0], (3, 3))];
         for (k, v, (key, n)) in runs {
-            let (_, out) = crate::auth::as_node(run(&lake, "t", s.clone(), &rows(k, v)?, sql, "", Ok)).await?;
+            let (_, out) = run(&lake, "t", s.clone(), &rows(k, v)?, sql, "", Ok).await?;
             let got: Vec<(i64, i64)> = out.iter().flat_map(|b| {
                 let (k, n) = (b.column(0).as_any().downcast_ref::<Int64Array>().unwrap(), b.column(1).as_any().downcast_ref::<Int64Array>().unwrap());
                 (0..b.num_rows()).map(|i| (k.value(i), n.value(i))).collect::<Vec<_>>()
