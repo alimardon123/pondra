@@ -139,6 +139,20 @@ SELECT id, a, b FROM read_csv('part/*.csv', union_by_name => true) ORDER BY id
 3 NULL z
 4 1.5 NULL
 
+# (two headers whose first lines are the same bytes, and whose names, each past its line's end, are not)
+put quoted/1.csv
+id,"a
+x"
+1,2
+
+put quoted/2.csv
+id,"a
+y"
+3,4
+
+statement error 42703 has no column
+SELECT count(*) FROM 'quoted/*.csv'
+
 put kv/k=1/a.csv
 id,v
 1,x
