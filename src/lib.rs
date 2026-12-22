@@ -116,6 +116,7 @@ mod duck_types;
 mod asks;
 mod friendly;
 mod join_using;
+mod sort_names;
 mod meant;
 mod matcher;
 mod pattern;
@@ -170,6 +171,7 @@ pub mod pg_bytea;
 mod lifted;
 use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
+mod short_lists; // (an alias's or a WITH's list of names, shorter than what it names)
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)

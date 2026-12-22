@@ -2850,6 +2850,11 @@ fn order_by_all(q: &mut Query, n: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// Is a query's LIMIT a share of its rows (`limit_percent_of`)?
+pub(crate) fn limits_percent(q: &Query) -> bool {
+    matches!(&q.limit_clause, Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), .. }) if function_name(f) == "pondra_limit_percent")
+}
+
 /// DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from the hook `respelled`), a share from 0% to 100% (22003 past it,
 /// as DuckDB): of the query's n rows, in its order and
 /// past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered by its ORDER BY's keys, read as its answer's
@@ -2857,10 +2862,10 @@ fn order_by_all(q: &mut Query, n: Option<usize>) -> Result<()> {
 /// `SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY keys) AS __pondra_n, count(*)
 /// OVER () AS __pondra_c FROM (query) …) … WHERE __pondra_n > k AND __pondra_n <= k + floor(__pondra_c * 25 / 100.0)`.
 fn limit_percent_of(q: &mut Query) -> Result<()> {
-    let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), offset, .. }) = &q.limit_clause else { return Ok(()) };
-    if function_name(f) != "pondra_limit_percent" {
+    if !limits_percent(q) {
         return Ok(());
     }
+    let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), offset, .. }) = &q.limit_clause else { return Ok(()) };
     let given = args(f);
     let [share] = given.as_slice() else { bail!("pondra_limit_percent takes the share") };
     let (share, k) = (share.to_string(), offset.as_ref().map_or_else(|| "0".to_string(), |o| o.value.to_string()));
@@ -4215,7 +4220,7 @@ fn has_columns(s: &Select) -> bool {
 }
 
 /// DuckDB's `#n`, the n-th column of a select's FROM (`SELECT #1, #3 FROM t`), which the parser reads as a name.
-fn position(e: &Expr) -> Option<usize> {
+pub(crate) fn position(e: &Expr) -> Option<usize> {
     match e {
         Expr::Identifier(i) if i.quote_style.is_none() => i.value.strip_prefix('#').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?.parse().ok(),
         _ => None,
