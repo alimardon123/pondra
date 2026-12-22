@@ -896,6 +896,11 @@ impl VisitorMut for Walk<'_> {
                 if !v.temporary {
                     self.name(&mut v.name, Fam::Relation, true);
                 }
+                crate::view_clauses::placed(v, |what, name| {
+                    let mut n = ObjectName(name_parts_dotted(name).iter().map(|p| self::part(p)).collect());
+                    self.name(&mut n, match what { crate::view_clauses::Named::Task => Fam::Task, crate::view_clauses::Named::Table => Fam::Relation }, false);
+                    crate::text::object(&n)
+                });
                 if !v.materialized && !v.temporary {
                     self.view = true; // (a materialized view computes its rows now; a temporary one is the session's)
                 }
@@ -1107,6 +1112,26 @@ mod tests {
             assert_eq!(unplaced_change(sql), None, "{sql}");
         }
         assert!(in_other("DROP SCHEMA", "schemas", "br").starts_with("DROP SCHEMA under USE of br: br is an attached lake, whose schemas are changed"));
+    }
+
+    /// A view's clauses the parser doesn't take leave its statement to the path as any other's: its name and its query's
+    /// tables, the tasks it follows and the tables its FOREIGN KEYs refer to (`view_clauses.rs`).
+    #[test]
+    fn a_view_is_placed_whatever_its_clauses() {
+        let (p, w) = (parse("lake", "crm"), World::default());
+        let made = |sql: &str| match crate::write::parse(&rewrite(&p, &w, sql)) {
+            Some(crate::write::Stmt::Ddl(mut d)) if d.len() == 1 => d.remove(0),
+            _ => panic!("{sql}: not one DDL statement"),
+        };
+        for (clauses, said) in [("", 0), (" SCHEDULE '1 hour'", 1), (" (PRIMARY KEY (id))", 1), (" (CHECK (id > 0) ON VIOLATION DROP ROW) SCHEDULE '1 hour'", 2), (" (PRIMARY KEY (id) NOT ENFORCED)", 1), (" (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at)", 3)] {
+            let ddl::Ddl::CreateMaterialized { name, sql, options, .. } = made(&format!("CREATE MATERIALIZED VIEW v{clauses} AS SELECT id FROM t")) else { panic!("{clauses}") };
+            assert_eq!((name.as_str(), sql.as_str(), options.len()), ("crm.v", "SELECT id FROM crm.t", said), "{clauses}: {options:?}");
+        }
+        let ddl::Ddl::CreateMaterialized { name, sql, options, .. } = made("CREATE MATERIALIZED VIEW v AFTER load, etl.prep AS SELECT m, count(*) AS n FROM t GROUP BY m EMIT FINAL") else { panic!("a view") };
+        assert_eq!((name.as_str(), sql.as_str()), ("crm.v", "SELECT m, count(*) AS n FROM crm.t GROUP BY m"));
+        assert_eq!((options["after"].as_str(), options["emit"].as_str()), ("crm.load, etl.prep", "final"));
+        let ddl::Ddl::CreateView { name, facts, .. } = made("CREATE VIEW v (FOREIGN KEY (id) REFERENCES t (id) NOT ENFORCED) AS SELECT id FROM t") else { panic!("a view") };
+        assert_eq!((name.as_str(), facts.unwrap()[0].references.clone()), ("crm.v", Some(("crm.t".to_string(), vec!["id".to_string()]))));
     }
 
     #[test]
