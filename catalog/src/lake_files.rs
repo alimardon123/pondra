@@ -33,7 +33,9 @@ pub fn relative(root: &str, name: &str) -> Option<anyhow::Result<String>> {
     if leaves(name) {
         return Some(Err(crate::codes::coded("0A000", format!("{name}: a relative name is read from the lake's files, so it may not leave them"))));
     }
-    Some(under_files(name).map(|p| format!("{root}{p}")))
+    // (a root with a scheme is read as a URL, which decodes `%20` and ends at `#`; a disk's path is read as it is)
+    let name = if root.contains("://") { name.replace('%', "%25").replace('#', "%23") } else { name.to_string() };
+    Some(under_files(&name).map(|p| format!("{root}{p}")))
 }
 
 /// A path that starts at a disk's root: `/x`, `\x`, or a drive's `C:\x` or `C:/x`.
@@ -140,5 +142,9 @@ mod tests {
         for name in ["/abs/x", "C:/x", "C:\\x", "s3://b/x", "https://h/x"] {
             assert!(super::relative(root, name).is_none(), "{name}");
         }
+        // (a name is a name, not a URL: its `%` and `#` are its own, under a URL root and a disk's alike)
+        assert_eq!(super::relative("mem:///", "a%20b/x.csv").unwrap().unwrap(), "mem:///files/a%2520b/x.csv");
+        assert_eq!(super::relative("mem:///", "a#b.csv").unwrap().unwrap(), "mem:///files/a%23b.csv");
+        assert_eq!(super::relative("/srv/lake/", "a%20b/x.csv").unwrap().unwrap(), "/srv/lake/files/a%20b/x.csv");
     }
 }
