@@ -20,7 +20,7 @@ use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Fields
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, ExactNumberInfo, Expr, UnaryOperator, Value};
 use futures::{stream, Sink, SinkExt};
-use pgwire::api::auth::{DefaultServerParameterProvider, StartupHandler};
+use pgwire::api::auth::{DefaultServerParameterProvider, ServerParameterProvider, StartupHandler};
 use pgwire::api::portal::{Format, Portal, PortalExecutionState};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::copy::CopyHandler;
@@ -91,7 +91,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default(), taken: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), sets: Default::default(), told: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -160,7 +160,14 @@ struct Backend {
     late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
     in_turn: InTurn, // (the tags of a simple query's answers pgwire writes in turn: `Corked::retag`)
     taken: std::sync::Mutex<Option<crate::node_state::Busy>>, // (a statement taken during a stop holds its count until its message's answer is written: `Answered`, ADR-079)
+    sessions: Option<Arc<crate::temp::Sessions>>, // (its node's, whose count of settings changed says when to look: `report`)
+    sets: std::sync::atomic::AtomicU64,           // (that count, when its client was last told)
+    told: std::sync::Mutex<[Option<String>; REPORTED.len()]>, // (what it was told each of `REPORTED` is)
 }
+
+/// The settings a session can change that Postgres 16 tells its client of, as the connection opens and whenever one changes
+/// (`Backend::report`): drivers read and write values by them.
+const REPORTED: [&str; 7] = ["application_name", "client_encoding", "DateStyle", "default_transaction_read_only", "IntervalStyle", "standard_conforming_strings", "TimeZone"];
 
 /// Lets go of a statement's taken count when its message's answer is written (`caught`): the stop waits until then.
 struct Answered<'a>(&'a std::sync::Mutex<Option<crate::node_state::Busy>>);
@@ -248,10 +255,22 @@ struct Bearer {
     told: Option<String>, // (told, and why it is refused once it answers)
 }
 
-fn params() -> DefaultServerParameterProvider {
-    let mut params = DefaultServerParameterProvider::default();
-    params.server_version = "16.0 (Pondra)".into();
-    params
+/// What a client is told as its connection opens: pgwire's parameters, the session's own for those Postgres tells of
+/// (`REPORTED`: what its startup set), and no `search_path`, which Postgres 16 tells no client of (it would be wrong after a SET).
+struct Opening(Vec<(&'static str, String)>);
+
+impl ServerParameterProvider for Opening {
+    fn server_parameters<C>(&self, client: &C) -> Option<std::collections::HashMap<String, String>>
+    where
+        C: ClientInfo,
+    {
+        let mut params = DefaultServerParameterProvider::default();
+        params.server_version = "16.0 (Pondra)".into();
+        let mut told = params.server_parameters(client)?;
+        told.remove("search_path");
+        told.extend(self.0.iter().map(|(name, value)| (name.to_string(), value.clone())));
+        Some(told)
+    }
 }
 
 /// The settings a client sent at startup, for its session, in the order Postgres sets them: its `options`' (`PGOPTIONS`),
@@ -344,7 +363,7 @@ impl Startup {
         let settings = startup_settings(client.metadata()).map_err(|why| PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "42601".into(), why))))?;
         let set = crate::set::at_start(lake, &settings);
         crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(self.backend.who(), set)).await.map_err(said)?;
-        finish(client, &self.cancels).await
+        finish(client, &self.cancels, Opening(self.backend.untold())).await
     }
 
     /// OAUTHBEARER asked for (true), when a provider that says `POSTGRES 'oauth'` would sign this user in: one
@@ -505,7 +524,7 @@ impl StartupHandler for Startup {
 }
 
 /// Signed in: Postgres's parameters, a key to cancel with, ready for queries.
-async fn finish<C>(client: &mut C, cancels: &Arc<ConnectionManager>) -> PgWireResult<()>
+async fn finish<C>(client: &mut C, cancels: &Arc<ConnectionManager>, params: Opening) -> PgWireResult<()>
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     C::Error: Debug,
@@ -519,7 +538,7 @@ where
     let (handle, guard) = cancels.register(pid, key);
     client.session_extensions().insert(handle);
     client.session_extensions().insert(guard);
-    pgwire::api::auth::finish_authentication(client, &params()).await
+    pgwire::api::auth::finish_authentication(client, &params).await
 }
 
 impl Debug for App {
@@ -603,6 +622,33 @@ fn stands(query: &str, statements: &[String], i: usize) -> Option<usize> {
 impl Backend {
     /// This connection's session, with its node's sessions (the scope its statements run in: `temp::SESSION`).
     fn named(&self) -> Option<crate::temp::Named> { crate::temp::named(&self.app.lake, Some(self.session.clone())) }
+
+    /// Tells the client what the statements since it was last told made of the settings Postgres reports (`REPORTED`), before
+    /// the ReadyForQuery that ends their message: a SET, a `set_config`, a transaction's end that put one back. The end of a
+    /// message calls it; where no session's settings changed since, that is a count read and compared.
+    async fn report<C>(&self, client: &mut C) -> PgWireResult<()>
+    where
+        C: Sink<PgWireBackendMessage> + Unpin + Send,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if self.sessions.as_ref().is_some_and(|at| at.sets() != self.sets.load(std::sync::atomic::Ordering::Relaxed)) {
+            for (name, value) in self.untold() {
+                client.feed(PgWireBackendMessage::ParameterStatus(pgwire::messages::startup::ParameterStatus::new(name.into(), value))).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Those of `REPORTED` that aren't what the client was last told, each with what it is now, which it is told next.
+    fn untold(&self) -> Vec<(&'static str, String)> {
+        if let Some(at) = &self.sessions {
+            self.sets.store(at.sets(), std::sync::atomic::Ordering::Relaxed); // (before they are read: a change after it is looked for again)
+        }
+        let now = crate::temp::SESSION.sync_scope(self.named(), || REPORTED.map(|n| crate::pg_catalog::setting(n).unwrap_or_default()));
+        let mut told = self.told.lock().unwrap();
+        let changed = REPORTED.into_iter().zip(now).zip(told.iter_mut()).filter(|((_, now), told)| told.as_deref() != Some(now.as_str()));
+        changed.map(|((name, now), told)| (name, told.insert(now).clone())).collect()
+    }
 
     /// What the statements just run dropped of the protocol's (`forgets`), taken out of pgwire's store, which can't list
     /// its statements: their names are this connection's Parses'.
@@ -2297,6 +2343,9 @@ impl SimpleQueryHandler for Backend {
         let out = self._on_query(&mut Corked::writing(client).retag(&self.in_turn), query).await;
         self.forgotten(client.portal_store());
         self.cancelled(&out);
+        if out.is_err() {
+            self.report(client).await?; // (its ReadyForQuery comes after the error, which pgwire writes next)
+        }
         out
     }
 
@@ -2345,6 +2394,7 @@ impl SimpleQueryHandler for Backend {
             }
         }
         *self.in_turn.lock().unwrap() = tags;
+        self.report(client).await?;
         Ok(out)
     }
 }
@@ -2434,6 +2484,7 @@ impl ExtendedQueryHandler for Backend {
     {
         let _answered = Answered(&self.taken);
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        self.report(client).await?;
         client.send(PgWireBackendMessage::ReadyForQuery(pgwire::messages::response::ReadyForQuery::new(client.transaction_status()))).await?;
         client.flush().await?;
         Ok(())

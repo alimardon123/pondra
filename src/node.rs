@@ -15600,6 +15600,35 @@ mod tests {
     #[cfg(unix)]
     fn door(app: &crate::app::App) -> crate::pg::Door { crate::pg::Door::new(app.clone(), None, crate::tls::listening(), crate::pg::cancels()) }
 
+    /// A client is told of each setting Postgres reports as a statement changes it, before the ReadyForQuery that ends its
+    /// message, whichever protocol and statement changed it: a SET, `set_config`, a transaction's end that puts one back; a
+    /// message whose later statement fails says it too. The rest are told nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_postgres_client_is_told_of_a_setting_that_changes() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        assert_eq!(client.ask("SET TIME ZONE 'Europe/Rome'").await, ["S TimeZone=Europe/Rome", "C SET", "Z I"]);
+        assert_eq!(client.ask("SET TIME ZONE 'Europe/Rome'").await, ["C SET", "Z I"], "the same value");
+        assert_eq!(client.ask("SET extra_float_digits = 1").await, ["C SET", "Z I"], "one Postgres doesn't report");
+        assert_eq!(client.prepared("SET application_name = 'one'").await, ["C SET", "S application_name=one", "Z I"]);
+        let mut set = client.ask("SELECT set_config('application_name', 'two', false)").await;
+        set.sort(); // (told before its rows or after them, as they were collected or not: before the ReadyForQuery either way)
+        assert_eq!(set, ["C SELECT 1", "D two", "S application_name=two", "Z I"]);
+        assert_eq!(client.ask("BEGIN").await, ["C BEGIN", "Z T"]);
+        assert_eq!(client.ask("SET LOCAL default_transaction_read_only = on").await, ["S default_transaction_read_only=on", "C SET", "Z T"]);
+        assert_eq!(client.ask("COMMIT").await, ["S default_transaction_read_only=off", "C COMMIT", "Z I"]);
+        let failed = client.ask("SET application_name = 'three'; SELECT * FROM nosuch").await;
+        assert!(failed[0] == "S application_name=three" && failed[1].starts_with("E 42P01 ") && failed[2] == "Z I", "{failed:?}");
+        // (another connection's settings are its own: what one sets, the other isn't told)
+        let (mut other, _) = Client::open(&door, &[("user", "bob")]).await;
+        other.ask("SET application_name = 'other'").await;
+        assert_eq!(client.ask("SELECT 1").await, ["D 1", "C SELECT 1", "Z I"]);
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// A SET in a transaction is undone with it, to a savepoint too, and SET LOCAL (`set_config(…, true)`) lasts until the
     /// transaction ends whatever its end; a COMMIT keeps the last plain SET. Outside a transaction SET LOCAL changes
     /// nothing, with Postgres's warning.

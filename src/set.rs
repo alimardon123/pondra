@@ -404,7 +404,7 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
             if !start.is_empty() {
                 at.with(session, false, |_| Ok(()))?;
             }
-            at.set(session, |x| (x.settings, x.start) = (start.clone(), start));
+            at.set(session, |x| (x.settings, x.start) = (start.clone(), start)); // (told to its client even where it has none: `pg::Backend::report`)
         }
         ast::DiscardObject::TEMP => crate::temp::discard_temporary(session)?,
         ast::DiscardObject::SEQUENCES => crate::temp::with(session, false, |s| Ok(s.currval.clear()))?,
