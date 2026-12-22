@@ -670,35 +670,25 @@ fn read_as(table_type: &str, inferred: &DataType) -> Option<String> {
     match &t {
         D::Utf8 | D::LargeUtf8 | D::Utf8View => (*inferred != D::Utf8).then(|| "VARCHAR".to_string()), // (Arrow's CSV reader can't parse LargeUtf8)
         D::Date32 => Some("DATE".into()), // (asked for by name even when it is the sample's: a value with a time is then cut to its day, as Postgres cuts it, not refused)
-        t if t.is_integer() || t.is_floating() => (inferred != t).then(|| crate::answer::cast_named(table_type)),
-        t if t.is_decimal() => matches!(inferred, D::Int64 | D::Float64).then(|| longer(t)), // (text stays text: INSERT's cast takes ` 1.5 ` and `+1`)
+        t if t.is_numeric() => (inferred != t).then(|| crate::answer::cast_named(table_type)),
         D::Timestamp(..) if matches!(inferred, D::Timestamp(..)) => None,
         t => (inferred != t && *inferred != D::Utf8).then(|| "VARCHAR".to_string()), // (a boolean, bytes, a time…: INSERT's cast reads the text)
     }
 }
 
-/// The DECIMAL a reader is asked for, for a decimal or integer column: one digit more than the column keeps. Arrow's readers cut the
-/// digits past the scale, and that one is all INSERT's cast needs to round as Postgres does.
-fn longer(t: &DataType) -> String {
-    use DataType as D;
-    let (p, s) = match t { D::Decimal32(p, s) | D::Decimal64(p, s) | D::Decimal128(p, s) | D::Decimal256(p, s) => (*p, (*s).max(0)), _ => (20, 0) }; // (a BIGINT UNSIGNED has 20 digits)
-    format!("DECIMAL({}, {})", if p < 38 { 38 } else { 76 }, (s + 1).min(76))
-}
-
-/// The type a JSON key is read as, for its table column: a number's as the table's (an integer or a decimal through `longer`: arrow-json reads
-/// its digits as they are, where a BIGINT cuts `1.9` to 1 and a DOUBLE rounds 2^53 + 1). `inferred` is None for a key the sample didn't show, whose
-/// type must be said. None: as inferred, or (not shown) not asked for.
+/// The type a JSON key is read as, for its table column: a number as the table's type, exact and rounded as INSERT rounds one
+/// (`file_numbers::Number`), or as its own text into a text column. `inferred` is None for a key the sample didn't show, whose type must be
+/// said. None: as inferred, which INSERT casts (a key that was null in the whole sample is text).
 fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
     use DataType as D;
     let t = crate::answer::dtype(table_type).ok()?;
-    let number = matches!(inferred, None | Some(D::Int64 | D::Float64 | D::Utf8 | D::Utf8View)); // (text: a key that was null in the whole sample, or numbers in quotes, which arrow-json reads too)
-    match &t {
-        t if number && t.is_floating() => Some(crate::answer::cast_named(table_type)),
-        t if number && (t.is_integer() || t.is_decimal()) => Some(longer(t)),
-        t if inferred.is_some() || t.is_nested() => None,
-        D::Boolean => Some("BOOLEAN".into()),
-        _ => Some("VARCHAR".into()), // (a date, a uuid, bytes: JSON has them as text, which INSERT casts)
-    }
+    let asked = match inferred {
+        None if t.is_nested() || t == D::Boolean => true,
+        None if !t.is_numeric() => return Some("VARCHAR".into()), // (a date, a uuid, bytes: JSON has them as text, which INSERT casts)
+        None | Some(D::Int64 | D::Float64) => t.is_numeric() || t.is_string(),
+        Some(i) => i.is_string() && t.is_decimal(),
+    };
+    asked.then(|| crate::answer::cast_named(table_type))
 }
 
 /// The columns a JSON file is read with (`read_json`'s `types`): the sample's keys as `json_as` has them, and each column of the table that the
@@ -1181,10 +1171,9 @@ mod tests {
         assert_eq!(read_as("Int32", &DataType::Int64), Some("INT".to_string()));
         assert_eq!(read_as("Int64", &DataType::Int64), None, "the same type: the same query");
         assert_eq!(read_as("UInt8", &DataType::Float64), Some("TINYINT UNSIGNED".to_string()));
-        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Float64), Some("DECIMAL(38, 3)".to_string()), "a float's digits, all of them");
-        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Int64), Some("DECIMAL(38, 3)".to_string()));
-        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Utf8), None, "text stays text: INSERT's cast reads it");
-        assert_eq!(read_as("Decimal128(38, 0)", &DataType::Int64), Some("DECIMAL(76, 1)".to_string()));
+        for inferred in [DataType::Float64, DataType::Int64, DataType::Utf8] {
+            assert_eq!(read_as("Decimal128(15, 2)", &inferred), Some("DECIMAL(15, 2)".to_string()), "every digit, rounded once");
+        }
         assert_eq!(read_as("Date32", &DataType::Date32), Some("DATE".to_string()), "asked for by name");
         assert_eq!(read_as("Date32", &DataType::Utf8), Some("DATE".to_string()));
         assert_eq!(read_as("Float64", &DataType::Int64), Some("DOUBLE".to_string()));
@@ -1195,17 +1184,21 @@ mod tests {
         assert_eq!(read_as(&stamp, &DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)), None);
     }
 
-    /// A JSON key is read as its table's type: a number's as an integer or a decimal reads its digits (`longer`), a double
-    /// as a double; a key the sample didn't show is said, and a nested or a typed key is left as inferred.
+    /// A JSON key is read as its table's type where it holds numbers or the sample didn't show it; other keys are left as inferred.
     #[test]
     fn a_json_key_is_read_as_its_table_type() {
-        assert_eq!(json_as("Int64", Some(&DataType::Int64)), Some("DECIMAL(38, 1)".to_string()), "1.9 is kept, and 2^63 is not cut");
-        assert_eq!(json_as("Decimal128(38, 0)", Some(&DataType::Float64)), Some("DECIMAL(76, 1)".to_string()));
-        assert_eq!(json_as("Float64", Some(&DataType::Int64)), Some("DOUBLE".to_string()));
-        assert_eq!(json_as("Utf8", Some(&DataType::Int64)), None, "a text column of numbers: as inferred");
-        assert_eq!(json_as("Utf8", None), Some("VARCHAR".to_string()));
-        assert_eq!(json_as("Boolean", None), Some("BOOLEAN".to_string()));
-        assert_eq!(json_as("Int64[]", None), None, "a list the sample didn't show is left to the reader");
+        let named = |t: &str| Some(t.to_string());
+        assert_eq!(json_as("Int64", Some(&DataType::Int64)), named("BIGINT"), "1.9 is rounded, not cut");
+        assert_eq!(json_as("Decimal128(38, 0)", Some(&DataType::Float64)), named("DECIMAL(38, 0)"));
+        assert_eq!(json_as("Float64", Some(&DataType::Int64)), named("DOUBLE"));
+        assert_eq!(json_as("Utf8", Some(&DataType::Int64)), named("VARCHAR"), "a number's own text");
+        assert_eq!(json_as("Decimal128(9, 2)", Some(&DataType::Utf8)), named("DECIMAL(9, 2)"));
+        assert_eq!(json_as("Int64", Some(&DataType::Utf8)), None, "INSERT refuses '2.5'");
+        assert_eq!(json_as("Date32", Some(&DataType::Utf8)), None);
+        assert_eq!(json_as("Utf8", None), named("VARCHAR"));
+        assert_eq!(json_as("Date32", None), named("VARCHAR"));
+        assert_eq!(json_as("Boolean", None), named("BOOLEAN"));
+        assert_eq!(json_as("Int64[]", None), named("BIGINT[]"), "a list that first comes after the sample");
     }
 
     /// The reader's options as they were, and `read_csv`'s `types` as a struct after them when there are some.

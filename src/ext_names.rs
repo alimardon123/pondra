@@ -393,7 +393,7 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
     let byte = |k: &str, v: &str| -> Result<u8> { v.bytes().next().filter(|_| v.len() == 1).with_context(|| format!("{k} is one character, not {v:?}")) };
     Ok(match spec.format.as_str() {
         "parquet" => Arc::new(ParquetFormat::default().with_options(state.default_table_options().parquet)),
-        "json" => Arc::new(JsonFormat::default().with_file_compression_type(compression(spec)?)),
+        "json" => Arc::new(crate::file_numbers::Json(JsonFormat::default().with_file_compression_type(compression(spec)?))),
         "arrow" => Arc::new(datafusion::datasource::file_format::arrow::ArrowFormat),
         "csv" => {
             let mut f = CsvFormat::default().with_has_header(o("header").is_none_or(|h| h != "false")).with_file_compression_type(compression(spec)?);
@@ -651,40 +651,80 @@ pub fn retyped(schema: &SchemaRef, types: &[(String, DataType)], later: bool) ->
     Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
 }
 
-/// Each CSV file's column names, from its first line, 32 files at once: a small request a file, as Parquet's footers are read. An
-/// empty file has none. Files whose first lines are the same bytes have the same names, so one of them is parsed. A line that may
-/// not end where it seems to (it holds a quote, or is longer than what is read), and a file compressed or with comments, is each
-/// parsed by itself.
+/// Each CSV file's column names, from its first line, 32 files at once: a small request a file, as Parquet's footers are read, and kept
+/// with those (`Header`). An empty file has none. Files whose first lines are the same bytes have the same names, so one of them is
+/// parsed. A line that may not end where it seems to (it holds a quote, or is longer than what is read), a file compressed or with
+/// comments, and one on a server that gives no part of a file, is each parsed by itself.
 async fn headers(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<Vec<Vec<String>>> {
+    use datafusion::execution::cache::cache_manager::CachedFileMetadataEntry;
     use datafusion::object_store::ObjectStoreExt;
     const HEAD: u64 = 4096;
+    let kept = state.runtime_env().cache_manager.get_file_metadata_cache();
+    let how: Vec<(String, String)> = CSV_OPTIONS.iter().chain(&["compression"]).filter_map(|o| Some((o.to_string(), spec.options.get(*o)?.clone()))).collect();
+    let known = |f: &Found| {
+        let c = kept.get(&f.object.location).filter(|c| c.is_valid_for(&f.object) && c.meta.e_tag == f.object.e_tag)?;
+        c.file_metadata.as_any().downcast_ref::<Header>().filter(|h| h.how == how).map(|h| h.names.clone())
+    };
+    let mut names: Vec<Option<Vec<String>>> = found.iter().map(known).collect();
+    let left: Vec<usize> = (0..found.len()).filter(|&i| names[i].is_none()).collect();
     let plain = !["compression", "quote", "comment", "new_line"].iter().any(|o| spec.options.contains_key(*o));
     let first_line = |f: &Found| {
         let (store, object) = (f.store.clone(), f.object.clone());
         async move {
             if !plain || object.size == 0 {
-                return anyhow::Ok(None);
+                return None;
             }
-            let head = store.get_range(&object.location, 0..object.size.min(HEAD)).await?;
+            let head = store.get_range(&object.location, 0..object.size.min(HEAD)).await.ok()?;
             let end = head.iter().position(|b| *b == b'\n').or((head.len() as u64 == object.size).then_some(head.len()));
-            Ok(end.map(|end| head.slice(..end)).filter(|l| !l.contains(&b'"') && !l.trim_ascii().is_empty()))
+            end.map(|end| head.slice(..end)).filter(|l| !l.contains(&b'"') && !l.trim_ascii().is_empty())
         }
     };
-    let lines: Vec<_> = futures::stream::iter(found.iter().map(first_line).collect::<Vec<_>>()).buffered(32).try_collect().await?;
+    let lines: Vec<_> = futures::stream::iter(left.iter().map(|&i| first_line(&found[i])).collect::<Vec<_>>()).buffered(32).collect().await;
     let mut seen = HashMap::new();
-    let parsed: Vec<usize> = lines.iter().enumerate().map(|(i, l)| l.as_ref().map_or(i, |l| *seen.entry(l).or_insert(i))).collect(); // (whose names each file's are)
-    let mut names = spec.clone();
-    names.options.insert("all_varchar".into(), "true".into()); // (the names alone: no row is read for a type)
-    let format = file_format(&names, state)?;
-    let each: Vec<_> = found.iter().enumerate().filter(|(i, _)| parsed[*i] == *i).map(|(i, f)| {
-        let (format, state, store, object) = (format.clone(), state.clone(), f.store.clone(), f.object.clone());
+    let parsed: Vec<usize> = left.iter().zip(&lines).map(|(&i, l)| l.as_ref().map_or(i, |l| *seen.entry(l).or_insert(i))).collect(); // (whose names each file's are)
+    let mut alone = spec.clone();
+    alone.options.insert("all_varchar".into(), "true".into()); // (the names alone: no row is read for a type)
+    let format = file_format(&alone, state)?;
+    let each: Vec<_> = left.iter().zip(&parsed).filter(|(i, p)| i == p).map(|(&i, _)| {
+        let (format, state, store, object) = (format.clone(), state.clone(), found[i].store.clone(), found[i].object.clone());
         async move {
             let s = format.infer_schema(&state, &store, std::slice::from_ref(&object)).await?;
             anyhow::Ok((i, s.fields().iter().map(|f| f.name().clone()).collect::<Vec<String>>()))
         }
     }).collect();
     let own: HashMap<usize, Vec<String>> = futures::stream::iter(each).buffered(32).try_collect().await?;
-    Ok(parsed.iter().map(|i| own[i].clone()).collect())
+    for (i, p) in left.into_iter().zip(parsed) {
+        let object = &found[i].object;
+        kept.put(&object.location, CachedFileMetadataEntry::new(object.clone(), Arc::new(Header { how: how.clone(), names: own[&p].clone() })));
+        names[i] = Some(own[&p].clone());
+    }
+    Ok(names.into_iter().flatten().collect())
+}
+
+/// A CSV file's column names and the options they were read with, kept in the session's cache of footers until the file changes.
+struct Header {
+    how: Vec<(String, String)>,
+    names: Vec<String>,
+}
+
+impl datafusion::execution::cache::cache_manager::FileMetadata for Header {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn memory_size(&self) -> usize { self.how.iter().map(|(k, v)| 48 + k.len() + v.len()).sum::<usize>() + self.names.iter().map(|n| 24 + n.len()).sum::<usize>() }
+    fn extra_info(&self) -> datafusion::common::HashMap<String, String> { Default::default() }
+}
+
+/// The headers with a name that differs from the first file's only in its letters' case spelled as the first file spells it: `ID,X` beside
+/// `id,x` holds the same columns.
+fn one_spelling(mut own: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let Some(first) = own.iter().find(|h| !h.is_empty()).cloned() else { return own };
+    for h in own.iter_mut().filter(|h| **h != first) {
+        for at in 0..h.len() {
+            if let Some(f) = first.iter().find(|f| f.to_lowercase() == h[at].to_lowercase()).filter(|f| !h.contains(f)) {
+                h[at] = f.clone();
+            }
+        }
+    }
+    own
 }
 
 /// The columns of CSV files whose headers differ, by name: each header's files (their first 16) guessed on their own. A column guessed
@@ -814,10 +854,15 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
     let fields: Vec<FieldRef> = schema.fields().iter().filter(|f| !folder_keys.contains(f.name())).cloned().collect();
     let stored = crate::answer::schema(&fields.iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect::<Vec<_>>())?; // (as the files hold it)
     let mut in_files = if spec.format == "parquet" { Arc::new(datafusion::arrow::datatypes::Schema::new(fields)) } else { stored };
-    // (a DATE that the sample guessed is read with its time, which `Days` refuses: Arrow's reader drops it without a word)
-    let guessed = |f: &Field| *f.data_type() == DataType::Date32 && !spec.options.get("types").is_some_and(|t| t.contains(&format!("{} ", crate::text::quoted(f.name()))));
-    if spec.format == "csv" && !spec.options.contains_key("columns") && in_files.fields().iter().any(|f| guessed(f)) {
-        in_files = Arc::new(Schema::new(in_files.fields().iter().map(|f| if guessed(f) { f.as_ref().clone().with_data_type(DataType::Date64) } else { f.as_ref().clone() }).collect::<Vec<_>>()));
+    let guessed = |f: &Field| !spec.options.contains_key("columns") && !spec.options.get("types").is_some_and(|t| t.contains(&format!("{} ", crate::text::quoted(f.name()))));
+    let read_as = |f: &Field| match (spec.format.as_str(), f.data_type()) {
+        ("csv", DataType::Date32) if guessed(f) => DataType::Date64, // (a DATE that the sample guessed is read with its time, which `Days` refuses: Arrow's reader drops it without a word)
+        ("csv" | "json", t) if t.is_decimal() => DataType::Utf8, // (its number's text, for `file_numbers::Number`)
+        ("json", t) if t.is_integer() && !guessed(f) => DataType::Utf8, // (Arrow's JSON reader cuts 1.9 to 1)
+        (_, t) => t.clone(),
+    };
+    if in_files.fields().iter().any(|f| read_as(f) != *f.data_type()) {
+        in_files = Arc::new(Schema::new(in_files.fields().iter().map(|f| f.as_ref().clone().with_data_type(read_as(f))).collect::<Vec<_>>()));
     }
     let mut by_folder: BTreeMap<(&str, &[String]), Vec<&str>> = BTreeMap::new();
     files.iter().for_each(|&(path, part, own)| by_folder.entry((part, own)).or_default().push(path));
@@ -859,8 +904,10 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
         // (a column the file lacks is NULL under `union_by_name`, else refused by name: the reader takes columns by their place)
         let typed = schema.fields().iter().map(|f| {
             let there = held.field_with_name(f.name()).is_ok() || part_keys(part).iter().any(|(k, _)| k == f.name());
+            let read = if spec.format == "arrow" { None } else { held.field_with_name(f.name()).ok().map(Field::data_type) };
             let value = match (there, union) {
-                (true, _) if spec.format == "csv" && held.field_with_name(f.name()).is_ok_and(|h| *h.data_type() == DataType::Date64) => ScalarUDF::from(Days::of(f.name())).call(vec![ident(f.name())]),
+                (true, _) if spec.format == "csv" && read == Some(&DataType::Date64) => ScalarUDF::from(Days::of(f.name())).call(vec![ident(f.name())]),
+                (true, _) if read == Some(&DataType::Utf8) && (f.data_type().is_decimal() || f.data_type().is_integer()) => ScalarUDF::from(crate::file_numbers::Number::of(f.data_type())).call(vec![ident(f.name())]),
                 (true, _) => ident(f.name()),
                 (false, true) => lit(datafusion::common::ScalarValue::Null),
                 (false, false) => return Err(crate::codes::coded("42703", format!("{file} has no column {}, which the files beside it have: union_by_name => true gives NULL there", f.name()))),
@@ -1007,7 +1054,7 @@ pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec
     }
     // (several CSV files with headers: each file's columns are where its own header puts them)
     let named_columns = declared.is_none() && found.len() > 1 && spec.format == "csv" && spec.options.get("header").is_none_or(|h| h != "false");
-    let own = if named_columns { headers(state, spec, &found).await? } else { vec![] };
+    let own = if named_columns { one_spelling(headers(state, spec, &found).await?) } else { vec![] };
     let differ = own.iter().filter(|h| !h.is_empty()).collect::<std::collections::BTreeSet<_>>().len() > 1;
     // CSV's declared columns are its columns by position, JSON's by name: the readers take them as
     // they are. Parquet's files say their own (for their statistics), read by name as declared.

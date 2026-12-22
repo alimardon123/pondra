@@ -919,7 +919,9 @@ pub(crate) fn keep_digits(v: &mut Value, sent: &str) {
             // (a number and its nearest double with the same significant digits are one number: the point, the exponent and outer zeros needn't be read)
             let figures = |n: &str| n.split(['e', 'E']).next().unwrap_or_default().chars().filter(char::is_ascii_digit).collect::<String>().trim_matches('0').to_string();
             let (sent, read) = (sent.trim(), n.to_string());
-            if sent != read && (!sent.contains(['.', 'e', 'E']) || figures(sent) != figures(&read)) { *v = j!({"sql": sent}); }
+            // (a DECIMAL has 76 digits: a longer number, or one outside them, is the double it was)
+            let fits = sent.bytes().filter(u8::is_ascii_digit).count() <= 76 && n.as_f64().is_some_and(|f| f == 0.0 || (1e-38..1e76).contains(&f.abs()));
+            if fits && sent != read && (!sent.contains(['.', 'e', 'E']) || figures(sent) != figures(&read)) { *v = j!({"sql": sent}); }
         }
         Value::Array(a) => if let Ok(texts) = serde_json::from_str::<Vec<&RawValue>>(sent) {
             a.iter_mut().zip(texts).for_each(|(x, t)| keep_digits(x, t.get()));

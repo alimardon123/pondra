@@ -6634,7 +6634,7 @@ mod tests {
     }
 
     async fn copys_files_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let at = std::env::temp_dir().join(format!("pondra-copied-{}", uuid::Uuid::new_v4().simple()));
@@ -6706,7 +6706,7 @@ mod tests {
             std::fs::remove_dir_all(&at).ok();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -6716,7 +6716,7 @@ mod tests {
     #[tokio::test]
     async fn a_row_read_by_its_key_or_followed_shows_an_inet_as_its_text() {
         use futures::TryStreamExt;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -6743,7 +6743,7 @@ mod tests {
             assert_eq!(String::from_utf8(answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap(), "[{\"a\":\"10.0.0.1\"}]");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 

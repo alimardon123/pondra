@@ -318,11 +318,21 @@ fn short(folder: &str) -> &str { folder.strip_prefix("files/").unwrap_or(folder)
 
 fn missing(e: &anyhow::Error) -> bool { matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::NotFound { .. })) }
 
+/// The name a user's file was put under, from where the store keeps it (`store::file_place`): `a%23b.sql` is `a#b.sql`, and `%C3%A9.sql`,
+/// put before 12-22, `é.sql`.
+fn put_as(kept: &str) -> String {
+    let name = percent_encoding::percent_decode_str(kept).decode_utf8_lossy();
+    match [crate::store::file_place(&name), object_store::path::Path::from(&*name)].iter().any(|p| p.as_ref() == kept) {
+        true => name.into_owned(),
+        false => kept.to_string(),
+    }
+}
+
 /// The folder's files (paths relative to it, `/`), the record left out.
 async fn listed(lake: &Lake, folder: &str) -> Result<Vec<String>> {
     let prefix = format!("{folder}/");
     let all: Vec<object_store::ObjectMeta> = lake.store.list(Some(&crate::store::file_place(&prefix))).try_collect().await?;
-    Ok(all.into_iter().filter_map(|o| o.location.to_string().strip_prefix(prefix.as_str()).map(String::from)).filter(|p| p != RECORD).collect())
+    Ok(all.into_iter().filter_map(|o| put_as(o.location.as_ref()).strip_prefix(prefix.as_str()).map(String::from)).filter(|p| p != RECORD).collect())
 }
 
 /// Each of the folder's files' blob ids, as they are now.
@@ -806,6 +816,15 @@ async fn pull_request(lake: &Lake, folder: &str, v: &Value, secret: Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A listed file has the name it was put under, which the record and the repository have.
+    #[test]
+    fn a_listed_file_has_the_name_it_was_put_under() {
+        for name in ["files/s/a.sql", "files/s/a#b.sql", "files/s/é.sql", "files/s/a b.sql", "files/s/100% done.sql", "files/s/w*?.sql"] {
+            assert_eq!(put_as(crate::store::file_place(name).as_ref()), name);
+            assert_eq!(put_as(object_store::path::Path::from(name).as_ref()), name, "as it was kept before 12-22");
+        }
+    }
 
     #[test]
     fn a_blob_has_gits_id() {

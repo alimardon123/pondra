@@ -70,3 +70,87 @@ SELECT id, u::varchar, n::varchar, note, d FROM big ORDER BY id
 ----
 1 18446744073709551615 99999999999999999999999999999999999999 NULL 7
 2 9007199254740993 2 NULL 7
+
+# A number is read from its text: exact with more than 38 digits and an exponent too, spaces around it or not, and rounded once.
+put digits.csv
+id,d
+1,1.5000000000000000000000000000000000000000e0
+2, 2.5
+3,1.23456789012345678901234567890123456789012e2
+4,0e0
+5,1.0049999999999999999999999999999999999999999
+
+statement ok
+CREATE TABLE digits (id INT, d DECIMAL(10,2))
+
+statement ok
+COPY INTO digits FROM 'digits.csv'
+
+put digits.json
+{"id": 6, "d": 1.5000000000000000000000000000000000000000e0}
+{"id": 7.0, "d": 0e0}
+{"id": 8, "d": 1.0049999999999999999999999999999999999999999}
+{"id": 9, "d": -1.005}
+
+statement ok
+COPY INTO digits FROM 'digits.json'
+
+query IT
+SELECT id, d::varchar FROM digits ORDER BY id
+----
+1 1.50
+2 2.50
+3 123.46
+4 0.00
+5 1.00
+6 1.50
+7 0.00
+8 1.00
+9 -1.01
+
+query T
+SELECT d::varchar FROM read_csv('digits.csv', types => {'d': 'DECIMAL(10,1)'}) ORDER BY id
+----
+1.5
+2.5
+123.5
+0.0
+1.0
+
+query IT
+SELECT id, d::varchar FROM read_json('digits.json', columns => {'id': 'INT', 'd': 'DECIMAL(38,3)'}) ORDER BY id
+----
+6 1.500
+7 0.000
+8 1.005
+9 -1.005
+
+put toobig.csv
+id,d
+1,123456789.5
+
+statement error 22003
+COPY INTO digits FROM 'toobig.csv'
+
+# A JSON number goes into a text column as it is written, and one in quotes into an integer as INSERT takes that text.
+put words.json
+{"id": "5", "note": 1.50, "tags": [1, 9007199254740993]}
+{"id": " 6 ", "note": true}
+
+statement ok
+CREATE TABLE words (id INT, note VARCHAR, tags BIGINT[])
+
+statement ok
+COPY INTO words FROM 'words.json'
+
+query ITT
+SELECT id, note, tags::varchar FROM words ORDER BY id
+----
+5 1.50 [1, 9007199254740993]
+6 true NULL
+
+put half.json
+{"id": "2.5"}
+
+statement error 22P02
+COPY INTO words FROM 'half.json'

@@ -159,6 +159,7 @@ explain engine
 explain_view engine
 ext engine
 ext_names engine
+file_numbers engine
 extension engine
 table_formats engine
 outside engine

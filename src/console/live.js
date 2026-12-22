@@ -36,7 +36,7 @@ async function open() {
         const line = buf.slice(0, i).trim();
         buf = buf.slice(i + 1);
         if (!line) continue; // (the node's line now and then, while nothing changes)
-        const m = JSON.parse(line, (k, v, c) => typeof v === 'number' && !Number.isSafeInteger(v) && /^-?\d+$/.test(c?.source ?? '') ? c.source : v), s = subs.get(m.id); // (an integer past 2^53 as its text)
+        const m = JSON.parse(line, !/\d{16}/.test(line) ? undefined : (k, v, c) => typeof v === 'number' && !Number.isSafeInteger(v) && /^-?\d+$/.test(c?.source ?? '') ? c.source : v), s = subs.get(m.id); // (an integer past 2^53 as its text)
         if (m.error) subs.delete(m.id);
         s?.on(m);
       }

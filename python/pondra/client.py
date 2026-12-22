@@ -80,6 +80,7 @@ def _cell_condition(column, value):
     """One cell's condition as SQL: `"region" = 'north'`, `"day" IS NULL`; a column's name always quoted, so a word SQL
     keeps (`order`) is a column too, as the node's MCP door writes it (12-02 audit L8)."""
     name = '"' + column.replace('"', '""') + '"'
+    value = _plain(value)  # (pandas' NA and NaT are None too)
     return f"{name} IS NULL" if value is None else f"{name} = {_literal(value)}"
 
 

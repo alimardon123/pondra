@@ -117,6 +117,21 @@ SELECT id, a, b FROM read_csv('order/*.csv', union_by_name => true) ORDER BY id
 1 x 2
 3 y 5
 
+# Names that differ only in their letters' case are the same columns, spelled as the first file spells them.
+put cased/1.csv
+id,x
+1,2
+
+put cased/2.csv
+X,ID
+4,3
+
+query II
+SELECT id, x FROM 'cased/*.csv' ORDER BY id
+----
+1 2
+3 4
+
 put part/1.csv
 id,a
 1,2

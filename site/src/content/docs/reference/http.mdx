@@ -100,7 +100,7 @@ another node takes over. A node that has just started answers queries `503` with
 
 The body is SQL text. To send parameters, send JSON with `Content-Type: application/json`:
 `{"sql": "…", "params": {"min": 5}}`. Parameters are `$name` in the SQL; a value is JSON, or
-`{"sql": "DATE '2026-09-27'"}` for one that JSON has no type for. A number keeps the digits it is sent with, however many.
+`{"sql": "DATE '2026-09-27'"}` for one that JSON has no type for. A number keeps the digits it is sent with, up to 76.
 `views` (a map of a name to a
 query) and `tables` are for clients that send frames and data along; the clients build them.
 

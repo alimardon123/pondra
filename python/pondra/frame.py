@@ -175,7 +175,7 @@ class Expr:
             if values._params or values._sent:  # (as JavaScript's isIn: nothing would bind its $names in the outer query)
                 raise ValueError("is_in takes a frame without parameters: its SQL goes inside an expression, which carries none")
             return Expr(f"({self.sql} IN (SELECT v FROM ({values.sql}) AS t(v) WHERE v IS NOT NULL))", self.name)
-        vals = [v for v in values if v is not None]
+        vals = [v for v in map(_plain, values) if v is not None]  # (pandas' NA and NaT are None too)
         return Expr(f"({self.sql} IN ({', '.join(_literal(v) for v in vals)}))", self.name) if vals else lit(False).alias(self.name)
 
     def is_between(self, lower, upper, closed="both"):
