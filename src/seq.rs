@@ -200,8 +200,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             };
             if let Some(to) = rename {
                 ensure!(s.owned.is_none(), "sequence {name} numbers {}: it is named with its table", s.owned.unwrap_or_default());
-                if let Some(c) = used_by(lake, &name).await? {
-                    bail!("cannot rename sequence {name}: {c} takes its DEFAULT from it by name");
+                if let Some((t, c)) = used_by(lake, &name).await? {
+                    bail!("cannot rename sequence {name}: {t}.{c} takes its DEFAULT from it by name");
                 }
                 let to = crate::ddl::new_name(lake, &to).await?;
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
@@ -223,8 +223,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 match there(lake, &n).await? {
                     Some((name, s)) => {
                         ensure!(s.owned.is_none(), "sequence {name} numbers {}: it goes with its table (DROP TABLE … PURGE)", s.owned.unwrap_or_default());
-                        if let Some(c) = used_by(lake, &name).await? {
-                            bail!("cannot drop sequence {name}: {c} takes its DEFAULT from it");
+                        if let Some((t, c)) = used_by(lake, &name).await? {
+                            bail!("cannot drop sequence {name}: {t}.{c} takes its DEFAULT from it");
                         }
                         submit(lake, Op::Drop { name: name.clone() }).await?;
                         dropped.push(name);
@@ -284,13 +284,13 @@ async fn meant(lake: &Lake, name: &str) -> Result<(String, Sequence)> {
     let Some((name, s)) = find(lake, name).await? else {
         return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist (CREATE SEQUENCE {name})")));
     };
-    let Some((table, its)) = gone_with(lake, &name, &s).await? else { return Ok((name, s)) };
+    let Some((with, its)) = gone_with(lake, &name, &s).await? else { return Ok((name, s)) };
     if let Some(its) = its {
         if let Some(s) = lake.cat.get::<Sequence>(&key(&its)).await? {
             return Ok((its, s));
         }
     }
-    Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist: it went with table {table}; UNDROP TABLE {table} brings both back")))
+    Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist: it went with {with}")))
 }
 
 /// `meant`, for a statement that changes sequences (IF EXISTS): None where there is none.
@@ -301,13 +301,14 @@ async fn there(lake: &Lake, name: &str) -> Result<Option<(String, Sequence)>> {
     }
 }
 
-/// The table the sequence `name` went with, once no table counts in it: not the one it was made with (dropped, or made again
-/// since, counting in another: that one's name), nor one renamed, cloned or with a DEFAULT that names it. None: it is there
-/// still, or is no table's. The tables are the ones the statement reads, its transaction's own first (`txn::own_in`).
+/// What the sequence `name` went with (its table or its column, in words), once no table counts in it: not the one it was made with
+/// (dropped, or without the column, or made again since, counting in another: that one's name), nor one renamed, cloned or with a
+/// DEFAULT that names it. None: it is there still, or is no table's. The tables are the ones the statement reads, its
+/// transaction's own first (`txn::own_in`).
 async fn gone_with(lake: &Lake, name: &str, s: &Sequence) -> Result<Option<(String, Option<String>)>> {
     let Some((table, column)) = s.owned.as_deref().and_then(|o| o.rsplit_once('.')) else { return Ok(None) };
     let live = read_as(lake, table).await?;
-    if live.as_ref().is_some_and(|m| m.list().columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| i.sequence == name))) {
+    if live.as_ref().is_some_and(|m| columns(m).any(|c| c.identity.as_ref().is_some_and(|i| i.sequence == name))) {
         return Ok(None);
     }
     for t in takers(lake, name).await?.into_iter().chain(crate::txn::own_tables_in(lake).0) {
@@ -315,9 +316,16 @@ async fn gone_with(lake: &Lake, name: &str, s: &Sequence) -> Result<Option<(Stri
             return Ok(None);
         }
     }
-    let its = live.and_then(|m| m.list().columns.iter().find(|c| c.stored_name() == column)?.identity.as_ref().map(|i| i.sequence.clone()));
-    Ok(Some((table.to_string(), its)))
+    let its = live.as_ref().and_then(|m| columns(m).find(|c| c.stored_name() == column)?.identity.as_ref().map(|i| i.sequence.clone()));
+    let with = match live {
+        Some(_) => format!("column {column} of table {table}"),
+        None => format!("table {table}; UNDROP TABLE {table} brings both back"),
+    };
+    Ok(Some((with, its)))
 }
+
+/// A table's columns but the dropped ones, which the entry keeps (`TableMeta::drop_column`) with the sequence each counted in.
+fn columns(m: &TableMeta) -> impl Iterator<Item = &crate::store::Col> { m.list().columns.iter().filter(|c| !c.dropped) }
 
 /// The table `name` as the statement reads it: its transaction's own, else the lake's.
 async fn read_as(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
@@ -374,7 +382,7 @@ pub async fn again(lake: &Lake, made: &[&str], puts: &mut Vec<(String, Vec<u8>)>
     for table in made {
         let Some(at) = puts.iter().position(|(k, _)| *k == table_key(table)) else { continue };
         let mut m: TableMeta = serde_json::from_slice(&puts[at].1)?;
-        let identities: Vec<(String, String)> = m.list().columns.iter().filter_map(|c| Some((crate::rules::create::identity_sequence(table, c.stored_name()), c.identity.as_ref()?.sequence.clone()))).collect();
+        let identities: Vec<(String, String)> = columns(&m).filter_map(|c| Some((crate::rules::create::identity_sequence(table, c.stored_name()), c.identity.as_ref()?.sequence.clone()))).collect();
         for (own, its) in identities {
             let next = its.strip_prefix(own.as_str()).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             if !next || !lake.cat.get::<Sequence>(&key(&own)).await?.is_some_and(|s| s.owned.is_some()) || still_counted(lake, [&own, &its], at, puts, gone).await? {
@@ -469,22 +477,22 @@ pub async fn owned(lake: &Lake, table: &str, column: &str, named: Option<&str>, 
     Ok(name)
 }
 
-/// The sequences a table's identity columns own, dropped with it (leader). A clone shares its
-/// source's sequence, so one a table still numbers by (live, or kept to be undropped) stays. `swaps`: the sequences that
-/// exchanged their names in the commit that dropped it (`again`).
+/// The sequences a table's identity columns own, dropped with it, or with the column of it that was dropped (leader, once the
+/// commit that drops it is in): `meta` is its entry then. One a table still numbers by (a clone shares its source's; a DEFAULT
+/// names one), live or kept to be undropped, stays. `swaps`: the sequences that exchanged their names in the commit that dropped
+/// it (`again`).
 pub async fn drop_owned(lake: &Lake, meta: &TableMeta, swaps: &[(String, String)]) -> Result<()> {
     let now = |n: &str| swaps.iter().find_map(|(a, b)| if n == a { Some(b) } else { (n == b).then_some(a) }).cloned().unwrap_or_else(|| n.to_string());
     let owned: Vec<String> = meta.list().columns.iter().filter_map(|c| Some(now(&c.identity.as_ref()?.sequence))).collect();
     if owned.is_empty() {
         return Ok(());
     }
-    let numbered = |t: &TableMeta| t.list().columns.iter().filter_map(|c| Some(c.identity.as_ref()?.sequence.clone())).collect::<Vec<_>>();
     let mut used: std::collections::HashSet<String> = Default::default();
     for (_, t) in crate::store::TABLES.all(&lake.cat).await? {
-        used.extend(numbered(&t));
+        used.extend(takes_from(&t));
     }
     for (_, d) in crate::ddl::dropped(lake).await? {
-        used.extend(numbered(&d.meta));
+        used.extend(takes_from(&d.meta));
     }
     for name in owned {
         if !used.contains(&name) && lake.cat.get::<Sequence>(&key(&name)).await?.is_some_and(|s| s.owned.is_some()) {
@@ -492,6 +500,17 @@ pub async fn drop_owned(lake: &Lake, meta: &TableMeta, swaps: &[(String, String)
         }
     }
     Ok(())
+}
+
+/// `column` of table `name` (its entry `m`, as the statement reads it) may be dropped: where it is an identity, its sequence goes
+/// with it, so no other column's DEFAULT may take from that one, as in Postgres (2BP01). Asked as the DROP COLUMN is said; one
+/// given meanwhile keeps the sequence (`drop_owned`).
+pub async fn droppable(lake: &Lake, name: &str, m: &TableMeta, column: &str) -> Result<()> {
+    let Some(sequence) = m.stored(column).and_then(|c| m.col(c)?.identity.as_ref()).map(|i| &i.sequence) else { return Ok(()) };
+    match used_by(lake, sequence).await? {
+        Some((table, c)) => Err(crate::codes::coded("2BP01", format!("cannot drop column {column} of table {name} because other objects depend on it: the DEFAULT of {table}.{c} takes from its sequence {sequence} (ALTER TABLE {table} ALTER COLUMN {c} DROP DEFAULT first)"))),
+        None => Ok(()),
+    }
 }
 
 /// Does `sql` call `nextval` or `setval`? (A materialized view can't: its fill and every write
@@ -504,7 +523,14 @@ pub fn calls(sql: &str) -> bool {
 static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bnextval\s*\(\s*'((?:[^']|'')*)'\s*\)").expect("a regex"));
 
 /// `nextval('s')` in a default: the names it takes values from.
-fn named(expr: &str) -> Vec<String> { NAMED.captures_iter(expr).map(|c| object_of(&c[1].replace("''", "'"))).collect() }
+fn named(expr: &str) -> Vec<String> { NAMED.captures_iter(expr).map(|c| named_in(&c[1])).collect() }
+
+/// The sequence a string in SQL's text names (its quotes doubled), as the catalog has it: `public` said or not, as a dump says it.
+fn named_in(quoted: &str) -> String {
+    let name = object_of(&quoted.replace("''", "'"));
+    let (schema, own) = crate::text::split(&name);
+    crate::text::join(schema, own)
+}
 
 /// `INSERT … VALUES` whose defaults take sequences' values: `defaults` are the defaults its rows
 /// take, in order. DataFusion plans a `VALUES` with a call in it as one-row projections run at
@@ -526,7 +552,7 @@ pub async fn taken(lake: &Lake, defaults: &[String], scope: &crate::rights::Scop
 
 /// A default with each `nextval('s')` replaced by the next value taken for it.
 pub fn put(expr: &str, taken: &mut HashMap<String, std::collections::VecDeque<i64>>) -> String {
-    NAMED.replace_all(expr, |c: &regex::Captures| match taken.get_mut(&object_of(&c[1].replace("''", "'"))).and_then(|q| q.pop_front()) {
+    NAMED.replace_all(expr, |c: &regex::Captures| match taken.get_mut(&named_in(&c[1])).and_then(|q| q.pop_front()) {
         Some(v) => v.to_string(),
         None => c[0].to_string(),
     }).into_owned()
@@ -541,11 +567,16 @@ pub async fn named_exist(lake: &Lake, expr: &str) -> Result<()> {
     Ok(())
 }
 
-/// A table's column whose default takes values from the sequence (`table.column`), if one does.
-async fn used_by(lake: &Lake, name: &str) -> Result<Option<String>> {
-    for (table, m) in crate::store::TABLES.all(&lake.cat).await? {
-        if let Some(c) = m.list().columns.iter().find(|c| c.identity.is_none() && c.default.as_ref().is_some_and(|e| named(e).iter().any(|n| n == name))) {
-            return Ok(Some(format!("{table}.{}", c.name)));
+/// A table and its column whose default takes values from the sequence, as the statement reads them (`read_as`), if one does.
+async fn used_by(lake: &Lake, name: &str) -> Result<Option<(String, String)>> {
+    let mut tables = takers(lake, name).await?;
+    tables.extend(crate::txn::own_tables_in(lake).0);
+    for table in tables {
+        let Some(m) = read_as(lake, &table).await? else { continue };
+        let takes = columns(&m).find(|c| c.identity.is_none() && c.default.as_ref().is_some_and(|e| named(e).iter().any(|n| n == name)));
+        if let Some(c) = takes {
+            let column = c.name.clone();
+            return Ok(Some((table, column)));
         }
     }
     Ok(None)
@@ -908,8 +939,7 @@ async fn in_takers<T>(lake: &Lake, read: impl FnOnce(&HashMap<String, Vec<String
 
 /// The sequences a table takes values from: its identity columns' and those its defaults name.
 fn takes_from(m: &TableMeta) -> Vec<String> {
-    let columns = m.list().columns.iter();
-    let mut of: Vec<String> = columns.flat_map(|c| c.identity.iter().map(|i| i.sequence.clone()).chain(c.default.iter().flat_map(|e| named(e)))).collect();
+    let mut of: Vec<String> = columns(m).flat_map(|c| c.identity.iter().map(|i| i.sequence.clone()).chain(c.default.iter().flat_map(|e| named(e)))).collect();
     of.sort();
     of.dedup();
     of

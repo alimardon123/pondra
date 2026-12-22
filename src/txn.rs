@@ -1631,6 +1631,9 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
         ensure!(if_not_exists, crate::rules::alter::has_column(&name, &column));
         return unchanged();
     }
+    if matches!(alter, Alter::Drop { .. }) {
+        crate::seq::droppable(lake, &name, &m, &column).await?;
+    }
     let made = alter.made(lake, &name, &mut m).await;
     if made.is_err() && sent_together() && alter.carries(lake, &name, &base).await {
         return Ok(None); // (the views and the grants that name the column follow it by itself, not in a transaction: `apart`)
@@ -5022,6 +5025,9 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     }
     for d in drops {
         d.dropped(lake, &swaps).await?; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
+    }
+    for (_, m) in &dropped_columns {
+        crate::seq::drop_owned(lake, m, &swaps).await?; // (a dropped column's sequence goes with it, as at once: `ddl::alter_column`)
     }
     // (other engines read the new columns once its commit is in, as after an ALTER at once: `table_def_as`)
     let changed = |n: &str| c.altered.iter().any(|a| a.name == n && a.alters.iter().any(Alter::shown));

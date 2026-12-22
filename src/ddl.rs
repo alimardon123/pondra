@@ -3554,12 +3554,19 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     if let Change::Place(place) = change {
         return place_column(lake, &name, m, column, &place).await;
     }
+    let dropped = matches!(change, Change::Drop { .. });
+    if dropped {
+        crate::seq::droppable(lake, &name, &m, column).await?;
+    }
     let had = m.expect.clone();
     let Some((what, carried)) = column_changed(lake, &name, &mut m, column, change, true).await? else { return Ok(j!({"table": name, "unchanged": true})) };
     let mut puts = vec![(table_key(&name), json(&m))];
     puts.extend(carried);
     puts.extend(deleted_follows(lake, &name, &m).await?);
     lake.cat.commit(puts, &crate::rules::whole::gone(&had, &m.expect)).await?; // (a dropped column's whole-table rules' totals go with them)
+    if dropped {
+        crate::seq::drop_owned(lake, &m, &[]).await?; // (an identity's sequence goes with its column, as in Postgres)
+    }
     if !m.publish.is_empty() {
         crate::outside::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
     }
