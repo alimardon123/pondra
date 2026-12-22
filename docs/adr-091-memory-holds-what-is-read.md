@@ -19,17 +19,25 @@ items in the log cost each of the view's small changes 0.9 s and 650 MB, for fou
    distance from the batch's least value, in one, two or four bytes. So are doubles that are decimals of up to three places, as prices
    from CSV, JSON and pandas are: as counts of a part of their last place, each batch checked bit for bit. A batch whose distances
    need more, or whose doubles are no such decimals, stays as it is, and so do strings.
-2. **A query reads a wide batch, made as the scan gives it out.** This is not paid for with speed. Memory is slower than the
+2. **A query reads wide numbers, made as the scan gives them out.** This is not paid for with speed. Memory is slower than the
    widening: fewer bytes come from it, and the wide batch lives in the core's own cache.
-3. **The planner is told the wide size.** What a side of a join takes in memory is what it takes once read, so plans don't change.
-4. **A log too big to keep whole is read in the columns the scan asks for** (`query::tail_bounded`), and those are what is kept of it.
+3. **Rows are dropped before their numbers are made wide** (`unread.rs`). A filter right above a scan runs as one step with it: its
+   conditions read their own columns first, one after another, and the other columns are made wide for the rows left alone. The plan
+   says what it said.
+4. **A scan looks a join's keys up itself, on the numbers as they are held** (`kept_keys.rs`). Once a join has built its small side,
+   the filter it shows its big side is worked out once for each value the key may hold, as a bit, and each row's key is looked up there
+   before anything else of it is read. Only where that pays: a key of whole numbers with eight rows or more a value, a small side of a
+   quarter of the values or fewer. A filter that keeps more than half is let go.
+5. **The planner is told the wide size.** What a side of a join takes in memory is what it takes once read, so plans don't change.
+6. **A log too big to keep whole is read in the columns the scan asks for** (`query::tail_bounded`), and those are what is kept of it.
    The other columns' bytes are passed over, not unpacked. A log that fits is kept whole, as it was: one copy for every query.
 
 ## Consequences
 
 - The same memory holds two to sixteen times the numbers. The budget stays half of RAM (invariant 435), and gives way as before.
 - A batch a query holds is its own when it was narrow: the cache can let go of the column at once.
-- A page of a filter is still a whole batch: a query for one row widens the 8,192 around it.
+- A query for one row still widens the 8,192 numbers around it in the columns its conditions read, and no others.
+- A join's small side tells more than it did, so a view that joins a big table takes less for each small change of a table it joins.
 
 ## Measured
 
@@ -45,6 +53,7 @@ MEASURED
 - **Exceptions beside a batch that is nearly all decimals** (ALP, as DuckDB and Parquet have it). One odd value leaves its 8,192 rows
   wide here; no table we measured has them.
 - **Narrow only when the cache is full.** Two forms of each column, and the first is slower to read as well as bigger.
-- **Handing the narrow numbers to the query** (Arrow's Decimal32 and Decimal64, dictionaries). Every operator and function would have to take them.
+- **Handing the narrow numbers to the query** (Arrow's Decimal32 and Decimal64, dictionaries). Every operator and function would have
+  to take them. A filter and a join's keys, which drop most rows of the longest scans, read them held; the rest reads them wide.
 - **A keyed state for each join of a view**, as Feldera keeps (dbsp's indexed batches). It is one more copy of the rows a view, in memory or on
   disk. The columns in memory answer the same question from the copy every query shares.

@@ -50,6 +50,17 @@ pub(crate) enum Kept {
     At(UInt32Array),
 }
 
+impl Kept {
+    /// How many they are, of a batch of `rows`.
+    pub(crate) fn count(&self, rows: usize) -> usize {
+        match self {
+            Kept::All => rows,
+            Kept::Some(mask) => mask.count_set_bits(),
+            Kept::At(at) => at.len(),
+        }
+    }
+}
+
 impl Term {
     pub(crate) fn new(whole: Arc<dyn PhysicalExpr>) -> Result<Self> {
         let mut reads: Vec<usize> = collect_columns(&whole).iter().map(|c| c.index()).collect();

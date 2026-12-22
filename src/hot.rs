@@ -32,6 +32,7 @@
 //! for a filter on the time; a top-N reads the batches in its key's order, so its bound is tight
 //! after the first few, either way round.
 use crate::store::{DataFile, Lake, Lineage, TableMeta};
+use crate::kept_keys::{KeptKeys, Lookups, Values};
 use crate::unread::{Cell, Unread};
 use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
 use anyhow::{Context, Result};
@@ -1176,6 +1177,10 @@ struct HotSource {
     /// The rows each partition gave as it ran, past the batches it skipped (`output_rows`, as a file's scan counts them):
     /// EXPLAIN ANALYZE shows them, and a view's run adds them up under PONDRA_TRACE_RERUN (`rerun::scans_read`).
     ran: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
+    /// The columns a join above asked it to look its keys up by (`kept_keys::KeysInScan`), and the joins' filters that then
+    /// came down over them, which drop rows.
+    asked: Arc<Vec<Values>>,
+    keys: Arc<Vec<Arc<KeptKeys>>>,
 }
 
 impl HotSource {
@@ -1198,7 +1203,38 @@ impl HotSource {
             shown: Default::default(),
             ordered: Default::default(),
             ran: Default::default(),
+            asked: Default::default(),
+            keys: Default::default(),
         }
+    }
+
+    /// The values the scan's `column` holds; None where nothing tells, or for a type no key is looked up by.
+    fn values(&self, column: usize) -> Option<Values> {
+        use datafusion::arrow::{array::AsArray, compute, datatypes::Int64Type};
+        let field = self.schema.field(column);
+        if !Values::told(field.data_type()) {
+            return None;
+        }
+        let (mut least, mut most) = (i64::MAX, i64::MIN);
+        for f in self.files.iter() {
+            let ends = f.ranges.get(field.name())?;
+            let whole = |i: usize| compute::cast(&ends[i], &DataType::Int64).ok();
+            // (a file of NULLs alone, or of no rows, has none)
+            least = least.min(compute::min(whole(0)?.as_primitive::<Int64Type>()).unwrap_or(least));
+            most = most.max(compute::max(whole(1)?.as_primitive::<Int64Type>()).unwrap_or(most));
+        }
+        let span = usize::try_from(most.checked_sub(least)?).ok()?.checked_add(1)?;
+        Some(Values { column, of: field.data_type().clone(), least, span })
+    }
+
+    /// The rows its partitions read.
+    fn rows(&self) -> usize { self.parts.iter().flatten().map(|&(file, batch)| self.files[file as usize].rows[batch as usize]).sum() }
+
+    /// The keys it looks its rows up by. (None with a fetch, which counts the rows it reads.)
+    fn lookups(&self) -> Lookups {
+        let read = self.projection_indices();
+        let keys = self.keys.iter().filter(|_| self.fetch.is_none());
+        Lookups(keys.filter_map(|k| Some((read.iter().position(|&c| c == k.values.column)?, k.clone()))).collect())
     }
 
     /// Whether a join filling `filter`, a dynamic filter pushed in, may rule batches out by their ranges: a column of
@@ -1287,7 +1323,8 @@ pub(crate) fn identity(source: &dyn DataSource) -> Option<String> {
     let columns = s.projection_indices();
     let held: Vec<Vec<usize>> = s.files.iter().map(|f| columns.iter().filter_map(|&c| f.columns.get(c)).map(|c| Arc::as_ptr(c) as usize).collect()).collect();
     let predicate = s.predicate.as_ref().map(|p| p.to_string());
-    Some(format!("hot {held:?} {:?} {:?} {predicate:?}", s.parts, s.fetch))
+    let keys: Vec<usize> = s.keys.iter().map(|k| Arc::as_ptr(k) as usize).collect(); // (what they drop is their joins')
+    Some(format!("hot {held:?} {:?} {:?} {predicate:?} {keys:?}", s.parts, s.fetch))
 }
 
 /// `plan` as a scan of hot columns of which some are held narrow, and which reads all its rows.
@@ -1300,11 +1337,23 @@ fn narrowed(plan: &Arc<dyn ExecutionPlan>) -> Option<&HotSource> {
 /// Whether `plan` is one (`unread::Sifts`).
 pub(crate) fn narrow(plan: &Arc<dyn ExecutionPlan>) -> bool { narrowed(plan).is_some() }
 
-/// Its partition's batches as they are held, for a step that reads few of their rows.
-pub(crate) fn unread(plan: &Arc<dyn ExecutionPlan>, partition: usize) -> Option<crate::unread::Batches> {
+/// Its partition's batches as they are held, for a step that reads few of their rows, and the keys it is to look them up by.
+pub(crate) fn unread(plan: &Arc<dyn ExecutionPlan>, partition: usize) -> Option<(crate::unread::Batches, Lookups)> {
     let s = narrowed(plan)?;
     let output = datafusion::physical_plan::metrics::MetricBuilder::new(&s.ran).output_rows(partition);
-    Some(Box::new(s.unread(partition).inspect(move |b| output.add(b.rows))))
+    Some((Box::new(s.unread(partition).inspect(move |b| output.add(b.rows))), s.lookups()))
+}
+
+/// `plan` as a hot scan that looks up the keys of a join with its `column`, whose build side has `rows` rows; None for
+/// another step, or where it doesn't pay (`kept_keys`).
+pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, rows: &mut dyn FnMut() -> Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+    let s = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<HotSource>().filter(|s| s.fetch.is_none())?;
+    let values = s.values(*s.projection_indices().get(column)?)?;
+    if s.asked.iter().any(|a| a.column == values.column) || !values.pay(s.rows()) || !values.many(rows()?) {
+        return None;
+    }
+    let asked = s.asked.iter().cloned().chain([values]).collect();
+    Some(DataSourceExec::from_data_source(HotSource { asked: Arc::new(asked), ..s.clone() }))
 }
 
 /// The filter pushed into a hot scan, as text (`Some(None)`: none); None for a source that isn't one (`chosen::scan`).
@@ -1357,6 +1406,22 @@ impl DataSource for HotSource {
     fn open(&self, partition: usize, _context: Arc<datafusion::execution::TaskContext>) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
         let projected = self.projected_schema.clone();
         let output = datafusion::physical_plan::metrics::MetricBuilder::new(&self.ran).output_rows(partition);
+        let keys = self.lookups();
+        if !keys.0.is_empty() {
+            let mut sift = crate::unread::Sift::new(Box::new(self.unread(partition)), projected.clone(), BATCH, None);
+            let sifted = futures::stream::poll_fn(move |cx| {
+                let got = sift.poll(cx, &mut |b| {
+                    let kept = keys.cut(&b, crate::in_turn::Kept::All);
+                    b.kept(kept, None)
+                });
+                if let std::task::Poll::Ready(Some(Ok(b))) = &got {
+                    output.add(b.num_rows());
+                }
+                got
+            });
+            let stream = datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(projected, sifted);
+            return Ok(Box::pin(datafusion::physical_plan::coop::cooperative(stream)));
+        }
         let mut left = self.fetch; // (the rows a fetch has left)
         let batches = self.unread(partition).map_while(move |b| {
             if left == Some(0) {
@@ -1475,9 +1540,21 @@ impl DataSource for HotSource {
         if useful.is_empty() {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(below));
         }
-        let shown: Vec<_> = self.shown.iter().cloned().chain(useful.iter().filter(|f| self.shows(f)).cloned()).collect();
-        let predicate = datafusion::physical_expr::conjunction(self.predicate.iter().cloned().chain(useful));
-        Ok(FilterPushdownPropagation::with_parent_pushdown_result(below).with_updated_node(Arc::new(HotSource { predicate: Some(predicate), pruning: Default::default(), shown: Arc::new(shown), ..self.clone() }) as Arc<dyn DataSource>))
+        // (a filter over a column a join asked it to look keys up by is shown for that, and skips batches where the column is held in
+        // about its order)
+        let looked_up: Vec<Arc<KeptKeys>> = useful.iter().filter_map(|f| {
+            let columns = datafusion::physical_expr::utils::collect_columns(f);
+            let of = |v: &&Values| columns.len() == 1 && columns.iter().all(|c| c.name() == schema.field(v.column).name());
+            let values = self.asked.iter().find(of).filter(|_| DynamicFilterTracking::classify(f).contains_dynamic_filter())?;
+            Some(Arc::new(KeptKeys::new(values.clone(), f.clone())))
+        }).collect();
+        let by_keys = |f: &Arc<dyn PhysicalExpr>| looked_up.iter().any(|k| Arc::ptr_eq(k.filter(), f));
+        let shown: Vec<_> = self.shown.iter().cloned().chain(useful.iter().filter(|f| by_keys(f) || self.shows(f)).cloned()).collect();
+        let skipping = useful.iter().filter(|f| !by_keys(f) || self.shows(f)).cloned();
+        let predicate = datafusion::physical_expr::conjunction_opt(self.predicate.iter().cloned().chain(skipping));
+        let keys = self.keys.iter().cloned().chain(looked_up.iter().cloned()).collect();
+        let source = HotSource { predicate, pruning: Default::default(), shown: Arc::new(shown), keys: Arc::new(keys), ..self.clone() };
+        Ok(FilterPushdownPropagation::with_parent_pushdown_result(below).with_updated_node(Arc::new(source) as Arc<dyn DataSource>))
     }
     fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> {
         // Only the dynamic filters whose keys' ranges may skip batches are shown: a join or an aggregate builds its

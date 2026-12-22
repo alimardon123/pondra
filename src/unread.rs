@@ -4,10 +4,11 @@
 //! eighty were made for it, 3 ms of its 19. So such a filter runs as one step with its scan (`Sifts`). Each of its
 //! conditions is given the columns it reads, the later ones for the rows still kept alone (`in_turn`), and the rows it
 //! hands up are picked from the columns as they are held and made wide then. The keys of a join checked over a scan
-//! (`keys_below::KeysExec`) pick theirs the same way.
+//! (`keys_below::KeysExec`), and those the scan looks up itself (`kept_keys`), pick theirs the same way.
 //!
 //! The rows, their order, their errors and the plan (`shown`) are the filter's own.
 use crate::in_turn::{trues, turned, InTurn, Kept, Term};
+use crate::kept_keys::Lookups;
 use crate::narrow::{wide, Base};
 use crate::shown::{each, in_place, Runs, ShownExec};
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
@@ -114,20 +115,29 @@ pub(crate) type Batches = Box<dyn Iterator<Item = Unread> + Send>;
 /// The batches a step takes in one go before it lets the other tasks on its thread run.
 pub(crate) const TURN: usize = 64;
 
-/// `plan`'s partition `p` where it is a scan of columns held narrow; None for any other step.
+/// `plan`'s partition `p` where it is a scan of columns held narrow, and the keys to look its rows up by; None for any
+/// other step.
 #[cfg(feature = "lake")]
-fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext) -> Option<Batches> {
+fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext) -> Option<(Batches, Lookups)> {
     let most = ctx.session_config().batch_size();
-    Some(Box::new(crate::hot::unread(plan, p)?.flat_map(move |b| b.split(most))))
+    let (batches, keys) = crate::hot::unread(plan, p)?;
+    Some((Box::new(batches.flat_map(move |b| b.split(most))), keys))
 }
 #[cfg(not(feature = "lake"))]
-fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext) -> Option<Batches> { None }
+fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext) -> Option<(Batches, Lookups)> { None }
 
 /// Whether `plan` is a scan of columns held narrow.
 #[cfg(feature = "lake")]
 fn holds(plan: &Arc<dyn ExecutionPlan>) -> bool { crate::hot::narrow(plan) }
 #[cfg(not(feature = "lake"))]
 fn holds(_: &Arc<dyn ExecutionPlan>) -> bool { false }
+
+/// `plan` as a scan of hot columns that looks up the keys of a join with its `column` (`kept_keys`); None for another step,
+/// or where it doesn't pay.
+#[cfg(feature = "lake")]
+pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, rows: &mut dyn FnMut() -> Option<usize>) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::asked(plan, column, rows) }
+#[cfg(not(feature = "lake"))]
+pub(crate) fn asked(_: &Arc<dyn ExecutionPlan>, _: usize, _: &mut dyn FnMut() -> Option<usize>) -> Option<Arc<dyn ExecutionPlan>> { None }
 
 /// A plan's batches, some or all of their columns unread.
 pub(crate) type Rows = Pin<Box<dyn Stream<Item = Result<Unread>> + Send>>;
@@ -137,15 +147,20 @@ pub(crate) fn rows(s: SendableRecordBatchStream) -> Rows { s.map_ok(Unread::from
 
 /// `plan`'s partition `p`, its columns as they are held where it is a scan of columns held narrow.
 pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskContext>) -> Result<Rows> {
-    let Some(mut batches) = held(plan, p, &ctx) else { return Ok(rows(plan.execute(p, ctx)?)) };
+    let Some((mut batches, keys)) = held(plan, p, &ctx) else { return Ok(rows(plan.execute(p, ctx)?)) };
     let mut took = 0;
-    Ok(poll_fn(move |cx| {
+    Ok(poll_fn(move |cx| loop {
         took += 1;
         if took % TURN == 0 {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        Poll::Ready(batches.next().map(Ok))
+        let Some(b) = batches.next() else { return Poll::Ready(None) };
+        let kept = keys.cut(&b, Kept::All);
+        match b.kept(kept, None) {
+            Ok(b) if b.rows == 0 => {}
+            b => return Poll::Ready(Some(b)),
+        }
     }).boxed())
 }
 
@@ -175,44 +190,52 @@ impl Runs for Sifted {
 
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let Some(f) = shown.downcast_ref::<FilterExec>() else { return internal_err!("a filter was sifted, not {}", shown.name()) };
-        let Some(batches) = held(f.input(), p, &ctx) else { return shown.clone().execute(p, ctx) };
+        let Some((batches, keys)) = held(f.input(), p, &ctx) else { return shown.clone().execute(p, ctx) };
         let schema = shown.schema();
-        let mut sift = Sift {
-            batches: Some(batches),
-            took: 0,
-            turn: self.turn.clone(),
-            schemas: self.schemas.clone(),
-            out: f.projection().as_ref().map(|out| out.to_vec()),
-            schema: schema.clone(),
-            made: LimitedBatchCoalescer::new(schema.clone(), f.batch_size(), f.fetch()),
-            baseline: BaselineMetrics::new(&self.metrics, p),
-            selectivity: MetricBuilder::new(&self.metrics).with_type(MetricType::Summary).ratio_metrics("selectivity", p),
+        let mut sift = Sift::new(batches, schema.clone(), f.batch_size(), f.fetch());
+        let (turn, schemas, out) = (self.turn.clone(), self.schemas.clone(), f.projection().as_ref().map(|out| out.to_vec()));
+        let baseline = BaselineMetrics::new(&self.metrics, p);
+        let selectivity: RatioMetrics = MetricBuilder::new(&self.metrics).with_type(MetricType::Summary).ratio_metrics("selectivity", p);
+        let sifted = move |cx: &mut Context<'_>| {
+            let time = baseline.elapsed_compute().timer();
+            let got = sift.poll(cx, &mut |mut b| {
+                selectivity.add_total(b.rows);
+                let kept = turn.kept(b.rows, &mut |i, t, at| b.trues(t, &schemas[i], at))?;
+                let kept = keys.cut(&b, kept);
+                b.kept(kept, out.as_deref())
+            });
+            drop(time);
+            if let Poll::Ready(Some(Ok(b))) = &got {
+                selectivity.add_part(b.num_rows());
+            }
+            baseline.record_poll(got)
         };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, poll_fn(move |cx| sift.poll(cx)))))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, poll_fn(sifted))))
     }
 
     fn metrics(&self) -> Option<MetricsSet> { Some(self.metrics.clone_inner()) }
 }
 
-/// A partition of a filter and its scan: its batches, small ones put together as the filter puts its own.
-struct Sift {
+/// A partition of a scan whose batches are cut as they are read (a filter's conditions, a join's keys), and small ones put
+/// together, as a filter puts its own.
+pub(crate) struct Sift {
     batches: Option<Batches>, // (None: read to the end, or as many rows as were asked for)
     took: usize, // (of them, so far)
-    turn: Arc<InTurn>,
-    schemas: Arc<[SchemaRef]>,
-    out: Option<Vec<usize>>,
     schema: SchemaRef,
     made: LimitedBatchCoalescer,
-    baseline: BaselineMetrics,
-    selectivity: RatioMetrics,
 }
 
 impl Sift {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch>>> {
+    /// Of `schema`'s columns, in batches of about `most` rows; `fetch` rows in all.
+    pub fn new(batches: Batches, schema: SchemaRef, most: usize, fetch: Option<usize>) -> Sift {
+        Sift { batches: Some(batches), took: 0, made: LimitedBatchCoalescer::new(schema.clone(), most, fetch), schema }
+    }
+
+    /// Its next batch, of what `cut` leaves of the scan's.
+    pub fn poll(&mut self, cx: &mut Context<'_>, cut: &mut dyn FnMut(Unread) -> Result<Unread>) -> Poll<Option<Result<RecordBatch>>> {
         loop {
             if let Some(b) = self.made.next_completed_batch() {
-                self.selectivity.add_part(b.num_rows());
-                return self.baseline.record_poll(Poll::Ready(Some(Ok(b))));
+                return Poll::Ready(Some(Ok(b)));
             }
             let Some(batches) = &mut self.batches else { return Poll::Ready(None) };
             self.took += 1;
@@ -221,7 +244,7 @@ impl Sift {
                 return Poll::Pending;
             }
             let more = match batches.next() {
-                Some(b) => self.push(b),
+                Some(b) => cut(b).and_then(|b| self.push(b)),
                 None => Ok(false),
             };
             match more {
@@ -237,16 +260,12 @@ impl Sift {
         }
     }
 
-    /// Takes the rows of `b` that the filter keeps; whether it takes more.
-    fn push(&mut self, mut b: Unread) -> Result<bool> {
-        let _time = self.baseline.elapsed_compute().timer();
-        self.selectivity.add_total(b.rows);
-        let kept = self.turn.kept(b.rows, &mut |i, t, at| b.trues(t, &self.schemas[i], at))?;
-        let kept = b.kept(kept, self.out.as_deref())?;
-        if kept.rows == 0 {
+    /// Takes `b`'s rows, made wide; whether it takes more.
+    fn push(&mut self, b: Unread) -> Result<bool> {
+        if b.rows == 0 {
             return Ok(true);
         }
-        Ok(matches!(self.made.push_batch(kept.whole(&self.schema)?)?, PushBatchStatus::Continue))
+        Ok(matches!(self.made.push_batch(b.whole(&self.schema)?)?, PushBatchStatus::Continue))
     }
 }
 
@@ -267,7 +286,7 @@ impl PhysicalOptimizerRule for Sifts {
 }
 
 #[cfg(all(test, feature = "lake"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::narrow::narrow;
     use datafusion::arrow::array::{Date32Array, Decimal128Array, Float64Array, Int64Array, StringViewArray};
@@ -301,9 +320,17 @@ mod tests {
         }).collect()
     }
 
-    /// A session as the engine's over the batches, held in memory, and `few`, 3 keys; with `Sifts` or without it.
-    fn session(sifts: bool) -> SessionContext {
-        let rules = crate::optimize::physical_rules().into_iter().filter(|r| sifts || r.name() != "sifts").collect();
+    /// A column as a scan holds it.
+    pub(crate) fn held(a: ArrayRef) -> Cell {
+        let ranges = crate::scan::bounds(std::slice::from_ref(&a));
+        let of = a.data_type().clone();
+        let (mut arrays, from) = narrow(vec![a], ranges.as_ref());
+        Cell { array: arrays.swap_remove(0), of, from: from[0] }
+    }
+
+    /// A session as the engine's over `t`, held in memory, but for the physical rule named.
+    pub(crate) fn session_of(t: &[RecordBatch], without: &str) -> SessionContext {
+        let rules = crate::optimize::physical_rules().into_iter().filter(|r| r.name() != without).collect();
         let state = SessionStateBuilder::new()
             .with_config(crate::optimize::config(SessionConfig::new().with_target_partitions(2)))
             .with_default_features()
@@ -312,17 +339,28 @@ mod tests {
             .with_physical_optimizer_rules(rules)
             .build();
         let ctx = SessionContext::new_with_state(state);
-        ctx.register_table("t", crate::hot::tests::table(&batches())).unwrap();
+        ctx.register_table("t", crate::hot::tests::table(t)).unwrap();
+        ctx
+    }
+
+    /// One over the batches and `few`, 3 keys; with `Sifts` or without it.
+    fn session(sifts: bool) -> SessionContext {
+        let ctx = session_of(&batches(), if sifts { "" } else { "sifts" });
         ctx.register_batch("few", RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from(vec![7, 3001, 19_999])) as ArrayRef)]).unwrap()).unwrap();
         ctx
     }
 
     /// The query's plan text, its rows (sorted) or its error, and whether a filter ran as one step with its scan.
     async fn run(ctx: &SessionContext, sql: &str) -> (String, String, bool) {
-        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let (plan, rows) = ran(ctx, sql).await;
         let text = displayable(plan.as_ref()).indent(true).to_string();
-        let sifted = format!("{plan:?}").contains("Sifted {");
-        let rows = match datafusion::physical_plan::collect(plan, ctx.task_ctx()).await {
+        (text, rows, format!("{plan:?}").contains("Sifted {"))
+    }
+
+    /// The query's plan, once run, and its rows (sorted) or its error.
+    pub(crate) async fn ran(ctx: &SessionContext, sql: &str) -> (Arc<dyn ExecutionPlan>, String) {
+        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let rows = match datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await {
             Ok(rows) => {
                 let text = pretty_format_batches(&rows).unwrap().to_string();
                 let mut lines: Vec<&str> = text.lines().collect();
@@ -331,7 +369,7 @@ mod tests {
             }
             Err(e) => e.to_string(),
         };
-        (text, rows, sifted)
+        (plan, rows)
     }
 
     #[tokio::test]
@@ -347,7 +385,7 @@ mod tests {
             "SELECT count(*) FROM t WHERE s IS NULL AND p IS NULL",
             "SELECT count(*) FROM (SELECT * FROM t WHERE x > 1 LIMIT 1234)",
             "SELECT k FROM t WHERE k < 50 AND 100 / (k - 7) > 1", // (an error on a row both work the division out for)
-            "SELECT t.* FROM t JOIN few USING (k) WHERE d > DATE '2022-01-01' AND x >= 0 AND p > 0 AND length(s) > 0 AND k % 3 < 3 AND p * 2 > 1",
+            "SELECT t.* FROM t JOIN few USING (k) WHERE d > DATE '2022-01-01' AND x >= 0 AND p > 0 AND length(s) > 0 AND t.k % 3 < 3 AND p * 2 > 1",
             "SELECT count(*), sum(n) FROM few JOIN (SELECT k, count(p) AS n FROM t WHERE x < 9 GROUP BY k) USING (k)",
         ] {
             let ((plan, rows, sifted), (as_was, expected, no)) = (run(&with, sql).await, run(&without, sql).await);
@@ -381,11 +419,7 @@ mod tests {
     #[test]
     fn a_column_no_condition_reads_is_made_wide_for_the_rows_kept_alone() {
         let b = batches().swap_remove(3);
-        let cell = |c: usize| {
-            let (mut held, from) = narrow(vec![b.column(c).clone()], None);
-            Cell { array: held.swap_remove(0), of: b.column(c).data_type().clone(), from: from[0] }
-        };
-        let mut unread = Unread { cells: (0..5).map(cell).collect(), rows: 1000 };
+        let mut unread = Unread { cells: b.columns().iter().cloned().map(held).collect(), rows: 1000 };
         assert!(unread.cells[1].array.data_type() != b.column(1).data_type(), "the price is held narrow");
         unread.cells[0].read(None).unwrap();
         assert_eq!(&unread.cells[0].array, b.column(0), "a column read whole is wide from then on");

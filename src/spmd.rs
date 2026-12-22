@@ -3377,14 +3377,14 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 /// And each of the step's own joins offers its filter to the scans of its probe side within the step, as on one node
 /// (`StepFilters`): a step's plan stops at its exchanges, leaves here (`received`), so no filter reaches an earlier step's.
 /// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
-/// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
-/// the step itself reads. And as there, last, no part of a join waits for one nobody reads (`OneReport`).
+/// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c) and the rows a scan
+/// hands up (`KeysInScan::in_step`): they cut only rows the step itself reads. And as there, last, no part of a join waits for one nobody reads (`OneReport`).
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
     let mut config = datafusion::common::config::ConfigOptions::clone(state.config_options());
     config.optimizer.enable_join_dynamic_filter_pushdown = state.config().get_extension::<StepFilters>().is_some_and(|f| f.0);
-    let top = crate::keys_below::KeysBelow::in_step().optimize(top, &config)?;
+    let top = crate::keys_below::KeysBelow::in_step().optimize(crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?, &config)?;
     let top = match job.probes.get(&sh.step) {
         None => crate::same_names::Unmixed::post().optimize(top, &config)?,
         Some(filter) => {
