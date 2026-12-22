@@ -1,0 +1,128 @@
+# Iceberg tables whose reading takes a rule of the spec beyond a plain read, on every form: a partition column no file
+# holds, an equality delete in its own partition, columns matched by field id, structs in lists and maps, a file written
+# without field ids, a filter on a struct's changed field in a wide top-N, and row ids after an upgrade to v3. The tables and how they were made: tests/fixtures/iceberg-rules (its README).
+put hive from tests/fixtures/iceberg-rules/hive
+
+put parts from tests/fixtures/iceberg-rules/parts
+
+put swapped from tests/fixtures/iceberg-rules/swapped
+
+put nested from tests/fixtures/iceberg-rules/nested
+
+put mapped from tests/fixtures/iceberg-rules/mapped
+
+put wide from tests/fixtures/iceberg-rules/wide
+
+put upgraded from tests/fixtures/iceberg-rules/upgraded
+
+query II
+SELECT id, p FROM iceberg_scan('hive', allow_moved_paths => true) ORDER BY id
+----
+1 1
+2 2
+3 NULL
+
+query III
+SELECT count(p), min(p), max(p) FROM iceberg_scan('hive', allow_moved_paths => true)
+----
+2 1 2
+
+query I
+SELECT id FROM iceberg_scan('hive', allow_moved_paths => true) WHERE p IS NULL
+----
+3
+
+query I
+SELECT id FROM iceberg_scan('hive', allow_moved_paths => true) WHERE p = 2
+----
+2
+
+query II
+SELECT p, count(*) FROM iceberg_scan('hive', allow_moved_paths => true) GROUP BY p ORDER BY p
+----
+1 1
+2 1
+NULL 1
+
+query ITT
+SELECT id, a, b FROM iceberg_scan('parts', allow_moved_paths => true) ORDER BY id
+----
+2 x q
+3 y p
+
+query ITT
+SELECT id, a, b FROM iceberg_scan('swapped', allow_moved_paths => true) ORDER BY id
+----
+2 x p
+3 y y
+
+query IIITITITB
+SELECT id, ls[1]['a'], ls[1]['b'], m['k']['a'], m['k']['b'], m['j']['a'], m['j']['b'], s['c'], s IS NULL FROM iceberg_scan('nested', allow_moved_paths => true) ORDER BY id
+----
+1 2 1 NULL 4 NULL NULL NULL false
+2 NULL NULL NULL NULL NULL NULL NULL true
+3 20 10 NULL NULL new 30 c false
+
+query I
+SELECT id FROM iceberg_scan('nested', allow_moved_paths => true) WHERE ls[1]['a'] = 2
+----
+1
+
+query IITITITB
+SELECT id, s['xx'], s['y'], ls[1]['x'], ls[1]['yy'], m['k']['x'], m['k']['y'], s IS NULL FROM iceberg_scan('mapped', allow_moved_paths => true) ORDER BY id
+----
+1 1 one 2 two 3 three false
+2 NULL NULL NULL NULL NULL NULL true
+
+# (a top-N of sixteen columns or more filters as it reads its file: 12-22 audit H1)
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['latitude'] > 40 ORDER BY id LIMIT 10
+----
+1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['lon'] > 10 ORDER BY id LIMIT 10
+----
+1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['alt'] IS NULL ORDER BY id LIMIT 10
+----
+1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['alt'] > 0 ORDER BY id LIMIT 10
+----
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['at']['tz'] = 'CET' AND c2 > 1 ORDER BY id LIMIT 10
+----
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['tags']['k'] = 2 ORDER BY id LIMIT 10
+----
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query IRRTI
+SELECT id, loc['latitude'], loc.lon, loc.at.tz, loc['tags']['k'] FROM iceberg_scan('wide', allow_moved_paths => true) ORDER BY id
+----
+1 52.5 13.4 CET 1
+2 NULL NULL NULL NULL
+3 -33.9 151.2 AEST 2
+4 48.9 2.4 CET 2
+
+query III
+SELECT id, _row_id, _last_updated_sequence_number FROM iceberg_scan('upgraded', allow_moved_paths => true) ORDER BY id
+----
+3 10 3
+4 11 3
+5 12 3
+6 13 4
+7 NULL NULL

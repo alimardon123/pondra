@@ -4,11 +4,12 @@
 use crate::file_formats::parquet::PARQUET;
 use crate::file_formats::{Blocks, Columns, Rows, TableFileFormat, TableWriter, Take};
 use anyhow::Result;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use std::sync::Arc;
 
@@ -31,6 +32,7 @@ impl TableFileFormat for TemplateFormat {
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> { PARQUET.select(file, rows) }
     fn take(&self) -> Option<&dyn Take> { PARQUET.take() }
     fn filtering(&self, scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { PARQUET.filtering(scan) }
+    fn applies(&self, filter: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool { PARQUET.applies(filter, schema) }
     fn blocks(&self) -> Option<&dyn Blocks> { PARQUET.blocks() }
     fn columns(&self) -> Option<&dyn Columns> { PARQUET.columns() }
     fn numbers(&self) -> bool { PARQUET.numbers() }

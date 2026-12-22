@@ -1385,7 +1385,7 @@ mod tests {
         use crate::auth::{Auth, Credential, Lease, Principal, Role};
         // (whom the token signs in, as HTTP's guard asks it: `server::guard`)
         async fn back(lake: &Lake, lease: &Lease) -> Principal {
-            crate::users::who_at(lake, &Auth::default(), &Credential::Token(lease.0.clone()), false).await.expect("signed in while its call runs").at("http", None)
+            crate::users::who_or_why(lake, &Auth::default(), &Credential::Token(lease.0.clone()), false).await.ok().expect("signed in while its call runs").at("http", None)
         }
         let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
         let grant = crate::users::Grant { privilege: "apply".into(), on: crate::users::On::Lake, columns: vec![], rows: None };
