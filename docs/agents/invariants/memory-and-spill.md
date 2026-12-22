@@ -114,7 +114,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    under a 2 GB cap (#150) spilling GROUP BYs and joins ran 40-90% slower (B50, 10-31). `PONDRA_SPILL_FAN_IN` sets both
    (0: DataFusion's own, no limit). `harness.py scale`: "a rank() over one partition of 9M long strings streams…" (stopped by the 1 GB
    watch before) and "a rank() over 3 partitions of 6M long strings…" (a 501 MB peak; refused before, 53200).
-503. **A spiller always has what it merges its runs in** (`ledger::Ledger::works_in`: 16 MB, or a 64th of a line under 1 GB).
+516. **A spiller always has what it merges its runs in** (`ledger::Ledger::works_in`: 16 MB, or a 64th of a line under 1 GB).
    Beside caches that can't give way (a query's own scans hold their hot columns), a spilling operator is refused past the
    node's whole line, and spills. One that has spilled still merges its runs a few batches at a time, with nothing left to
    spill: refused that too, it failed its query (TPC-H q10 on a 1.5 GB node full of hot columns: "a single record batch of
