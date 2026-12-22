@@ -256,11 +256,15 @@ async fn read_as(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
 
 /// The name `name` freed where only a dropped table's sequence has it (leader): in Postgres that one went with its table, so a
 /// table made again under the name counts in `{table}_{column}_seq` again, from its start. Kept for UNDROP, it takes the first
-/// free `…_seq1`, `…_seq2`, and the dropped tables that count in it say so, in one commit. One read where nothing has the name.
+/// free `…_seq1`, `…_seq2`, and the dropped tables that count in it say so, in one commit. Where the table was made again and
+/// counts in another, the name is that one's (`meant`), so it is taken: nothing moves. One read where nothing has the name.
 pub(crate) async fn make_way(lake: &Lake, name: &str) -> Result<()> {
     let Some(s) = lake.cat.get::<Sequence>(&key(name)).await? else { return Ok(()) };
-    if gone_with(lake, name, &s).await?.is_none() {
-        return Ok(());
+    let Some((_, its)) = gone_with(lake, name, &s).await? else { return Ok(()) };
+    if let Some(its) = its {
+        if lake.cat.get::<Sequence>(&key(&its)).await?.is_some() {
+            return Ok(());
+        }
     }
     let to = free(lake, name, 1).await?;
     let mut puts = vec![];
