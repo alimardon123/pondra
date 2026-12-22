@@ -338,7 +338,7 @@ mod tests {
         let ctx = session(false);
         tables(&ctx).await;
         let misled = format!("SELECT count(*) n FROM ({FIRST}) x JOIN s ON ");
-        for from in ["SELECT count(*) n FROM (SELECT k AS e, count(*) FROM a GROUP BY k) x JOIN s ON ", misled.as_str()] {
+        for from in ["SELECT count(*) n FROM (SELECT k AS e FROM a WHERE c > 5001) x JOIN s ON ", misled.as_str()] {
             let (text, n) = run(&ctx, &format!("{from} x.e = s.k")).await;
             assert!(text.contains("DynamicFilter"), "{text}");
             for on in ["x.e::DOUBLE = s.k::DOUBLE", "[x.e] = [s.k]", "x.e::DOUBLE = s.k::DOUBLE AND x.e = s.k"] {

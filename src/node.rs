@@ -1393,29 +1393,38 @@ mod tests {
         .await
     }
 
-    /// `DROP TABLE a, b` is two DDLs under one statement job: each leaves its own mark, so a run again with the same job
-    /// answers both as duplicates, and neither answers the other. A statement whose client named no job leaves none.
+    /// A statement of several DDLs, sent again with its job, is done once. `DROP TABLE a, b` is one commit (`txn::kept_whole`),
+    /// under the job's one mark. `DROP VIEW v, w` can't be kept until a commit, so each of its DDLs leaves its own mark, and
+    /// neither answers the other. A statement whose client named no job leaves none.
     #[tokio::test]
     async fn each_ddl_of_a_statement_has_its_own_mark() {
         crate::auth::as_node(async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)"] {
+            let made = ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE VIEW v AS SELECT 1 AS id", "CREATE VIEW w AS SELECT 2 AS id"];
+            for sql in made {
                 run_sql(&app, &node, sql).await.unwrap();
             }
-            let drop_both = || crate::write::parse("DROP TABLE a, b").unwrap();
-            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
-            assert!(run_sql(&app, &node, "SELECT id FROM a").await.is_err());
-            assert!(run_sql(&app, &node, "SELECT id FROM b").await.is_err());
-            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
-            for i in 0..2 {
-                let key = crate::store::producer_key(&format!("ddl:j-drop#ddl{i}:drop_table"));
-                assert_eq!(app.lake.cat.get::<u64>(&key).await.unwrap(), Some(1), "{key}");
+            for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap();
+            }
+            for gone in ["a", "b", "v", "w"] {
+                assert!(run_sql(&app, &node, &format!("SELECT id FROM {gone}")).await.is_err(), "{gone}");
+            }
+            // (made again by another client: the first statement's retry, late, leaves them there)
+            for sql in made {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap();
+            }
+            for there in ["a", "b", "v", "w"] {
+                run_sql(&app, &node, &format!("SELECT id FROM {there}")).await.unwrap();
             }
             // (no job named, on its leader: the job made here is never sent again, so its DDL commits no mark)
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE c (id BIGINT)").unwrap(), None, &node).await.unwrap();
             let marks = app.lake.cat.scan::<u64>("p/ddl:", "p/ddl;").await.unwrap();
-            assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-drop#ddl0:drop_table", "p/ddl:j-drop#ddl1:drop_table"]);
+            assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-views#ddl0:drop_view", "p/ddl:j-views#ddl1:drop_view"]);
         })
         .await
     }
