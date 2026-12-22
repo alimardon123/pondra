@@ -146,10 +146,10 @@ def top_names(group):
     return [n.strip().split("::")[0].strip() for n in names if n.strip()]
 
 
-def strip_comments(text):
+def strip_comments(text, strings=False):
     """The code alone: comments (`//`, and `/* */` nested as Rust nests them) and the insides of string and char literals
-    (`"…"`, `r#"…"#`, `b"…"`, `'x'`) taken out, newlines kept. A `crate::` in a doc line or a message isn't a use, and a
-    `/*` or `//` inside a string doesn't start a comment (`"s3://…"`, `"*/*"`)."""
+    (`"…"`, `r#"…"#`, `b"…"`, `'x'`) taken out, newlines kept. `strings=True` keeps a string's text
+    (between its quotes). A `crate::` in a doc line or a message isn't a use, and a `/*` or `//` inside a string doesn't start a comment (`"s3://…"`, `"*/*"`)."""
     out, i, n = [], 0, len(text)
     while i < n:
         c = text[i]
@@ -171,14 +171,14 @@ def strip_comments(text):
             close = '"' + m.group(1)
             j = text.find(close, i + m.end())
             j = n if j < 0 else j + len(close)
-            out.append('""' + "\n" * text.count("\n", i, j))
+            out.append((text[i:j] if strings else '""') + "\n" * text.count("\n", i, j))
             i = j
         elif c == '"' or (c in "bc" and text.startswith('"', i + 1) and not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))):
             i += 1 if c == '"' else 2
             start = i
             while i < n and text[i] != '"':
                 i += 2 if text[i] == "\\" else 1
-            out.append('""' + "\n" * text.count("\n", start, i))
+            out.append(('"' + text[start:i] + '"') if strings else '""' + "\n" * text.count("\n", start, i))
             i += 1
         elif c == "'":
             # a char literal ('x', '\'', '\u{1F600}'), or a lifetime or label ('a, 'static), left as it is
