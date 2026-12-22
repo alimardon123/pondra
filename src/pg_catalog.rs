@@ -8,7 +8,7 @@
 //! looks a table up and then asks about its columns by oid gets the same table.
 use crate::path::{Fam, Visible};
 use crate::pg_functions::{int_arg, text_arg, texts_out};
-use crate::rights::Privilege;
+use crate::rights::{names_any, Privilege};
 use crate::type_names::{arrays, format_type, pg_of, schema, PgType, TYPES};
 use crate::store::{Lake, TableMeta};
 use crate::users::On;
@@ -1208,15 +1208,6 @@ fn i8(v: i64) -> ScalarValue { ScalarValue::Int64(Some(v)) }
 fn n() -> ScalarValue { ScalarValue::Null }
 /// A timestamp with time zone, as `timestamptz` columns are typed.
 fn timestamptz() -> DataType { DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())) }
-/// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read; one that is no word, `"card number"`,
-/// as it is quoted)?
-fn names_any(text: &str, columns: &[String]) -> bool {
-    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
-    columns.iter().any(|c| match c.chars().all(word) {
-        true => text.split(|ch: char| !word(ch)).any(|w| c.eq_ignore_ascii_case(w)),
-        false => text.contains(&crate::text::quoted(c)),
-    })
-}
 
 /// Columns' places in a relation, numbered from 1 (0: not one of its columns).
 fn at_of(r: &Rel, columns: &[String]) -> Vec<i16> { columns.iter().map(|c| r.columns.iter().position(|(n, ..)| n == c).map_or(0, |p| p as i16 + 1)).collect() }

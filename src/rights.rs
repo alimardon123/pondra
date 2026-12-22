@@ -245,6 +245,16 @@ pub fn said_to(scope: &Scope, e: datafusion::error::DataFusionError) -> datafusi
     }
 }
 
+/// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read; one that is no word, `"card number"`,
+/// as it is quoted)?
+pub fn names_any(text: &str, columns: &[String]) -> bool {
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    columns.iter().any(|c| match c.chars().all(word) {
+        true => text.split(|ch: char| !word(ch)).any(|w| c.eq_ignore_ascii_case(w)),
+        false => text.contains(&crate::text::quoted(c)),
+    })
+}
+
 /// Does an error's `text` name the column `name` as DataFusion writes one: with its table (`s.t.pay`), or past a `.` or a
 /// quote (`p.pay`, `'pay'`), or as a `field name pay`? A bare word of it may be a word like any other.
 pub fn says_column(text: &str, table: Option<&str>, name: &str) -> bool {

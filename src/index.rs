@@ -22,6 +22,14 @@ use std::sync::Arc;
 
 pub fn key(name: &str) -> String { format!("ix/{name}") }
 
+/// Does the index `name` name a column of its table that `scope` may not read (`Index::names_hidden`)?
+pub(crate) async fn unread(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<bool> {
+    let Some(i) = lake.cat.get::<Index>(&key(name)).await? else { return Ok(false) };
+    let Some(these) = scope.columns(&i.table).flatten() else { return Ok(false) };
+    let meta = lake.cat.meta(&table_key(&i.table)).await?;
+    Ok(i.names_hidden(meta.as_deref(), |c| !these.contains(c)))
+}
+
 const NOTICE: &str = "nothing is built for it: every file keeps its columns' ranges, which filters skip files and row groups by, and CLUSTER BY orders a table's rows to keep them narrow";
 
 /// An index as the catalog keeps it: its expressions over stored column names, quoted.
