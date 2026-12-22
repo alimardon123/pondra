@@ -225,3 +225,44 @@ DROP TABLE docs
 # (through a window's functions a jsonb stays one, and a NULL among an IN list's values too)
 statement ok
 CREATE TABLE jw(id int, d jsonb)
+
+statement ok
+INSERT INTO jw VALUES (1, '9'), (2, '18'), (3, '2.0'), (4, '2')
+
+query IBBBB
+SELECT id, lag(d) OVER (ORDER BY id) > d AS a, first_value(d) OVER (ORDER BY id) > d AS b, last_value(d) OVER (ORDER BY id) = '2'::jsonb AS c, nth_value(d, 2) OVER (ORDER BY id) > d AS e FROM jw ORDER BY id
+----
+1 NULL false false NULL
+2 false false false false
+3 true true true true
+4 false true true true
+
+query IB
+SELECT id, x > d AS a FROM (SELECT id, d, lead(d) OVER (ORDER BY id) AS x FROM jw) q ORDER BY id
+----
+1 true
+2 false
+3 false
+4 NULL
+
+query I
+SELECT id FROM jw WHERE d IN ('2.00', NULL, '18.0') ORDER BY id
+----
+2
+3
+4
+
+query ITB
+SELECT id, CASE d WHEN NULL THEN 'none' WHEN '2' THEN 'two' ELSE 'other' END AS c, d IN ('9.0', NULL) AS i FROM jw ORDER BY id
+----
+1 other true
+2 other NULL
+3 two NULL
+4 two NULL
+
+query TI
+SELECT d::text, count(*) FROM jw GROUP BY d ORDER BY d
+----
+18 1
+2.0 2
+9 1
