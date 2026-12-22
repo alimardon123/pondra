@@ -2383,7 +2383,6 @@ fn values_told<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema) 
 /// An INSERT's `VALUES` (`values_of`) with each value for a column of a type `wanted` as `read` gives it for that type. Any
 /// other query, and one for a table with no such column, is as it was.
 fn values_read<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema, wanted: &dyn Fn(&DataType) -> bool, read: &dyn Fn(ast::Expr, &DataType) -> ast::Expr) -> std::borrow::Cow<'a, str> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let values = first_word(sql).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("values") || w.eq_ignore_ascii_case("select"));
     if !values || !target.fields().iter().any(|f| wanted(f.data_type())) {
         return sql.into();
