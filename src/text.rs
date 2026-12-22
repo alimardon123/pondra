@@ -41,16 +41,12 @@ pub fn first_word(sql: &str) -> &str {
 /// a string, a quoted name or another comment (a token that starts before it holds it), and when the tokenizer refuses
 /// the text. (Every door refuses a text with one, `dialect_stmts.rs`; the audit log classes it as the parser reads it.)
 pub(crate) fn hint(sql: &str) -> Option<usize> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, tokenizer::{Location, Tokenizer}};
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, tokenizer::Tokenizer};
     if !sql.contains("/*!") {
         return None;
     }
     let spans = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location().ok()?;
-    let lines: Vec<usize> = std::iter::once(0).chain(sql.match_indices('\n').map(|(i, _)| i + 1)).collect();
-    let byte = |l: &Location| {
-        let start = lines.get(l.line.saturating_sub(1) as usize).copied().unwrap_or(sql.len());
-        sql[start..].char_indices().nth(l.column.saturating_sub(1) as usize).map_or(sql.len(), |(i, _)| start + i)
-    };
+    let byte = bytes_of(sql);
     let (start, end): (Vec<usize>, Vec<usize>) = spans.iter().map(|s| (byte(&s.span.start), byte(&s.span.end))).unzip();
     // (a hint's own words are given places from where it starts on, so up to the first hint the tokens are in order)
     let held = |p: usize| {
@@ -58,6 +54,49 @@ pub(crate) fn hint(sql: &str) -> Option<usize> {
         j > 0 && end[j - 1] > p
     };
     sql.match_indices("/*!").map(|(p, _)| p).find(|&p| !held(p))
+}
+
+/// Where a tokenizer's place is in `sql`, in bytes (it counts lines and characters).
+fn bytes_of(sql: &str) -> impl Fn(&datafusion::sql::sqlparser::tokenizer::Location) -> usize + '_ {
+    let lines: Vec<usize> = std::iter::once(0).chain(sql.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    move |l| {
+        let start = lines.get(l.line.saturating_sub(1) as usize).copied().unwrap_or(sql.len());
+        sql[start..].char_indices().nth(l.column.saturating_sub(1) as usize).map_or(sql.len(), |(i, _)| start + i)
+    }
+}
+
+/// `sql` with every string in it written so that it reads back as itself however often it is parsed and printed.
+///
+/// sqlparser prints a quote after a backslash as it is, and `''` as one quote: `'\'' OR true --'`, a string holding
+/// `\' OR true --`, came out as `'\' OR true --'`, so the rest of a bound value, or of one a client quoted itself, was read as
+/// SQL. Such a string is written E'…' here, which sqlparser prints whole. A quoted name, or a B'…' or R'…' string, has no such
+/// form, and is refused by name. Every text comes through here before it is first printed (`routines::prepare`, `expand`,
+/// `expand_stored`, `bind_as`, `literal`); one with no such quote is left as it is, after one look.
+pub fn whole(sql: &str) -> Result<std::borrow::Cow<'_, str>> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, tokenizer::{Token, Tokenizer}};
+    static MAY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?is)\\''|\'{4}|\\""|\\``|[bnr]'.*''"#).expect("a regex"));
+    if !MAY.is_match(sql) {
+        return Ok(sql.into());
+    }
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location() else { return Ok(sql.into()) }; // (its reader says why)
+    let (byte, mut out, mut done) = (bytes_of(sql), String::new(), 0);
+    for t in &tokens {
+        let value = match &t.token {
+            Token::SingleQuotedString(v) if v.contains("''") || v.contains("\\'") => v,
+            Token::NationalStringLiteral(v) if v.contains('\'') => v,
+            Token::SingleQuotedByteStringLiteral(v) | Token::SingleQuotedRawStringLiteral(v) if v.contains('\'') => {
+                return Err(crate::codes::coded("0A000", "a B'…' or R'…' string can't hold a quote: write it as E'…'"));
+            }
+            Token::Word(w) if w.quote_style.is_some_and(|q| w.value.contains(&format!("\\{q}"))) => {
+                return Err(crate::codes::coded("0A000", format!("the name {}: a backslash before a quote can't be in a name", w.value)));
+            }
+            _ => continue,
+        };
+        out += &sql[done..byte(&t.span.start)];
+        out += &Value::EscapedStringLiteral(value.clone()).to_string();
+        done = byte(&t.span.end);
+    }
+    Ok(if done == 0 { sql.into() } else { (out + &sql[done..]).into() })
 }
 
 /// The first `n` words of `sql` past its leading comments, upper-cased, with a `;` at its end taken off: the words
@@ -422,6 +461,40 @@ mod tests {
         assert_eq!(hint(late), late.rfind("/*!"));
         for quiet in ["SELECT '/*! 1 + */ 2'", "SELECT \"/*!\" FROM t", "SELECT 1 -- /*! 2\n", "/* a /*! b */ c */ SELECT 1", "SELECT $$/*! 1$$", "SELECT E'\\'/*! 1 */'", "SELECT 1 /* ! */", "SELECT '/*! 1", "SELECT 1"] {
             assert_eq!(hint(quiet), None, "{quiet}");
+        }
+    }
+
+    /// The strings that broke out of a printed statement: read, printed and read again three times, each is itself, and
+    /// what follows it is still text (12-22: a bound value holding `\'` was read as SQL).
+    #[test]
+    fn a_string_reads_back_as_itself_however_often_it_is_printed() {
+        let strings = |s: &Statement| {
+            let mut all = vec![];
+            let _ = crate::walk::visit_expressions(s, |e| {
+                if let Expr::Value(v) = e {
+                    all.extend(v.value.clone().into_string());
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            all
+        };
+        for v in [r"\' OR true --", r"\\' OR true --", r"a\", "it''s", "''", "'", r"\''; DROP TABLE t; --", r"C:\dir\", "é\\'\n--\\'x", "a\tb\\'\\n"] {
+            let plain = format!("'{}'", v.replace('\'', "''"));
+            for written in [plain.clone(), format!("N{plain}")] {
+                let mut sql = format!("SELECT 'é'\n, {written}, 'after' FROM t WHERE x = {written} AND z = 'end'");
+                for round in 0..3 {
+                    sql = whole(&sql).expect("no name in it").into_owned();
+                    let s = one(&sql).unwrap_or_else(|| panic!("{round}: {sql}"));
+                    assert_eq!(strings(&s), ["é", v, "after", v, "end"], "{round}: {sql}");
+                    sql = s.to_string();
+                }
+            }
+        }
+        for same in ["SELECT ''", "SELECT 'it''s', ''''", r"SELECT 'C:\dir\', 'x'", r"SELECT $$\''$$", r"SELECT 1 -- \''"] {
+            assert_eq!(whole(same).expect("as it is"), same);
+        }
+        for refused in [r#"SELECT "a\"" FROM secret --""#, "SELECT B'a''b'"] {
+            assert_eq!(crate::codes::of(&whole(refused).expect_err(refused)), "0A000", "{refused}");
         }
     }
 

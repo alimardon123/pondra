@@ -454,6 +454,7 @@ pub async fn listed(lake: &Lake) -> Result<Arc<HashMap<String, Routine>>> {
 /// request's own `views` (a client's frames, by name) by theirs. Text that needs none of it is
 /// left as it is (and so is text sqlparser can't read).
 pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>) -> Result<String> {
+    let sql = &crate::text::whole(sql)?;
     let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
     let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)
     let sql = match crate::vars::uses(sql) || !values.is_empty() && sql.contains('$') { // (a value given may be for spark_sql('…')'s text)
@@ -483,6 +484,7 @@ pub fn bind(sql: &str, params: &HashMap<String, Value>) -> Result<String> { bind
 pub fn bind_named(sql: &str, params: &HashMap<String, Value>) -> Result<String> { bind_as(sql, params, false) }
 
 fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result<String> {
+    let sql = &crate::text::whole(sql)?;
     let getvariable = crate::vars::calls_getvariable(sql);
     if !sql.contains('$') && !getvariable || makes_code(sql) {
         return Ok(sql.to_string()); // (a task's or a routine's `$day`: its own, each time it runs)
@@ -587,14 +589,15 @@ pub fn data_type(t: &str) -> Result<ast::DataType> {
 /// A parameter's value as SQL: JSON's strings, numbers, booleans, null and lists as literals;
 /// `{"sql": "DATE '2026-09-27'"}` as the expression it is.
 pub fn literal(v: &Value) -> Result<Expr> {
-    parse_expr(&match v {
+    let text = match v {
         Value::Null => "NULL".into(),
         Value::Bool(b) => b.to_string().to_uppercase(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => quote(s),
         Value::Array(a) => format!("[{}]", a.iter().map(|v| literal(v).map(|e| e.to_string())).collect::<Result<Vec<_>>>()?.join(", ")),
         Value::Object(o) => o.get("sql").and_then(Value::as_str).context("a parameter is a JSON value, or {\"sql\": \"an expression\"}")?.to_string(),
-    })
+    };
+    parse_expr(&crate::text::whole(&text)?)
 }
 
 fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
@@ -610,7 +613,7 @@ fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 /// and a spread query see full names. Stored SQL is read with `expand_stored` instead.
 pub async fn expand(lake: &Lake, sql: &str) -> Result<String> {
     crate::dialect_stmts::hint_refused(sql)?; // (MySQL's `/*! … */`, before the path prints the text back without it: 11-07 audit M2)
-    let sql = crate::path::door(lake, sql, &std::collections::HashSet::new()).await?;
+    let sql = crate::path::door(lake, &crate::text::whole(sql)?, &std::collections::HashSet::new()).await?;
     Ok(crate::path::currents(lake, &crate::front::expand(lake, &sql, &HashMap::new()).await?)) // (a macro's `current_*`: its caller's, as `prepare`)
 }
 
@@ -625,7 +628,7 @@ pub async fn expand_stored(lake: &Lake, sql: &str) -> Result<String> { crate::te
 pub async fn expand_temp_view(lake: &Lake, sql: &str) -> Result<String> { read_stored(lake, sql).await }
 
 async fn read_stored(lake: &Lake, sql: &str) -> Result<String> {
-    Ok(crate::path::currents(lake, &crate::front::expand(lake, &crate::path::currents(lake, sql), &HashMap::new()).await?))
+    Ok(crate::path::currents(lake, &crate::front::expand(lake, &crate::path::currents(lake, &crate::text::whole(sql)?), &HashMap::new()).await?))
 }
 
 /// `SHOW USER FUNCTIONS`, `SHOW PROCEDURES`, `SHOW TASKS`, `SHOW VIEWS`, `SHOW MATERIALIZED VIEWS`,
@@ -1388,6 +1391,30 @@ mod tests {
         let refused = |sql: &str| args("f", &call(sql)).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(refused("f(day => 1, 2)").contains("by position come before those by name"));
         assert!(refused("f(day => 1, DAY => 2)").contains("day given twice"));
+    }
+
+    /// A value given for a variable is that value, whatever quotes and backslashes it holds, alone, in a list or as
+    /// `getvariable`'s; what follows it stays text.
+    #[test]
+    fn a_bound_value_is_never_read_as_sql() {
+        for v in [r"\' OR true --", r"\\'); DROP TABLE t; --", r"a\", "it''s"] {
+            let given = HashMap::from([("n".to_string(), Value::from(v)), ("l".to_string(), serde_json::json!([v, 1]))]);
+            let mut sql = "SELECT $n, $l, getvariable('n') FROM t WHERE x = $n AND y = 'end'".to_string();
+            for round in 0..2 {
+                sql = bind(&sql, &given).unwrap();
+                let mut stmts = Parser::parse_sql(&GenericDialect {}, &sql).unwrap_or_else(|e| panic!("{round}: {sql}: {e}"));
+                assert_eq!(stmts.len(), 1, "{sql}");
+                let mut all = vec![];
+                let _ = crate::walk::visit_expressions_mut(&mut stmts, |e| {
+                    if let Expr::Value(x) = e {
+                        all.extend(x.value.clone().into_string());
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+                assert_eq!(all, [v, v, v, v, "end"], "{round}: {sql}");
+                sql = stmts[0].to_string();
+            }
+        }
     }
 
     #[test]
