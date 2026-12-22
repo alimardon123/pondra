@@ -882,7 +882,7 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
                     }
                 })
             };
-            let follow = app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::members::follow(following, open, |_, _| {}, || {}, false)); // (a page relays nothing: its node's feed is its stream)
+            let follow = app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::members::follow(following, open, |_, _| Ok(()), || {}, false)); // (a page relays nothing: its node's feed is its stream)
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::page_records::run(&app)); // (the page's own statements go to this node each second: `abort_all` ends it)
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
                 loop {

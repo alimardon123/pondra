@@ -363,6 +363,7 @@ impl Cluster {
                         let offers = crate::format::offers_of(&r.headers);
                         let (term, nodes): (u64, Vec<String>) = r.json().await.unwrap_or_default();
                         if term != self.leader.n {
+                            self.before_following(latest(&store).await.ok().flatten().as_ref(), &said).await;
                             self.node.life.restart("a new leader answers at the leader's address", &[]);
                         }
                         // (a holder away past the lease may hold another lake now: a lake in memory started
@@ -488,10 +489,9 @@ impl Cluster {
         let _ = crate::calls::call(&self.node, to, told.timeout(Duration::from_secs(2))).await; // (missed: said again next second)
     }
 
-    /// Term `t` is newer than ours and another node leads it, at an address other than our leader's: this node follows it
-    /// (`before_following`). (A new leader at our leader's address gets this node's commit stream and flushes, which still go
-    /// there: then it restarts at once, as before.)
-    fn led_elsewhere(&self, t: &Term) -> bool { t.n > self.leader.n && !t.addr.is_empty() && t.addr != self.addr && t.addr != self.leader.addr }
+    /// Term `t` is newer than ours and another node leads it: this node follows it (`before_following`). At our leader's own
+    /// address too, where it started again: none of its commit stream is taken for our term's (`mirror`).
+    fn led_elsewhere(&self, t: &Term) -> bool { t.n > self.leader.n && !t.addr.is_empty() && t.addr != self.addr }
 
     /// This node follows its leader no more: its job runner starts no new turn (`Drain::follows`), new requests are turned away
     /// (`Drain::begin`), and its view is emptied, so no shard and no new spread part is placed here (`before_following`, `won`).
@@ -785,8 +785,11 @@ fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
 /// reconnect; meanwhile reads stay where the stream was, just a little behind. A follower
 /// (`replica`) of a leader that replicates commits also keeps every change on local disk and
 /// says so: that is what lets the leader acknowledge a write before the bucket has it. `down` says whether the leader's
-/// commit stream is down (`watch_leader` reads it: a read-only node then looks for a new leader).
-pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<ReplicaLog>>, down: Arc<std::sync::atomic::AtomicBool>) -> Vec<tokio::task::JoinHandle<()>> {
+/// commit stream is down (`watch_leader` reads it: a read-only node then looks for a new leader). `follows` is the term this
+/// node follows at `leader`. A newer one's leader there (this node's leader, started again) numbers its commits and row ids
+/// over again, so none of its stream is taken: the stream ends, and the follow loop looks for the new term at once. None for
+/// an attached lake, which no follow loop keeps: its stream goes on with whoever leads there (`members::follow`).
+pub fn mirror(lake: Arc<Lake>, leader: String, follows: Option<u64>, me: String, replica: Option<Arc<ReplicaLog>>, down: Arc<std::sync::atomic::AtomicBool>) -> Vec<tokio::task::JoinHandle<()>> {
     // Acks, coalesced: however many changes arrive meanwhile, one request says "up to here".
     let (held, mut to_ack) = tokio::sync::watch::channel((0u64, 0u64, 0u64)); // term, first, last
     let l = leader.clone();
@@ -801,23 +804,30 @@ pub fn mirror(lake: Arc<Lake>, leader: String, me: String, replica: Option<Arc<R
     // The stream is read by `members::follow`, which a joined page reads the same way. What is this node's alone (its replica
     // log, and the acks that say what it holds) rides on each frame, before the lake takes it.
     let mut term = None; // the leader's term, when its commits are replicated (`Frame::Start`)
-    let frame = move |f: &Frame, lake: &Lake| match (f, &replica) {
-        (Frame::Start { term: t, replicated }, log) => {
-            term = replicated.then_some(*t);
-            log.iter().for_each(|log| log.start(*t));
-        }
-        (Frame::Change(d), log) => {
-            if let (Some(log), Some(t)) = (log, term) {
-                match log.hold(t, d) {
-                    Ok(Some((first, upto))) => drop(held.send_replace((t, first, upto))),
-                    Ok(None) => {} // a newer leader exists: never ack this one again
-                    Err(e) => eprintln!("keeping a replica: {e}"),
+    let frame = move |f: &Frame, lake: &Lake| {
+        match (f, &replica) {
+            (Frame::Start { term: t, .. }, _) if follows.is_some_and(|n| n != *t) => {
+                lake.log.untaken.notify_one(); // (its follow loop looks now)
+                return Err(if Some(*t) > follows { members::Open::Stop } else { members::Open::Retry }); // (an older one: that leader's node, on its way out)
+            }
+            (Frame::Start { term: t, replicated }, log) => {
+                term = replicated.then_some(*t);
+                log.iter().for_each(|log| log.start(*t));
+            }
+            (Frame::Change(d), log) => {
+                if let (Some(log), Some(t)) = (log, term) {
+                    match log.hold(t, d) {
+                        Ok(Some((first, upto))) => drop(held.send_replace((t, first, upto))),
+                        Ok(None) => {} // a newer leader exists: never ack this one again
+                        Err(e) => eprintln!("keeping a replica: {e}"),
+                    }
                 }
             }
+            (Frame::Durable(upto), log) => log.iter().for_each(|log| log.prune(*upto)),
+            (Frame::Published(at), _) => lake.cat.heard(Some(*at)),
+            (Frame::Committed(_), _) => {}
         }
-        (Frame::Durable(upto), log) => log.iter().for_each(|log| log.prune(*upto)),
-        (Frame::Published(at), _) => lake.cat.heard(Some(*at)),
-        (Frame::Committed(_), _) => {}
+        Ok(())
     };
     let down_open = down.clone(); // (the stream's: `open` says it is up)
     let node_open = lake.node.clone();

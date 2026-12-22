@@ -64,6 +64,10 @@ it → the old node retires (`Node::retire`): its running requests and spread pa
   (`sim::tests::a_follower_rejoins_beside_what_it_runs`, seeds 1-8): before, 1.5 s and 0.5 s idle, 21.6 s and 20.6 s with a
   20 s statement, 26.6 s and 25.6 s with a 20 s spread part; beside, the test asserts at most 2.5 s and 1.5 s for each.
   Measured on this branch (seeds 1-8, the same for Nothing, Statement and Part): listed after 1 s, serving at once.
+- **At the leader's own address too** (2026-12-22). A leader killed and started again leads the next term at the address its
+  followers know. They restarted in place at their next beat, cutting what they ran, and until then took the new term's
+  commit stream for their own term's. A follower's stream now ends at the first frame of another term (`cluster::mirror`),
+  which wakes its follow loop, and it follows beside as above (`a_follower_rejoins_beside_what_it_runs`, `back`).
 - A start beside that fails gives the term's lock back (the claims say it is coming back), and the start in place after
   it takes the term back: a failure costs what a claim costs now (`PONDRA_TEST_FAIL_BESIDE` makes one for a test). A
   follower's failed start beside halts its old node at once, cutting its statements where today they'd drain, and then it
