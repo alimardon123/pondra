@@ -137,6 +137,30 @@ async fn cancel_of(client: &Client) -> Option<Receiver<()>> {
     Some(handle.start_query().await)
 }
 
+/// The cancel request `cancel` hears, once there is one.
+async fn asked(cancel: &mut Option<Receiver<()>>) {
+    if let Some(asked) = cancel {
+        if asked.await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// `run`, unless a cancel request came (`cancel`): one that is there already, before anything of it runs, or one that comes
+/// while it does, which drops it.
+async fn unless<T>(cancel: &mut Option<Receiver<()>>, run: impl Future<Output = PgWireResult<T>>) -> PgWireResult<T> {
+    use futures::FutureExt;
+    if asked(cancel).now_or_never().is_some() {
+        return Err(PgWireError::QueryCanceled);
+    }
+    tokio::select! {
+        biased; // (what ran to its end before it was told to stop did so)
+        ran = run => ran,
+        () = asked(cancel) => Err(PgWireError::QueryCanceled),
+    }
+}
+
 impl Pg {
     /// Serves a client on a TCP socket, its TLS asked for first, where it asks.
     pub(super) async fn tcp(&self, socket: tokio::net::TcpStream, tls: Option<tokio_rustls::TlsAcceptor>) {
@@ -166,7 +190,7 @@ impl Pg {
     async fn messages(&self, client: &mut Client, by: Instant) -> PgWireResult<()> {
         let mut unread = BytesMut::with_capacity(8 << 10);
         unread.extend_from_slice(&std::mem::take(client.read_buffer_mut())); // (what the negotiation read past its own messages)
-        let mut cancel = None; // (a COPY … FROM STDIN's, while it waits for its client's rows)
+        let mut cancel = None; // (what a cancel request says to the Query or the COPY being answered, across its messages: the one place that holds it)
         while let Some((kind, message)) = self.next(client, &mut unread, by, &mut cancel).await {
             let extended = match client.state() {
                 State::CopyInProgress(extended) => extended,
@@ -179,7 +203,7 @@ impl Pg {
                     break;
                 }
                 Ok(m) => {
-                    let turn = std::pin::pin!(self.message(client, m)); // (run where it is made: its few KB aren't copied into `caught`)
+                    let turn = std::pin::pin!(self.message(client, m, &mut cancel)); // (run where it is made: its few KB aren't copied into `caught`)
                     caught(turn).await
                 }
                 // (one that can't be read is dropped with what else comes before the Sync that is waited for)
@@ -241,7 +265,7 @@ impl Pg {
 
     /// One message, answered as what the connection is has it. (Each answer's future is boxed where it is made: a connection
     /// that waits for its client holds none of them.)
-    async fn message(&self, client: &mut Client, message: PgWireFrontendMessage) -> PgWireResult<()> {
+    async fn message(&self, client: &mut Client, message: PgWireFrontendMessage, cancel: &mut Option<Receiver<()>>) -> PgWireResult<()> {
         use PgWireFrontendMessage as M;
         let backend = &self.0;
         match (client.state(), message) {
@@ -257,7 +281,7 @@ impl Pg {
                     Box::pin(backend.copy_done(client)).await?;
                     client.set_state(State::ReadyForQuery);
                     if !extended {
-                        Box::pin(backend.go_on(client)).await?;
+                        Box::pin(backend.go_on(client, cancel)).await?; // (which a cancel that came as its last rows were written stops)
                     }
                 }
                 M::CopyFail(f) => return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57014".into(), format!("COPY from stdin failed: {}", f.message))))),
@@ -266,7 +290,10 @@ impl Pg {
             },
             (_, M::Sync(_)) => backend.ready(client).await?,
             (State::AwaitingSync, _) => {} // (what came after an error in the extended protocol, dropped until its Sync)
-            (_, M::Query(q)) => Box::pin(backend.query(client, q.query)).await?,
+            (_, M::Query(q)) => {
+                *cancel = cancel_of(client).await;
+                Box::pin(backend.query(client, q.query, cancel)).await?
+            }
             (_, M::Parse(p)) => backend.on_parse(client, p).await?,
             (_, M::Bind(b)) => backend.on_bind(client, b).await?,
             (_, M::Describe(d)) => backend.on_describe(client, d).await?,
@@ -325,7 +352,7 @@ impl Backend {
     }
 
     /// A simple Query: its statements one after another (`go_on`). It ends the unnamed statement and portal, as Postgres's does.
-    async fn query(&self, client: &mut Client, query: String) -> PgWireResult<()> {
+    async fn query(&self, client: &mut Client, query: String, cancel: &mut Option<Receiver<()>>) -> PgWireResult<()> {
         client.portal_store().rm_statement(pgwire::api::DEFAULT_NAME);
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
         let statements = crate::routines::split(&query);
@@ -334,28 +361,20 @@ impl Backend {
             return self.ready(client).await;
         }
         *self.rest.lock().unwrap() = Some(Rest { query, statements, next: 0 });
-        self.go_on(client).await
+        self.go_on(client, cancel).await
     }
 
     /// The simple Query's statements still to run (`Rest`), to its ReadyForQuery, or to a COPY … FROM STDIN among them, whose
     /// end goes on with the rest. A cancel request (psql's Ctrl-C) stops the one that runs, and what is after it.
-    async fn go_on(&self, client: &mut Client) -> PgWireResult<()> {
-        use futures::future::{select, Either};
+    async fn go_on(&self, client: &mut Client, cancel: &mut Option<Receiver<()>>) -> PgWireResult<()> {
         // (the rows are written inside this call, so the drain counts it until they are; nor is the session idle in its
         // transaction meanwhile: rows a slow client takes slowly included)
         let _busy = self.app.lake.node.drain.busy();
         let _talking = crate::txn::talking(self.named());
         let rest = self.rest.lock().unwrap().take();
-        if let Some(mut rest) = rest {
-            let cancel = cancel_of(client).await;
+        if let Some(mut rest) = rest.filter(|r| r.next < r.statements.len()) { // (nothing is left to stop once a last COPY's rows are in)
             let run = Box::pin(self.each(client, &mut rest));
-            let ran = match cancel {
-                Some(cancel) => match select(run, cancel).await {
-                    Either::Left((ran, _)) => ran,
-                    Either::Right(_) => Err(PgWireError::QueryCanceled),
-                },
-                None => run.await,
-            };
+            let ran = unless(cancel, run).await;
             self.forgotten(client.portal_store());
             if ran? {
                 *self.rest.lock().unwrap() = Some(rest);
@@ -417,15 +436,6 @@ impl Backend {
 
     /// What ends a COPY … FROM STDIN that waits for its client's rows: a cancel request (`cancel`), or its timeout.
     async fn copy_stops(&self, cancel: &mut Option<Receiver<()>>) -> PgWireError {
-        let cancelled = async {
-            let asked = match cancel {
-                Some(asked) => asked.await.is_ok(),
-                None => false,
-            };
-            if !asked {
-                std::future::pending::<()>().await;
-            }
-        };
         let late = async {
             loop {
                 let Some(left) = self.copy.lock().unwrap().as_ref().and_then(|p| p.held.left()) else { return std::future::pending().await };
@@ -436,8 +446,33 @@ impl Backend {
             }
         };
         tokio::select! {
-            () = cancelled => PgWireError::QueryCanceled,
+            () = asked(cancel) => PgWireError::QueryCanceled,
             e = late => e,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::channel::oneshot::channel;
+
+    /// What a cancel request came before doesn't start: a Query's next statement, where it came as the COPY ahead of it wrote
+    /// its last rows. What ran to its end isn't told it was stopped, nor what no request was made of.
+    #[tokio::test]
+    async fn a_cancel_that_is_there_already_stops_what_would_start() {
+        let (asks, heard) = channel();
+        asks.send(()).unwrap();
+        assert!(matches!(unless(&mut Some(heard), async { Ok(1) }).await, Err(PgWireError::QueryCanceled)));
+        let (asks, heard) = channel();
+        let run = async move {
+            asks.send(()).unwrap();
+            Ok(2)
+        };
+        assert!(matches!(unless(&mut Some(heard), run).await, Ok(2)));
+        let (another, heard) = channel();
+        drop(another);
+        assert!(matches!(unless(&mut Some(heard), async { Ok(3) }).await, Ok(3)));
+        assert!(matches!(unless(&mut None, async { Ok(4) }).await, Ok(4)));
     }
 }
