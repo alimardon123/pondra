@@ -314,6 +314,11 @@ mod tests {
             let pair = rows(app, "SELECT 'tally'::regclass::oid, 'moods'::regclass::oid", &[]).await;
             assert_eq!(answers(app, "pg_dump materialized views' order", &["objid", "refobjid"]).await, pair);
             assert_eq!(answers(app, r"psql \d+ of a view, its rules", &[]).await, Vec::<String>::new());
+            // (a materialized view's key is a unique index in a dump, as Postgres takes no key on one; a table's is its constraint)
+            let index = "SELECT c.contype, pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conrelid = i.indrelid AND c.conindid = i.indexrelid AND c.contype IN ('p', 'u', 'x')
+                JOIN pg_class t ON t.oid = i.indrelid WHERE t.relname IN ('moods', 'notes') ORDER BY 2";
+            assert_eq!(rows(app, index, &[]).await, ["|CREATE UNIQUE INDEX moods_pkey ON public.moods USING btree (what)", "p|CREATE UNIQUE INDEX notes_pkey ON crm.notes USING btree (id)"]);
+            assert_eq!(rows(app, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'moods'::regclass", &[]).await, ["PRIMARY KEY (what)"]);
             // (and with no search path, as pg_dump has it: the same)
             crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("a dump's order".into())), async {
                 asked(app, "SELECT pg_catalog.set_config('search_path', '', false)").await.unwrap();
