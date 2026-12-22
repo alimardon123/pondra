@@ -198,7 +198,7 @@ fn has_nan(c: &ArrayRef) -> bool {
 /// The refusal of a number that won't go into `t`: Postgres's range words for the integer types it has (smallint, integer,
 /// bigint, NaN and the infinities too), 22003 for a decimal, and Arrow's words, as 22003, for an integer Postgres has no
 /// type for (Int8, the unsigned ones). Any other target keeps Arrow's error.
-fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
+pub(crate) fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
     match t {
         DataType::Int16 => external("smallint out of range", "22003"),
         DataType::Int32 => external("integer out of range", "22003"),
@@ -332,11 +332,14 @@ impl ScalarUDFImpl for IntervalText {
 /// A timestamp's text without the zone it names, as Postgres and DuckDB read a TIMESTAMP's text: `2024-01-02 03:04:05+02`,
 /// `…05Z`, `…05.5-05:30`, `…05 UTC` and `…05 America/New_York` are all the wall-clock time they write, `2024-01-02 03:04:05`
 /// (Arrow's cast read them as instants, and wrote the time at UTC). The zone is what follows the time's digits: a sign and an
-/// offset's digits, or a `Z`, `UTC`, `GMT` or a region (`Area/City`). Any other text is as it is (the cast reads it, or
+/// offset's digits, or a `Z`, `UTC`, `GMT` or a region (`Area/City`), or what follows a date alone after a space (`2026-01-31
+/// +00`, pgjdbc's setDate). A DATE's and a TIME's text drops it so too. Any other text is as it is (the cast reads it, or
 /// refuses it).
 pub fn local_text(s: &str) -> &str {
-    let Some(colon) = s.find(':') else { return s };
-    let cut = colon + s[colon..].bytes().take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b'.')).count();
+    let cut = match s.find(':') {
+        Some(colon) => colon + s[colon..].bytes().take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b'.')).count(),
+        None => s.find(' ').unwrap_or(s.len()),
+    };
     let zone = s[cut..].trim();
     let offset = |z: &[u8]| z.len() > 1 && matches!(z[0], b'+' | b'-') && z[1..].iter().all(|c| c.is_ascii_digit() || *c == b':');
     let region = |z: &str| z.contains('/') && z.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'));
@@ -859,10 +862,10 @@ pub fn register(ctx: &SessionContext) {
 #[derive(Debug)]
 pub struct Rounds;
 
-/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, or to an INTERVAL, or compares a map's
-/// literal key: what `Rounds` changes (its look, and the rule's skip).
+/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, or to an INTERVAL, a text that names a
+/// zone to a DATE or a TIME, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e)
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || zoned_literal(e)
 }
 
 impl Looks for Rounds {
@@ -1029,12 +1032,21 @@ fn to_local(e: &Expr) -> bool {
     }
 }
 
+/// Is `e` a cast to a DATE or a TIME of a literal that names a zone (`'2026-01-31 +00'::date`)?
+fn zoned_literal(e: &Expr) -> bool {
+    let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = e else { return false };
+    matches!(field.data_type(), DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_))
+        && matches!(expr.as_ref(), Expr::Literal(v, _) if v.try_as_str().flatten().is_some_and(|s| local_text(s).len() != s.len()))
+}
+
 /// A cast of a text to a TIMESTAMP with no zone as a cast of its `pondra_local_text`: the wall-clock time it writes, any
-/// zone after it dropped (`local_text`), as Postgres and DuckDB read it. A cast coercion adds (`ts = '…+02'`) is one too.
+/// zone after it dropped (`local_text`), as Postgres and DuckDB read it. A cast coercion adds (`ts = '…+02'`) is one too. A
+/// literal cast to a DATE or a TIME drops its zone too; a column of texts cast to one is Arrow's to read, as before.
 fn localized(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let value = match &e {
         Expr::Cast(c) if to_local(&e) => c.expr.as_ref(),
         Expr::TryCast(c) if to_local(&e) => c.expr.as_ref(),
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if zoned_literal(&e) => expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
     let text = value.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
@@ -1515,6 +1527,23 @@ mod tests {
             let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
             assert_eq!(got, text, "{sql}");
         }
+    }
+
+    /// A zone in a DATE's or a TIME's text is dropped, as a TIMESTAMP's is: the day and the time it writes, whatever the zone.
+    #[tokio::test]
+    async fn a_dates_and_a_times_text_drop_the_zone_they_name() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, text) in [
+            ("SELECT CAST(CAST('2026-01-31 +00' AS DATE) AS VARCHAR)", "2026-01-31"),
+            ("SELECT CAST(DATE '2026-01-31 23:11:12-02' AS VARCHAR)", "2026-01-31"),
+            ("SELECT CAST(TIME '10:11:12+02' AS VARCHAR)", "10:11:12"),
+            ("SELECT CAST(TRY_CAST('10:11:12Z' AS TIME) AS VARCHAR)", "10:11:12"),
+            ("SELECT CAST(CAST('2026-01-31 +00' AS TIMESTAMP) AS VARCHAR)", "2026-01-31 00:00:00"),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), text, "{sql}");
+        }
+        assert_eq!((local_text("2026-01-31"), local_text("2026-01-31 soon"), local_text("soon")), ("2026-01-31", "2026-01-31 soon", "soon"), "no zone in any");
     }
 
     /// DuckDB's `MAP(K, V)` as a cast's type (`column_sql::Named`), typed as `MAP {…}` types one, and a map's value a map too.
