@@ -1932,12 +1932,14 @@ pub type Sent = Vec<(String, String)>;
 /// `sql`, a change of `target`'s table written `written` (`local` in that lake), for that lake's
 /// leader: the target as that lake names it, and each other relation it reads that the leader
 /// can't — another lake's table or view, a file or table function here, this session's temporary
-/// tables — read here and sent with it, as `__sent_1`, … (under the name the statement gave it).
+/// tables — read here and sent with it, as `__sent_1`, … (under the name the statement gave it); and
+/// this session's `currval` and `lastval()` as the numbers they are (`seq::known`).
 pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str, sql: &str, files: bool, scope: &crate::rights::Scope) -> Result<(String, Sent)> {
     use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
     use std::collections::{HashMap, HashSet};
     use std::ops::ControlFlow;
-    let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let same = std::ptr::eq(query, target);
+    let mut stmts = crate::seq::known(query, same, local, sql, Parser::parse_sql(&GenericDialect {}, sql)?, scope).await?;
     struct Seen {
         ctes: HashSet<String>,
         tables: Vec<(String, ObjectName, bool)>, // (key, name, a file or a function's rows)
@@ -1958,7 +1960,6 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
     }
     let mut seen = Seen { ctes: HashSet::new(), tables: vec![] };
     let _ = crate::walk::visit(&stmts, &mut seen);
-    let same = std::ptr::eq(query, target);
     let (mut renamed, mut sent, mut kept) = (HashMap::new(), vec![], HashMap::new());
     for (k, name, rows_of_call) in seen.tables {
         let n = crate::text::object(&name);
