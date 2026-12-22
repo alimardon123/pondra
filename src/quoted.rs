@@ -1,0 +1,154 @@
+//! A quoted text beside a value of a type is read as that type, as Postgres reads an `unknown` and DuckDB a string literal: `ok =
+//! 'yes'`, `took > '3 hours'`, `at + '1 day'`, `n + '5'`, `coalesce(day, '2024-01-01')`. DataFusion refuses these. What the
+//! other side is decides, by Postgres's rules (`meant`); a value of type text is never read so (`x::text`, a text column),
+//! but in COALESCE, whose types alone are seen (`coalesce`).
+//!
+//! A comparison with a number, a date or a time is DataFusion's own, with an INET's `column_sql::Compared`'s, and with a bytea's
+//! `pg_bytea::beside`'s.
+use datafusion::arrow::datatypes::{DataType, IntervalUnit};
+use datafusion::common::{DFSchema, Result, ScalarValue};
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
+use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion::logical_expr::{cast, ColumnarValue, Documentation, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::arrow::datatypes::FieldRef;
+use datafusion::sql::sqlparser::ast::BinaryOperator;
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub struct Quoted;
+
+impl ExprPlanner for Quoted {
+    fn plan_binary_op(&self, mut e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
+        let (text, other, text_first) = match (quoted(&e.left), quoted(&e.right)) {
+            (Some(text), None) => (text, &e.right, true),
+            (None, Some(text)) => (text, &e.left, false),
+            _ => return Ok(PlannerResult::Original(e)),
+        };
+        let Ok(t) = other.get_type(schema) else { return Ok(PlannerResult::Original(e)) };
+        if let Some(read) = meant(&e.op, text, &t, text_first) {
+            *(if text_first { &mut e.left } else { &mut e.right }) = read;
+        }
+        Ok(PlannerResult::Original(e))
+    }
+}
+
+/// The text of a string literal.
+fn quoted(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Literal(v, None) => v.try_as_str().flatten(),
+        _ => None,
+    }
+}
+
+/// The quoted `text` as the value it is beside one of type `t` under `op`. None where DataFusion reads it right, or refuses it
+/// as Postgres does.
+fn meant(op: &BinaryOperator, text: &str, t: &DataType, text_first: bool) -> Option<Expr> {
+    use BinaryOperator as B;
+    let literal = || Expr::Literal(ScalarValue::from(text), None);
+    let as_type = |t: &DataType| Some(cast(literal(), t.clone()));
+    let span = || as_type(&DataType::Interval(IntervalUnit::MonthDayNano));
+    match op {
+        B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq => match t {
+            DataType::Boolean | DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => as_type(t),
+            DataType::Interval(_) | DataType::Duration(_) => span(),
+            _ => None,
+        },
+        B::Plus | B::Minus => match t {
+            DataType::Interval(_) | DataType::Duration(_) => span(),
+            // (a point in time minus another; plus only an interval)
+            DataType::Timestamp(..) if *op == B::Minus => as_type(t),
+            DataType::Timestamp(..) => span(),
+            DataType::Date32 | DataType::Date64 if *op == B::Minus => as_type(t),
+            t => number(text, t),
+        },
+        B::Multiply | B::Divide | B::Modulo if t.is_numeric() => number(text, t),
+        // (an interval times or by a number; a number by an interval is none)
+        B::Multiply | B::Divide if matches!(t, DataType::Interval(_)) && (*op == B::Multiply || !text_first) => as_type(&DataType::Float64),
+        _ => None,
+    }
+}
+
+/// `text` as a number beside one of type `t`: of type `t`, but a decimal as the digits it writes, which no scale cuts.
+fn number(text: &str, t: &DataType) -> Option<Expr> {
+    if !t.is_numeric() {
+        return None;
+    }
+    if t.is_decimal() {
+        if let Some(v) = decimal(text.trim()) {
+            return Some(Expr::Literal(v, None));
+        }
+    }
+    Some(cast(Expr::Literal(ScalarValue::from(text), None), t.clone()))
+}
+
+/// `-12.50` as DECIMAL(4, 2); None for any other text, or more than 38 digits.
+fn decimal(s: &str) -> Option<ScalarValue> {
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let number = format!("{whole}{fraction}");
+    if number.is_empty() || number.len() > 38 || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: i128 = number.parse().ok()?;
+    Some(ScalarValue::Decimal128(Some(if s.starts_with('-') { -v } else { v }), number.len() as u8, fraction.len() as i8))
+}
+
+/// `coalesce`, a text among its values read as the type the others have, where DataFusion finds the two no type:
+/// `coalesce(day, '2024-01-01')`. (Its arguments' types are all it is told, so a text column is read so too, and a text that
+/// isn't a date is refused by its value.)
+pub fn coalesce() -> ScalarUDF {
+    ScalarUDF::new_from_impl(Coalesce { inner: datafusion::functions::core::coalesce(), signature: Signature::user_defined(Volatility::Immutable) })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Coalesce {
+    inner: Arc<ScalarUDF>,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for Coalesce {
+    fn name(&self) -> &str { "coalesce" }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { self.inner.return_field_from_args(args) }
+    fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> { self.inner.simplify(args, info) }
+    fn conditional_arguments<'a>(&self, args: &'a [Expr]) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> { self.inner.conditional_arguments(args) }
+    fn short_circuits(&self) -> bool { self.inner.short_circuits() }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { self.inner.invoke_with_args(args) }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        self.inner.coerce_types(types).or_else(|refusal| {
+            let others: Vec<DataType> = types.iter().filter(|t| !t.is_null() && !crate::leaves::is_text(t)).cloned().collect();
+            match crate::united::united(&others) {
+                Some(t) if others.len() < types.len() => Ok(vec![t; types.len()]),
+                _ => Err(refusal),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    #[test]
+    fn the_other_side_says_what_a_quoted_text_is() {
+        use BinaryOperator as B;
+        let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let type_of = |op: B, t: &DataType, first: bool| meant(&op, "1.50", t, first).map(|e| e.get_type(&DFSchema::empty()).unwrap());
+        let span = Some(DataType::Interval(IntervalUnit::MonthDayNano));
+        assert_eq!(type_of(B::Eq, &DataType::Boolean, false), Some(DataType::Boolean));
+        assert_eq!(type_of(B::Gt, &DataType::Duration(TimeUnit::Microsecond), false), span);
+        assert_eq!(type_of(B::Plus, &ts, false), span);
+        assert_eq!(type_of(B::Minus, &ts, false), Some(ts.clone()), "as Postgres has it: a TIMESTAMP minus an unknown is minus a TIMESTAMP");
+        assert_eq!(type_of(B::Minus, &DataType::Date32, true), Some(DataType::Date32));
+        assert_eq!(type_of(B::Plus, &DataType::Date32, false), None, "Postgres refuses it");
+        assert_eq!(type_of(B::Multiply, &DataType::Int64, false), Some(DataType::Int64));
+        assert_eq!(type_of(B::Multiply, &DataType::Decimal128(9, 1), false), Some(DataType::Decimal128(3, 2)), "its own digits");
+        assert_eq!(type_of(B::Eq, &DataType::Int64, false), None, "DataFusion's");
+        assert_eq!(type_of(B::Divide, &span.clone().unwrap(), true), None);
+        assert_eq!(decimal("-0.05"), Some(ScalarValue::Decimal128(Some(-5), 3, 2)));
+        assert_eq!((decimal("1e5"), decimal(""), decimal(".")), (None, None, None));
+    }
+}

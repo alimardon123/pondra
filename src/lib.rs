@@ -118,6 +118,7 @@ mod unnest_deep;
 mod lateral_join;
 mod leaves;
 mod narrowed;
+mod quoted;
 mod tried;
 mod list_reduce;
 mod sort_by;

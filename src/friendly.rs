@@ -88,7 +88,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "pivot", "unpivot", "rename", "apply",
         "list_apply", "array_apply", "top", "int64", "float64", "number", "byteint", "within", "safe",
         "materialized", "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "interval", "max", "min",
-        "semi", "anti", "generate_series", "range", "positional", "ilike",
+        "semi", "anti", "generate_series", "range", "positional", "ilike", "any", "some",
     ];
     forms.extend(CALLS);
     forms.extend(crate::dialect_fns::NAMES);
@@ -296,7 +296,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|@@\w|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
+        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\b(?:any|all|some)\s*\(|@@\w|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -3105,6 +3105,51 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     }))
 }
 
+/// `x op ANY(list)` and `x op ALL(list)` over a list as `pondra_any(x, list, op)` and `pondra_all(x, list, op)` (`any_of`), and `x
+/// LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None over a
+/// subquery's rows, which DataFusion plans, and for an operator it refuses by name.
+fn over_a_list(e: &Expr) -> Option<Expr> {
+    use datafusion::sql::sqlparser::ast::Array;
+    let rows = |list: &Expr| {
+        let mut list = list;
+        while let Expr::Nested(inner) = list {
+            list = inner;
+        }
+        matches!(list, Expr::Subquery(_))
+    };
+    let call = |name: &str, x: &Expr, list: Expr, op: &str| templated(&format!("{name}($_1, $_2, '{op}')"), &[x.clone(), list]);
+    match e {
+        Expr::AnyOp { left, compare_op, right, .. } | Expr::AllOp { left, compare_op, right } if !rows(right) => {
+            use BinaryOperator as B;
+            let op = match compare_op {
+                B::Eq => "=",
+                B::NotEq => "<>",
+                B::Lt => "<",
+                B::LtEq => "<=",
+                B::Gt => ">",
+                B::GtEq => ">=",
+                _ => return None,
+            };
+            Some(call(if matches!(e, Expr::AnyOp { .. }) { "pondra_any" } else { "pondra_all" }, left, (**right).clone(), op))
+        }
+        Expr::Like { any: true, negated, expr, pattern, escape_char: None } | Expr::ILike { any: true, negated, expr, pattern, escape_char: None } if !rows(pattern) => {
+            let array = |elem: Vec<Expr>| Expr::Array(Array { elem, named: true });
+            let list = match &**pattern {
+                Expr::Tuple(patterns) => array(patterns.clone()),
+                Expr::Nested(one) => match &**one {
+                    // (a text alone is a pattern, or the text of an array: `LIKE ANY ('{a%,b%}')`)
+                    Expr::Value(v) if !matches!(&v.value, Value::SingleQuotedString(s) if s.starts_with('{')) => array(vec![(**one).clone()]),
+                    one => one.clone(),
+                },
+                list => list.clone(),
+            };
+            let word = if matches!(e, Expr::Like { .. }) { "like" } else { "ilike" };
+            Some(call("pondra_any", expr, list, &if *negated { format!("not {word}") } else { word.into() }))
+        }
+        _ => None,
+    }
+}
+
 /// One expression's own forms.
 fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::Like { pattern, escape_char, .. } | Expr::ILike { pattern, escape_char, .. } = e {
@@ -3121,6 +3166,11 @@ fn expression(e: &mut Expr) -> Result<()> {
     // (Postgres's and DuckDB's `~x`, bitwise NOT, which DataFusion's SQL has no operator for: `pondra_bit_not`, in x's type)
     if let Expr::UnaryOp { op: UnaryOperator::BitwiseNot, expr } = e {
         *e = templated("pondra_bit_not($_1)", &[(**expr).clone()]);
+        return Ok(());
+    }
+    // (`x = ANY(list)`, `x <> ALL(list)`, `x LIKE ANY (…)`: `any_of`)
+    if let Some(call) = over_a_list(e) {
+        *e = call;
         return Ok(());
     }
     // (DataFusion's planner puts the sign in the text, so `-INTERVAL '1 day 2 hours'` lost it past the first field: in

@@ -9,6 +9,7 @@
 answer base
 nested base
 united base
+any_of base
 order_keys base
 extremes base
 codes base
@@ -200,6 +201,7 @@ tried engine
 list_reduce engine
 leaves engine
 narrowed engine
+quoted engine
 sort_by engine
 late_rows engine
 layout engine
