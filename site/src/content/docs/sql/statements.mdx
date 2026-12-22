@@ -26,8 +26,8 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 |---|---|---|
 | `TINYINT`, `SMALLINT`, `INT`, `BIGINT` | `INT1`, `SHORT`, `LONG` | 8, 16, 32 and 64-bit integers |
 | `TINYINT UNSIGNED`, …, `BIGINT UNSIGNED` | `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | integers of no sign |
-| `REAL`, `DOUBLE` | | 32 and 64-bit floating point |
-| `DECIMAL(p, s)` | | exact numbers; `0.07` in SQL is a decimal |
+| `REAL`, `DOUBLE` | `FLOAT`, `FLOAT(24)` and below; `FLOAT(25)` to `FLOAT(53)` | 32 and 64-bit floating point |
+| `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count |
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens |

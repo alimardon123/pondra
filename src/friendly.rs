@@ -85,7 +85,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     let mut forms = vec![
         "fetch", "all", "max_by", "min_by", "arg_max", "arg_min", "json", "jsonb", "json_value", "get_json_object",
         "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "pivot", "unpivot", "rename", "apply",
-        "list_apply", "array_apply", "top", "int64", "float64", "number", "byteint", "within", "safe",
+        "list_apply", "array_apply", "top", "int64", "float64", "float", "number", "byteint", "within", "safe",
         "materialized", "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "interval", "max", "min",
         "semi", "anti", "generate_series", "range", "positional", "ilike",
     ];
@@ -302,7 +302,7 @@ fn wants_forms(sql: &str) -> bool {
     // DECLARE: `year`, `long` or `money` as a column's name sends a query through no parse)
     static TYPES: LazyLock<Regex> = LazyLock::new(|| {
         let names: Vec<&str> = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).collect();
-        let t = format!(r"(?:{}|timestamp(?:tz|_ntz)?|time\s+with\s+time\s+zone|vector|interval)", names.join("|")); // (and pgvector's VECTOR(n): `vector`; an INTERVAL's text: `interval_text`)
+        let t = format!(r"(?:{}|timestamp(?:tz|_ntz)?|time\s+with\s+time\s+zone|vector|interval|float\s*\(\s*\d+)", names.join("|")); // (and pgvector's VECTOR(n): `vector`; an INTERVAL's text: `interval_text`; FLOAT(n))
         Regex::new(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b")).expect("a regex")
     });
     // (another database's function Pondra refuses by name: the names `dialect_fns::OURS` lists, as calls)
@@ -2479,6 +2479,13 @@ fn spell(t: &mut DataType) -> Result<()> {
         // (BigQuery's INT64 and FLOAT64, Snowflake's NUMBER(p, s) (38, 0 when not given) and BYTEINT)
         DataType::Int64 => Some(DataType::BigInt(None)),
         DataType::Float64 => Some(DataType::Double(ExactNumberInfo::None)),
+        // (FLOAT(n) names the digits it keeps, in bits: past a REAL's 24 it is a DOUBLE, as in Postgres and DuckDB, where
+        // DataFusion made every one a REAL and half the digits of pandas's `FLOAT(53)` columns were lost)
+        DataType::Float(ExactNumberInfo::Precision(n)) => match n {
+            1..=24 => Some(DataType::Real),
+            25..=53 => Some(DataType::Double(ExactNumberInfo::None)),
+            _ => return Err(crate::codes::coded("22023", format!("FLOAT({n}) keeps no number of bits there is: write FLOAT(1) to FLOAT(24) for a REAL, FLOAT(25) to FLOAT(53) for a DOUBLE"))),
+        },
         DataType::Custom(name, args) if name.to_string().eq_ignore_ascii_case("number") => {
             let at = |i: usize| args.get(i).and_then(|a| a.trim().parse::<u64>().ok());
             Some(DataType::Decimal(ExactNumberInfo::PrecisionAndScale(at(0).unwrap_or(38), at(1).unwrap_or(0) as i64)))
@@ -5350,6 +5357,9 @@ mod tests {
         assert_eq!(call("group_concat(status)").unwrap(), "string_agg(status, ',')");
         assert_eq!(call("ARRAY_AGG(x ORDER BY y DESC LIMIT 2)").unwrap(), "array_slice(ARRAY_AGG(x ORDER BY y DESC), 1, 2)");
         assert_eq!(call("CAST(x AS INT64)").unwrap(), "CAST(x AS BIGINT)");
+        assert_eq!(call("CAST(x AS FLOAT(53))").unwrap(), "CAST(x AS DOUBLE)");
+        assert_eq!(call("CAST(x AS FLOAT(24))").unwrap(), "CAST(x AS REAL)");
+        assert!(call("CAST(x AS FLOAT(54))").unwrap_err().to_string().contains("FLOAT(54) keeps no number of bits there is"));
         assert_eq!(call("x::NUMBER(10,2)").unwrap(), "x::DECIMAL(10,2)");
         assert_eq!(call("CAST(x AS NUMBER)").unwrap(), "CAST(x AS DECIMAL(38,0))");
         assert_eq!(call("CAST(x AS FLOAT64)").unwrap(), "CAST(x AS DOUBLE)");
@@ -5361,7 +5371,7 @@ mod tests {
         assert!(e.to_string().contains("PERCENT: not taken; LIMIT n") && crate::codes::of(&e) == "0A000", "{e:#}"); // (11-01 audit L1: coded, not XX000)
         let mut q = query("SELECT TOP 2 id FROM t LIMIT 3").unwrap();
         assert_eq!(crate::codes::of(&top(&mut q).unwrap_err()), "42601");
-        assert!(wanted("SELECT TOP 3 id FROM t") && wanted("SELECT CAST(x AS INT64)") && wanted("SELECT GROUP_CONCAT(s) FROM t") && !wanted("SELECT topping FROM t"));
+        assert!(wanted("SELECT TOP 3 id FROM t") && wanted("SELECT CAST(x AS INT64)") && wanted("SELECT CAST(x AS FLOAT(53))") && wanted("SELECT x::float ( 53 )") && !wanted("SELECT x::float") && wanted("SELECT GROUP_CONCAT(s) FROM t") && !wanted("SELECT topping FROM t"));
     }
 
     #[test]
