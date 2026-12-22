@@ -102,6 +102,14 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| r.name() == "eliminate_outer_join") {
         *r = Arc::new(crate::asof::KeepOuter(r.clone()));
     }
+    // (a join that matches NULL to NULL beside plain equalities)
+    for r in &mut rules {
+        match r.name() {
+            "extract_equijoin_predicate" => *r = Arc::new(crate::null_keys::Told(r.clone())),
+            "eliminate_cross_join" => *r = Arc::new(crate::null_keys::Fenced(r.clone())),
+            _ => {}
+        }
+    }
     // (a `sum` beside a `count(DISTINCT …)`: the GROUP BY it becomes sums the sums, which DataFusion types wider)
     for r in rules.iter_mut().filter(|r| r.name() == "single_distinct_aggregation_to_group_by") {
         *r = Arc::new(KeepTypes(r.clone()));

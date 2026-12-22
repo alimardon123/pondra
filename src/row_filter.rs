@@ -141,8 +141,9 @@ pub(crate) fn filters_ctx(ctx: &SessionContext) -> SessionContext {
 /// case of names unquoted never make two filters differ (`REVOKE … WHERE c` takes the grant whose filter is `c`'s).
 pub fn kept(text: &str) -> Result<String> { Ok(crate::text::print(&parsed(text)?)) }
 
-/// Is the filter kept as `a` the filter `b` (as `kept` prints one)? One kept by an older release may be printed otherwise.
-pub fn same(a: Option<&str>, b: Option<&str>) -> bool { a == b || a.zip(b).is_some_and(|(a, b)| kept(a).is_ok_and(|a| a == b)) }
+/// Are `a` and `b` one filter? Either may be another release's print: one kept before an upgrade, or one that a follower
+/// not upgraded yet read and sent.
+pub fn same(a: Option<&str>, b: Option<&str>) -> bool { a == b || a.zip(b).is_some_and(|(a, b)| kept(a).ok().zip(kept(b).ok()).is_some_and(|(a, b)| a == b)) }
 
 /// One condition, and nothing after it: names unquoted in lower case (as SQL reads them), a minus before a minus
 /// printed as one (`parsed::signed`: `- -1`'s print, `--1`, reads back as a comment), and its operators in parentheses where
@@ -315,7 +316,7 @@ mod tests {
         ] {
             assert_eq!(said(text), format!("ok: {grouped}"));
             assert_eq!((kept(text).unwrap().as_str(), kept(grouped).unwrap().as_str(), filled(text, None).as_str()), (grouped, grouped, grouped));
-            assert!(same(Some(text), Some(grouped)) && same(None, None) && !same(None, Some(grouped)) && !same(Some("n = 1"), Some(grouped)));
+            assert!(same(Some(text), Some(grouped)) && same(Some(grouped), Some(text)) && same(None, None) && !same(None, Some(grouped)) && !same(Some("n = 1"), Some(grouped)));
         }
         let ctx = SessionContext::new();
         for (n, meets) in [(1, false), (4, true), (5, true), (0, false), (6, true)] {
