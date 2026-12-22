@@ -240,6 +240,26 @@ mod tests {
         lake.cat.close().await
     }
 
+    /// Whoever waits for the flushes left is never held up by the pause that waits for the upkeep: the upkeep's own round takes
+    /// the lock, and may hold its count of the pause (`Sequencer::tiering`) as it does.
+    #[tokio::test]
+    async fn a_paused_sequencer_goes_on_for_whoever_waits_for_the_flushes_left() -> anyhow::Result<()> {
+        let lake = Lake::open(&format!("memory://paused-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let lock = Arc::new(LakeLock::of(&lake));
+        let seq = Sequencer::start(lake.clone(), Some(crate::log::Pace { rows: 0, lock: lock.clone() })).await?;
+        lake.backlog.store(1, Relaxed); // (writers are paused until it is tiered)
+        let tiering = seq.tiering();
+        drop(seq.enqueue(Flush { puts: vec![("x/left".into(), b"1".to_vec())], ..Default::default() }).await?);
+        let held = tokio::time::timeout(Duration::from_secs(10), lock.lock()).await.expect("the round takes the lock");
+        assert!(lake.cat.get_raw("x/left").await?.is_some(), "and the flush left is in");
+        let mut next = Box::pin(seq.submit(Flush { puts: vec![("x/next".into(), b"1".to_vec())], ..Default::default() }));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut next).await.is_err(), "a writer's own waits for the round still");
+        drop((held, tiering));
+        lake.backlog.store(0, Relaxed);
+        next.await?;
+        lake.cat.close().await
+    }
+
     #[tokio::test]
     async fn turns_check_one_at_a_time_and_their_flushes_fly_together() {
         let lock = Arc::new(LakeLock::on(Weak::new()));

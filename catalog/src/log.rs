@@ -917,6 +917,7 @@ pub struct Sequencer {
     pub commit_ms: Arc<Mutex<Vec<f64>>>, // catalog commit latencies, for /stats
     held: Held,
     tiering: Arc<std::sync::atomic::AtomicUsize>, // (tiering rounds holding the lake's lock: `Pace`)
+    awaited: Arc<std::sync::atomic::AtomicUsize>, // (those who wait for the flushes left: no pause holds them up, `settled`)
     left: Arc<crate::lake_lock::Left>, // the flushes whose asker went away before they were committed (`settled`)
 }
 
@@ -927,10 +928,18 @@ pub struct Pace {
     pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_all`)
 }
 
-/// While kept, a tiering round holds the lake's lock (`Sequencer::tiering`).
-pub struct Tiering(Arc<std::sync::atomic::AtomicUsize>);
+/// One more of what a counter counts, while kept: a tiering round that holds the lake's lock (`Sequencer::tiering`), or one
+/// who waits for the flushes left (`Sequencer::settled`).
+pub struct Counted(Arc<std::sync::atomic::AtomicUsize>);
 
-impl Drop for Tiering {
+impl Counted {
+    fn on(of: &Arc<std::sync::atomic::AtomicUsize>) -> Counted {
+        of.fetch_add(1, Ordering::Relaxed);
+        Counted(of.clone())
+    }
+}
+
+impl Drop for Counted {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
 }
 
@@ -986,7 +995,8 @@ impl Sequencer {
         let commit_ms = Arc::new(Mutex::new(vec![]));
         let ms = commit_ms.clone();
         let (me, held, tiering) = (lake.clone(), Held::default(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-        let (holds, tiers) = (held.clone(), tiering.clone());
+        let awaited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (holds, tiers, asked) = (held.clone(), tiering.clone(), awaited.clone());
         let mut producers = Producers::start(&lake, now_ms).await?;
         let node = lake.node.clone();
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
@@ -1017,8 +1027,9 @@ impl Sequencer {
                 lake.cat.stage("slot", waited); // (COMMITS_IN_FLIGHT not yet durable: `PONDRA_TRACE_COMMIT`)
                 // Backpressure: wait while tiering can catch up, the lake's lock free (tiering takes it)
                 // or held by tiering. Whoever else holds it (a change, a file commit, a view's fill, a
-                // rename's hold) may be waiting for this very round, and tiering for them.
-                let tiering_can = |p: &Pace| tiers.load(Ordering::Relaxed) > 0 || p.lock.try_lock().is_ok();
+                // rename's hold) may be waiting for this very round, and tiering for them. So may whoever takes the lock, a
+                // tiering round too, for the flushes left (`settled`).
+                let tiering_can = |p: &Pace| asked.load(Ordering::Relaxed) == 0 && (tiers.load(Ordering::Relaxed) > 0 || p.lock.try_lock().is_ok());
                 while pace.as_ref().is_some_and(|p| lake.backlog.load(Ordering::Relaxed) > p.rows && tiering_can(p)) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -1047,7 +1058,7 @@ impl Sequencer {
                 }
             }
         });
-        let seq = Arc::new(Sequencer { tx, commit_ms, held, tiering, left: Default::default() });
+        let seq = Arc::new(Sequencer { tx, commit_ms, held, tiering, awaited, left: Default::default() });
         let _ = me.to.set(To::Local(seq.clone())); // (where this process's own sequence values come from)
         Ok(seq)
     }
@@ -1085,17 +1096,20 @@ impl Sequencer {
 
     /// The flushes whose asker went away before they were committed are committed, or made nothing (`lake_lock::Left`). At
     /// once when there are none, as there nearly always are.
-    pub async fn settled(&self) { self.left.settle(async { self.barrier().await.is_ok() }).await }
+    pub async fn settled(&self) {
+        let landed = async {
+            let _awaited = Counted::on(&self.awaited);
+            self.barrier().await.is_ok()
+        };
+        self.left.settle(landed).await
+    }
 
     #[cfg(test)]
     pub(crate) fn left_unseen(&self) -> u64 { self.left.unseen() }
 
     /// Kept by a tiering round while it holds the lake's lock: commits paused by backpressure stay
     /// paused, as it is what lets them go.
-    pub fn tiering(&self) -> Tiering {
-        self.tiering.fetch_add(1, Ordering::Relaxed);
-        Tiering(self.tiering.clone())
-    }
+    pub fn tiering(&self) -> Counted { Counted::on(&self.tiering) }
 
     /// Queue a flush; its outcome comes once it's committed.
     pub async fn enqueue(&self, f: Flush) -> Result<Queued> {
