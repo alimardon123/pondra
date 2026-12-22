@@ -1071,7 +1071,7 @@ mod tests {
     /// answered as not there and holds nothing.
     #[tokio::test]
     async fn a_file_holds_only_what_its_saver_may_know_of() {
-        crate::auth::as_node(async {
+        async {
             // (a lake led here: the save's `Ddl::Uses` carried out by this node)
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
@@ -1103,7 +1103,7 @@ mod tests {
             assert_eq!(held().await, ["a", "b", "c"], "held as the whole lake's names");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -1113,7 +1113,7 @@ mod tests {
     #[cfg(feature = "doors")]
     #[tokio::test]
     async fn flights_handshake_hands_a_session_back_as_itself() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let stmt = crate::write::parse("CREATE USER ann PASSWORD 'ann-password-1'").expect("a statement");
             crate::write::on_node(&app, stmt, None, &crate::auth::Principal::node()).await.unwrap();
@@ -1125,7 +1125,7 @@ mod tests {
             assert!(made.starts_with("ps_") && made != session, "a password's sign-in: a session of its own");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -1147,7 +1147,7 @@ mod tests {
         fn names(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }
         let term = || crate::terms::Term { n: 1, addr: "a".into(), lock: String::new(), bell: false };
         let python_on_b = std::collections::BTreeMap::from([("b".to_string(), vec![Need::Python])]);
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (k BIGINT)").await.unwrap();
@@ -1186,7 +1186,7 @@ mod tests {
             assert_eq!((over.nodes, over.for_needs, over.need), (names(&["a", "b", "c"]), 0, None));
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await;
     }
 
@@ -1293,7 +1293,7 @@ mod tests {
     async fn a_ddl_sent_again_with_its_job_is_carried_out_once() {
         use crate::ddl::Ddl;
         use crate::write::{handle, Request};
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
@@ -1308,7 +1308,7 @@ mod tests {
             assert_eq!(handle(&app.lake, seq, &app.lock, through_inbox).await.unwrap(), serde_json::json!({"duplicate": true}));
             assert!(run_sql(&app, &node, "SELECT id FROM u").await.is_ok());
             assert!(run_sql(&app, &node, "SELECT id FROM t").await.is_err());
-        })
+        }
         .await
     }
 
@@ -1317,7 +1317,7 @@ mod tests {
     async fn an_if_not_exists_sent_again_answers_as_a_duplicate() {
         use crate::ddl::Ddl;
         use crate::write::{handle, Request};
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let seq = app.seq.as_ref().unwrap();
             let req = || Request::Ddl(Ddl::CreateSchema { name: "s".into(), if_not_exists: true, defaults: Default::default() }, Some("j2#ddl0".into()), None);
@@ -1325,7 +1325,7 @@ mod tests {
             assert!(first.get("unchanged").is_none() && first.get("duplicate").is_none(), "the first makes it: {first}");
             let second = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
             assert_eq!(second, serde_json::json!({"duplicate": true}));
-        })
+        }
         .await
     }
 
@@ -1335,7 +1335,7 @@ mod tests {
     async fn a_ddl_without_a_job_goes_and_applies_as_before() {
         use crate::ddl::{Ddl, Step};
         use crate::write::{handle, once_mark, Request};
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
@@ -1362,7 +1362,7 @@ mod tests {
             assert_eq!(once_mark(Some("j3"), &Ddl::RefreshView { name: "x".into() }), None);
             assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None }), None);
             assert_eq!(once_mark(Some("j3"), &Ddl::Staged { name: "x".into(), job: "j3".into(), step: Step::Swap }), None);
-        })
+        }
         .await
     }
 
@@ -1372,7 +1372,7 @@ mod tests {
     async fn a_ctas_undo_sent_again_with_its_job_drops_the_table_its_job_made_again() {
         use crate::ddl::Ddl;
         use crate::write::{handle, once_mark, Request};
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let seq = app.seq.as_ref().unwrap();
@@ -1390,7 +1390,7 @@ mod tests {
             assert_eq!(once_mark(Some("j9#ddl0"), &undo), None);
             let unmade = Ddl::DropTable { name: "t".into(), if_exists: true, purge: true, made_by: None };
             assert_eq!(once_mark(Some("j9#ddl0"), &unmade).as_deref(), Some("ddl:j9#ddl0:drop_table"));
-        })
+        }
         .await
     }
 
@@ -1398,7 +1398,7 @@ mod tests {
     /// answers both as duplicates, and neither answers the other. A statement whose client named no job leaves none.
     #[tokio::test]
     async fn each_ddl_of_a_statement_has_its_own_mark() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)"] {
@@ -1417,7 +1417,7 @@ mod tests {
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE c (id BIGINT)").unwrap(), None, &node).await.unwrap();
             let marks = app.lake.cat.scan::<u64>("p/ddl:", "p/ddl;").await.unwrap();
             assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-drop#ddl0:drop_table", "p/ddl:j-drop#ddl1:drop_table"]);
-        })
+        }
         .await
     }
 
@@ -1429,7 +1429,7 @@ mod tests {
         use datafusion::arrow::array::{Array, AsArray};
         use datafusion::arrow::compute::cast;
         use datafusion::arrow::datatypes::{DataType, Int64Type};
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let mut at = 0;
@@ -1516,7 +1516,7 @@ mod tests {
                 None => vec![],
             };
             assert!(gone.is_empty(), "nothing taken away: {gone:?}");
-        })
+        }
         .await
     }
 
@@ -1527,7 +1527,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_is_kept_by_the_versions_of_what_it_reads() {
         use futures::TryStreamExt;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             // (the answer as the door sends it, and whether a remembered one: `chosen`'s note)
@@ -1627,7 +1627,7 @@ mod tests {
                 let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
                 assert_eq!(plans.holds(second), !by_form, "{second}: by its form only where its form is kept");
             }
-        })
+        }
         .await;
     }
 
@@ -1757,7 +1757,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_whose_plan_moves_is_not_remembered() {
         use futures::TryStreamExt;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             // (the answer's bytes, and whether a remembered one: `chosen`'s note)
@@ -1782,7 +1782,7 @@ mod tests {
             let (first, _) = run("SELECT upper(k) AS u FROM a ORDER BY u").await;
             let (again, kept) = run("SELECT upper(k) AS u FROM a ORDER BY u").await;
             assert!(kept && again == first, "an immutable function's answer is remembered");
-        })
+        }
         .await;
     }
 
@@ -1793,7 +1793,7 @@ mod tests {
     async fn a_query_bound_with_typed_values_is_remembered_under_its_values() {
         use futures::TryStreamExt;
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             // (the answer's bytes, or the error it gives, and whether a remembered one: `chosen`'s note)
@@ -1846,7 +1846,7 @@ mod tests {
             let want = run("SELECT count(*) AS n FROM a WHERE v > 1", j!({})).await.0.unwrap();
             let (g, kept) = run(G, j!({"1": 1})).await;
             assert!(!kept && g.as_ref().unwrap() == &want, "a commit to the table it reads: not remembered, and the new count");
-        })
+        }
         .await;
     }
 
@@ -1857,7 +1857,7 @@ mod tests {
     async fn an_extensions_statement_queries_as_its_caller() {
         use futures::TryStreamExt;
         std::env::set_var("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true");
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             // (one statement as `by`: its JSON rows, or its refusal's words)
@@ -1892,7 +1892,7 @@ mod tests {
             let e = run("PEEK WIDGETS INSERT INTO m VALUES ('asia', 9)".into(), node.clone()).await.unwrap_err();
             assert!(e.contains("a statement's query reads"), "a write is refused: {e}");
             assert_eq!(run("SELECT count(*) AS n FROM m".into(), node.clone()).await.unwrap()[0]["n"], 2, "and nothing written");
-        })
+        }
         .await;
     }
 
@@ -1904,7 +1904,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_screens_asking_alike_share_one_run() {
         use futures::TryStreamExt;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
@@ -1949,7 +1949,7 @@ mod tests {
             assert_eq!(screens(M, cy, 20).await, (eu.clone(), 1), "a reader whose grants are ann's: the same rows, a run of its own (a key holds its names)");
             assert_eq!(screens(M, user("ann").await, 20).await, (eu, 0), "ann signed in again: ann's run");
             assert_eq!(screens("SELECT count(*) AS n, now() AS at FROM m", whole, 5).await.1, 5, "a text that moves with the clock: a run each");
-        })
+        }
         .await;
     }
 
@@ -1959,7 +1959,7 @@ mod tests {
     /// the catalog's version, as before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_says_the_tables_it_read_where_it_says_them_all() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -1979,7 +1979,7 @@ mod tests {
             for sql in ["SELECT * FROM pondra.tables", "SELECT * FROM information_schema.tables", "SELECT * FROM nosuch", "SELECT v FROM r_t WHERE v IN (SELECT n FROM \"parts:r_mv\")", "SELECT * FROM range(1, 3)", "SELECT * FROM tt", "SELECT twice(v) FROM r_t", "SELECT file_read('/etc/hostname')"] {
                 assert_eq!(reads(sql).await, None, "{sql}: not all it reads");
             }
-        })
+        }
         .await;
     }
 
@@ -1988,7 +1988,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn each_version_a_tables_writes_leave_is_told_from_its_record() {
         use std::collections::BTreeSet;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -2023,7 +2023,7 @@ mod tests {
                 assert_eq!(&told, files, "{t} as of {c}");
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -2034,7 +2034,7 @@ mod tests {
     async fn phase_0_answers_a_key_lookup_with_no_planning_and_leaves_the_rest_to_sql() {
         use datafusion::arrow::record_batch::RecordBatch;
         use std::collections::HashMap;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let by = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &by);
@@ -2064,7 +2064,7 @@ mod tests {
             let renamed = looked("SELECT name AS n FROM t WHERE id = 1", HashMap::new()).await.unwrap().expect("a lookup with an alias");
             assert_eq!(json(&renamed), serde_json::json!([{"n": "one"}]), "the alias's column holds the value, not NULL");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -2074,7 +2074,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_constant_key_is_looked_up_and_one_its_type_cant_hold_is_sqls() {
         use std::collections::HashMap;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ti (id INT PRIMARY KEY, v VARCHAR)").await.unwrap();
@@ -2098,7 +2098,7 @@ mod tests {
                 }
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -2109,7 +2109,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_type_is_described_by_a_name_cast_takes() {
         use datafusion::arrow::array::AsArray;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: String| crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node);
@@ -2149,7 +2149,7 @@ mod tests {
             let answer = app.query_front(&front, &[], Some("0"), scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             let header: Vec<(String, String)> = answer[0].schema().fields().iter().map(|f| (f.name().clone(), crate::type_names::name(f.data_type()))).collect();
             assert_eq!(header, expected, "each one name cast to, at the SQL door");
-        })
+        }
         .await;
     }
 
@@ -2161,7 +2161,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_declared_type_is_described_from_the_catalog() {
         use datafusion::arrow::array::AsArray;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -2243,7 +2243,7 @@ mod tests {
             run("ALTER TABLE held ADD COLUMN extra INT").await.unwrap();
             let moved = crate::pg_types::columns_kept(&app.lake, MARKED, scope).await;
             assert!(!std::sync::Arc::ptr_eq(&kept, &moved) && named(&moved) == want, "the catalog moved: traced again");
-        })
+        }
         .await;
     }
 
@@ -2256,7 +2256,7 @@ mod tests {
     /// door's rows, and DataFusion's are read from a session directly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn information_schema_rows_of_both_doors() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let scope = &node.scope;
@@ -2357,7 +2357,7 @@ mod tests {
             let _ = both("SELECT * FROM information_schema.columns WHERE table_name = 't' AND column_name = 'd'").await;
             let _ = both("SELECT * FROM information_schema.tables WHERE table_name = 't'").await;
             std::fs::remove_dir_all(&dir).ok();
-        })
+        }
         .await;
     }
 
@@ -2367,7 +2367,7 @@ mod tests {
     /// and procedure are listed at the SQL door too; and `SHOW FUNCTIONS` reads the one listing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn routines_of_both_doors() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let scope = &node.scope;
@@ -2433,7 +2433,7 @@ mod tests {
             let again = both("SELECT routine_schema, routine_name, routine_type, data_type, function_type, is_deterministic FROM information_schema.routines").await;
             assert_eq!(again.len(), routines.len() + 1, "the same listing, and thrice");
             assert!(again.contains(&["public", "thrice", "FUNCTION", "bigint", "SCALAR", "NO"].map(String::from).to_vec()), "a function made after the built-ins were kept");
-        })
+        }
         .await;
     }
 
@@ -2443,7 +2443,7 @@ mod tests {
     /// `\dfS`'s result and arguments for a built-in.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_proc_lists_the_built_ins() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let scope = &node.scope;
@@ -2491,7 +2491,7 @@ mod tests {
             assert!(shown("sum").iter().all(|r| r.ends_with("| agg")) && !shown("sum").is_empty(), "{:?}", shown("sum"));
             assert!(shown("generate_series").iter().all(|r| r.starts_with("SETOF record |")), "{:?}", shown("generate_series"));
             assert_eq!(shown("twice").iter().map(|r| r.to_lowercase()).collect::<Vec<_>>(), ["bigint | x bigint | func"]);
-        })
+        }
         .await;
     }
 
@@ -2501,7 +2501,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_column_the_caller_may_not_read_is_in_no_listing() {
         use crate::users::{Access, Grant, On};
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE t (id BIGINT, secret VARCHAR, v VARCHAR(3))", "CREATE TABLE other (x BIGINT)"] {
@@ -2524,7 +2524,7 @@ mod tests {
             let listed: Vec<(&str, &str, &str)> = all.iter().filter(|r| r[2] == "t" || r[2] == "other").map(|r| (r[2].as_str(), r[3].as_str(), r[4].as_str())).collect();
             assert_eq!(listed, [("t", "[id, v]", "[bigint, character varying(3)]")], "SHOW ALL TABLES");
             assert!(!format!("{parts:?}{columns:?}{all:?}").contains("secret"), "the column it may not read is named nowhere");
-        })
+        }
         .await;
     }
 
@@ -2534,7 +2534,7 @@ mod tests {
     /// view wins; a view of files is refused by name.
     #[tokio::test]
     async fn a_view_is_read_at_a_moment_as_its_tables_were() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -2635,7 +2635,7 @@ mod tests {
             assert!(e.contains("no table nothing_here"), "{e}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -2647,7 +2647,7 @@ mod tests {
     /// only the format before `format::SKETCHES`, such a view is made as before, and CREATE says so.
     #[tokio::test]
     async fn a_view_keeps_a_distinct_counts_sketch() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -2707,7 +2707,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -2718,7 +2718,7 @@ mod tests {
     /// `format::QUANTILES`, such a view is made as before, and CREATE says so.
     #[tokio::test]
     async fn a_view_keeps_a_percentiles_sketch() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -2769,7 +2769,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -2779,7 +2779,7 @@ mod tests {
     /// == its query, and so does a rollup of it keeping a max too.
     #[tokio::test]
     async fn a_view_keeping_a_max_works_the_groups_a_change_touches_out_again() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -2874,7 +2874,7 @@ mod tests {
             assert!(crate::views::cannot_follow(&lake, "o").await.unwrap().is_empty());
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -2884,7 +2884,7 @@ mod tests {
     /// tiering round; a rollup of the max view too. Dropped, they leave the joined tables' INSERTs plain appends again.
     #[tokio::test]
     async fn a_view_of_a_join_follows_writes_to_the_tables_it_joins() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -2962,7 +2962,7 @@ mod tests {
             assert!(!looked_up("m").await);
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -2973,7 +2973,7 @@ mod tests {
     /// a DELETE from m still works its groups out again.
     #[tokio::test]
     async fn an_append_to_a_joined_table_adds_its_rows_alone() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -3062,7 +3062,7 @@ mod tests {
             same("DELETE FROM m WHERE g = 'east'".to_string()).await;
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3072,7 +3072,7 @@ mod tests {
     /// of one (sums and counts; a max), holds its query after every write and tiering round.
     #[tokio::test]
     async fn a_row_view_of_a_join_follows_writes_to_the_tables_it_joins() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -3161,7 +3161,7 @@ mod tests {
             assert!(!lake.cat.meta(&crate::store::table_key("m")).await.unwrap().unwrap().looked_up, "no view joins m now");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3176,7 +3176,7 @@ mod tests {
             *x ^= *x << 17;
             *x
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -3279,7 +3279,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3295,7 +3295,7 @@ mod tests {
     /// (`TableMeta::taken_back`) until the last is dropped.
     #[tokio::test]
     async fn views_of_a_keyed_table_take_back_the_rows_its_changes_replace() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -3385,7 +3385,7 @@ mod tests {
             assert!(!flagged("kt").await, "no view kept from each change follows kt");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3396,7 +3396,7 @@ mod tests {
     async fn what_follows_a_table_is_kept_across_its_loaders_batches() {
         use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
         use std::sync::Arc;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ft (id BIGINT PRIMARY KEY, g VARCHAR, v BIGINT)").await.unwrap();
@@ -3440,7 +3440,7 @@ mod tests {
             assert!(kept(), "the next answer marks nothing: kept");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3471,7 +3471,7 @@ mod tests {
     }
 
     async fn object_id_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             // (a lake a build before made, at RELEASED: its stamp as that build left it, and not made by this process)
@@ -3500,7 +3500,7 @@ mod tests {
             assert!(!s3.is_empty() && s3 != s1, "a new object gets an id of its own");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3542,7 +3542,7 @@ mod tests {
     }
 
     async fn author_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let ann = crate::auth::Principal { name: "ann".into(), ..crate::auth::Principal::node() }.at("pg", None);
@@ -3572,7 +3572,7 @@ mod tests {
             assert_eq!(who(newest_naming(&lake, "t").await.author("t", 0)), said("pondra", "node", true), "the node's own work is pondra's");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3600,7 +3600,7 @@ mod tests {
     }
 
     async fn exit_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let u = crate::auth::Principal { name: "u".into(), ..crate::auth::Principal::node() }.at("pg", None);
@@ -3621,7 +3621,7 @@ mod tests {
             assert!(feed.lines().all(|l| l.split(' ').nth(1) == Some("u")), "an autocommit INSERT names u too (piece 2, `Writer::queue`):\n{feed}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3631,7 +3631,7 @@ mod tests {
     }
 
     async fn node_work_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             Box::pin(in_session(&app, "s", "CREATE TABLE n (x BIGINT)")).await.unwrap();
@@ -3641,7 +3641,7 @@ mod tests {
             assert_eq!(feed_by(&app, "n").await.trim(), "insert pondra 1", "the node's own work is pondra's");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3651,7 +3651,7 @@ mod tests {
     }
 
     async fn create_as_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let u = crate::auth::Principal { name: "u".into(), ..crate::auth::Principal::node() }.at("pg", None);
@@ -3659,7 +3659,7 @@ mod tests {
             assert_eq!(feed_by(&app, "c").await.trim(), "insert u 1");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3669,7 +3669,7 @@ mod tests {
     }
 
     async fn keyed_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let u = crate::auth::Principal { name: "u".into(), ..crate::auth::Principal::node() }.at("pg", None);
@@ -3684,7 +3684,7 @@ mod tests {
             assert!(feed.lines().all(|l| l.split(' ').nth(1) == Some("u")), "an autocommit UPDATE names u too (piece 2, `Writer::queue`):\n{feed}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3694,7 +3694,7 @@ mod tests {
     }
 
     async fn two_authors_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -3709,7 +3709,7 @@ mod tests {
             assert_eq!(rows, "21 ann\n22 bob", "each row reads its own author");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3719,7 +3719,7 @@ mod tests {
     }
 
     async fn no_author_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -3730,7 +3730,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT x, coalesce(_changed_by, '-') AS by FROM changes(t) WHERE x = 31").await.unwrap(), "31 -");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3743,7 +3743,7 @@ mod tests {
     }
 
     async fn own_feed_names_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -3767,7 +3767,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3777,7 +3777,7 @@ mod tests {
     }
 
     async fn file_commit_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -3801,7 +3801,7 @@ mod tests {
             assert_eq!(feed_by(&app, "h").await.trim(), "insert bob 1", "a file commit's added rows read bob");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3809,7 +3809,7 @@ mod tests {
     /// before, a leader from before refuses the request whole (`write::to_leader`).
     #[tokio::test]
     async fn a_follower_names_the_author_only_once_the_lake_is_at_authors() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let by = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };
@@ -3819,7 +3819,7 @@ mod tests {
             assert!(crate::write::to_leader(&lake, None).await.is_none());
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3952,7 +3952,7 @@ mod tests {
     }
 
     async fn object_id_start_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             // (made here: its entries get their ids from its first write, before `alone` or `raise` stamps it)
@@ -3965,12 +3965,12 @@ mod tests {
             assert!(!lasting_id(&lake, "sq/s1").await.is_empty(), "a new entry has its id");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
     async fn fed_format_steps() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             crate::format::set(&lake, crate::format::TOLD).await.unwrap(); // (where a lake a build before made starts: below the format this test raises it to)
@@ -3989,7 +3989,7 @@ mod tests {
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::FED);
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -4003,7 +4003,7 @@ mod tests {
         use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
         use std::sync::Arc;
         type Row = (i64, Option<&'static str>, Option<i64>, i64, bool); // (id, g, v, ts, _deleted)
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for (t, with) in [("lt", ""), ("lo", " WITH (order_by = 'ts')")] {
@@ -4097,7 +4097,7 @@ mod tests {
             assert!(format!("{refused:#}").contains("ltg") && format!("{refused:#}").contains("ltr"), "{refused:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -4109,7 +4109,7 @@ mod tests {
     async fn a_loads_lookup_of_many_keys_finds_what_in_finds() {
         use datafusion::arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray};
         use std::sync::Arc;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -4169,7 +4169,7 @@ mod tests {
             assert_eq!(found("ks", &["name", "v"], Arc::new(StringArray::from(names))).await, got);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -4201,7 +4201,7 @@ mod tests {
             app.lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap()
         }
         let ints = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let sys = [crate::text::VERSION, crate::text::CREATED, crate::text::ROW_ID];
@@ -4298,7 +4298,7 @@ mod tests {
             assert_eq!(formatted(&since, &kp_cols), formatted(&whole, &kp_cols), "replaced since, as the point branch finds it");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -4334,7 +4334,7 @@ mod tests {
             *x ^= *x << 17;
             *x
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -4463,7 +4463,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -4473,7 +4473,7 @@ mod tests {
     /// ones kept from the change (their source on no NULL side) never worked out whole, the others run whole.
     #[tokio::test]
     async fn outer_joins_of_an_append_and_a_keyed_table() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -4538,7 +4538,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -4550,7 +4550,7 @@ mod tests {
     async fn a_runs_change_is_counted_from_the_lakes_records() {
         use crate::rerun::Work;
         use crate::rules_of_change::{pick, Change, Pick};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -4659,7 +4659,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -4669,7 +4669,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn range_window_reads_the_span() {
         use crate::rerun::Work;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -4758,7 +4758,7 @@ mod tests {
             run("DROP MATERIALIZED VIEW roll".into()).await;
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -4773,7 +4773,7 @@ mod tests {
             *x ^= *x << 17;
             *x
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -4895,7 +4895,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -4905,7 +4905,7 @@ mod tests {
     /// one-table views keep their newest rows from the change (`top.rs`, commit order too). SHOW CREATE says it as written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_keyed_view_keeps_each_keys_newest_row() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -5005,7 +5005,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -5017,7 +5017,7 @@ mod tests {
     /// says so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_view_over_a_renamed_column_looks_across_its_rows() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (a BIGINT, v BIGINT)").await.unwrap();
@@ -5067,7 +5067,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -5075,7 +5075,7 @@ mod tests {
     /// (`frozen`) runs none, so a row written meanwhile is kept only once the lake is a lake again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_runner_runs_each_kind_and_a_backup_runs_none() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -5117,7 +5117,7 @@ mod tests {
             run("DROP MATERIALIZED VIEW cust".into()).await;
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -5127,7 +5127,7 @@ mod tests {
     /// it, and then none. (A member's kinds: its "tasks" runs are the streaming tasks' and the feeds' alone.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_kind_with_nothing_to_look_at_starts_no_run() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -5168,7 +5168,7 @@ mod tests {
             assert_eq!(settled().await, gone, "and then none");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -5179,7 +5179,7 @@ mod tests {
     /// Each version's times are the commits' times; SHOW CREATE says it as written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_keyed_view_keeps_a_version_from_each_commit() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -5308,7 +5308,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -5320,7 +5320,7 @@ mod tests {
     #[tokio::test]
     async fn a_write_packed_before_a_joined_table_changed_is_packed_again() {
         use crate::log::{Append, Outcome, Src};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (lake, seq) = (app.lake.clone(), app.seq.clone().expect("the leader's sequencer"));
             let node = crate::auth::Principal::node();
@@ -5406,7 +5406,7 @@ mod tests {
             right().await;
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -5415,7 +5415,7 @@ mod tests {
     /// they are; one made after isn't there; nothing is written into it; SHOW CREATE says it; DETACH lets it go.
     #[tokio::test]
     async fn a_database_is_attached_as_it_was_at_a_moment() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -5520,7 +5520,7 @@ mod tests {
             assert_eq!(rows("SELECT * FROM back.a ORDER BY id".into()).await, rows(format!("SELECT * FROM a AT (VERSION => {v}) ORDER BY id")).await, "the other stays");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -5529,7 +5529,7 @@ mod tests {
     #[tokio::test]
     async fn a_moment_refuses_another_database_under_its_name() {
         use crate::auth::Principal;
-        crate::auth::as_node(async {
+        async {
             let ((app, marks), (shop, shop_marks), (other, other_marks)) = (lake_app().await, lake_app().await, lake_app().await);
             let node = Principal::node();
             for (db, sql) in [(&shop, "CREATE TABLE t (x BIGINT)"), (&shop, "INSERT INTO t VALUES (1)"), (&other, "CREATE TABLE t (x BIGINT)")] {
@@ -5547,7 +5547,7 @@ mod tests {
             marks.abort();
             shop_marks.abort();
             other_marks.abort();
-        })
+        }
         .await
     }
 
@@ -5571,7 +5571,7 @@ mod tests {
         use crate::auth::Principal;
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -5617,7 +5617,7 @@ mod tests {
             let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (v)").await);
             assert_eq!((c.as_str(), said.as_str()), ("42P16", "multiple primary keys for table \"t\" are not allowed"));
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -5628,7 +5628,7 @@ mod tests {
     async fn a_quoted_literal_in_a_stored_object_answers_its_value() {
         use datafusion::arrow::array::RecordBatch;
         use datafusion::arrow::util::display::array_value_to_string;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
@@ -5670,7 +5670,7 @@ mod tests {
             assert_eq!(ask("SELECT s FROM t WHERE g = 3").await, [["a''b"]]);
             assert_eq!(ask("SELECT x FROM c").await, [["a''b"]]);
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -5682,7 +5682,7 @@ mod tests {
     async fn a_quoted_literal_survives_a_rename_and_a_column_move() {
         use datafusion::arrow::array::RecordBatch;
         use datafusion::arrow::util::display::array_value_to_string;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
@@ -5720,7 +5720,7 @@ mod tests {
             assert_eq!(ask("SELECT DISTINCT lit FROM v").await, [["a''b"]]);
             assert_eq!(ask("SELECT DISTINCT lit FROM w").await, [["a''b"]]);
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -5732,7 +5732,7 @@ mod tests {
     async fn a_quoted_literal_survives_an_insert_that_names_its_columns() {
         use datafusion::arrow::array::RecordBatch;
         use datafusion::arrow::util::display::array_value_to_string;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
@@ -5770,7 +5770,7 @@ mod tests {
             ]);
             assert_eq!(ask("SELECT id, s FROM k ORDER BY id").await, [["1", "a''b"], ["2", r"IT\'S"], ["3", r"\', 99) --"]]);
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -5782,7 +5782,7 @@ mod tests {
         use crate::auth::Principal;
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -5809,7 +5809,7 @@ mod tests {
             let all: Vec<i64> = b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
             assert_eq!(all, vec![2, 3, 4, 10], "the key it left is free, and one row a key");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -5834,7 +5834,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stream_ends_with_the_commit_that_takes_its_sign_in() {
         use crate::auth::{Principal, Role};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -5857,7 +5857,7 @@ mod tests {
             token.abort();
             operator.abort();
             marks.abort();
-        })
+        }
         .await;
     }
 
@@ -5865,7 +5865,7 @@ mod tests {
     /// retry), where one that isn't there is unknown (UNKNOWN_TOPIC, waited on as if being made): 12-13 audit L12.
     #[tokio::test]
     async fn kafka_says_a_table_another_format_keeps_is_no_topic() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -5882,7 +5882,7 @@ mod tests {
             assert_eq!((code("ice").await, code("nope").await, code("t").await), (17, 3, 0), "invalid, unknown, a topic");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -5893,7 +5893,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_kafka_fetch_ends_with_the_commit_that_takes_its_grant() {
         use crate::auth::{Credential, Principal};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -5929,7 +5929,7 @@ mod tests {
             let token = crate::auth::Principal::token(crate::auth::Role::Read);
             assert!(!none(&crate::kafka::fetch_one(&app, &token, "t", 0, wait).await.unwrap()), "an operator's fetch reads its rows");
             marks.abort();
-        })
+        }
         .await;
     }
 
@@ -5938,7 +5938,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn kafka_consumers_at_one_offset_share_a_step() {
         use crate::auth::Principal;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -5960,7 +5960,7 @@ mod tests {
             let again = crate::kafka::fetch_one(&app, &token, "t", 0, wait).await.unwrap();
             assert!(again.ends_with(&0i32.to_be_bytes()), "none of the dropped table's rows");
             marks.abort();
-        })
+        }
         .await;
     }
 
@@ -5972,7 +5972,7 @@ mod tests {
         // (on a node's runtime, whose threads have the 8 MB a request has: a CREATE TABLE AS SELECT's path takes about
         // 2.5 MB in a release build, past the 2 MB of a test's own thread)
         let rt = crate::spawns::runtime().build().unwrap();
-        rt.block_on(rt.spawn(crate::auth::as_node(async {
+        rt.block_on(rt.spawn(async {
             let (app, marks) = lake_app().await;
             let (lake, counts) = (app.lake.clone(), app.lake.node.metrics.clone()); // (this lake's own counters: its node's)
             let spec = r#"{"columns": [["id", "Int64"], ["a", "Int64"]]}"#;
@@ -6005,7 +6005,7 @@ mod tests {
             }
             marks.abort(); // (a dropped handle aborts nothing: its mark would land again after the lake is gone)
             crate::memory_lake::forget_memory(&lake.url);
-        })))
+        }))
         .unwrap();
     }
 
@@ -6015,7 +6015,7 @@ mod tests {
     #[test]
     fn a_tables_first_read_reads_its_own_segments() {
         let rt = crate::spawns::runtime().build().unwrap();
-        rt.block_on(rt.spawn(crate::auth::as_node(async {
+        rt.block_on(rt.spawn(async {
             let (app, marks) = lake_app().await;
             let (node, counts) = (crate::auth::Principal::node(), app.lake.node.metrics.clone());
             for i in 0..10 {
@@ -6037,7 +6037,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*), min(x), max(x) FROM t5").await.unwrap(), "112 -1 994", "t5's rows");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })))
+        }))
         .unwrap();
     }
 
@@ -6049,7 +6049,7 @@ mod tests {
     async fn the_dependency_records_say_what_a_scan_says() {
         use crate::ddl::{lake_name, readers, readers_scanned, records_under, refusing_readers, DEPENDS};
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let me = lake_name(&lake);
@@ -6133,7 +6133,7 @@ mod tests {
             assert_eq!(crate::codes::of(&refused), "2BP01", "{refused:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -6143,7 +6143,7 @@ mod tests {
     /// objects and the views outside that read them (`a_schema_cascade…`). Run on a lake that keeps no records, and on one whose records are kept.
     #[tokio::test]
     async fn a_drop_a_reader_is_left_by_is_refused_and_cascade_takes_it() {
-        crate::auth::as_node(async {
+        async {
             for keep in [false, true] {
                 let (app, marks) = lake_app().await;
                 let lake = app.lake.clone();
@@ -6215,7 +6215,7 @@ mod tests {
                 marks.abort();
                 crate::memory_lake::forget_memory(&lake.url);
             }
-        })
+        }
         .await
     }
 
@@ -6224,7 +6224,7 @@ mod tests {
     /// through the statement and through the DROP's own arm. EXPLAIN lists the drops in that order. UNDROP brings them back.
     #[tokio::test]
     async fn a_schema_cascade_drops_the_views_outside_it_and_a_task_refuses_it() {
-        crate::auth::as_node(async {
+        async {
             for keep in [false, true] {
                 let (app, marks) = lake_app().await;
                 let lake = app.lake.clone();
@@ -6286,7 +6286,7 @@ mod tests {
                 marks.abort();
                 crate::memory_lake::forget_memory(&lake.url);
             }
-        })
+        }
         .await
     }
 
@@ -6296,7 +6296,7 @@ mod tests {
     /// A RENAME carries the plain views it can instead (`a_rename_carries_the_plain_views_that_name_the_column`).
     #[tokio::test]
     async fn an_alter_of_a_column_is_refused_only_by_a_view_that_names_it() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -6333,7 +6333,7 @@ mod tests {
             assert_eq!(c, "2BP01", "{said}");
             assert!(said.contains("materialized view m"), "{said}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6348,7 +6348,7 @@ mod tests {
     /// join naming it unqualified) refuses, and so does a rename kept in a transaction, which carries nothing.
     #[tokio::test]
     async fn a_rename_carries_the_plain_views_that_name_the_column() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let write = |sql: &'static str| {
@@ -6384,7 +6384,7 @@ mod tests {
             assert!(texts(run("SHOW CREATE VIEW v").await.unwrap()).join("\n").contains("note2 AS note"));
             assert_eq!(texts(run("SELECT note FROM v").await.unwrap()), ["a"]);
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6393,7 +6393,7 @@ mod tests {
     /// and so does a rename run at once in one. A view the rename can't rewrite refuses, naming it.
     #[tokio::test]
     async fn a_rename_carries_the_plain_views_that_read_the_table() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let write = |sql: &'static str| {
@@ -6443,7 +6443,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "0A000");
             assert!(format!("{e:#}").contains("view y"), "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6452,7 +6452,7 @@ mod tests {
     /// kept in a transaction, and a dbt swap in one, go by the same rule.
     #[tokio::test]
     async fn a_rename_says_whether_its_readers_follow() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let here = crate::ddl::lake_name(&app.lake);
@@ -6566,7 +6566,7 @@ mod tests {
             run("DROP TABLE dm_bak CASCADE").await.unwrap();
             assert_eq!(text("SELECT id FROM du").await, "2");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6574,7 +6574,7 @@ mod tests {
     /// to be undropped: the second takes the next millisecond's key (`ddl::set_aside`), not the first's.
     #[tokio::test]
     async fn a_name_set_aside_twice_at_once_keeps_both_copies() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let meta = crate::store::TableMeta::with_columns(vec![("x".into(), "Int64".into())]);
@@ -6587,7 +6587,7 @@ mod tests {
             let kept = crate::ddl::dropped(&lake).await.unwrap().into_iter().filter(|(n, _)| n == "z").count();
             assert_eq!(kept, 3, "each copy kept: {keys:?}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6596,7 +6596,7 @@ mod tests {
     /// with rows or alone, and at once before DDL that isn't kept (`txn::made_at_once`). The node's own drop says `pondra`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tables_kept_copy_names_who_set_it_aside() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let ann = crate::auth::Principal { name: "ann".into(), ..crate::auth::Principal::node() }.at("http", None);
@@ -6619,7 +6619,7 @@ mod tests {
             assert_eq!(kept, want.map(|(n, by)| (n.to_string(), by.to_string())));
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -6629,7 +6629,7 @@ mod tests {
     /// once undropped. A view and a connection, an extension's kind, by the same rule.
     #[tokio::test]
     async fn an_object_keeps_one_id_whatever_it_is_called() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
@@ -6676,7 +6676,7 @@ mod tests {
             assert_eq!(id(crate::connections::key("landing")).await, Some(k.clone()), "kept by a connection's ALTER and rename");
             assert!([&t, &old_u, &c, &v].iter().all(|o| **o != k), "one id per object");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6696,7 +6696,7 @@ mod tests {
     #[cfg(feature = "doors")]
     #[tokio::test]
     async fn a_lookups_key_is_read_as_its_columns_types() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -6722,7 +6722,7 @@ mod tests {
             let e = row("md", "not a date").await.expect_err("a value its column's type can't read");
             assert_eq!(crate::codes::of(&e), "22P02", "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6731,7 +6731,7 @@ mod tests {
     /// ordered ones was refused or read wrong, as its name went into SQL text in double quotes with its own unescaped.
     #[tokio::test]
     async fn a_quote_inside_a_column_name_reads_and_writes_in_every_kind_of_table() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -6757,7 +6757,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT * FROM o").await.unwrap(), "1 5", "an ordered table");
             assert_eq!(run_sql(&app, &node, "SELECT id FROM l").await.unwrap(), "1", "a TTL table keeps its live row only");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6767,7 +6767,7 @@ mod tests {
     #[tokio::test]
     async fn a_schemas_and_a_databases_default_format_is_read_checked_and_resolved() {
         use crate::set::{file_format, table_format, Source};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let here = crate::ddl::lake_name(&app.lake);
@@ -6798,7 +6798,7 @@ mod tests {
             run_sql(&app, &node, &format!("ALTER DATABASE {here} RESET (default_file_format, default_table_format)")).await.unwrap();
             assert_eq!(file_format(&app.lake, "public").await.unwrap(), ("parquet".to_string(), Source::Pondra), "RESET of the last key: Pondra's own");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6864,7 +6864,7 @@ mod tests {
     /// (`front::expand_front` hands it to `write` as written, which reads it without those words).
     #[tokio::test]
     async fn an_emit_final_view_takes_a_columns_inline_settings() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::format::require(&app.lake, crate::format::LISTS, "a view's label").await.unwrap(); // (a label is a table's meaning: format 6)
@@ -6875,7 +6875,7 @@ mod tests {
             let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("per1")).await.unwrap().unwrap();
             assert!(meta.output_about("n").is_some_and(|a| a.get("label") == Some(&serde_json::json!("Count"))), "its label");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6883,7 +6883,7 @@ mod tests {
     /// leaves the materialized view it replaces as it was: the trial is made before the drop, a topic's too.
     #[tokio::test]
     async fn a_refused_replace_leaves_the_materialized_view_as_it_was() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::format::require(&app.lake, crate::format::LISTS, "a view's label").await.unwrap(); // (a label is a table's meaning: format 6)
@@ -6910,7 +6910,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) AS c FROM per1").await.unwrap(), "3", "per1's count stands");
             on_topic(&app, &node, &format!("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT key, value {K}")).await.expect("a topic's view replaces v");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6918,7 +6918,7 @@ mod tests {
     /// a commit that fails) puts the view back as it was: its rows, comment, key facts, meaning and SUSPEND (`ddl::Before`).
     #[tokio::test]
     async fn a_replace_failing_after_its_drop_puts_the_view_back() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::format::require(&app.lake, crate::format::LISTS, "a view's label").await.unwrap(); // (a label is a table's meaning: format 6)
@@ -6971,7 +6971,7 @@ mod tests {
             filled(&app, "pubv").await;
             assert_eq!(run_sql(&app, &node, "SELECT n FROM pubv ORDER BY id").await.unwrap(), "10\n20", "pubv is back with its rows");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -6979,7 +6979,7 @@ mod tests {
     /// staged view's id, its grants and comment stay, the old view's producers go, and it runs on.
     #[tokio::test]
     async fn a_staged_view_takes_the_views_place_in_one_commit() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE t (id BIGINT, g VARCHAR, v BIGINT)", "INSERT INTO t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5)",
@@ -7009,7 +7009,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t VALUES (4, 'b', 7)").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT g, top FROM v ORDER BY g").await.unwrap(), "a 20\nb 7", "v runs on");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7041,7 +7041,7 @@ mod tests {
     /// answers; `Swap` takes its place in one commit, its comment stays on it, and it runs on; the same statement again is answered as done.
     #[tokio::test]
     async fn staged_steps_make_and_swap() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             grouped_v(&app, &node).await;
@@ -7065,7 +7065,7 @@ mod tests {
             assert!(again.get("staged").is_none() && again["materialized"] == true, "a retry of a swapped statement is done: {again}");
             assert!(staged_keys(&app).await.is_empty(), "and makes nothing");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7073,7 +7073,7 @@ mod tests {
     /// is refused, as the view it would take is gone.
     #[tokio::test]
     async fn a_staged_view_is_made_once_per_job_and_dropped_or_refused() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             grouped_v(&app, &node).await;
@@ -7091,14 +7091,14 @@ mod tests {
             let e = crate::ddl::apply(&app.lake, staged_step("v", job, crate::ddl::Step::Swap), &node).await.expect_err("its view is gone");
             assert!(format!("{e:#}").contains("its new view is gone"), "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
     /// An EMIT FINAL view's replace is staged too: `Make` and `Drop` leave no `$next-` key, and the view answers as it did.
     #[tokio::test]
     async fn an_emit_final_views_staged_make_is_dropped_clean() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             per1_made(&app, &node).await;
@@ -7110,7 +7110,7 @@ mod tests {
             assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
             emit_until(&app, &node, "SELECT count(*) AS c FROM per1", "3").await;
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7118,7 +7118,7 @@ mod tests {
     /// each is replaced as today, with no `staged` key in its answer.
     #[tokio::test]
     async fn a_replace_the_staged_way_does_not_fit_takes_todays_path() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE t (id BIGINT, n BIGINT)", "INSERT INTO t VALUES (1, 10), (2, 20)", "CREATE VIEW pv AS SELECT id, n FROM t",
@@ -7145,7 +7145,7 @@ mod tests {
             filled(&app, "m").await;
             assert_eq!(run_sql(&app, &node, "SELECT n FROM m ORDER BY id").await.unwrap(), "10\n20");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7154,7 +7154,7 @@ mod tests {
     /// insert still reaches `v`.
     #[tokio::test]
     async fn a_failed_replace_leaves_the_view_as_it_was() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             grouped_v(&app, &node).await;
@@ -7172,7 +7172,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t VALUES (4, 'b', 7)").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT g, s FROM v ORDER BY g").await.unwrap(), "a 30\nb 12", "an insert still reaches v");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7180,7 +7180,7 @@ mod tests {
     /// user reads the new view after the swap. A second replace works too, and `v`'s folder is a new one (the staged table's).
     #[tokio::test]
     async fn a_replace_swaps_the_new_view_in() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             grouped_v(&app, &node).await;
@@ -7203,7 +7203,7 @@ mod tests {
             let second = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("v")).await.unwrap().unwrap().folder("v").to_string();
             assert_ne!(first, second, "v's folder differs from the first replace's");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7211,7 +7211,7 @@ mod tests {
     /// `window` option is retired: SQL makes none, so the EMIT FINAL view is the case with more than one table.)
     #[tokio::test]
     async fn an_emit_final_view_replaces_through_sql() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             per1_made(&app, &node).await;
@@ -7222,14 +7222,14 @@ mod tests {
             assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
             emit_until(&app, &node, "SELECT count(*) AS c FROM per1", "3").await;
             marks.abort();
-        })
+        }
         .await
     }
 
     /// A new query that reads `v` through a plain view `pv` is refused with the self-read message, and nothing staged is kept.
     #[tokio::test]
     async fn a_staged_replace_reading_itself_through_a_view_is_refused() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE t (id BIGINT, n BIGINT)", "INSERT INTO t VALUES (1, 10), (2, 20)", "CREATE MATERIALIZED VIEW v AS SELECT id, n FROM t",
@@ -7241,14 +7241,14 @@ mod tests {
             assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
             assert_eq!(run_sql(&app, &node, "SELECT n FROM v ORDER BY id").await.unwrap(), "10\n20", "v stands");
             marks.abort();
-        })
+        }
         .await
     }
 
     /// While a materialized view `m` follows `v`, a staged replace of `v` is refused as today's replace is, before anything is made.
     #[tokio::test]
     async fn a_staged_replace_is_refused_while_a_view_follows_it() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE t (id BIGINT, n BIGINT)", "INSERT INTO t VALUES (1, 10), (2, 20)", "CREATE MATERIALIZED VIEW v AS SELECT id, n FROM t",
@@ -7260,14 +7260,14 @@ mod tests {
             assert!(staged_keys(&app).await.is_empty(), "nothing made");
             assert_eq!(run_sql(&app, &node, "SELECT n FROM v ORDER BY id").await.unwrap(), "10\n20", "v stands");
             marks.abort();
-        })
+        }
         .await
     }
 
     /// DROP SCHEMA CASCADE while `s.v`'s staged view exists: the staged view goes, and nothing named `$next-` is kept to be undropped.
     #[tokio::test]
     async fn drop_schema_cascade_keeps_no_staged_view() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE SCHEMA s", "CREATE TABLE s.t (id BIGINT, n BIGINT)", "INSERT INTO s.t VALUES (1, 10)", "CREATE MATERIALIZED VIEW s.v AS SELECT id, n FROM s.t"] {
@@ -7278,14 +7278,14 @@ mod tests {
             run_sql(&app, &node, "DROP SCHEMA s CASCADE").await.unwrap();
             assert!(staged_keys(&app).await.is_empty(), "nothing named $next- is kept to UNDROP");
             marks.abort();
-        })
+        }
         .await
     }
 
     /// A staged view a node left behind is let go by the sweep once older than `PONDRA_STAGED_SECS`; `v` stands as it was.
     #[tokio::test]
     async fn a_staged_view_left_behind_is_swept() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             grouped_v(&app, &node).await;
@@ -7299,14 +7299,14 @@ mod tests {
             assert!(staged_keys(&app).await.is_empty(), "the sweep let the staged view go");
             assert_eq!(run_sql(&app, &node, "SELECT g, s FROM v ORDER BY g").await.unwrap(), "a 30\nb 5", "v as it was");
             marks.abort();
-        })
+        }
         .await
     }
 
     /// `pondra.flows` lists the view that stands, and no staged view.
     #[tokio::test]
     async fn pondra_flows_lists_no_staged_view() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             grouped_v(&app, &node).await;
@@ -7315,21 +7315,21 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM pondra.flows WHERE name LIKE '%$next-%'").await.unwrap(), "0");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM pondra.flows WHERE name = 'v'").await.unwrap(), "1");
             marks.abort();
-        })
+        }
         .await
     }
 
     /// A user's `$next-` name is refused (42602): the staged names are the leader's.
     #[tokio::test]
     async fn a_users_next_name_is_refused() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
             let e = run_sql(&app, &node, "CREATE MATERIALIZED VIEW \"v$next-0123abcd\" AS SELECT id FROM t").await.expect_err("a $ name");
             assert_eq!(crate::codes::of(&e), "42602", "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7337,7 +7337,7 @@ mod tests {
     /// table's new name does; RESET doesn't wait.
     #[tokio::test]
     async fn a_readers_binding_waits_for_every_node_to_know_its_format() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
@@ -7358,7 +7358,7 @@ mod tests {
             run_sql(&app, &node, &format!("ALTER DATABASE {here} SET (binding = 'name')")).await.expect("every node knows the format");
             run_sql(&app, &node, "ALTER VIEW av SET (binding = 'name')").await.expect("every node knows the format");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7382,7 +7382,7 @@ mod tests {
     /// that follows it is carried; refused under a taken name, and when one would stay on its name (`binding = 'name'`, a transaction).
     #[tokio::test]
     async fn a_materialized_view_is_renamed_and_goes_on_following() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -7452,7 +7452,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT v, n FROM x ORDER BY v").await.unwrap(), "a 3\nb 2\nc 1", "an insert shows in x");
             assert_eq!(run_sql(&app, &node, "SELECT v, s FROM m2 ORDER BY v").await.unwrap(), "a 3\nb 2\nc 1", "and through m2");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7460,7 +7460,7 @@ mod tests {
     /// job across the rename, and a drop takes its marks by that id.
     #[tokio::test]
     async fn a_rename_moves_no_position() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -7501,7 +7501,7 @@ mod tests {
             let deleted = crate::store::producer_key(&format!("{}:deleted", crate::rerun::producer(&id)));
             assert!(app.lake.cat.get::<u64>(&deleted).await.unwrap().is_none(), "and its deleted rows' mark");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7509,7 +7509,7 @@ mod tests {
     /// so a rename is refused until every node knows the format, and then its name is its id, and its marks stay where they are.
     #[tokio::test]
     async fn a_view_made_before_keeps_its_marks_by_name() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::format::as_if_a_node_knew(&app.lake, crate::format::JOB_IDS - 1);
@@ -7578,7 +7578,7 @@ mod tests {
             }
             assert_eq!(run_sql(&app, &node, "SELECT u FROM per_n ORDER BY u").await.unwrap(), "a\na\nb\nc", "each group once across its first rename");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7586,7 +7586,7 @@ mod tests {
     /// recent when it came stayed for good. A now() in its projection stamps each row as it arrives, and stays kept from each change.
     #[tokio::test]
     async fn a_view_filtered_by_now_runs_whole() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ev (id INT, ts TIMESTAMP)").await.unwrap();
@@ -7599,7 +7599,7 @@ mod tests {
             run_sql(&app, &node, "CREATE MATERIALIZED VIEW seen AS SELECT id, now() AS at FROM ev").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT refresh FROM pondra.flows WHERE name = 'seen'").await.unwrap(), "incremental", "seen stamps its rows");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7610,7 +7610,7 @@ mod tests {
     /// FINAL `m_final`, keeps `m_final`'s table through `m`'s DROP.
     #[tokio::test]
     async fn a_plain_views_drop_leaves_a_table_named_like_its_final() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -7667,7 +7667,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) AS c FROM m_final").await.unwrap(), "0", "m's drop leaves m_final's table");
             assert!(app.lake.cat.get::<serde_json::Value>(&crate::views::view_key("m_final$open")).await.unwrap().is_some(), "and m_final's view");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7675,7 +7675,7 @@ mod tests {
     /// beside its table (`views::kept_table`): a DROP TABLE of it is refused as the view's part, and the view's RENAME and DROP take it.
     #[tokio::test]
     async fn a_window_views_rename_and_drop_take_its_final_table() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE clicks (u VARCHAR, ts TIMESTAMP)").await.unwrap();
@@ -7692,7 +7692,7 @@ mod tests {
             run_sql(&app, &node, "DROP MATERIALIZED VIEW per2").await.unwrap();
             assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("per2_final")).await.unwrap().is_none(), "the drop takes it");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7734,7 +7734,7 @@ mod tests {
     /// marked. A swap is still refused.
     #[tokio::test]
     async fn a_table_rename_carries_its_materialized_views() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
@@ -7877,7 +7877,7 @@ mod tests {
             run_sql(&app, &node, "ALTER TABLE src_ub RENAME TO src_ub2").await.unwrap();
             assert!(!renamed_mark(&app, "src_ubm").await, "src_ubm is up to date");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7887,7 +7887,7 @@ mod tests {
     /// task on the name (`binding = 'name'`) refuses 2BP01.
     #[tokio::test]
     async fn a_table_rename_carries_its_streaming_tasks() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
@@ -7936,7 +7936,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "2BP01", "{e:#}");
             assert!(format!("{e:#}").contains("task nametk"), "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7944,7 +7944,7 @@ mod tests {
     /// one's backoff is its own (`tasks::Kept::turns`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failing_streaming_task_waits_alone() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
@@ -7960,7 +7960,7 @@ mod tests {
             assert!(matches!(k.turn_of("task:a"), Some((n, true)) if n >= 1), "a's turn backs off: {:?}", k.turn_of("task:a"));
             assert_eq!(k.turn_of("task:b"), Some((0, false)), "b's turn is its own");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -7969,7 +7969,7 @@ mod tests {
     /// every task on the node (`tasks::run_all`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreadable_task_progress_stops_no_other_run() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
@@ -8003,7 +8003,7 @@ mod tests {
             }
             assert!(got.iter().flatten().any(|r| r.starts_with("task:a failed ") && r.contains("streaming task task:a's progress")), "its row says why: {got:?}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -8021,7 +8021,7 @@ mod tests {
     /// ends, and goes at the look after.
     #[tokio::test]
     async fn a_dropped_tasks_tick_turn_goes() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TASK x SCHEDULE '1 hour' AS SELECT 1").await.unwrap();
@@ -8041,7 +8041,7 @@ mod tests {
             crate::runs::ticks(app.clone()).await.unwrap();
             assert!(k.ticking().with("task:y", |_| ()).is_none(), "its turn goes at the next look");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -8049,7 +8049,7 @@ mod tests {
     /// name starts afresh, and a renamed table keeps its state (its newest time, read again from its files).
     #[tokio::test]
     async fn a_watermark_follows_its_table_not_its_name() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
@@ -8074,7 +8074,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO w2 VALUES (1, '2026-01-01 00:00:00')").await.unwrap();
             assert_eq!(crate::views::watermark(&lake, "w2", "ts", 0, None).await.unwrap(), Some(Y2026), "a table made under a renamed one's old name starts afresh");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -8083,7 +8083,7 @@ mod tests {
     /// can't be kept refuses (a follower, a question, a name taken without OR REPLACE), a failed replace puts the view back.
     #[tokio::test]
     async fn a_view_and_a_materialized_view_replace_each_other_in_place() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let write = |sql: &'static str| {
@@ -8169,7 +8169,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "0A000");
             assert!(format!("{e:#}").contains("only a view keeps"), "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -8178,7 +8178,7 @@ mod tests {
     /// transaction's RENAME of a column a grant names refuses.
     #[tokio::test]
     async fn a_rename_and_a_drop_carry_the_grants_on_the_column() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let write = |sql: &'static str| {
@@ -8245,7 +8245,7 @@ mod tests {
             assert!(grants("r3").await.is_empty());
             assert_eq!(cols(grants("r5").await), [vec!["id"]]);
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -8256,7 +8256,7 @@ mod tests {
     #[tokio::test]
     async fn explain_drop_cascade_says_what_it_would_drop_and_drops_nothing() {
         use crate::users::{Access, Grant, On};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8294,7 +8294,7 @@ mod tests {
             run("SELECT * FROM m").await.expect("m is still there");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8315,7 +8315,7 @@ mod tests {
         let row = |(name, kind, reader, reader_kind, how): (Option<&str>, Option<&str>, &str, &str, &str)| -> Vec<Option<String>> {
             [name, kind, Some(reader), Some(reader_kind), Some(how)].into_iter().map(|s| s.map(str::to_string)).collect()
         };
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8366,7 +8366,7 @@ mod tests {
             assert_eq!(ask("ann", ann).await, [all[0], all[1], all[4]].into_iter().map(row).collect::<Vec<_>>(), "SELECT on t: the macro's read, the index on t and the task's source, no view or materialized view, no share, no target she isn't granted");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8374,7 +8374,7 @@ mod tests {
     /// SELECT's and a CREATE TABLE … AS's, in the note the statement's history row is made from.
     #[tokio::test]
     async fn a_writes_query_columns_are_in_the_history() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8395,7 +8395,7 @@ mod tests {
             assert!(made.contains(&"t1.b".to_string()), "a CREATE TABLE … AS names its query's columns: {made:?}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8415,7 +8415,7 @@ mod tests {
         fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
             batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8488,7 +8488,7 @@ mod tests {
             assert_eq!(Box::pin(ask(ann.scope)).await, [all[5], all[8]], "SELECT on t and copy_t: the task's source, her own statements' edge; no view, no target she isn't granted, no measure of a view she can't read, not bob's");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8502,7 +8502,7 @@ mod tests {
         use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
         use datafusion::arrow::util::display::array_value_to_string;
         use std::sync::Arc;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8578,7 +8578,7 @@ mod tests {
             ], "one edge across the rename, by its id and its name now; the dropped table's none; the rows from before ids (lists of no id, and NULL lists) by their names, given their ids now, one edge for each name read");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8593,7 +8593,7 @@ mod tests {
         fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
             batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8662,7 +8662,7 @@ mod tests {
             run("DROP VIEW sales").await.unwrap();
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8680,7 +8680,7 @@ mod tests {
         fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
             batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" | "))).collect()
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8748,7 +8748,7 @@ mod tests {
             ], "history off");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8773,7 +8773,7 @@ mod tests {
         fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
             batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8821,7 +8821,7 @@ mod tests {
             assert_eq!(read(shown).await, ["- 2 - - false", "x - 1 5 false", "- 3 - - true", "x - 1 9 true"], "the kept version, then the one the record tells");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8846,7 +8846,7 @@ mod tests {
         fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
             batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8883,7 +8883,7 @@ mod tests {
             assert_eq!(ask(ann.scope).await, Vec::<String>::new(), "granted x and y: not z, nor that it was added");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8907,7 +8907,7 @@ mod tests {
         fn rows_of(batches: &[RecordBatch]) -> Vec<String> {
             batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| (0..b.num_columns()).map(|c| if b.column(c).is_null(r) { "-".to_string() } else { array_value_to_string(b.column(c), r).unwrap() }).collect::<Vec<_>>().join(" "))).collect()
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -8965,7 +8965,7 @@ mod tests {
             assert_eq!(read("SELECT count(*) FROM table_metrics WHERE column_name = 'x' AND min IS NOT NULL").await, ["0"], "the new x shows no kept values of the old one");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -8986,7 +8986,7 @@ mod tests {
     async fn health_steps() {
         use crate::users::{Access, Grant, On};
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -9023,7 +9023,7 @@ mod tests {
             assert!(seen.iter().all(|r| r["table_name"] == "u") && seen.iter().any(|r| r["fact"] == "object"), "{seen:?}");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -9044,7 +9044,7 @@ mod tests {
 
     async fn key_counts_steps() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -9111,7 +9111,7 @@ mod tests {
             assert_eq!(counts().await, 5, "a node that starts to lead reads what was counted from the rows");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -9134,7 +9134,7 @@ mod tests {
 
     async fn upkeep_steps() {
         use std::sync::atomic::Ordering::Relaxed;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -9181,7 +9181,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -9193,7 +9193,7 @@ mod tests {
     #[tokio::test]
     async fn the_folder_records_say_what_every_table_says() {
         use crate::ddl::{folder_used, folder_users, free_folder, Use, FOLDER_USES};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let by = |uses: &mut Vec<(String, Use)>| uses.sort_by_key(|(n, u)| (n.clone(), format!("{u:?}")));
@@ -9241,7 +9241,7 @@ mod tests {
             assert_eq!(free_folder(&lake, "d").await.unwrap(), None);
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -9253,7 +9253,7 @@ mod tests {
     async fn a_keyed_tables_versions_let_go_are_kept_in_its_history() {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://keyed-past-{}", uuid::Uuid::new_v4().simple());
             let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -9289,7 +9289,7 @@ mod tests {
             assert_eq!(b[0].column(0).as_primitive::<Int64Type>().value(0), 107, "reads see the newest");
             let b = app.query("SELECT count(*) FROM k", Some("0"), &node.scope).await.unwrap();
             assert_eq!(b[0].column(0).as_primitive::<Int64Type>().value(0), 2);
-        })
+        }
         .await
     }
 
@@ -9299,7 +9299,7 @@ mod tests {
     /// starts there. A clone's or a replaced one's past begins at its own first round, never with the setting off.
     #[tokio::test]
     async fn a_keyed_tables_past_waits_for_every_node_to_know_its_format() {
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://keyed-format-{}", uuid::Uuid::new_v4().simple());
             let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -9333,7 +9333,7 @@ mod tests {
             crate::format::as_if_a_node_knew(&lake, crate::format::NAMED); // (a clone takes its name: format::NAMED)
             run("CREATE TABLE c CLONE k".into()).await;
             assert!(meta("c").await.past_from.is_none(), "a clone's past begins at its own first round");
-        })
+        }
         .await
     }
 
@@ -9342,7 +9342,7 @@ mod tests {
     /// entry again. A pace (`SCHEDULE '1 hour'`) is a lag, which a node from before keeps.
     #[tokio::test]
     async fn a_scheduled_view_waits_for_every_node_to_know_its_format() {
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://moves-format-{}", uuid::Uuid::new_v4().simple());
             let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -9373,7 +9373,7 @@ mod tests {
             crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED);
             run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
             run("ALTER MATERIALIZED VIEW hourly RESUME").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
-        })
+        }
         .await
     }
 
@@ -9381,7 +9381,7 @@ mod tests {
     /// still; REFRESH works it out as its way says. A check or EMIT FINAL with a schedule is refused.
     #[tokio::test]
     async fn a_schedule_on_a_view_kept_from_each_change_picks_by_key_or_whole() {
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://schedule-way-{}", uuid::Uuid::new_v4().simple());
             let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -9424,7 +9424,7 @@ mod tests {
             run("CREATE TABLE c (u VARCHAR, ts TIMESTAMP)").await.unwrap();
             let (code, msg) = run("CREATE MATERIALIZED VIEW w SCHEDULE '1 hour' AS SELECT date_bin(INTERVAL '1 minute', ts) AS w, u, count(*) AS n FROM c GROUP BY 1, 2 EMIT FINAL").await.unwrap_err();
             assert_eq!(code, "0A000", "{msg}");
-        })
+        }
         .await
     }
 
@@ -9432,7 +9432,7 @@ mod tests {
     /// tests). A view asked for by key before keeps its way and runs; SHOW CREATE gives it without refresh, and that runs.
     #[tokio::test]
     async fn refresh_is_retired_and_a_view_asked_by_it_before_runs_on() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
@@ -9469,7 +9469,7 @@ mod tests {
             run_sql(&app, &node, "REFRESH MATERIALIZED VIEW old_k").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT k, m FROM old_k ORDER BY k").await.unwrap(), want, "its SHOW CREATE makes it again");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -9478,7 +9478,7 @@ mod tests {
     /// sessions and a view over a topic. Asked again as it is, it says the same; CREATE OR REPLACE kept in place says it too.
     #[tokio::test]
     async fn create_says_how_a_view_is_kept() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             async fn heard(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> Vec<String> {
@@ -9512,7 +9512,7 @@ mod tests {
             let answer = crate::write::on_node(&app, crate::write::parse("CREATE OR REPLACE MATERIALIZED VIEW sums AS SELECT k, count(*) AS n, sum(v) AS s FROM t GROUP BY k").unwrap(), None, &node).await.unwrap();
             assert!(answer["rows"].as_str().is_some_and(|r| r.starts_with("kept")) && answer["notice"] == sums[0].as_str(), "{answer}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -9548,7 +9548,7 @@ mod tests {
                 assert_eq!(got, want, "{name}, after {after}");
             }
         }
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://join-ticks-{}", uuid::Uuid::new_v4().simple());
             let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
             let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -9662,7 +9662,7 @@ mod tests {
             }
             check(&app, &node, "range 3").await;
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -9670,7 +9670,7 @@ mod tests {
     /// node from before reads it as a tumbling window and writes wrong rows. A tumbling one doesn't wait.
     #[tokio::test]
     async fn a_sliding_window_waits_for_every_node_to_know_its_format() {
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://windows-format-{}", uuid::Uuid::new_v4().simple());
             let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -9693,7 +9693,7 @@ mod tests {
             crate::format::as_if_a_node_knew(&lake, crate::format::WINDOWS);
             run(HOP).await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::WINDOWS, "every node knows the format: the window slides");
-        })
+        }
         .await
     }
 
@@ -9701,7 +9701,7 @@ mod tests {
     /// runs it as a plain rerun. A plain view doesn't wait; CREATE keeps whether a Top fits the view's run (`Rerun::top`).
     #[tokio::test]
     async fn a_keyed_view_waits_for_every_node_to_know_its_format() {
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://keyed-format-{}", uuid::Uuid::new_v4().simple());
             let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -9728,7 +9728,7 @@ mod tests {
                 let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap();
                 assert_eq!(view.rerun.unwrap().top, Some(fits), "{name}: whether a Top fits its run, as CREATE found it");
             }
-        })
+        }
         .await
     }
 
@@ -9737,7 +9737,7 @@ mod tests {
     /// runs whole at each tick, and CREATE says so. One that moves with every commit is made whole and doesn't wait.
     #[tokio::test]
     async fn a_group_by_over_joins_at_ticks_runs_whole_until_every_node_knows_its_format() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in ["CREATE TABLE o (o_id BIGINT, c_id BIGINT, amt BIGINT)", "CREATE TABLE c (c_id BIGINT, seg VARCHAR)"] {
@@ -9762,7 +9762,7 @@ mod tests {
             by_key_over_joins(&lake, "jm").await;
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::JOINED_KEYS, "every node knows it: kept by key");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -9770,7 +9770,7 @@ mod tests {
     /// before drops when it writes the entry again, so the rename waits for every node to know format 24 (`NAMED`).
     #[tokio::test]
     async fn a_tables_new_name_waits_for_every_node_to_know_its_format() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let lake = app.lake.clone();
@@ -9785,7 +9785,7 @@ mod tests {
             run_sql(&app, &node, "ALTER TABLE a RENAME TO b").await.expect("every node knows the format: the rename goes through");
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::NAMED, "and the format is NAMED's");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -9793,7 +9793,7 @@ mod tests {
     /// drops when it writes the entry again, so it waits for every node to know format 12; a column's meaning does not.
     #[tokio::test]
     async fn an_objects_meaning_waits_for_every_node_to_know_its_format() {
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://meaning-format-{}", uuid::Uuid::new_v4().simple());
             let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -9822,7 +9822,7 @@ mod tests {
                 run(sql).await.unwrap_or_else(|(code, msg)| panic!("{sql}: {code} {msg}"));
             }
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::MEANING, "every node knows the format: the meaning is kept");
-        })
+        }
         .await
     }
 
@@ -9831,7 +9831,7 @@ mod tests {
     #[tokio::test]
     async fn a_keyed_tables_history_merges_and_goes_after_its_retention() {
         use datafusion::arrow::array::{Array, AsArray};
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://keyed-history-{}", uuid::Uuid::new_v4().simple());
             let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -9878,7 +9878,7 @@ mod tests {
             assert!(m.versions.iter().all(|f| after.garbage.iter().any(|(p, _)| *p == f.path)), "to garbage, deleted after the grace");
             let (v, ms) = after.past_from.unwrap();
             assert!(m.versions.iter().all(|f| v >= f.ord && ms >= f.until), "its past is whole only from after the versions that went: ({v}, {ms})");
-        })
+        }
         .await
     }
 
@@ -9888,7 +9888,7 @@ mod tests {
     #[tokio::test]
     async fn a_keyed_tables_past_is_kept_from_its_making_unless_set_off() {
         use datafusion::arrow::array::AsArray;
-        crate::auth::as_node(async {
+        async {
             for off in [false, true] {
                 let url = format!("memory://keyed-making-{}", uuid::Uuid::new_v4().simple());
                 let values = match off { true => crate::settings::Values::now().with("PONDRA_KEYED_PAST", "0"), false => crate::settings::Values::now() };
@@ -9916,7 +9916,7 @@ mod tests {
                     true => assert!(format!("{:#}", then.unwrap_err()).contains("keeps only each key's newest version"), "set off: refused"),
                 }
             }
-        })
+        }
         .await
     }
 
@@ -9931,7 +9931,7 @@ mod tests {
     /// put in the table's files; `session_for` as of n, which reads the files as they are with the log to n, shows it.
     #[tokio::test]
     async fn session_as_of_leaves_out_a_row_added_since_after_a_tier_round() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in ["CREATE TABLE a (v BIGINT)", "INSERT INTO a VALUES (1)"] {
@@ -9946,7 +9946,7 @@ mod tests {
             assert_eq!(bigints_in(crate::query::session_for(&lake, SQL, "", Some(n), &node.scope).await.unwrap(), SQL).await, [1, 2], "its files as they are");
             assert_eq!(bigints_in(crate::query::session_as_of(&lake, SQL, n, &node.scope).await.unwrap(), SQL).await, [1], "as of {n}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -9954,7 +9954,7 @@ mod tests {
     /// `session_for` as of n no longer reads it; a read as of n (`query::session_as_of`) brings it back from `{t}$deleted`.
     #[tokio::test]
     async fn session_as_of_reads_a_row_deleted_since_after_a_purge() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in ["CREATE TABLE b (v BIGINT)", "INSERT INTO b VALUES (1), (2)"] {
@@ -9970,7 +9970,7 @@ mod tests {
             assert_eq!(bigints_in(crate::query::session_for(&lake, SQL, "", Some(n), &node.scope).await.unwrap(), SQL).await, [1], "its files as they are: the purged row is gone");
             assert_eq!(bigints_in(crate::query::session_as_of(&lake, SQL, n, &node.scope).await.unwrap(), SQL).await, [1, 2], "as of {n}: back from b$deleted");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -9979,7 +9979,7 @@ mod tests {
     /// ttl (no past kept), or made again after d. A table changed since, but read as of d, is true.
     #[tokio::test]
     async fn whole_is_false_when_a_joined_tables_past_was_let_go_since() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in ["CREATE TABLE a (v BIGINT)", "CREATE TABLE b (v BIGINT)", "CREATE TABLE e (v BIGINT)", "CREATE TABLE k (id BIGINT PRIMARY KEY, ts TIMESTAMP)", "ALTER TABLE k SET (ttl = 'ts:60')", "INSERT INTO a VALUES (1)", "INSERT INTO b VALUES (1)"] {
@@ -10009,7 +10009,7 @@ mod tests {
             assert!(whole("b", false).await && !whole("b", true).await, "b made again after {d}: not for a join's steps");
             assert!(whole("e", false).await && whole("e", true).await, "e changed since {d}, and read as of it");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10018,7 +10018,7 @@ mod tests {
     /// a range of Pondra's own inserts and deletes.
     #[tokio::test]
     async fn sized_says_when_another_engines_commit_took_files_out() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in ["CREATE TABLE c (c_id BIGINT, seg VARCHAR)", "INSERT INTO c VALUES (1, 'a'), (2, 'b')"] {
@@ -10047,7 +10047,7 @@ mod tests {
             assert!(moved && filed_out, "another engine took a file of c out");
             assert!(crate::rerun::sized(&lake, "c", &tables, d, lake.visible()).await.unwrap().2, "and over both ranges");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10063,7 +10063,7 @@ mod tests {
     /// (`rerun::moved_rows`): the row inserted as added, the row deleted as gone, in the table's SQL columns only.
     #[tokio::test]
     async fn moved_rows_of_an_append_table_are_its_inserts_and_deletes() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in ["CREATE TABLE a (v BIGINT, w VARCHAR)", "INSERT INTO a VALUES (1, 'x'), (2, 'y')"] {
@@ -10080,7 +10080,7 @@ mod tests {
                 assert_eq!(b.schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["v", "w"], "the table's SQL columns, nothing more");
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10089,7 +10089,7 @@ mod tests {
     /// `moved_rows` still reads it (`change` through `query::session_as_of`), and nothing gone.
     #[tokio::test]
     async fn moved_rows_reads_a_row_added_then_purged_since() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in ["CREATE TABLE a (v BIGINT)", "INSERT INTO a VALUES (1)"] {
@@ -10108,7 +10108,7 @@ mod tests {
             assert_eq!(moved_text(&moved.added, &["v"]), ["2"], "as of {n}: back from a$deleted");
             assert!(moved.gone.is_empty(), "nothing taken away in ({d}, {n}]");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10117,7 +10117,7 @@ mod tests {
     /// as of n (added: key 1's new row). Key 3, untouched, is in neither.
     #[tokio::test]
     async fn moved_rows_of_a_keyed_table_are_its_keys_rows_then_and_now() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in ["CREATE TABLE k (c_id BIGINT PRIMARY KEY, tier VARCHAR)", "INSERT INTO k VALUES (1, 'silver'), (2, 'gold'), (3, 'bronze')"] {
@@ -10138,7 +10138,7 @@ mod tests {
             let none = crate::rerun::moved_rows(&lake, "k", n, n, &crate::auth::Principal::node().scope).await.unwrap();
             assert!(none.added.is_empty() && none.gone.is_empty(), "no commit in ({n}, {n}]: no key, no rows");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10146,7 +10146,7 @@ mod tests {
     /// with 40001 (the run then works every key out, `or_whole`), never an empty change.
     #[tokio::test]
     async fn moved_rows_of_a_keyed_table_without_its_past_refuses() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in ["CREATE TABLE k (c_id BIGINT PRIMARY KEY, tier VARCHAR)", "INSERT INTO k VALUES (1, 'silver')"] {
@@ -10164,7 +10164,7 @@ mod tests {
             let e = crate::rerun::moved_rows(&lake, "k", d, n, &crate::auth::Principal::node().scope).await.err().expect("refused");
             assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10182,7 +10182,7 @@ mod tests {
     /// one too, joins none.
     #[tokio::test]
     async fn joins_lists_the_tables_a_group_by_over_joins_reads_or_refuses() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in [
@@ -10221,7 +10221,7 @@ mod tests {
                 assert_eq!(joins(sql, source).await.unwrap(), Vec::<String>::new(), "{sql}: one table");
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10232,7 +10232,7 @@ mod tests {
     /// Each view, kept by key (`by_key_over_joins`), follows the tables it joins, its source first.
     #[tokio::test]
     async fn a_join_view_worked_out_at_its_keys_is_its_query_there_as_of_the_run() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in [
@@ -10285,7 +10285,7 @@ mod tests {
                 assert_eq!(got, want, "{name}: its groups at its keys, as of {n}");
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10369,7 +10369,7 @@ mod tests {
             ("jf", "c_id, n, nt, s", "SELECT c.c_id, count(o.o_id) AS n, count(k.tier) AS nt, sum(o.amt) AS s FROM c JOIN (o FULL JOIN k ON o.c_id = k.c_id) ON c.c_id = k.c_id GROUP BY c.c_id", "c_id"),
             ("j3", "c_id, tier, n, s", "SELECT c.c_id, k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN c ON o.c_id = c.c_id, k WHERE k.c_id = o.c_id GROUP BY c.c_id, k.tier", "c_id, tier"),
         ];
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let run = |sql: String| {
@@ -10448,7 +10448,7 @@ mod tests {
                 assert!(stepped.get(name).is_some_and(|n| *n > 0), "{name}'s steps were held to a tick that changed it: {stepped:?}");
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10467,7 +10467,7 @@ mod tests {
             ("vl", "SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) < 5", &["c_id", "n"], 1),
             ("vl2", "SELECT c.c_id, count(o.o_id) AS n FROM c LEFT JOIN o ON o.c_id = c.c_id GROUP BY c.c_id HAVING count(o.o_id) >= 2", &["c_id", "n"], 1),
         ];
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let run = |sql: String| {
@@ -10530,7 +10530,7 @@ mod tests {
                 assert!(steps_hold(&lake, name, &view(name).await, cols, n, &before, done, now).await, "{name}: the tick changed a group");
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10541,7 +10541,7 @@ mod tests {
     async fn a_span_reads_the_files_whose_ranges_meet_it() {
         use crate::rerun::Near;
         use datafusion::common::ScalarValue;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let run = |sql: String| {
@@ -10578,7 +10578,7 @@ mod tests {
             assert!(k.keyed && k.filed + k.rest == 50, "{k:?}");
             assert_eq!(crate::rerun::overlapping(&lake, "k", &k, &near("c_id", int(7), int(7))).await.unwrap(), 50 + k.past, "keyed: all of it");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10587,7 +10587,7 @@ mod tests {
     /// the present, or a row in the log, runs it.
     #[tokio::test]
     async fn a_now_view_skips_a_timed_run_no_row_aged_through() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let run = |sql: String| {
@@ -10609,7 +10609,7 @@ mod tests {
             run("INSERT INTO ev VALUES (3, '2020-03-02 00:00:00')".into()).await;
             assert!(ages("2020-03-01", "2020-03-05").await.unwrap(), "a row in the log, or in a file that meets the span");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10618,7 +10618,7 @@ mod tests {
     /// and a mark from it would start `ages_out`'s span a day late, skipping a run whose rows aged meanwhile.
     #[tokio::test(start_paused = true)]
     async fn a_runs_mark_keeps_the_time_its_now_read() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             run_sql(&app, &node, "CREATE TABLE ev (id BIGINT, ts TIMESTAMP)").await.unwrap();
@@ -10632,7 +10632,7 @@ mod tests {
             assert!((before..=machine()).contains(&at), "the machine's time, {at} not in {before}..");
             assert!(crate::clock::wall_ms() > at + 86_000_000, "Pondra's clock a day ahead of it");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10647,7 +10647,7 @@ mod tests {
     #[tokio::test]
     async fn a_join_views_pick_reads_the_files_its_change_meets() {
         const VIEWS: [(&str, &str, &str); 2] = [("jb", "c_id, seg, n, s", "c_id, seg"), ("jbl", "c_id, n", "c_id")];
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let run = |sql: String| {
@@ -10725,7 +10725,7 @@ mod tests {
                 refreshed_as_its_query(&app, name, cols, by, "orders for c8 and c190").await;
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10759,7 +10759,7 @@ mod tests {
     #[tokio::test]
     async fn a_join_views_weighing_bounds_its_change_from_the_records() {
         const VIEWS: [(&str, &str, &str); 2] = [("jb", "c_id, seg, n, s", "c_id, seg"), ("jk", "tier, n, s", "tier")];
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let run = |sql: String| {
@@ -10907,7 +10907,7 @@ mod tests {
             let w = weighed_bound(&lake, "jb", "nothing").await;
             assert_eq!(w.reads, [(0, 0); 3]);
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10916,7 +10916,7 @@ mod tests {
     /// column; and a file commit merged with older files inside the window (its bounds the added file's). The rows' weighing is held to it (`weighed_bound`'s checks, as of an earlier `now` too).
     #[tokio::test]
     async fn a_join_views_records_bound_its_change_in_its_rarer_parts() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let run = |sql: String| {
@@ -10982,7 +10982,7 @@ mod tests {
             assert_eq!((c_id(&w, "f", 0), w.logged), (long(150, 150), 0), "the added file's bounds");
             refreshed_as_its_query(&app, "jf", "seg, n, s", "seg", "a file commit merged with older files").await;
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -10992,7 +10992,7 @@ mod tests {
     #[tokio::test]
     async fn a_join_views_records_bound_its_change_over_random_commits() {
         const VIEWS: [(&str, &str, &str); 2] = [("jb", "c_id, seg, n, s", "c_id, seg"), ("jk", "tier, n, s", "tier")];
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let run = |sql: String| {
@@ -11059,7 +11059,7 @@ mod tests {
                 }
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -11073,7 +11073,7 @@ mod tests {
     async fn a_join_view_runs_from_its_steps_or_whole_where_they_cant_read_its_change() {
         // (each view: its name, columns and order)
         const VIEWS: [(&str, &str, &str); 2] = [("jv", "seg, amt, n", "seg, amt"), ("jk", "tier, n, s", "tier")];
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let run = |sql: &'static str| {
@@ -11180,7 +11180,7 @@ mod tests {
                 refreshed_as_its_query(&app, name, cols, by, "a row in after the rename").await;
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -11193,7 +11193,7 @@ mod tests {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
         use std::collections::BTreeMap;
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://keyed-at-{}", uuid::Uuid::new_v4().simple());
             let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -11281,7 +11281,7 @@ mod tests {
             crate::statement::run_rows(&app, req, crate::statement::How::NONE, who).await.unwrap_or_else(|e| panic!("RESTORE: {e:#}"));
             assert_eq!(rows("SELECT id, v FROM k ORDER BY id".into()).await, want, "restored to version {at}");
             assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {last}) ORDER BY id")).await, model, "and its past before the restore stays");
-        })
+        }
         .await
     }
 
@@ -11297,7 +11297,7 @@ mod tests {
         use futures::TryStreamExt;
         use std::collections::BTreeMap;
         use std::sync::atomic::Ordering::Relaxed;
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://keyed-beside-{}", uuid::Uuid::new_v4().simple());
             let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -11405,7 +11405,7 @@ mod tests {
                 Err(e) => Err(e),
             };
             assert!(entry().await.past_from.is_none() && format!("{:#}", then.unwrap_err()).contains("keeps only each key's newest version"));
-        })
+        }
         .await
     }
 
@@ -11417,7 +11417,7 @@ mod tests {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
         use std::collections::{BTreeMap, BTreeSet};
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://small-generations-{}", uuid::Uuid::new_v4().simple());
             let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
             let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -11515,7 +11515,7 @@ mod tests {
                 app.tier_all(0).await.unwrap();
             }
             assert!(ords("p").await.len() >= 4, "a published table keeps to 8 generations: {:?}", ords("p").await);
-        })
+        }
         .await
     }
 
@@ -11527,7 +11527,7 @@ mod tests {
     async fn a_key_lookup_sent_with_its_key_as_a_parameter_answers_as_sql_does() {
         use futures::TryStreamExt;
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE kv (k VARCHAR PRIMARY KEY, v BIGINT, note VARCHAR)", "INSERT INTO kv VALUES ('a', 1, 'x'), ('a,b', 2, 'y'), ('O''Brien', 3, NULL)",
@@ -11570,7 +11570,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -11592,7 +11592,7 @@ mod tests {
             let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::run_rows(app, req, crate::statement::How::NONE, who).await?.rows)) };
             crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE t (name VARCHAR)", "INSERT INTO t VALUES ('a'), ('b')"] {
@@ -11620,7 +11620,7 @@ mod tests {
             assert_eq!(rows(&app, "bq", "SELECT name FROM t WHERE name = $1", j!({"1": "a"})).await.unwrap(), ["a"]);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -11643,7 +11643,7 @@ mod tests {
             let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::whole(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await?.rows)) };
             crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await
         }
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE t (name VARCHAR)", r"INSERT INTO t VALUES ('a'), ('a\\b'), ('b')"] {
@@ -11690,7 +11690,7 @@ mod tests {
             assert_eq!(sent(&app, "gen", all).await.unwrap(), ["a", "c", "d"], "a session with no dialect: as before");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -11700,7 +11700,7 @@ mod tests {
     async fn a_statement_whose_values_bind_typed_in_no_plan_runs_with_them_written_in() {
         use futures::TryStreamExt;
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE d (day DATE, v BIGINT, note VARCHAR)", "INSERT INTO d VALUES (DATE '2026-01-01', 1, 'a'), (DATE '2026-02-01', 2, 'b')"] {
@@ -11742,7 +11742,7 @@ mod tests {
             assert!(json("SELECT v FROM d WHERE v = $2 OR note = $1".into(), j!({"1": "a"})).await.is_err(), "a value missing");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -11752,7 +11752,7 @@ mod tests {
     async fn an_attached_lakes_view_with_measures_takes_grants_naming_it() {
         use crate::front::Host;
         use crate::users::{Access, Grant, On};
-        crate::auth::as_node(async {
+        async {
             let ((app, _marks), (other, _its)) = (lake_app().await, lake_app().await);
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE orders (region VARCHAR, amount BIGINT)", "CREATE VIEW sales AS SELECT region, sum(amount) AS MEASURE revenue FROM orders"] {
@@ -11772,7 +11772,7 @@ mod tests {
             assert!(whole.contains_key("shop.sales") && whole.contains_key("shop.public.sales"), "{:?}", whole.keys());
             assert!(seen(vec![On::Lake, On::Table("shop.orders".into())]).await.is_empty(), "this lake's ON ALL TABLES shows none of another's");
             assert_eq!(seen(vec![On::Table("shop.sales".into())]).await, ["shop.public.sales", "shop.sales"], "granted by name, under both its names");
-        })
+        }
         .await
     }
 
@@ -11783,7 +11783,7 @@ mod tests {
     #[tokio::test]
     async fn a_view_one_may_not_read_shows_no_measures() {
         use crate::users::{Access, Grant, On};
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE orders (region VARCHAR, amount BIGINT)", "INSERT INTO orders VALUES ('north', 5), ('south', 7)",
@@ -11815,7 +11815,7 @@ mod tests {
             }
             let rows: usize = read("SELECT * FROM orders", ann.clone()).await.unwrap().iter().map(|b| b.num_rows()).sum();
             assert_eq!(rows, 2, "the table, as granted");
-        })
+        }
         .await
     }
 
@@ -11827,7 +11827,7 @@ mod tests {
         use crate::users::{Access, Grant, On};
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
@@ -11852,7 +11852,7 @@ mod tests {
             assert_eq!((b[0].num_columns(), b[0].column(1).as_primitive::<Int64Type>().value(0)), (2, 100), "one who may read every table reads the old one");
             let b = app.query("SELECT * FROM pay", Some("0"), &ann).await.unwrap();
             assert_eq!(b[0].num_columns(), 1, "the new table, as granted");
-        })
+        }
         .await
     }
 
@@ -11863,7 +11863,7 @@ mod tests {
     async fn a_replaced_tables_log_is_not_read_as_the_new_ones() {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE pay (id BIGINT, salary BIGINT)", "INSERT INTO pay VALUES (1, 100)", "CREATE OR REPLACE TABLE pay AS SELECT id + 10 AS id FROM pay", "INSERT INTO pay VALUES (12)"] {
@@ -11877,7 +11877,7 @@ mod tests {
             assert!(below.iter().any(|(_, s)| s.parts.contains_key("pay")), "the replaced table's rows are still in the log below it, under the name");
             let b = app.query("SELECT id FROM pay ORDER BY id", Some("0"), &node.scope).await.unwrap();
             assert_eq!(ids(b), [11, 12], "the table reads as before");
-        })
+        }
         .await
     }
 
@@ -11888,7 +11888,7 @@ mod tests {
     async fn a_table_that_takes_a_name_reads_no_other_tables_log_under_it() {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sqls: &[&str]| {
@@ -11932,7 +11932,7 @@ mod tests {
             run(&[PER1]).await;
             let begins = app.lake.cat.meta(&crate::store::table_key("per1")).await.unwrap().unwrap().begins();
             assert!(end > 0 && begins >= end, "remade per1 begins at {begins}, before {end}");
-        })
+        }
         .await
     }
 
@@ -11941,7 +11941,7 @@ mod tests {
     /// `tier::Swap::fits`), and a purge changes a table's files. Another table's fold leaves a merge be: it is tiered as ever.
     #[tokio::test]
     async fn a_tier_step_leaves_a_table_being_merged_where_its_fold_would_let_the_merge_go() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
@@ -11980,7 +11980,7 @@ mod tests {
             assert!(meta("k").await.tiered > k, "its merge over (or not held): tiered");
             assert!(meta("c").await.purged() > purged, "and c's purge goes on");
             drop(names);
-        })
+        }
         .await
     }
 
@@ -11989,7 +11989,7 @@ mod tests {
     /// table's (`read_delta::shared_version`). The same table keeps its id from version to version.
     #[tokio::test]
     async fn a_table_made_in_place_of_a_published_one_is_another_delta_table() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
@@ -12018,7 +12018,7 @@ mod tests {
             let (now, other) = id(None).await;
             assert!(now > v && other != first && !first.is_empty(), "another table, in the same log: an id of its own ({first} at {v}, {other} at {now})");
             assert_eq!(id(Some(v)).await.1, first, "its versions before are the other table's");
-        })
+        }
         .await
     }
 
@@ -12031,7 +12031,7 @@ mod tests {
         use crate::front::Expanded;
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let tree = |sql: &str| Some(std::sync::Arc::new(crate::parsed::generic(sql)));
@@ -12071,7 +12071,7 @@ mod tests {
                 assert!(crate::parsed::already(&printed).is_none(), "its print is no text's parse after the files door: {printed}");
             })
             .await;
-        })
+        }
         .await
     }
 
@@ -12085,7 +12085,7 @@ mod tests {
         let statements = std::fs::read_to_string(format!("{dir}/statements.sql")).unwrap();
         let (setup, pinned) = statements.split_once("\n-- pinned\n").expect("a `-- pinned` line");
         let lines = |text: &str| text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("--")).map(str::to_string).collect::<Vec<_>>();
-        let said = crate::auth::as_node(async {
+        let said = async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: String| {
@@ -12125,7 +12125,7 @@ mod tests {
                 }
             }
             said
-        })
+        }
         .await;
         let path = format!("{dir}/choices.txt");
         let head = "# The path each statement of statements.sql takes (P1, `src/chosen.rs`), written by\n# `PONDRA_BLESS=1 … every_statement_takes_its_pinned_path`. A change here is a change of plan: say why in its PR.\n\n";
@@ -12152,7 +12152,7 @@ mod tests {
     async fn a_top_n_of_the_newest_rows_reads_the_newest_file_alone() {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let fill = (0..6).map(|f| format!("INSERT INTO t SELECT value + {} AS at, value % 7 AS v FROM range(10000)", f * 10000)); // (more than a batch each; 8 of a size would merge)
@@ -12196,7 +12196,7 @@ mod tests {
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
                 assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
             }
-        })
+        }
         .await
     }
 
@@ -12207,7 +12207,7 @@ mod tests {
     #[tokio::test]
     async fn explain_analyze_says_a_querys_bucket_requests() {
         use datafusion::arrow::array::AsArray;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE f (id BIGINT)", "INSERT INTO f SELECT value FROM range(0, 1000)"] {
@@ -12241,7 +12241,7 @@ mod tests {
             assert_eq!(n("writes") + n("deletes"), 0, "a read writes nothing: {told}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -12253,7 +12253,7 @@ mod tests {
     async fn a_tables_files_are_planned_without_reading_a_footer() {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -12279,7 +12279,7 @@ mod tests {
             assert_eq!(lake.node.metrics.footers_planned.load(std::sync::atomic::Ordering::Relaxed), 0, "no footer read to plan");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -12289,7 +12289,7 @@ mod tests {
     async fn a_table_partitions_by_a_day_and_a_bucket() {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -12403,7 +12403,7 @@ mod tests {
             assert_eq!(rows, 60);
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -12415,7 +12415,7 @@ mod tests {
     #[tokio::test]
     async fn a_merge_answers_as_its_clauses_do_in_one_join() {
         use datafusion::arrow::array::{Array, AsArray};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: String| {
@@ -12550,7 +12550,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -12561,7 +12561,7 @@ mod tests {
     #[tokio::test]
     async fn a_merges_insert_in_a_spark_zone_reads_its_text_there() {
         use datafusion::arrow::array::{Array, AsArray};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: String| {
@@ -12595,7 +12595,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -12603,7 +12603,7 @@ mod tests {
     /// them; the tree alone doesn't show it (12-11 audit L10). Named apart, or through USING, they are made.
     #[tokio::test]
     async fn a_star_over_two_tables_sharing_a_name_makes_no_table() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE a (id BIGINT, x BIGINT)", "CREATE TABLE b (id BIGINT, y BIGINT)", "INSERT INTO a VALUES (1, 2)", "INSERT INTO b VALUES (1, 3)"] {
@@ -12618,7 +12618,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT id, x, y FROM ab").await.unwrap(), "1 2 3");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -12628,7 +12628,7 @@ mod tests {
     #[tokio::test]
     async fn offset_text_is_one_instant_in_every_spark_zone() {
         use datafusion::arrow::array::{Array, AsArray};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let query = |sql: String| {
@@ -12675,7 +12675,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -12685,7 +12685,7 @@ mod tests {
     #[tokio::test]
     async fn a_statement_runs_its_calls_without_its_sessions_tables_of_functions() {
         use datafusion::arrow::array::{Array, AsArray};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -12712,7 +12712,7 @@ mod tests {
             assert_eq!(ask("SELECT count(*) > 0 AS found FROM listed WHERE routine_name = 'safe_divide'".into()).await, ["true"]);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -12724,7 +12724,7 @@ mod tests {
     #[tokio::test]
     async fn a_bulk_inserts_rows_are_shaped_as_every_writes() {
         use datafusion::arrow::array::{Array, AsArray};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| {
@@ -12775,7 +12775,7 @@ mod tests {
             assert_eq!(text("SELECT count(DISTINCT u) FROM w").await, ["20000"]);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -12786,7 +12786,7 @@ mod tests {
     #[tokio::test]
     async fn a_tables_json_column_is_marked_where_queries_plan_over_it() {
         use datafusion::arrow::array::{Array, AsArray};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -12831,7 +12831,7 @@ mod tests {
             assert_eq!(first("SELECT doc FROM j UNION ALL SELECT t FROM j").await.1, 4);
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -12845,7 +12845,7 @@ mod tests {
     async fn a_keyed_tables_reads_skip_the_files_their_ranges_rule_out() {
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -12895,7 +12895,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -12992,7 +12992,7 @@ mod tests {
     async fn tags_follow_steps() {
         use crate::users::{Access, Grant, On};
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             crate::format::alone(&lake).await.unwrap(); // (tags are kept from format 6: `about::lists_kept`)
@@ -13048,7 +13048,7 @@ mod tests {
             assert_eq!(json(Box::pin(app.query(seen, None, &ann.scope)).await.unwrap()), j!([{"object": "contacts", "column_name": "mail", "tag": "pii"}]));
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -13068,7 +13068,7 @@ mod tests {
 
     async fn refused_write_steps() {
         use crate::users::{Access, Grant, On};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             crate::format::alone(&lake).await.unwrap(); // (tags are kept from format 6: `about::lists_kept`)
@@ -13091,7 +13091,7 @@ mod tests {
             assert_eq!(fed_of_t(&app).await, [("hidden_hr".to_string(), "ssn".to_string())], "a COMMIT notes what t's column came from");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -13102,7 +13102,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_catalog_answer_is_remembered_under_its_speaker_and_version() {
         use futures::TryStreamExt;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let (scope, q) = (&node.scope, "SELECT relname FROM pg_catalog.pg_class");
@@ -13146,7 +13146,7 @@ mod tests {
             }
             assert!(app.remembers("SELECT x FROM t WHERE pondra_uuid(CAST($1 AS TEXT)) = 'a'", scope).await.is_some(), "a uuid read from its argument");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13158,7 +13158,7 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(32 << 20) // (as `a_refused_or_rolled_back_write_notes_no_lineage`: the write path's debug frames)
             .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-                crate::auth::as_node(async {
+                async {
                     let (app, marks) = lake_app().await;
                     crate::format::alone(&app.lake).await.unwrap();
                     for sql in ["CREATE TABLE s (c VARCHAR)", "CREATE TABLE u (c VARCHAR)", "CREATE TABLE t (c VARCHAR)", "CREATE TEMP TABLE s (c VARCHAR)", "INSERT INTO s VALUES ('x')", "INSERT INTO t SELECT c FROM s"] {
@@ -13169,7 +13169,7 @@ mod tests {
                     assert_eq!(fed_of_t(&app).await, [("u".to_string(), "c".to_string())], "from the lake's u: noted");
                     marks.abort();
                     crate::memory_lake::forget_memory(&app.lake.url);
-                })
+                }
                 .await
             }))
             .unwrap()
@@ -13187,7 +13187,7 @@ mod tests {
     /// finding over the Postgres door: `SELECT *` gave an extra `_deleted` column, all NULL).
     #[tokio::test]
     async fn a_keyed_temporary_tables_reads_leave_its_deleted_marker_out() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             for sql in ["CREATE TEMP TABLE tk (id INT PRIMARY KEY, other VARCHAR)", "INSERT INTO tk VALUES (1, 'a'), (2, 'b')", "CREATE TEMP TABLE ta (id INT, other VARCHAR)", "INSERT INTO ta VALUES (1, 'a')"] {
                 in_session(&app, "s", sql).await.unwrap();
@@ -13201,7 +13201,7 @@ mod tests {
             in_session(&app, "s", "INSERT INTO tk VALUES (2, 'c') ON CONFLICT (id) DO UPDATE SET other = excluded.other").await.unwrap();
             assert_eq!(rows("SELECT * FROM tk").await.unwrap(), "2 c", "its writes as before");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13211,7 +13211,7 @@ mod tests {
     async fn a_query_is_kept_here_by_the_first_check_that_holds() {
         use crate::guard::{Look, Why};
         use crate::spmd::Chosen;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let scope = &node.scope;
@@ -13230,7 +13230,7 @@ mod tests {
             let alone = app.choose("SELECT 1", None, none, None, Look::Explain, scope).await.unwrap();
             assert!(matches!(alone, Chosen::Here(Why::OneNode)), "one node: one node");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13238,7 +13238,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_plain_explain_on_one_node_answers_as_before() {
         use datafusion::arrow::array::{Array, AsArray};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let batches = app.query("EXPLAIN SELECT 1", None, &node.scope).await.unwrap();
@@ -13251,7 +13251,7 @@ mod tests {
                 .collect();
             assert_eq!(types, ["logical_plan", "physical_plan"]);
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13289,7 +13289,7 @@ mod tests {
     /// find listed nothing, as the agent bench's meaning lane found).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_measure_views_own_query_is_told_nothing_under_strict_checks() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let s = "strict-checks";
             for sql in [
@@ -13306,7 +13306,7 @@ mod tests {
             let hand = in_session_rows(&app, s, "SELECT sum(list_price) FROM products").await.unwrap_err();
             assert!(format!("{hand:#}").contains("is the measure stock_value of catalog"), "the asker's own hand form is refused: {hand:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13352,7 +13352,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tables_checks_findings_commit_with_a_plain_insert() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13365,7 +13365,7 @@ mod tests {
             assert_eq!(rejects[0]["rule"], "positive");
             assert_eq!(serde_json::from_str::<serde_json::Value>(rejects[0]["row"].as_str().unwrap()).unwrap(), j!({"a": -3}));
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13374,7 +13374,7 @@ mod tests {
     async fn a_doors_batch_counts_once_when_sent_again() {
         use datafusion::arrow::{array::{Int64Array, RecordBatch}, datatypes::{DataType, Field, Schema}};
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13398,7 +13398,7 @@ mod tests {
             assert_eq!(counts, j!([{"expectation": "positive", "n": 1}, {"expectation": "small", "n": 1}]), "the counts, not doubled");
             assert_eq!(rejects.as_array().map(Vec::len), Some(1), "the rejects, not doubled: {rejects}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13407,7 +13407,7 @@ mod tests {
     async fn a_leader_checked_tables_findings_commit_with_its_rows() {
         use datafusion::arrow::{array::{Int64Array, RecordBatch}, datatypes::{DataType, Field, Schema}};
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE u (a BIGINT UNIQUE)").unwrap(), None, &node).await.unwrap();
@@ -13425,7 +13425,7 @@ mod tests {
             assert_eq!(rejects.as_array().map(Vec::len), Some(1), "the rejects: {rejects}");
             assert_eq!(rejects[0]["rule"], "positive");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13434,7 +13434,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transactions_findings_commit_and_roll_back_with_its_rows() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13453,7 +13453,7 @@ mod tests {
             let (rows2, counts2, rejects2) = findings(&app, "t").await;
             assert_eq!((rows2, counts2, rejects2), (rows, counts, rejects), "the rolled back transaction leaves nothing more");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13461,7 +13461,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_updates_new_version_left_out_keeps_its_old_row() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13476,7 +13476,7 @@ mod tests {
             assert_eq!(rejects[0]["rule"], "positive");
             assert_eq!(serde_json::from_str::<serde_json::Value>(rejects[0]["row"].as_str().unwrap()).unwrap(), j!({"a": -5}));
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13484,7 +13484,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_keyed_tables_change_left_out_keeps_its_old_row() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE k (id BIGINT PRIMARY KEY, a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13502,7 +13502,7 @@ mod tests {
             let ids = serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&ids).unwrap()).unwrap();
             assert_eq!(ids, j!([{"id": 1}, {"id": 2}]), "the key moved by a left-out change stays");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13510,7 +13510,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_upserts_findings_are_counted_once() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE k (id BIGINT PRIMARY KEY, a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13528,7 +13528,7 @@ mod tests {
             assert_eq!(counts, j!([{"expectation": "positive", "n": 3}, {"expectation": "small", "n": 1}]), "each row counted once");
             assert_eq!(rejects.as_array().map(Vec::len), Some(3), "three rejects: {rejects}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13539,7 +13539,7 @@ mod tests {
     #[tokio::test]
     async fn an_upserts_literal_rows_are_read_from_its_trees() {
         use datafusion::arrow::array::{Array, AsArray};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| {
@@ -13565,7 +13565,7 @@ mod tests {
             assert_eq!(rows().await, ["1:1:D'X:2", "2:2:d'x:small", "3:4:z:3", "4:5:d'x:6"]);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -13573,7 +13573,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transactions_change_left_out_keeps_its_old_row() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE k (id BIGINT PRIMARY KEY, a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13587,7 +13587,7 @@ mod tests {
             assert_eq!(counts, j!([{"expectation": "positive", "n": 1}, {"expectation": "small", "n": 1}]), "the counts");
             assert_eq!(rejects.as_array().map(Vec::len), Some(1), "one new version left out: {rejects}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13596,7 +13596,7 @@ mod tests {
     async fn rows_no_door_shaped_are_refused_by_a_table_with_such_checks() {
         use datafusion::arrow::{array::{Int64Array, RecordBatch}, datatypes::{DataType, Field, Schema}};
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13612,7 +13612,7 @@ mod tests {
             let (rows, _, _) = findings(&app, "t").await;
             assert_eq!(rows, j!([]), "the table stays empty");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13620,7 +13620,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bulk_inserts_findings_commit_with_its_files_once() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13639,7 +13639,7 @@ mod tests {
             assert_eq!(left, vec![j!({"a": -2}), j!({"a": -1}), j!({"a": 0})], "the rows left out");
             assert_eq!(left_out_runs(&app).await, ["bulk-1", "bulk-1", "bulk-1"], "every reject names its write's run");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13650,7 +13650,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_made_with_such_checks_keeps_shows_and_changes_them() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (lake, scope) = (&app.lake, &crate::auth::Principal::node().scope);
             let spec = j!({"columns": [["a", "Int64"], ["b", "Utf8"]], "expect": [{"name": "small", "check": "a < 100", "on": "keep"}, {"name": "positive", "check": "a > 0", "on": "drop"}]});
@@ -13678,7 +13678,7 @@ mod tests {
             in_session(&app, "s", "ALTER TABLE t DROP COLUMN amount").await.unwrap();
             assert!(rules(meta().await).is_empty(), "the check reading it went with it");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13688,7 +13688,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tables_checks_from_their_words_hold_keep_and_count() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             in_session(&app, "s", "CREATE TABLE t (a BIGINT CHECK (a <> 13), CHECK (a > 0) ON VIOLATION DROP ROW, EXPECT (a < 100))").await.unwrap();
             let e = in_session(&app, "s", "INSERT INTO t VALUES (13)").await.expect_err("a CHECK must hold");
@@ -13712,7 +13712,7 @@ mod tests {
             let e = in_session(&app, "s", "CREATE TEMP TABLE tt (a INT, EXPECT (a > 0))").await.expect_err("a temporary table's");
             assert!(format!("{e:#}").contains("temporary table"), "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13722,7 +13722,7 @@ mod tests {
     async fn a_row_checked_before_a_link_was_added_is_refused() {
         use datafusion::arrow::array::{ArrayRef, Int64Array};
         use datafusion::arrow::record_batch::RecordBatch;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -13758,7 +13758,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
             assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]));
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13769,7 +13769,7 @@ mod tests {
     async fn a_routed_tables_row_checked_before_a_link_was_added_is_refused() {
         use datafusion::arrow::array::{ArrayRef, Int64Array};
         use datafusion::arrow::record_batch::RecordBatch;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -13809,7 +13809,7 @@ mod tests {
             leader(rows(2, 1), "new-node", Some(ids)).await.expect("a row checked against the table's rules commits");
             assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 1}]));
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13821,7 +13821,7 @@ mod tests {
         use base64::Engine;
         use datafusion::arrow::array::{ArrayRef, Int64Array};
         use datafusion::arrow::record_batch::RecordBatch;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -13857,7 +13857,7 @@ mod tests {
             commit(sent(1, ids)).await.expect("its row met the link");
             assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 1}]));
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13867,7 +13867,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transactions_rows_shaped_for_its_own_changes_to_a_tables_rules_commit() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             for sql in ["BEGIN", "CREATE TABLE t (a BIGINT, EXPECT (a < 100))", "INSERT INTO t VALUES (5), (500)", "COMMIT"] {
                 in_session(&app, "txn-1", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
@@ -13880,7 +13880,7 @@ mod tests {
             }
             assert_eq!(findings(&app, "u").await.0, j!([{"a": 1}]), "its row is in, without b");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13888,7 +13888,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bulk_insert_whose_checks_changed_meanwhile_is_refused() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
@@ -13903,14 +13903,14 @@ mod tests {
             let (rows, _, _) = findings(&app, "t").await;
             assert_eq!(rows, j!([]), "the table holds no rows");
             marks.abort();
-        })
+        }
         .await
     }
 
     /// A partitioned table's SHOW CREATE TABLE reads back as the same partition, and an option's E'…' string reads as its text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_partitioned_tables_create_reads_back_and_options_take_any_quoting() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let key = crate::store::table_key("p");
@@ -13931,7 +13931,7 @@ mod tests {
             let meta = |t: &str| { let app = &app; let t = t.to_string(); async move { app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(&t)).await.unwrap().unwrap() } };
             assert_eq!((meta("r").await.ttl, meta("m").await.merge.get("n:x").cloned()), (Some(("at:utc".to_string(), 3600)), Some("sum".to_string())));
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -13940,7 +13940,7 @@ mod tests {
     /// refused by name where a temporary table takes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_link_is_made_checked_and_shown_from_its_words() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -13998,7 +13998,7 @@ mod tests {
             let temp = in_session(&app, "tmp", "CREATE TEMP TABLE tt (c BIGINT REFERENCES customers (id) NOT ENFORCED ON VIOLATION FAIL)").await.unwrap_err();
             assert!(format!("{temp:#}").contains("a temporary table's FOREIGN KEY isn't checked"), "{temp:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14008,7 +14008,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn links_show_in_checks_and_rejects_and_an_old_key_is_unchecked() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -14058,7 +14058,7 @@ mod tests {
             assert!(format!("{e:#}").contains("\"at_spot2\": MATCH FULL does not allow mixing of null and nonnull key values."), "{e:#}");
             run("INSERT INTO orders VALUES (7, 1, NULL, NULL)").await.unwrap();
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14067,7 +14067,7 @@ mod tests {
     /// over rows that break none is added with no notice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_links_rows_already_there_are_counted_when_it_is_added() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -14090,7 +14090,7 @@ mod tests {
             let e = run("INSERT INTO orders VALUES (6, 7)").await.unwrap_err();
             assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14098,7 +14098,7 @@ mod tests {
     /// INSERT's parent is found by a point lookup on its key (`constraints::held_now`), a NULL key held, as by a query.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fail_link_refuses_an_insert_select_with_its_code() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -14115,7 +14115,7 @@ mod tests {
             let n: serde_json::Value = serde_json::from_slice(&crate::answer::json(&n).unwrap()).unwrap();
             assert_eq!(n, serde_json::json!([{"n": 2}]), "only the held and the NULL rows landed");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14125,7 +14125,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_self_reference_of_a_bulk_insert_is_checked_over_all_its_rows() {
         use serde_json::json as j;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -14159,7 +14159,7 @@ mod tests {
                 "the 3 rejects give the clause"
             );
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14169,7 +14169,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_key_facts_broken_rows_are_counted_once() {
         use crate::constraints::{violations, Constraint, Kind};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -14220,7 +14220,7 @@ mod tests {
             assert_eq!(count("cc", key(&["x", "y"])).await, Some(5));
             assert_eq!(count("cc", unique(&[])).await, None, "a fact with no columns isn't counted");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14229,7 +14229,7 @@ mod tests {
     /// taken (a self-reference too). An ALTER TABLE naming a missing parent leaves the table's constraints as they were.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_links_parent_is_resolved_by_its_leader() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -14262,7 +14262,7 @@ mod tests {
             let c8 = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("c8")).await.unwrap().unwrap();
             assert_eq!(c8.constraints.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c8_x_fkey"]);
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14271,7 +14271,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parent_is_held_by_its_links() {
         use crate::ddl::{records_under, DEPENDS};
-        crate::auth::as_node(async {
+        async {
             for keep in [false, true] {
                 let (app, marks) = lake_app().await;
                 let lake = app.lake.clone();
@@ -14314,7 +14314,7 @@ mod tests {
                 run("DROP TABLE emp").await.unwrap_or_else(|e| panic!("keep {keep}: a self-reference holds nothing: {e:#}"));
                 marks.abort();
             }
-        })
+        }
         .await
     }
 
@@ -14322,7 +14322,7 @@ mod tests {
     /// and UNDROP brings no link back with a parent: a child undropped after its parent went answers the notice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cascade_drops_a_parents_links_and_undrop_brings_none_back() {
-        crate::auth::as_node(async {
+        async {
             for keep in [false, true] {
                 let (app, marks) = lake_app().await;
                 let lake = app.lake.clone();
@@ -14384,7 +14384,7 @@ mod tests {
                 assert!(crate::codes::of(&e) == "2BP01" && format!("{e:#}").contains("constraint c_x_fkey on table s.c"), "keep {keep}: in-schema links came back: {e:#}");
                 marks.abort();
             }
-        })
+        }
         .await
     }
 
@@ -14395,7 +14395,7 @@ mod tests {
     async fn a_parents_renames_carry_its_links() {
         use crate::ddl::{records_under, DEPENDS};
         let refer = |m: &crate::store::TableMeta, c: &str| m.constraints.iter().find(|x| x.name == c).and_then(|x| x.references.clone());
-        crate::auth::as_node(async {
+        async {
             for keep in [false, true] {
                 let (app, marks) = lake_app().await;
                 let lake = app.lake.clone();
@@ -14461,7 +14461,7 @@ mod tests {
                 run("DROP TABLE staff").await.unwrap_or_else(|e| panic!("keep {keep}: {e:#}"));
                 marks.abort();
             }
-        })
+        }
         .await
     }
 
@@ -14469,7 +14469,7 @@ mod tests {
     /// dropping both in one transaction goes through at COMMIT.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parent_in_a_transaction() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let make = |sql: &'static str| {
@@ -14498,7 +14498,7 @@ mod tests {
                 assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().is_none(), "{name} is gone");
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14506,7 +14506,7 @@ mod tests {
     /// VIOLATION it is refused (0A000), as it would change what the table does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fact_said_again_by_create_or_alter_stays_a_fact() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -14526,7 +14526,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
             assert!(format!("{e:#}").contains("was made before FOREIGN KEYs were checked"), "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -14535,7 +14535,7 @@ mod tests {
     /// (12-10 audit M8): each table's rows, by its name.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn table_metrics_reads_the_tables_its_filter_names() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE ma (x BIGINT)", "CREATE TABLE mb (x BIGINT)", "INSERT INTO ma VALUES (1)", "INSERT INTO mb VALUES (2)"] {
@@ -14555,7 +14555,7 @@ mod tests {
             assert_eq!(names("SELECT table_name FROM pondra.table_metrics WHERE table_name IN ('ma', 'mb')").await, [ma.clone(), mb.clone()]);
             let all = names("SELECT table_name FROM pondra.table_metrics").await;
             assert!(all.contains(&ma) && all.contains(&mb), "every table with no filter: {all:?}");
-        })
+        }
         .await;
     }
 
@@ -14567,7 +14567,7 @@ mod tests {
         use datafusion::arrow::array::{Array, AsArray, RecordBatch};
         use datafusion::logical_expr::TableProviderFilterPushDown;
         use datafusion::prelude::{col, lit};
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE aa (x BIGINT)", "CREATE TABLE ab (x BIGINT)", "INSERT INTO aa VALUES (1)", "INSERT INTO ab VALUES (2)"] {
@@ -14592,7 +14592,7 @@ mod tests {
             assert!(tables(&every).contains(&"aa".to_string()) && tables(&every).contains(&"ab".to_string()), "every table with no filter: {:?}", tables(&every));
             let provider = crate::anomalies::table(&app.lake, None, &node.scope).await.unwrap();
             assert_eq!(provider.supports_filters_pushdown(&[&col("table_name").eq(lit("aa"))]).unwrap(), vec![TableProviderFilterPushDown::Inexact]);
-        })
+        }
         .await;
     }
 
@@ -14602,7 +14602,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn health_works_out_the_keys_of_the_tables_it_names() {
         use datafusion::arrow::array::{Array, AsArray, RecordBatch};
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             crate::format::alone(&app.lake).await.unwrap(); // (format 17: every entry stamped from here)
             let node = crate::auth::Principal::node();
@@ -14661,7 +14661,7 @@ mod tests {
             let details: Vec<String> = with_kept.column_by_name("detail").unwrap().as_string::<i32>().iter().flatten().map(str::to_string).collect();
             assert_eq!(keys_of(&[with_kept]), [("ka".to_string(), "ka_x".to_string())], "with the kept rows, ka's key row");
             assert!(details.iter().all(|d| !d.contains("not counted yet")), "ka was counted by the sweep: {details:?}");
-        })
+        }
         .await;
     }
 
@@ -14682,7 +14682,7 @@ mod tests {
     async fn key_order_steps() {
         use datafusion::arrow::array::RecordBatch;
         use datafusion::arrow::util::display::array_value_to_string;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let node = crate::auth::Principal::node();
@@ -14734,7 +14734,7 @@ mod tests {
             assert_eq!(counted().await, ["ka 2", "kb 1", "kc 2"], "ka moved again, but the sweep goes on to kc, which waited");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -14756,7 +14756,7 @@ mod tests {
         use crate::runs::{columns, stopped, Run, Started, TABLE};
         use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
         use std::sync::Arc;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let me = app.members.me().to_string();
             let old: Vec<(String, String)> = columns()[..12].to_vec();
@@ -14819,7 +14819,7 @@ mod tests {
             assert_eq!(run_log_texts(&app, "SELECT kind FROM pondra.runs WHERE routine = 'v'").await?, vec![Some("view.rerun".to_string())], "a run written now says its kind");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
     }
 
@@ -14828,7 +14828,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_job_run_is_a_row_only_when_it_did_something_or_failed() -> anyhow::Result<()> {
         use crate::runs::{ran, Did, Started};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let how = || Started { by: Some("asked".into()), ..Started::of("view.rerun") };
             let began = crate::log::now_ms();
@@ -14848,7 +14848,7 @@ mod tests {
             assert_eq!(got, want, "a run that found nothing to do has no row");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
     }
 
@@ -14856,7 +14856,7 @@ mod tests {
     /// its turn as `to_run` answers; `runs::recorded_why` writes it).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_view_run_says_its_pick() -> anyhow::Result<()> {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -14878,7 +14878,7 @@ mod tests {
             assert!(!got.is_empty() && got.iter().all(|w| w.as_deref().is_some_and(|w| w != "-")), "a failed run's row says its pick: {got:?}");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
     }
 
@@ -14888,7 +14888,7 @@ mod tests {
     async fn a_user_reads_the_runs_of_the_views_it_sees() -> anyhow::Result<()> {
         use crate::auth::{Credential, Principal};
         use crate::runs::{ran, Did, Started};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = Principal::node();
             for sql in ["CREATE TABLE t (a BIGINT)", "CREATE MATERIALIZED VIEW seen AS SELECT a FROM t", "CREATE MATERIALIZED VIEW hidden AS SELECT a FROM t", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON seen TO ann"] {
@@ -14969,7 +14969,7 @@ mod tests {
             assert_eq!(run_log_texts(&app, tk).await?.len(), 2, "the node reads both");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
     }
 
@@ -14978,7 +14978,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_jobs_ok_runs_fold_into_a_row_a_minute() -> anyhow::Result<()> {
         use crate::runs::{ran, Did, Started};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let how = || Started { by: Some("commit 1".into()), ..Started::of("view.rerun") };
             let began = crate::log::now_ms();
@@ -15000,7 +15000,7 @@ mod tests {
             assert_eq!(got, want, "the minute's ok runs are one row");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
     }
 
@@ -15008,7 +15008,7 @@ mod tests {
     /// sessions) as its row's `peak_memory`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_by_key_runs_row_has_its_peak_memory() -> anyhow::Result<()> {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE o (g VARCHAR, v BIGINT)", "INSERT INTO o VALUES ('a', 1), ('a', 2), ('b', 3), ('c', 4)", "CREATE MATERIALIZED VIEW med AS SELECT g, median(v) AS m FROM o GROUP BY g",
@@ -15040,7 +15040,7 @@ mod tests {
             assert!(!got.is_empty() && got.iter().all(|p| p.as_deref().and_then(|p| p.parse::<i64>().ok()).is_some_and(|p| p > 0)), "each run's peak: {got:?}");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
     }
 
@@ -15056,7 +15056,7 @@ mod tests {
     /// which shows the sweep ran.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_kept_tables_folder_survives_the_orphan_sweep() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let folder = kept_by_iceberg(&app, "ice", &[]).await;
             let (mine, gone) = (format!("{folder}/data/f.parquet"), "data/nobody/g.parquet");
@@ -15071,7 +15071,7 @@ mod tests {
             assert!(under(&app, "data/nobody").await.is_empty(), "a folder no table holds is swept: the sweep ran");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -15080,7 +15080,7 @@ mod tests {
     /// object, though its publish names the format; the REST door serves its own metadata, not one derived from its record.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_kept_tables_metadata_is_neither_published_nor_dropped() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let folder = kept_by_iceberg(&app, "ice", &["iceberg"]).await;
@@ -15100,7 +15100,7 @@ mod tests {
             assert_eq!(under(&app, &format!("{folder}/metadata")).await, [metadata.clone()], "and by the undrop"); // (a listing of a file's own path lists nothing)
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -15108,7 +15108,7 @@ mod tests {
     /// A branch of a lake holding a kept table is refused, naming the table; so is CLONE of one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_branch_or_clone_of_a_kept_table_is_refused() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             kept_by_iceberg(&app, "ice", &[]).await;
@@ -15126,7 +15126,7 @@ mod tests {
             assert!(format!("{err:#}").contains("ice's versions are kept by iceberg"), "{err:#}");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -15137,7 +15137,7 @@ mod tests {
     /// Pondra's record, and nothing is written by the refused statements.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_iceberg_keeps_is_refused_where_it_would_be_written_or_followed_as_ours() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let folder = kept_by_iceberg(&app, "ice", &[]).await;
@@ -15164,7 +15164,7 @@ mod tests {
             assert_eq!(moved.kept_by(), Some("iceberg"), "still kept by iceberg");
             let e = crate::follow::read(&app.lake, "ice2", 0, app.lake.visible(), crate::follow::Kind::Rows).await.expect_err("a follow");
             assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
-        })
+        }
         .await
     }
 
@@ -15172,7 +15172,7 @@ mod tests {
     /// the column grant's, none for a user with no grant (42P01), and a table function over its folder or its metadata refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_iceberg_keeps_is_read_from_its_current_metadata() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let (folder, versions) = kept_with_rows(&app, "ice", &["(1,'a'),(2,'b'),(3,'c')"]).await;
@@ -15197,7 +15197,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15205,7 +15205,7 @@ mod tests {
     /// so; a READ COMMITTED one says nothing about it.
     #[tokio::test]
     async fn a_repeatable_read_transaction_says_it_reads_an_own_table_as_it_is_now() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -15218,7 +15218,7 @@ mod tests {
             assert!(heard.iter().all(|n| !n.text.contains("kept by iceberg")), "{heard:?}");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -15227,7 +15227,7 @@ mod tests {
     /// refuses the make, until every node knows it.
     #[tokio::test]
     async fn a_branch_starts_at_its_bases_format_or_waits_for_every_node_to_know_it() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             crate::format::require(&app.lake, crate::format::JOINED_KEYS, "a test's base").await.unwrap();
             let at = crate::format::of(&app.lake.cat).await.unwrap().format;
@@ -15248,7 +15248,7 @@ mod tests {
             assert!(format!("{err:#}").contains(&format!("format {at}")), "{err:#}");
             marks.abort();
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -15257,7 +15257,7 @@ mod tests {
     /// read of the other one comes from the cache, not from its folder's newest).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_moved_metadata_pointer_is_read_at_once_and_each_metadata_once() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let (_folder, versions) = kept_with_rows(&app, "ice", &["(1,'a'),(2,'b'),(3,'c')", "(4,'d'),(5,'e')"]).await;
@@ -15271,7 +15271,7 @@ mod tests {
             assert!(kept.holds(&app.lake.full(&versions[0])) && kept.holds(&app.lake.full(&versions[1])), "each metadata file, by its path");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15279,7 +15279,7 @@ mod tests {
     /// own entry says by then: each part survives a serde round trip, and the rows of the parts are the rows of that version.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_spread_read_of_a_table_iceberg_keeps_reads_its_coordinators_metadata() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let (_folder, versions) = kept_with_rows(&app, "ice", &["(1,'a'),(2,'b'),(3,'c')", "(4,'d'),(5,'e')"]).await;
@@ -15305,7 +15305,7 @@ mod tests {
             assert_eq!(ids, vec![1i64, 2, 3], "every row of the dealt version, once");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15313,7 +15313,7 @@ mod tests {
     /// a copy of it in the folder whose manifests are the other table's is refused outside the folder, as the node and a user alike.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_iceberg_keeps_is_read_only_inside_its_own_folder() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let (ice, ice_versions) = kept_with_rows(&app, "ice", &["(1,'a')"]).await;
@@ -15339,7 +15339,7 @@ mod tests {
             assert_eq!(run_sql(&app, &ann, "SELECT count(*) FROM ice").await.unwrap(), "1", "its own again");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15347,7 +15347,7 @@ mod tests {
     /// format 29 first; a node from before refuses it, and the table reads empty.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_made_using_iceberg_is_its_first_metadata_and_reads_empty() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             const MAKE: &str = "CREATE TABLE ice (a INT, b TEXT) USING iceberg";
@@ -15380,7 +15380,7 @@ mod tests {
             assert!(!run_sql(&app, &node, "SHOW CREATE TABLE own").await.unwrap().contains("USING"));
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15392,7 +15392,7 @@ mod tests {
     /// behind), a name that is there; by the leader, a definition whose file changed since its check (40001) or names another folder.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_another_engine_wrote_in_the_lake_is_registered_on_its_metadata_file() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             // (an engine's table in data/ev/: one made here, its entry then taken out of the catalog, its files left as they are)
@@ -15492,7 +15492,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ev2").await.unwrap(), "4");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15518,7 +15518,7 @@ mod tests {
     /// folder again (its `rf/` record goes). A DROP … PURGE deletes the folder whole, as an own table's drop does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_registered_tables_drop_hands_its_folder_back_and_purge_deletes_it() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let hadoop = engine_table(&app, "ev", "(1, 'a'), (2, 'b'), (3, 'c')").await;
@@ -15554,7 +15554,7 @@ mod tests {
             assert!(lake.cat.get::<crate::ddl::Released>(&crate::ddl::released_key("ew")).await.unwrap().is_none(), "and hands nothing back");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15562,7 +15562,7 @@ mod tests {
     /// round, and the round's other expiry (a plain table's drop) goes on; once every node knows `RELEASED`, the next round hands it back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_registered_tables_drop_waits_for_every_node_to_know_its_format_and_the_round_goes_on() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let hadoop = engine_table(&app, "ev", "(1, 'a'), (2, 'b'), (3, 'c')").await;
@@ -15592,7 +15592,7 @@ mod tests {
             assert!(crate::format::of(&lake.cat).await.unwrap().format >= crate::format::RELEASED, "the lake is at that format");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15600,7 +15600,7 @@ mod tests {
     /// doesn't name, a day old, alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_registered_tables_folder_keeps_an_object_its_chain_doesnt_name() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let hadoop = engine_table(&app, "ev", "(1, 'a'), (2, 'b'), (3, 'c')").await;
@@ -15614,7 +15614,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM r").await.unwrap(), "4", "the table reads its rows");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15622,7 +15622,7 @@ mod tests {
     /// (its newest metadata went with the folder).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_own_tables_folder_is_not_registered_before_or_after_its_drop_expires() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (id BIGINT, name TEXT) USING iceberg").await.unwrap();
@@ -15640,14 +15640,14 @@ mod tests {
             assert!(after.is_err(), "its metadata is gone with the folder: {after:?}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
     /// M5: the REST drop (`DELETE …/tables/{table}`, Iceberg's) hands a registered table's folder back, unless `purgeRequested=true`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rest_drop_hands_a_registered_tables_folder_back_unless_purge_is_requested() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let (kept, purged) = (engine_table(&app, "ej", "(1, 'a')").await, engine_table(&app, "ek", "(2, 'b')").await);
@@ -15669,7 +15669,7 @@ mod tests {
             assert!(under(&app, "data/ek").await.is_empty(), "a DELETE with purgeRequested=true deletes its folder whole");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15677,7 +15677,7 @@ mod tests {
     /// table, a CLONE or a replace) is refused (0A000) before the lake is raised, and makes no table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_create_using_iceberg_refuses_what_its_metadata_doesnt_hold_yet() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in [
@@ -15725,7 +15725,7 @@ mod tests {
             assert!(format!("{e:#}").contains("ice's versions are kept by iceberg"), "{e:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15734,7 +15734,7 @@ mod tests {
     /// CREATE TABLE there is still an own table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_made_through_the_iceberg_catalog_is_pondras_whatever_its_schemas_default() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
@@ -15754,7 +15754,7 @@ mod tests {
             assert_eq!(kept_as(&app, "s.t").await.as_deref(), Some("iceberg"));
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15762,7 +15762,7 @@ mod tests {
     /// partitioned and clustered by that column (audit 12-19, the doors' quotes: the door wrote `its`, another column or none).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_column_with_a_quote_in_its_name_partitions_and_sorts_a_table_made_through_the_iceberg_catalog() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
@@ -15778,7 +15778,7 @@ mod tests {
             assert_eq!((meta.partition.as_deref(), meta.cluster.as_slice()), (Some("day(it's)"), ["it's".to_string()].as_slice()));
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15787,7 +15787,7 @@ mod tests {
     /// the table once the first is in, is a 409 the engine sends again, and the table's cluster_by is the one taken.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_engines_changes_of_a_tables_sort_order_from_one_version_take_one() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
@@ -15806,7 +15806,7 @@ mod tests {
             assert_eq!(meta.cluster, [if a.is_ok() { "a" } else { "b" }], "the order taken");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15817,7 +15817,7 @@ mod tests {
     /// the transaction's till its COMMIT (a second ALTER of it takes it again as its own), and the door's change goes in once it ends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_statements_change_of_a_tables_definition_waits_for_the_doors_and_holds_its_lock_till_its_commit() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE SCHEMA s").await.unwrap();
@@ -15850,7 +15850,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(b) + count(c) + count(d) FROM s.t").await.unwrap(), "0", "its columns");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -15861,7 +15861,7 @@ mod tests {
     /// to it stays open past the shorter limit it began with.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sessions_idle_in_transaction_session_timeout_ends_its_idle_transaction() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
@@ -15895,7 +15895,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t").await.unwrap(), "4", "the idle ones' writes dropped");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16268,7 +16268,7 @@ mod tests {
     /// starts when its last message ends, and a session that waits for its client ends as it did (25P03).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_answering_its_client_is_not_idle_in_its_transaction() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
@@ -16291,7 +16291,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "25P03", "{e:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16299,7 +16299,7 @@ mod tests {
     /// that is there keeps its own format, and a database's default is stored (the lake raised first, `ddl::own_default`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_default_table_format_of_iceberg_makes_a_plain_create_iceberg_s_but_no_temporary_table_or_view() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             let here = crate::ddl::lake_name(&app.lake);
@@ -16330,7 +16330,7 @@ mod tests {
             assert_eq!(kept_as(&app, "e").await, None);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16338,7 +16338,7 @@ mod tests {
     #[cfg(feature = "doors")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_spec_over_http_is_refused_what_create_using_iceberg_refuses_in_the_same_words() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             for sql in [
@@ -16374,7 +16374,7 @@ mod tests {
             assert!(crate::format::of(&lake.cat).await.unwrap().format < crate::format::OWN_TABLES);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16383,7 +16383,7 @@ mod tests {
     #[cfg(feature = "doors")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_spec_over_http_takes_its_schemas_default_table_format_as_create_does() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE SCHEMA s WITH (default_table_format = 'iceberg')").await.unwrap();
@@ -16397,7 +16397,7 @@ mod tests {
             assert_eq!(kept_as(&app, "s.c").await, None);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16406,7 +16406,7 @@ mod tests {
     /// and others not is 40001, nothing moved.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_tables_pointer_moves_only_from_where_it_is_and_once_a_job() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16449,7 +16449,7 @@ mod tests {
             assert_eq!(out["at"], next.as_str(), "{out}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16459,7 +16459,7 @@ mod tests {
     async fn rows_through_the_log_into_an_own_table_are_refused_by_the_leader() {
         use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray};
         use datafusion::arrow::record_batch::RecordBatch;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16482,7 +16482,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0", "no row landed");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16490,7 +16490,7 @@ mod tests {
     /// the rows' and its manifests', and a query's rows from an own table of this lake go in too (I9d, `write_outside::own`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_insert_into_an_own_iceberg_table_is_its_next_snapshot_on_its_metadata_chain() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16549,7 +16549,7 @@ mod tests {
             std::fs::remove_dir_all(&outside).ok();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16557,7 +16557,7 @@ mod tests {
     /// `pondra.loads` names it, and a run again loads nothing and says so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn copy_into_an_own_iceberg_table_keeps_its_load_record() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16575,7 +16575,7 @@ mod tests {
             std::fs::remove_dir_all(&outside).ok();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16583,7 +16583,7 @@ mod tests {
     /// WHERE the same; CREATE … AS makes an own table with its rows (I9d).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_is_truncated_by_a_snapshot_of_no_files_and_made_with_create_as() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16611,7 +16611,7 @@ mod tests {
             assert_eq!(m["snapshots"].as_array().unwrap().len(), 1);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16619,7 +16619,7 @@ mod tests {
     /// (I9d: the leader moves the pointer on top of each other's, `write_iceberg::written`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_inserts_into_an_own_iceberg_table_all_land_and_a_job_lands_once() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -16650,7 +16650,7 @@ mod tests {
             assert_eq!(m["snapshots"].as_array().unwrap().len(), 5);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16658,7 +16658,7 @@ mod tests {
     /// (12-13 audit M1, `write_outside::Fit`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_rows_meet_its_held_types_and_enum_labels_as_a_lake_tables_do() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let cols = "(id uuid, j jsonb, v varchar(3), m ENUM('a','b'))";
@@ -16693,7 +16693,7 @@ mod tests {
             assert!(format!("{e:#}").contains("icei's versions are kept by iceberg") && format!("{e:#}").contains("a column of type INET"), "{e:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16701,7 +16701,7 @@ mod tests {
     /// replaced, the one its commit was made on (12-13 audit L13, `write_iceberg::written`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_truncate_of_an_own_iceberg_table_answers_the_rows_of_the_snapshot_it_replaced() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -16726,14 +16726,14 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "0");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
     /// A metadata file put beside an own table's pointer, with a version hint, is never read: the table is what its entry names (I9d).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_metadata_file_put_beside_an_own_tables_pointer_is_never_read() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -16752,7 +16752,7 @@ mod tests {
             assert_eq!(m["snapshots"].as_array().unwrap().len(), 2);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16760,7 +16760,7 @@ mod tests {
     /// INSERT right, not the SELECT one (I9d, `write::own_target`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_update_delete_and_transactions_stay_refused_and_its_insert_takes_the_insert_right() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16783,7 +16783,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16791,7 +16791,7 @@ mod tests {
     /// runs as one, TRUNCATE beside another table, and a row door's load (`writer::door_rules`), not `rules()`'s words.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_refusals_name_it_and_what_it_doesnt_take() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16820,7 +16820,7 @@ mod tests {
             assert!(text.contains("ice's versions are kept by iceberg") && text.contains("row door"), "{text}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16828,7 +16828,7 @@ mod tests {
     /// DROP keeps an own table's folder as it is, its rows_in_files unknown; UNDROP brings it back with its pointer and folder.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_dropped_comes_back_with_its_pointer_and_its_folder() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16856,7 +16856,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -16865,7 +16865,7 @@ mod tests {
     /// and goes whole when the drop expires; a Pondra table's files stay until the sweep, and so does an external table's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_folder_stays_while_its_drop_is_kept_and_goes_whole_when_it_expires() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16908,7 +16908,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -16916,7 +16916,7 @@ mod tests {
     /// An external table's files stay through its drop and the drop's expiry (its `dk/` record only goes).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_external_tables_files_stay_through_its_drop_and_the_drops_expiry() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let dir = std::env::temp_dir().join(format!("pondra-i9e-{}", uuid::Uuid::new_v4().simple()));
@@ -16936,7 +16936,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -16944,7 +16944,7 @@ mod tests {
     /// RENAME of an own table keeps its pointer, folder, grants and inserts (no code: the rename moves the whole entry).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_renamed_keeps_its_pointer_folder_and_grants_and_takes_inserts() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -16969,7 +16969,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -16978,7 +16978,7 @@ mod tests {
     /// a folder read takes it, as DuckDB does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_tables_version_hint_names_the_metadata_its_entry_names() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -16988,7 +16988,7 @@ mod tests {
             assert_eq!(hint, pointer.rsplit('/').next().unwrap().trim_end_matches(".metadata.json"), "{pointer}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -17046,7 +17046,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_iceberg_reference_tables_read_as_their_expected_rows() {
         use serde_json::Value;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/iceberg-verification/reference-tables");
@@ -17138,7 +17138,7 @@ mod tests {
             .await;
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -17147,7 +17147,7 @@ mod tests {
     /// it reads NULL (it read the old one's values). The reference table of nested types, with its struct's fields renamed.
     #[tokio::test]
     async fn an_iceberg_tables_nested_fields_are_matched_by_their_ids() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let from = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/iceberg-verification/reference-tables/v2/nested-types-parquet-data");
@@ -17185,7 +17185,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             let _ = std::fs::remove_dir_all(&to);
-        })
+        }
         .await
     }
 
@@ -17195,7 +17195,7 @@ mod tests {
     /// Iceberg lets it: its type no longer says a value can hide there, so its scan pushes them (`scan::ById`).
     #[tokio::test]
     async fn a_field_of_a_null_struct_is_null() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/iceberg-verification/reference-tables/v2/nested-types-parquet-data");
@@ -17238,7 +17238,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             let _ = std::fs::remove_dir_all(&loose);
-        })
+        }
         .await
     }
 
@@ -17246,7 +17246,7 @@ mod tests {
     /// the current one, and `read_iceberg::metadata` reads the hint's file before it picks the highest-numbered one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_folder_read_of_an_own_table_answers_its_commits_not_an_orphan_above_them() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -17260,7 +17260,7 @@ mod tests {
             assert_eq!(read, "1", "the row it committed, not the orphan's empty table");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -17269,7 +17269,7 @@ mod tests {
     /// (`ddl::give_out` writes it after its commit).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_given_out_to_iceberg_hints_its_own_metadata_not_its_published_version() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
@@ -17286,7 +17286,7 @@ mod tests {
             assert_eq!(&app.lake.object(&published).await.unwrap()[..], stem.as_bytes(), "the published version's hint is the one put over: {pointer}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -17294,7 +17294,7 @@ mod tests {
     /// `table_formats::put_hint`'s re-read, which finds the entry gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_tables_version_hint_goes_with_it_when_purged() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -17313,7 +17313,7 @@ mod tests {
             assert!(!left.iter().any(|f| f.ends_with("version-hint.text")), "{left:?}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -17322,7 +17322,7 @@ mod tests {
     /// A purge keeps the folder for none (`ddl::keeping_folder`), nor does a drop past its time.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_tables_version_hint_written_after_a_plain_drop_stays_for_undrop() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -17344,14 +17344,14 @@ mod tests {
             assert!(crate::ddl::keeping_folder(&app.lake, "ice0").await.unwrap().is_none(), "nor a drop past its time");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
     /// PURGE of an own table isn't undropped, and its folder goes at the next round (`set_aside` keeps it for none).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_purged_isnt_undropped_and_its_folder_goes_at_the_next_round() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -17372,7 +17372,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -17380,7 +17380,7 @@ mod tests {
     /// An own table is the project's in apply and export: listed, planned as unchanged, and an ALTER of it refused in the plan.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_is_the_projects_table_in_apply_and_export() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -17402,7 +17402,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -17423,7 +17423,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_is_read_at_each_of_its_snapshots_by_id_and_by_time() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -17479,14 +17479,14 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_read_before_its_truncate_has_its_old_rows() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -17515,14 +17515,14 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_made_again_under_its_name_has_no_past_before_it() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -17559,14 +17559,14 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_refuses_a_snapshot_it_doesnt_have() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await.unwrap();
@@ -17583,7 +17583,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -17600,7 +17600,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_objects_stay_flat_over_a_hundred_inserts_once_its_snapshots_expire() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -17652,7 +17652,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -17693,7 +17693,7 @@ mod tests {
     /// and its REST commit read them all, and the upkeep makes one "replace" of them, whose rows, entries and numbers are the same.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_manifests_merge_in_its_upkeep_and_its_rows_stay() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT) USING iceberg").await.unwrap();
@@ -17786,7 +17786,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -17796,7 +17796,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_upkeep_merges_by_its_properties_and_keeps_position_deletes() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT) USING iceberg").await.unwrap();
@@ -17834,7 +17834,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -17843,7 +17843,7 @@ mod tests {
     /// first try's outputs are the merged list's, and the beating INSERT's manifest stays unmerged beside them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_merge_beaten_by_an_insert_is_reused_not_read_again() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT) USING iceberg").await.unwrap();
@@ -17894,7 +17894,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -17904,7 +17904,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_failed_merge_leaves_its_upkeep_going_and_merge_disabled_merges_nothing() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT) USING iceberg").await.unwrap();
@@ -17949,14 +17949,14 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_snapshot_at_a_pinned_moment_is_kept_and_read_at_it() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let before_ms = crate::log::now_ms();
@@ -18010,14 +18010,14 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_table_read_before_its_oldest_kept_snapshot_is_refused() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -18063,7 +18063,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -18075,7 +18075,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_insert_landing_while_an_own_iceberg_tables_upkeep_reads_wins_and_the_upkeep_goes_again() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -18129,14 +18129,14 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_hourly_round_upkeeps_live_own_iceberg_tables_and_leaves_a_dropped_one_whole() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg WITH (retention = '0 seconds')").await.unwrap();
@@ -18165,7 +18165,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -18177,7 +18177,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_orphans_go_once_a_day_old_and_nothing_its_snapshots_name_goes() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a INT) USING iceberg").await.unwrap();
@@ -18226,7 +18226,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -18250,7 +18250,7 @@ mod tests {
     /// An INSERT into an own Iceberg table in a transaction is read by it, and its pointer moves once, at COMMIT.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_inserts_in_a_transaction_are_read_by_it_and_land_at_its_commit_in_one_move() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             own_out(&app, "CREATE TABLE ice (a INT, b TEXT) USING iceberg").await;
             let (p0, _) = own_metadata(&app, "ice").await;
@@ -18294,7 +18294,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -18302,7 +18302,7 @@ mod tests {
     /// A rolled-back INSERT leaves the pointer where it was, and a savepoint keeps what came before it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_inserts_rolled_back_leave_its_pointer_and_a_savepoint_keeps_what_came_before() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
             let (p0, _) = own_metadata(&app, "ice").await;
@@ -18330,7 +18330,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -18338,7 +18338,7 @@ mod tests {
     /// A transaction's writes to an own Iceberg table and to a Pondra table land together at its COMMIT, and read each other before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transaction_writing_own_iceberg_tables_and_a_pondra_table_commits_them_together() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
             own_out(&app, "CREATE TABLE ice2 (a INT) USING iceberg").await;
@@ -18359,7 +18359,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -18367,7 +18367,7 @@ mod tests {
     /// An own table whose pointer another write moved while a transaction ran refuses its COMMIT with 40001, and nothing lands.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_iceberg_tables_pointer_moved_while_a_transaction_ran_refuses_its_commit_and_nothing_lands() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
             own_out(&app, "CREATE TABLE p (a INT)").await;
@@ -18391,7 +18391,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -18399,7 +18399,7 @@ mod tests {
     /// What an own Iceberg table still refuses in a transaction is refused by name, and the transaction's writes to it are undone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_an_own_iceberg_table_still_refuses_in_a_transaction_is_refused_by_name() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
             let (p0, _) = own_metadata(&app, "ice").await;
@@ -18429,7 +18429,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -18437,7 +18437,7 @@ mod tests {
     /// A COMMIT sent again moves an own table's pointer once and answers duplicate; a COMMIT from a pointer that moved is 40001.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_commit_sent_again_moves_an_own_tables_pointer_once_and_a_stale_one_is_refused() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             own_out(&app, "CREATE TABLE ice (a INT) USING iceberg").await;
             let (p0, _) = own_metadata(&app, "ice").await;
@@ -18479,7 +18479,7 @@ mod tests {
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -18490,7 +18490,7 @@ mod tests {
     /// its next snapshot; a give-out again changes nothing, SET USING pondra is refused by name, and UNDROP never takes what it kept aside.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_given_to_iceberg_reads_its_rows_and_takes_inserts_as_snapshots() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let give = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
@@ -18545,7 +18545,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -18553,7 +18553,7 @@ mod tests {
     /// made here are refused in CREATE … USING's words; SET USING is said with SET, alone, of a table that is there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn alter_table_set_using_takes_each_format_by_name() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE p (a INT)").await.unwrap();
@@ -18574,7 +18574,7 @@ mod tests {
             assert!(crate::format::of(&app.lake.cat).await.unwrap().format < crate::format::OWN_TABLES, "nothing raised the lake");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -18582,7 +18582,7 @@ mod tests {
     /// does (unchanged), and the statement runs through the door (its refusals first, then the reader), not main's parser alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn set_access_method_heap_runs_as_set_using_pondra_does() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE r (a INT)").await.unwrap();
@@ -18597,7 +18597,7 @@ mod tests {
             assert_eq!(kept_as(&app, "r").await, None);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -18606,7 +18606,7 @@ mod tests {
     /// stays Pondra's, and the lake isn't raised.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn alter_table_set_using_iceberg_refuses_what_it_cant_give_yet() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for (made, says) in [
@@ -18658,7 +18658,7 @@ mod tests {
             assert!(format!("{e:#}").contains("ice's versions are kept by iceberg") && format!("{e:#}").contains("an index on it isn't taken yet"), "{e:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -18666,7 +18666,7 @@ mod tests {
     /// orphan sweep (its folder is its format's), its own upkeep and orphan pass a day on (its chain names them).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_given_to_iceberg_keeps_its_files_through_tiering_retention_and_the_orphan_passes() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE t (a INT)", "INSERT INTO t VALUES (1), (2)", "tier", "INSERT INTO t VALUES (3)", "tier", "DELETE FROM t WHERE a = 1", "tier"] {
@@ -18697,14 +18697,14 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t ORDER BY a").await.unwrap(), "2\n3\n4");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
     /// I12a: two give-outs of one table at once give it once: the leader's lock takes them in turn, and the second finds it given.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_give_outs_at_once_give_the_table_once() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
@@ -18717,7 +18717,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t ORDER BY a").await.unwrap(), "1\n2");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -18727,7 +18727,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transaction_committed_while_a_give_out_writes_its_files_ends_and_its_row_is_given_too() {
         use std::ops::ControlFlow::{Break, Continue};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (a INT)").await.unwrap();
@@ -18744,7 +18744,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t ORDER BY a").await.unwrap(), "1\n2", "the row committed in its gap, given with the rest");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -18754,7 +18754,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_given_to_iceberg_is_read_as_it_was_before() {
         use crate::users::{Access, Grant, On};
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let mut seen = vec![]; // (each statement's version and time)
@@ -18791,7 +18791,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT a, b FROM t ORDER BY a").await.unwrap(), "2 w\n3 z\n4 u", "its folder stays: the table uses it");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -18799,7 +18799,7 @@ mod tests {
     /// table given out and dropped with PURGE keeps its folder while what it kept aside is kept, and the folder goes whole once that expires.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_a_give_out_kept_aside_stays_while_it_is_kept() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             async fn aside_of(app: &crate::app::App, name: &str) -> String {
@@ -18844,7 +18844,7 @@ mod tests {
             assert!(under(&app, &folder_u).await.is_empty(), "its folder goes whole once nothing keeps it");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -18931,7 +18931,7 @@ mod tests {
     /// `table pm`), and no `role public`. Every kind the listing has is made here, and `list` keeps the families' order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn current_reads_the_listing_and_says_what_the_scans_said() {
-        crate::auth::as_node(async {
+        async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -19024,7 +19024,7 @@ mod tests {
                 assert!(families.contains(&f), "a {f} is listed: {families:?}");
             }
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await
         .unwrap();
     }
@@ -19139,7 +19139,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_commits_to_an_own_table_are_verified_and_taken() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
@@ -19224,7 +19224,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "4", "nothing the refusals asked went in");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19235,7 +19235,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_own_table_gains_columns_through_the_door_and_add_columns() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
@@ -19284,7 +19284,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice WHERE d IS NULL").await.unwrap(), "2");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19293,7 +19293,7 @@ mod tests {
     /// (An own table takes no CHECK, so that rule has no case here.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_files_are_refused_where_an_own_tables_values_need_a_row_read() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ids (id uuid, v BIGINT) USING iceberg").await.unwrap();
@@ -19305,7 +19305,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ids").await.unwrap(), "0", "nothing the refusal asked went in");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19315,7 +19315,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_commit_to_an_own_table_asks_the_rights_of_what_it_does() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
@@ -19349,7 +19349,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19359,7 +19359,7 @@ mod tests {
     /// that lets main's files go without carrying them deletes rows, which INSERT alone doesn't take (403).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_existing_entry_is_a_file_of_the_tables_as_main_has_it() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
@@ -19416,7 +19416,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "4");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19427,7 +19427,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_manifest_list_lists_mains_manifests_as_main_does() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
@@ -19471,7 +19471,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "3");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19480,7 +19480,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_schema_is_a_new_one_with_each_field_id_once() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
@@ -19507,7 +19507,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(c) FROM ice").await.unwrap(), "0");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19518,7 +19518,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_commit_without_a_snapshot_is_applied_each_time_and_refused_by_name() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
@@ -19546,7 +19546,7 @@ mod tests {
             assert!(status == 400 && said.contains("a minute off"), "{status}: {said}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19555,7 +19555,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_change_sent_again_once_it_landed_is_done_once() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
@@ -19579,7 +19579,7 @@ mod tests {
             assert!(format!("{err:#}").starts_with(&format!("{path}: 67108865 bytes, over the 64 MB")), "{err:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19589,7 +19589,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_engines_statistics_of_an_own_table_are_taken_and_go_with_their_snapshot() {
         use serde_json::json;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ice (a BIGINT, b TEXT) USING iceberg").await.unwrap();
@@ -19630,7 +19630,7 @@ mod tests {
             assert_eq!(stats(&next).iter().map(|s| s["snapshot-id"].clone()).collect::<Vec<_>>(), [second]);
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19638,7 +19638,7 @@ mod tests {
     /// meanwhile makes it 409 and neither table changes; prepared again on the tables as they are, both move.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transaction_moves_own_tables_pointers_together() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for t in ["one", "two"] {
@@ -19697,7 +19697,7 @@ mod tests {
             assert_eq!(own_metadata(&app, "one").await.1["properties"]["owner"], "data-team");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 

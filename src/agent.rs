@@ -242,7 +242,7 @@ mod tests {
     async fn a_name_of_an_agent_branch_is_the_nodes_for_a_login_user_only() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-agent-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        crate::auth::as_node(async {
+        async {
             for sql in ["CREATE USER bot PASSWORD 'long enough'", "CREATE ROLE helper"] {
                 let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(sql) else { panic!("{sql}") };
                 for d in ds {
@@ -255,7 +255,7 @@ mod tests {
             assert!(reserved(&lake, "other_agent").await.is_ok());
             assert!(reserved(&lake, "bot").await.is_ok(), "the user's own name is not its branch's");
             Ok::<(), anyhow::Error>(())
-        })
+        }
         .await?;
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);

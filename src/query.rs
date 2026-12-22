@@ -3912,7 +3912,7 @@ mod tests {
     /// staged table named quoted. Only what it reads is registered, where the scan registered every word's table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_statement_reads_the_tables_it_names_and_plans_as_the_scan_did() -> anyhow::Result<()> {
-        crate::auth::as_node(async move { // (planned as the node's own work)
+        async move { // (planned as the node's own work)
             use super::*;
             use crate::ddl::{apply, Ddl};
             use crate::store::Lake;
@@ -3988,14 +3988,14 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
     /// A lake attached as `ext` is read for what a statement names there (`mentioned.rs`): `ext.t`, `ext.s.u`, a view of it
     /// and the tables that view reads. A statement that names it only in a string reads nothing of it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_attached_lake_is_read_for_what_a_statement_names_there() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use crate::ddl::{apply, Ddl};
             use std::collections::BTreeSet;
@@ -4031,7 +4031,7 @@ mod tests {
             other.cat.close().await?;
             let _ = (std::fs::remove_dir_all(&here), std::fs::remove_dir_all(&there));
             Ok(())
-        })
+        }
         .await
     }
     /// What a statement pays for its session, part by part (step 8's session tiers): a measure run by hand, never a check.
@@ -4039,7 +4039,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn what_a_session_costs() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             let dir = std::env::temp_dir().join(format!("pondra-costs-{}", uuid::Uuid::new_v4()));
             let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
@@ -4095,7 +4095,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 
@@ -4105,7 +4105,7 @@ mod tests {
     /// One with a built-in's name is in every statement's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_statement_has_the_lakes_own_functions_it_names() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use datafusion::execution::FunctionRegistry;
             let url = format!("memory://named-functions-{}", uuid::Uuid::new_v4().simple());
@@ -4138,7 +4138,7 @@ mod tests {
             assert_eq!(ctx.udf("abs")?.signature().volatility, datafusion::logical_expr::Volatility::Volatile, "the Flight function, in a statement that names no abs");
             lake.cat.close().await?;
             Ok(())
-        })
+        }
         .await
     }
 
@@ -4147,7 +4147,7 @@ mod tests {
     /// back to whole (M8 piece 3; `pg_catalog`'s test: its catalog in such a session).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_sees_what_its_scope_may_and_one_without_a_scope_nothing() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use crate::rights::Scope;
             let dir = std::env::temp_dir().join(format!("pondra-scoped-{}", uuid::Uuid::new_v4()));
@@ -4171,7 +4171,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
     /// A probe that reads no rows (`LIMIT 0`, `WHERE 1=0`, a join on FALSE) of a table its reader reads in part keeps its
@@ -4180,7 +4180,7 @@ mod tests {
     /// and for a reader of the whole table the probe is still planned with no scan.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_probe_of_no_rows_is_refused_the_columns_its_reader_may_not_read() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use crate::rights::Scope;
             use crate::users::{Access, Grant, On};
@@ -4226,7 +4226,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
     /// A table read under its reader's grant's filter on its rows (step 6 piece 5b, `row_scan`): the rows it keeps only, cut
@@ -4239,7 +4239,7 @@ mod tests {
     /// given to the scan under the filter.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_filter_on_rows_shows_its_rows_only_and_nothing_fails_on_one_it_hides() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use crate::rights::Scope;
             use crate::users::{Access, Grant, On};
@@ -4343,7 +4343,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 
