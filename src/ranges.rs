@@ -31,6 +31,10 @@ pub struct Range {
     pub column: String,
     pub lo: Option<String>,
     pub hi: Option<String>,
+    /// The column's type, as `parts` knows it: a coordinator that cuts the range again for a lost member's shares
+    /// (`within`) reads the keys with it. Never sent: a member is told the range's keys as text.
+    #[serde(skip)]
+    pub t: Option<DataType>,
 }
 
 impl Range {
@@ -44,6 +48,17 @@ impl Range {
             (Some(lo), None) => c().gt_eq(value(lo)?),
             (Some(lo), Some(hi)) => c().gt_eq(value(lo)?).and(c().lt(value(hi)?)),
         })
+    }
+
+    /// Share `j` of the `cuts.len() + 1` the cuts make of this range: from its own `lo` (or the cut before), to its own
+    /// `hi` (or the cut after). Only the first share has no `lo`, so only it holds the NULLs.
+    pub fn share(&self, cuts: &[String], j: usize) -> Range {
+        Range {
+            column: self.column.clone(),
+            lo: if j == 0 { self.lo.clone() } else { Some(cuts[j - 1].clone()) },
+            hi: if j == cuts.len() { self.hi.clone() } else { Some(cuts[j].clone()) },
+            t: self.t.clone(),
+        }
     }
 }
 
@@ -81,6 +96,30 @@ struct Span {
     lo: ScalarValue,
     hi: ScalarValue,
     nulls: bool,
+    /// The piece's bytes, as `cuts` and `cost` spread them (`clipped` shrinks them to the part kept).
+    bytes: u64,
+}
+
+impl Span {
+    /// The part of it in [lo, hi) (`within`): None when its keys lie past the range, though its NULLs be the first range's: they
+    /// say nothing of where to cut. For whole numbers the keys are cut to the range, and the bytes shrink with them (at least
+    /// 1), as `cuts` and `cost` spread a piece's whole numbers evenly over its range; other types keep theirs, their cuts
+    /// being where a piece starts.
+    fn clipped(mut self, lo: Option<&ScalarValue>, hi: Option<&ScalarValue>) -> Option<Span> {
+        if hi.is_some_and(|h| self.lo >= *h) || lo.is_some_and(|l| self.hi < *l) {
+            return None;
+        }
+        if self.lo.data_type().is_integer() {
+            let (a, b) = (int(&self.lo)?, int(&self.hi)?);
+            let from = lo.and_then(int).map_or(a, |l| a.max(l));
+            let to = hi.and_then(int).map_or(b, |h| b.min(h - 1));
+            let share = (to - from + 1) as f64 / (b - a + 1) as f64;
+            self.bytes = ((self.bytes as f64 * share) as u64).max(1);
+            self.lo = ScalarValue::Int64(Some(from)).cast_to(&self.lo.data_type()).ok()?;
+            self.hi = ScalarValue::Int64(Some(to)).cast_to(&self.hi.data_type()).ok()?;
+        }
+        Some(self)
+    }
 }
 
 /// A table's pieces: its files, and its manifests whole when there are enough of them to go
@@ -102,7 +141,7 @@ async fn pieces(lake: &Lake, meta: &TableMeta, n: usize) -> Result<Vec<Piece>> {
 fn spans(pieces: &[Piece], column: &str, t: &DataType) -> Option<Vec<Span>> {
     let mut out: Vec<Span> = pieces.iter().map(|p| {
         let (lo, hi) = p.ranged().range(column, t)?;
-        Some(Span { piece: p.clone(), lo, hi, nulls: p.nulls(column) })
+        Some(Span { piece: p.clone(), lo, hi, nulls: p.nulls(column), bytes: p.bytes() })
     }).collect::<Option<_>>()?;
     out.sort_by(|a, b| a.lo.partial_cmp(&b.lo).unwrap_or(Ordering::Equal));
     Some(out)
@@ -112,10 +151,10 @@ fn spans(pieces: &[Piece], column: &str, t: &DataType) -> Option<Vec<Span>> {
 /// starts, or — for whole numbers, when a piece is too big to leave whole — inside it, as if its
 /// values were spread evenly.
 fn cuts(spans: &[Span], n: usize) -> Option<Vec<ScalarValue>> {
-    let total: u64 = spans.iter().map(|s| s.piece.bytes()).sum();
+    let total: u64 = spans.iter().map(|s| s.bytes).sum();
     let (mut out, mut before): (Vec<ScalarValue>, u64) = (vec![], 0);
     for s in spans {
-        let bytes = s.piece.bytes();
+        let bytes = s.bytes;
         while out.len() + 1 < n {
             let want = total * (out.len() as u64 + 1) / n as u64; // (bytes before the next cut)
             let cut = match want {
@@ -149,11 +188,11 @@ fn int(v: &ScalarValue) -> Option<i64> {
 /// (splitting a piece's whole numbers evenly over its range).
 fn cost(spans: &[Span], cuts: &[ScalarValue]) -> (f64, f64) {
     let n = cuts.len() + 1;
-    let total: u64 = spans.iter().map(|s| s.piece.bytes()).sum();
+    let total: u64 = spans.iter().map(|s| s.bytes).sum();
     let (mut read, mut kept) = (0f64, vec![0f64; n]);
     for s in spans {
         let nodes: Vec<usize> = (0..n).filter(|&i| overlaps(s, cuts, i)).collect();
-        read += (s.piece.bytes() * nodes.len() as u64) as f64;
+        read += (s.bytes * nodes.len() as u64) as f64;
         let (lo, hi) = (int(&s.lo), int(&s.hi));
         for &i in &nodes {
             let share = match (lo, hi) {
@@ -164,7 +203,7 @@ fn cost(spans: &[Span], cuts: &[ScalarValue]) -> (f64, f64) {
                 }
                 _ => 1.0 / nodes.len() as f64,
             };
-            kept[i] += s.piece.bytes() as f64 * share;
+            kept[i] += s.bytes as f64 * share;
         }
     }
     (read / total as f64, kept.iter().cloned().fold(0.0, f64::max) / total as f64)
@@ -174,8 +213,8 @@ fn cost(spans: &[Span], cuts: &[ScalarValue]) -> (f64, f64) {
 /// which both nodes read — and nothing more, which is what files that each hold a narrow range of
 /// the key give. (Files holding all of it would be read by every node.)
 fn straddled(spans: &[Span], n: usize) -> f64 {
-    let total: u64 = spans.iter().map(|s| s.piece.bytes()).sum();
-    let biggest = spans.iter().map(|s| s.piece.bytes()).max().unwrap_or(0);
+    let total: u64 = spans.iter().map(|s| s.bytes).sum();
+    let biggest = spans.iter().map(|s| s.bytes).max().unwrap_or(0);
     1.0 + (n - 1) as f64 * biggest as f64 / total.max(1) as f64 + 0.01
 }
 
@@ -250,7 +289,109 @@ pub async fn parts(lake: &Lake, meta: &TableMeta, table: &str, scheme: &Scheme, 
                 Piece::Sealed(m) => part.manifests.push(m.clone()),
             }
         }
-        part.range = Some(Range { column: column.clone(), lo: (i > 0).then(|| cuts[i - 1].clone()), hi: (i + 1 < n).then(|| cuts[i].clone()) });
+        let lo = (i > 0).then(|| cuts[i - 1].clone());
+        let hi = (i + 1 < n).then(|| cuts[i].clone());
+        part.range = Some(Range { column: column.clone(), lo, hi, t: Some(t.clone()) });
         part
     }).collect())
+}
+
+/// Where to cut the range a lost member's `parts` share into `k`, for the live members that each play a share of its scans:
+/// at the `k - 1` keys that split its biggest table's bytes in the range evenly (`cuts`), the same keys for every table, so
+/// what met in the range meets in each share. None: too few distinct keys to go round.
+pub fn within(parts: &[&Part], k: usize) -> Option<Vec<String>> {
+    let biggest = parts.iter().max_by_key(|p| part_bytes(p))?;
+    let r = biggest.range.as_ref()?;
+    let t = r.t.as_ref()?;
+    let lo = r.lo.as_ref().map(|s| ScalarValue::try_from_string(s.clone(), t)).transpose().ok()?;
+    let hi = r.hi.as_ref().map(|s| ScalarValue::try_from_string(s.clone(), t)).transpose().ok()?;
+    let files = biggest.files.iter().cloned().map(Piece::File);
+    let pieces: Vec<Piece> = files.chain(biggest.manifests.iter().cloned().map(Piece::Sealed)).collect();
+    let clip = |s: Span| s.clipped(lo.as_ref(), hi.as_ref());
+    let kept: Vec<Span> = spans(&pieces, &r.column, t)?.into_iter().filter_map(clip).collect();
+    let cut = cuts(&kept, k)?;
+    let inside = |c: &ScalarValue| lo.as_ref().is_none_or(|l| c > l) && hi.as_ref().is_none_or(|h| c < h);
+    if !cut.iter().all(inside) {
+        return None; // (a cut at the range's end would give a share the next member's rows)
+    }
+    cut.iter().map(crate::manifest::text).collect()
+}
+
+/// A part's bytes in its files and manifests.
+fn part_bytes(p: &Part) -> u64 {
+    p.files.iter().map(|f| f.bytes).sum::<u64>() + p.manifests.iter().map(|m| m.bytes).sum::<u64>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    /// A file holding keys `lo` to `hi` of column `k` (as the catalog keeps them, as text), `bytes` long, and whether it
+    /// holds NULLs.
+    fn file(lo: &str, hi: &str, bytes: u64, nulls: bool) -> DataFile {
+        DataFile {
+            path: format!("{lo}.parquet"),
+            rows: 1,
+            bytes,
+            stats: [("k".to_string(), (lo.to_string(), hi.to_string()))].into_iter().collect(),
+            nulls: Some(if nulls { vec!["k".to_string()] } else { vec![] }),
+            ..Default::default()
+        }
+    }
+
+    /// A part of table `t` holding `files`, ranged over column `k` by `lo` and `hi`.
+    fn ranged(lo: Option<&str>, hi: Option<&str>, t: DataType, files: Vec<DataFile>) -> Part {
+        let range = Range { column: "k".into(), lo: lo.map(String::from), hi: hi.map(String::from), t: Some(t) };
+        Part { table: "t".into(), files, range: Some(range), ..Default::default() }
+    }
+
+    /// A range cut again covers it once: its shares meet end to end, the first `lo` and the last `hi` are the range's own,
+    /// every cut lies strictly inside it, and the shares' keys are about even. Three files of whole numbers, the middle one
+    /// inside the range and the last straddling its end, with the range open below, above, or at both ends. A file kept
+    /// only for its NULLs past the range's end moves no cut; a timestamp column is cut where a file starts; one distinct
+    /// key gives no cut at all.
+    #[test]
+    fn a_range_cut_again_covers_it_once() {
+        let files = || vec![file("0", "99", 100, false), file("100", "199", 100, false), file("200", "299", 100, false)];
+        let key = |s: &Option<String>, unbounded: i64| s.as_ref().map_or(unbounded, |v| v.parse::<i64>().unwrap());
+        for (lo, hi) in [(None, Some("250")), (Some("50"), Some("250")), (Some("50"), None)] {
+            let part = ranged(lo, hi, DataType::Int64, files());
+            let r = part.range.clone().unwrap();
+            let cuts = within(&[&part], 3).expect("a cut for three shares");
+            assert_eq!(cuts.len(), 2, "{cuts:?}");
+            let shares: Vec<Range> = (0..3).map(|j| r.share(&cuts, j)).collect();
+            assert_eq!(shares[0].lo, r.lo, "the first share takes the range's own lo: {shares:?}");
+            assert_eq!(shares[2].hi, r.hi, "the last share takes the range's own hi: {shares:?}");
+            assert!(shares.windows(2).all(|w| w[0].hi == w[1].lo), "the shares meet end to end: {shares:?}");
+            for c in &cuts {
+                let c = c.parse::<i64>().unwrap();
+                assert!(c > key(&r.lo, i64::MIN) && c < key(&r.hi, i64::MAX), "cut {c} lies strictly inside {r:?}");
+            }
+            for s in &shares {
+                let width = key(&s.hi, 300) - key(&s.lo, 0);
+                assert!((60..=90).contains(&width), "about a third of the keys each: {shares:?}");
+            }
+        }
+
+        let mut with_nulls = files();
+        with_nulls.push(file("300", "310", 100, true));
+        let plain = ranged(None, Some("250"), DataType::Int64, files());
+        let kept = ranged(None, Some("250"), DataType::Int64, with_nulls);
+        assert_eq!(within(&[&plain], 2), Some(vec!["124".to_string()]));
+        assert_eq!(within(&[&kept], 2), within(&[&plain], 2), "a NULL-only file past the range's end moves no cut");
+
+        let t = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let stamps = vec![
+            file("2024-01-01T00:00:00", "2024-01-01T23:59:59", 100, false),
+            file("2024-01-02T00:00:00", "2024-01-02T23:59:59", 100, false),
+            file("2024-01-03T00:00:00", "2024-01-03T23:59:59", 100, false),
+        ];
+        let cut = within(&[&ranged(None, None, t.clone(), stamps)], 2).expect("a cut where a file starts");
+        let at = |s: &str| ScalarValue::try_from_string(s.to_string(), &t).unwrap();
+        assert_eq!(at(cut[0].as_str()), at("2024-01-03T00:00:00"), "{cut:?}");
+
+        let same = vec![file("5", "5", 100, false), file("5", "5", 100, false), file("5", "5", 100, false)];
+        assert_eq!(within(&[&ranged(None, None, DataType::Int64, same)], 3), None, "one distinct key: no cut goes round");
+    }
 }
