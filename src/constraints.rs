@@ -242,10 +242,11 @@ pub async fn violations(lake: &Lake, object: &str, c: &Constraint, at: u64) -> R
             if keys.is_empty() || keys.len() != c.columns.len() {
                 return Ok(None);
             }
-            // (a key with some NULL never equals a parent row, so NOT EXISTS holds for it: MATCH SIMPLE counts the rows whose key has none NULL)
+            // (a key with some NULL never equals a parent row, so the join keeps it: MATCH SIMPLE counts the rows whose key has none NULL.
+            // A join, never a subquery's WHERE: there `c.x` would be read in the parent alone first, as the field `x` of its column `c`)
             let given = c.columns.iter().map(|k| format!("c.{} IS NOT NULL", quoted(k))).collect::<Vec<_>>().join(if c.full { " OR " } else { " AND " });
             let same = c.columns.iter().zip(keys).map(|(k, p)| format!("p.{} = c.{}", quoted(p), quoted(k))).collect::<Vec<_>>().join(" AND ");
-            let sql = format!("SELECT count(*) AS n FROM {} AS c WHERE ({given}) AND NOT EXISTS (SELECT 1 FROM {} AS p WHERE {same})", crate::write::sql_name(object), crate::write::sql_name(parent));
+            let sql = format!("SELECT count(*) AS n FROM {} AS c LEFT ANTI JOIN {} AS p ON {same} WHERE ({given})", crate::write::sql_name(object), crate::write::sql_name(parent));
             Ok(Some(counted(lake, &sql, at).await?))
         }
     }
@@ -273,13 +274,15 @@ fn is_point_type(stored: &str) -> bool {
 async fn kept(lake: &Lake, table: &str, meta: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<String>> {
     let on = columns.iter().map(|c| format!("t.{0} = n.{0}", quoted(c))).collect::<Vec<_>>().join(" AND ");
     let given = columns.iter().map(|c| format!("n.{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
-    let mut sql = format!("SELECT {} FROM {} AS t JOIN __pondra_new AS n ON {on} WHERE {given}", columns.iter().map(|c| format!("t.{}", quoted(c))).collect::<Vec<_>>().join(", "), crate::write::sql_name(table));
+    // (a key's new version replaces its row. A join, never a subquery's WHERE: there `t.id` would be read in the new rows alone first,
+    // as the field `id` of a column the user named `t`)
+    let replaced = match meta.key.is_empty() || plain {
+        true => String::new(),
+        false => format!(" LEFT ANTI JOIN __pondra_new AS w ON {}", meta.key.iter().map(|k| format!("w.{0} = t.{0}", quoted(k))).collect::<Vec<_>>().join(" AND ")),
+    };
+    let mut sql = format!("SELECT {} FROM {} AS t JOIN __pondra_new AS n ON {on}{replaced} WHERE {given}", columns.iter().map(|c| format!("t.{}", quoted(c))).collect::<Vec<_>>().join(", "), crate::write::sql_name(table));
     if old.is_some_and(|o| o.num_rows() > 0) {
         sql += &format!(" AND t.{0} NOT IN (SELECT {0} FROM __pondra_old)", crate::text::ROW_ID); // (the rows the change replaces)
-    }
-    if !meta.key.is_empty() && !plain {
-        let same = meta.key.iter().map(|k| format!("w.{0} = t.{0}", quoted(k))).collect::<Vec<_>>().join(" AND ");
-        sql += &format!(" AND NOT EXISTS (SELECT 1 FROM __pondra_new AS w WHERE {same})"); // (a key's new version replaces its row)
     }
     sql += " LIMIT 1";
     let ctx = every_row(lake, &sql, lake.visible()).await?; // (the leader's check: every row, granted or not)

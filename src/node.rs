@@ -18947,4 +18947,35 @@ mod tests {
         })
         .await
     }
+
+    /// The checks of a UNIQUE and of a FOREIGN KEY name a table's columns apart from their own aliases, whatever a user calls
+    /// them: an UPDATE and an upsert of a table with a key, a UNIQUE and a column `t` were refused, as was a FOREIGN KEY to a
+    /// table with a column `c`.
+    #[tokio::test]
+    async fn a_column_named_as_a_checks_own_alias_is_the_tables() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| run_sql(&app, &node, sql);
+            for sql in [
+                "CREATE TABLE a (id BIGINT PRIMARY KEY, u BIGINT UNIQUE, t TEXT, n BIGINT, w TEXT)",
+                "INSERT INTO a VALUES (1, 10, 'x', 1, 'w'), (2, 20, 'y', 2, 'w')",
+                "UPDATE a SET t = 'z', n = 3 WHERE id = 1",
+                "INSERT INTO a VALUES (2, 20, 'q', 4, 'v') ON CONFLICT (id) DO UPDATE SET t = excluded.t",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(run("SELECT id, u, t, n, w FROM a ORDER BY id").await.unwrap(), "1 10 z 3 w\n2 20 q 2 w");
+            let e = run("UPDATE a SET u = 20 WHERE id = 1").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23505", "a value another row has: {e:#}");
+            for sql in ["CREATE TABLE p (id BIGINT PRIMARY KEY, c TEXT)", "INSERT INTO p VALUES (1, 'x')", "CREATE TABLE k (c BIGINT, p TEXT)", "INSERT INTO k VALUES (1, 'a'), (7, 'b'), (NULL, 'c')"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let e = run("ALTER TABLE k ADD CONSTRAINT k_c FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("1 row already there has a key"), "{e:#}");
+            marks.abort();
+        })
+        .await
+    }
 }
