@@ -30,7 +30,7 @@ use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{ClientInfo, ClientPortalStore, ConnectionManager, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
-use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Parse, ParseComplete, PortalSuspended, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
+use pgwire::messages::extendedquery::{Bind, BindComplete, Close, CloseComplete, Describe, Execute, Parse, ParseComplete, PortalSuspended, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
 use pgwire::messages::response::EmptyQueryResponse;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::messages::data::{NoData, ParameterDescription, RowDescription};
@@ -727,17 +727,19 @@ impl Backend {
     /// its statements: their names are this connection's Parses'.
     fn forgotten<S: PortalStore>(&self, store: &S) {
         let Some(f) = self.forget.lock().unwrap().take() else { return };
-        let mut parsed = self.parsed.lock().unwrap();
         match &f {
-            Forget::One(name) => {
-                store.rm_statement(name);
-                parsed.remove(name);
-            }
-            Forget::All | Forget::Everything => parsed.drain().for_each(|n| store.rm_statement(&n)),
+            Forget::One(name) => self.forget_statement(store, name),
+            Forget::All | Forget::Everything => self.parsed.lock().unwrap().drain().for_each(|n| store.rm_statement(&n)),
         }
         if let Forget::Everything = f {
             store.clear_portals();
         }
+    }
+
+    /// Lets the statement a Parse gave `name` go: a DEALLOCATE's, or a Close's.
+    fn forget_statement<S: PortalStore>(&self, store: &S, name: &str) {
+        store.rm_statement(name);
+        self.parsed.lock().unwrap().remove(name);
     }
 
     /// Run one statement the way `POST /sql` does, for a client whose role comes from its user name: in a transaction or
@@ -2588,7 +2590,6 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
-        self.parsed.lock().unwrap().insert(name.clone());
         let mut message = message;
         let read = self.in_language(self.language(), &message.query)?; // (its `$1`s are placeholders in the language's grammar too)
         let translated = read != message.query;
@@ -2601,7 +2602,26 @@ impl ExtendedQueryHandler for Backend {
             }
             None => client.portal_store().put_empty_statement(&name),
         }
+        self.parsed.lock().unwrap().insert(name);
         client.feed(PgWireBackendMessage::ParseComplete(ParseComplete::new())).await?;
+        Ok(())
+    }
+
+    // (Postgres's: one that isn't there is closed all the same. Its answer waits for the Sync, as a Parse's and a Bind's do)
+    async fn on_close<C>(&self, client: &mut C, message: Close) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+        match message.target_type {
+            TARGET_TYPE_BYTE_STATEMENT => self.forget_statement(client.portal_store(), name),
+            TARGET_TYPE_BYTE_PORTAL => client.portal_store().rm_portal(name),
+            kind => return Err(PgWireError::InvalidTargetType(kind)),
+        }
+        client.feed(PgWireBackendMessage::CloseComplete(CloseComplete::new())).await?;
         Ok(())
     }
 

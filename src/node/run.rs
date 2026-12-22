@@ -1469,6 +1469,7 @@ mod tests {
             (bind("", ""), "26000", "unnamed prepared statement does not exist"),
             (('D', b"Ss\0".to_vec()), "26000", "prepared statement \"s\" does not exist"),
             (('D', b"Xs\0".to_vec()), "08P01", "invalid message subtype 88"),
+            (('C', b"Xs\0".to_vec()), "08P01", "invalid message subtype 88"),
         ] {
             let said = wire.ask(&[sent, SYNC]).await;
             let [('E', error)] = &said[..] else { panic!("{words}: {said:?}") };
@@ -1680,7 +1681,7 @@ mod tests {
         wire.close();
     }
 
-    /// Each DEALLOCATE of a Query lets its own statement go.
+    /// Each DEALLOCATE of a Query lets its own statement go. So does a Close, after which a DEALLOCATE finds none.
     #[cfg(unix)]
     #[tokio::test]
     async fn every_deallocate_of_a_query_lets_its_statement_go() {
@@ -1690,6 +1691,8 @@ mod tests {
             (vec![query("DEALLOCATE a; DEALLOCATE b")], "C DEALLOCATE, C DEALLOCATE, Z I"),
             (vec![bind("", "b"), SYNC], "E 26000, Z I"),
             (vec![bind("", "a"), SYNC], "E 26000, Z I"),
+            (vec![parse("c", "SELECT 3", &[]), ('C', b"Sc\0".to_vec()), SYNC], "1, 3, Z I"),
+            (vec![query("DEALLOCATE c")], "E 26000, Z I"),
         ]).await;
         wire.close();
     }
