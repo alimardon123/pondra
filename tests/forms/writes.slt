@@ -244,3 +244,117 @@ query II
 UPDATE r SET (id, s) = (id + 10, '7') WHERE id = 2 RETURNING id, CAST(s AS INT) + 1
 ----
 12 8
+
+# A MERGE's clause that does nothing keeps its rows from the clauses of its kind after it (Postgres's and DuckDB's).
+statement ok
+CREATE TABLE idle (id INT PRIMARY KEY, v INT)
+
+statement ok
+CREATE TABLE idle_src (id INT, v INT)
+
+statement ok
+INSERT INTO idle VALUES (1, 10), (2, 20), (3, 30), (6, 60)
+
+statement ok
+INSERT INTO idle_src VALUES (1, 1), (2, NULL), (4, 4), (5, NULL), (6, 6)
+
+statement count 1
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED AND s.v = 1 THEN DO NOTHING WHEN MATCHED AND s.v IS NULL OR s.id = 1 THEN UPDATE SET v = 99 WHEN NOT MATCHED THEN DO NOTHING
+
+query II
+SELECT id, v FROM idle ORDER BY id
+----
+1 10
+2 99
+3 30
+6 60
+
+statement count 1
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED AND s.v = 4 THEN DO NOTHING WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)
+
+statement count 1
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED AND CASE WHEN s.v = 6 THEN false ELSE true END THEN DO NOTHING WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN DO NOTHING
+
+statement count 0
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN DO NOTHING
+
+# (a clause after one that does nothing on every row of its kind could never run)
+statement error
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED THEN DO NOTHING WHEN MATCHED THEN DELETE
+
+query II
+SELECT id, v FROM idle ORDER BY id
+----
+1 10
+2 99
+3 30
+5 NULL
+
+# UPDATE … FROM and DELETE … USING read several relations, joined as a FROM joins them.
+statement ok
+CREATE TABLE many (id INT, v INT)
+
+statement ok
+CREATE TABLE ma (id INT, x INT)
+
+statement ok
+CREATE TABLE mb (aid INT, y INT)
+
+statement ok
+INSERT INTO many VALUES (1, 0), (2, 0), (3, 0)
+
+statement ok
+INSERT INTO ma VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO mb VALUES (1, 5), (1, 6), (2, 7)
+
+statement count 2
+UPDATE many SET v = a.x + b.y FROM ma a JOIN mb b ON a.id = b.aid WHERE many.id = a.id AND b.y <> 6
+
+query II
+SELECT id, v FROM many ORDER BY id
+----
+1 15
+2 27
+3 0
+
+statement count 2
+UPDATE many AS t SET v = t.v + s.y FROM many c, ma a LEFT JOIN mb b ON a.id = b.aid AND b.y > 6, LATERAL (SELECT max(y) AS y FROM mb WHERE aid = a.id) s WHERE t.id = a.id AND c.id = t.id
+
+query II
+SELECT id, v FROM many ORDER BY id
+----
+1 21
+2 34
+3 0
+
+statement count 1
+DELETE FROM many USING ma, mb WHERE many.id = ma.id AND ma.id = aid AND x + y < 17
+
+query II
+SELECT id, v FROM many ORDER BY id
+----
+2 34
+3 0
+
+# (SQL Server's form names the table that changes in its FROM too)
+statement error SQL Server's: write UPDATE many AS o
+UPDATE o SET v = a.x FROM many AS o JOIN ma AS a ON a.id = o.id
+
+# (round's own type, where the UPDATE reads another table: refused before, for its digits)
+statement ok
+CREATE TABLE cents (id INT, c DECIMAL(10, 2))
+
+statement ok
+INSERT INTO cents VALUES (1, 1.25), (2, 99.99), (3, 0)
+
+statement count 2
+UPDATE cents SET c = round(cents.c / 3, 1) FROM ma WHERE cents.id = ma.id
+
+query IT
+SELECT id, CAST(c AS TEXT) FROM cents ORDER BY id
+----
+1 0.40
+2 33.30
+3 0.00

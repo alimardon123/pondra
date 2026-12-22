@@ -640,14 +640,14 @@ SELECT name, definition FROM pondra.objects WHERE kind = 'index';
 | Insert | `INSERT INTO t [(column, …)] VALUES (…), …` or `INSERT INTO t [(column, …)] SELECT …`; without a column list, a row gives the table's first columns in order and the rest take their `DEFAULT` (NULL if they have none); on a keyed table, a key the table holds (or two rows of one key) is refused with `23505`, the whole statement |
 | Insert, on a key that exists | `INSERT … ON CONFLICT (key) DO NOTHING`, or `… ON CONFLICT (key) DO UPDATE SET column = t.column + excluded.column` (Postgres's) |
 | The same, shorter | `INSERT OR IGNORE INTO t …` (`ON CONFLICT DO NOTHING`), `INSERT OR REPLACE INTO t …` (every column the rows give replaces the row's), as DuckDB and SQLite write them; MySQL's `INSERT IGNORE` too |
-| Update | `UPDATE t SET column = expression [, …] [FROM other o] [WHERE condition]`; several at once, `SET (a, b) = (x, y)`, `= ROW (x, y)` or `= (SELECT x, y …)`, here, in `DO UPDATE SET` and in a `MERGE` |
-| Delete | `DELETE FROM t [USING other o] [WHERE condition]` |
-| Merge | `MERGE INTO t [AS x] USING source [AS s] ON condition WHEN [NOT] MATCHED [BY SOURCE] [AND condition] THEN UPDATE SET … \| DELETE \| INSERT (…) VALUES (…)` |
+| Update | `UPDATE t SET column = expression [, …] [FROM other o [JOIN … \| , …]] [WHERE condition]`; several at once, `SET (a, b) = (x, y)`, `= ROW (x, y)` or `= (SELECT x, y …)`, here, in `DO UPDATE SET` and in a `MERGE` |
+| Delete | `DELETE FROM t [USING other o [JOIN … \| , …]] [WHERE condition]` |
+| Merge | `MERGE INTO t [AS x] USING source [AS s] ON condition WHEN [NOT] MATCHED [BY SOURCE] [AND condition] THEN UPDATE SET … \| DELETE \| INSERT (…) VALUES (…) \| DO NOTHING` |
 
 `UPDATE`, `DELETE` and `MERGE` work on every table, keyed or not. Each is one commit from one snapshot:
 it applies all or nothing, and a `job` id makes a retry a no-op. A row keeps its `_row_id` through a
 change. `MERGE` answers with the rows `updated`, `deleted` and `inserted`; a target row that matches
-two source rows is an error. `UPDATE … FROM` and `DELETE … USING` join the table to another one, and
+two source rows is an error. `UPDATE … FROM` and `DELETE … USING` join the table to one relation or to several, and
 `ON CONFLICT` answers as `MERGE` does. `SET column = DEFAULT` sets the column's default (NULL when it has none), in an `UPDATE`, a `MERGE` and `DO UPDATE SET`. In `DO UPDATE SET`, `t.column` is the row that is there and
 `excluded.column` is the row you sent. MySQL's `ON DUPLICATE KEY UPDATE` is refused by name.
 
