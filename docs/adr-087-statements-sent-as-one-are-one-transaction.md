@@ -63,4 +63,4 @@ they hold lands, and the next begins another.
 - A client that goes before its Sync leaves nothing of its pipeline.
 - A read after a held write runs on its node alone, as in any transaction, where it was spread before.
 - `a_querys_statements_are_all_written_or_none` and `a_pipelines_statements_are_all_written_at_its_sync_or_none` hold
-  each line to what Postgres 16 answers. Invariant 504.
+  each line to what Postgres 16 answers. Invariant 508.

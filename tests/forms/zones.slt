@@ -128,7 +128,7 @@ SELECT TIMESTAMP '2024-03-10 12:00:00' AT TIME ZONE 'Mars/Base'
 statement error 22023
 SELECT TIMESTAMP '2024-03-10 12:00:00' AT TIME ZONE '+05:00'
 
-# A TIMESTAMPTZ is read and written in the session's time zone, whatever type or text meets it (zones.rs, invariant 503):
+# A TIMESTAMPTZ is read and written in the session's time zone, whatever type or text meets it (zones.rs, invariant 507):
 # each answer below is Postgres 16.15's in the same session. What a statement writes:
 statement ok
 SET TIME ZONE 'Asia/Karachi'

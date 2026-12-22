@@ -1708,7 +1708,7 @@ mod tests {
 
     /// What a lake keeps doesn't say what time zone its maker's session was in: a table's column types, a view's rows (worked
     /// out in the node's zone, a rollup's of it among them), and the rows a grant's filter shows, whoever reads them. A query
-    /// in that session reads its own clock, so none is answered from a view of the node's (invariant 503).
+    /// in that session reads its own clock, so none is answered from a view of the node's (invariant 507).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_is_kept_is_in_the_nodes_time_zone_whoever_makes_it() {
         async {

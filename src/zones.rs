@@ -1193,7 +1193,7 @@ mod tests {
     }
 
     /// In any zone a comparison of a TIMESTAMPTZ column with a constant is the bare column with an instant, so files are
-    /// pruned by it and a key is looked up (invariant 503): midnight in Karachi is 19:00 the day before in UTC.
+    /// pruned by it and a key is looked up (invariant 507): midnight in Karachi is 19:00 the day before in UTC.
     #[tokio::test]
     async fn a_constant_beside_a_column_is_an_instant_before_the_query_runs() {
         let midnight = r#"TimestampMicrosecond(1709233200000000, Some("+00:00"))"#;

@@ -255,7 +255,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
-502. **What stops a statement never says "canceled" of what was written** (`landing`). From a commit handed over (queued in the
+506. **What stops a statement never says "canceled" of what was written** (`landing`). From a commit handed over (queued in the
    log or for the sequencer, in the catalog's order, posted to the leader, put as another engine's next file) until its answer
    is in, a cancel request and a timeout wait, and the statement answers what the commit does, as in Postgres. Whatever hands a
    commit over holds a `landing::UnderWay` (`landing::post` to a leader, `landing::commit` for one made in one call), a new way
