@@ -269,8 +269,9 @@ impl ByKey {
 /// The keys of rows, as text: a keyed table's key, or an append table's `_row_id`.
 pub type Keys = Vec<Vec<String>>;
 
-/// What a transaction read of the rows it changed, per table (ADR-067 §6): the commit each row was read at, and for
-/// rows no lock covers, `floor`: the least commit its statements read at. Sent to the leader as it is.
+/// What a transaction read of the rows it changed, per table (ADR-067 §6): the commit each row was read at, and for the
+/// rows of a statement that changed too many to name (`LOCK_MAX`), `floor`: the least commit such a statement read at. Sent
+/// to the leader as it is.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)] // (`Commit::sent`)
 pub struct Reads {
@@ -1078,7 +1079,7 @@ pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_f
     let (rows, found) = rows.into_parts();
     if key.is_empty() {
         let at = snapshot().context(NO_SESSION)?;
-        keep(table, &stored, vec![], vec![rows], made_for, at, None, id)?;
+        keep(table, &stored, vec![], vec![rows], made_for, at, Some(vec![]), id)?; // (it read no row)
     } else {
         let (rows, texts) = last_of_each(&rows, key_texts(&rows, &key)?)?;
         keep_load(table, &key, rows, texts, made_for, id)?;
@@ -3536,6 +3537,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
                 crate::constraints::key_check_over(lake, &name, &stored, rows.rows(), &kept, false).await?;
             }
             let (rows, found) = rows.into_parts();
+            let keys = keys.or_else(|| meta.key.is_empty().then(Vec::new)); // (into a table without a key: it read no row of it)
             ((vec![], vec![rows], at, keys), found)
         }
         None => {
@@ -3741,6 +3743,14 @@ fn keep(table: &str, stored: &TableMeta, old: Vec<RecordBatch>, new: Vec<RecordB
     shaped(c, made_for);
     let mut by = (!stored.key.is_empty()).then(|| t.by_key.entry(table.to_string()).or_insert_with(|| ByKey { key: stored.sql_key(), ..Default::default() }));
     let reads = t.reads.entry(table.to_string()).or_default();
+    // (a statement that took no locks, one that found no row or any on an enforced UNIQUE, read the rows it changed at `at` all
+    // the same: each is noted by itself. The table's floor, taken for these too, held a row that a later statement read and
+    // locked to this one's point, a false 40001: 12-22)
+    let keys = match keys {
+        None if old.iter().chain(&new).map(RecordBatch::num_rows).sum::<usize>() <= LOCK_MAX => Some(write_keys(&stored.logical_ref(), &old, &new)?),
+        keys => keys,
+    };
+    note(reads, keys, at, Some(&*c), by.as_deref()); // (before its rows join the transaction's: `note` asks which were there)
     let mut mine = HashSet::new(); // (rows of its own it replaces: no `_version`)
     for b in old.iter().filter(|b| b.num_rows() > 0) {
         let ids = b.column_by_name(crate::text::ROW_ID).context("old rows' ids")?.as_primitive::<Int64Type>();
@@ -3763,7 +3773,6 @@ fn keep(table: &str, stored: &TableMeta, old: Vec<RecordBatch>, new: Vec<RecordB
     for b in new {
         add_rows(&mut t.next, c, by.as_deref_mut().map(|by| (by, None)), b, made_for)?;
     }
-    note(reads, keys, at);
     t.used = Instant::now();
     Ok(())
 }
@@ -3797,18 +3806,31 @@ fn add_rows(next: &mut i64, c: &mut Changes, by: Option<(&mut ByKey, Option<Vec<
     Ok(())
 }
 
-/// Records what a transaction read of a table's rows (`Reads`, ADR-067 §6): each of `keys` at `at`, or for rows no lock
-/// covers (`keys` None), the table's floor. A key keeps its earliest point, so a lock taken after an unlocked read doesn't
-/// move the point up past it.
-fn note(r: &mut Reads, keys: Option<Keys>, at: u64) {
-    match keys {
-        Some(keys) => {
-            for k in keys {
-                let earlier = r.keys.get(&k).copied().or(r.floor).map_or(at, |p| p.min(at));
-                r.keys.insert(k, earlier);
-            }
+/// Records what a transaction read of a table's rows (`Reads`, ADR-067 §6): each of `keys` at `at`, or for more rows than are
+/// named (`keys` None), the table's floor. A key keeps its earliest point, so a lock taken after an unlocked read doesn't
+/// move the point up past it: with a floor, a row the transaction changed already (`c`, a keyed table's `by`: as they are
+/// before this statement's) was read at the floor, and any other only now.
+fn note(r: &mut Reads, keys: Option<Keys>, at: u64, c: Option<&Changes>, by: Option<&ByKey>) {
+    let Some(keys) = keys else {
+        r.floor = Some(r.floor.map_or(at, |f| f.min(at)));
+        return;
+    };
+    let mut taken = HashSet::new(); // (a table without a key: the ids of its rows the transaction changed)
+    if let (Some(_), None, Some(c)) = (r.floor, by, c) {
+        for ids in c.old.iter().filter_map(|b| b.column_by_name(crate::text::ROW_ID)) {
+            taken.extend(ids.as_primitive::<Int64Type>().iter().flatten().map(|i| i.to_string()));
         }
-        None => r.floor = Some(r.floor.map_or(at, |f| f.min(at))),
+    }
+    let changed = |k: &[String]| {
+        is_on(k) // (a conflict target's value: which rows held it isn't kept, so it takes the floor)
+            || match by {
+                Some(by) => by.kept(&[k.join(KEY_SEP)])[0].is_some(),
+                None => taken.contains(&k[0]),
+            }
+    };
+    for k in keys {
+        let earlier = r.keys.get(&k).copied().or(r.floor.filter(|_| changed(&k))).map_or(at, |p| p.min(at));
+        r.keys.insert(k, earlier);
     }
 }
 
@@ -3816,7 +3838,7 @@ fn note(r: &mut Reads, keys: Option<Keys>, at: u64) {
 /// to `at` (READ COMMITTED: the statement reads what its locks were granted at).
 fn read_keys(table: &str, keys: Keys, at: u64) {
     with_txn(|t| {
-        note(t.reads.entry(table.to_string()).or_default(), Some(keys), at);
+        note(t.reads.entry(table.to_string()).or_default(), Some(keys), at, t.tables.get(table), t.by_key.get(table));
         if t.level == Level::Committed {
             t.snapshot = t.snapshot.max(at); // (REPEATABLE READ keeps the snapshot BEGIN saw)
         }
@@ -5886,13 +5908,24 @@ mod tests {
 
     #[test]
     fn an_unlocked_read_keeps_its_floor_for_a_key_locked_later() {
-        // (H2: a transaction read rows unlocked at 5, then locked k at 9: k's point is 5, so a change at 7 refuses)
+        // (H2: a transaction changed rows unlocked at 5, k among them, then locked k at 9: k's point is 5, so a change at 7
+        // refuses. A row it didn't change was read at 9 alone)
+        let key = |k: &str| vec![k.to_string()];
+        let mut by = ByKey { key: key("id"), ..Default::default() };
+        by.live.insert("k".into(), 1);
+        by.gone.insert("moved".into());
         let mut r = Reads { floor: Some(5), ..Default::default() };
-        note(&mut r, Some(vec![vec!["k".to_string()]]), 9);
-        assert_eq!(r.keys[&vec!["k".to_string()]], 5);
+        note(&mut r, Some(vec![key("k"), key("moved"), key("other")]), 9, None, Some(&by));
+        assert_eq!([r.keys[&key("k")], r.keys[&key("moved")], r.keys[&key("other")]], [5, 5, 9]);
+        // (a table without a key: the row's id is among those it took away)
+        let old = RecordBatch::try_from_iter([(crate::text::ROW_ID, Arc::new(Int64Array::from(vec![7])) as ArrayRef)]).unwrap();
+        let c = Changes { old: vec![old], ..Default::default() };
+        let mut r = Reads { floor: Some(5), ..Default::default() };
+        note(&mut r, Some(vec![key("7"), key("8")]), 9, Some(&c), None);
+        assert_eq!([r.keys[&key("7")], r.keys[&key("8")]], [5, 9]);
         let mut fresh = Reads::default();
-        note(&mut fresh, Some(vec![vec!["k".to_string()]]), 9);
-        assert_eq!(fresh.keys[&vec!["k".to_string()]], 9, "without an unlocked read, the grant is the point");
+        note(&mut fresh, Some(vec![key("k")]), 9, None, Some(&by));
+        assert_eq!(fresh.keys[&key("k")], 9, "without an unlocked read, the grant is the point");
     }
 
     #[test]

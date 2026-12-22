@@ -14153,6 +14153,53 @@ mod tests {
         .await
     }
 
+    /// A READ COMMITTED transaction's statement that took no locks (an INSERT into a table without a key, one that found no row,
+    /// any on an enforced UNIQUE) holds no row that a later one read to the commit it read at itself: another session's change
+    /// of that row between them is one the later statement saw, and COMMIT takes it (12-22: 40001). A row both changed is held
+    /// to the first's, so no update is lost, and a REPEATABLE READ transaction reads as its BEGIN did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_read_after_another_sessions_change_is_no_conflict_whatever_ran_before() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            const ADDS: &str = "UPDATE t SET v = v + 1 WHERE id = 2";
+            for (made, begun, first, left) in [
+                ("CREATE TABLE t (id BIGINT, v BIGINT)", "BEGIN", "INSERT INTO t VALUES (9, 9)", Ok("21")),
+                ("CREATE TABLE t (id BIGINT, v BIGINT)", "BEGIN", "UPDATE t SET v = 0 WHERE id = 77", Ok("21")),
+                ("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)", "BEGIN", "DELETE FROM t WHERE id = 77", Ok("21")),
+                ("CREATE TABLE t (id BIGINT UNIQUE, v BIGINT)", "BEGIN", "UPDATE t SET v = 0 WHERE id = 3", Ok("21")),
+                ("CREATE TABLE t (id BIGINT UNIQUE, v BIGINT)", "BEGIN", "INSERT INTO t VALUES (9, 9)", Ok("21")),
+                ("CREATE TABLE t (id BIGINT UNIQUE, v BIGINT)", "BEGIN", "UPDATE t SET v = v + 100 WHERE id = 2", Err("20")),
+                ("CREATE TABLE t (id BIGINT, v BIGINT)", "BEGIN ISOLATION LEVEL REPEATABLE READ", "INSERT INTO t VALUES (9, 9)", Err("20")),
+            ] {
+                run(made).await;
+                run("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)").await;
+                for sql in [begun, first] {
+                    in_session(&app, "txn-1", sql).await.unwrap_or_else(|e| panic!("{made}, {first}: {e:#}"));
+                }
+                run("UPDATE t SET v = 20 WHERE id = 2").await;
+                let changed = in_session(&app, "txn-1", ADDS).await;
+                let ended = match changed {
+                    Ok(()) => in_session(&app, "txn-1", "COMMIT").await,
+                    refused => in_session(&app, "txn-1", "ROLLBACK").await.and(refused),
+                };
+                match left {
+                    Ok(_) => ended.unwrap_or_else(|e| panic!("{made}, {begun}, {first}: {e:#}")),
+                    Err(_) => assert_eq!(crate::codes::of(&ended.expect_err(first)), "40001", "{made}, {begun}, {first}"),
+                }
+                let (Ok(v) | Err(v)) = left;
+                assert_eq!(run("SELECT v FROM t WHERE id = 2").await, v, "{made}, {begun}, {first}");
+                run("DROP TABLE t").await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A transaction's rows of a table it made with an EXPECT commit, though the leader makes the table again from its words
     /// with new ids for its rules: the rows were shaped for the same rules. So do its rows of a table whose EXPECT it dropped
     /// with its column after writing them. Neither is refused as stale (40001): only rows that missed a rule the table has are.

@@ -30,8 +30,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    with none, and a transaction's locks go once its commit is visible on the leader. COMMIT still
    checks under the lake's lock that every row it changed is at the version it read, so a lost or
    lapsed lock, or a writer that takes none (a loading door, a UNIQUE table's write), makes a COMMIT
-   refuse 40001 and never loses an update. Waits are first come, first served; a wait that would
-   close a loop is 40P01 at once; `lock_timeout` is 55P03. `harness.py waits`.
+   refuse 40001 and never loses an update. Each row is held to the commit its own statement read it at
+   (`txn::note`), locked or not: another session's change that a later statement saw is no conflict. Waits are first
+   come, first served; a wait that would close a loop is 40P01 at once; `lock_timeout` is 55P03. `harness.py waits`,
+   `cargo test --lib a_row_read_after_another_sessions_change`.
 323. **READ COMMITTED reads the newest commit at each statement, and a write that waited is worked
    out again at its grant** (`txn::next`, `locks::passes`, ADR-067 §1–3): a write locks the rows it
    would change and runs again from the commit its locks were granted at, for as long as a pass
