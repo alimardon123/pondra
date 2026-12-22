@@ -180,9 +180,12 @@ impl ScalarUDFImpl for Quarters {
         columnar::answered(args, |args| {
             let [n] = &args.args[..] else { return exec_err!("to_quarters takes one value") };
             let quarters = n.cast_to(&DataType::Int64, None)?.to_array(args.number_rows)?;
-            let out: IntervalMonthDayNanoArray = quarters
-                .as_primitive::<Int64Type>()
-                .unary_opt::<_, IntervalMonthDayNanoType>(|n| n.checked_mul(3).and_then(|m| i32::try_from(m).ok()).map(|months| IntervalMonthDayNano { months, days: 0, nanoseconds: 0 }));
+            // A count of quarters whose months don't fit an interval is out of range (22008), as DuckDB refuses it.
+            let out: IntervalMonthDayNanoArray = quarters.as_primitive::<Int64Type>().try_unary(|n: i64| -> Result<IntervalMonthDayNano> {
+                let months = n.checked_mul(3).and_then(|m| i32::try_from(m).ok());
+                let Some(months) = months else { return Err(crate::codes::for_datafusion(crate::codes::coded("22008", format!("to_quarters: {n} quarters are out of range")))) };
+                Ok(IntervalMonthDayNano { months, days: 0, nanoseconds: 0 })
+            })?;
             Ok(Arc::new(out))
         })
     }
@@ -508,9 +511,11 @@ impl ScalarUDFImpl for Finite {
         columnar::answered(args, |args| {
             let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
             let array = x.to_array(args.number_rows)?;
+            // `logical_nulls` also sees a NULL of type NULL, which has no null buffer of its own.
+            let nulls = array.logical_nulls();
             let out: datafusion::arrow::array::BooleanArray = match array.data_type() {
                 t if t.is_numeric() => cast(&array, &DataType::Float64)?.as_primitive::<Float64Type>().iter().map(|v| v.map(|v| if self.finite { v.is_finite() } else { v.is_infinite() })).collect(),
-                _ => (0..array.len()).map(|i| array.is_valid(i).then_some(self.finite)).collect(),
+                _ => (0..array.len()).map(|i| nulls.as_ref().is_none_or(|n| n.is_valid(i)).then_some(self.finite)).collect(),
             };
             Ok(Arc::new(out))
         })

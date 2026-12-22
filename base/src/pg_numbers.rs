@@ -288,6 +288,12 @@ fn parse(text: &str) -> Res<Template> {
             i = quoted(&chars, i, &mut nodes);
             continue;
         }
+        // Outside quotes a backslash is a plain character, as in Postgres, but `\"` is a quote character: it prints as `"`.
+        if chars[i] == '\\' && chars.get(i + 1) == Some(&'"') {
+            nodes.push(Node::Text('"'));
+            i += 2;
+            continue;
+        }
         match word_at(&chars, i) {
             Some((len, tok)) => {
                 nodes.push(reader.node(tok)?);
@@ -1031,8 +1037,10 @@ impl ScalarUDFImpl for ToNumber {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Decimal128(38, 0)) }
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let template = match args.scalar_arguments.get(1).copied().flatten() {
+            // A NULL template makes every answer NULL, so the scale is the default.
+            Some(t) if t.is_null() => return Ok(Arc::new(Field::new("to_number", DataType::Decimal128(38, 0), true))),
             Some(ScalarValue::Utf8(Some(s))) | Some(ScalarValue::LargeUtf8(Some(s))) | Some(ScalarValue::Utf8View(Some(s))) => s.clone(),
-            _ => return Err(for_datafusion(coded("0A000", "to_number takes its template as a literal: its scale is the template's"))),
+            _ => return Err(for_datafusion(coded("0A000", "to_number's template must be written in the call as a literal: its scale is the template's"))),
         };
         let scale = i8::try_from(number_scale(&parse(&template).map_err(for_datafusion)?)).map_err(|_| for_datafusion(coded("22003", "numeric field overflow")))?;
         Ok(Arc::new(Field::new("to_number", DataType::Decimal128(38, scale), true)))

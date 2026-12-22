@@ -126,3 +126,18 @@ SELECT avg(b - a)::text FROM (VALUES (TIMESTAMP '2024-01-01', TIMESTAMP '2024-01
 ----
 2 days 12:00:00
 
+
+# to_char's backslash outside quotes: `\"` prints a quote, any other backslash prints as itself, as in Postgres
+query T
+SELECT '[' || to_char(12, '99\"') || ']' || '[' || to_char(12, '9\9') || ']' || '[' || to_char(12, '9\\9') || ']' || '[' || to_char(12, '\9') || ']' || '[' || to_char(12, '9\"9') || ']'
+----
+[ 12"][ 1\2][ 1\\2][\ #][ 1"2]
+
+# to_number with a NULL template is NULL, and a template in a column is refused: it must be written in the call
+query R
+SELECT to_number('12', NULL)
+----
+NULL
+
+statement error 0A000 must be written in the call
+SELECT to_number(x, t) FROM (VALUES ('12', '99')) v(x, t)
