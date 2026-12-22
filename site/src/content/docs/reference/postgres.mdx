@@ -98,8 +98,8 @@ makes every statement its own commit.
 | `EXPLAIN query` | the plan in Postgres's text shape: one `QUERY PLAN` column, a row a line, the physical plan first, its top line ending `(cost=0.00..R rows=R width=W)`. R is the rows that step expects (1000 where nothing is known), and the cost is R too, as Pondra has no costs of its own; W is a row's bytes by its columns' types (32 a text). postgres_fdw's `use_remote_estimate` reads that line. The logical plan follows, as `logical_plan: …`. `EXPLAIN VERBOSE`, `ANALYZE` and `FORMAT` answer as over HTTP, in `plan_type` and `plan` |
 
 A connection is a session: `CREATE TEMP TABLE`, temporary views, settings, prepared statements and
-cursors are the connection's own, and end when it closes. `client_encoding`, `TimeZone`,
-`DateStyle` and the others Postgres reports are reported to the client as they change. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
+cursors are the connection's own, and end when it closes. Its startup parameters are its settings from the first statement, and what `RESET`
+goes back to; `client_encoding`, `TimeZone`, `DateStyle` and the others Postgres reports are reported to the client as they change. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
 them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order.
 
 ```bash

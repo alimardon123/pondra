@@ -762,8 +762,8 @@ one script's (statements sent together over HTTP).
   table's own, never a session's: `SET file_format` is refused, naming `default_file_format`.
 - A session's settings can be given as it starts. A Postgres client's startup `options`
   (`PGOPTIONS='-c default_file_format=parquet' psql …`, or `options=-c name=value` in its connection string;
-  `--name=value` too) and its `application_name` are set as `SET` sets them, and a value `SET` refuses
-  refuses the connection, with its code. With Python,
+  `--name=value` too) and its other startup parameters (`application_name`, `TimeZone`, `DateStyle`, …) are set as `SET`
+  sets them, and a name or a value `SET` refuses refuses the connection, with its code. With Python,
   `pondra.connect(target, settings={"default_file_format": "parquet"})` sets each as it opens.
 - `datafusion.runtime.*` (memory, spill folder, caches) is the node's, set as it starts with
   `--memory-gb` ([`PONDRA_MEMORY_GB`](/pondra/reference/environment/) and the other settings there),

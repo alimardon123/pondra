@@ -274,11 +274,46 @@ impl ServerParameterProvider for Opening {
 }
 
 /// The settings a client sent at startup, for its session, in the order Postgres sets them: its `options`' (`PGOPTIONS`),
-/// then `application_name`. (The database is `ready`'s; the other startup parameters drivers send are left as before.)
-fn startup_settings(sent: &std::collections::HashMap<String, String>) -> Result<Vec<(String, String)>, String> {
-    let mut settings = sent.get("options").map(|o| startup_options(o)).transpose()?.unwrap_or_default();
-    settings.extend(sent.get("application_name").map(|v| ("application_name".to_string(), v.clone())));
+/// then every other parameter by its name, each a setting's (`set::at_start` refuses one that is none), but for those the
+/// protocol keeps for itself: `user`, `database` (`Startup::ready`'s), `_pq_.` options (`negotiated`) and `replication`, whose
+/// connections aren't built here (0A000).
+fn startup_settings(sent: &std::collections::HashMap<String, String>) -> anyhow::Result<Vec<(String, String)>> {
+    let mut settings = sent.get("options").map(|o| startup_options(o)).transpose().map_err(|why| crate::codes::coded("42601", why))?.unwrap_or_default();
+    let others = sent.iter().filter(|(n, _)| !["user", "database", "options"].contains(&n.as_str()) && !n.starts_with(PROTOCOLS));
+    for (name, value) in std::collections::BTreeMap::from_iter(others) {
+        if name != "replication" {
+            settings.push((name.clone(), value.clone()));
+            continue;
+        }
+        match crate::settings::on(value) {
+            Some(false) => {}
+            None if value != "database" => return Err(crate::codes::coded("22023", format!("invalid value for parameter \"replication\": \"{value}\""))),
+            _ => return Err(crate::codes::coded("0A000", format!("replication = '{value}': a replication connection isn't built here"))),
+        }
+    }
     Ok(settings)
+}
+
+/// What a protocol option's name begins with.
+const PROTOCOLS: &str = "_pq_.";
+
+/// The protocol's version, as pgwire settles it with the client, and the protocol options it asked for (`_pq_.…`), which it is
+/// told are none this server has, in the one message that says both; the connection then goes on without them, as Postgres's does.
+async fn negotiated<C>(client: &mut C, startup: &pgwire::messages::startup::Startup) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    use pgwire::messages::{startup::NegotiateProtocolVersion, ProtocolVersion};
+    let options: Vec<String> = startup.parameters.keys().filter(|n| n.starts_with(PROTOCOLS)).cloned().collect();
+    if options.is_empty() || startup.protocol_number_major != 3 {
+        return pgwire::api::auth::protocol_negotiation(client, startup).await;
+    }
+    let version = ProtocolVersion::from_version_number(3, startup.protocol_number_minor).unwrap_or_default();
+    client.set_protocol_version(version);
+    client.send(PgWireBackendMessage::NegotiateProtocolVersion(NegotiateProtocolVersion::new(version.into(), options))).await?;
+    Ok(())
 }
 
 /// A startup's `options` as Postgres reads them: words split at white space (a backslash keeps the character after it, a
@@ -360,7 +395,7 @@ impl Startup {
                 crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(who.clone(), into)).await.map_err(said)?;
             }
         }
-        let settings = startup_settings(client.metadata()).map_err(|why| PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "42601".into(), why))))?;
+        let settings = startup_settings(client.metadata()).map_err(said)?;
         let set = crate::set::at_start(lake, &settings);
         crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(self.backend.who(), set)).await.map_err(said)?;
         finish(client, &self.cancels, Opening(self.backend.untold())).await
@@ -444,7 +479,7 @@ impl StartupHandler for Startup {
                 if !self.listening.allowed(secure, at.ip().is_loopback()) {
                     return Err(fatal(crate::net::PLAIN.into()));
                 }
-                pgwire::api::auth::protocol_negotiation(client, startup).await?;
+                negotiated(client, startup).await?;
                 pgwire::api::auth::save_startup_parameters_to_metadata(client, startup);
                 let epoch = app.lake.cat.rights_version(); // (before it is asked: a user made after it moves the version past it)
                 if app.open().await {
@@ -3303,8 +3338,23 @@ mod tests {
         assert_eq!(pairs("--x").unwrap_err(), "--x requires a value");
         assert_eq!(pairs("-B 100").unwrap_err(), "invalid command-line argument for server process: -B");
         assert_eq!(pairs("endpoint=ep-1").unwrap_err(), "invalid command-line argument for server process: endpoint=ep-1");
-        let sent = std::collections::HashMap::from([("options".to_string(), "-c timezone=UTC".to_string()), ("application_name".to_string(), "psql".to_string()), ("client_encoding".to_string(), "UTF8".to_string())]);
-        assert_eq!(startup_settings(&sent).unwrap(), [("timezone".to_string(), "UTC".to_string()), ("application_name".to_string(), "psql".to_string())]);
+    }
+
+    /// A startup's parameters are the session's settings, its `options`' first, but for those the protocol keeps for itself; a
+    /// replication connection is refused by name, and `replication = off` is an ordinary one, as in Postgres.
+    #[test]
+    fn a_startups_parameters_are_its_sessions_settings() {
+        let settings = |sent: &[(&str, &str)]| {
+            let sent = sent.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+            startup_settings(&sent).map(|v| v.into_iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>()).map_err(|e| crate::codes::of(&e).to_string())
+        };
+        let sent = [("user", "ann"), ("database", "crm"), ("options", "-c geqo=off"), ("client_encoding", "UTF8"), ("TimeZone", "Europe/Rome"), ("application_name", "psql"), ("_pq_.new", "1"), ("replication", "false")];
+        assert_eq!(settings(&sent).unwrap(), ["geqo=off", "TimeZone=Europe/Rome", "application_name=psql", "client_encoding=UTF8"]);
+        assert_eq!(settings(&[("user", "ann")]).unwrap(), Vec::<String>::new());
+        for (value, code) in [("database", "0A000"), ("true", "0A000"), ("some", "22023")] {
+            assert_eq!(settings(&[("replication", value)]).unwrap_err(), code, "replication = {value}");
+        }
+        assert_eq!(settings(&[("options", "-c")]).unwrap_err(), "42601");
     }
 
     /// A statement that doesn't parse as one, or has no arithmetic on a parameter, leaves every type as it was.

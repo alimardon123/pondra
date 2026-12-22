@@ -15600,6 +15600,46 @@ mod tests {
     #[cfg(unix)]
     fn door(app: &crate::app::App) -> crate::pg::Door { crate::pg::Door::new(app.clone(), None, crate::tls::listening(), crate::pg::cancels()) }
 
+    /// Each parameter a Postgres client sends as it connects is its session's setting from its first statement, said back to it
+    /// as the connection opens by the one spelling Postgres has, and what a RESET goes back to; one that is no setting, or has
+    /// a value none takes, ends the connection by name, and a protocol option is said to be one this server hasn't.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_postgres_clients_startup_sets_its_session() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, told) = Client::open(&door, &[("user", "ann")]).await;
+        for said in ["S TimeZone=UTC", "S DateStyle=ISO, MDY", "S client_encoding=UTF8", "S IntervalStyle=postgres", "S application_name=", "S default_transaction_read_only=off", "S standard_conforming_strings=on", "Z I"] {
+            assert!(told.iter().any(|t| t == said), "{said}: {told:?}");
+        }
+        assert!(!told.iter().any(|t| t.starts_with("S search_path") || t.starts_with("V ")), "{told:?}");
+        assert_eq!(client.ask("SELECT 1").await, ["D 1", "C SELECT 1", "Z I"], "nothing set, nothing told");
+
+        let sent = [("user", "ann"), ("database", "postgres"), ("options", "-c lock_timeout=2s -c TimeZone=Asia/Tokyo"), ("TimeZone", "Europe/Rome"), ("DateStyle", "iso, dmy"),
+            ("client_encoding", "'utf-8'"), ("application_name", "pool"), ("extra_float_digits", "2"), ("geqo", "off"), ("_pq_.new", "1"), ("replication", "off")];
+        let (mut client, told) = Client::open(&door, &sent).await;
+        for said in ["V _pq_.new", "S TimeZone=Europe/Rome", "S DateStyle=ISO, DMY", "S client_encoding=UTF8", "S application_name=pool", "Z I"] {
+            assert!(told.iter().any(|t| t == said), "{said}: {told:?}");
+        }
+        assert_eq!((client.value("SHOW lock_timeout").await.as_str(), client.value("SHOW extra_float_digits").await.as_str(), client.value("SHOW geqo").await.as_str()), ("2s", "2", "off"));
+        client.ask("SET lock_timeout = '9s'").await;
+        assert_eq!(client.ask("SET TimeZone = 'UTC'").await, ["S TimeZone=UTC", "C SET", "Z I"]);
+        assert_eq!(client.ask("RESET ALL").await, ["S TimeZone=Europe/Rome", "C RESET", "Z I"], "what it began with");
+        assert_eq!(client.value("SHOW lock_timeout").await, "2s");
+        client.ask("SET lock_timeout = '9s'").await;
+        client.ask("DISCARD ALL").await;
+        assert_eq!(client.value("SHOW lock_timeout").await, "2s", "DISCARD ALL too");
+
+        for (name, value, code, words) in [("nosuch", "1", "42704", "unrecognized configuration parameter \"nosuch\""), ("client_encoding", "LATIN1", "22023", "client_encoding = 'LATIN1'"),
+            ("replication", "database", "0A000", "replication"), ("lock_timeout", "soon", "22023", "lock_timeout"), ("shared_buffers", "1GB", "55P02", "shared_buffers")] {
+            let (mut refused, told) = Client::open(&door, &[("user", "ann"), (name, value)]).await;
+            assert!(told[0].starts_with(&format!("E {code} ")) && told[0].contains(words), "{name} = {value}: {told:?}");
+            assert_eq!(refused.answered().await, Vec::<String>::new(), "{name} = {value}: its connection ends");
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// A client is told of each setting Postgres reports as a statement changes it, before the ReadyForQuery that ends its
     /// message, whichever protocol and statement changed it: a SET, `set_config`, a transaction's end that puts one back; a
     /// message whose later statement fails says it too. The rest are told nothing.
