@@ -19,7 +19,8 @@
 //! they were made from. A session in UTC has none of this: its plans and its writes are what they were.
 //!
 //! What is kept never depends on who writes or reads it: a CHECK, a DEFAULT, a generated column, a grant's filter on rows
-//! and a view's rows are worked out in sessions of the node's own, in UTC.
+//! and a view's rows are worked out in sessions of the node's own, in UTC. A time a DEFAULT writes is its maker's, as
+//! Postgres keeps it: the table keeps the instant (`default_in`).
 use crate::optimize::{wants, Looks};
 use chrono::{DateTime, FixedOffset, LocalResult, Months, Offset, TimeDelta, TimeZone, Utc};
 use datafusion::arrow::array::timezone::Tz;
@@ -884,6 +885,32 @@ pub fn text_in<'a>(s: &'a str, zone: &str) -> Cow<'a, str> {
     session(zone).ok().and_then(|z| instant_text(s, z)).map_or(Cow::Borrowed(s), Cow::Owned)
 }
 
+/// The DEFAULT `text` of a column of type `sql_type`, a TIMESTAMPTZ, whose text names no zone (`'2024-03-01 00:00'`, or
+/// `TIMESTAMPTZ` before it, or a cast of it to one), as the instant `zone`'s clock reads it at, `'2024-02-29T19:00:00Z'`.
+/// Postgres works a literal out once, in the session that gives it, so what the table keeps reads alike in every other.
+/// None for any other: it stays as it is written.
+#[cfg(feature = "lake")]
+pub(crate) fn default_in(text: &str, sql_type: &str, zone: &str) -> Option<String> {
+    use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+    if !text.contains('\'') || !zoned(&crate::answer::dtype(sql_type).ok()?) {
+        return None;
+    }
+    let instants = |t: &ast::DataType| matches!(t, ast::DataType::Timestamp(_, ast::TimezoneInfo::Tz | ast::TimezoneInfo::WithTimeZone));
+    let whole = Parser::new(&GenericDialect {}).try_with_sql(text).ok()?.parse_expr().ok()?;
+    let mut e = &whole;
+    let written = loop {
+        match e {
+            ast::Expr::Nested(inside) => e = inside.as_ref(),
+            ast::Expr::Cast { expr, data_type, .. } if instants(data_type) => e = expr.as_ref(),
+            ast::Expr::TypedString(typed) if instants(&typed.data_type) => break &typed.value.value,
+            ast::Expr::Value(v) => break &v.value,
+            _ => return None,
+        }
+    };
+    let ast::Value::SingleQuotedString(s) = written else { return None };
+    Some(format!("'{}'", instant_text(s, session(zone).ok()?)?))
+}
+
 /// Whether `e`, a value over `schema`'s columns worked out in a session in UTC (a point UPDATE's SET), is what it is in any
 /// zone: a column, or an expression no part of which is a TIMESTAMPTZ. (`to_timestamp` is one only in a session elsewhere.)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
@@ -1257,5 +1284,23 @@ mod tests {
         let made = |z: &str| vec![Arc::new(Field::new("a", zoned(z), true)), Arc::new(Field::new_list("b", Field::new("item", zoned(z), true), true))];
         assert_eq!(kept(made("Asia/Karachi"), Some("Asia/Karachi")), made("+00:00"));
         assert_eq!(kept(made("Europe/Rome"), Some("Asia/Karachi")), made("Europe/Rome"), "another's label is the query's own");
+    }
+
+    /// The time a DEFAULT writes for a TIMESTAMPTZ is its maker's instant, as Postgres 16.15 keeps it; any other DEFAULT, and
+    /// any other column's, is as it is written.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn a_defaults_time_is_its_makers_instant() {
+        let zoned = crate::answer::type_name(&DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())));
+        let told = |text: &str| default_in(text, &zoned, "Asia/Karachi");
+        for text in ["'2024-03-01 00:00'", "TIMESTAMPTZ '2024-03-01 00:00'", "CAST('2024-03-01 00:00' AS TIMESTAMPTZ)", "('2024-03-01 00:00')"] {
+            assert_eq!(told(text).as_deref(), Some("'2024-02-29T19:00:00Z'"), "{text}");
+        }
+        for text in ["'2024-03-01 00:00:00Z'", "now()", "NULL", "'soon'", "date_trunc('day', now())"] {
+            assert_eq!(told(text), None, "{text}");
+        }
+        for plain in [&PLAIN, &DataType::Utf8] {
+            assert_eq!(default_in("'2024-03-01 00:00'", &crate::answer::type_name(plain), "Asia/Karachi"), None);
+        }
     }
 }

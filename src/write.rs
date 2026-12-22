@@ -1315,7 +1315,16 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
         }
     }
     // (what the statement declares, read from its AST alone: `rules/create.rs`, refused in the order a node always has)
-    let d = crate::rules::create::declared(c)?;
+    let mut d = crate::rules::create::declared(c)?;
+    if let Some(zone) = crate::set::clock() {
+        // (a time a DEFAULT writes is the instant its maker's session reads: a DEFAULT is worked out in UTC for every writer)
+        for (c, text) in d.defaults.iter_mut() {
+            let told = columns.iter().find(|(n, _)| n == c).and_then(|(_, t)| crate::zones::default_in(text, t, &zone));
+            if let Some(told) = told {
+                *text = told;
+            }
+        }
+    }
     if d.keyed() && !columns.iter().any(|(c, _)| c == "_deleted") {
         columns.push(("_deleted".into(), "Boolean".into())); // (so DELETE works; writes leave it out)
     }
@@ -3371,8 +3380,27 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<S
     Ok(crate::txn::as_one(app, job, false, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
 }
 
+/// `stmt` with the time an ALTER … SET DEFAULT writes for a TIMESTAMPTZ column as the instant this session reads it at, as a
+/// CREATE TABLE's (`create_spec`): what keeps it, the leader or this transaction, isn't told the session's zone.
+async fn default_told(lake: &Lake, mut stmt: Stmt) -> Result<Stmt> {
+    use crate::ddl::{Change, Ddl};
+    let Stmt::Ddl(ds) = &mut stmt else { return Ok(stmt) };
+    for d in ds {
+        let Ddl::AlterColumn { table, column, change: Change::Default(Some(text)) } = d else { continue };
+        let Some(zone) = crate::set::clock() else { break };
+        let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue }; // (the ALTER says why)
+        let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
+        let told = meta.stored(column).and_then(|c| meta.col(c)).and_then(|c| crate::zones::default_in(text, &c.dtype, &zone));
+        if let Some(told) = told {
+            *text = told;
+        }
+    }
+    Ok(stmt)
+}
+
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
+    let stmt = default_told(&app.lake, stmt).await?;
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.
     // (a CREATE TABLE in a transaction, and the DROP TABLE of one it made: the transaction's own until COMMIT)
