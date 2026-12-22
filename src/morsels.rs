@@ -69,7 +69,8 @@ fn finer(files: &FileScanConfig) -> Option<Vec<FileGroup>> {
         return None;
     }
     let all: Vec<_> = files.file_groups.iter().flat_map(FileGroup::iter).collect();
-    if all.iter().any(|f| !f.extensions.is_empty()) {
+    // (a mark of its ranges is no selection, and every file of a table's has it)
+    if all.iter().any(|f| f.extensions.len() > usize::from(f.extensions.contains::<crate::scan::RangesOfRows>())) {
         return None;
     }
     let bytes: u64 = all.iter().map(|f| f.effective_size()).sum();
@@ -150,7 +151,10 @@ mod tests {
         assert!(finer(&ordered).is_none(), "a scan that keeps its order");
         let mut selected = PartitionedFile::new("a.parquet", 1 << 30);
         selected.extensions.insert(1u8);
-        assert!(finer(&scan(vec![vec![selected], vec![PartitionedFile::new("b.parquet", 1 << 30)]])).is_none(), "a file read with its own selection");
+        let beside = |f: PartitionedFile| finer(&scan(vec![vec![f], vec![PartitionedFile::new("b.parquet", 1 << 30)]]));
+        assert!(beside(selected.clone()).is_none(), "a file read with its own selection");
+        assert!(beside(selected.with_extension(crate::scan::RangesOfRows)).is_none(), "and marked");
+        assert!(beside(PartitionedFile::new("a.parquet", 1 << 30).with_extension(crate::scan::RangesOfRows)).is_some(), "a table's file, marked and nothing else");
     }
 
     /// Three big files, each a group: what a scan of a compressed CSV or JSON folder looks like on 3 cores.
