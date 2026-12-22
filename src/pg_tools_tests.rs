@@ -30,7 +30,7 @@ mod tests {
 
     /// `f` over that lake, held in memory by a node of its own.
     async fn over_the_lake<F: Future<Output = ()>>(f: impl FnOnce(App) -> F) {
-        crate::auth::as_node(async {
+        async {
             let url = format!("memory://pg-tools-{}", uuid::Uuid::new_v4().simple());
             let node = crate::node::native(true); // (a guest's: no loops run beside the statements)
             let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
@@ -41,7 +41,7 @@ mod tests {
             }
             f(app).await;
             marks.abort();
-        })
+        }
         .await
     }
 

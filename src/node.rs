@@ -1639,7 +1639,7 @@ mod tests {
     async fn answers_are_remembered_under_their_sessions_time_zone() {
         use crate::guard::Why;
         use futures::TryStreamExt;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let inside = |session: &str| crate::temp::named(&app.lake, Some(session.into()));
@@ -1680,7 +1680,7 @@ mod tests {
             assert!(matches!(why("in-rome").await, Some(Why::Settings)), "a setting no slice carries");
             assert!(!ask("in-rome").await.1, "and its answers are its own");
             marks.abort();
-        })
+        }
         .await;
     }
 
@@ -1688,7 +1688,7 @@ mod tests {
     /// inserts and changes rows, and the view reads as its query does with no session.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_views_rows_are_in_the_nodes_time_zone_whoever_writes() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE ev (id BIGINT PRIMARY KEY, tz TIMESTAMPTZ)").await.unwrap();
@@ -1702,7 +1702,7 @@ mod tests {
             let rows = run_sql(&app, &node, "SELECT id, CAST(wall AS VARCHAR) AS wall FROM ev_wall ORDER BY id").await.unwrap();
             assert_eq!(rows, "1 2024-01-01 22:45:00\n2 2024-01-01 23:30:00");
             marks.abort();
-        })
+        }
         .await;
     }
 
@@ -1711,7 +1711,7 @@ mod tests {
     /// in that session reads its own clock, so none is answered from a view of the node's (invariant 503).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_is_kept_is_in_the_nodes_time_zone_whoever_makes_it() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in [
@@ -1747,7 +1747,7 @@ mod tests {
             let shown = crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("anns".into())), run_sql(&app, &ann, "SELECT id, CAST(CAST(tz AS DATE) AS VARCHAR) AS day FROM ev")).await.unwrap();
             assert_eq!(shown, "1 2024-03-02", "the filter's day is the node's, the query's its session's");
             marks.abort();
-        })
+        }
         .await;
     }
 
@@ -3852,7 +3852,7 @@ mod tests {
     /// session sets of how its queries run, of its dialect or of its own (`my.tenant`) says nothing, and is never refused.
     #[tokio::test]
     async fn a_change_says_its_sessions_settings_or_is_refused_before_the_leader_can_read_them() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             run_sql(&app, &crate::auth::Principal::node(), "CREATE TABLE plain (k BIGINT, note TEXT)").await.unwrap();
@@ -3875,7 +3875,7 @@ mod tests {
             assert_eq!(change_says(&lake, &not, sql).await, as_set(&[]));
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -3886,7 +3886,7 @@ mod tests {
     /// like time's among them, and so does every change of a session in the node's own zone.
     #[tokio::test]
     async fn a_change_says_its_sessions_time_zone_or_is_refused_before_the_leader_can_read_it() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
             for sql in [
@@ -3947,7 +3947,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -16174,7 +16174,7 @@ mod tests {
     /// waits for them, and a BEGIN among them takes what came before it. A script sent with no session is so too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_scripts_set_local_holds_to_its_end() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             in_session(&app, "a", "CREATE PROCEDURE p() AS BEGIN SET LOCAL lock_timeout = '6s'; SHOW lock_timeout; END").await.unwrap();
@@ -16200,7 +16200,7 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SET LOCAL lock_timeout = '1s'; SHOW lock_timeout").await.unwrap(), "1s", "no session");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16208,7 +16208,7 @@ mod tests {
     /// first, and a SET LOCAL holds to its own request's end, whatever the other's end puts back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_requests_of_a_session_keep_a_block_each() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let here = &app;
             // (the second comes while the first sleeps)
@@ -16228,7 +16228,7 @@ mod tests {
             assert_eq!(now("SELECT current_setting('app.tenant')").await, "");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -16237,7 +16237,7 @@ mod tests {
     /// transaction or took the savepoint.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_script_is_read_in_the_language_its_session_has() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let (node, session) = (crate::auth::Principal::node(), crate::temp::named(&app.lake, Some("a".into())));
             let ask = |sql: &'static str| crate::temp::SESSION.scope(session.clone(), run_sql(&app, &node, sql));
@@ -16260,7 +16260,7 @@ mod tests {
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        })
+        }
         .await
     }
 
@@ -19706,7 +19706,7 @@ mod tests {
     /// table with a column `c`.
     #[tokio::test]
     async fn a_column_named_as_a_checks_own_alias_is_the_tables() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| run_sql(&app, &node, sql);
@@ -19728,7 +19728,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
             assert!(format!("{e:#}").contains("1 row already there has a key"), "{e:#}");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -19737,7 +19737,7 @@ mod tests {
     /// with nothing unique takes every row, and a column it hasn't is 42703.
     #[tokio::test]
     async fn on_conflict_do_nothing_looks_at_every_unique_constraint() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| run_sql(&app, &node, sql);
@@ -19766,7 +19766,7 @@ mod tests {
             }
             assert_eq!(run("SELECT count(*) FROM f").await.unwrap(), "2", "nothing unique: no row conflicts");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -19775,7 +19775,7 @@ mod tests {
     /// and the table numbers on by it once undropped. A sequence of one's own takes such a name too.
     #[tokio::test]
     async fn a_table_made_again_counts_in_its_own_sequence() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let run = |sql: &'static str| in_session_rows(&app, "s1", sql);
             let made = "CREATE TABLE h (id BIGINT GENERATED BY DEFAULT AS IDENTITY, v TEXT)";
@@ -19795,7 +19795,7 @@ mod tests {
             }
             assert_eq!(run("SELECT nextval('k_id_seq')").await.unwrap(), "50");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -19805,7 +19805,7 @@ mod tests {
     /// the transaction keeps its sequence, name and all.
     #[tokio::test]
     async fn a_table_dropped_and_made_again_in_one_commit_counts_in_its_own_sequence() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let run = |sql: &'static str| Box::pin(in_session_rows(&app, "s1", sql));
             let all = |sqls: Vec<&'static str>| async move {
@@ -19848,7 +19848,7 @@ mod tests {
             .await;
             assert_eq!(run("SELECT currval('q_id_seq1'), currval('q_id_seq')").await.unwrap(), "1 2");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -19858,7 +19858,7 @@ mod tests {
     /// build left the live table counting in `h_id_seq1`, `h_id_seq` means that one, as in Postgres.
     #[tokio::test]
     async fn a_dropped_tables_sequence_leaves_its_name() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let run = |sql: &'static str| Box::pin(in_session_rows(&app, "s1", sql));
             let all = |sqls: Vec<&'static str>| async move {
@@ -19895,7 +19895,7 @@ mod tests {
             assert_eq!(run("INSERT INTO h (v) VALUES ('z') RETURNING id").await.unwrap(), "11");
             assert_eq!(run("SELECT currval('h_id_seq'), currval('h_id_seq1')").await.unwrap(), "11 11");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -19905,7 +19905,7 @@ mod tests {
     /// the table replaced since counts in `h_id_seq` from its start.
     #[tokio::test]
     async fn a_live_tables_sequence_keeps_its_name_from_a_create() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let run = |sql: &'static str| Box::pin(in_session_rows(&app, "s1", sql));
             let made = "CREATE TABLE h (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, v TEXT)";
@@ -19922,7 +19922,7 @@ mod tests {
             assert_eq!(run("INSERT INTO h (v) VALUES ('c') RETURNING id").await.unwrap(), "1");
             assert_eq!(run("SELECT currval('h_id_seq')").await.unwrap(), "1");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -19931,7 +19931,7 @@ mod tests {
     /// which its first value taken gives one, is the session's from that value on.
     #[tokio::test]
     async fn a_sequence_renamed_is_the_sessions_still() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let run = |sql: &'static str| Box::pin(in_session_rows(&app, "s1", sql));
             run("CREATE SEQUENCE b").await.unwrap();
@@ -19953,7 +19953,7 @@ mod tests {
             assert!(!lasting_id(&app.lake, "sq/old").await.is_empty(), "its first value taken gave it one");
             assert_eq!(run("SELECT currval('old'), lastval()").await.unwrap(), "1 1");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -19961,7 +19961,7 @@ mod tests {
     /// another sequence's: it is read from the identity's own sequence, so an INSERT numbers its rows (it was 42P01).
     #[tokio::test]
     async fn an_older_builds_identity_with_capitals_numbers_its_rows() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let run = |sql: &'static str| Box::pin(in_session_rows(&app, "s1", sql));
             run("CREATE TABLE \"Mx1\" (\"Id\" BIGINT GENERATED BY DEFAULT AS IDENTITY, v TEXT)").await.unwrap();
@@ -19972,7 +19972,7 @@ mod tests {
             app.lake.cat.commit(vec![(key, old.into_bytes())], &[]).await.unwrap();
             assert_eq!(run("INSERT INTO \"Mx1\" (v) VALUES ('a') RETURNING \"Id\"").await.unwrap(), "1");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -19981,7 +19981,7 @@ mod tests {
     /// none is refused still.
     #[tokio::test]
     async fn a_do_nothing_another_writer_overtook_skips_its_row() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE users (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, email TEXT UNIQUE)").await.unwrap();
@@ -20017,7 +20017,7 @@ mod tests {
             }
             assert_eq!(run_sql(&app, &node, "SELECT count(*), count(DISTINCT email) FROM users").await.unwrap(), "4 4");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -20025,7 +20025,7 @@ mod tests {
     /// its rows' values, not the whole table once a constraint (`change::unheld`).
     #[tokio::test]
     async fn a_do_nothing_reads_only_the_files_that_may_hold_its_rows() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: String| {
@@ -20047,7 +20047,7 @@ mod tests {
                 assert_eq!(run("SELECT count(*) FROM w".into()).await, rows, "{row}");
             }
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -20055,7 +20055,7 @@ mod tests {
     /// session's own (55000 before it moved one, and once that one is gone), and a table with capitals in its name counts too.
     #[tokio::test]
     async fn currval_and_lastval_read_the_sessions_sequences() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let run = |sql: &'static str| in_session_rows(&app, "s1", sql);
             let undefined = |r: anyhow::Result<String>| {
@@ -20080,7 +20080,7 @@ mod tests {
             }
             assert_eq!(run("SELECT \"Id\", lastval(), currval('\"Mx1_Id_seq\"') FROM \"Mx1\"").await.unwrap(), "1 1 1");
             marks.abort();
-        })
+        }
         .await
     }
 
@@ -20089,7 +20089,7 @@ mod tests {
     #[tokio::test]
     async fn a_broken_rule_says_what_it_is_about() {
         use crate::codes::About;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| run_sql(&app, &node, sql);
@@ -20124,7 +20124,7 @@ mod tests {
                 Box::pin(in_session(&app, "s1", "ROLLBACK")).await.unwrap();
             }
             marks.abort();
-        })
+        }
         .await
     }
 }
