@@ -2703,7 +2703,8 @@ async fn a_followers_changes_are_planned_in_its_sessions_time_zone() {
                 format!("DELETE FROM e{m} WHERE tz >= '2024-01-02 00:00:00'"),
                 format!("UPDATE e{m} SET tz = '2024-03-01 00:00:00' WHERE k = 1"),
                 format!("MERGE INTO e{m} USING (VALUES (4, '2024-05-01 00:00:00'), (6, '2024-06-01 00:00:00')) AS s (k, at) ON e{m}.k = s.k WHEN MATCHED THEN UPDATE SET tz = CAST(s.at AS TIMESTAMPTZ) WHEN NOT MATCHED THEN INSERT (k, tz) VALUES (s.k, CAST(s.at AS TIMESTAMPTZ))"),
-                format!("INSERT INTO u{m} VALUES (1, '2024-07-01 00:00:00'), (2, TIMESTAMPTZ '2024-08-01 00:00:00') ON CONFLICT (k) DO UPDATE SET tz = excluded.tz"),
+                format!("INSERT INTO u{m} VALUES (1, '2024-07-01 00:00:00') ON CONFLICT (k) DO UPDATE SET tz = excluded.tz"),
+                format!("INSERT INTO u{m} VALUES (2, TIMESTAMPTZ '2024-08-01 00:00:00') ON CONFLICT (k) DO UPDATE SET tz = excluded.tz"),
             ] {
                 assert_eq!(c.code_in(m, &format!("a-session-in-a-zone-{m}"), &sql).await, "ok", "seed {seed}, member {m}: {sql}");
             }
