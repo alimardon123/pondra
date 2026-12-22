@@ -1263,10 +1263,9 @@ pub async fn delete_lake(dir: &str, reaches: Option<&crate::reaches::Reaches>) -
         true => {
             use futures::{StreamExt, TryStreamExt};
             use object_store::ObjectStoreExt;
-            let mark = object_store::path::Path::from(crate::undrop::LAKE_MARK);
-            let listed = store.list(None).map_ok(|o| o.location).try_filter(|p| std::future::ready(*p != mark)).boxed();
+            let listed = store.list(None).map_ok(|o| o.location).try_filter(|p| std::future::ready(p.as_ref() != crate::undrop::LAKE_MARK)).boxed();
             store.delete_stream(listed).try_collect::<Vec<_>>().await.with_context(|| format!("deleting {dir}"))?;
-            match store.delete(&mark).await {
+            match store.delete(&object_store::path::Path::from(crate::undrop::LAKE_MARK)).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(e) => return Err(anyhow::Error::new(e).context(format!("deleting {dir}"))),
             }
