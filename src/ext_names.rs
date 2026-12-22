@@ -521,6 +521,22 @@ impl Found {
     pub fn part(&self) -> String { part_of(&folders(&self.url, &self.object)) }
 }
 
+/// A listed file's URL (`Found::full`, a `DataFile`'s path) as text that parses back to the same file: in its path, what a URL
+/// decodes (`%`), ends at (`?`, `#`), turns into `/` (`\`) or a reader takes for a glob (`*`, `[`) is escaped. A path with no
+/// scheme is a filesystem path, which `ListingTableUrl::parse` reads as it is, so it is returned as it is.
+pub(crate) fn as_url(full: &str) -> String {
+    let Some(i) = full.find("://") else { return full.to_string() };
+    let at = full[i + 3..].find('/').map_or(full.len(), |j| i + 3 + j); // (the address before it stays: `[::1]`)
+    let mut out = full[..at].to_string();
+    for c in full[at..].chars() {
+        match c {
+            '%' | '?' | '#' | '\\' | '*' | '[' => out.push_str(&format!("%{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Folders as text, `k=v/…`, as `DataFile::part` holds them and `read_files` reads them.
 pub fn part_of(folders: &[(String, String)]) -> String { folders.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("/") }
 
@@ -711,7 +727,7 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str)], schema: &S
     let format = file_format(spec, &state)?;
     let mut out: Option<DataFrame> = None;
     for (part, paths) in by_folder {
-        let urls = paths.iter().map(|p| ListingTableUrl::parse(p)).collect::<datafusion::error::Result<Vec<_>>>()?;
+        let urls = paths.iter().map(|p| ListingTableUrl::parse(as_url(p))).collect::<datafusion::error::Result<Vec<_>>>()?;
         let held = match spec.format.as_str() {
             "arrow" => {
                 // (as each file holds its columns: Arrow's reader doesn't cast them, the select below
@@ -877,6 +893,28 @@ mod tests {
         }
         ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
         (ctx, Spec { urls: vec!["mem:///d/**/*.csv".to_string()], format: "csv".to_string(), options: BTreeMap::new() })
+    }
+
+    /// The rows of a spec's files, planned and read as a query does.
+    async fn read_all(ctx: &SessionContext, spec: &Spec) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
+        let (columns, files) = files_table(&ctx.state(), spec, None, &[], None, |_| None).await?;
+        let schema = crate::answer::schema(&columns)?;
+        Ok(read(ctx, &files.iter().collect::<Vec<_>>(), &schema, spec).await?.collect().await?)
+    }
+
+    /// A file whose name holds `%`, `#`, `?`, `[` or `*` is read by that name: a listed file's URL is read as the file, not
+    /// as a URL decoded again (`as_url`).
+    #[tokio::test]
+    async fn a_file_is_read_whatever_its_name_holds() {
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for name in ["a%20b.csv", "50%.csv", "é.csv", "a#b.csv", "a?b.csv", "a[1].csv"] {
+            store.put(&Path::parse(format!("n/{name}")).unwrap(), PutPayload::from(bytes::Bytes::from("id\n1\n"))).await.unwrap();
+        }
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let spec = Spec { urls: vec!["mem:///n/*.csv".to_string()], format: "csv".to_string(), options: BTreeMap::new() };
+        let rows: usize = read_all(&ctx, &spec).await.unwrap().iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 6);
     }
 
     #[tokio::test]
