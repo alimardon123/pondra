@@ -4174,6 +4174,35 @@ mod tests {
         Ok(())
     }
 
+    /// A parameter that is an array, one compared with an array's items, and one of a subquery whose rows an array lists, have
+    /// the types Postgres 16 describes them with: asyncpg sends a list only for an array's.
+    #[tokio::test]
+    async fn an_arrays_parameters_are_typed_by_what_they_meet() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-params-{}", uuid::Uuid::new_v4()));
+        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "notes", r#"{"columns": [["id", "Int32"], ["title", "Utf8"]]}"#).await?;
+        for (sql, wanted) in [
+            ("SELECT id FROM notes WHERE title LIKE ANY ($1)", "_text"),
+            ("SELECT id FROM notes WHERE title NOT ILIKE ALL ($1)", "_text"),
+            ("SELECT id FROM notes WHERE title ~~ ANY ($1)", "_text"),
+            ("SELECT make_array('a') && $1 FROM notes", "_text"),
+            ("SELECT array_replace(make_array(id), $1, $2) FROM notes", "int4,int4"),
+            ("SELECT ARRAY(SELECT title FROM notes WHERE id = $1)", "int4"),
+        ] {
+            let probes = crate::pg_params::probes(sql, crate::pg_types::one(sql).as_ref());
+            let mut types = std::collections::BTreeMap::new();
+            for text in &probes.texts {
+                let ctx = crate::query::session_for(&lake, text, "", None, &crate::rights::Scope::everything()).await?;
+                for (i, f) in planned_parameters(&ctx, text, &probes.worked).await.unwrap_or_default() {
+                    types.insert(i, pg_type(f.data_type(), FieldFormat::Text).0.name().to_string());
+                }
+            }
+            assert_eq!(types.into_values().collect::<Vec<_>>().join(","), wanted, "{sql}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// A catalog query is described with every parameter its client wrote, those its rewrite leaves out too, by their casts:
     /// SQLAlchemy's asyncpg dialect sends a value for each (it was told 2 of the 21 of its columns' query).
     #[test]

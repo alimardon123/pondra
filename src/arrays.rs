@@ -44,7 +44,7 @@ use std::sync::{Arc, LazyLock};
 /// What the front writes `ARRAY(…)` as, until `Rows` has read it.
 const ROWS: &str = "pondra_rows";
 /// What it writes `x LIKE ANY (…)` and its like as.
-const EACH: &str = "pondra_like_each";
+pub(crate) const EACH: &str = "pondra_like_each";
 
 /// The functions the front writes, in a session.
 pub fn register(ctx: &SessionContext) {
@@ -113,6 +113,17 @@ fn called(pattern: &mut ast::Expr, any: bool) -> Option<(bool, Vec<ast::Expr>)> 
         _ => None,
     };
     Some((all, l.args.drain(..).filter_map(value).collect()))
+}
+
+/// What the brackets of a LIKE's ANY, SOME or ALL hold first: its list of patterns, where that is a parameter (`pg_params`).
+#[cfg(feature = "doors")]
+pub(crate) fn patterns(like: &ast::Expr) -> Option<&ast::Expr> {
+    let (ast::Expr::Like { any, pattern, .. } | ast::Expr::ILike { any, pattern, .. }) = like else { return None };
+    match pattern.as_ref() {
+        pattern if *any => Some(pattern),
+        ast::Expr::Function(f) if ["all", "some"].contains(&crate::text::object(&f.name).as_str()) => crate::pg_trace::first_arg(f),
+        _ => None,
+    }
 }
 
 /// What stands in the brackets after an ANY or an ALL.
@@ -195,6 +206,11 @@ fn in_texts(e: &mut ast::Expr) -> anyhow::Result<bool> {
     };
     Ok(true)
 }
+
+/// Writes `e` as the front would where it is one of the three above, for a statement planned for its parameters' types alone
+/// (`pg_params`), which no pass reads. Whether it was one.
+#[cfg(any(feature = "doors", test))]
+pub(crate) fn as_front(e: &mut ast::Expr) -> anyhow::Result<bool> { Ok(in_texts(e)? || of_rows(e) || like_each(e)?) }
 
 /// What one of the calls above was written for, in a stored text said in Postgres's words again (`pg_casts::in_postgres`).
 pub(crate) fn as_written(f: &ast::Function) -> Option<ast::Expr> {
@@ -557,7 +573,7 @@ mod tests {
         let mut stmt = Parser::parse_sql(&GenericDialect {}, sql)?.remove(0);
         crate::pg_text::array_literals(&mut stmt)?;
         let form = |e: &mut ast::Expr| -> anyhow::Result<()> {
-            if in_texts(e)? || of_rows(e) || like_each(e)? {
+            if as_front(e)? {
                 return Ok(());
             }
             if let ast::Expr::Array(a) = e {

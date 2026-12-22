@@ -167,10 +167,11 @@ impl Visitor for Read {
         match e {
             Expr::Value(_) => self.mark(param(e), |s| s.places += 1),
             Expr::BinaryOp { left, op: Op::Divide, right } => self.mark([left, right].into_iter().filter_map(|e| param(e)), Stands::worked_out),
-            Expr::BinaryOp { left, op: Op::AtArrow | Op::ArrowAt | Op::QuestionPipe | Op::QuestionAnd | Op::HashArrow | Op::HashLongArrow | Op::HashMinus, right } => {
+            Expr::BinaryOp { left, op: Op::AtArrow | Op::ArrowAt | Op::QuestionPipe | Op::QuestionAnd | Op::HashArrow | Op::HashLongArrow | Op::HashMinus | Op::PGOverlap, right } => {
                 self.mark([left, right].into_iter().filter_map(|e| param(e)), |s| s.listed = true);
             }
             Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => self.mark(param(right), |s| s.listed = true),
+            Expr::Like { .. } | Expr::ILike { .. } => self.mark(crate::arrays::patterns(e).and_then(param), |s| s.listed = true),
             _ => {}
         }
         ControlFlow::Continue(())
@@ -300,13 +301,18 @@ fn from_of(write: &Statement) -> Option<String> {
 }
 
 /// Rewrites `statement` where its plan would type no parameter, or not be made: `x = ANY($1)` as `x = $1` (`Probes::lists`),
-/// `x + $1` as `coalesce(x, $1, NULL)` (`Probes::worked`, the NULL telling it from one written so), and a row's comparison as
-/// its values' (`(a, b) = ($1, $2)` as `a = $1 AND b = $2`). Did it change?
+/// `x + $1` as `coalesce(x, $1, NULL)` (`Probes::worked`, the NULL telling it from one written so), a row's comparison as
+/// its values' (`(a, b) = ($1, $2)` as `a = $1 AND b = $2`), and `ARRAY(SELECT …)` and `LIKE ANY ($1)` as the front writes them.
+/// Did it change?
 fn beside(statement: &mut Statement, probes: &mut Probes) -> bool {
     let compared = |a: &Expr, op: &Op, b: &Expr| Expr::Nested(Box::new(Expr::BinaryOp { left: Box::new(a.clone()), op: op.clone(), right: Box::new(b.clone()) }));
     let all = |each: Vec<Expr>| each.into_iter().reduce(|a, b| compared(&a, &Op::And, &b));
     let mut changed = false;
     let _ = crate::walk::visit_expressions_mut(statement, |e| {
+        if crate::arrays::as_front(e).unwrap_or_default() {
+            changed = true;
+            return ControlFlow::<()>::Continue(());
+        }
         let now = match &*e {
             Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => param(right).map(|i| {
                 probes.lists.push(i);
@@ -591,6 +597,14 @@ impl Implied<'_> {
             }
             ("coalesce" | "greatest" | "least" | "nullif" | "array_has_all" | "array_has_any" | "array_concat", _) => return self.alike(args.iter(), schema),
             ("array_has" | "array_append" | "array_remove" | "array_position" | "array_positions", [list, item, ..]) | ("array_prepend", [item, list]) => return self.holds(list, item, schema),
+            ("array_replace", [list, from, to]) => {
+                self.holds(list, from, schema);
+                return self.holds(list, to, schema);
+            }
+            (crate::arrays::EACH, [x, .., patterns]) => {
+                self.is(x, DataType::Utf8);
+                return self.is(patterns, DataType::new_list(DataType::Utf8, true));
+            }
             ("pondra_json_path" | "pondra_json_path_text" | "jsonb_exists_any" | "jsonb_exists_all" | "jsonb_delete_path", [_, path]) => {
                 return self.is(path, DataType::new_list(DataType::Utf8, true));
             }
@@ -683,6 +697,8 @@ mod tests {
         assert_eq!(worked.worked, [(0, Op::Plus), (1, Op::Minus), (2, Op::Multiply), (3, Op::Multiply)]);
         assert_eq!(read("SELECT 1 FROM t WHERE a = ANY($2) AND b <> ALL($1)"), (vec!["SELECT 1 FROM t WHERE (a = $2) AND (b = $1)".to_string()], vec![1, 0]));
         assert_eq!(read("SELECT 1 FROM t WHERE a = ANY($1::int[])").1, Vec::<usize>::new(), "a cast says its own");
+        assert_eq!(read("SELECT ARRAY(SELECT a FROM t WHERE b = $1) FROM t WHERE s LIKE ANY ($2)").0,
+            ["SELECT pondra_rows((SELECT a FROM t WHERE b = $1)) FROM t WHERE pondra_like_each(s, '~~', 'any', $2)"], "as the front writes them");
         assert_eq!(read("SELECT 1 FROM t WHERE (a, b) > ($1, $2)").0, ["SELECT 1 FROM t WHERE ((a > $1) AND (b > $2))"]);
         assert_eq!(read("SELECT 1 FROM t WHERE (a, b) IN (($1, 2), (3, $2))").0, ["SELECT 1 FROM t WHERE ((((a = $1) AND (b = 2)) AND (a = 3)) AND (b = $2))"]);
     }
@@ -715,7 +731,7 @@ mod tests {
         assert_eq!(read("INSERT INTO t (i) SELECT x FROM (VALUES ($1)) v (x)", computed), [0]);
         assert_eq!(read("INSERT INTO t (i) SELECT unnest($1)", shown), [0]);
         assert_eq!(read("SELECT * FROM t JOIN unnest($1, $2::INT[]) u (x, y) ON t.i = u.x WHERE y = $3", computed), [0], "a cast says its own type");
-        for sql in ["DELETE FROM t WHERE i = ANY($1)", "SELECT 1 FROM t WHERE tags @> $1"] {
+        for sql in ["DELETE FROM t WHERE i = ANY($1)", "SELECT 1 FROM t WHERE tags @> $1", "SELECT tags && $1 FROM t", "SELECT 1 FROM t WHERE s LIKE ANY ($1)", "SELECT 1 FROM t WHERE s NOT ILIKE ALL ($1)"] {
             assert_eq!(read(sql, listed), [0], "{sql}");
         }
         assert!(stands(&crate::pg_types::one("SELECT $4294967295").unwrap()).is_empty(), "past what a Bind has");
