@@ -357,7 +357,7 @@ pub fn code_for_caller<T>(scope: &crate::rights::Scope, text: impl FnOnce() -> T
 pub fn producers(job: &str) -> Vec<String> {
     let mut p: Vec<String> = ["emit", "join", "fill"].iter().map(|p| format!("{p}:{job}")).collect();
     p.extend(["expect", "rejects"].map(|kept| format!("fill:{job}:{kept}")));
-    p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job))]);
+    p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job)), crate::rerun::tick_mark(job)]);
     p.extend(Matches::producers(job));
     p
 }

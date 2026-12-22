@@ -247,7 +247,7 @@ async fn time_of(lake: &Lake, n: u64) -> Result<i64> {
 /// None when nothing moved.
 #[allow(clippy::too_many_arguments)]
 /// The run's commit (`rerun::commit`), and the commit it is as of; None when no commit changed what it follows (nothing to do).
-pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, r: &Rerun, vs: &Versions, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<Option<(u64, crate::runs::Did)>> {
+pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, r: &Rerun, vs: &Versions, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64, tick: Option<u64>) -> Result<Option<(u64, crate::runs::Did)>> {
     let n = r.newest.as_ref().context("a view of versions keeps type 1's answer")?;
     let follows = rerun::follows(v);
     // (commit, its time, the keys it touched: None, every key)
@@ -330,7 +330,7 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
     let meta = lake.cat.meta(&table_key(view)).await?.context("view without table")?;
     let stands = meta.columns().eq(before.columns()) && !rerun::moved_since(lake, seen, lake.visible(), &[view.to_string()]).await?;
     ensure!(stands, "materialized view {view}: its rows moved while its run worked out their versions; the next run works them out again");
-    let did = rerun::commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, upto, waited).await?;
+    let did = rerun::commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, upto, waited, tick).await?;
     Ok(Some((upto, did)))
 }
 

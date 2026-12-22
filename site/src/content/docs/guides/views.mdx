@@ -210,7 +210,9 @@ when, before `AS`, in the words tasks take:
   view follows.
 
 Whatever it says, `CREATE` runs it once, so it answers at once with the rows there are now; from
-then on it moves as it says.
+then on it moves as it says. A view moves for each tick once: a restart, or a new leader, doesn't move it again for a
+tick its last run already moved it for. Not covered: a view with `SCHEDULE '1 hour'` runs once when a node starts or
+takes the lead.
 
 `ALTER MATERIALIZED VIEW v SUSPEND` holds it still until `RESUME`, as a task is held, and
 `REFRESH MATERIALIZED VIEW v` runs it at once whatever it says or holds. `SHOW CREATE` and

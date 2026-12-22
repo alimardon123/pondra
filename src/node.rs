@@ -5604,6 +5604,13 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(n % 7)).await;
             }
             seen("SELECT count(*) FROM made", "26").await;
+            // (a cron view made now, and led again: it moves at its ticks, not for the change a new leader sees)
+            ran("CREATE MATERIALIZED VIEW at_midnight SCHEDULE 'cron 0 0 * * * UTC' AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            seen("SELECT count(*) FROM at_midnight", "26").await;
+            crate::rerun::led_anew(&lake, "at_midnight");
+            ran("INSERT INTO t VALUES (200, 1)").await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(ran("SELECT count(*) FROM at_midnight").await, "26", "a cron view doesn't move as its table changes, nor at a new leader");
             marks.abort();
         }
         .await
