@@ -2114,7 +2114,7 @@ fn held(scope: Option<&crate::rights::Scope>, takes: &Takes, granted: impl Fn(&c
 
 /// `has_table_privilege([user,] object, privilege)` and its kin: what the user really holds (`rights::Scope::holds`), of a
 /// list of privileges any. An object that isn't there, or that the user knows nothing of, is refused by its name as Postgres
-/// refuses one, and is NULL by an oid.
+/// refuses one, and is NULL by an oid; so is a relation that is no sequence, asked of as one (42809).
 fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater, schemas: &NamedLater) {
     use crate::codes::{coded, for_datafusion};
     // (each table's name as grants name it, by oid, made at the first call: None for a temporary one, its session's own)
@@ -2141,6 +2141,7 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
             let by_oid = a[0].data_type().is_integer();
             let (oids, names) = if by_oid { (int_arg(&a[0])?, vec![None; n]) } else { (vec![None; n], text_arg(&a[0])?) };
             let words = text_arg(&a[a.len() - 1])?;
+            let sequences: std::collections::HashSet<u32> = l.sequences.iter().filter(|_| kind == "sequence").map(|q| q.oid).collect();
             let answer = |i: usize| -> datafusion::error::Result<Option<bool>> {
                 let scope = match who.as_ref().map(|who| who[i].as_deref()) {
                     None => Some(&l.rights.own),
@@ -2167,6 +2168,11 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                 };
                 if !known {
                     return Ok(None);
+                }
+                if kind == "sequence" && !sequences.contains(&object) {
+                    // (by an oid NULL, not Postgres's refusal: `relkind = 'S' AND has_sequence_privilege(oid, …)` may ask it of every
+                    // relation here, where Postgres asks it of the sequences alone)
+                    return names[i].as_ref().map_or(Ok(None), |said| Err(for_datafusion(coded("42809", format!("\"{said}\" is not a sequence")))));
                 }
                 let table = tables.get(&object);
                 let column = if one_column { columns[i].as_deref() } else { Some("") };
