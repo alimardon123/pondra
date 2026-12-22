@@ -114,12 +114,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    under a 2 GB cap (#150) spilling GROUP BYs and joins ran 40-90% slower (B50, 10-31). `PONDRA_SPILL_FAN_IN` sets both
    (0: DataFusion's own, no limit). `harness.py scale`: "a rank() over one partition of 9M long strings streams…" (stopped by the 1 GB
    watch before) and "a rank() over 3 partitions of 6M long strings…" (a 501 MB peak; refused before, 53200).
-516. **A spiller always has what it merges its runs in** (`ledger::Ledger::works_in`: 16 MB, or a 64th of a line under 1 GB, while all past the line is at most a 16th of it).
-   Beside caches that can't give way (a query's own scans hold their hot columns), a spilling operator is refused past the
-   node's whole line, and spills. One that has spilled still merges its runs a few batches at a time, with nothing left to
-   spill: refused that too, it failed its query (TPC-H q10 on a 1.5 GB node full of hot columns: "a single record batch of
-   24 bytes exceeds the available merge memory"). Past `works_in` it is refused as before. `cargo test -p pondra-base ledger::`
-   (`a_spiller_has_what_it_works_in_beside_caches_that_keep_the_line`).
+516. **A spiller always has what it merges its runs in, whatever the others hold** (`ledger::Ledger::lend`: 16 MB each, or a
+   64th of a line under 1 GB, and a 16th of the root's line for all of them together). A spilling operator past its part, or
+   past the whole line beside caches that can't give way (a query's own scans hold their hot columns), is refused, and
+   spills. One that has spilled still merges its runs a few batches at a time, with nothing left to spill: refused that too,
+   it failed its query (TPC-H q10 on small full nodes: 168 bytes refused to an aggregate that held 4 KB, or "a single record
+   batch of 24 bytes exceeds the available merge memory"). So what the pool refuses such a small holder is lent it, counted
+   by consumer and paid back first. Its first batch, with nothing to spill either, has what nobody holds, past its part.
+   `cargo test -p pondra-base ledger::` (`a_spiller_has_what_it_works_in_beside_caches_that_keep_the_line`,
+   `a_spillers_working_room_stands_whatever_the_others_hold`, `a_spillers_first_batch_has_what_nobody_holds`).
 424. **A GROUP BY over medians that ran out of memory is answered from a sort's middle rows, and only then**
    (`frugal::MiddleRows`, retry-only as invariant 422's rule). DataFusion's median holds every value of its group and
    can't spill; on the frugal retry each `median(x)` with no DISTINCT, FILTER, ORDER BY or null handling (none over
