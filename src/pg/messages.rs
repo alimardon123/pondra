@@ -243,7 +243,8 @@ impl Pg {
     }
 
     /// What ends the wait for a client's next message, if anything does: the time it has to sign in (None: said to nobody), a
-    /// COPY's timeout or a cancel request (`Backend::copy_stops`), or its own `idle_session_timeout`, out of a transaction.
+    /// COPY's timeout or a cancel request (`Backend::copy_stops`), or its own `idle_session_timeout`, which counts from a
+    /// ReadyForQuery, out of a transaction.
     async fn quiet(&self, state: State, by: Instant, cancel: &mut Option<Receiver<()>>) -> Option<PgWireError> {
         match state {
             State::AwaitingStartup | State::AuthenticationInProgress => {
@@ -278,7 +279,7 @@ impl Pg {
                 M::CopyData(d) => Box::pin(backend.copy_data(d)).await?,
                 M::CopyDone(_) => {
                     Box::pin(backend.copy_done(client)).await?;
-                    client.set_state(State::ReadyForQuery);
+                    client.set_state(State::QueryInProgress);
                     if !extended {
                         Box::pin(backend.go_on(client, cancel)).await?; // (which a cancel that came as its last rows were written stops)
                     }
@@ -289,20 +290,25 @@ impl Pg {
             },
             (_, M::Sync(_)) => backend.ready(client).await?,
             (State::AwaitingSync, _) => {} // (what came after an error in the extended protocol, dropped until its Sync)
-            (_, M::Query(q)) => {
-                *cancel = cancel_of(client).await;
-                Box::pin(backend.query(client, q.query, cancel)).await?
+            (_, m) => {
+                client.set_state(State::QueryInProgress); // (until its ReadyForQuery, however long its client takes to ask for one: `quiet`)
+                match m {
+                    M::Query(q) => {
+                        *cancel = cancel_of(client).await;
+                        Box::pin(backend.query(client, q.query, cancel)).await?
+                    }
+                    M::Parse(p) => backend.on_parse(client, p).await?,
+                    M::Bind(b) => backend.on_bind(client, b).await?,
+                    M::Describe(d) => backend.on_describe(client, d).await?,
+                    M::Execute(e) => {
+                        *cancel = cancel_of(client).await;
+                        unless(cancel, backend.on_execute(client, e)).await? // (to its last row: one read in parts too, whose rows go with it)
+                    }
+                    M::Close(c) => backend.on_close(client, c).await?,
+                    M::Flush(f) => backend.on_flush(client, f).await?,
+                    _ => {} // (a COPY's rows and its end, sent before its client read that it had failed)
+                }
             }
-            (_, M::Parse(p)) => backend.on_parse(client, p).await?,
-            (_, M::Bind(b)) => backend.on_bind(client, b).await?,
-            (_, M::Describe(d)) => backend.on_describe(client, d).await?,
-            (_, M::Execute(e)) => {
-                *cancel = cancel_of(client).await;
-                unless(cancel, backend.on_execute(client, e)).await? // (to its last row: one read in parts too, whose rows go with it)
-            }
-            (_, M::Close(c)) => backend.on_close(client, c).await?,
-            (_, M::Flush(f)) => backend.on_flush(client, f).await?,
-            _ => {} // (a COPY's rows and its end, sent before its client read that it had failed)
         }
         Ok(())
     }
