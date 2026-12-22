@@ -19,6 +19,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, JoinConstraint, JoinType, NullEquality, Result, ScalarValue};
+use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::expr::GroupingSet;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -594,9 +595,10 @@ impl Rows<'_> {
     /// A LIMIT and an OFFSET, of each value's rows.
     fn limited(&self, l: &Limit, p: Pushed) -> Result<Option<Pushed>> {
         let Some(need) = self.reads(l.skip.iter().chain(&l.fetch).map(|e| e.as_ref()))? else { return Ok(None) };
-        let number = |e: &Expr, n: Option<usize>, p: &Pushed| match n {
+        // (one read from the outer row may be NULL there: no OFFSET, or no LIMIT)
+        let number = |e: &Expr, n: Option<usize>, none: u64, p: &Pushed| match n {
             Some(n) => Ok(lit(n as u64)),
-            None => Ok::<_, datafusion::error::DataFusionError>(datafusion::logical_expr::cast(self.bound(e.clone(), &p.keys)?, DataType::UInt64)),
+            None => Ok::<_, datafusion::error::DataFusionError>(coalesce(vec![datafusion::logical_expr::cast(self.bound(e.clone(), &p.keys)?, DataType::UInt64), lit(none)])),
         };
         let (skip, fetch) = (l.get_skip_type()?, l.get_fetch_type()?);
         let one = matches!(skip, SkipType::Literal(0)) && matches!(fetch, FetchType::Literal(n) if n.is_none_or(|n| n > 0));
@@ -606,13 +608,13 @@ impl Rows<'_> {
         let p = self.with(self.whole(p)?, &need)?;
         let skip = match (&l.skip, skip) {
             (None, _) | (_, SkipType::Literal(0)) => None,
-            (Some(e), SkipType::Literal(n)) => Some(number(e, Some(n), &p)?),
-            (Some(e), _) => Some(number(e, None, &p)?),
+            (Some(e), SkipType::Literal(n)) => Some(number(e, Some(n), 0, &p)?),
+            (Some(e), _) => Some(number(e, None, 0, &p)?),
         };
         let fetch = match (&l.fetch, fetch) {
             (None, _) | (_, FetchType::Literal(None)) => None,
-            (Some(e), FetchType::Literal(n)) => Some(number(e, n, &p)?),
-            (Some(e), _) => Some(number(e, None, &p)?),
+            (Some(e), FetchType::Literal(n)) => Some(number(e, n, 0, &p)?),
+            (Some(e), _) => Some(number(e, None, i64::MAX as u64, &p)?),
         };
         self.numbered(p, skip, fetch).map(Some)
     }
@@ -683,7 +685,7 @@ impl Rows<'_> {
                 let (l, r) = (self.strictly(self.with(l, &need)?, &keys)?, self.strictly(self.with(r, &need)?, &keys)?);
                 let by = on(&l.keys, same(&l.keys, &r.keys))?;
                 let plan = make(l.plan, r.plan, by)?;
-                let either = keys.iter().map(|(i, k)| datafusion::functions::core::expr_fn::coalesce(vec![Expr::Column(l.keys[i].column.clone()), Expr::Column(r.keys[i].column.clone())]).alias(&k.column.name));
+                let either = keys.iter().map(|(i, k)| coalesce(vec![Expr::Column(l.keys[i].column.clone()), Expr::Column(r.keys[i].column.clone())]).alias(&k.column.name));
                 let exprs = j.schema.columns().into_iter().map(Expr::Column).chain(either).collect();
                 Pushed { plan: project(plan, exprs)?, keys, order: vec![], empty: None }
             }

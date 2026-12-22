@@ -15,16 +15,16 @@ use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{not_impl_err, Column, DFSchema, JoinType, Result};
+use datafusion::common::{not_impl_err, Column, DataFusionError, DFSchema, JoinType, NullEquality, Result};
 use datafusion::functions_aggregate::expr_fn::{bool_or, count};
-use datafusion::logical_expr::expr::{InSubquery, SetQuantifier};
+use datafusion::logical_expr::expr::{Case, SetQuantifier};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::logical_plan::{Distinct, FetchType, Join, SkipType};
+use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn, FetchType, Join, SkipType};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
-use datafusion::logical_expr::{lit, not, when, BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator, Subquery};
+use datafusion::logical_expr::{lit, not, when, BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, Subquery};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 
-use crate::optimize::{any_expr, any_step, Looks};
+use crate::optimize::{any_expr, any_in, any_step, Looks};
 use crate::pushed::{join, lateral, matched, name, open, or_empty, project, subquery, Names, Pushed, Rows};
 use crate::steady::steady;
 
@@ -71,10 +71,30 @@ enum Asks {
     /// EXISTS, and ANY and ALL, which DataFusion writes as EXISTS.
     Exists,
     In,
-    /// `x NOT IN`, where a NULL on either side is an answer of its own.
-    NotIn,
     Value,
     Lateral,
+}
+
+/// Where a subquery stands, by what becomes of one there that isn't this rule's.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    /// It is a whole term of a WHERE, under a NOT or not (`true`): DataFusion makes a semi or an anti join of it.
+    Term(bool),
+    /// In an expression, whose rows each have a mark of it (`optimize::SubqueriesMarked`, and DataFusion under an OR).
+    Value,
+    /// In a join's ON or a DISTINCT ON, where DataFusion takes none.
+    Never,
+}
+
+impl At {
+    /// Where what `e`, an expression there, is made of stands.
+    fn under(self, e: &Expr) -> At {
+        match (self, e) {
+            (At::Term(not), Expr::Not(_)) => At::Term(!not),
+            (At::Term(_), _) => At::Value,
+            (at, _) => at,
+        }
+    }
 }
 
 /// `p` with its subqueries that are this rule's gone; None where it has none, or one that stays as it was.
@@ -84,14 +104,21 @@ fn step(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
         let marked = lateral(&j.right);
         let s = marked.unwrap_or(&j.right);
         if marked.is_some() || open(s)?.iter().any(|(c, _)| j.left.schema().has_column(c)) {
-            return if marked.is_some() && stock(Asks::Lateral, s, j.left.schema())? { Ok(None) } else { beside(j, s, names) };
+            let filtered = filtered(j)?;
+            let j = filtered.as_ref().unwrap_or(j);
+            return match marked.is_some() && stock(Asks::Lateral, s, j.left.schema())? {
+                true => Ok(filtered.map(LogicalPlan::Join)),
+                false => beside(j, s, names),
+            };
         }
     }
     let scope: Vec<&DFSchema> = p.inputs().iter().map(|i| i.schema().as_ref()).collect();
-    let on = matches!(p, LogicalPlan::Join(_));
     let mut any = false;
     p.apply_expressions(|e| {
-        any |= ours(e, &scope, on)?;
+        any = match p {
+            LogicalPlan::Filter(_) => split_conjunction(e).into_iter().try_fold(false, |any, e| Ok::<_, DataFusionError>(any || ours(e, &scope, At::Term(false))?))?,
+            p => ours(e, &scope, value_at(p))?,
+        };
         Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     })?;
     match p {
@@ -102,27 +129,37 @@ fn step(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
     }
 }
 
-/// Whether `e` holds a subquery this rule takes, in a step whose inputs have `scope`. DataFusion takes none in a join's ON.
-fn ours(e: &Expr, scope: &[&DFSchema], on: bool) -> Result<bool> {
-    if let Expr::BinaryExpr(BinaryExpr { left, op: Operator::And | Operator::Or, right }) = e {
-        return Ok(ours(left, scope, on)? || ours(right, scope, on)?);
+/// `j`, a join to a LATERAL, with its keys as terms of its ON: USING and NATURAL make keys of theirs, which DataFusion's
+/// rewrite of a LATERAL drops. None where it has none.
+fn filtered(j: &Join) -> Result<Option<Join>> {
+    if j.on.is_empty() {
+        return Ok(None);
     }
-    let whole = e;
-    e.exists(|e| match std::ptr::eq(e, whole) {
-        true => mine(e, scope, on, false),
-        false => mine(e, scope, on, true),
-    })
+    let strict = j.null_equality == NullEquality::NullEqualsNothing;
+    let keys = j.on.iter().map(|(l, r)| matched(l.clone(), r.clone(), strict));
+    let filter = conjunction(keys.chain(j.filter.clone()));
+    Join::try_new(j.left.clone(), j.right.clone(), vec![], filter, j.join_type, j.join_constraint, j.null_equality, j.null_aware).map(Some)
 }
 
-/// Whether `e` is a subquery this rule takes. `within`: under more than the ANDs and ORs of a WHERE (a NOT, a CASE, an IS
-/// NULL), where an IN that is NULL isn't one that is false.
-fn mine(e: &Expr, scope: &[&DFSchema], on: bool, within: bool) -> Result<bool> {
+/// Where the expressions of `p`, a step that isn't a WHERE, stand.
+fn value_at(p: &LogicalPlan) -> At { if matches!(p, LogicalPlan::Join(_) | LogicalPlan::Distinct(_)) { At::Never } else { At::Value } }
+
+/// Whether `e`, which stands at `at` in a step whose inputs have `scope`, holds a subquery this rule takes.
+fn ours(e: &Expr, scope: &[&DFSchema], at: At) -> Result<bool> {
+    let (mut at, mut any) = (at, false);
+    e.apply(|e| {
+        any = mine(e, scope, at)?;
+        at = at.under(e);
+        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(any)
+}
+
+/// Whether `e` is a subquery this rule takes.
+fn mine(e: &Expr, scope: &[&DFSchema], at: At) -> Result<bool> {
     let asks = match e {
         Expr::Exists(_) | Expr::SetComparison(_) => Asks::Exists,
-        Expr::InSubquery(x) => match x.negated || within {
-            true => Asks::NotIn,
-            false => Asks::In,
-        },
+        Expr::InSubquery(_) => Asks::In,
         Expr::ScalarSubquery(_) => Asks::Value,
         _ => return Ok(false),
     };
@@ -135,13 +172,13 @@ fn mine(e: &Expr, scope: &[&DFSchema], on: bool, within: bool) -> Result<bool> {
     let mut cast = false;
     if let Expr::InSubquery(x) = e {
         let reads = scope.unwrap_or(&none);
-        // (DataFusion's NOT IN minds NULLs on one key alone)
-        if asks == Asks::NotIn && (x.expr.nullable(reads).unwrap_or(true) || s.schema().fields().iter().any(|f| f.is_nullable())) {
+        // (DataFusion's anti join minds NULLs on one key alone)
+        if matches!(at, At::Term(not) if x.negated != not) && (x.expr.nullable(reads).unwrap_or(true) || s.schema().fields().iter().any(|f| f.is_nullable())) {
             return Ok(true);
         }
         cast = x.expr.get_type(reads).map_or(true, |t| t != *s.schema().field(0).data_type());
     }
-    let Some(below) = scope.filter(|_| !on).map(|scope| carried(asks, s, scope)).transpose()?.flatten() else { return Ok(true) };
+    let Some(below) = scope.filter(|_| at != At::Never).map(|scope| carried(asks, s, scope)).transpose()?.flatten() else { return Ok(true) };
     // (DataFusion casts an IN's value under its column's name, and carries the column up beside it: one name twice)
     Ok(cast && below.cols.contains(&column(s)))
 }
@@ -212,7 +249,7 @@ fn carried(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<Option<Be
                 let below = walk(&x.input, asks)?.filter(|b| !b.lone && b.plain && !hides(p, &b.cols) && !x.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))));
                 below.filter(|_| !lone || matches!(asks, Asks::Value | Asks::Lateral)).map(|b| Below { lone, ..b })
             }
-            LogicalPlan::Distinct(Distinct::All(x)) => walk(x, asks)?.filter(|b| !b.lone && (b.plain || matches!(asks, Asks::Exists | Asks::In | Asks::NotIn))),
+            LogicalPlan::Distinct(Distinct::All(x)) => walk(x, asks)?.filter(|b| !b.lone && (b.plain || matches!(asks, Asks::Exists | Asks::In))),
             LogicalPlan::Limit(l) => {
                 let some = matches!(l.get_skip_type()?, SkipType::Literal(0)) && matches!(l.get_fetch_type()?, FetchType::Literal(n) if n.is_none_or(|n| n > 0));
                 match some && asks == Asks::Exists {
@@ -365,43 +402,31 @@ struct Values<'a> {
     base: &'a LogicalPlan,
     now: LogicalPlan,
     names: &'a Names,
+    /// Each subquery whose value is there, and the value.
+    done: Vec<(Expr, Expr)>,
 }
 
-impl Values<'_> {
-    /// `e` with the value of each subquery of this rule's in its place; None where one stays as it was.
-    fn of(&mut self, e: Expr, on: bool) -> Result<Option<Expr>> {
-        if let Expr::BinaryExpr(BinaryExpr { left, op: op @ (Operator::And | Operator::Or), right }) = e {
-            let (Some(left), Some(right)) = (self.of(*left, on)?, self.of(*right, on)?) else { return Ok(None) };
-            return Ok(Some(Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))));
-        }
-        let (mut stays, mut within) = (false, false);
+impl<'a> Values<'a> {
+    fn new(base: &'a LogicalPlan, names: &'a Names) -> Self { Values { base, now: base.clone(), names, done: vec![] } }
+
+    /// `e`, which stands at `at`, with the value of each subquery of this rule's in its place; None where one stays as it was.
+    fn of(&mut self, e: Expr, at: At) -> Result<Option<Expr>> {
+        let (mut stays, mut at) = (false, at);
         let e = e.transform_down(|e| {
-            let under = std::mem::replace(&mut within, true);
-            if subquery(&e).is_none() || stays {
+            if stays {
                 return Ok(Transformed::no(e));
             }
-            let own = match &e {
-                // (`x` of `x IN (…)` may hold one of its own, asked in its turn)
-                Expr::InSubquery(InSubquery { subquery: s, negated, .. }) => mine(&Expr::InSubquery(InSubquery { expr: Box::new(Expr::Literal(datafusion::common::ScalarValue::Null, None)), subquery: s.clone(), negated: *negated }), &[self.base.schema()], on, under)?,
-                Expr::SetComparison(x) => !open(&x.subquery.subquery)?.is_empty() && (on || !stock(Asks::Exists, &x.subquery.subquery, self.base.schema())?),
-                e => mine(e, &[self.base.schema()], on, under)?,
-            };
-            if !own {
+            let here = at;
+            at = at.under(&e);
+            if !(matches!(e, Expr::Case(_)) && asks(&e)) && !mine(&e, &[self.base.schema()], here)? {
                 return Ok(Transformed::no(e));
             }
-            let s = match &e {
-                Expr::ScalarSubquery(s) => Some(s.subquery.as_ref().clone()),
-                e => as_value(e, self.base.schema())?,
+            let value = match &e {
+                Expr::Case(c) => self.case(c, at)?,
+                e => self.value(e)?,
             };
-            let attached = match s {
-                Some(s) => attach(self.now.clone(), self.base, &s, self.names)?,
-                None => None,
-            };
-            Ok(match attached {
-                Some((now, value)) => {
-                    self.now = now;
-                    Transformed::new(value, true, TreeNodeRecursion::Jump)
-                }
+            Ok(match value {
+                Some(value) => Transformed::new(value, true, TreeNodeRecursion::Jump),
                 None => {
                     stays = true;
                     Transformed::no(e)
@@ -410,7 +435,69 @@ impl Values<'_> {
         })?;
         Ok((!stays).then_some(e.data))
     }
+
+    /// The value of `e`, a subquery, for each row.
+    fn value(&mut self, e: &Expr) -> Result<Option<Expr>> {
+        if let Some((_, value)) = self.done.iter().find(|(s, _)| s == e) {
+            return Ok(Some(value.clone()));
+        }
+        let s = match e {
+            Expr::ScalarSubquery(s) => Some(s.subquery.as_ref().clone()),
+            e => as_value(e, self.base.schema())?,
+        };
+        let Some(s) = s else { return Ok(None) };
+        let Some((now, value)) = attach(self.now.clone(), self.base, &s, self.names)? else { return Ok(None) };
+        self.now = now;
+        // (one written twice is worked out once, as DISTINCT ON's in its ORDER BY has to be; a volatile one each time)
+        if !any_step(&s, &mut |p| any_expr(p, &mut |e| e.is_volatile_node())) {
+            self.done.push((e.clone(), value.clone()));
+        }
+        Ok(Some(value))
+    }
+
+    /// A CASE: a subquery in one of its parts runs for the rows that come to that part, as Postgres runs it: `CASE WHEN t.d
+    /// <> 0 THEN (SELECT max(u.x / t.d) FROM u) END` divides by no zero.
+    fn case(&mut self, c: &Case, at: At) -> Result<Option<Expr>> {
+        // Of the rows that come to the CASE, those no arm before `i` takes, and, for that arm's THEN, that it does.
+        let come = |i: usize, taken: bool| {
+            let arms = &c.when_then_expr[..i + usize::from(taken)];
+            let told = !arms.is_empty() && !c.expr.iter().chain(arms.iter().map(|(when, _)| when)).any(|e| asks(e) || e.is_volatile());
+            let arms = arms.iter().enumerate().map(|(at, (when, _))| (when.clone(), Box::new(lit(at == i)))).collect();
+            told.then(|| Expr::Case(Case::new(c.expr.clone(), arms, Some(Box::new(lit(!taken))))))
+        };
+        let part = |values: &mut Self, e: &Expr, by: Option<Expr>| -> Result<Option<Box<Expr>>> {
+            let Some(by) = by.filter(|_| asks(e)) else { return Ok(values.of(e.clone(), at)?.map(Box::new)) };
+            let base = LogicalPlan::Filter(Filter::try_new(by, Arc::new(values.base.clone()))?);
+            let mut own = Values { base: &base, now: values.now.clone(), names: values.names, done: values.done.clone() };
+            let e = own.of(e.clone(), at)?;
+            values.now = own.now;
+            Ok(e.map(Box::new))
+        };
+        let of = match &c.expr {
+            Some(e) => match part(self, e, None)? {
+                Some(e) => Some(e),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let mut arms = vec![];
+        for (i, (when, then)) in c.when_then_expr.iter().enumerate() {
+            let (Some(when), Some(then)) = (part(self, when, come(i, false))?, part(self, then, come(i, true))?) else { return Ok(None) };
+            arms.push((when, then));
+        }
+        let rest = match &c.else_expr {
+            Some(e) => match part(self, e, come(arms.len(), false))? {
+                Some(e) => Some(e),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        Ok(Some(Expr::Case(Case::new(of, arms, rest))))
+    }
 }
+
+/// Whether `e` holds a subquery.
+fn asks(e: &Expr) -> bool { any_in(e, &mut |e| subquery(e).is_some()) }
 
 /// `plan` with `schema`'s columns alone.
 fn only(plan: LogicalPlan, schema: &DFSchema) -> Result<LogicalPlan> {
@@ -424,14 +511,24 @@ fn only(plan: LogicalPlan, schema: &DFSchema) -> Result<LogicalPlan> {
 fn valued(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
     let inputs = p.inputs();
     let [base] = inputs.as_slice() else { return Ok(None) };
-    let mut values = Values { base, now: (*base).clone(), names };
+    let mut values = Values::new(base, names);
     let (saved, mut exprs) = (NamePreserver::new(p), vec![]);
     for e in p.expressions() {
         let named = saved.save(&e);
-        let Some(e) = values.of(e, false)? else { return Ok(None) };
+        let Some(e) = values.of(e, value_at(p))? else { return Ok(None) };
         exprs.push(named.restore(e));
     }
-    only(p.with_new_exprs(exprs, vec![values.now])?, p.schema()).map(Some)
+    let made = match p {
+        // (`with_new_exprs` takes none for this step)
+        LogicalPlan::Distinct(Distinct::On(d)) => {
+            let mut exprs = exprs.into_iter();
+            let (on, list) = (exprs.by_ref().take(d.on_expr.len()).collect(), exprs.by_ref().take(d.select_expr.len()).collect());
+            let sort = d.sort_expr.as_ref().map(|s| s.iter().zip(exprs).map(|(s, e)| SortExpr { expr: e, ..s.clone() }).collect());
+            LogicalPlan::Distinct(Distinct::On(DistinctOn::try_new(on, list, sort, Arc::new(values.now))?))
+        }
+        p => p.with_new_exprs(exprs, vec![values.now])?,
+    };
+    only(made, p.schema()).map(Some)
 }
 
 /// A WHERE: its other terms first, so a subquery runs for the rows they keep; then each that is an EXISTS, an IN, an ANY or
@@ -441,7 +538,7 @@ fn kept(f: &Filter, names: &Names) -> Result<Option<LogicalPlan>> {
     let (mut plain, mut mine, mut rest) = (vec![], vec![], vec![]);
     for c in split_conjunction(&f.predicate) {
         match c {
-            c if ours(c, &scope, false)? => mine.push(c),
+            c if ours(c, &scope, At::Term(false))? => mine.push(c),
             c if c.exists(|e| Ok(subquery(e).is_some()))? || c.is_volatile() => rest.push(c.clone()),
             c => plain.push(c.clone()),
         }
@@ -450,13 +547,13 @@ fn kept(f: &Filter, names: &Names) -> Result<Option<LogicalPlan>> {
         Some(by) => LogicalPlan::Filter(Filter::try_new(by, Arc::clone(&f.input))?),
         None => f.input.as_ref().clone(),
     };
-    let mut values = Values { base: &base, now: base.clone(), names };
+    let mut values = Values::new(&base, names);
     for c in mine {
         if let Some(now) = matching(&values.now, &base, c, names)? {
             values.now = now;
             continue;
         }
-        let Some(c) = values.of(c.clone(), false)? else { return Ok(None) };
+        let Some(c) = values.of(c.clone(), At::Term(false))? else { return Ok(None) };
         rest.push(c);
     }
     let plan = match conjunction(rest) {
@@ -526,11 +623,11 @@ fn joined(j: &Join, names: &Names) -> Result<Option<LogicalPlan>> {
     if !matches!(j.join_type, JoinType::Left | JoinType::Right) {
         return Ok(None);
     }
-    let (mut l, mut r) = (Values { base: &j.left, now: j.left.as_ref().clone(), names }, Values { base: &j.right, now: j.right.as_ref().clone(), names });
+    let (mut l, mut r) = (Values::new(&j.left, names), Values::new(&j.right, names));
     let scope = [j.left.schema().as_ref(), j.right.schema().as_ref()];
     let mut terms = vec![];
     for c in split_conjunction(on) {
-        if !ours(c, &scope, true)? {
+        if !ours(c, &scope, At::Never)? {
             terms.push(c.clone());
             continue;
         }
@@ -546,8 +643,8 @@ fn joined(j: &Join, names: &Names) -> Result<Option<LogicalPlan>> {
         })?;
         let on_one = |side: &DFSchema| of.iter().all(|c| side.has_column(c));
         let c = match (on_one(scope[0]), on_one(scope[1])) {
-            (true, _) => l.of(c.clone(), true)?,
-            (_, true) => r.of(c.clone(), true)?,
+            (true, _) => l.of(c.clone(), At::Never)?,
+            (_, true) => r.of(c.clone(), At::Never)?,
             _ => None,
         };
         let Some(c) = c else { return Ok(None) };
@@ -559,8 +656,8 @@ fn joined(j: &Join, names: &Names) -> Result<Option<LogicalPlan>> {
 /// A join to a LATERAL subquery's rows.
 fn beside(j: &Join, s: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
     let scope = [j.left.schema().as_ref(), j.right.schema().as_ref()];
-    let asks = j.filter.as_ref().map(|f| ours(f, &scope, true)).transpose()?.unwrap_or(false);
-    if !matches!(j.join_type, JoinType::Inner | JoinType::Left) || !j.on.is_empty() || asks {
+    let asks = j.filter.as_ref().map(|f| ours(f, &scope, At::Never)).transpose()?.unwrap_or(false);
+    if !matches!(j.join_type, JoinType::Inner | JoinType::Left) || asks {
         return Ok(None);
     }
     let rows = rows(s, &j.left, names)?;

@@ -133,8 +133,8 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
     rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
-    let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").map_or(0, |i| i + 1);
-    rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's scalar subqueries become joins: it makes one)
+    let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").unwrap_or(0);
+    rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's own marks for a WHERE, and before its scalar subqueries become joins: it makes one)
     rules.insert(0, Arc::new(InListOfRows)); // (before DataFusion's simplifier meets two lists of one column)
     rules.insert(0, Arc::new(Seconds)); // (before a literal is folded into a timestamp)
     #[cfg(feature = "lake")] // (first: the filters and projections after it see the join it makes; a node's only, like frugal.rs)
@@ -1625,8 +1625,8 @@ impl OptimizerRule for InListOfRows {
 /// DataFusion leaves them, and planning failed ("Physical plan does not support logical expression
 /// InSubquery"). A mark is true or false, but `x IN (…)` is NULL where no row matches and `x`, or a
 /// value the subquery gave, is NULL (`1 IN (2, NULL)`): where either may be NULL, a second mark
-/// says whether some row's comparison was NULL. A subquery that can't be pulled up stays, and fails
-/// as before.
+/// says whether some row's comparison was NULL. A WHERE's `IN` is marked here too where a NULL one isn't as good as a
+/// false one (`filter_marked`). A subquery that can't be pulled up stays, and fails as before.
 #[derive(Debug)]
 struct SubqueriesMarked;
 
@@ -1641,6 +1641,12 @@ impl OptimizerRule for SubqueriesMarked {
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let plan = plan.map_subqueries(|s| s.transform_down(|p| self.rewrite(p, config)))?.data;
+        if let LogicalPlan::Filter(f) = &plan {
+            return Ok(match filter_marked(f, config)? {
+                Some(p) => Transformed::yes(p),
+                None => Transformed::no(plan),
+            });
+        }
         if !matches!(plan, LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_)) {
             return Ok(Transformed::no(plan));
         }
@@ -1658,13 +1664,7 @@ impl OptimizerRule for SubqueriesMarked {
         let mut exprs = Vec::new();
         for e in plan.expressions() {
             let name = names.save(&e);
-            let e = e.transform_up(|e| match marks(&input, &e, config)? {
-                Some((joined, mark)) => {
-                    input = joined;
-                    Ok(Transformed::yes(mark))
-                }
-                None => Ok(Transformed::no(e)),
-            })?;
+            let e = marked(e, &mut input, config)?;
             changed |= e.transformed;
             exprs.push(name.restore(e.data));
         }
@@ -1672,6 +1672,45 @@ impl OptimizerRule for SubqueriesMarked {
             return Ok(Transformed::no(plan));
         }
         Ok(Transformed::yes(plan.with_new_exprs(exprs, vec![input])?))
+    }
+}
+
+/// `e` with each `IN` and `EXISTS` subquery in it as its mark, joined to `input`.
+fn marked(e: Expr, input: &mut LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<Expr>> {
+    e.transform_up(|e| {
+        let Some((joined, mark)) = marks(input, &e, config)? else { return Ok(Transformed::no(e)) };
+        *input = joined;
+        Ok(Transformed::yes(mark))
+    })
+}
+
+/// A WHERE whose terms hold an `IN` that says more than true or false (`nulls_tell`), those terms over its marks. None: it
+/// has none.
+fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<LogicalPlan>> {
+    let terms = split_conjunction(&f.predicate);
+    let whole = |e: &Expr| matches!(e, Expr::InSubquery(_)) || matches!(e, Expr::Not(e) if matches!(e.as_ref(), Expr::InSubquery(_)));
+    let tells = |e: &Expr| !whole(e) && nulls_tell(e); // (a whole term is a semi or an anti join of DataFusion's)
+    if !terms.iter().any(|e| tells(e)) {
+        return Ok(None);
+    }
+    let (mut input, mut changed, mut kept) = (f.input.as_ref().clone(), false, vec![]);
+    for e in terms {
+        let e = if tells(e) { marked(e.clone(), &mut input, config)? } else { Transformed::no(e.clone()) };
+        changed |= e.transformed;
+        kept.push(e.data);
+    }
+    let Some(by) = conjunction(kept).filter(|_| changed) else { return Ok(None) };
+    LogicalPlanBuilder::from(input).filter(by)?.project(f.input.schema().columns().into_iter().map(Expr::Column))?.build().map(Some)
+}
+
+/// Whether a WHERE's `e` may hold otherwise where an `IN (SELECT …)` in it is NULL than where it is false: `x NOT IN (…) OR
+/// b`, `(x IN (…)) IS NULL`. DataFusion's marks for a WHERE are never NULL.
+fn nulls_tell(e: &Expr) -> bool {
+    match e {
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => nulls_tell(&b.left) || nulls_tell(&b.right),
+        Expr::IsTrue(e) | Expr::IsNotTrue(e) => nulls_tell(e),
+        Expr::InSubquery(x) => x.negated,
+        e => any_in(e, &mut |e| matches!(e, Expr::InSubquery(_))),
     }
 }
 
