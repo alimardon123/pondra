@@ -163,8 +163,9 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
         Pass { name: "friendly.forms", order: 10, words: forms, literals: false, run: Run::Wants(wants_forms),
-            // (`ARRAY(SELECT …)`)
-            marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"], &["@@"], &["array", "("], &["array", "/*"], &["array", "--"]],
+            // (`ARRAY(SELECT …)`, and `LIKE ANY (…)`, `~~ SOME (…)`, whose ALL is a word above)
+            marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"], &["@@"], &["array", "("], &["array", "/*"], &["array", "--"],
+                &["like", "any"], &["like", "some"], &["~~", "any"], &["~~", "some"], &["~~*", "any"], &["~~*", "some"]],
         },
         Pass {
             name: "friendly.marked",
@@ -301,7 +302,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|@@\w|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*|\barray\s*(?:\(|/\*|--)"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
+        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|@@\w|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*|\barray\s*(?:\(|/\*|--)|(?:\bi?like\s+|~~\*?\s*)(?:any|all|some)\b"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -3364,7 +3365,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
 
 /// One expression's own forms.
 fn expression(e: &mut Expr) -> Result<()> {
-    if crate::arrays::of_rows(e) {
+    if crate::arrays::of_rows(e) || crate::arrays::like_each(e)? {
         return Ok(());
     }
     if let Expr::Like { pattern, escape_char, .. } | Expr::ILike { pattern, escape_char, .. } = e {

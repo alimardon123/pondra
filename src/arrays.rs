@@ -6,6 +6,8 @@
 //!   DataFusion plans the query as any scalar subquery (its names, its outer row's columns), and `Rows`, an analyzer rule,
 //!   makes of it the aggregate that lists its rows. One place, so it is the same in a SELECT, a WHERE, a write, and inside
 //!   another function.
+//! - `x LIKE ANY (patterns)` and `ALL`, with ILIKE and NOT, over an array or a subquery's rows: `pondra_like_each`
+//!   (`like_each` writes it).
 //! - `a && b` of two arrays, whether they share an item, and a bare text beside an array read as an array
 //!   (`tags && '{a,b}'`, `ids @> '{1}'`): `Operators`, a planner of operators.
 //! - `x = ANY ('{1,2}')`, a bare text for an array of x's type: `in_texts`, a pass of the front.
@@ -14,14 +16,16 @@ use crate::one_row::beneath;
 use crate::optimize::{expr_up, exprs_mapped, plans_up, settled, wants, Looks};
 use crate::pg_functions::function;
 use crate::zones::{item, worded};
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, ListArray, ListBuilder, Scalar, StringBuilder};
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, Datum, ListArray, ListBuilder, Scalar, StringBuilder, UInt32Array};
 use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::compute::kernels::comparison::{ilike, like, nilike, nlike};
 use datafusion::arrow::compute::kernels::zip::zip;
-use datafusion::arrow::compute::{cast, is_not_null};
+use datafusion::arrow::compute::{and_kleene, cast, is_not_null, or_kleene, take};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{exec_err, Column, DFSchema, Result, ScalarValue};
+use datafusion::common::{exec_err, plan_err, Column, DFSchema, Result, ScalarValue};
 use datafusion::functions_aggregate::expr_fn::array_agg;
 use datafusion::functions_nested::extract::array_slice;
 use datafusion::functions_nested::make_array::make_array_udf;
@@ -39,11 +43,14 @@ use std::sync::{Arc, LazyLock};
 
 /// What the front writes `ARRAY(…)` as, until `Rows` has read it.
 const ROWS: &str = "pondra_rows";
+/// What it writes `x LIKE ANY (…)` and its like as.
+const EACH: &str = "pondra_like_each";
 
 /// The functions the front writes, in a session.
 pub fn register(ctx: &SessionContext) {
     let one = Signature::any(1, Volatility::Immutable);
     ctx.register_udf(function(ROWS, one, |t| DataType::new_list(t[0].clone(), true), |_, _| exec_err!("{ROWS} takes a subquery: write ARRAY(SELECT …)")));
+    ctx.register_udf(ScalarUDF::new_from_impl(LikeEach(Signature::user_defined(Volatility::Immutable))));
 }
 
 // ---- In the front ----
@@ -61,7 +68,76 @@ pub(crate) fn of_rows(e: &mut ast::Expr) -> bool {
 
 fn rows_of(q: Box<ast::Query>) -> ast::Expr { crate::text::function(ROWS, vec![ast::Expr::Subquery(q)]) }
 
+/// Writes `x LIKE ANY (p)`, `x NOT ILIKE ALL (p)`, `x ~~ ANY (p)` … as `pondra_like_each(x, op, 'any' or 'all', p)`, where
+/// `op` is Postgres's name for the operator: `~~`, `~~*` for ILIKE, a `!` before it for NOT. `p` is an array, an array's
+/// text (`'{a%,b%}'`), a subquery, or the list of patterns Spark and Snowflake take. Whether `e` was one.
+pub(crate) fn like_each(e: &mut ast::Expr) -> anyhow::Result<bool> {
+    use ast::Expr::{AllOp, AnyOp, ILike, Like};
+    let insensitive = matches!(e, ILike { .. });
+    let (op, all, x, patterns) = match e {
+        Like { negated, any, expr, pattern, escape_char } | ILike { negated, any, expr, pattern, escape_char } => {
+            let Some((all, patterns)) = called(pattern, *any) else { return Ok(false) };
+            if escape_char.is_some() {
+                return Err(crate::codes::coded("0A000", "LIKE ANY and LIKE ALL take no ESCAPE: write a backslash before a % or a _ that is one, as '50\\%'"));
+            }
+            (format!("{}~~{}", if *negated { "!" } else { "" }, if insensitive { "*" } else { "" }), all, expr, patterns)
+        }
+        AnyOp { left, compare_op, right, .. } if likes(compare_op) => (compare_op.to_string(), false, left, within(taken(right))),
+        AllOp { left, compare_op, right } if likes(compare_op) => (compare_op.to_string(), true, left, within(taken(right))),
+        _ => return Ok(false),
+    };
+    let word = |s: &str| ast::Expr::value(ast::Value::SingleQuotedString(s.to_string()));
+    *e = crate::text::function(EACH, vec![taken(x), word(&op), word(if all { "all" } else { "any" }), list_of(patterns)?]);
+    Ok(true)
+}
+
+fn likes(op: &BinaryOperator) -> bool { matches!(op, BinaryOperator::PGLikeMatch | BinaryOperator::PGILikeMatch | BinaryOperator::PGNotLikeMatch | BinaryOperator::PGNotILikeMatch) }
+
 fn taken(e: &mut ast::Expr) -> ast::Expr { std::mem::replace(e, ast::Expr::value(ast::Value::Null)) }
+
+/// A LIKE's patterns where they come after ANY (`any`), or after SOME or ALL, which sqlparser reads as calls of those names,
+/// and whether after ALL. None: it has one pattern.
+fn called(pattern: &mut ast::Expr, any: bool) -> Option<(bool, Vec<ast::Expr>)> {
+    if any {
+        return Some((false, within(taken(pattern))));
+    }
+    let ast::Expr::Function(f) = pattern else { return None };
+    let all = match crate::text::object(&f.name).as_str() {
+        "all" => true,
+        "some" => false,
+        _ => return None,
+    };
+    let ast::FunctionArguments::List(l) = &mut f.args else { return None };
+    let value = |a| match a {
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+        _ => None,
+    };
+    Some((all, l.args.drain(..).filter_map(value).collect()))
+}
+
+/// What stands in the brackets after an ANY or an ALL.
+fn within(e: ast::Expr) -> Vec<ast::Expr> {
+    match e {
+        ast::Expr::Nested(e) => within(*e), // (Postgres reads `((SELECT …))` as `(SELECT …)`: its rows)
+        ast::Expr::Tuple(items) => items,
+        e => vec![e],
+    }
+}
+
+/// Those as one array: a subquery's rows, a text read as an array's, an array as it is, or several patterns' own.
+fn list_of(mut items: Vec<ast::Expr>) -> anyhow::Result<ast::Expr> {
+    if items.len() != 1 {
+        return Ok(crate::text::function("make_array", items));
+    }
+    let one = match items.remove(0) {
+        ast::Expr::Subquery(q) => return Ok(rows_of(q)),
+        one => one,
+    };
+    match crate::untyped::quoted(&one) {
+        Some(text) => crate::pg_text::array_of(text, &crate::pg_text::text_list()),
+        None => Ok(one),
+    }
+}
 
 /// The front's look for `x = ANY ('{1,2}')` (`passes.rs`), an array's text for a type its place says (`in_texts`).
 pub(crate) fn pass() -> crate::passes::Pass {
@@ -135,6 +211,19 @@ pub(crate) fn as_written(f: &ast::Function) -> Option<ast::Expr> {
                 f.args = ast::FunctionArguments::Subquery(q.clone());
             }
             Some(e)
+        }
+        EACH => {
+            let compare_op = match crate::untyped::quoted(at(1)?)? {
+                "~~" => BinaryOperator::PGLikeMatch,
+                "~~*" => BinaryOperator::PGILikeMatch,
+                "!~~" => BinaryOperator::PGNotLikeMatch,
+                _ => BinaryOperator::PGNotILikeMatch,
+            };
+            let (left, right) = (Box::new(at(0)?.clone()), Box::new(at(3)?.clone()));
+            Some(match crate::untyped::quoted(at(2)?)? {
+                "all" => ast::Expr::AllOp { left, compare_op, right },
+                _ => ast::Expr::AnyOp { left, compare_op, right, is_some: false },
+            })
         }
         _ => None,
     }
@@ -272,6 +361,104 @@ impl ScalarUDFImpl for OrEmpty {
     }
 }
 
+// ---- LIKE ANY and LIKE ALL ----
+
+/// `pondra_like_each(x, op, 'any' or 'all', patterns)` (`like_each`): `x op p` for each pattern, as one answer. As Postgres has
+/// it: true or false as soon as one pattern says so, else NULL where x or a pattern is; ANY of no pattern is false, ALL of none
+/// true, and NULL patterns are NULL.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct LikeEach(Signature);
+
+type Matches = fn(&dyn Datum, &dyn Datum) -> std::result::Result<BooleanArray, ArrowError>;
+
+impl ScalarUDFImpl for LikeEach {
+    fn name(&self) -> &str { EACH }
+
+    fn signature(&self) -> &Signature { &self.0 }
+
+    /// Texts and lists of them, of x's own text type. Others are left as they are, for `return_type` to refuse: DataFusion makes
+    /// a text of an error from here, its code and all.
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let [x, .., patterns] = types else { return plan_err!("{EACH} takes a text, an operator, any or all, and patterns") };
+        let x = match x {
+            DataType::Dictionary(_, x) => x.as_ref(),
+            DataType::Null => &DataType::Utf8,
+            x => x,
+        };
+        let texts = patterns.is_null() || item(patterns).is_some_and(|t| t.is_null() || worded(t));
+        Ok(match worded(x) && texts {
+            true => vec![x.clone(), DataType::Utf8, DataType::Utf8, DataType::new_list(x.clone(), true)],
+            false => types.to_vec(),
+        })
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        let refused = |code, words: String| Err(crate::codes::for_datafusion(crate::codes::coded(code, words)));
+        match (&types[0], types.last().and_then(item)) {
+            (x, Some(p)) if worded(x) && worded(p) => Ok(DataType::Boolean),
+            (x, Some(p)) => refused("42883", format!("operator does not exist: {} ~~ {}", crate::type_names::type_of(x), crate::type_names::type_of(p))),
+            (_, None) => refused("42809", "op ANY/ALL (array) requires array on right side".into()),
+        }
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let [x, op, which, patterns] = &args.args[..] else { return exec_err!("{EACH} takes four arguments") };
+        let is = |v: &ColumnarValue, s: &str| matches!(v, ColumnarValue::Scalar(v) if v.try_as_str().flatten() == Some(s));
+        let matches: Matches = match () {
+            _ if is(op, "~~") => like,
+            _ if is(op, "~~*") => ilike,
+            _ if is(op, "!~~") => nlike,
+            _ => nilike,
+        };
+        let any = is(which, "any");
+        let x = x.to_array(args.number_rows)?;
+        let answer = match patterns {
+            ColumnarValue::Scalar(p) => by_all(&x, p.to_array()?.as_list::<i32>(), matches, any)?,
+            ColumnarValue::Array(p) => by_own(&x, p.as_list::<i32>(), matches, any)?,
+        };
+        Ok(ColumnarValue::Array(Arc::new(answer)))
+    }
+}
+
+/// Every text of `x` against the one row of `patterns`, a pattern at a time.
+fn by_all(x: &ArrayRef, patterns: &ListArray, matches: Matches, any: bool) -> Result<BooleanArray> {
+    if patterns.is_null(0) {
+        return Ok(BooleanArray::new_null(x.len()));
+    }
+    let (patterns, mut answer) = (patterns.value(0), BooleanArray::from(vec![!any; x.len()]));
+    for i in 0..patterns.len() {
+        let one = matches(x, &Scalar::new(patterns.slice(i, 1)))?;
+        answer = if any { or_kleene(&answer, &one)? } else { and_kleene(&answer, &one)? };
+    }
+    Ok(answer)
+}
+
+/// Each text of `x` against its own row's patterns: every pair in one go, then each row's answers as one.
+fn by_own(x: &ArrayRef, patterns: &ListArray, matches: Matches, any: bool) -> Result<BooleanArray> {
+    let ends = patterns.value_offsets();
+    let (mut rows, mut places) = (vec![], vec![]);
+    for i in (0..patterns.len()).filter(|&i| patterns.is_valid(i)) {
+        for place in ends[i]..ends[i + 1] {
+            rows.push(i as u32);
+            places.push(place as u32);
+        }
+    }
+    let pairs = matches(&take(x, &UInt32Array::from(rows), None)?, &take(patterns.values(), &UInt32Array::from(places), None)?)?;
+    let mut pairs = pairs.iter();
+    let one = |i: usize| {
+        if patterns.is_null(i) {
+            return None;
+        }
+        let (mut said, mut unknown) = (false, false);
+        for pair in pairs.by_ref().take((ends[i + 1] - ends[i]) as usize) {
+            said |= pair == Some(any);
+            unknown |= pair.is_none();
+        }
+        if said { Some(any) } else if unknown { None } else { Some(!any) }
+    };
+    Ok((0..patterns.len()).map(one).collect())
+}
+
 // ---- Operators, and a text read as an array ----
 
 /// The planner of `&&` over arrays, and of a bare text beside an array, which is of the array's type (`tags @> '{a}'`), as
@@ -370,7 +557,7 @@ mod tests {
         let mut stmt = Parser::parse_sql(&GenericDialect {}, sql)?.remove(0);
         crate::pg_text::array_literals(&mut stmt)?;
         let form = |e: &mut ast::Expr| -> anyhow::Result<()> {
-            if in_texts(e)? || of_rows(e) {
+            if in_texts(e)? || of_rows(e) || like_each(e)? {
                 return Ok(());
             }
             if let ast::Expr::Array(a) = e {
@@ -464,6 +651,32 @@ mod tests {
         refused(&ctx, "SELECT ARRAY(SELECT v, k FROM l)", "42601", "one column").await;
     }
 
+    /// Postgres 16's answers, a NULL's three values among them.
+    #[tokio::test]
+    async fn like_any_and_like_all_ask_each_pattern() {
+        check(&[
+            ("SELECT 'abc' LIKE ANY ('{x%,a%}'), 'abc' LIKE ALL ('{x%,a%}'), 'abc' LIKE ALL ('{%c,a%}'), 'abc' LIKE SOME ('{A%}'), 'abc' ILIKE ANY ('{A%}'), 'abc' ILIKE ALL ('{A%,%C}')", "t,f,t,f,t,t"),
+            ("SELECT 'abc' NOT LIKE ANY ('{x%,a%}'), 'abc' NOT LIKE ALL ('{x%,a%}'), 'abc' NOT LIKE ALL ('{x%,y%}'), 'abc' NOT ILIKE ALL ('{X%,A%}')", "t,f,t,f"),
+            ("SELECT 'abc' LIKE ANY ('{x%,NULL}'), 'abc' LIKE ANY ('{a%,NULL}'), 'abc' LIKE ALL ('{x%,NULL}'), 'abc' LIKE ALL ('{a%,NULL}')", ",t,f,"),
+            ("SELECT 'abc' LIKE ANY ('{}'), 'abc' LIKE ALL ('{}'), NULL::text LIKE ANY ('{}'), NULL::text LIKE ANY ('{a}'), 'a' LIKE ANY (NULL::text[]), 'a' LIKE ALL (NULL::text[])", "f,t,f,,,"),
+            ("SELECT 'abc' ~~ ANY (ARRAY['x%', 'a%']), 'abc' ~~* SOME (ARRAY['A%']), 'abc' !~~ ALL (ARRAY['x%', 'a%']), 'abc' !~~* ALL (ARRAY['X%'])", "t,t,f,t"),
+            ("SELECT v FROM l WHERE v LIKE ANY (ARRAY['a%', 'c%'])", "a|c"),
+            ("SELECT v FROM l WHERE v NOT LIKE ALL (ARRAY['a%', 'c%'])", "b"),
+            ("SELECT k, v LIKE ANY (ARRAY['a%', NULL]) FROM l WHERE u = 1", "1,t|2,|3,"),
+            ("SELECT k, 'a' LIKE ANY (ARRAY[v, 'x%']), v LIKE ALL (ARRAY[v, 'b']) FROM l WHERE u = 1", "1,t,f|2,f,t|3,,"),
+            ("SELECT v FROM l WHERE v LIKE ANY (SELECT v FROM l WHERE k = 1)", "a|c"),
+            ("SELECT v FROM l WHERE v LIKE ANY (ARRAY(SELECT v || '%' FROM l WHERE k < 3))", "a|b|c"),
+            ("SELECT w.id FROM w WHERE 'b' LIKE ANY (ARRAY(SELECT l.v FROM l WHERE l.u = w.id))", "1"),
+            ("SELECT 'abc' LIKE ANY ('x%', 'a%'), 'abc' LIKE ALL ('x%', 'a%')", "t,f"), // (Spark's and Snowflake's list)
+        ]).await;
+        let ctx = session().await;
+        refused(&ctx, "SELECT k LIKE ANY ('{a}') FROM l", "42883", "operator does not exist").await;
+        refused(&ctx, "SELECT v LIKE ANY (ARRAY[1]) FROM l", "42883", "operator does not exist").await;
+        refused(&ctx, "SELECT v LIKE ANY (v) FROM l", "42809", "op ANY/ALL (array) requires array on right side").await;
+        refused(&ctx, "SELECT v LIKE ANY ('a') FROM l", "22P02", "malformed array literal").await;
+        refused(&ctx, "SELECT v LIKE ANY ('{a}') ESCAPE 'x' FROM l", "0A000", "ESCAPE").await;
+    }
+
     /// Postgres 16's answers: a text beside an array, or after `= ANY`, is an array of its type.
     #[tokio::test]
     async fn arrays_overlap_and_a_text_beside_one_is_an_array() {
@@ -508,6 +721,29 @@ mod tests {
         refused(&ctx, "SELECT t::int[] FROM (VALUES ('{1,x}')) AS s(t)", "22P02", "x").await;
     }
 
+    /// Deep in a query they answer as they do alone: under twelve WITH layers, in a subquery's subquery, on either side of a
+    /// join, in a UNION, as a new table's rows, and one in another.
+    #[tokio::test]
+    async fn deep_in_a_query_they_answer_as_alone() {
+        let ctx = session().await;
+        let row = "SELECT w.id, array_to_string(ARRAY(SELECT l.k FROM l WHERE l.u = w.id ORDER BY 1), '+') AS ks, ARRAY(SELECT l.k FROM l WHERE l.u = w.id) && ARRAY[3] AS three, CAST(w.id AS TEXT) LIKE ANY ('{1,3}') AS odd FROM w";
+        let layers = (1..=12).fold(format!("WITH q0 AS ({row})"), |sql, i| format!("{sql}, q{i} AS (SELECT * FROM q{})", i - 1));
+        for sql in [
+            row.to_string(),
+            format!("{layers} SELECT * FROM q12"),
+            format!("SELECT * FROM (SELECT * FROM (SELECT * FROM ({row}) a) b) c"),
+            format!("SELECT a.* FROM ({row}) a JOIN w ON w.id = a.id"),
+            format!("SELECT a.* FROM w LEFT JOIN ({row}) a ON w.id = a.id"),
+            format!("SELECT * FROM ({row}) a WHERE id < 2 UNION ALL SELECT * FROM ({row}) b WHERE id >= 2"),
+        ] {
+            assert_eq!(answer(&ctx, &sql).await.as_deref(), Ok("1,1+2+3,t,t|2,1,f,f|3,,f,t"), "{sql}");
+        }
+        answer(&ctx, &format!("CREATE TABLE made AS {row}")).await.unwrap();
+        assert_eq!(answer(&ctx, "SELECT * FROM made").await.as_deref(), Ok("1,1+2+3,t,t|2,1,f,f|3,,f,t"));
+        let within = "SELECT array_to_string(ARRAY(SELECT cardinality(ARRAY(SELECT l.k FROM l WHERE l.u = i.id)) FROM w i ORDER BY i.id), ',')";
+        assert_eq!(answer(&ctx, within).await.as_deref(), Ok("3,1,0"));
+    }
+
     /// The look asks for a tree only where a text stands after `= ANY` or its like.
     #[test]
     fn a_text_after_any_is_looked_for() {
@@ -524,9 +760,11 @@ mod tests {
     fn a_stored_text_says_them_as_they_were_written() {
         for (sql, wanted) in [
             ("ARRAY(SELECT v FROM l)", "ARRAY(SELECT v FROM l)"),
+            ("v NOT LIKE ALL (ps)", "v !~~ ALL(ps)"),
+            ("v ILIKE ANY (ps)", "v ~~* ANY(ps)"),
         ] {
             let mut e = Parser::new(&GenericDialect {}).try_with_sql(sql).unwrap().parse_expr().unwrap();
-            assert!(of_rows(&mut e), "{sql}");
+            assert!(of_rows(&mut e) || like_each(&mut e).unwrap(), "{sql}");
             let ast::Expr::Function(f) = &e else { panic!("{e}") };
             assert_eq!(as_written(f).unwrap().to_string(), wanted);
         }

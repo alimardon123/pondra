@@ -268,7 +268,7 @@ fn labels(e: &mut ast::Expr) -> Option<Vec<ast::Expr>> {
     any.then(|| std::mem::take(&mut of.elem))
 }
 
-/// The cast or the array that a call of the engine's stands for. None: it is another's.
+/// The cast, the array or the LIKE ANY that a call of the engine's stands for. None: it is another's.
 fn literal_of(f: &ast::Function) -> Option<ast::Expr> {
     if let Some(e) = crate::arrays::as_written(f) {
         return Some(e);
@@ -710,6 +710,7 @@ mod tests {
             ("SELECT CAST(a AS DOUBLE)", "SELECT CAST(a AS DOUBLE PRECISION)"),
             ("SELECT pondra_each(CAST(make_array('x') AS TEXT[]), 'uuid')", "SELECT CAST(CAST(ARRAY['x'] AS TEXT[]) AS UUID[])"),
             ("SELECT pondra_rows((SELECT a FROM t ORDER BY a))", "SELECT ARRAY(SELECT a FROM t ORDER BY a)"),
+            ("SELECT 1 FROM t WHERE pondra_like_each(a, '!~~*', 'all', make_array('x%', b))", "SELECT 1 FROM t WHERE a !~~* ALL(ARRAY['x%', b])"),
             ("SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t", "SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t"),
         ] {
             let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();

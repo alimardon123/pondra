@@ -211,6 +211,47 @@ SELECT count(*) FILTER (WHERE id = ANY ('{}')), count(*) FILTER (WHERE id <> ALL
 query error 22P02 malformed array literal
 SELECT id FROM au WHERE id = ANY ('1')
 
+# LIKE ANY and LIKE ALL ask each pattern of an array, or of a subquery's rows; ILIKE and NOT too.
+query T rowsort
+SELECT name FROM au WHERE name LIKE ANY (ARRAY['a%', '%b'])
+----
+ann
+bob
+
+query T rowsort
+SELECT name FROM au WHERE name ILIKE ANY ('{A%,C%}')
+----
+ann
+cy
+
+query T
+SELECT name FROM au WHERE name LIKE ALL (ARRAY['%b', 'b%'])
+----
+bob
+
+query T
+SELECT name FROM au WHERE name NOT LIKE ALL (ARRAY['a%', 'c%'])
+----
+bob
+
+query T rowsort
+SELECT name FROM au WHERE name ~~ ANY (SELECT title || '%' FROM bk)
+----
+ann
+bob
+cy
+
+query BBBB
+SELECT 'ab' LIKE ANY ('{}'), 'ab' LIKE ALL ('{}'), 'ab' LIKE ANY ('{x,NULL}'), 'ab' LIKE ANY ('{a%,NULL}')
+----
+false true NULL true
+
+query error 42883 operator does not exist
+SELECT id FROM au WHERE id LIKE ANY ('{1}')
+
+query error 42809 requires array on right side
+SELECT id FROM au WHERE name LIKE ANY (name)
+
 statement ok
 DROP TABLE bk
 
