@@ -239,7 +239,7 @@ A column comes to the client as the Postgres type closest to its type in the lak
 | `TIME` | `time` |
 | `TIMESTAMP` | `timestamp`, in microseconds, without a time zone |
 | `TIMESTAMPTZ` | `timestamptz`: an instant, sent in UTC |
-| `INTERVAL`, and the difference of two timestamps | `interval` |
+| `INTERVAL`, and the difference of two timestamps | `interval`, its text in the session's `IntervalStyle`: `postgres`, `postgres_verbose`, `sql_standard` or `iso_8601`. Inside a query a text is always `postgres`'s: `i::text`, `i \|\| ' ago'`, `to_json(i)` |
 | `BYTEA`, `BINARY`, `VARBINARY`, `BLOB` | `bytea` |
 | a list (`VARCHAR[]`, `INT[]`, `DATE[]`, `DECIMAL(p, s)[]`) | the Postgres array of its items' type, in text and binary format, its NULLs included: a `VARCHAR[]` column is `text[]` |
 | a list of `VECTOR(n)`s or other lists of one length (`array_agg` of a `VECTOR(3)` column) | an array of two dimensions: `real[]`. One with a NULL vector in it is refused (2202E): leave it out with `FILTER (WHERE v IS NOT NULL)` |

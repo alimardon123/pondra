@@ -787,7 +787,7 @@ fn spelled(n: &str, value: String) -> String {
                 None => shown(n).unwrap_or_else(|| "ISO, MDY".into()),
             })
         }
-        "intervalstyle" => Some(value.trim().to_lowercase()),
+        "intervalstyle" => Some(value.to_lowercase()),
         _ => crate::settings::named(n).filter(|s| s.kind == Bool).and_then(|_| crate::settings::on(&value)).map(|on| if on { "on" } else { "off" }.to_string()),
     };
     as_kept.unwrap_or(value)
@@ -798,7 +798,7 @@ fn spelled(n: &str, value: String) -> String {
 /// another engine's (`memory_limit`), whatever the value (55P02, saying how a node is given it); a name no setting has
 /// (`no_setting`); a value that isn't of the
 /// setting's kind (22023); one Pondra does another way (`Setting::only`). `DEFAULT` is always kept. `DateStyle` takes any
-/// order of days and months, but only ISO's output, and `IntervalStyle` only Postgres's own. None: kept.
+/// order of days and months, but only ISO's output. None: kept.
 fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
     let n = n.to_lowercase();
     if let Some(why) = crate::settings::renamed(&n) {
@@ -822,8 +822,8 @@ fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
             _ => format!("invalid value for parameter \"DateStyle\": \"{value}\""),
         }));
     }
-    if n == "intervalstyle" && v != "postgres" {
-        return Some(("22023", format!("invalid value for parameter \"IntervalStyle\": \"{value}\": intervals are shown in Postgres's own style here: SET IntervalStyle = 'postgres'")));
+    if n == "intervalstyle" && crate::interval_text::Style::named(value).is_none() {
+        return Some(("22023", format!("invalid value for parameter \"IntervalStyle\": \"{value}\": it takes postgres, postgres_verbose, sql_standard or iso_8601")));
     }
     let s = s?;
     if !s.reads(value) {
@@ -1725,11 +1725,11 @@ mod tests {
     #[test]
     fn a_value_is_kept_as_postgres_says_it() {
         for (n, v, kept) in [("client_encoding", "'utf-8'", "UTF8"), ("client_encoding", "unicode", "UTF8"), ("client_encoding", "sql_ascii", "SQL_ASCII"), ("datestyle", "iso", "ISO, MDY"), ("datestyle", "ISO, European", "ISO, DMY"), ("datestyle", "ymd", "ISO, YMD"),
-            ("intervalstyle", "POSTGRES", "postgres"), ("default_transaction_read_only", "TRUE", "on"), ("standard_conforming_strings", "1", "on"), ("application_name", "My App", "My App"), ("extra_float_digits", "3", "3")] {
+            ("intervalstyle", "POSTGRES", "postgres"), ("intervalstyle", "ISO_8601", "iso_8601"), ("intervalstyle", "Sql_Standard", "sql_standard"), ("intervalstyle", "postgres_verbose", "postgres_verbose"), ("default_transaction_read_only", "TRUE", "on"), ("standard_conforming_strings", "1", "on"), ("application_name", "My App", "My App"), ("extra_float_digits", "3", "3")] {
             assert_eq!(spelled(n, v.into()), kept, "{n} = {v}");
             assert!(refused(n, kept).is_none(), "{n} = {kept}");
         }
-        for (n, v) in [("client_encoding", "LATIN1"), ("datestyle", "german"), ("datestyle", "nosuch"), ("intervalstyle", "iso_8601"), ("default_transaction_read_only", "maybe")] {
+        for (n, v) in [("client_encoding", "LATIN1"), ("datestyle", "german"), ("datestyle", "nosuch"), ("intervalstyle", "iso"), ("intervalstyle", " iso_8601 "), ("default_transaction_read_only", "maybe")] {
             assert_eq!(refused(n, &spelled(n, v.into())).map(|c| c.0), Some("22023"), "{n} = {v}");
         }
     }

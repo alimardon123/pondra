@@ -17083,8 +17083,8 @@ mod tests {
             self.0.write_all(&sent).await.unwrap();
         }
 
-        /// The messages up to a ReadyForQuery, or the connection's end: `S name=value` (ParameterStatus), `D a|b` (a row), `C tag`,
-        /// `E code words`, `N code words`, `V option` (a protocol option it hasn't), `Z I`. Others are left out.
+        /// The messages up to a ReadyForQuery, or the connection's end: `S name=value` (ParameterStatus), `D a|b` (a row), `d line`
+        /// (a COPY's), `C tag`, `E code words`, `N code words`, `V option` (a protocol option it hasn't), `Z I`. Others are left out.
         async fn answered(&mut self) -> Vec<String> {
             use tokio::io::AsyncReadExt;
             let mut out = vec![];
@@ -17110,6 +17110,7 @@ mod tests {
                         }
                         out.push(format!("D {}", values.join("|")));
                     }
+                    b'd' => out.push(format!("d {}", String::from_utf8_lossy(&body).trim_end_matches('\n'))),
                     b'Z' => {
                         out.push(format!("Z {}", body[0] as char));
                         break;
@@ -17186,6 +17187,41 @@ mod tests {
         let (_, told) = Client::open(&door, &[("user", "ann"), ("client_encoding", "WIN1252")]).await;
         assert!(told[0].contains("PGCLIENTENCODING=UTF8") && !told[0].contains("SET client_encoding"), "{told:?}");
         assert!(client.ask("SET client_encoding = 'WIN1252'").await[0].contains("SET client_encoding = 'UTF8'"));
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// An interval's text is in its session's `IntervalStyle`, each of Postgres's four (Rails sets `iso_8601` on every
+    /// connection): a column's, an array's, the time between two instants', a cursor's and a COPY's, in both protocols; the
+    /// startup packet may set it, and SHOW, RESET, a ROLLBACK and the ParameterStatus are any setting's. Postgres 16's texts.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interval_is_sent_in_its_sessions_style() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        let asked = "SELECT INTERVAL '1 year 3 days 04:05:06.5' AS i, ARRAY[INTERVAL '1 day 02:00:00', INTERVAL '0'] AS l, TIMESTAMP '2024-01-02 00:00:05' - TIMESTAMP '2024-01-01' AS d, 1 AS n";
+        for (style, row) in [
+            ("postgres", r#"1 year 3 days 04:05:06.5|{"1 day 02:00:00",00:00:00}|1 day 00:00:05|1"#),
+            ("ISO_8601", r#"P1Y3DT4H5M6.5S|{P1DT2H,PT0S}|P1DT5S|1"#),
+            ("postgres_verbose", r#"@ 1 year 3 days 4 hours 5 mins 6.5 secs|{"@ 1 day 2 hours","@ 0"}|@ 1 day 5 secs|1"#),
+            ("sql_standard", r#"+1-0 +3 +4:05:06.5|{"1 2:00:00",0}|1 0:00:05|1"#),
+        ] {
+            client.ask(&format!("SET intervalstyle = {style}")).await;
+            assert_eq!(client.value("SHOW intervalstyle").await, style.to_lowercase());
+            assert_eq!(client.ask(asked).await[0], format!("D {row}"), "{style}");
+            assert_eq!(client.prepared(asked).await[0], format!("D {row}"), "{style}, prepared");
+            assert_eq!(client.ask(&format!("COPY ({asked}) TO STDOUT WITH (DELIMITER '|')")).await[0], format!("d {row}"), "{style}, copied");
+        }
+        client.ask("BEGIN; SET LOCAL intervalstyle = 'iso_8601'; DECLARE c CURSOR FOR SELECT INTERVAL '-1 day'").await;
+        assert_eq!(client.value("FETCH c").await, "P-1D");
+        assert_eq!(client.ask("ROLLBACK").await, ["C ROLLBACK", "S IntervalStyle=sql_standard", "Z I"]);
+        assert_eq!(client.ask("RESET intervalstyle").await, ["C RESET", "S IntervalStyle=postgres", "Z I"]);
+        let e = client.ask("SET intervalstyle = 'iso'").await;
+        assert!(e[0].starts_with("E 22023 invalid value for parameter \"IntervalStyle\": \"iso\""), "{e:?}");
+        let (mut client, told) = Client::open(&door, &[("user", "ann"), ("options", "-c intervalstyle=iso_8601")]).await;
+        assert!(told.iter().any(|t| t == "S IntervalStyle=iso_8601"), "{told:?}");
+        assert_eq!(client.value("SELECT INTERVAL '90 seconds'").await, "PT1M30S");
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);
     }
