@@ -3279,28 +3279,77 @@ pub async fn over_ctx(lake: &Lake, source: &str, s: SchemaRef, rows: Vec<RecordB
 
 /// The first table in the FROM clause (looking inside a FROM subquery): the stream a view follows,
 /// or the table a distributed query slices.
-pub fn first_table(sql: &str) -> Result<String> {
+pub fn first_table(sql: &str) -> Result<String> { Ok(first_read(sql)?.0) }
+
+/// `first_table`, and what the query reads it through, at any depth, whose rows aren't that table's as they come: a set
+/// operation (its left side's table, else its right's, beside the other side's rows) or a recursive CTE (its first term's,
+/// else any it joins in its rounds). A view of such a query runs whole (`views::reads_apart`).
+pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
     use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
-    fn first(q: &Query) -> Option<String> { body(&q.body) }
-    // (a UNION, EXCEPT or INTERSECT's first table is its left side's: `views::reads_apart` runs a view whole that reads
-    // its table through one, as the other side's rows would be added at every write)
-    fn body(b: &SetExpr) -> Option<String> {
-        match b {
-            SetExpr::Select(s) => match &s.from.first()?.relation {
-                TableFactor::Table { name, .. } => Some(crate::text::object(name)),
-                TableFactor::Derived { subquery, .. } => first(subquery),
+    /// The recursive CTEs in scope, innermost last, each with whether it is being read (its own name in it is no table),
+    /// and what was read through so far.
+    #[derive(Default)]
+    struct First<'a> {
+        ctes: Vec<(&'a Cte, bool)>,
+        through: Option<Through>,
+    }
+    impl<'a> First<'a> {
+        fn query(&mut self, q: &'a Query) -> Option<String> {
+            let outer = self.ctes.len();
+            self.ctes.extend(q.with.iter().filter(|w| w.recursive).flat_map(|w| &w.cte_tables).map(|c| (c, false))); // (a view's others are written in: `views::writing_in`)
+            let found = self.body(&q.body);
+            self.ctes.truncate(outer);
+            found
+        }
+        /// (read through something, the view runs whole: any table it reads says when, where the first place has none)
+        fn body(&mut self, b: &'a SetExpr) -> Option<String> {
+            match b {
+                SetExpr::Select(s) => {
+                    let mut factors = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
+                    let first = self.factor(factors.next()?);
+                    first.or_else(|| self.through.and_then(|_| factors.find_map(|f| self.factor(f))))
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.through.get_or_insert(Through::Set);
+                    self.body(left).or_else(|| self.body(right))
+                }
+                SetExpr::Query(q) => self.query(q),
                 _ => None,
-            },
-            SetExpr::SetOperation { left, .. } => body(left),
-            SetExpr::Query(q) => first(q),
-            _ => None,
+            }
+        }
+        fn factor(&mut self, f: &'a TableFactor) -> Option<String> {
+            match f {
+                TableFactor::Table { name, .. } => {
+                    let n = crate::text::object(name);
+                    let Some(i) = self.ctes.iter().rposition(|(c, _)| crate::text::ident(&c.alias.name) == n) else { return Some(n) };
+                    if std::mem::replace(&mut self.ctes[i].1, true) {
+                        return None;
+                    }
+                    self.through = Some(Through::Recursion);
+                    let cte = self.ctes[i].0;
+                    self.query(&cte.query)
+                }
+                TableFactor::Derived { subquery, .. } => self.query(subquery),
+                _ => None,
+            }
         }
     }
     match &Parser::parse_sql(&GenericDialect {}, sql)?[..] {
-        // (a query with no table at all: nothing for its changes to come from, so it is refused whole)
-        [Statement::Query(q)] => first(q).ok_or_else(|| crate::codes::coded("0A000", "a materialized view follows a table: its query reads none (CREATE TABLE … AS keeps an answer once)")),
+        [Statement::Query(q)] => {
+            let mut first = First::default();
+            // (a query with no table at all: nothing for its changes to come from, so it is refused whole)
+            let table = first.query(q).ok_or_else(|| crate::codes::coded("0A000", "a materialized view follows a table: its query reads none (CREATE TABLE … AS keeps an answer once)"))?;
+            Ok((table, first.through))
+        }
         _ => bail!("a view is one SELECT … FROM <table> …"),
     }
+}
+
+/// What a query reads its first table through (`first_read`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Through {
+    Set,
+    Recursion,
 }
 
 /// The rows a file commit gave or took, as the log's readers (feeds, CDC, Kafka) read them: worked out by a query of the
