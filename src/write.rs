@@ -1934,7 +1934,7 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
         let used = std::cell::RefCell::new(vec![]);
         crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).inspect(|d| used.borrow_mut().push(d.clone())), scope)?;
         let used = used.into_inner();
-        let places = if asked.is_empty() { vec![] } else { crate::seq::places(v, names, &columns, &order, &default, &asked) };
+        let places = if asked.is_empty() { vec![] } else { crate::seq::places(meta, v, names, &columns, &asked) };
         let before = crate::seq::before(lake, &asked, &crate::seq::from_before(&places)).await?;
         let taken = crate::seq::taken(lake, &used, scope).await?;
         let answered = crate::seq::answered(v, &places, &before, &taken);

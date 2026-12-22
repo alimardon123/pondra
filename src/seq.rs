@@ -730,11 +730,12 @@ pub fn told(answer: &mut Value, ours: bool) {
 /// at its tree.
 pub(crate) fn asks(sql: &str) -> bool { crate::text::contains_any_ci(sql, &["currval", "lastval"]) }
 
-/// A call of `currval` or `lastval()`.
+/// A call of `currval(…)` or `lastval()`. (`currval()` and `lastval('s')` are neither's: the planner refuses them.)
 fn asking(e: &ast::Expr) -> Option<&ast::Function> {
     let ast::Expr::Function(f) = e else { return None };
+    let bare = matches!(&f.args, ast::FunctionArguments::List(l) if l.args.is_empty());
     let name = &f.name.0.last()?.as_ident()?.value;
-    ["currval", "lastval"].iter().any(|n| name.eq_ignore_ascii_case(n)).then_some(f)
+    name.eq_ignore_ascii_case(if bare { "lastval" } else { "currval" }).then_some(f)
 }
 
 /// The calls of `currval` and `lastval()` in `of`, each once by its text, with the text of its argument (`lastval()`'s: `()`).
@@ -800,13 +801,17 @@ pub(crate) enum Number {
 /// A call in an INSERT's rows: its row, its place in the row as written, its text, and where its number is.
 pub(crate) type Place = (usize, usize, String, Number);
 
-/// Where each call in `v`, an INSERT's rows of `VALUES`, finds its number, as Postgres works them out: a lone row column by column in
-/// the table's order (`order`), a DEFAULT's `nextval` in its column's turn, so `lastval()` before a serial key is the parent's and
+/// Where each call in `v`, rows of `VALUES` for `m`, finds its number, as Postgres works them out: a lone row column by column in
+/// the table's order, a DEFAULT's `nextval` in its column's turn, so `lastval()` before a serial key is the parent's and
 /// after it the row's own; several rows one after another, each as written and then the columns it leaves out, so a row's
 /// `lastval()` is the number of the row before it. `names`: the columns the rows give; `columns`: the order the rows are made whole in
-/// (`rules::rows::whole_for`), which `taken` hands its numbers out by; `default`: a column's DEFAULT; `asked`: `asked_of` the rows.
-pub(crate) fn places(v: &ast::Values, names: &[String], columns: &[String], order: &[String], default: &dyn Fn(&str) -> Option<String>, asked: &HashMap<String, Asked>) -> Vec<Place> {
+/// (`rules::rows::whole_for`), which `taken` hands its numbers out by; `asked`: `asked_of` the rows.
+pub(crate) fn places(m: &TableMeta, v: &ast::Values, names: &[String], columns: &[String], asked: &HashMap<String, Asked>) -> Vec<Place> {
+    let order = crate::rules::rows::row_columns(m.sql_order(), names);
+    let default = |c: &str| crate::rules::rows::default_sql(m, c);
     let given = |c: &str| names.iter().position(|n| n == c);
+    // (a key GENERATED ALWAYS too: DEFAULT is all several rows may give it, and Postgres takes it for left out)
+    let left_out = |c: &str| given(c).is_none() || m.stored(c).and_then(|s| m.col(s)?.identity.as_ref()).is_some_and(|i| i.always);
     let (mut handed, mut out): (HashMap<String, usize>, Vec<Place>) = Default::default();
     // (the session's last, each sequence the rows moved so far, and any other one)
     let (mut last, mut moved, mut other) = (Number::Before, HashMap::<String, Number>::new(), Number::Before);
@@ -821,7 +826,7 @@ pub(crate) fn places(v: &ast::Values, names: &[String], columns: &[String], orde
         }
         let turns: Vec<&String> = match v.rows.len() {
             1 => order.iter().collect(),
-            _ => names.iter().chain(order.iter().filter(|c| given(c).is_none())).collect(),
+            _ => names.iter().filter(|c| !left_out(c)).chain(order.iter().filter(|c| left_out(c))).collect(),
         };
         for c in turns {
             if let Some(i) = given(c).filter(|i| !crate::rules::rows::holds_default(&row[*i])) {
@@ -985,7 +990,7 @@ async fn in_rows(lake: &Lake, m: &TableMeta, list: &[ast::ObjectName], query: &m
         return Ok(moves); // (the leader says it, 42601)
     }
     let columns = rows::row_columns(m.logical_columns().into_iter().map(|(c, _)| c), &names);
-    let places = places(v, &names, &columns, &order, &default, asked);
+    let places = places(m, v, &names, &columns, asked);
     let numbers = before(lake, asked, &from_before(&places)).await?;
     let told = answered(v, &places, &numbers, &HashMap::new());
     if let ast::SetExpr::Values(v) = query.body.as_mut() {
