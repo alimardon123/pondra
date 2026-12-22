@@ -217,10 +217,24 @@ fn given(p: &mut Parser) -> anyhow::Result<BTreeMap<String, Given>> {
 }
 
 impl Lines {
-    /// Refuses a column that FORCE_QUOTE, FORCE_NOT_NULL or FORCE_NULL names and the COPY, of `columns`, doesn't (42P10).
+    /// The options that name columns, and those each names.
+    fn forces(&self) -> [(&'static str, &[String]); 3] {
+        [("FORCE_QUOTE", &self.force_quote[..]), ("FORCE_NOT_NULL", &self.force_not_null[..]), ("FORCE_NULL", &self.force_null[..])]
+    }
+
+    /// Refuses a column that FORCE_QUOTE, FORCE_NOT_NULL or FORCE_NULL names and `table`, of the columns `all`, hasn't (42703,
+    /// as a column list's: `rules::rows::named`), or a COPY's query where it is None.
+    pub(crate) fn known(&self, table: Option<&str>, all: &[String], scope: &crate::rights::Scope) -> anyhow::Result<()> {
+        self.forces().into_iter().try_for_each(|(_, names)| match (table, names.iter().find(|n| !all.contains(n))) {
+            (Some(table), _) => crate::rules::rows::named(table, all, names, scope),
+            (None, Some(n)) => Err(coded("42703", format!("column \"{n}\" does not exist"))),
+            (None, None) => Ok(()),
+        })
+    }
+
+    /// Refuses a column one of them names and the COPY, of `columns`, doesn't (42P10).
     pub(crate) fn names(&self, columns: &[String]) -> anyhow::Result<()> {
-        let named = [("FORCE_QUOTE", &self.force_quote), ("FORCE_NOT_NULL", &self.force_not_null), ("FORCE_NULL", &self.force_null)];
-        match named.iter().flat_map(|(option, names)| names.iter().map(move |n| (option, n))).find(|(_, n)| !columns.contains(n)) {
+        match self.forces().into_iter().flat_map(|(option, names)| names.iter().map(move |n| (option, n))).find(|(_, n)| !columns.contains(n)) {
             Some((option, name)) => Err(coded("42P10", format!("{option} column \"{name}\" not referenced by COPY"))),
             None => Ok(()),
         }

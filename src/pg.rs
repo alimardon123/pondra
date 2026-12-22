@@ -1133,7 +1133,16 @@ impl Backend {
         let (info, types) = fields(&schema, &|_| if binary { FieldFormat::Binary } else { FieldFormat::Text });
         let pg_types: Vec<Type> = info.iter().map(|f| f.datatype().clone()).collect();
         let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
-        c.lines.names(&names).map_err(self.err())?;
+        if let Err(left_out) = c.lines.names(&names) {
+            // (its column list may leave out one that its table has: only one that the table, or the query, hasn't is 42703)
+            let all: Vec<String> = match c.columns.is_empty() {
+                true => names,
+                false => Box::pin(self.planned_columns(&format!("SELECT * FROM {}", c.table), &Values::new(), "")).await?.fields().iter().map(|f| f.name().clone()).collect(),
+            };
+            let table = c.query.is_none().then(|| crate::text::object_of(&c.table));
+            c.lines.known(table.as_deref(), &all, &scope).map_err(self.err())?;
+            return Err(self.err()(left_out));
+        }
         let mut header = bytes::BytesMut::new();
         if c.lines.header != crate::pg_copy::Header::No {
             names.iter().enumerate().for_each(|(i, name)| c.lines.write(&mut header, (i, names.len()), Some(name.as_bytes()), false));
@@ -2136,11 +2145,10 @@ impl Copy {
     /// The columns of `table` that a COPY FROM's fields fill, in order: its column list's, checked as an INSERT's are, or
     /// without one every column but `_deleted` (as `SELECT *` shows it).
     fn fills(&self, table: &str, rules: &crate::rules::Table, scope: &crate::rights::Scope) -> anyhow::Result<Vec<String>> {
-        let mut columns = crate::rules::rows::row_columns(rules.order.iter().cloned(), &self.columns);
-        if !self.columns.is_empty() {
-            crate::rules::rows::named(table, &columns, &self.columns, scope)?;
-            columns = self.columns.clone();
-        }
+        let all = crate::rules::rows::row_columns(rules.order.iter().cloned(), &self.columns);
+        crate::rules::rows::named(table, &all, &self.columns, scope)?;
+        self.lines.known(Some(table), &all, scope)?;
+        let columns = if self.columns.is_empty() { all } else { self.columns.clone() };
         self.lines.names(&columns)?;
         Ok(columns)
     }

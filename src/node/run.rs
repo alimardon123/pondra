@@ -1412,6 +1412,29 @@ mod tests {
         wire.close();
     }
 
+    /// A column that a COPY's FORCE_ option names is one of its table's, or its query's (else 42703), and one the COPY copies
+    /// (else 42P10): Postgres 16's answers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copys_options_name_columns_it_copies() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT, b TEXT)").await;
+        for (copy, code) in [
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_NULL (z))", "42703"),
+            ("COPY t (a) FROM STDIN (FORMAT csv, FORCE_NOT_NULL (z))", "42703"),
+            ("COPY t (a) FROM STDIN (FORMAT csv, FORCE_NULL (b))", "42P10"),
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_NULL (a, a))", "42701"),
+            ("COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE (z))", "42703"),
+            ("COPY t (a) TO STDOUT (FORMAT csv, FORCE_QUOTE (z))", "42703"),
+            ("COPY t (a) TO STDOUT (FORMAT csv, FORCE_QUOTE (b))", "42P10"),
+            ("COPY (SELECT a FROM t) TO STDOUT (FORMAT csv, FORCE_QUOTE (b))", "42703"),
+        ] {
+            assert_eq!(refused(&wire.ask(&[query(copy)]).await).as_deref(), Some(code), "{copy}");
+        }
+        wire.holds([(vec![query("COPY t (a) FROM STDIN (FORMAT csv, FORCE_NULL (a))"), data("1\n"), DONE], "G, C COPY 1, Z I")]).await;
+        wire.close();
+    }
+
     /// A COPY … TO STDOUT's tag counts its rows, whatever else its messages hold: a header line, a binary COPY's own.
     #[cfg(unix)]
     #[tokio::test]

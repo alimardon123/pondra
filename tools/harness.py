@@ -7152,7 +7152,7 @@ def copies():
              ("a text", "csv old", '|a\\|\nb|\n|x|\n"\n', [("a|\nb",), (None,), ('"',)]), ("a text", "csv force", "\nb\n", [("",), ("b",)]),
              ("a text, b text", "csv match", "a,b\n1,2\n", [("1", "2")]), ("a text, b text", "csv match", "b,a\n1,2\n", "22P04"),
              ("a text", "binary", "", "0A000"), ("a text", "nope", "", "22023"), ("a text", "csv, DEFAULT 'd'", "", "0A000"), ("a text", "csv, ENCODING 'latin1'", "", "0A000"),
-             ("a text", "csv, FORCE_NULL (z)", "", "42P10"), ("a text", "text, QUOTE '|'", "", "0A000"), ("a text", "where", "", "0A000")]
+             ("a text", "csv, FORCE_NULL (z)", "", "42703"), ("a text", "text, QUOTE '|'", "", "0A000"), ("a text", "where", "", "0A000")]
     mismatched, edge_ok = [], True
     with psycopg.connect(dsn, autocommit=True) as c:
         cur = c.cursor()
