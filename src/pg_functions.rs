@@ -65,8 +65,10 @@ impl ScalarUDFImpl for PgFn {
             None if self.follows => first_json_mark(args.arg_fields),
             None => None,
         };
-        Ok(Arc::new(match mark.as_deref().and_then(crate::column_types::named) {
-            Some(t) => crate::column_types::mark(field, t),
+        Ok(Arc::new(match mark.as_deref().map(|m| (m, crate::column_types::named(m))) {
+            Some((_, Some(t))) => crate::column_types::mark(field, t),
+            // (no column's type: a catalog query's `regclass`, an oid that is shown by name, `pg_catalog::Shown`)
+            Some((m, None)) => field.with_metadata(std::collections::HashMap::from([(MARK.to_string(), m.to_string())])),
             None => field,
         }))
     }

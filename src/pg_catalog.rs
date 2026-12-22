@@ -182,7 +182,9 @@ pub fn wanted(sql: &str) -> bool {
     static WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| {
         aho_corasick::AhoCorasick::builder()
             .ascii_case_insensitive(true)
-            .build(["pg_", "information_schema", "::reg", "operator(", "format_type(", "current_user", "session_user", "current_role", "current_schemas", "to_regtype", "to_regclass", "collate", "obj_description", "col_description", "current_setting", "set_config", "has_table_privilege", "has_schema_privilege"])
+            .build(["pg_", "information_schema", "::reg", "operator(", "format_type(", "current_user", "session_user", "current_role", "current_schemas", "collate", "obj_description", "col_description", "current_setting", "set_config", "has_table_privilege", "has_schema_privilege",
+                // (`REGS`: as a cast writes one, by name, and as `rewrite` leaves it, which the run asks again)
+                "as regclass", "as regtype", "as regnamespace", "as regrole", "as regproc", "to_regclass", "to_regtype", "to_regnamespace", "to_regrole", "to_regproc", "pondra_reg", "pondra_oid"])
             .expect("the catalog's words")
     });
     WORDS.is_match(sql)
@@ -944,6 +946,9 @@ fn names_any(text: &str, columns: &[String]) -> bool {
 
 fn at_of(r: &Rel, columns: &[String]) -> Vec<i16> { columns.iter().map(|c| r.columns.iter().position(|(n, ..)| n == c).map_or(0, |p| p as i16 + 1)).collect() }
 
+/// The oid of a key's own index.
+fn key_index(r: &Rel) -> u32 { oid("i", &format!("{}.{}", r.schema, r.name)) }
+
 /// The relation a foreign key names, as the lake names tables (`schema.table`, or `table`).
 fn referred<'a>(rels: &'a [Rel], name: &str) -> Option<&'a Rel> {
     let (schema, table) = crate::text::split(name);
@@ -1637,6 +1642,238 @@ fn schema_and_name(text: &str) -> Option<(Option<String>, String)> {
     }
 }
 
+// ---------------------------------------------------------------- the types that name an object (`regclass` and its kin)
+
+/// Postgres's types of an oid that is shown as its object's name, each with the function a cast to it is here
+/// (`'t'::regclass` is `pondra_regclass('t')`: `Rewriter`) and Postgres's own, NULL for what names nothing. Either answers
+/// the oid, marked with its type (`MARK`): compared, joined or cast it is the oid, and `Shown` shows it by its name.
+const REGS: [(&str, &str, &str); 6] = [("regclass", "pondra_regclass", "to_regclass"), ("regtype", "pondra_regtype", "to_regtype"),
+    ("regnamespace", "pondra_regnamespace", "to_regnamespace"), ("regrole", "pondra_regrole", "to_regrole"), ("regproc", "pondra_regproc", "to_regproc"),
+    ("regprocedure", "pondra_regprocedure", "to_regprocedure")];
+
+/// The objects one of `REGS` names: each one's oid, its schema ("" for a schema and a role, which are in none), its name, and
+/// a procedure's arguments, which are shown after it. Of two of one oid or name, the last is it.
+fn reg_objects(l: &Lakes, kind: &str) -> Vec<(u32, String, String, String)> {
+    let plain = |oid: u32, schema: &str, name: &str| (oid, schema.to_string(), name.to_string(), String::new());
+    match kind {
+        "regclass" => {
+            let tables = l.rels.iter().map(|r| plain(r.oid, &r.schema, &r.name));
+            let keys = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| plain(key_index(r), &r.schema, &format!("{}_pkey", r.name)));
+            let indexes = l.indexes.iter().map(|i| plain(i.oid, &i.schema, &i.name));
+            let sequences = l.sequences.iter().map(|q| plain(q.oid, &q.schema, &q.name));
+            CATALOG.iter().map(|(name, oid)| plain(*oid, "pg_catalog", name)).chain(tables).chain(keys).chain(indexes).chain(sequences).collect()
+        }
+        "regnamespace" => l.schemas.iter().map(|(oid, name)| plain(*oid, "", name)).collect(),
+        // (10 is the session's user, every object's owner here: `pg_get_userbyid`)
+        "regrole" => role_rows(l).iter().map(|(oid, name, ..)| plain(*oid, "", name)).chain([plain(10, "", &l.user)]).collect(),
+        "regproc" | "regprocedure" => {
+            use datafusion::arrow::array::AsArray;
+            use datafusion::arrow::datatypes::UInt32Type;
+            let taking = |types: Vec<u32>| match kind {
+                "regprocedure" => format!("({})", types.into_iter().map(|t| l.format_type(t, -1).unwrap_or_else(|| "any".into())).collect::<Vec<_>>().join(",")),
+                _ => String::new(),
+            };
+            // (the built-ins, listed for a statement that casts to one: `register`. The first signature of a name is it)
+            let proc = &l.functions.proc;
+            let (oids, names) = (proc.column(0).as_primitive::<UInt32Type>(), proc.column(1).as_string::<i32>());
+            let types = proc.column_by_name("proargtypes").expect("pg_proc's columns").as_list::<i32>();
+            let mut all: Vec<_> = (0..proc.num_rows()).rev().map(|i| {
+                (oids.value(i), "pg_catalog".to_string(), names.value(i).to_string(), taking(types.value(i).as_primitive::<UInt32Type>().values().to_vec()))
+            }).collect();
+            all.extend(type_functions().iter().map(|f| plain(oid("tf", f), "pg_catalog", f)));
+            all.extend(l.routines.iter().map(|(oid, schema, name, r)| {
+                (*oid, schema.clone(), name.clone(), taking(r.params.iter().map(|p| p.ty.as_deref().map_or(25, sql_oid)).collect()))
+            }));
+            all
+        }
+        _ => vec![], // (a type: `type_named` and `format_type`)
+    }
+}
+
+/// What one of `REGS` names, both ways. Made at its first call: a catalog query that names none pays nothing for it.
+struct Named {
+    kind: &'static str,
+    l: Arc<Lakes>,
+    shown: HashMap<u32, String>,          // (an oid's object, named as Postgres shows it)
+    oids: HashMap<(String, String), u32>, // (by schema and name)
+}
+
+type NamedLater = Arc<std::sync::LazyLock<Named, Box<dyn FnOnce() -> Named + Send>>>;
+
+impl Named {
+    fn of(l: Arc<Lakes>, kind: &'static str) -> Named {
+        let (mut shown, mut oids) = (HashMap::new(), HashMap::new());
+        for (oid, schema, name, args) in reg_objects(&l, kind) {
+            let part = crate::objects::ident(&name);
+            shown.insert(oid, match schema.is_empty() || !l.off_path(&schema) {
+                true => format!("{part}{args}"),
+                false => format!("{}.{part}{args}", crate::objects::ident(&schema)),
+            });
+            oids.insert((schema, name), oid);
+        }
+        Named { kind, l, shown, oids }
+    }
+
+    /// The oid `text` names, as Postgres reads the type: a name (one with no schema, on the search path), an oid's digits, or
+    /// `-` for none.
+    fn oid(&self, text: &str) -> Option<u32> {
+        let text = text.trim();
+        if text == "-" {
+            return Some(0);
+        }
+        if let Ok(oid) = text.parse() {
+            return Some(oid);
+        }
+        if self.kind == "regtype" {
+            return type_named(&self.l, text);
+        }
+        // (`array_in(cstring,oid,integer)`: by its name, its arguments aside)
+        let name = if self.kind.starts_with("regproc") { text.split('(').next().unwrap_or(text) } else { text };
+        let (schema, name) = schema_and_name(name)?;
+        let at = |schema: &str| self.oids.get(&(schema.to_string(), name.clone())).copied();
+        match schema {
+            Some(s) => at(&s),
+            None => ["", TEMP, "pg_catalog"].into_iter().chain(self.l.visible.iter().map(String::as_str)).find_map(at),
+        }
+    }
+
+    /// The object `oid` is, named as Postgres shows the type: `-` for 0, its digits for one that is nothing here.
+    fn name(&self, oid: u32) -> String {
+        let name = match self.kind {
+            _ if oid == 0 => Some("-".to_string()),
+            "regtype" => self.l.format_type(oid, -1),
+            _ => self.shown.get(&oid).cloned(),
+        };
+        name.unwrap_or_else(|| oid.to_string())
+    }
+
+    /// What a cast of `text`, which names nothing, is refused as, in Postgres's words and code.
+    fn refusal(&self, text: &str) -> datafusion::error::DataFusionError {
+        let (code, what) = match self.kind {
+            "regclass" => ("42P01", "relation"),
+            "regtype" => ("42704", "type"),
+            "regnamespace" => ("3F000", "schema"),
+            "regrole" => ("42704", "role"),
+            _ => ("42883", "function"),
+        };
+        crate::codes::for_datafusion(crate::codes::coded(code, format!("{what} \"{text}\" does not exist")))
+    }
+}
+
+/// The type `text` names: by either of its names (`int4`, `integer`), another of SQL's (`int`, `varchar(10)`), its array's
+/// (`int[]`, `_int4`), or an enum type of the lake's (psycopg's EnumInfo looks one up so).
+fn type_named(l: &Lakes, text: &str) -> Option<u32> {
+    if let Some(item) = text.trim().strip_suffix("[]") {
+        let item = type_named(l, item)?;
+        return TYPES.iter().find(|t| t.0 == item && t.5 != 0).map(|t| t.5).or_else(|| l.types.iter().find(|t| t.oid == item).map(|t| t.array));
+    }
+    let x = text.trim().trim_start_matches("pg_catalog.").trim_matches('"').to_lowercase();
+    // (a length is no part of it: `timestamp(3) with time zone`)
+    let x = match (x.split_once('('), x.split_once(')')) {
+        (Some((name, _)), Some((_, rest))) => format!("{}{rest}", name.trim_end()),
+        _ => x,
+    };
+    let built_in = TYPES.iter().find(|t| t.1 == x || t.2 == x).map(|t| t.0).or_else(|| arrays().find(|a| a.1 == x).map(|a| a.0)).or(match x.as_str() {
+        "int" => Some(23),
+        "float" | "double" => Some(701),
+        "string" => Some(1043),
+        "decimal" => Some(1700),
+        _ => None,
+    });
+    built_in.or_else(|| {
+        let (schema, name) = schema_and_name(text)?;
+        let named = |name: &str| l.types.iter().find(|t| t.name == name && schema.as_ref().is_none_or(|s| *s == t.schema));
+        named(&name).map(|t| t.oid).or_else(|| named(name.strip_prefix('_')?).map(|t| t.array))
+    })
+}
+
+/// `t`, or a list of it where a function's first argument is a list (`'{int,text}'::regtype[]`).
+fn as_items(args: &[DataType], t: DataType) -> DataType {
+    match args.first() {
+        Some(DataType::List(_)) => list(t),
+        _ => t,
+    }
+}
+
+/// `f` of `a`'s values, or of its lists' items, in the lists they were in.
+fn each_item(a: &ArrayRef, f: impl Fn(&ArrayRef) -> datafusion::error::Result<ArrayRef>) -> datafusion::error::Result<ArrayRef> {
+    use datafusion::arrow::array::{AsArray, ListArray};
+    let Some(lists) = a.as_list_opt::<i32>() else { return f(a) };
+    let items = f(lists.values())?;
+    let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+    Ok(Arc::new(ListArray::try_new(item, lists.offsets().clone(), items, lists.nulls().cloned())?))
+}
+
+/// The functions of `REGS`, `pondra_regname(x, 'regclass')`, which names an oid as one of them, and `pondra_oid(x)`, the bare
+/// oid one is cast to. Gives back what names a relation.
+fn register_regs(ctx: &SessionContext, l: &Arc<Lakes>) -> NamedLater {
+    let mut all: Vec<(&'static str, NamedLater)> = vec![];
+    for (kind, cast, own) in REGS {
+        let l = l.clone();
+        let named: NamedLater = Arc::new(std::sync::LazyLock::new(Box::new(move || Named::of(l, kind))));
+        for (name, strict) in [(cast, true), (own, false)] {
+            let named = named.clone();
+            ctx.register_udf(crate::pg_functions::marked(name, Signature::any(1, Volatility::Stable), |t| as_items(t, OID), Some(kind), move |a, _| {
+                each_item(&a[0], |a| {
+                    if a.data_type().is_integer() {
+                        return Ok(datafusion::arrow::compute::cast(a, &OID)?);
+                    }
+                    let oids = text_arg(a)?.into_iter().map(|text| {
+                        let Some(text) = text else { return Ok(None) };
+                        match named.oid(&text) {
+                            None if strict => Err(named.refusal(&text)),
+                            oid => Ok(oid),
+                        }
+                    }).collect::<datafusion::error::Result<UInt32Array>>()?;
+                    Ok(Arc::new(oids) as ArrayRef)
+                })
+            }));
+        }
+        all.push((kind, named));
+    }
+    let relations = all[0].1.clone(); // (`REGS`' first)
+    let shown = udf("pondra_regname", |t| as_items(t, TEXT), move |a, n| {
+        let kind = text_arg(&a[1])?.into_iter().next().flatten().unwrap_or_default();
+        let Some((_, named)) = all.iter().find(|(k, _)| *k == kind) else { return Ok(new_null_array(&as_items(&[a[0].data_type().clone()], TEXT), n)) };
+        each_item(&a[0], |a| Ok(texts_out(int_arg(a)?.into_iter().map(|oid| oid.map(|oid| named.name(oid as u32))))))
+    });
+    ctx.register_udf(shown.clone());
+    ctx.add_analyzer_rule(Arc::new(Shown(shown)));
+    ctx.register_udf(udf("pondra_oid", |t| as_items(t, OID), |a, _| Ok(datafusion::arrow::compute::cast(&a[0], &as_items(&[a[0].data_type().clone()], OID))?)));
+    relations
+}
+
+/// Shows an answer's columns of a type of `REGS` by their objects' names (`SELECT conrelid::regclass`), at the plan's root
+/// alone: under it they are the oids Postgres compares, joins and sorts them by, through any derived table or CTE. The last
+/// of the analyzer's rules, in a catalog query's session, so a Describe of it says text as its run does.
+#[derive(Debug)]
+struct Shown(ScalarUDF);
+
+impl datafusion::optimizer::analyzer::AnalyzerRule for Shown {
+    fn name(&self) -> &str { "pondra_reg_names" }
+
+    fn analyze(&self, plan: datafusion::logical_expr::LogicalPlan, _: &datafusion::config::ConfigOptions) -> datafusion::error::Result<datafusion::logical_expr::LogicalPlan> {
+        use datafusion::logical_expr::{lit, Expr, LogicalPlanBuilder};
+        // (one cast on, to an int8, keeps the mark but is a number: DataFusion's Cast keeps its source's metadata)
+        let kind = |f: &Field| {
+            let oids = *f.data_type() == OID || matches!(f.data_type(), DataType::List(i) if *i.data_type() == OID);
+            let mark = f.metadata().get(crate::column_types::MARK).filter(|_| oids)?;
+            REGS.iter().map(|r| r.0).find(|k| k == mark)
+        };
+        if !plan.schema().fields().iter().any(|f| kind(f).is_some()) {
+            return Ok(plan);
+        }
+        let columns: Vec<Expr> = plan.schema().iter().map(|(relation, f)| {
+            let column = Expr::Column(datafusion::common::Column::new(relation.cloned(), f.name().clone()));
+            match kind(f) {
+                Some(k) => self.0.call(vec![column, lit(k)]).alias_qualified(relation.cloned(), f.name().clone()),
+                None => column,
+            }
+        }).collect();
+        LogicalPlanBuilder::from(plan).project(columns)?.build()
+    }
+}
+
 /// The sequence a table's identity column counts by, named as Postgres names it (`schema.name`, a part quoted where SQL needs it);
 /// None for a column that has none, or a name that isn't a table.
 fn serial_sequence(l: &Lakes, table: &str, column: &str) -> Option<String> {
@@ -1787,89 +2024,14 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         }))))
     }));
     // Objects by name and by oid.
-    let rels: Arc<Vec<(u32, String, String)>> = Arc::new(l.rels.iter().map(|r| (r.oid, r.schema.clone(), r.name.clone()))
-        .chain(l.sequences.iter().map(|q| (q.oid, q.schema.clone(), q.name.clone())))
-        .chain(CATALOG.iter().map(|(n, o)| (*o, "pg_catalog".to_string(), n.to_string()))).collect());
     let sizes: Arc<BTreeMap<u32, u64>> = Arc::new(l.rels.iter().map(|r| (r.oid, r.bytes)).collect());
-    let by_name = move |rels: &[(u32, String, String)], name: &str| -> Option<u32> {
-        let (schema, table) = schema_and_name(name)?;
-        rels.iter().find(|(_, s, n)| *n == table && schema.as_ref().is_none_or(|x| x == s)).map(|(o, ..)| *o)
-    };
-    for (name, strict) in [("pondra_regclass", true), ("to_regclass", false)] {
-        let rels = rels.clone();
-        ctx.register_udf(udf(name, |t| if t.first().is_some_and(|t| t.is_integer()) { DataType::Utf8 } else { DataType::UInt32 }, move |a, n| {
-            if a[0].data_type().is_integer() {
-                let v = int_arg(&a[0])?;
-                return Ok(texts_out((0..n).map(|i| v[i].map(|o| rels.iter().find(|r| r.0 as i64 == o).map_or(o.to_string(), |r| if r.1 == "public" || r.1 == "pg_catalog" { r.2.clone() } else { format!("{}.{}", r.1, r.2) })))));
-            }
-            let v = text_arg(&a[0])?;
-            let out = (0..n).map(|i| match v[i].as_deref() {
-                None => Ok(None),
-                Some(x) => match by_name(&rels, x) {
-                    Some(o) => Ok(Some(o)),
-                    None if strict => datafusion::common::plan_err!("relation \"{x}\" does not exist"),
-                    None => Ok(None),
-                },
-            }).collect::<datafusion::error::Result<UInt32Array>>()?;
-            Ok(Arc::new(out))
-        }));
-    }
-    let lk = l.clone();
-    for (name, strict) in [("pondra_regtype", true), ("to_regtype", false)] {
-        let lk = lk.clone();
-        ctx.register_udf(udf(name, |t| if t.first().is_some_and(|t| t.is_integer()) { DataType::Utf8 } else { DataType::UInt32 }, move |a, n| {
-            if a[0].data_type().is_integer() {
-                let v = int_arg(&a[0])?;
-                return Ok(texts_out((0..n).map(|i| v[i].and_then(|o| lk.format_type(o as u32, -1)))));
-            }
-            let v = text_arg(&a[0])?;
-            let find = |x: &str| {
-                let x = x.trim().trim_start_matches("pg_catalog.").trim_matches('"').to_lowercase();
-                TYPES.iter().find(|t| t.1 == x || t.2 == x).map(|t| t.0).or_else(|| arrays().find(|a| a.1 == x || a.2 == x).map(|a| a.0)).or(match x.as_str() {
-                    "int" | "integer" => Some(23), "bigint" => Some(20), "smallint" => Some(21), "float" | "double" => Some(701), "string" | "varchar" => Some(1043), "boolean" => Some(16),
-                    "timestamp" => Some(1114), "decimal" => Some(1700), "character varying" => Some(1043), _ => None,
-                }).or_else(|| {
-                    // (an enum type of the lake, by its name or `schema.name`, and its array type by `_name`: psycopg's
-                    // EnumInfo looks a type up so, `to_regtype('mood')`)
-                    let (array, x) = x.strip_prefix('_').map_or((false, x.as_str()), |x| (true, x));
-                    let t = lk.types.iter().find(|t| t.name == x || (t.schema.len() + 1 + t.name.len() == x.len() && x.starts_with(&t.schema) && x[t.schema.len()..].starts_with('.') && x.ends_with(&t.name)))?;
-                    Some(if array { t.array } else { t.oid })
-                })
-            };
-            let out = (0..n).map(|i| match v[i].as_deref() {
-                None => Ok(None),
-                Some(x) => match find(x) {
-                    Some(o) => Ok(Some(o)),
-                    None if strict => datafusion::common::plan_err!("type \"{x}\" does not exist"),
-                    None => Ok(None),
-                },
-            }).collect::<datafusion::error::Result<UInt32Array>>()?;
-            Ok(Arc::new(out))
-        }));
-    }
-    let schemas: Arc<Vec<(u32, String)>> = Arc::new(l.schemas.clone());
-    ctx.register_udf(udf("pondra_regnamespace", |t| if t.first().is_some_and(|t| t.is_integer()) { DataType::Utf8 } else { DataType::UInt32 }, move |a, n| {
-        if a[0].data_type().is_integer() {
-            let v = int_arg(&a[0])?;
-            return Ok(texts_out((0..n).map(|i| v[i].and_then(|o| schemas.iter().find(|s| s.0 as i64 == o).map(|s| s.1.clone())))));
-        }
-        let v = text_arg(&a[0])?;
-        Ok(Arc::new((0..n).map(|i| v[i].as_deref().and_then(|x| schemas.iter().find(|s| s.1 == x).map(|s| s.0))).collect::<UInt32Array>()))
-    }));
-    let procs: Arc<Vec<(u32, String)>> = Arc::new(l.routines.iter().map(|(o, _, n, _)| (*o, n.clone())).collect());
-    ctx.register_udf(udf("pondra_regproc", |t| if t.first().is_some_and(|t| t.is_integer()) { DataType::Utf8 } else { DataType::Utf8 }, move |a, n| {
-        if a[0].data_type().is_integer() {
-            let v = int_arg(&a[0])?;
-            return Ok(texts_out((0..n).map(|i| v[i].map(|o| procs.iter().find(|p| p.0 as i64 == o).map_or(o.to_string(), |p| p.1.clone())))));
-        }
-        Ok(texts_out(text_arg(&a[0])?)) // (a function's name, as `typinput = 'array_in'::regproc` compares it)
-    }));
+    let rels = register_regs(ctx, &l);
     let views: Arc<BTreeMap<u32, String>> = Arc::new(l.rels.iter().filter_map(|r| Some((r.oid, r.sql.clone()?))).collect());
-    let by_name_views = rels.clone();
+    let by_name = rels.clone();
     ctx.register_udf(udf("pg_get_viewdef", to_text, move |a, n| {
         let oids: Vec<Option<u32>> = match a[0].data_type().is_integer() {
             true => int_arg(&a[0])?.into_iter().map(|o| o.map(|o| o as u32)).collect(),
-            false => text_arg(&a[0])?.iter().map(|x| x.as_deref().and_then(|x| by_name(&by_name_views, x))).collect(),
+            false => text_arg(&a[0])?.iter().map(|x| x.as_deref().and_then(|x| by_name.oid(x))).collect(),
         };
         Ok(texts_out((0..n).map(|i| oids[i].and_then(|o| views.get(&o).cloned()))))
     }));
@@ -1914,7 +2076,7 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         ctx.register_udf(udf(name, |_| DataType::Int64, move |a, n| {
             let oids: Vec<Option<u32>> = match a[0].data_type().is_integer() {
                 true => int_arg(&a[0])?.into_iter().map(|o| o.map(|o| o as u32)).collect(),
-                false => text_arg(&a[0])?.iter().map(|x| x.as_deref().and_then(|x| by_name(&rels, x))).collect(),
+                false => text_arg(&a[0])?.iter().map(|x| x.as_deref().and_then(|x| rels.oid(x))).collect(),
             };
             Ok(Arc::new((0..n).map(|i| oids[i].map(|o| *sizes.get(&o).unwrap_or(&0) as i64)).collect::<datafusion::arrow::array::Int64Array>()))
         }));
@@ -1950,6 +2112,10 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         let (tables, columns) = (text_arg(&a[0])?, text_arg(&a[1])?);
         Ok(texts_out((0..n).map(|i| serial_sequence(&lk, tables[i].as_deref()?, columns[i].as_deref()?))))
     }));
+    // A json a catalog query makes inside a CASE or a scalar subquery, marked as one (`marked`).
+    for (name, mark) in [("pondra_json", "json"), ("pondra_jsonb", "jsonb")] {
+        ctx.register_udf(crate::pg_functions::marked(name, Signature::any(1, Volatility::Immutable), |_| TEXT, Some(mark), |a, _| Ok(datafusion::arrow::compute::cast(&a[0], &TEXT)?)));
+    }
     // The identity options `identity_of` puts in place of SQLAlchemy's subquery: (attrelid, attname, attidentity).
     ctx.register_udf(json_udf("identity_options", move |a, n| {
         let (relids, columns, kinds) = (int_arg(&a[0])?, text_arg(&a[1])?, text_arg(&a[2])?);
@@ -1984,7 +2150,7 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
         l.others = others(lake, &l.database, user, columns, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
-    if words.contains("pg_proc") || (words.contains(PG_INFO) && ["routines", "parameters"].iter().any(|t| words.contains(t))) {
+    if ["pg_proc", "pondra_regproc", "pondra_regprocedure", "to_regproc", "to_regprocedure"].iter().any(|w| words.contains(w)) || (words.contains(PG_INFO) && ["routines", "parameters"].iter().any(|t| words.contains(t))) {
         l.functions = functions(ctx, lake, &l).await?;
         crate::query::mark("catalog's functions listed");
     }
@@ -2185,7 +2351,7 @@ pub(crate) fn driver_query(sql: &str) -> Option<String> {
 /// dropped, `current_user` as the user. Unchanged if it doesn't parse as Postgres's.
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else { return sql.to_string() };
+    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, &plain_any(sql)) else { return sql.to_string() };
     let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, expanded: vec![] };
     for s in stmts.iter_mut() {
         // (a table a statement makes or writes keeps its name: Postgres makes `CREATE TABLE
@@ -2231,6 +2397,128 @@ fn regproc(e: &ast::Expr) -> bool {
     };
     matches!(name.as_str(), "typinput" | "typoutput" | "typreceive" | "typsend" | "typmodin" | "typmodout" | "typanalyze" | "typsubscript" | "aggfnoid" | "oprcode")
 }
+
+/// The type of `REGS` an expression is of, where it is a cast to one as `Rewriter` writes it (`pondra_regclass(x)`) or
+/// Postgres's own function (`to_regclass(x)`).
+fn reg(e: &ast::Expr) -> Option<&'static str> {
+    match e {
+        ast::Expr::Nested(inner) => reg(inner),
+        ast::Expr::Function(f) => {
+            let name = last_name(&f.name);
+            REGS.iter().find(|(_, cast, own)| name == *cast || name == *own).map(|r| r.0)
+        }
+        _ => None,
+    }
+}
+
+/// A call's arguments that are expressions.
+fn args_mut(f: &mut ast::Function) -> impl Iterator<Item = &mut ast::Expr> {
+    let args = match &mut f.args {
+        ast::FunctionArguments::List(l) => l.args.as_mut_slice(),
+        _ => &mut [],
+    };
+    args.iter_mut().filter_map(|a| match a {
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+        _ => None,
+    })
+}
+
+/// The first argument of the call `e` is.
+fn first_of(e: &mut ast::Expr) -> Option<&mut ast::Expr> {
+    match e {
+        ast::Expr::Nested(inner) => first_of(inner),
+        ast::Expr::Function(f) => args_mut(f).next(),
+        _ => None,
+    }
+}
+
+/// `e` as its object's name, where it is of a type of `REGS` and is read as a text (`c.oid::regclass || ' '`).
+fn as_reg_name(e: &mut ast::Expr) {
+    if let Some(named) = reg(e).and_then(|kind| expr(&format!("pondra_regname({}, '{kind}')", crate::text::print(&*e)))) {
+        *e = named;
+    }
+}
+
+/// `e`, a string beside a value of the type `kind`, as that type: Postgres reads it as the other side's (`conrelid::regclass = 't'`).
+fn as_reg(e: &mut ast::Expr, kind: &str) {
+    if matches!(e, ast::Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_))) {
+        if let Some(read) = expr(&format!("pondra_{kind}({})", crate::text::print(&*e))) {
+            *e = read;
+        }
+    }
+}
+
+/// The operator Postgres's `OPERATOR(pg_catalog.=)` names, where DataFusion has it.
+fn plain_operator(op: &ast::BinaryOperator) -> Option<ast::BinaryOperator> {
+    use ast::BinaryOperator as B;
+    let B::PGCustomBinaryOperator(parts) = op else { return None };
+    Some(match parts.last()?.as_str() {
+        "=" => B::Eq,
+        "<>" | "!=" => B::NotEq,
+        "<" => B::Lt,
+        "<=" => B::LtEq,
+        ">" => B::Gt,
+        ">=" => B::GtEq,
+        "+" => B::Plus,
+        "-" => B::Minus,
+        "*" => B::Multiply,
+        "/" => B::Divide,
+        "%" => B::Modulo,
+        "||" => B::StringConcat,
+        "&" => B::BitwiseAnd,
+        "|" => B::BitwiseOr,
+        "~" => B::PGRegexMatch,
+        "~*" => B::PGRegexIMatch,
+        "!~" => B::PGRegexNotMatch,
+        "!~*" => B::PGRegexNotIMatch,
+        "~~" => B::PGLikeMatch,
+        "~~*" => B::PGILikeMatch,
+        "!~~" => B::PGNotLikeMatch,
+        "!~~*" => B::PGNotILikeMatch,
+        "@>" => B::AtArrow,
+        "<@" => B::ArrowAt,
+        "&&" => B::PGOverlap,
+        _ => return None,
+    })
+}
+
+/// `sql` with `OPERATOR(pg_catalog.=) ANY (…)` (pg_dump's, for `-t`) as `= ANY (…)`: sqlparser takes only an operator said
+/// plainly before ANY, ALL and SOME. In its code alone, not in a string or a comment.
+fn plain_any(sql: &str) -> std::borrow::Cow<'_, str> {
+    static SAID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\boperator\s*\(\s*(?:pg_catalog\s*\.\s*)?([-+*/<>=~!@#%^&|`?]+)\s*\)(\s*(?:any|all|some)\b)").expect("a regex")
+    });
+    if !SAID.is_match(sql) {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let mut out = String::with_capacity(sql.len());
+    crate::text::stretches(sql, |s, r| match s {
+        crate::text::Stretch::Code => out.push_str(&SAID.replace_all(&sql[r], " $1$2")),
+        _ => out.push_str(&sql[r]),
+    });
+    std::borrow::Cow::Owned(out)
+}
+
+/// The type an answer's column of `e` is marked with, where a function that makes one is called at its top (`Rewriter::marked`):
+/// one of `REGS`, or json or jsonb.
+fn mark_of(e: &ast::Expr) -> Option<&'static str> {
+    if let Some(kind) = reg(e) {
+        return Some(kind);
+    }
+    match e {
+        ast::Expr::Nested(inner) => mark_of(inner),
+        ast::Expr::Function(f) => match last_name(&f.name).as_str() {
+            "json_build_object" | "json_build_array" | "json_object" | "json_agg" | "json_object_agg" | "to_json" | "row_to_json" | "array_to_json" | "identity_options" | "pondra_json" => Some("json"),
+            "jsonb_build_object" | "jsonb_build_array" | "jsonb_object" | "jsonb_agg" | "jsonb_object_agg" | "to_jsonb" | "pondra_jsonb" => Some("jsonb"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `e`, whose value one of `kind`'s is (a CASE's branch, a scalar subquery's column under its `max`), marked as `kind`: the
+/// expression around a function drops the mark the function gives its column.
+fn marked(e: &ast::Expr, kind: &str) -> Option<ast::Expr> { expr(&format!("pondra_{kind}({})", crate::text::print(e))) }
 
 /// The catalog's own tables' columns, by table, as `tables` (`pg_catalog`'s) and `information_schema` make them, and the
 /// names of `pg_catalog`'s boolean columns: built once, from no lake.
@@ -2634,12 +2922,37 @@ impl VisitorMut for Rewriter<'_> {
     }
 
     fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        if let ast::Expr::BinaryOp { left, op, right } = e {
+            // (`a OPERATOR(pg_catalog.||) b`: each side in parentheses, as every other operator binds tighter than one said so)
+            if let Some(plain) = plain_operator(op) {
+                *op = plain;
+                for side in [&mut *left, &mut *right] {
+                    if matches!(**side, ast::Expr::BinaryOp { .. }) {
+                        **side = ast::Expr::Nested(Box::new((**side).clone()));
+                    }
+                }
+            }
+            // `'t'::regclass || 'x'` its name, `conrelid::regclass = 't'` the relation 't' names.
+            match (&*op, reg(left).or_else(|| reg(right))) {
+                (ast::BinaryOperator::StringConcat, Some(_)) => [left, right].into_iter().for_each(|side| as_reg_name(side)),
+                (_, Some(kind)) if !regproc(left) && !regproc(right) => [left, right].into_iter().for_each(|side| as_reg(side, kind)),
+                _ => {}
+            }
+        }
         let replaced = match e {
             ast::Expr::Collate { expr, .. } => Some((**expr).clone()),
+            // `conrelid::regclass IN ('a', 'b')`: each string the relation it names.
+            ast::Expr::InList { expr: x, list, .. } if reg(x).is_some() => {
+                if let Some(kind) = reg(x) {
+                    list.iter_mut().for_each(|item| as_reg(item, kind));
+                }
+                None
+            }
             // `CASE WHEN x IN (SELECT …)` (Grafana's tables on the search path): DataFusion takes an IN over
             // a subquery only in a filter, so here it asks whether the subquery's values, gathered, hold x.
             // Only in a WHEN, where NULL and false alike go on to the next branch.
-            ast::Expr::Case { conditions, .. } => {
+            // (and one whose branch is a relation's `::regclass` or a json is one itself: `marked`)
+            ast::Expr::Case { conditions, else_result, .. } => {
                 for w in conditions.iter_mut() {
                     if let ast::Expr::InSubquery { expr: x, subquery, negated: false } = &w.condition {
                         if let Some(held) = expr(&format!("array_has((SELECT array_agg(pondra_in) FROM ({}) AS pondra_in_q (pondra_in)), {})", crate::text::print(subquery.as_ref()), crate::text::print(x.as_ref()))) {
@@ -2647,7 +2960,8 @@ impl VisitorMut for Rewriter<'_> {
                         }
                     }
                 }
-                None
+                let kind = conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).find_map(mark_of);
+                kind.and_then(|kind| marked(e, kind))
             }
             // `typreceive != 0` (ADBC's): a function (`regproc`) column against 0, Postgres's "none",
             // which as text is `-`.
@@ -2655,6 +2969,7 @@ impl VisitorMut for Rewriter<'_> {
             // what the column holds.
             ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq | ast::BinaryOperator::NotEq, right } if regproc(left) || regproc(right) => {
                 for side in [left, right] {
+                    as_reg_name(side); // (`typinput = 'array_in'::regproc`: its name, which is what the column holds)
                     match side.as_mut() {
                         ast::Expr::Value(v) if matches!(&v.value, ast::Value::Number(n, _) if n == "0") => v.value = ast::Value::SingleQuotedString("-".into()),
                         ast::Expr::CompoundIdentifier(p) if p.last().is_some_and(|i| i.value.eq_ignore_ascii_case("oid")) => *p.last_mut().expect("a last part") = ast::Ident::new("proname"),
@@ -2702,30 +3017,27 @@ impl VisitorMut for Rewriter<'_> {
                 }
                 None
             }
-            ast::Expr::BinaryOp { op: ast::BinaryOperator::PGCustomBinaryOperator(parts), .. } => {
-                let op = match parts.last().map(String::as_str) {
-                    Some("~") => ast::BinaryOperator::PGRegexMatch,
-                    Some("~*") => ast::BinaryOperator::PGRegexIMatch,
-                    Some("!~") => ast::BinaryOperator::PGRegexNotMatch,
-                    Some("!~*") => ast::BinaryOperator::PGRegexNotIMatch,
-                    Some("=") => ast::BinaryOperator::Eq,
-                    Some("<>") => ast::BinaryOperator::NotEq,
-                    Some("~~") => ast::BinaryOperator::PGLikeMatch,
-                    _ => return ControlFlow::Continue(()),
-                };
-                if let ast::Expr::BinaryOp { op: o, .. } = e {
-                    *o = op;
-                }
-                None
-            }
             ast::Expr::Cast { expr: inner, data_type, .. } => {
                 let t = data_type.to_string().to_lowercase();
                 let t = t.trim_start_matches("pg_catalog.").trim_matches('"');
                 // (the operand as the front reads it back, a literal holding `''` kept: `text::print`)
                 let cast = |to: &str| expr(&format!("CAST({} AS {to})", crate::text::print(inner.as_ref())));
+                let (of, held) = (reg(inner), regproc(inner));
                 match t {
-                    "regclass" | "regtype" | "regproc" | "regprocedure" | "regnamespace" => expr(&format!("pondra_{}({})", if t == "regprocedure" { "regproc" } else { t }, crate::text::print(inner.as_ref()))),
-                    "oid" | "regrole" | "xid" | "cid" => cast("INT UNSIGNED"),
+                    // (`regtype[]`: a list of names, or of oids: each item read as one is)
+                    _ if REGS.iter().any(|(kind, ..)| t.strip_suffix("[]").unwrap_or(t) == *kind) => match t.strip_suffix("[]") {
+                        Some(item) => cast("VARCHAR[]").and_then(|items| marked(&items, item)),
+                        None => marked(inner, t),
+                    },
+                    // (one read as a text is its name; as an oid, the bare oid, unmarked: `Shown`)
+                    "name" | "char" | "bpchar" | "text" | "varchar" | "character varying" | "text[]" | "name[]" | "_text" | "varchar[]" if of.is_some() => {
+                        as_reg_name(inner);
+                        Some((**inner).clone())
+                    }
+                    "oid" | "oid[]" | "_oid" if of.is_some() => expr(&format!("pondra_oid({})", crate::text::print(inner.as_ref()))),
+                    // (`typinput::oid`: the function a catalog column names)
+                    "oid" if held => expr(&format!("pondra_oid(pondra_regproc({}))", crate::text::print(inner.as_ref()))),
+                    "oid" | "xid" | "cid" => cast("INT UNSIGNED"),
                     "name" | "char" | "bpchar" | "int2vector" | "oidvector" | "aclitem[]" | "pg_node_tree" | "text" | "varchar" => cast("TEXT"),
                     "int2" => cast("SMALLINT"),
                     "int4" | "int" => cast("INT"),
@@ -2734,7 +3046,7 @@ impl VisitorMut for Rewriter<'_> {
                     "float4" => cast("REAL"),
                     "float8" => cast("DOUBLE"),
                     "text[]" | "name[]" | "_text" => cast("VARCHAR[]"),
-                    "oid[]" | "_oid" | "regtype[]" => cast("INT UNSIGNED[]"), // (asyncpg's `any($1::oid[])`: sent as oid[], which asyncpg reads without a lookup)
+                    "oid[]" | "_oid" => cast("INT UNSIGNED[]"), // (asyncpg's `any($1::oid[])`: sent as oid[], which asyncpg reads without a lookup)
                     _ => None,
                 }
             }
@@ -2760,12 +3072,35 @@ impl VisitorMut for Rewriter<'_> {
                 if parts.len() == 2 && parts[0] == "pg_catalog" {
                     f.name = ast::ObjectName::from(vec![ast::Ident::new(parts[1].clone())]);
                 }
+                let called = parts.last().map(String::as_str).unwrap_or_default();
+                match called {
+                    // (`max(oid::regclass)`, and what gathers or picks among them, is one: `marked`)
+                    "min" | "max" | "coalesce" | "nullif" | "array_agg" => {
+                        let kind = args_mut(f).find_map(|a| reg(a));
+                        if let Some(held) = kind.and_then(|kind| marked(e, kind)) {
+                            *e = held;
+                        }
+                        return ControlFlow::Continue(());
+                    }
+                    // (functions of any type, which read one by its text)
+                    "concat" | "concat_ws" | "format" | "quote_literal" | "quote_nullable" | "to_json" | "to_jsonb" | "json_agg" | "jsonb_agg" | "json_build_object" | "jsonb_build_object"
+                    | "json_build_array" | "jsonb_build_array" | "json_object_agg" | "jsonb_object_agg" => args_mut(f).for_each(as_reg_name),
+                    // (`nextval('s'::regclass)`, a dump's DEFAULT: a sequence by its name, as `seq.rs` reads it)
+                    "nextval" | "currval" | "setval" => {
+                        if let Some(sequence) = args_mut(f).next().filter(|a| reg(a) == Some("regclass")) {
+                            if let Some(named) = first_of(sequence).cloned() {
+                                *sequence = named;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 let bare = matches!(f.args, ast::FunctionArguments::None);
                 let first = match &f.args {
                     ast::FunctionArguments::List(l) => l.args.first(),
                     _ => None,
                 };
-                match parts.last().map(String::as_str) {
+                match Some(called) {
                     Some("current_user" | "session_user" | "current_role" | "user") if bare => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
                     // (beside `unnest(a)` in a select list, each element's place: zipped, as Postgres does)
                     Some("generate_subscripts") => first.and_then(|a| expr(&format!("unnest(generate_series(1, cardinality({})))", crate::text::print(a)))),
@@ -2777,8 +3112,16 @@ impl VisitorMut for Rewriter<'_> {
             // A scalar subquery Postgres takes as one row (psql's, over the catalog): DataFusion takes
             // it once it's aggregated, and here it holds one row or none.
             ast::Expr::Subquery(q) => {
+                // (its column's type, which `max` and `settle`'s CASE drop: `marked`)
+                let kind = match q.body.as_ref() {
+                    ast::SetExpr::Select(sel) => match sel.projection.as_slice() {
+                        [ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. }] => mark_of(item),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 if let Some(replacement) = identity_of(&**q).or_else(|| settle(q)) {
-                    *e = replacement;
+                    *e = kind.and_then(|kind| marked(&replacement, kind)).unwrap_or(replacement);
                     return ControlFlow::Continue(());
                 }
                 if let ast::SetExpr::Select(sel) = q.body.as_mut() {
@@ -2793,7 +3136,7 @@ impl VisitorMut for Rewriter<'_> {
                         }
                     }
                 }
-                None
+                kind.and_then(|kind| marked(e, kind))
             }
             ast::Expr::Value(v) => match &v.value {
                 ast::Value::EscapedStringLiteral(s) => Some(ast::Expr::Value(ast::Value::SingleQuotedString(s.clone()).into())),
