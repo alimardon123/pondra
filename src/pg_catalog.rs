@@ -871,13 +871,21 @@ async fn others(lake: &Lake, here: &str, user: &str, columns: bool, scope: &crat
     Ok(out)
 }
 
-/// A column's default as Postgres shows it: a text column's string literal gets the `::text` that
-/// Postgres adds (`'a'` is `'a'::text`). Anything else, a concatenation among them, is shown as written.
+/// A column's default as Postgres shows it, a string literal read as its column's type (`'a'` is `'a'::text`, an integer's `'18'`
+/// is 18, a bigint's `'18'::bigint`): a tool that compares a schema with its own sees no change. Anything else, a concatenation
+/// among them, is shown as written.
 fn shown_default(d: &str, t: &DataType) -> String {
     let inside = d.strip_prefix('\'').and_then(|x| x.strip_suffix('\''));
-    let one_literal = inside.is_some_and(|x| !x.replace("''", "").contains('\''));
-    match (t, one_literal) {
-        (DataType::Utf8, true) => format!("{d}::text"),
+    let Some(value) = inside.filter(|x| !x.replace("''", "").contains('\'')).map(str::trim) else { return d.to_string() };
+    let typed = || format_type(pg_of(t).0, -1).map_or_else(|| d.to_string(), |t| format!("{d}::{t}"));
+    match t {
+        DataType::Boolean => match value.to_ascii_lowercase().as_str() {
+            "t" | "true" | "y" | "yes" | "on" | "1" => "true".into(),
+            "f" | "false" | "n" | "no" | "off" | "0" => "false".into(),
+            _ => typed(),
+        },
+        DataType::Int32 | DataType::Decimal128(..) if value.starts_with(|c: char| c.is_ascii_digit()) => value.to_string(),
+        DataType::Utf8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64 | DataType::Decimal128(..) | DataType::Date32 | DataType::Timestamp(..) => typed(),
         _ => d.to_string(),
     }
 }
@@ -3746,6 +3754,17 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A quoted default reads back as Postgres 16 says it, by its column's type.
+    #[test]
+    fn a_quoted_default_is_its_types_value() {
+        let of = |d: &str, t: DataType| shown_default(d, &t);
+        for (written, t, shown) in [("'18'", DataType::Int32, "18"), ("' 18 '", DataType::Int32, "18"), ("'-5'", DataType::Int64, "'-5'::bigint"), ("'1.50'", DataType::Decimal128(5, 2), "1.50"),
+            ("'-1.5'", DataType::Decimal128(5, 2), "'-1.5'::numeric"), ("'2.5'", DataType::Float64, "'2.5'::double precision"), ("'t'", DataType::Boolean, "true"), ("'no'", DataType::Boolean, "false"),
+            ("'2024-01-02'", DataType::Date32, "'2024-01-02'::date"), ("'it''s'", DataType::Utf8, "'it''s'::text"), ("18", DataType::Int64, "18"), ("'a' || 'b'", DataType::Utf8, "'a' || 'b'")] {
+            assert_eq!(of(written, t.clone()), shown, "{written} of {t}");
+        }
     }
 
     /// A value of `regclass` and its kin is its object's name where a client reads it, whatever else its query names, through a
