@@ -161,7 +161,7 @@ pub fn statements_set(text: &str, settings: &[Option<&str>]) -> Result<Vec<ast::
 }
 
 fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Statement>> {
-    let mut stmts = crate::parsed::signed_all(Parser::parse_sql(&Spark, &raw_strings(text)).context("Spark SQL")?);
+    let mut stmts = crate::parsed::settled(Parser::parse_sql(&Spark, &raw_strings(text)).context("Spark SQL")?)?;
     crate::grouping::spark(&mut stmts);
     if let Some(ast::Statement::Delete(d)) = stmts.iter().find(|s| matches!(s, ast::Statement::Delete(d) if !d.tables.is_empty())) {
         // (Spark's DELETE takes one table; `DELETE t FROM t JOIN …` is MySQL's, which Pondra's SQL refuses too: `dialect_stmts`)

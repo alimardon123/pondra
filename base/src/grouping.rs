@@ -270,7 +270,7 @@ fn pg_rank(op: &BinaryOperator) -> u8 {
 }
 
 /// The operand at the left end of an operator or predicate (for `IS NULL`, its one operand).
-fn first(e: &ast::Expr) -> Option<&ast::Expr> {
+pub(crate) fn first(e: &ast::Expr) -> Option<&ast::Expr> {
     use ast::Expr as X;
     match e {
         X::BinaryOp { left: x, .. } | X::IsDistinctFrom(x, _) | X::IsNotDistinctFrom(x, _) | X::Between { expr: x, .. } | X::Like { expr: x, .. } | X::ILike { expr: x, .. } | X::SimilarTo { expr: x, .. } | X::InList { expr: x, .. } | X::InSubquery { expr: x, .. } => Some(&**x),
@@ -291,7 +291,7 @@ fn last(e: &ast::Expr) -> Option<&ast::Expr> {
 }
 
 /// `e` with its left-most operand replaced by `f` of it. Called only where `first` finds one.
-fn map_first(e: ast::Expr, f: impl FnOnce(ast::Expr) -> ast::Expr) -> ast::Expr {
+pub(crate) fn map_first(e: ast::Expr, f: impl FnOnce(ast::Expr) -> ast::Expr) -> ast::Expr {
     use ast::Expr as X;
     match e {
         X::BinaryOp { left, op, right } => X::BinaryOp { left: Box::new(f(*left)), op, right },

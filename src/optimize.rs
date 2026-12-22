@@ -1454,8 +1454,17 @@ fn cheap_first(e: &Expr, schema: &DFSchema) -> Expr {
             parts.sort_by_key(|p| cost(p, schema)); // stable: equal costs keep their order
             conjunction(parts).expect("at least two conditions")
         }
-        Expr::BinaryExpr(b) if b.op == Operator::Or => disjunction(split_binary(e, Operator::Or).into_iter().map(|p| cheap_first(p, schema))).expect("at least two"),
+        Expr::BinaryExpr(b) if b.op == Operator::Or => any_of(split_binary(e, Operator::Or).into_iter().map(|p| cheap_first(p, schema)).collect()),
         _ => e.clone(),
+    }
+}
+
+/// At least one condition, joined by OR: a long list as a balanced tree, as the front holds it (`balanced`), since every later
+/// walk of the plan goes as deep as it is.
+fn any_of(parts: Vec<Expr>) -> Expr {
+    match parts.len() > crate::balanced::LONG {
+        true => crate::balanced::balanced(&mut parts.into_iter(), &Expr::or),
+        false => disjunction(parts).expect("at least one condition"),
     }
 }
 
@@ -1601,9 +1610,9 @@ impl OptimizerRule for InListOfRows {
             let name = names.save(&e);
             e.transform_up(|e| match e {
                 Expr::InList(i) if !i.list.is_empty() && !i.list.iter().all(value) => {
-                    let (op, join) = if i.negated { (Operator::NotEq, Operator::And) } else { (Operator::Eq, Operator::Or) };
-                    let each = i.list.into_iter().map(|x| datafusion::logical_expr::binary_expr((*i.expr).clone(), op, x));
-                    Ok(Transformed::yes(each.reduce(|a, b| datafusion::logical_expr::binary_expr(a, join, b)).expect("a list")))
+                    let op = if i.negated { Operator::NotEq } else { Operator::Eq };
+                    let each = i.list.into_iter().map(|x| datafusion::logical_expr::binary_expr((*i.expr).clone(), op, x)).collect();
+                    Ok(Transformed::yes(if i.negated { conjunction(each).expect("a list") } else { any_of(each) }))
                 }
                 e => Ok(Transformed::no(e)),
             })

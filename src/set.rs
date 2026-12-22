@@ -748,7 +748,7 @@ pub fn written_as_read(sql: &str) -> Result<()> {
     if !ours.iter().any(rows) {
         return Ok(());
     }
-    match Parser::parse_sql(theirs.as_ref(), sql).map(crate::parsed::signed_all) {
+    match Parser::parse_sql(theirs.as_ref(), sql).and_then(crate::parsed::settled) {
         Ok(read) if read != ours => Err(crate::codes::coded("0A000", format!("this write reads otherwise in the session's SQL dialect ({name}) than Pondra reads a write, so it could change other rows than the same condition picks in a query: write each string in single quotes without backslash escapes, each name in backticks or bare, or SET datafusion.sql_parser.dialect = 'generic'"))),
         _ => Ok(()),
     }
