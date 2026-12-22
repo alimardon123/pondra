@@ -954,7 +954,7 @@ async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_aga
 #[tokio::test(start_paused = true)]
 async fn a_caller_gone_mid_commit_loses_nobodys_rows() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 1);
+        let c = &Cluster::new(seed, 1);
         c.start(0).await.unwrap();
         c.sql(0, "CREATE TABLE t (id BIGINT, n BIGINT)").await.unwrap();
         c.sql(0, "INSERT INTO t VALUES (0, 0)").await.unwrap();
@@ -977,7 +977,7 @@ async fn a_caller_gone_mid_commit_loses_nobodys_rows() {
             c.sql(0, &format!("CREATE TABLE {from} (id BIGINT)")).await.unwrap();
             let _ = tokio::time::timeout(gone, c.sql(0, &format!("ALTER TABLE {from} RENAME TO {to}"))).await;
             let took = c.sql(0, &format!("INSERT INTO {from} VALUES (1)")).await.is_ok();
-            let kept = count(&c, 0, &from).await.unwrap_or(0) + count(&c, 0, &to).await.unwrap_or(0);
+            let kept = count(c, 0, &from).await.unwrap_or(0) + count(c, 0, &to).await.unwrap_or(0);
             assert_eq!(kept, i64::from(took), "seed {seed}: a rename's caller gone after {ms} ms");
         }
     }

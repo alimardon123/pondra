@@ -1016,9 +1016,12 @@ impl Sequencer {
                 };
                 let Some(first) = first else { break }; // (closed)
                 if producers.due(producers.now(), expiries()) {
-                    if let Err(e) = tend(&lake, &mut producers).await {
-                        eprintln!("sequencer failed: {e:#}");
-                        lake.node.life.restart("the sequencer failed", &[]);
+                    match tend(&lake, &mut producers).await {
+                        Ok(tended) => tended.into_iter().for_each(crate::lake_lock::Answer::unawaited),
+                        Err(e) => {
+                            eprintln!("sequencer failed: {e:#}");
+                            lake.node.life.restart("the sequencer failed", &[]);
+                        }
                     }
                 }
                 let Some(first) = first else { continue };
@@ -1048,9 +1051,6 @@ impl Sequencer {
                 while let Ok(f) = rx.try_recv() {
                     batch.push(f);
                 }
-                // (a change of a table's entry whose asker went away, and with it its hold on the table's appends: in first, so
-                // these read the entry as it left it)
-                lake.cat.settled().await;
                 if let Err(e) = commit(&lake, &mut next, &mut block, &mut producers, &mut sequences, &holds, &mut written, batch, &ms, slot).await {
                     // Committed or not, we can't tell: restart and reload the state from the catalog.
                     eprintln!("sequencer failed: {e:#}");
@@ -1495,6 +1495,11 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         }
         return Ok(());
     }
+    // A change of a table's entry whose asker went away, and with it its hold on the table's appends, is in first, so these
+    // read the entry as it left it (invariant 531). The holds as they were before that look count too: one let go since may
+    // have left its change behind it, which the next commit waits for.
+    let was_held = held.lock().unwrap().clone();
+    lake.cat.settled().await;
     written.issued += 1;
     let (this, acked) = (written.issued, written.acked.clone());
     let (mut puts, mut seqs, mut replies) = (vec![], HashMap::<String, u64>::new(), vec![]);
@@ -1575,7 +1580,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // (a table this flush makes is a new one under the name, not the held one: a transaction that dropped and made it again)
         let written = |p: &&Part| p.src.is_some() && p.rows > 0;
         let made_here = |p: &&Part| f.defined.iter().any(|(n, _)| *n == p.table);
-        let others = |t: &str| held.lock().unwrap().get(t).is_some_and(|n| *n > f.hold.as_ref().is_some_and(|h| h.tables.iter().any(|h| h == t)) as usize); // (its own hold lets it through)
+        let holds = |t: &str| was_held.get(t).copied().max(held.lock().unwrap().get(t).copied());
+        let others = |t: &str| holds(t).is_some_and(|n| n > f.hold.as_ref().is_some_and(|h| h.tables.iter().any(|h| h == t)) as usize); // (its own hold lets it through)
         // (a held table's rows go back whether written or derived from another table's, as a plain view's rows derived from its
         // source's flush are: a materialized view's rename holds its tables, `ddl::rename_view`. The source's flush goes back whole,
         // and is packed again with the views as they are then; a row that met the old name would be lost to the renamed view)

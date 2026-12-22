@@ -88,6 +88,11 @@ pub struct Answer<T> {
     asked: Asked,
 }
 
+impl<T> Answer<T> {
+    /// Nobody waits for it, and nothing was held for it: no write left on its way.
+    pub fn unawaited(self) { self.asked.heard() }
+}
+
 impl<T> std::future::Future for Answer<T> {
     type Output = Result<T, oneshot::error::RecvError>;
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {

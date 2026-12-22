@@ -615,6 +615,13 @@ impl App {
         Ok((tables.len(), crate::tier::metric_lines(&tables, per_table)))
     }
 
+    /// The lake's lock, for the upkeep's own steps: writers that wait for what these make (the log tiered, `log::Pace`; room on
+    /// the lake's disk) wait on while it is held. Nothing done under it may wait for a flush of its own.
+    async fn upkeep(&self) -> (Option<crate::log::Counted>, tokio::sync::RwLockWriteGuard<'_, ()>) {
+        let guard = self.lock.lock().await;
+        (self.seq.as_ref().map(|s| s.tiering()), guard)
+    }
+
     /// Retention (`tier::expire_with`) over the briefs, every 10 s at most: plenty, and its deletes stay off the
     /// path to fresh Delta versions. A step with nothing to merge runs it too, so the log an idle lake kept goes (its
     /// first read of a table with an old mark read every segment kept since: 15,400 records at 20,000 tables).
@@ -653,8 +660,7 @@ impl App {
             return crate::backup::tend(&self.lake).await.map(|_| (0, Duration::ZERO, Duration::ZERO)); // (its tables never change: only its clones' pins are kept)
         }
         crate::tier::refresh(&self.lake, &self.tables).await?; // (what changed since the last round, before the lock: `tier::refresh`)
-        let _guard = self.lock.lock().await;
-        let _tiering = self.seq.as_ref().map(|s| s.tiering()); // (writers paused by backpressure stay paused: `log::Pace`)
+        let _upkeep = self.upkeep().await;
         let start = crate::clock::Instant::now();
         let hwm = *self.lake.hwm.borrow();
         let backlog = {
@@ -730,7 +736,7 @@ impl App {
         };
         let start = crate::clock::Instant::now();
         if untidy.is_empty() {
-            let _guard = self.lock.lock().await;
+            let _upkeep = self.upkeep().await;
             self.retain().await?; // (on its own clock: what an idle lake's log and files hold goes too)
             return Ok((Duration::ZERO, start.elapsed()));
         }
@@ -740,7 +746,7 @@ impl App {
             let maintain: Vec<_> = untidy.iter().map(|t| async move { (t, crate::tier::maintain(&self.lake, t, nodes, self.members.me(), false, Some(&self.lock)).await) }).collect();
             each(maintain, failed).await.contains(&true)
         };
-        let _guard = self.lock.lock().await;
+        let _upkeep = self.upkeep().await;
         if merged {
             self.publish(failed).await;
         }
@@ -816,7 +822,7 @@ impl App {
         let rows = self.tier_all(0).await?;
         let (mut purged, mut skipped, nodes) = (vec![], vec![], self.workers());
         {
-            let _guard = self.lock.lock().await;
+            let _upkeep = self.upkeep().await;
             for (name, m) in crate::store::TABLES.all(&self.lake.cat).await? {
                 // (changed rows out of the files; keyed tables that publish, compacted)
                 let done = match m.key.is_empty() {
