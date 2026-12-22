@@ -1,0 +1,185 @@
+# Forms the planner takes and answers wrongly, which the front writes out first (`src/meant.rs`): windows that copy a named
+# one, rows compared, `ARRAY(SELECT …)`, and an ORDER BY position whose item holds an aggregate. Each answer is Postgres's.
+statement ok
+CREATE TABLE m (id INT, g TEXT, i INT)
+
+statement ok
+INSERT INTO m VALUES (1, 'x', 10), (2, 'x', 20), (3, 'y', NULL), (4, 'y', 10), (5, NULL, 10)
+
+# A window that copies another, with an order or a frame of its own, and one named in an ORDER BY.
+query III
+SELECT id, sum(i) OVER (w ORDER BY id), count(*) OVER (w ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM m WINDOW w AS (PARTITION BY g) ORDER BY id
+----
+1 10 1
+2 30 2
+3 NULL 1
+4 10 2
+5 10 1
+
+query III
+SELECT id, row_number() OVER w2, lag(i) OVER (w ORDER BY id) + 1 FROM m WINDOW w AS (PARTITION BY g), w2 AS (w ORDER BY id DESC) ORDER BY id
+----
+1 2 NULL
+2 1 11
+3 2 NULL
+4 1 NULL
+5 1 NULL
+
+query I
+SELECT id FROM m WINDOW w AS (PARTITION BY g ORDER BY id) ORDER BY row_number() OVER w, id
+----
+1
+3
+5
+2
+4
+
+statement error cannot override PARTITION BY clause of window "w"
+SELECT sum(i) OVER (w PARTITION BY g) FROM m WINDOW w AS (PARTITION BY g)
+
+# Rows compared, item by item: a NULL item leaves the answer open unless another item settles it.
+query TTTTTT
+SELECT (1, 2) = (1, NULL), (1, 2) = (2, NULL), (NULL::int, 2) < (1, 3), (1, NULL::int) < (2, 3), (1, 2) <> (1, 3), (1, 2, 3) >= (1, 2, 3)
+----
+NULL false NULL true true true
+
+query TTT
+SELECT (1, 2) IS DISTINCT FROM (1, NULL), (1, NULL::int) IS NOT DISTINCT FROM (1, NULL), ROW(1, 'a') = ROW(1, 'a')
+----
+true true true
+
+query I
+SELECT id FROM m WHERE (g, id) IN (('x', 1), ('y', 4), ('z', NULL)) ORDER BY id
+----
+1
+4
+
+query IT
+SELECT id, (g, id) IN (('x', 1), ('y', 4), ('y', NULL)) FROM m ORDER BY id
+----
+1 true
+2 false
+3 NULL
+4 true
+5 NULL
+
+query I
+SELECT id FROM m WHERE (id, i) BETWEEN (2, 0) AND (4, 10) ORDER BY id
+----
+2
+3
+4
+
+query ITT
+SELECT id, (g, i) IS NULL, (g, i) IS NOT NULL FROM m ORDER BY id
+----
+1 false true
+2 false true
+3 false false
+4 false true
+5 false false
+
+query I
+SELECT id FROM m WHERE (i, id) IN (SELECT i, max(id) FROM m GROUP BY i) ORDER BY id
+----
+2
+5
+
+query I
+SELECT id FROM m WHERE (i, id) NOT IN (SELECT i, max(id) FROM m WHERE i IS NOT NULL GROUP BY i) ORDER BY id
+----
+1
+3
+4
+
+query IT
+SELECT id, (i, id) IN (SELECT i, max(id) FROM m GROUP BY i) FROM m ORDER BY id
+----
+1 false
+2 true
+3 NULL
+4 false
+5 true
+
+statement ok
+DELETE FROM m WHERE (g, i) = ('y', 10)
+
+query I
+SELECT id FROM m ORDER BY id
+----
+1
+2
+3
+5
+
+statement error unequal number of entries in row expressions
+SELECT (1, 2) = (1, 2, 3)
+
+# A query's rows as a list, in its order, with its LIMIT, for each row it is asked for, and empty for no rows.
+query TTI
+SELECT array_to_string(ARRAY(SELECT id * 2 FROM m ORDER BY id DESC), ','), array_to_string(ARRAY(SELECT DISTINCT i FROM m WHERE i > 0 ORDER BY i LIMIT 1), ','), cardinality(ARRAY(SELECT id FROM m WHERE id > 100))
+----
+10,6,4,2 10 0
+
+query IT
+SELECT m.id, array_to_string(ARRAY(SELECT o.id FROM m AS o WHERE o.g = m.g ORDER BY o.id DESC), ',') FROM m ORDER BY id
+----
+1 2,1
+2 2,1
+3 3
+5 (empty)
+
+query T
+SELECT array_to_string(ARRAY(SELECT i FROM m UNION SELECT 7 ORDER BY 1), ',', '-')
+----
+7,10,20,-
+
+query T
+SELECT array_to_string(ARRAY(VALUES (3), (1)), ',')
+----
+3,1
+
+# An ORDER BY position of an item that holds an aggregate and has no name.
+query TI
+SELECT g, coalesce(sum(i), 0) + 1 FROM m GROUP BY g ORDER BY 2 DESC, 1
+----
+x 31
+NULL 11
+y 1
+
+query IT
+SELECT count(*) * 10, g FROM m GROUP BY g ORDER BY 1 DESC, g
+----
+20 x
+10 y
+10 NULL
+
+# A list's rows in a FROM are a column of the alias's name, or the function's.
+query I
+SELECT x * 2 FROM unnest(ARRAY[3, 1, 2]) AS x ORDER BY x
+----
+2
+4
+6
+
+query I
+SELECT unnest FROM unnest(ARRAY[3, 1, 2]) WHERE unnest > 1 ORDER BY 1
+----
+2
+3
+
+query II
+SELECT count(*), max(u.v) FROM unnest(ARRAY[3, 1, 2]) AS u(v)
+----
+3 3
+
+# An aggregate's own order over rows that come sorted the other way.
+query TT
+SELECT array_to_string(array_agg(id * 2 ORDER BY id DESC), ','), string_agg((id + 1)::text, '/' ORDER BY id DESC) FROM (SELECT id FROM m ORDER BY id LIMIT 3) AS s
+----
+6,4,2 4/3/2
+
+query T
+SELECT array_to_string(array_agg(g * 2 ORDER BY g DESC), ',') FROM generate_series(1, 3) AS g
+----
+6,4,2

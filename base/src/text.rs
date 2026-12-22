@@ -912,6 +912,59 @@ pub fn function(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
     })
 }
 
+/// A query of only a body: `SELECT …`, `VALUES …`.
+pub fn query_of(body: SetExpr) -> Query {
+    Query {
+        with: None,
+        body: Box::new(body),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: vec![],
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: vec![],
+    }
+}
+
+/// `SELECT list FROM from WHERE selection`, and no other clause.
+pub fn select_of(projection: Vec<SelectItem>, from: Vec<ast::TableWithJoins>, selection: Option<Expr>) -> SetExpr {
+    SetExpr::Select(Box::new(ast::Select {
+        select_token: ast::helpers::attached_token::AttachedToken::empty(),
+        optimizer_hints: vec![],
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        top_before_distinct: false,
+        projection,
+        exclude: None,
+        into: None,
+        from,
+        lateral_views: vec![],
+        prewhere: None,
+        selection,
+        connect_by: vec![],
+        group_by: ast::GroupByExpr::Expressions(vec![], vec![]),
+        cluster_by: vec![],
+        distribute_by: vec![],
+        sort_by: vec![],
+        having: None,
+        named_window: vec![],
+        qualify: None,
+        window_before_qualify: false,
+        value_table_mode: None,
+        flavor: ast::SelectFlavor::Standard,
+    }))
+}
+
+/// `(q) AS name (columns…)` as a FROM has it.
+pub fn derived(q: Query, name: &str, columns: Vec<ast::Ident>) -> ast::TableWithJoins {
+    let columns = columns.into_iter().map(|name| ast::TableAliasColumnDef { name, data_type: None }).collect();
+    let alias = Some(ast::TableAlias { explicit: true, name: ast::Ident::new(name), columns, at: None });
+    ast::TableWithJoins { relation: ast::TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None }, joins: vec![] }
+}
+
 /// `s` is a uuid as Postgres writes one, the only way a uuid column holds it: 36 characters, lower
 /// case, hyphens after the 8th, 12th, 16th and 20th digits.
 pub fn is_uuid(s: &str) -> bool {

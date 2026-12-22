@@ -72,6 +72,7 @@ impl VisitorMut for Named {
         }
         self.changed = true;
         let defs = std::mem::take(&mut select.named_window);
+        select.window_before_qualify = false; // (the parser's note of a WINDOW clause it read first)
         match definitions(&defs) {
             Ok(windows) => {
                 self.scopes.push(Scope { depth: self.depth, windows });

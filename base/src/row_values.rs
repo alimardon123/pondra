@@ -7,7 +7,10 @@
 //!   FROM`, as both databases have it. Under an ordering they are refused, as the ordering of a row inside a row is not one
 //!   either database gives.
 //! - **An `IN` list of more than 16 rows** is also tested by a set of its first items: the engine answers that `IN` with a
-//!   hash set, and the NULLs come out as the ORs' do.
+//!   hash set, and the NULLs come out as the ORs' do. ORs cost the planner their number squared, so over 200 rows of literals,
+//!   in a query's WHERE, are a subquery's VALUES instead.
+//! - **`(a, b) IN (SELECT …)`** is an EXISTS in a WHERE, where NULL and false drop a row alike: a join by hash. NOT IN there
+//!   keeps the rows no row of the subquery may equal. Anywhere else (a select list, under an OR), the answer has its NULLs.
 
 use crate::codes::coded;
 use anyhow::Result;
@@ -30,23 +33,135 @@ enum Cmp {
 /// The longest `IN` list whose rows are tested by their ORs alone; a longer one is first tested by its first items.
 const SET_OVER: usize = 16;
 
+/// The longest `IN` list of literals written as ORs in a query's WHERE; a longer one is joined as a subquery's VALUES.
+const JOIN_OVER: usize = 200;
+
 /// Rewrites each row comparison in `stmt` in place: true when one was. A refusal (a mismatch of items, an ordering of rows
 /// inside rows) is an error, and the walk stops there.
 pub fn rewrite(stmt: &mut ast::Statement) -> anyhow::Result<bool> {
-    let mut changed = false;
-    // (the walk is in post-order: an expression's operands are rewritten before it, so the new one is built from them)
-    let flow = crate::walk::visit_expressions_mut(stmt, |e| match rewritten(e) {
-        Ok(Some(new)) => {
-            *e = new;
-            changed = true;
-            ControlFlow::Continue(())
-        }
-        Ok(None) => ControlFlow::Continue(()),
-        Err(err) => ControlFlow::Break(err),
-    });
-    match flow {
+    let mut rows = Rows { reads: matches!(stmt, ast::Statement::Query(_)), changed: false };
+    match crate::walk::visit_mut(stmt, &mut rows) {
         ControlFlow::Break(err) => Err(err),
-        ControlFlow::Continue(()) => Ok(changed),
+        ControlFlow::Continue(()) => Ok(rows.changed),
+    }
+}
+
+/// The walk: a WHERE's own conditions first, where a row that isn't true is dropped, then every expression in post-order
+/// (an expression's operands are rewritten before it, so the new one is built from them).
+struct Rows {
+    /// Whether the statement is a query: a view's or a table's keeps its ORs, which a change's own rows are read through.
+    reads: bool,
+    changed: bool,
+}
+
+impl ast::VisitorMut for Rows {
+    type Break = anyhow::Error;
+
+    fn pre_visit_statement(&mut self, s: &mut ast::Statement) -> ControlFlow<anyhow::Error> {
+        match s {
+            ast::Statement::Delete(ast::Delete { selection: Some(w), .. }) | ast::Statement::Update(ast::Update { selection: Some(w), .. }) => self.condition(w),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<anyhow::Error> { s.selection.as_mut().map_or(ControlFlow::Continue(()), |w| self.condition(w)) }
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
+        let new = rewritten(e);
+        self.put(e, new)
+    }
+}
+
+impl Rows {
+    fn put(&mut self, e: &mut Expr, new: Result<Option<Expr>>) -> ControlFlow<anyhow::Error> {
+        match new {
+            Ok(Some(new)) => {
+                *e = new;
+                self.changed = true;
+                ControlFlow::Continue(())
+            }
+            Ok(None) => ControlFlow::Continue(()),
+            Err(err) => ControlFlow::Break(err),
+        }
+    }
+
+    /// A WHERE, or one of the conditions its ANDs join: `(a, b) IN (…)` that only has to be true or not.
+    fn condition(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
+        match e {
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+                self.condition(left)?;
+                self.condition(right)
+            }
+            Expr::Nested(inner) => self.condition(inner),
+            Expr::InSubquery { expr, subquery, negated } => {
+                let new = items_of(expr).map(|x| exists(subquery, &x, *negated, *negated));
+                self.put(e, Ok(new))
+            }
+            Expr::InList { expr, list, negated: false } if self.reads && list.len() > JOIN_OVER => {
+                let new = joined_list(expr, list);
+                self.put(e, new)
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// The items of the row `e`, none of them a row itself; None for anything else.
+fn items_of(e: &Expr) -> Option<Vec<&Expr>> { row(e).filter(|items| items.iter().all(|i| row(i).is_none())) }
+
+/// Whether a row of `q` equals the row `x`: `EXISTS (SELECT 1 FROM (q) AS __in (__c1, __c2) WHERE __in.__c1 = a AND …)`. With
+/// `maybe`, whether one equals it or may, a NULL on either side being any value: `(__in.__c1 = a) IS NOT FALSE`.
+fn exists(q: &ast::Query, x: &[&Expr], maybe: bool, negated: bool) -> Expr {
+    let column = |k: usize| ast::Ident::new(format!("__c{}", k + 1));
+    let same = x.iter().enumerate().map(|(k, item)| {
+        let theirs = Expr::CompoundIdentifier(vec![ast::Ident::new("__in"), column(k)]);
+        let eq = binary(BinaryOperator::Eq, theirs, operand(item));
+        if maybe { Expr::IsNotFalse(Box::new(nested(eq))) } else { eq }
+    });
+    let from = crate::text::derived(q.clone(), "__in", (0..x.len()).map(column).collect());
+    let one = ast::SelectItem::UnnamedExpr(Expr::value(ast::Value::Number("1".into(), false)));
+    let select = crate::text::select_of(vec![one], vec![from], same.reduce(|acc, p| binary(BinaryOperator::And, acc, p)));
+    Expr::Exists { subquery: Box::new(crate::text::query_of(select)), negated }
+}
+
+/// `r IN (SELECT …)` as a value: true, NULL where a NULL might be the row looked for, or false. NOT IN is NOT of it.
+fn in_subquery(expr: &Expr, q: &ast::Query, negated: bool) -> Option<Expr> {
+    let x = items_of(expr)?;
+    let said = |b: bool| Expr::value(ast::Value::Boolean(b));
+    let when = |condition: Expr, result: Expr| ast::CaseWhen { condition, result };
+    let value = Expr::Case {
+        case_token: ast::helpers::attached_token::AttachedToken::empty(),
+        end_token: ast::helpers::attached_token::AttachedToken::empty(),
+        operand: None,
+        conditions: vec![when(exists(q, &x, false, false), said(true)), when(exists(q, &x, true, false), Expr::value(ast::Value::Null))],
+        else_result: Some(Box::new(said(false))),
+    };
+    Some(if negated { negate(value) } else { value })
+}
+
+/// A long `r IN (r1, r2, …)` of a query's WHERE, every item a literal: the first items' own set, then the rows as VALUES a
+/// join reads. None for a list the ORs answer.
+fn joined_list(expr: &Expr, list: &[Expr]) -> Result<Option<Expr>> {
+    let (Some(x), Some(items)) = (items_of(expr), list.iter().map(items_of).collect::<Option<Vec<_>>>()) else { return Ok(None) };
+    if !items.iter().flatten().all(|i| literal(i)) {
+        return Ok(None);
+    }
+    for it in &items {
+        check_len(&x, it)?;
+    }
+    let Some(set) = in_set(&x, &items) else { return Ok(None) };
+    let rows = items.iter().map(|it| ast::Parens::with_empty_span(it.iter().map(|&i| i.clone()).collect())).collect();
+    let values = ast::SetExpr::Values(ast::Values { explicit_row: false, value_keyword: false, rows });
+    Ok(Some(nested(binary(BinaryOperator::And, set, exists(&crate::text::query_of(values), &x, false, false)))))
+}
+
+/// A number, a string, a boolean or NULL, a sign before it or not.
+fn literal(e: &Expr) -> bool {
+    match e {
+        Expr::Value(v) => !matches!(v.value, ast::Value::Placeholder(_)),
+        Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, expr } => literal(expr),
+        Expr::Nested(inner) => literal(inner),
+        _ => false,
     }
 }
 
@@ -60,6 +175,7 @@ fn rewritten(e: &Expr) -> Result<Option<Expr>> {
         Expr::IsDistinctFrom(l, r) => rows2(l, r).map(|(l, r)| joined(Cmp::Distinct, &l, &r)).transpose(),
         Expr::IsNotDistinctFrom(l, r) => rows2(l, r).map(|(l, r)| joined(Cmp::NotDistinct, &l, &r)).transpose(),
         Expr::InList { expr, list, negated } => in_list(expr, list, *negated),
+        Expr::InSubquery { expr, subquery, negated } => Ok(in_subquery(expr, subquery, *negated)),
         Expr::Between { expr, negated, low, high } => between(expr, low, high, *negated),
         Expr::IsNull(x) => Ok(null_test(x, true)),
         Expr::IsNotNull(x) => Ok(null_test(x, false)),
@@ -257,28 +373,15 @@ fn between(expr: &Expr, low: &Expr, high: &Expr, negated: bool) -> Result<Option
     Ok(Some(if negated { negate(both) } else { nested(both) }))
 }
 
-/// `r IS NULL` (`null`) or `r IS NOT NULL`: each item tested, a row inside a row the same way, all of them ANDed.
+/// `r IS NULL` (`null`) or `r IS NOT NULL`: each item tested, all of them ANDed. A row inside the row is a value whatever its
+/// items are, as Postgres has it: never NULL.
 fn null_test(e: &Expr, null: bool) -> Option<Expr> {
-    let items = row(e)?;
-    test_items(items, null).map(nested)
-}
-
-fn test_items(items: Vec<&Expr>, null: bool) -> Option<Expr> {
-    let mut tests = Vec::with_capacity(items.len());
-    for item in items {
-        tests.push(test_item(item, null)?);
-    }
-    tests.into_iter().reduce(|acc, t| binary(BinaryOperator::And, acc, t))
-}
-
-fn test_item(e: &Expr, null: bool) -> Option<Expr> {
-    match row(e) {
-        Some(items) => test_items(items, null).map(nested),
-        None => {
-            let x = Box::new(operand(e));
-            Some(if null { Expr::IsNull(x) } else { Expr::IsNotNull(x) })
-        }
-    }
+    let tests = row(e)?.into_iter().map(|item| match (row(item), Box::new(operand(item))) {
+        (Some(_), _) => Expr::value(ast::Value::Boolean(!null)),
+        (None, x) if null => Expr::IsNull(x),
+        (None, x) => Expr::IsNotNull(x),
+    });
+    tests.reduce(|acc, t| binary(BinaryOperator::And, acc, t)).map(nested)
 }
 
 /// An operand as the text keeps it: a name, a literal, a call or a Nested is written as it is; anything else is nested, so
@@ -423,7 +526,7 @@ mod tests {
     #[test]
     fn what_is_left_alone() {
         untouched("SELECT (a, b) = (SELECT 1, 2) FROM t");
-        untouched("SELECT * FROM t WHERE (a, b) IN (SELECT x, y FROM u)");
+        untouched("SELECT * FROM t WHERE a IN (SELECT x FROM u) AND (a) NOT IN (SELECT x FROM u)");
         untouched("SELECT (a, b) FROM t");
         untouched("SELECT * FROM t GROUP BY (a, b)");
         untouched("SELECT * FROM t WHERE s = (1, 2)");
@@ -441,5 +544,54 @@ mod tests {
         check("SELECT * FROM t JOIN u ON (t.a, t.b) = (u.a, u.b)", "SELECT * FROM t JOIN u ON (t.a = u.a AND t.b = u.b)");
         check("CREATE TABLE t (a INT, b INT, CHECK ((a, b) <> (0, 0)))", "CREATE TABLE t (a INT, b INT, CHECK ((a <> 0 OR b <> 0)))");
         check("UPDATE t SET x = 1 WHERE (a, b) = (1, 2)", "UPDATE t SET x = 1 WHERE (a = 1 AND b = 2)");
+    }
+
+    /// `(a, b) IN (SELECT …)`: a WHERE's own condition is a join by hash, its NOT IN keeps what no row may equal, and anywhere
+    /// else the answer has its NULLs.
+    #[test]
+    fn rows_in_a_subquery() {
+        let same = "(SELECT 1 FROM (SELECT x, y FROM u) AS __in (__c1, __c2) WHERE __in.__c1 = a AND __in.__c2 = b)";
+        let maybe = "(SELECT 1 FROM (SELECT x, y FROM u) AS __in (__c1, __c2) WHERE (__in.__c1 = a) IS NOT FALSE AND (__in.__c2 = b) IS NOT FALSE)";
+        let value = format!("CASE WHEN EXISTS {same} THEN true WHEN EXISTS {maybe} THEN NULL ELSE false END");
+        let sub = "(a, b) IN (SELECT x, y FROM u)";
+        let not_sub = "(a, b) NOT IN (SELECT x, y FROM u)";
+        check(&format!("SELECT * FROM t WHERE c = 1 AND {sub}"), &format!("SELECT * FROM t WHERE c = 1 AND EXISTS {same}"));
+        check(&format!("SELECT * FROM t WHERE ({not_sub})"), &format!("SELECT * FROM t WHERE (NOT EXISTS {maybe})"));
+        check(&format!("DELETE FROM t WHERE {sub}"), &format!("DELETE FROM t WHERE EXISTS {same}"));
+        check(&format!("UPDATE t SET c = 1 WHERE {sub}"), &format!("UPDATE t SET c = 1 WHERE EXISTS {same}"));
+        check(&format!("SELECT {sub} AS v FROM t"), &format!("SELECT {value} AS v FROM t"));
+        check(&format!("SELECT {not_sub} AS v FROM t"), &format!("SELECT (NOT ({value})) AS v FROM t"));
+        check(&format!("SELECT * FROM t WHERE c = 1 OR {sub}"), &format!("SELECT * FROM t WHERE c = 1 OR {value}"));
+        check("SELECT * FROM t WHERE ROW(a, b) IN (VALUES (1, 2))", "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM (VALUES (1, 2)) AS __in (__c1, __c2) WHERE __in.__c1 = a AND __in.__c2 = b)");
+        untouched("SELECT * FROM t WHERE ((a, b), c) IN (SELECT x, y FROM u)");
+    }
+
+    /// A list of over 200 rows of literals is VALUES in a query's WHERE, and stays ORs elsewhere: under NOT, beside an OR, in a
+    /// view, with an item that isn't a literal.
+    #[test]
+    fn a_long_list_of_literals_is_joined() {
+        let list = |n: usize| (0..n).map(|i| format!("({i}, -{i})")).collect::<Vec<_>>().join(", ");
+        let firsts = (0..201).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        let long = list(201);
+        let want = format!("SELECT * FROM t WHERE (a IN ({firsts}) AND EXISTS (SELECT 1 FROM (VALUES {long}) AS __in (__c1, __c2) WHERE __in.__c1 = a AND __in.__c2 = b))");
+        check(&format!("SELECT * FROM t WHERE (a, b) IN ({long})"), &want);
+        for sql in [
+            format!("SELECT * FROM t WHERE (a, b) IN ({})", list(200)),
+            format!("SELECT * FROM t WHERE (a, b) NOT IN ({long})"),
+            format!("SELECT * FROM t WHERE c = 1 OR (a, b) IN ({long})"),
+            format!("CREATE VIEW v AS SELECT * FROM t WHERE (a, b) IN ({long})"),
+            format!("SELECT * FROM t WHERE (a, b) IN ({long}, (c, 1))"),
+        ] {
+            let mut stmt = one(&sql);
+            assert!(rewrite(&mut stmt).expect("rewritten"));
+            assert!(!crate::text::sql(&stmt).contains("EXISTS"), "{}", &sql[..60]);
+        }
+        refused(&format!("SELECT * FROM t WHERE (a, b) IN ({long}, (1, 2, 3))"), "42601");
+    }
+
+    #[test]
+    fn a_row_inside_a_row_is_never_null() {
+        check("SELECT * FROM t WHERE (a, (b, c)) IS NULL", "SELECT * FROM t WHERE (a IS NULL AND false)");
+        check("SELECT * FROM t WHERE (a, (b, c)) IS NOT NULL", "SELECT * FROM t WHERE (a IS NOT NULL AND true)");
     }
 }

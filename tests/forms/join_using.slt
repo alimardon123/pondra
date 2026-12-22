@@ -1,0 +1,126 @@
+# `a RIGHT JOIN b USING (k)` and `a FULL JOIN b USING (k)` have one column `k`: the right side's, or whichever side has the row.
+# DataFusion reads the left side's, which is NULL where only the right side has a row.
+statement ok
+CREATE TABLE jl (id INT, x TEXT)
+
+statement ok
+CREATE TABLE jr (id INT, y TEXT)
+
+statement ok
+CREATE TABLE j3 (id INT, z TEXT)
+
+statement ok
+INSERT INTO jl VALUES (1, 'l1'), (2, 'l2')
+
+statement ok
+INSERT INTO jr VALUES (2, 'r2'), (3, 'r3')
+
+statement ok
+INSERT INTO j3 VALUES (3, 't3'), (4, 't4')
+
+query IIIT
+SELECT id, jl.id, jr.id, y FROM jl RIGHT JOIN jr USING (id) ORDER BY id
+----
+2 2 2 r2
+3 NULL 3 r3
+
+query ITT
+SELECT * FROM jl FULL JOIN jr USING (id) ORDER BY id
+----
+1 l1 NULL
+2 l2 r2
+3 NULL r3
+
+query ITT
+SELECT * FROM jl NATURAL FULL JOIN jr WHERE id > 1 ORDER BY id
+----
+2 l2 r2
+3 NULL r3
+
+query II
+SELECT id, count(*) FROM jl FULL JOIN jr USING (id) GROUP BY id HAVING id <> 2 ORDER BY id DESC
+----
+3 1
+1 1
+
+# A chain joins the next table by the one column.
+query ITTT
+SELECT * FROM jl FULL JOIN jr USING (id) FULL JOIN j3 USING (id) ORDER BY id
+----
+1 l1 NULL NULL
+2 l2 r2 NULL
+3 NULL r3 t3
+4 NULL NULL t4
+
+query IT
+SELECT id, z FROM jl RIGHT JOIN jr USING (id) JOIN j3 USING (id)
+----
+3 t3
+
+query I
+SELECT id FROM jl FULL JOIN (jr JOIN j3 USING (id)) USING (id) ORDER BY id
+----
+1
+2
+3
+
+# A lambda's own name, a subquery's own FROM, an expression's name and an ORDER BY of the answer's are theirs.
+query TI
+SELECT CAST(list_transform([10], id -> id + 1) AS TEXT), (SELECT max(id) FROM j3) FROM jl RIGHT JOIN jr USING (id) LIMIT 1
+----
+[11] 4
+
+query T
+SELECT x AS id FROM jl FULL JOIN jr USING (id) ORDER BY id NULLS FIRST
+----
+NULL
+l1
+l2
+
+query T
+SELECT * EXCLUDE (id, x) FROM jl FULL JOIN jr USING (id) ORDER BY y
+----
+r2
+r3
+NULL
+
+# A join in parentheses with a name, and a view, a write and a CTE over one.
+query I
+SELECT j.id FROM (jl FULL JOIN jr USING (id)) AS j ORDER BY 1
+----
+1
+2
+3
+
+statement ok
+CREATE VIEW jboth AS SELECT id, x, y FROM jl FULL JOIN jr USING (id)
+
+query ITT
+SELECT * FROM jboth ORDER BY id
+----
+1 l1 NULL
+2 l2 r2
+3 NULL r3
+
+statement ok
+CREATE TABLE jkept AS SELECT id, y FROM jl RIGHT JOIN jr USING (id)
+
+query IT
+SELECT * FROM jkept ORDER BY id
+----
+2 r2
+3 r3
+
+query I
+WITH a AS (SELECT id FROM jl), b AS (SELECT id FROM jr) SELECT id FROM a FULL JOIN b USING (id) ORDER BY id
+----
+1
+2
+3
+
+# (no such column, and one a side has twice)
+statement error column "nope" specified in USING clause does not exist in left table
+SELECT id FROM jl FULL JOIN jr USING (nope)
+
+statement error common column name "id" appears more than once in left table
+SELECT 1 FROM jl JOIN jr ON true FULL JOIN j3 USING (id)

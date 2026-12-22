@@ -892,8 +892,9 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
         _ => vec![],
     };
     let reads = call.args.iter().any(reads_column);
-    // (unnest of several lists, without WITH ORDINALITY, is DataFusion's own UNNEST: it zips them, a column's too)
-    if lists.is_empty() || !(call.ordinality || (reads && lists.len() == 1)) {
+    // (unnest of several lists, without WITH ORDINALITY, is DataFusion's own UNNEST: it zips them, a column's too. Of one it
+    // names the column by the list's text, which no `FROM unnest(ARRAY[1, 2]) AS x` reads)
+    if lists.is_empty() || !(call.ordinality || ((reads || lower == "unnest") && lists.len() == 1)) {
         if call.ordinality {
             return Err(crate::codes::coded("0A000", format!("WITH ORDINALITY over {}(…) is not supported yet: write the function's rows in a subquery, and number them with ROW_NUMBER() OVER ()", call.name)));
         }

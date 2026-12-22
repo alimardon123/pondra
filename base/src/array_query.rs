@@ -14,9 +14,8 @@
 
 use crate::codes::coded;
 use datafusion::sql::sqlparser::ast::{
-    self, helpers::attached_token::AttachedToken, Distinct, DuplicateTreatment, Expr, FunctionArgumentClause,
-    FunctionArgumentList, FunctionArguments, GroupByExpr, OrderByExpr, OrderByKind, Select, SelectFlavor, SelectItem,
-    SetExpr, Statement, TableAliasColumnDef, TableFactor, TableWithJoins,
+    self, Distinct, DuplicateTreatment, Expr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, GroupByExpr, OrderByExpr,
+    OrderByKind, Select, SelectItem, SetExpr, Statement,
 };
 use std::ops::ControlFlow;
 
@@ -196,6 +195,7 @@ fn plain(q: &ast::Query, select: &Select, aggregate: &dyn Fn(&str) -> bool) -> a
         && matches!(&select.group_by, GroupByExpr::Expressions(by, mods) if by.is_empty() && mods.is_empty())
         && select.having.is_none()
         && select.qualify.is_none()
+        && select.top.is_none()
         && select.named_window.is_empty()
         && q.limit_clause.is_none()
         && q.fetch.is_none();
@@ -276,60 +276,9 @@ fn derived(q: &ast::Query) -> anyhow::Result<ast::Query> {
             s.projection.push(SelectItem::ExprWithAlias { expr, alias: ast::Ident::new(format!("__k{}", i + 1)) });
         }
     }
-    let mut columns = vec![TableAliasColumnDef { name: ast::Ident::new("__v"), data_type: None }];
-    columns.extend((1..=appended_count).map(|i| TableAliasColumnDef { name: ast::Ident::new(format!("__k{i}")), data_type: None }));
-    let source = TableWithJoins {
-        relation: TableFactor::Derived {
-            lateral: false,
-            subquery: Box::new(inner),
-            alias: Some(ast::TableAlias { explicit: true, name: ast::Ident::new("__q"), columns, at: None }),
-            sample: None,
-        },
-        joins: vec![],
-    };
+    let columns = std::iter::once("__v".to_string()).chain((1..=appended_count).map(|i| format!("__k{i}"))).map(ast::Ident::new).collect();
     let agg = aggregate_of(vec![Expr::Identifier(ast::Ident::new("__v"))], false, order);
-    Ok(ast::Query {
-        with: None,
-        body: Box::new(SetExpr::Select(Box::new(select_of(vec![SelectItem::UnnamedExpr(agg)], vec![source])))),
-        order_by: None,
-        limit_clause: None,
-        fetch: None,
-        locks: vec![],
-        for_clause: None,
-        settings: None,
-        format_clause: None,
-        pipe_operators: vec![],
-    })
-}
-
-/// A SELECT with only a list and a FROM: every other clause empty, as `SELECT` without them reads.
-fn select_of(projection: Vec<SelectItem>, from: Vec<TableWithJoins>) -> Select {
-    Select {
-        select_token: AttachedToken::empty(),
-        optimizer_hints: vec![],
-        distinct: None,
-        select_modifiers: None,
-        top: None,
-        top_before_distinct: false,
-        projection,
-        exclude: None,
-        into: None,
-        from,
-        lateral_views: vec![],
-        prewhere: None,
-        selection: None,
-        connect_by: vec![],
-        group_by: GroupByExpr::Expressions(vec![], vec![]),
-        cluster_by: vec![],
-        distribute_by: vec![],
-        sort_by: vec![],
-        having: None,
-        named_window: vec![],
-        qualify: None,
-        window_before_qualify: false,
-        value_table_mode: None,
-        flavor: SelectFlavor::Standard,
-    }
+    Ok(crate::text::query_of(crate::text::select_of(vec![SelectItem::UnnamedExpr(agg)], vec![crate::text::derived(inner, "__q", columns)], None)))
 }
 
 #[cfg(test)]
