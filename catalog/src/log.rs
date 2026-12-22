@@ -1813,7 +1813,7 @@ pub fn encode_piece(batches: &[RecordBatch]) -> Result<Vec<u8>> {
 }
 
 fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: CompressionType) -> Result<Vec<u8>> {
-    let values: usize = batches.iter().map(values_of).fold(0, usize::saturating_add);
+    let values: usize = batches.iter().map(crate::answer::size).fold(0, usize::saturating_add);
     // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
     // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
     // as for a page's spill, `optimize.rs`)
