@@ -620,8 +620,9 @@ async fn a_busy_member_takes_over_as_soon_as_an_idle_one() {
 }
 
 /// From when member 1 begins to follow a newer term, until the new leader lists it and until it serves a new request, while it
-/// runs `doing` for `hold` from then (`a_follower_rejoins_beside_what_it_runs`). Member 2 claims (member 1 frozen meanwhile).
-async fn rejoin_gap(seed: u64, doing: Doing, hold: Duration) -> (Duration, Duration) {
+/// runs `doing` for `hold` from then (`a_follower_rejoins_beside_what_it_runs`). Member 2 claims (member 1 frozen meanwhile), or,
+/// with `back`, the leader that was killed, started again at its own address.
+async fn rejoin_gap(seed: u64, doing: Doing, hold: Duration, back: bool) -> (Duration, Duration) {
     let c = three(seed).await;
     c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
     c.until("member 1 sees t", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
@@ -633,19 +634,24 @@ async fn rejoin_gap(seed: u64, doing: Doing, hold: Duration) -> (Duration, Durat
     };
     tokio::time::sleep(Duration::from_secs(2)).await;
     c.kill(0);
-    c.faults(1).freeze();
-    c.until("member 2 leads", Duration::from_secs(60), || async { c.role(2).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    let l = if back { 0 } else { 2 };
+    match back {
+        true => c.start(0).await.unwrap(),
+        false => c.faults(1).freeze(),
+    }
+    c.until("the next term is led", Duration::from_secs(60), || async { c.role(l).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     c.faults(1).thaw();
     c.until("member 1 follows term 2", Duration::from_secs(30), || async { node.drain.following() || node.tasks.ended() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     let from = crate::clock::Instant::now();
     let release = async {
         tokio::time::sleep(hold).await;
+        assert!(held.is_empty() || !node.tasks.ended(), "seed {seed} ({doing:?}): member 1's node halted under what it ran");
         drop(held);
     };
     let watch = async {
         let (mut listed, mut serves) = (None, None);
         while listed.is_none() || serves.is_none() {
-            if listed.is_none() && c.stats(2).await.and_then(|s| s["nodes"].as_array().cloned()).unwrap_or_default().iter().any(|n| n.as_str() == Some(c.name(1))) {
+            if listed.is_none() && c.stats(l).await.and_then(|s| s["nodes"].as_array().cloned()).unwrap_or_default().iter().any(|n| n.as_str() == Some(c.name(1))) {
                 listed = Some(from.elapsed());
             }
             if serves.is_none() && c.sql(1, "SELECT count(*) AS n FROM t").await.is_ok() {
@@ -664,15 +670,18 @@ async fn rejoin_gap(seed: u64, doing: Doing, hold: Duration) -> (Duration, Durat
 /// follow a newer term, until the new leader lists it and until it serves a new request, whatever it runs for 20 s from then.
 /// Before, it restarted once its statement or part answered, so it was listed and served 1.5 s and 0.5 s idle, 21.6 s and 20.6 s
 /// with a 20 s statement, and 26.6 s and 25.6 s with a 20 s spread part (seeds 1-8). Beside, the node that follows is listed
-/// within 2.5 s and serves within 1.5 s, idle or not: asserted here for each.
+/// within 2.5 s and serves within 1.5 s, idle or not: asserted here for each. So it is when the new leader is the old one started
+/// again at its own address, under which what it ran was cut before.
 #[tokio::test(start_paused = true)]
 async fn a_follower_rejoins_beside_what_it_runs() {
     for seed in seeds() {
         for doing in [Doing::Nothing, Doing::Statement, Doing::Part] {
-            let (listed, serves) = rejoin_gap(seed, doing, Duration::from_secs(20)).await;
-            println!("seed {seed} {doing:?}: listed {listed:?}, serves {serves:?} after it began to follow");
-            assert!(listed <= Duration::from_millis(2500), "seed {seed} ({doing:?}): listed {listed:?} after it began to follow");
-            assert!(serves <= Duration::from_millis(1500), "seed {seed} ({doing:?}): serves {serves:?} after it began to follow");
+            for back in [false, true] {
+                let (listed, serves) = rejoin_gap(seed, doing, Duration::from_secs(20), back).await;
+                println!("seed {seed} {doing:?} (the leader back at its address: {back}): listed {listed:?}, serves {serves:?} after it began to follow");
+                assert!(listed <= Duration::from_millis(2500), "seed {seed} ({doing:?}, back {back}): listed {listed:?} after it began to follow");
+                assert!(serves <= Duration::from_millis(1500), "seed {seed} ({doing:?}, back {back}): serves {serves:?} after it began to follow");
+            }
         }
     }
 }
