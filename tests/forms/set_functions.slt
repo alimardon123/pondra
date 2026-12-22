@@ -1,0 +1,106 @@
+# Postgres's string_to_table and regexp_split_to_table, a row for each part of a text, in a select's list and in a FROM
+# (`dialect_fns::call`, `pg_functions::from_calls`), each answer Postgres 16's.
+
+query T rowsort
+SELECT string_to_table('a,b,c', ',')
+----
+a
+b
+c
+
+# A NULL separator is each character, a third argument the text that is NULL
+query T rowsort
+SELECT string_to_table('abc', NULL)
+----
+a
+b
+c
+
+query IT
+SELECT n, x FROM string_to_table('a,b,,c', ',', '') WITH ORDINALITY AS t(x, n) ORDER BY n
+----
+1 a
+2 b
+3 NULL
+4 c
+
+# Its column has its alias's name, or the function's
+query T
+SELECT part FROM string_to_table('b a', ' ') AS part ORDER BY part
+----
+a
+b
+
+query T
+SELECT string_to_table FROM string_to_table('b a', ' ') ORDER BY 1
+----
+a
+b
+
+query T
+SELECT w FROM regexp_split_to_table('one  two three', '\s+') AS s(w) ORDER BY w
+----
+one
+three
+two
+
+# With the flags its list takes, and with its rows numbered
+query IT
+SELECT n, w FROM regexp_split_to_table('aXbxc', 'x', 'i') WITH ORDINALITY AS t(w, n) ORDER BY n
+----
+1 a
+2 b
+3 c
+
+query T
+SELECT regexp_split_to_table FROM regexp_split_to_table('b a', ' ') ORDER BY 1
+----
+a
+b
+
+statement ok
+CREATE TABLE parts (id INT, s VARCHAR)
+
+statement ok
+INSERT INTO parts VALUES (1, 'a,b'), (2, ''), (3, NULL), (4, 'c')
+
+# A column's, a row of the table for each part: none for an empty text or a NULL
+query IT
+SELECT id, string_to_table(s, ',') AS part FROM parts ORDER BY id, part
+----
+1 a
+1 b
+4 c
+
+query IT
+SELECT p.id, t.part FROM parts p, string_to_table(p.s, ',') AS t(part) ORDER BY 1, 2
+----
+1 a
+1 b
+4 c
+
+query IT
+SELECT p.id, t.part FROM parts p LEFT JOIN LATERAL string_to_table(p.s, ',') AS t(part) ON true ORDER BY 1, 2
+----
+1 a
+1 b
+2 NULL
+3 NULL
+4 c
+
+# Deep inside a query as alone: under CTEs, on either side of a join, in a subquery's condition, and as MERGE's source
+query ITT
+WITH a AS (SELECT id, string_to_table(s, ',') AS part FROM parts), b AS (SELECT DISTINCT a.id, a.part, t.w FROM a LEFT JOIN regexp_split_to_table('axbxc', 'X', 'i') AS t(w) ON t.w = a.part) SELECT id, part, w FROM b WHERE part IN (SELECT string_to_table('b,c,d', ',')) ORDER BY 1, 2
+----
+1 b b
+4 c c
+
+statement ok
+MERGE INTO parts AS p USING (SELECT id + 10 AS id, x FROM parts, string_to_table(s, ',') AS x) AS m ON p.id = m.id AND p.s = m.x WHEN NOT MATCHED THEN INSERT (id, s) VALUES (m.id, m.x)
+
+query IT
+SELECT id, s FROM parts WHERE id > 10 ORDER BY 1, 2
+----
+11 a
+11 b
+14 c
