@@ -2805,6 +2805,33 @@ async fn a_spread_copy_that_starts_over_leaves_anothers_files() {
     }
 }
 
+/// 12-22 hunt D8: what a member put on its disk for a spread query goes however the query ends: one that failed left it there
+/// until the process ended, on the node that ran it and on the member whose share failed.
+#[tokio::test(start_paused = true)]
+async fn a_spread_query_that_fails_leaves_nothing_on_a_members_disk() {
+    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+    for seed in seeds() {
+        let c = three(seed).await;
+        dealt_t(&c, seed).await;
+        // (each member's memory is taken but for a little: the rows a share hands on go to its disk, a file's at a time)
+        let _taken: Vec<MemoryReservation> = (0..3).map(|m| {
+            let line = c.node(m).and_then(|n| n.line.get().cloned()).expect("a member's line");
+            let pool: std::sync::Arc<dyn MemoryPool> = line.pool();
+            let taken = MemoryConsumer::new("another query").register(&pool);
+            taken.grow(line.line() / 64 * 63); // (`try_grow` keeps one query to its share)
+            taken
+        }).collect();
+        for bad in 0..4 {
+            // (a file of `t` ends in the row that can't be read, so what its share read before is on disk by then)
+            let q = format!("SELECT k, repeat('x', 20000) AS pad, CAST(CASE WHEN k = {} THEN 'x' ELSE '1' END AS BIGINT) AS n FROM t", bad * 1000 + 999);
+            let (status, body) = c.ask(0, "POST", "/sql?spread=1", q.into_bytes()).await.unwrap();
+            assert_ne!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
+            let left = || (0..3).map(|m| c.node(m).map_or(0, |n| crate::spill::held_by(&n))).collect::<Vec<u64>>();
+            c.until("the members' disks are clear", Duration::from_secs(20), || async { left() == [0, 0, 0] }).await.unwrap_or_else(|e| panic!("seed {seed}: file {bad}: {:?}: {e}", left()));
+        }
+    }
+}
+
 /// 12-22 hunt D7: a member that stops mid-shuffle and is back at its address before the shuffle runs again holds nothing of the
 /// run before, and says so at once: a take of that run's pieces waited there ten minutes for a step nobody runs.
 #[tokio::test(start_paused = true)]

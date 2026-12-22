@@ -293,4 +293,4 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the files of its own tries alone, by their names (`copy::Target::tag`); where a member that wrote may be writing still, it
    ends with 40003. A kept job's pieces stay while a step or a take holds it, and half a minute after
    (`spmd::left_alone`). `cargo test --lib a_spread_grouping_set`, `a_spread_statement_has_one_now`, `a_spread_copy_`,
-   `a_kept_job_goes`, `a_member_back_mid_shuffle`.
+   `a_kept_job_goes`, `a_member_back_mid_shuffle`, `a_spread_query_that_fails`.
