@@ -11,8 +11,8 @@ key 0. The same queries run twice: with hot partitions shared out (`PONDRA_SKEW_
 without (a threshold nothing reaches). What this proves:
 
 - every answer equals one node's, both ways: an inner join, a LEFT JOIN keeping the fact rows, a
-  semi join (IN), an aggregation by the join key (whose partitions must not be shared out), and a join whose hot key
-  is on its build side (table h: key 0 in 99% of its rows, against f's few rows of key 0 outside the hot half);
+  semi join (IN), an aggregation by the join key and an EXCEPT ALL over it (whose partitions must not be shared out), and a
+  join whose hot key is on its build side (table h: key 0 in 99% of its rows, against f's few rows of key 0 outside the hot half);
 - with sharing, hot partitions were shared out (`pondra_skew_splits_total`), and the busiest node
   read much less than without (`pondra_shuffle_received_bytes_total`: busiest over average, over the queries above).
   Each query's time both ways is in the report (`spread_secs`; `hot_keys` puts the hot ones side by side): at the
@@ -50,6 +50,10 @@ QUERIES = {
     # (h, a twentieth of f's rows, is the smaller side and so the build; its key 0 is hot, and f brings only the few
     # rows of key 0 among ids under 10: the hot partition is the build side's)
     HOT_BUILD: "SELECT count(*) AS n, sum(h.w) AS s FROM f JOIN h ON f.k = h.k WHERE f.k <> 0 OR f.id < 10",
+    # (a row's copies counted over a join: they have to be on one node, so neither its hot partition is shared out nor its
+    # small side sent whole. The other side has each key as often, or nearly, as the join: more often than one node's share of it)
+    "copies over a hot key": "SELECT count(*) AS n FROM (SELECT f.k FROM f JOIN d ON f.k = d.k EXCEPT ALL (SELECT k FROM f UNION ALL SELECT k FROM f)) e",
+    "copies over a small side": "SELECT count(*) AS n FROM (SELECT f.k FROM f JOIN (SELECT k FROM f WHERE (id * 7919) % 1000 < 30 AND id < 100000) g ON f.k = g.k WHERE f.k <> 0 EXCEPT ALL SELECT k FROM f WHERE k <> 0) e",
     # (one side planned big, a slice of f, that comes out small: what step 11.7 sends whole after all; the last one)
     # (by k, which no slicing by ranges serves, and not the hot key 0, so the shuffled run isn't slow for that; 1,500 keys
     # over all of k's range, too many for a join filter's in-list; since 12-03 they filter f's rows as a Bloom filter)
