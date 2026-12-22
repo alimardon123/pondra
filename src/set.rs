@@ -861,7 +861,11 @@ pub fn now(n: &str) -> Option<String> {
 pub async fn at_start(lake: &Lake, settings: &[(String, String)]) -> Result<()> {
     let here = crate::temp::here().context(NO_SESSION)?;
     for (n, v) in settings {
-        assign(lake, &here.name, n, v.clone(), false).await?;
+        assign(lake, &here.name, n, v.clone(), false).await.map_err(|e| match name(n).as_str() {
+            // (psql asks for its locale's, LATIN1 or WIN1252: no SET can be sent on a connection that never opens)
+            "client_encoding" => crate::codes::coded("22023", format!("client_encoding = '{v}': text is UTF-8 here: connect with PGCLIENTENCODING=UTF8 in the environment, or client_encoding=UTF8 in the connection string")),
+            _ => e,
+        })?;
     }
     here.at.set(&here.name, |x| x.start = x.settings.clone());
     crate::txn::settled(&here.at, &here.name, true); // (a first message that fails undoes none of them)

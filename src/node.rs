@@ -15760,6 +15760,10 @@ mod tests {
             assert!(told[0].starts_with(&format!("E {code} ")) && told[0].contains(words), "{name} = {value}: {told:?}");
             assert_eq!(refused.answered().await, Vec::<String>::new(), "{name} = {value}: its connection ends");
         }
+        // (an encoding refused says what its client can do: one still connecting can send no SET, which one connected can)
+        let (_, told) = Client::open(&door, &[("user", "ann"), ("client_encoding", "WIN1252")]).await;
+        assert!(told[0].contains("PGCLIENTENCODING=UTF8") && !told[0].contains("SET client_encoding"), "{told:?}");
+        assert!(client.ask("SET client_encoding = 'WIN1252'").await[0].contains("SET client_encoding = 'UTF8'"));
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);
     }
