@@ -21,6 +21,7 @@ use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::task::Poll;
 
@@ -455,6 +456,8 @@ pub struct Runner<'a> {
     /// `ASYNC` statements going on beside the script, and how those ended went (`AWAIT` says): shared
     /// with what waits beside a step (`beside`), so an `AWAIT` in a block sees them too.
     started: Arc<std::sync::Mutex<Started<'a>>>,
+    /// A statement of the script's that writes has run (`stands`), whichever of its runners ran it.
+    wrote: Arc<AtomicBool>,
 }
 
 /// `ASYNC` statements going on, and what those ended said.
@@ -497,8 +500,9 @@ impl Started<'_> {
 pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>, sent: bool) -> Result<Answer> {
     let steps = parse(sql)?;
     let one = steps.len() == 1;
+    let (wrote, again) = (Arc::new(AtomicBool::new(false)), job.as_deref().is_some_and(|j| !crate::log::made_here(j)));
     let go = async {
-        let mut r = Runner { app, who, job, views, sent, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, text: sql, last: crate::answer::Whole::done(serde_json::json!({})), started: Default::default() };
+        let mut r = Runner { app, who, job, views, sent, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, text: sql, last: crate::answer::Whole::done(serde_json::json!({})), started: Default::default(), wrote: wrote.clone() };
         for (i, (at, s)) in steps.iter().enumerate() {
             r.at = *at;
             let path = if one { String::new() } else { i.to_string() };
@@ -518,9 +522,21 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
         r.settle().await.map_err(|e| e.context(format!("line {}", line(sql, r.at))))?; // (what it started with ASYNC ends before it does)
         Ok(r.last.answer())
     };
-    match crate::vars::scoped() || one && steps[0].1.plain().is_some() {
+    let ran = match crate::vars::scoped() || one && steps[0].1.plain().is_some() {
         true => go.await, // (a lone DECLARE with no session is refused: nothing would read it)
         false => crate::vars::local(go).await, // (no session: the script's variables are its own)
+    };
+    ran.map_err(|e| stands(e, wrote.load(Relaxed), again))
+}
+
+/// A script's error, as its caller hears it. Refused as never run (57P03: its leader moved, or its node catches up), a
+/// client sends the whole text again by itself, and what the statements before that one wrote would be written twice. So
+/// once one of them has written, the error is one a client looks into first (40003), unless the client named its job
+/// (`again`), whose part each statement has: sent again under it, each lands once.
+fn stands(e: anyhow::Error, wrote: bool, again: bool) -> anyhow::Error {
+    match wrote && !again && crate::codes::of(&e) == "57P03" {
+        true => crate::codes::coded("40003", "what the statements before it wrote stands: look before sending the whole text again (sent with a job of its own, as `?job=` or the clients' `job=`, it lands once however often it is sent)").context(format!("{e:#}")),
+        false => e,
     }
 }
 
@@ -642,7 +658,7 @@ impl<'a> Runner<'a> {
     /// and job, the loops' rows in force, nothing else.
     fn child(&self) -> Runner<'a> {
         let (blocks, caught, last) = (vec![], self.caught.clone(), crate::answer::Whole::done(serde_json::json!({})));
-        Runner { app: self.app, who: self.who.clone(), job: self.job.clone(), views: self.views, sent: self.sent, blocks, nested: self.nested + 1, sole: false, whole: false, rows: self.rows.clone(), caught, at: self.at, text: self.text, last, started: Default::default() }
+        Runner { app: self.app, who: self.who.clone(), job: self.job.clone(), views: self.views, sent: self.sent, blocks, nested: self.nested + 1, sole: false, whole: false, rows: self.rows.clone(), caught, at: self.at, text: self.text, last, started: Default::default(), wrote: self.wrote.clone() }
     }
 
     /// `FOR … PARALLEL n`: up to `n` passes at once, each with a copy of the variables (what it sets
@@ -661,13 +677,13 @@ impl<'a> Runner<'a> {
                 passes.push((tag(b, row, &mut seen)?, vars.collect::<Result<Vec<_>>>()?));
             }
         }
-        let stop = std::sync::atomic::AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
         let run = |(n, (tag, row)): (usize, (String, Vec<(String, crate::vars::Var)>))| {
             let (mut child, own, stop) = (self.child(), crate::vars::snapshot(), &stop);
             child.rows.push(var.to_string());
             own.own.lock().unwrap().extend(row);
             crate::vars::with_own(own, async move {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if stop.load(Relaxed) {
                     return Ok(());
                 }
                 let out = child.pass(body, path, &tag, label).await;
@@ -676,7 +692,7 @@ impl<'a> Runner<'a> {
                     (Ok(None), _) => Ok(()),
                     (Ok(Some(_)), _) => Err(anyhow::anyhow!("LEAVE and RETURN can't end a PARALLEL loop: its passes run apart (ITERATE ends a pass)")),
                 };
-                stop.fetch_or(out.is_err(), std::sync::atomic::Ordering::Relaxed);
+                stop.fetch_or(out.is_err(), Relaxed);
                 out.with_context(|| format!("FOR {var} … PARALLEL, pass {}", n + 1))
             })
         };
@@ -809,6 +825,9 @@ impl<'a> Runner<'a> {
             crate::codes::Places::Lost => e,
         });
         self.last = ran?.whole().await?;
+        if !self.wrote.load(Relaxed) && crate::statement::is_write(&s) {
+            self.wrote.store(true, Relaxed);
+        }
         Ok(())
     }
 

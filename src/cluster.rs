@@ -156,6 +156,9 @@ impl Cluster {
                 }
             }
         };
+        if leader.addr != addr {
+            crate::calls::follow(&node, &leader.addr, leader.n);
+        }
         Ok(made(addr, leader, reader, may_lead, serves_store, (taken_back, after_a_node), node.clone()))
     }
 
@@ -667,7 +670,7 @@ pub fn of(app: &crate::app::App) -> Option<&Cluster> { app.members.as_any().down
 /// follows, `retire`) or restarts (where its host can't start one: `before_following`): `PONDRA_FOLLOW_DRAIN_SECS`, 300; 0: as a
 /// claimer's restart, at once. No claim waits on it, so no lease bounds it, as `drain::rejoin`'s cap does a claimer's. Its
 /// own settings first, as `tier.rs` reads its own, else the table's.
-fn follow_bound(node: &crate::node_state::NodeState) -> Duration {
+pub(crate) fn follow_bound(node: &crate::node_state::NodeState) -> Duration {
     node.settings.parse::<f64>("PONDRA_FOLLOW_DRAIN_SECS").and_then(|s| Duration::try_from_secs_f64(s).ok()).unwrap_or_else(|| crate::env::secs("PONDRA_FOLLOW_DRAIN_SECS"))
 }
 

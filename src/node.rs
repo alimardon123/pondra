@@ -1464,6 +1464,45 @@ mod tests {
         .await
     }
 
+    /// A CREATE TABLE … AS sent again under its job, whose first try's table went after its rows were in (its answer was lost,
+    /// and its undo dropped it), is refused, and leaves no table: its job's mark answered the rows as written, and the table
+    /// it made again stood there empty. As the leader writes it alone, and through the log (VALUES).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ctas_sent_again_after_its_table_went_leaves_no_empty_table() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for (t, query) in [("a", "SELECT 1 AS id"), ("b", "VALUES (1), (2)")] {
+            let make = |job: &str| {
+                let stmt = crate::write::parse(&format!("CREATE TABLE {t} AS {query}")).unwrap();
+                crate::write::on_node(&app, stmt, Some(job.to_string()), &node)
+            };
+            make(&format!("{t}1")).await.unwrap();
+            run_sql(&app, &node, &format!("DROP TABLE {t}")).await.unwrap();
+            let again = make(&format!("{t}1")).await.unwrap_err();
+            assert!(format!("{again:#}").contains("run the statement again with a new job"), "{t}: {again:#}");
+            let gone = run_sql(&app, &node, &format!("SELECT * FROM {t}")).await.err().unwrap();
+            assert_eq!(crate::codes::of(&gone), "42P01", "{t}: {gone:#}");
+            make(&format!("{t}2")).await.unwrap();
+            assert!(run_sql(&app, &node, &format!("SELECT * FROM {t}")).await.is_ok());
+        }
+    }
+
+    /// `TRUNCATE a, b` sent again under its job is a duplicate whole, though its first try found rows in `a` alone: `b`'s,
+    /// written since, stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_truncate_of_two_tables_sent_again_takes_no_row_written_since() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "INSERT INTO a VALUES (1)"] {
+            run_sql(&app, &node, sql).await.unwrap();
+        }
+        let both = || crate::write::on_node(&app, crate::write::parse("TRUNCATE a, b").unwrap(), Some("nightly".into()), &node);
+        assert_eq!(both().await.unwrap()["rows"], 1);
+        run_sql(&app, &node, "INSERT INTO b VALUES (2)").await.unwrap();
+        assert_eq!(both().await.unwrap(), serde_json::json!({"duplicate": true}));
+        assert!(run_sql(&app, &node, "SELECT 'kept' AS it FROM b").await.unwrap().contains("kept"));
+    }
+
     /// `DROP TABLE a, b` is two DDLs under one statement job: each leaves its own mark, so a run again with the same job
     /// answers both as duplicates, and neither answers the other. A statement whose client named no job leaves none.
     #[tokio::test]

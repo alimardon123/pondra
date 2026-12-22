@@ -6,7 +6,7 @@
 //! shell asks of this node about itself, which is no door's protocol either (step 13-10). Each needs the sign-in its route
 //! does (`Auth::needed`), and a node that is stopping or cut off still answers them (`node_state::still_taken`).
 use crate::log::decode_flush;
-use crate::server::{cluster_call, error_response, scope_of, signed_of, to_leader, E};
+use crate::server::{cluster_call, error_response, its_term, scope_of, signed_of, to_leader, E};
 use crate::statement::App;
 use crate::store::*;
 use axum::body::{Body, Bytes};
@@ -47,11 +47,12 @@ fn routes(app: &App) -> Router<App> {
         }))
         .route("/cluster/iceberg", post(|State(app): State<App>, Json(c): Json<Vec<crate::adopt::Commit>>| async move { Ok::<_, E>(Json(app.record_iceberg(c).await?)) }))
         .route("/cluster/pointer", post(|State(app): State<App>, Json(ps): Json<Vec<crate::adopt::Pointer>>| async move { Ok::<_, E>(Json(app.record_pointers(ps).await?)) })) // (an own table's pointer move, I9d: the nodes' alone; auth::needed gives it Admin)
-        .route_layer(middleware::from_fn_with_state(app.clone(), to_leader));
-    Router::new()
-        .merge(leader_only)
+        .route_layer(middleware::from_fn_with_state(app.clone(), to_leader))
         .route("/cluster/files", post(files))
         .route("/cluster/commit", post(commit))
+        .route_layer(middleware::from_fn_with_state(app.clone(), its_term));
+    Router::new()
+        .merge(leader_only)
         .route("/cluster/log", get(feed))
         .route("/cluster/kv", get(kv))
         .route("/cluster/records", post(records).layer(axum::extract::DefaultBodyLimit::max(1 << 20))) // (a joined page's own statements: 256 lines, a 1 MB body)

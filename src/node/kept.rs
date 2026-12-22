@@ -175,10 +175,10 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                             tokio::select! {
                                 e = events.recv() => break e,
                                 Some(m) = moves.recv() => {
-                                    drop(retiring.take()); // (a move stops every node of the lake: the one retiring halts first)
                                     // The lake moves: its requests answered, the node stopped, its objects settled on the
                                     // target, and the node started there. A move is not a restart, so it is not counted.
-                                    node.drain().await;
+                                    drained(&node, &mut retiring).await;
+                                    drop(retiring.take()); // (a move stops every node of the lake: the one retiring halts first)
                                     set(State::Restarting(format!("moving the lake to {}", m.to)));
                                     node.stop().await;
                                     if close_queued(events) {
@@ -193,7 +193,8 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                                     (options.dir, options.move_failed) = (m.to, None);
                                     continue 'starts;
                                 }
-                                _ = &mut idle => {
+                                // (one retiring still answers what it runs, which this node doesn't count as its use)
+                                _ = &mut idle, if retiring.is_none() => {
                                     eprintln!("nobody has used this node for {quiet:?} and it has nothing left to do: it stops (--idle-exit)");
                                     break Some(Event::Close)
                                 }
@@ -243,7 +244,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                                 let t0 = crate::clock::Instant::now();
                                 {
                                     // (a second close while the requests drain hurries it: the door and the rest stop at once)
-                                    let drain = node.drain();
+                                    let drain = drained(&node, &mut retiring);
                                     tokio::pin!(drain);
                                     loop {
                                         tokio::select! {
@@ -366,6 +367,21 @@ async fn retire(r: Retiring) {
     if let Some(n) = &r.1 {
         n.retire().await;
     }
+}
+
+/// Before a node stops: its requests in flight answer (`Node::drain`), and so do those the one `retiring` beside it still
+/// runs, both within `PONDRA_DRAIN_SECS`. (Only the node that serves was waited for: a query begun before its leader
+/// restarted was cut by a SIGTERM that let the one begun after it answer.)
+async fn drained(node: &Node, retiring: &mut Option<std::pin::Pin<Box<impl std::future::Future<Output = ()>>>>) {
+    let most = crate::env::secs("PONDRA_DRAIN_SECS");
+    let old = async {
+        let Some(r) = retiring.as_mut() else { return };
+        match tokio::time::timeout(most, r).await {
+            Ok(()) => *retiring = None,
+            Err(_) => eprintln!("stopping with what the node before this one ran still running after {most:?} (PONDRA_DRAIN_SECS)"),
+        }
+    };
+    futures::future::join(node.drain(), old).await;
 }
 
 /// Whether a close is queued: the same trouble said by several tasks at once is one restart, but a close still closes

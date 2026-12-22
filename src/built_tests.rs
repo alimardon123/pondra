@@ -1256,6 +1256,36 @@ mod log {
         done(lake, dir).await
     }
 
+    /// A Kafka producer's numbers go round at 2^31 (`Src::stands`): its batches go on being taken, each once, across the
+    /// round and past it, and a client's own producer, whose numbers don't go round, is read as it says.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kafka_producers_numbers_go_round_and_its_batches_still_land_once() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        const ROUND: u64 = 1 << 31;
+        let batch = |producer: &str, prev: Option<u64>, seq: u64| {
+            let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None };
+            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None }], ..Default::default() }
+        };
+        let conflict = |o: &Outcome| matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.conflict));
+        for rounds in 0..2 {
+            let from = rounds * ROUND;
+            assert!(!duplicate(&s.commit(batch("kafka:7:t", None, from + ROUND - 5)).await), "where two billion records left it");
+            // (the batch that goes over the end, its answer lost, then the two after it, the second sent first)
+            assert!(!duplicate(&s.commit(batch("kafka:7:t", Some(ROUND - 5), ROUND + 5)).await));
+            assert!(duplicate(&s.commit(batch("kafka:7:t", Some(ROUND - 5), ROUND + 5)).await), "sent again, it is in once");
+            assert!(conflict(&s.commit(batch("kafka:7:t", Some(15), 25)).await), "ahead of the one before it");
+            let next = s.commit(batch("kafka:7:t", Some(5), 15)).await;
+            assert!(!duplicate(&next) && !conflict(&next), "numbered from 0 again, it is new");
+            assert!(!duplicate(&s.commit(batch("kafka:7:t", Some(15), 25)).await));
+            assert!(duplicate(&s.commit(batch("kafka:7:t", Some(5), 15)).await), "and an older one sent again is still in once");
+            assert_eq!(mark(&lake, "kafka:7:t").await, Some(from + ROUND + 25), "the mark only goes up");
+        }
+        s.commit(batch("sql:nightly", None, ROUND + 5)).await;
+        assert!(duplicate(&s.commit(batch("sql:nightly", Some(5), 15)).await));
+        done(lake, dir).await
+    }
+
     /// A producer committed again keeps its mark until its last commit's window: the earlier key goes at its
     /// own time, and only the later one takes the mark.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

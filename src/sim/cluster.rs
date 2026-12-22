@@ -174,6 +174,13 @@ impl Cluster {
     /// Kills member `m` (`Member::kill`).
     pub fn kill(&self, m: usize) { self.members[m].kill(); }
 
+    /// Tells member `m` to stop, as a SIGTERM tells the program (`Event::Close`): its requests answer first (`drain.rs`).
+    pub fn stop(&self, m: usize) {
+        if let Some(host) = lock(&self.members[m].host).as_ref() {
+            host.tell(crate::node::Event::Close);
+        }
+    }
+
     /// Kills member `m` and starts it again.
     pub async fn restart(&self, m: usize) -> Result<()> {
         self.kill(m);

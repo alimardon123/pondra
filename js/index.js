@@ -256,8 +256,9 @@ export class Pondra {
     this.basic = user ? `Basic ${base64(`${user}:${password}`)}` : null; // (a user: its name and password, or its token as the password)
     this.notices = []; // what the last statement's procedures printed
     this.onNotice = onNotice; // (each one, as it comes back; null: keep them quiet)
-    this.producer = `js-${randomUUID().slice(0, 12)}`; // exactly-once: one name, increasing seq
-    this.seq = 0;
+    this.producer = `js-${randomUUID().slice(0, 12)}`; // exactly-once: one name, increasing seq, one append at a time (`append`)
+    this.free = []; // (the producers no append is using now)
+    this.named = 0;
     this.session = randomUUID(); // this connection's temporary tables and views, on the node until close()
   }
 
@@ -559,8 +560,15 @@ export class Pondra {
   /** Append rows exactly once: sent again after a lost answer, on any node, it is recognised and
    * not applied twice (for up to the connection's `retrySecs`). */
   async append(table, rows) {
-    const seq = ++this.seq;
-    return (await this.request("POST", `/append/${table}?producer=${this.producer}&seq=${seq}`, ndjson(rows), "application/x-ndjson", true)).json();
+    const body = ndjson(rows);
+    // (a producer's batch numbered below its last one is taken for one sent again, so appends at once, which may reach the
+    // lake in any order, each have a producer of their own: the connection's, then `.2`, `.3`, …)
+    const own = this.free.pop() ?? { name: ++this.named === 1 ? this.producer : `${this.producer}.${this.named}`, seq: 0 };
+    try {
+      return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${++own.seq}`, body, "application/x-ndjson", true)).json();
+    } finally {
+      this.free.push(own);
+    }
   }
 
   /** A view others read by name, as SQL's `CREATE VIEW` and Python's `db.view` make one: `query` (SQL, or a

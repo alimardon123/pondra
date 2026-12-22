@@ -4405,12 +4405,12 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     }
     done.landed = true;
     for d in drops {
-        d.dropped(lake).await?; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
+        d.dropped(lake).await; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
     }
     // (other engines read the new columns once its commit is in, as after an ALTER at once: `table_def_as`)
     let changed = |n: &str| c.altered.iter().any(|a| a.name == n && a.alters.iter().any(Alter::shown));
     let shown = altered.iter().find(|(n, m)| changed(n) && !m.publish.is_empty()).map(|(_, m)| m.clone());
-    crate::write::published(lake, &shown.unwrap_or_default(), &readers).await?;
+    crate::write::landed("telling the other engines that read its tables", crate::write::published(lake, &shown.unwrap_or_default(), &readers).await);
     Ok(j!({"committed": true, "duplicate": matches!(outcome, crate::log::Outcome::Acks(a) if a.iter().any(|a| a.duplicate))}))
 }
 

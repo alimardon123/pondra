@@ -307,6 +307,15 @@ pub struct Kept {
     writer: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Sent>>,
     tasks: crate::lake_state::ByVersion<Arc<Vec<(String, Task)>>>,
     ticking: crate::jobs::Turns<()>, // (by task, `task:{name}`: a tick running on this leader; a dropped task's goes at a look after its tick, `ticks`)
+    before: std::sync::OnceLock<std::sync::Weak<crate::store::Lake>>, // (the lake of the node this one started beside: `beside`)
+}
+
+/// `lake`'s node starts beside the node whose lake is `old`, at its address, which goes on running what it has begun
+/// (ADR-077 part 2): `mark_stopped` waits for that one's end.
+pub(crate) fn beside(lake: &crate::store::Lake, old: std::sync::Weak<crate::store::Lake>) {
+    if let Ok(kept) = lake.state::<Kept>() {
+        let _ = kept.before.set(old);
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +588,14 @@ pub fn mark_stopped(app: App) {
         let since = now_ms();
         if crate::backup::frozen(&app.lake) {
             return; // (a backup runs nothing, and writes no run log: ADR-070)
+        }
+        // (a node beside this one still runs what it began, at this address: told apart by nothing a row says, its runs were
+        // marked stopped as they ran, and whoever waited for one was told so. It halts within `follow_bound`)
+        if let Some(old) = app.lake.state::<Kept>().ok().and_then(|k| k.before.get().cloned()) {
+            let (from, most) = (crate::clock::Instant::now(), crate::cluster::follow_bound(&node));
+            while old.strong_count() > 0 && from.elapsed() < most {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
         if let Err(e) = stopped(&app, since, Some(app.members.me())).await {
             eprintln!("runs whose node stopped: {e:#}");

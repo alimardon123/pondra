@@ -14,7 +14,7 @@
 
 use crate::ddl::{drop_table, drop_view, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, Ddl, Removal, StoredView, Step};
 use crate::store::{table_key, Lake, TableMeta};
-use crate::write::{create_spec, made_by_job, undo_made, Stmt};
+use crate::write::{create_spec, made_by_job, rows_let_go, undo_made, Stmt};
 use anyhow::{ensure, Result};
 use datafusion::sql::sqlparser::ast;
 use serde::{Deserialize, Serialize};
@@ -154,7 +154,7 @@ where
         let inserted = inserted.map_err(|e| named(e, &staged, name));
         let rows = match inserted {
             Ok(v) if v["duplicate"] == true && !existed => {
-                Err(anyhow::anyhow!("{name}: this statement's rows were written before, into a table that was let go, so they can't be written again: run the statement again with a new job"))
+                Err(rows_let_go(name))
             }
             other => other,
         };

@@ -1699,7 +1699,7 @@ async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, 
     };
     let mut d = dropping(lake, name, &meta, purge, with, by).await?;
     lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
-    d.dropped(lake).await
+    Ok(d.dropped(lake).await)
 }
 
 /// The checks every DROP TABLE meets, as the leader drops the table (`dropping`) and as a transaction's DROP TABLE comes
@@ -1754,12 +1754,13 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
 impl Dropping {
     /// Its commit is in: its published copies' objects go, and a table not kept to be undropped lets its identity's sequences
     /// go. The drop's answer.
-    pub(crate) async fn dropped(self, lake: &Lake) -> Result<Value> {
+    pub(crate) async fn dropped(self, lake: &Lake) -> Value {
         self.copies.delete(lake).await;
         if !self.kept {
-            crate::seq::drop_owned(lake, &self.meta).await?; // (a table kept to be undropped keeps its identity's sequences)
+            // (a table kept to be undropped keeps its identity's sequences)
+            crate::write::landed(&format!("dropping {}'s sequences", self.name), crate::seq::drop_owned(lake, &self.meta).await);
         }
-        Ok(left_shares(j!({"table": self.name, "dropped": true}), self.from))
+        left_shares(j!({"table": self.name, "dropped": true}), self.from)
     }
 }
 

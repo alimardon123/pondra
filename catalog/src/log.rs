@@ -159,6 +159,37 @@ pub struct Src {
     pub by: Option<By>,
 }
 
+/// How a producer's batch stands to its mark, the last of its batches that is in (`Src::stands`).
+#[derive(Debug, PartialEq)]
+pub enum Stands {
+    /// It is in already: sent again.
+    In,
+    /// The batch it says goes before it (`Src::prev`) isn't the last one in.
+    Early,
+    /// It goes in, and the mark is this then.
+    Next(u64),
+}
+
+impl Src {
+    /// How this batch stands to its producer's mark, `last`.
+    ///
+    /// A mark only goes up, and a Kafka producer's numbers go round: 31 bits, 0 again after 2,147,483,647 records. So
+    /// they are read as the ones nearest the mark. (Read as they came, every batch past that was one already in: a producer
+    /// that ran for weeks was told its records were in, and they were not.)
+    pub fn stands(&self, last: u64) -> Stands {
+        let kafka = !self.door && self.producer.starts_with("kafka:"); // (`kafka::queue` names it; a client's own name is a `door`'s)
+        let round = match self.prev {
+            Some(prev) if kafka => (last + (1 << 30)).saturating_sub(prev) >> 31 << 31,
+            _ => 0,
+        };
+        match self.seq + round {
+            mark if mark <= last => Stands::In,
+            _ if self.prev.is_some_and(|prev| prev + round != last) => Stands::Early,
+            mark => Stands::Next(mark),
+        }
+    }
+}
+
 /// The name a producer's mark is kept under (`p/{name}`), on the leader, with the table its batch goes to as the leader has
 /// it. A door's producer (`Src::door`) has one per table it writes, as that table was made (`TableMeta::marks`): its
 /// sequence starts over in another table, and in a table dropped and made again under the name, where its batches were
@@ -411,7 +442,7 @@ pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: ca
         Err(e) => Err(e),
         // (a node's own refusal names its SQLSTATE, or is a 503 made before the write ran; 502 and 504 are a proxy's)
         Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => Err(anyhow!("HTTP status {}", r.status)),
-        Ok(r) => r.whole().await,
+        Ok(r) => led(to, r)?.whole().await,
     };
     answer.map_err(|e| Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(&producer()))
 }
@@ -495,10 +526,10 @@ impl To {
     }
 }
 
-/// The leader's answer to a flush, or the refusal of one that doesn't lead (421, `peers::commit`): made before any
-/// sequencer took it, so its writes are refused as never run (57P03), and their clients send them again, to this node once
-/// it follows the leader there is, or to another.
-fn led(addr: &str, r: calls::Reply) -> Result<calls::Reply> {
+/// The leader's answer to a write, or the refusal of one that doesn't lead this node's term (421, `peers::commit`,
+/// `server::its_term`): made before anything ran, so the write is refused as never run (57P03), and its client sends it
+/// again, to this node once it follows the leader there is, or to another.
+pub fn led(addr: &str, r: calls::Reply) -> Result<calls::Reply> {
     anyhow::ensure!(r.status != 421, "{addr} no longer leads: this node follows the next leader in a moment, ask again");
     Ok(r)
 }
@@ -1155,7 +1186,7 @@ pub fn auto_job() -> String { format!("auto-{}", uuid::Uuid::new_v4().simple()) 
 /// DDL, `{job}#ddl0`, write.rs). The clients' own `auto-` ids don't start with 32 hex digits (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a
 /// client that names its job as this does is answered as one made here, which only means it isn't told a resend is safe
 /// (`lands_once`).
-fn made_here(job: &str) -> bool {
+pub fn made_here(job: &str) -> bool {
     let Some(rest) = job.strip_prefix("auto-") else { return false };
     let Some((hex, after)) = rest.split_at_checked(32) else { return false }; // (a client's own name may have a letter across it)
     hex.bytes().all(|b| b.is_ascii_hexdigit()) && !after.starts_with(|c: char| c.is_alphanumeric())
@@ -1556,14 +1587,13 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                 (_, m) => m.cloned(),
             };
             let name = meta.map_or(std::borrow::Cow::Borrowed(src.producer.as_str()), |m| mark_name(src, &m));
-            let last = producers.seq_of(lake, &name, &[&mine, &seqs]).await?;
-            if src.seq <= last {
-                acks[i].duplicate = true;
-            } else if src.prev.is_some_and(|p| p != last) {
-                acks[i].conflict = true;
-            } else {
-                mine.insert(name.into_owned(), src.seq);
-                continue;
+            match src.stands(producers.seq_of(lake, &name, &[&mine, &seqs]).await?) {
+                Stands::In => acks[i].duplicate = true,
+                Stands::Early => acks[i].conflict = true,
+                Stands::Next(mark) => {
+                    mine.insert(name.into_owned(), mark);
+                    continue;
+                }
             }
             bad.push(i);
         }

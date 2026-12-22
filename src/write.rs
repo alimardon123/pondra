@@ -494,7 +494,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
     if fresh && meta.kept_by().is_some() {
         crate::table_formats::hint_own(lake, name); // (its first metadata is named now: `kept_first`, `kept_registered`)
     }
-    published(lake, &meta, &readers).await?; // (an empty table is there for other engines at once: they may append to it, ADR-028)
+    landed("telling the other engines that read it", published(lake, &meta, &readers).await); // (an empty table is there for other engines at once: they may append to it, ADR-028)
     if !readers.is_empty() {
         out["readers"] = j!(readers);
     }
@@ -607,6 +607,17 @@ pub(crate) async fn published(lake: &Lake, meta: &TableMeta, readers: &[String])
         crate::outside::publish_all(lake).await?;
     }
     Ok(())
+}
+
+/// What follows a commit that is in (`doing`), and failed: said beside the statement's answer, which stays the commit's. (Told
+/// as the statement's failure, a COMMIT, an ALTER or a DROP that is in was sent again, or given up.)
+pub(crate) fn landed<T>(doing: &str, out: Result<T>) -> Option<T> {
+    out.map_err(|e| {
+        let words = format!("it is done, but {doing} failed: {e:#}");
+        eprintln!("{words}");
+        crate::routines::heard(crate::answer::Notice::warning(words));
+    })
+    .ok()
 }
 
 // ---------------------------------------------------------------- statements
@@ -2846,7 +2857,11 @@ where
     }
     armed(name);
     let Some(q) = &c.query else { return defined };
-    let out = run(Stmt::Insert(name.to_string(), crate::text::print(&**q))).await;
+    let out = match run(Stmt::Insert(name.to_string(), crate::text::print(&**q))).await {
+        // (its rows went into a table an earlier try made and dropped: that try's answer was lost, `undo_made`)
+        Ok(v) if v["duplicate"] == true && !holds_rows(lake, name).await? => Err(rows_let_go(name)),
+        out => out,
+    };
     if out.is_err() {
         undo_made(run, name, job).await;
     }
@@ -2915,7 +2930,7 @@ async fn in_one_commit(app: &crate::app::App, name: &str, spec: &str, query: &st
         Some(f) => Some(f),
         None => write_files_as(lake, &ctx, &table, Some(meta.clone()), query, job, stamped).await?, // (in the session its columns were planned in)
     };
-    let Some(mut f) = f else { return Ok(Filled::Done(j!({"duplicate": true}))) };
+    let Some(mut f) = f else { return Err(rows_let_go(&table)) }; // (its job wrote its rows, and no table has the name)
     f.by = Some(by.author());
     crate::query::mark("INSERT: files written");
     let out = {
@@ -2936,6 +2951,12 @@ fn asks(stmt: &Stmt) -> crate::table_formats::Ability {
         Stmt::Merge(..) => Ability::Merge,
         _ => Ability::Insert,
     }
+}
+
+/// A statement sent again under its job, whose rows an earlier try wrote into a table that is gone since: the job's mark
+/// answers its INSERT as done, and the table it made again would stay empty.
+pub(crate) fn rows_let_go(name: &str) -> anyhow::Error {
+    anyhow::anyhow!("{name}: this statement's rows were written before, into a table that was let go, so they can't be written again: run the statement again with a new job")
 }
 
 /// Drops the table a statement made under `name` after it failed or stopped: purged, as `made_drop` says (never another
@@ -3356,6 +3377,16 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<S
     for table in &tables {
         if let Some(o) = own_target(app, &Stmt::Delete(table.clone(), None)).await? {
             return Err(TableMeta::kept_elsewhere(&o.table, &o.format, "TRUNCATE of it with other tables isn't taken yet: TRUNCATE it alone"));
+        }
+    }
+    // (sent again under its job, asked first, as a WITH that writes is, `with_writes::run`: a try before marked only the tables
+    // that held rows then, and the others may hold some since, which this one would take)
+    if let Some(j) = &job {
+        for table in &tables {
+            let (other, name) = crate::ddl::resolve(&app.lake, table).await?;
+            if other.is_none() && crate::txn::committed(&app.lake, j, &name).await? {
+                return Ok(j!({"duplicate": true}));
+            }
         }
     }
     Ok(crate::txn::as_one(app, job, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
@@ -4684,13 +4715,23 @@ async fn led(dir: &str, term: u64, req: &mut Option<Request>, node: &Arc<NodeSta
     let out = match req.take() {
         Some(r) => {
             let flush = matches!(r, Request::Flush(_));
-            summary(flush, handle(&lake, &seq, &lock, r).await?)?
+            Some(summary(flush, handle(&lake, &seq, &lock, r).await?)?)
         }
-        None => j!({"duplicate": true}),
+        None => None,
     };
-    crate::inbox::drain(&lake, &seq, &lock, true).await?; // others who couldn't reach a leader, and the first run its statement led here (`backup::sent`)
-    lake.cat.checkpoint().await?; // (so every node's view has it without replaying the WAL)
-    Ok(out)
+    let after = async {
+        crate::inbox::drain(&lake, &seq, &lock, true).await?; // others who couldn't reach a leader, and the first run its statement led here (`backup::sent`)
+        lake.cat.checkpoint().await // (so every node's view has it without replaying the WAL)
+    };
+    match (out, after.await) {
+        (None, after) => after.map(|_| j!({"duplicate": true})),
+        // (its own write is recorded, so it is answered as that: the next leader answers the inbox, and reads the log)
+        (Some(out), Err(e)) => {
+            eprintln!("after a write recorded here, the inbox and the checkpoint are left to the next leader: {e:#}");
+            Ok(out)
+        }
+        (Some(out), Ok(_)) => Ok(out),
+    }
 }
 
 

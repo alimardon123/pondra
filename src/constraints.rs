@@ -18,7 +18,7 @@
 //! replaces or deletes, so an UPDATE or an upsert of a key still replaces its row, and the loading
 //! doors keep doing so, which is what a keyed stream is.
 use crate::text::quoted;
-use crate::log::{Ack, Append, Outcome, Sequencer, Src, To};
+use crate::log::{Ack, Append, Outcome, Sequencer, Src, Stands, To};
 use crate::rules::keys::{once, pkey, shown, twice, violated};
 use crate::store::{Lake, TableMeta};
 use anyhow::{bail, ensure, Result};
@@ -775,11 +775,10 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     let meta = lake.cat.meta(&crate::store::table_key(table)).await?.ok_or_else(|| anyhow::anyhow!("no table {table}"))?;
     if !src.producer.is_empty() {
         let last = lake.cat.get::<u64>(&crate::store::producer_key(&crate::log::mark_name(&src, &meta))).await?.unwrap_or(0);
-        if src.seq <= last {
-            return Ok(Ack { duplicate: true, ..Default::default() });
-        }
-        if src.prev.is_some_and(|p| p != last) {
-            return Ok(Ack { conflict: true, ..Default::default() });
+        match src.stands(last) {
+            Stands::In => return Ok(Ack { duplicate: true, ..Default::default() }),
+            Stands::Early => return Ok(Ack { conflict: true, ..Default::default() }),
+            Stands::Next(_) => {}
         }
     }
     // (rows its node checked against other rules than the table has now, as a node that hadn't seen an ALTER yet: what

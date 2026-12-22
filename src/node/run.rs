@@ -435,8 +435,10 @@ impl Node {
         }
         // Read-only nodes follow the leader's commit stream too (when a live one is there to ask),
         // so their reads are as fresh as a follower's instead of waiting for catalog polls.
-        // (a guest's mode said whether its leader answers: a guest that follows one streams, and asks no more)
-        let streamed = !leader && !cluster.leader.addr.is_empty() && (!reader || (lives && cluster.leader_alive().await));
+        // (a guest's mode said whether its leader answers: a guest that follows one streams, and asks no more. A node started
+        // beside to follow a term does too: its leader may answer a moment later, and what this node's reads show never goes
+        // back from what the one before it showed)
+        let streamed = !leader && !cluster.leader.addr.is_empty() && (!reader || found || (lives && cluster.leader_alive().await));
         // (a guest that reads one snapshot for one statement never polls the bucket for newer manifests: `READER_ONE_SNAPSHOT`;
         // an inbox guest polls as a follower does: its `seen_there` waits for the leader's mark, which a snapshot never shows)
         // (a node that follows the commit stream answers from it, and polls less: `FOLLOWER_POLL`)
@@ -517,6 +519,9 @@ impl Node {
         let replica = if !lives || reader || crate::memory_lake::in_memory(&dir) { None } else if let Some(r) = handover.as_ref().and_then(|h| h.replica.clone()) { Some(r) } else { Some(replica::ReplicaLog::open(replica::dir(&dir, &addr)?)?) }; // (a lake in memory has no followers to hold changes for; a guest is on no network; a handed-over log is the old node's, open already)
         if let Some(r) = &replica {
             let _ = held.replica.set(r.clone()); // (what a handover hands: `Node::handing_over`)
+        }
+        if let Some(h) = &handover {
+            runs::beside(&lake, h.from.clone());
         }
         let app = node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start).await?;
         if let Some(from) = handover.as_ref().and_then(|h| h.from.upgrade()) {
