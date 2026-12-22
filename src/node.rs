@@ -14552,6 +14552,18 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT a FROM d ORDER BY a").await.unwrap(), "1", "left out");
             assert_eq!(run_sql(&app, &node, "SELECT rule, failed_rows FROM pondra.checks WHERE object IN ('c', 'd') ORDER BY rule").await.unwrap(), "c_p 1\nd_p_fkey 1");
             assert_eq!(run_sql(&app, &node, "SELECT object, rule, reason FROM pondra.rejects").await.unwrap(), "d d_p_fkey FOREIGN KEY (p) REFERENCES p(id)", "the row left out, by its tables' names");
+            // (the rows left out are held as long as the table that holds its own the longest, whichever was made last)
+            for sql in [
+                "BEGIN",
+                "CREATE TABLE q (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE e (a BIGINT, q BIGINT REFERENCES q NOT ENFORCED ON VIOLATION DROP ROW) WITH (retention = '60 days')",
+                "CREATE TABLE f (a BIGINT, q BIGINT REFERENCES q NOT ENFORCED ON VIOLATION DROP ROW) WITH (retention = '30 days')",
+                "COMMIT",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            let held = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(crate::rejects::TABLE)).await.unwrap().unwrap().ttl;
+            assert_eq!(held, Some(("time".to_string(), 60 * 86_400)));
             marks.abort();
         }
         .await

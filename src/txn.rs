@@ -5038,7 +5038,7 @@ fn write_changes_in<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commi
 /// once more, as the catalog refuses no DROP for a hidden table's key: 40001 if another session dropped, renamed or changed it.
 /// Nobody else reads the entries, and the transaction's end drops them if its COMMIT goes no further (`Staged`).
 async fn write_links(lake: &Lake, c: &Commit) -> Result<()> {
-    let mut puts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let (mut puts, mut rules, mut secs): (Vec<(String, Vec<u8>)>, Vec<crate::rules::Expect>, Option<u64>) = Default::default();
     for r in c.renamed.iter().filter(|r| r.made) {
         let there = lake.cat.get::<TableMeta>(&table_key(&r.from)).await?.filter(|m| r.read.is(&r.from, m));
         let mut m = there.ok_or_else(|| moved_away(r))?;
@@ -5058,15 +5058,17 @@ async fn write_links(lake: &Lake, c: &Commit) -> Result<()> {
         if r.links.is_empty() {
             continue;
         }
-        let rules: Vec<crate::rules::Expect> = m.to_rules()?.links.into_iter().map(|l| l.rule).collect();
-        puts.extend(crate::views::checked_tables(lake, &rules, m.retention_secs, None).await?);
-        puts.insert(table_key(&r.from), json(&m));
+        rules.extend(m.to_rules()?.links.into_iter().map(|l| l.rule));
+        secs = secs.max(m.retention_secs);
+        puts.push((table_key(&r.from), json(&m)));
     }
     if puts.is_empty() {
         return Ok(());
     }
     crate::constraints::links_format(lake).await?; // (an older node would write past them)
-    lake.cat.commit(puts.into_iter().collect(), &[]).await
+    // (asked once for them all: each answer is the findings' tables' whole entries, made for the longest retention given it)
+    puts.extend(crate::views::checked_tables(lake, &rules, secs, None).await?);
+    lake.cat.commit(puts, &[]).await
 }
 
 /// `write_changes_in`'s body, as its box polls it.
