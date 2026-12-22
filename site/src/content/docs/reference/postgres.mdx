@@ -32,7 +32,9 @@ pondra serve lake --pg 127.0.0.1:5432
 
 GSSAPI encryption (`gssencmode=require`) isn't offered: it fails on the client. A cancel request (psql's
 Ctrl-C, a driver's `cancel()`) stops the statement that is running, with `57014`, and the connection goes
-on. In a transaction, the cancelled statement fails the transaction, as any failed statement does.
+on. In a transaction, the cancelled statement fails the transaction, as any failed statement does. As
+in Postgres, `57014` means that nothing of the statement was written: a cancel or a timeout that comes
+while a write is being committed waits for its answer, and the statement ends as the commit did.
 
 Each connection has a number of its own, which `pg_backend_pid()` says. `pg_stat_activity` lists a node's
 connections by it, with what each is doing: its state, its last statement and when that began. As in
@@ -466,6 +468,7 @@ error's detail (`Key (id)=(1) already exists.`).
 | `25006` | a write in a `READ ONLY` transaction |
 | `25P01`, `3B001` | a savepoint statement outside a transaction; a `ROLLBACK TO` of a savepoint that doesn't exist |
 | `57014` | a statement cancelled by its client, or past a timeout |
+| `40003` | the write may have been committed, or is committed but not yet known to be in the bucket: the message says which. Look before sending it again |
 | `42P01`, `42703`, `42883` | no such table, column, function |
 | `42601` | a syntax error |
 | `42501` | a user's grants don't allow it |
