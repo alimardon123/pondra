@@ -65,7 +65,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    temporary tables, as `__sent_N`). `harness.py across`: that lake has tables of the same names
    with other rows, so a relation not sent reads the wrong rows. That leader carries it out as its node, so what the
    caller may do is asked here: another table of that lake is left to it only where the caller reads all of it, and is
-   read here by the caller's grants otherwise (test: 528's).
+   read here by the caller's grants otherwise (test: 530's).
 127. **A folder named relatively is where the node runs, made absolute** (`ddl::full`: canonical if
    it exists, otherwise absolute with `.` and `..` removed, since object stores refuse them).
    Delta and Iceberg tables written to one (`write_delta("out/x")`) and read back
@@ -298,7 +298,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 504. **Every word of a write statement is carried out or refused by name (0A000)** (`rules/said.rs`): it takes each of
    sqlparser's statements apart with no `..`, so a field sqlparser learns later doesn't build until it is read. `DELETE … LIMIT 1`
    was read as `DELETE …`, and deleted every row. `cargo test --lib rules::said::`, `tests/forms/writes.slt`
-528. **A sequence is moved by the lake it is in, and a table of an attached database takes that database's numbers**
+530. **A sequence is moved by the lake it is in, and a table of an attached database takes that database's numbers**
    (`seq::Meant`, `seq::attached`). A row filled here for `b.t` has its DEFAULTs and identities by the names their sequences
    have here (`nextval('b.public.t_id_seq')`, in full, as a schema here may be called `b` too: `seq::in_full`), so
    `seq::next` alone finds the lake: its record, its leader (or whoever leads it for

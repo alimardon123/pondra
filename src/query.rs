@@ -921,10 +921,11 @@ impl datafusion::optimizer::OptimizerRule for KeepGuarded {
         // pass on such a plan, its look a fraction of that, step 8)
         if self.0.name() == "eliminate_join" && !crate::optimize::any_step(&plan, &mut |p| matches!(p, datafusion::logical_expr::LogicalPlan::Join(_))) {
             // (where the checks are on, the rule runs anyway and must change nothing: every plan a test makes proves the look.
-            // Compared as printed, each step with its columns, their types and which may be NULL: the walk also takes an
-            // alias's schema from its input again, so one over a DISTINCT in a subquery, a GROUP BY by then, gains its key as
-            // a functional dependency, which says nothing the rows don't)
-            let printed = |p: &datafusion::logical_expr::LogicalPlan| p.display_indent_schema().to_string();
+            // Compared as printed, each step with its columns and their types: the walk also takes an alias's schema from its
+            // input again, so one over a DISTINCT in a subquery, a GROUP BY by then, gains its key as a functional
+            // dependency, and one over a DISTINCT ON, a `first_value` by then, columns that may be NULL (`;N`), which say
+            // nothing the rows don't)
+            let printed = |p: &datafusion::logical_expr::LogicalPlan| p.display_indent_schema().to_string().replace(";N", "");
             if crate::env::front_checked() && self.0.rewrite(plan.clone(), config).is_ok_and(|t| t.transformed || printed(&t.data) != printed(&plan)) {
                 return datafusion::common::plan_err!("eliminate_join changed a plan with no join: {}", plan.display_indent());
             }
@@ -2227,12 +2228,12 @@ pub fn table_ref(name: &str) -> datafusion::common::TableReference {
 /// `parse`: a door's query's parse, handed down as a value (`session_parsed`): the first text, the statement's own, is
 /// read from it (`engine::handed_query`), every other text from its own parse (`engine::kept_query`).
 pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, scope: &crate::rights::Scope) -> Result<Option<Named>> {
-    // (a read guard on the session's state, not a clone of it: a clone costs a statement about 0.3M instructions, and these read three settings)
-    let (dialect, catalog, normalize) = {
+    // (a read guard on the session's state, not a clone of it: a clone costs a statement about 0.3M instructions, and these read two settings)
+    let (catalog, normalize) = {
         let shared = ctx.state_ref();
         let state = shared.read();
         let options = state.config().options();
-        (options.sql_parser.dialect.clone(), options.catalog.clone(), options.sql_parser.enable_ident_normalization)
+        (options.catalog.clone(), options.sql_parser.enable_ident_normalization)
     };
     // (what a text names, `mentioned.rs`: each table as the planner asks for it, and as written, not lower-cased, so a caller
     // that names a table unquoted and then looks it up by its own name, as `views::join` does, finds it, as it did when every
@@ -2244,7 +2245,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
             Some(parse) => crate::engine::handed_query(&state, sql, parse), // (a door's query: its parse, handed down)
             None => crate::engine::kept_query(&state, sql), // (the statement's own parse, or a view's: `engine::kept_query`)
         };
-        let stmt = stmt.map_or_else(|| state.sql_to_statement(sql, &dialect), Ok).ok()?;
+        let stmt = stmt.map_or_else(|| crate::engine::statement_of(&state, sql), Ok).ok()?;
         crate::mentioned::Mentioned::of(sql, &stmt, normalize)
     };
     // (the tables this session's transaction made: its own entries, `txn::made_in`; and the ones it dropped: none to it)
@@ -2491,7 +2492,8 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
     views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n));
-    let temp_views = !temps.is_empty();
+    let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect(); // (by these names, no lake's view is among `views` now)
+    let temp_views = !own.is_empty();
     views.extend(temps);
     let text = views.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (each function it calls, `mentioned.rs`; an unparsed text's words)
@@ -2927,8 +2929,8 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // (a listing shows what it can; and so does a session without `except`, whose caller registers that table after, as a
     // view's new rows: a view over it, only named in the query (a subquery's alias, `views::written_in`), can't be planned
     // yet, and the query fails by itself if it reads one)
-    register_views(&ctx, views, !listing && except.is_empty(), listing).await?;
-    for name in planned_only {
+    register_views(&ctx, views, &own, !listing && except.is_empty(), listing).await?;
+    for name in planned_only.into_iter().filter(|n| !own.iter().any(|o| table_ref(o) == *n)) {
         ctx.deregister_table(name)?;
     }
     if listing {
@@ -3231,8 +3233,10 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
 /// Stored views over the tables `ctx` has now — again, if they are there already: a node's shares
 /// of its tables replace them (`spmd.rs`), and the views must read those. One view may use
 /// another: until none is left. A view its user may not see (`guarded`) is there for the views over it to be planned
-/// against, and taken out after, as a table is (`session`'s `unlisted`).
-pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, strict: bool, listing: bool) -> Result<()> {
+/// against, and taken out after, as a table is (`session`'s `unlisted`). `own`: those that are the session's temporary ones,
+/// which no grant names, so none is asked for: what each reads is guarded as it is anywhere (a user granted some tables was
+/// told their own view isn't there).
+pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, own: &[String], strict: bool, listing: bool) -> Result<()> {
     if views.is_empty() {
         return Ok(()); // (most statements name no view: the state's copy below and its drop were 0.23M instructions of each)
     }
@@ -3251,7 +3255,8 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
                 Ok(plan) => {
                     ctx.deregister_table(table_ref(&name))?;
                     let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
-                    match guarded(scope, &name, view.clone(), listing, &asked) {
+                    let read = if own.contains(&name) { Some(view.clone() as Arc<dyn TableProvider>) } else { guarded(scope, &name, view.clone(), listing, &asked) };
+                    match read {
                         Some(v) => ctx.register_table(table_ref(&name), v)?,
                         None => {
                             planned_only.push(table_ref(&name));
@@ -3301,7 +3306,7 @@ pub async fn over_ctx(lake: &Lake, source: &str, s: SchemaRef, rows: Vec<RecordB
 /// The first table in the FROM clause (looking inside a FROM subquery): the stream a view follows,
 /// or the table a distributed query slices.
 pub fn first_table(sql: &str) -> Result<String> {
-    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::ast::*;
     fn first(q: &Query) -> Option<String> {
         let SetExpr::Select(s) = q.body.as_ref() else { return None };
         match &s.from.first()?.relation {
@@ -3310,7 +3315,7 @@ pub fn first_table(sql: &str) -> Result<String> {
             _ => None,
         }
     }
-    match &Parser::parse_sql(&GenericDialect {}, sql)?[..] {
+    match &crate::parsed::once(sql)?[..] {
         [Statement::Query(q)] => first(q).ok_or_else(|| anyhow::anyhow!("a view is one SELECT … FROM <table> …")),
         _ => bail!("a view is one SELECT … FROM <table> …"),
     }

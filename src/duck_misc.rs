@@ -224,11 +224,12 @@ fn to_binary(x: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// `error(msg)`: refused with `msg` as its words (P0001) when a row reaches it, so a CASE that skips it never does; a NULL
-/// `msg` is a NULL, as in DuckDB 2.0.
+/// `msg` is a NULL, as in DuckDB 2.0. Postgres's words for a setting that isn't there keep its code: `set::show` raises them so,
+/// for a name that only `pondra.settings` can say it has.
 fn raise(msg: &ArrayRef) -> Result<ArrayRef> {
     let text = cast(msg, &DataType::Utf8)?;
     match text.as_string::<i32>().iter().flatten().next() {
-        Some(why) => Err(for_datafusion(coded("P0001", why))),
+        Some(why) => Err(for_datafusion(coded(if why.starts_with("unrecognized configuration parameter ") { "42704" } else { "P0001" }, why))),
         None => Ok(new_null_array(&DataType::Null, msg.len())),
     }
 }

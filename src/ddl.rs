@@ -4263,10 +4263,17 @@ async fn published_after_move(lake: &Lake, m: &TableMeta, readers: &[String]) ->
 /// the lake keeps (or one a column's move rewrote from it), whose shape is the lake's, whoever moves the column.
 pub(crate) async fn view_outputs(lake: &Lake, sql: &str) -> Result<Vec<(String, datafusion::arrow::datatypes::DataType, bool)>> {
     let node = &crate::auth::Principal::node().scope;
-    let expanded = crate::routines::expand(lake, sql, node).await?;
-    let planned = crate::sys::planned(&expanded)?;
-    let df = crate::engine::sql(&crate::query::session_for(lake, &planned, "", None, node).await?, &planned).await?;
+    let (_, df) = plan_of(lake, &crate::routines::expand(lake, sql, node).await?, node).await?;
     Ok(df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable())).collect())
+}
+
+/// `expanded`, a query as the front leaves it, planned under `scope` as a node plans one to run it, and the session it is
+/// planned in.
+pub(crate) async fn plan_of(lake: &Lake, expanded: &str, scope: &crate::rights::Scope) -> Result<(datafusion::prelude::SessionContext, datafusion::prelude::DataFrame)> {
+    let planned = crate::sys::planned(expanded)?;
+    let ctx = crate::query::session_for(lake, &planned, "", None, scope).await?;
+    let df = crate::engine::sql(&ctx, &planned).await?;
+    Ok((ctx, df))
 }
 
 /// Where each of a view's outputs `was` goes once `column` is put at `place`, as `rules::alter::moved` takes it (the
@@ -4503,8 +4510,7 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
     let order: Option<Vec<usize>> = now.iter().map(|(c, ..)| names.iter().position(|w| *w == c)).collect();
     let unique = names.iter().enumerate().all(|(i, c)| !names[..i].contains(c));
     let Some(order) = order.filter(|o| unique && o.len() == names.len() && o.iter().enumerate().any(|(i, &p)| i != p)) else { return Ok(None) };
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let asked = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).map(|q| crate::text::print(&q));
+    let asked = crate::parsed::query(sql).map(|q| crate::text::print(&q));
     let Ok(written) = crate::rules::alter::moved(v.query(), &order) else { return Ok(None) };
     if asked.as_deref() != Ok(written.as_str()) {
         return Ok(None); // (more than its order changes)
@@ -4720,7 +4726,7 @@ async fn outputs_over_body(lake: &Lake, sql: &str, over: &[(String, Vec<(String,
     }
     // (a plain view was planned with the session, over the tables as they were: planned again, over these)
     let views = crate::query::stored_views(lake, &planned, false, node).await?.into_iter().filter(|(v, _)| !over.iter().any(|(t, _)| t == v)).collect();
-    crate::query::register_views(&ctx, views, false, false).await?;
+    crate::query::register_views(&ctx, views, &[], false, false).await?;
     let df = crate::engine::sql(&ctx, &planned).await?;
     Ok(df.schema().fields().iter().map(|f| f.name().clone()).collect())
 }

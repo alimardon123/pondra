@@ -124,8 +124,20 @@ pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
 /// MERGE reads), `query::session_for`'s, with Postgres's catalog and its functions where the query reads them
 /// (`of_write`), as a SELECT's has them: `INSERT INTO t SELECT 's'::regclass::oid`, `UPDATE t SET o = 's'::regclass`.
 pub(crate) async fn session_for_write(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    session_with(lake, sql, upto, scope, of_write(sql)).await
+}
+
+/// `session_for_write`'s, for what the front asks of a query before it is planned (`host::ask_of`: its FROM's columns, where a
+/// WHERE names one of its list's aliases). A query over the catalog asks it as it is described too, where no door's word says
+/// that it speaks Postgres: its tables' names do (`names_catalog`). It was told that `pg_depend` isn't there.
+pub(crate) async fn session_for_ask(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    session_with(lake, sql, None, scope, of_write(sql) || names_catalog(sql)).await
+}
+
+/// `query::session_for`'s session for `sql`, with Postgres's catalog if `catalog`.
+async fn session_with(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope, catalog: bool) -> Result<SessionContext> {
     let ctx = crate::query::session_for(lake, sql, "", upto, scope).await?;
-    if of_write(sql) {
+    if catalog {
         let user = POSTGRES.try_with(|s| s.user.clone()).ok().flatten().map_or_else(|| scope.user(), |u| u.to_string());
         register(&ctx, lake, &user, sql).await?;
     }
@@ -3009,7 +3021,7 @@ pub(crate) fn driver_query(sql: &str) -> Option<String> {
 /// dropped, `current_user` as the user. Unchanged if it doesn't parse as Postgres's.
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, &plain_any(sql)) else { return sql.to_string() };
+    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, &plain_any(sql)).and_then(crate::parsed::settled) else { return sql.to_string() };
     let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, aliases: Aliases::default(), tableoids: crate::text::contains_ci(sql, "tableoid") };
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit(&*s, &mut r.aliases);
@@ -3472,7 +3484,7 @@ fn split_and(e: ast::Expr, out: &mut Vec<ast::Expr>) {
 /// DataFusion may not plan: its columns' names, for an empty answer.
 pub fn empty_answer(sql: &str) -> Option<Vec<String>> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).ok()?;
     let [ast::Statement::Query(q)] = &stmts[..] else { return None };
     fn over_empty(body: &ast::SetExpr) -> Option<&ast::Select> {
         match body {
@@ -4353,12 +4365,13 @@ mod tests {
     #[tokio::test]
     async fn roles_and_memberships() {
         let ctx = catalog().await;
-        // The session's user is role 10, whatever says so, and is listed once; every other is by its name.
+        // The session's user is role 10, whatever says so, and is listed once; every other it may see is by its name (`members_of`:
+        // not the lake's superuser, whose role it isn't in).
         assert_eq!(column(&ctx, "SELECT concat_ws(' ', CAST(oid AS VARCHAR), rolname, CAST(rolsuper AS VARCHAR)) FROM pg_roles ORDER BY rolname").await,
-            vec![format!("{} analyst false", oid("u", "analyst")), format!("{} pondra true", oid("u", "pondra")), "10 u false".to_string()]);
+            vec![format!("{} analyst false", oid("u", "analyst")), "10 u false".to_string()]);
         assert_eq!(column(&ctx, "SELECT DISTINCT rolname FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner UNION SELECT tableowner FROM pg_tables UNION SELECT pg_get_userbyid(10)").await, vec!["u"]);
         assert_eq!(column(&ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'analyst'").await, vec!["false"]);
-        assert_eq!(column(&ctx, "SELECT usename FROM pg_user ORDER BY usename").await, vec!["pondra", "u"]);
+        assert_eq!(column(&ctx, "SELECT usename FROM pg_user ORDER BY usename").await, vec!["u"]);
         let (analyst, u) = (oid("u", "analyst"), 10);
         assert_eq!(column(&ctx, &format!("SELECT count(*) FROM pg_auth_members WHERE roleid = {analyst} AND member = {u}")).await, vec!["1"]);
         assert_eq!(column(&ctx, &format!("SELECT pg_get_userbyid({analyst})")).await, vec!["analyst"]);

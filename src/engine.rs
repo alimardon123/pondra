@@ -53,7 +53,7 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
     let types = Arc::new(crate::column_sql::Named(config.options().clone()));
-    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types)
+    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).with_relation_planners(vec![Arc::new(crate::true_keys::Relations)])
 }
 
 /// The session every query starts from: DataFusion's, with Pondra's rules and planners, and every function set of the
@@ -836,18 +836,24 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     if let (Some(stmt), true) = (&stmt, kept && crate::parsed::checked()) {
         datafusions_parse(state, sql, stmt)?;
     }
-    let planned = match stmt {
-        Some(stmt) => state.statement_to_plan(stmt).await,
-        None => state.create_logical_plan(sql).await,
+    // (the parse in hand, or DataFusion's; a window over all its rows as its aggregate says it)
+    let whole = |stmt: Option<datafusion::sql::parser::Statement>| -> anyhow::Result<Result<datafusion::sql::parser::Statement>> {
+        let mut stmt = stmt.map_or_else(|| statement_of(state, sql), Ok);
+        if let (Ok(stmt), true) = (&mut stmt, crate::whole_windows::wanted(sql)) {
+            crate::whole_windows::made(stmt)?;
+        }
+        Ok(stmt)
+    };
+    let planned = match whole(stmt)? {
+        Ok(stmt) => state.statement_to_plan(stmt).await,
+        Err(e) => Err(e),
     };
     let planned = match planned {
         // (only once it is refused, so a VALUES whose rows agree costs nothing for it)
-        Err(refused) if again && crate::untyped::mixed(&refused.to_string()) => {
-            match read().0.map_or_else(|| state.sql_to_statement(sql, &state.config().options().sql_parser.dialect), Ok) {
-                Ok(stmt) => Box::pin(crate::untyped::values(state, stmt, refused)).await,
-                Err(_) => Err(refused), // (it parsed before)
-            }
-        }
+        Err(refused) if again && crate::untyped::mixed(&refused.to_string()) => match whole(read().0)? {
+            Ok(stmt) => Box::pin(crate::untyped::values(state, stmt, refused)).await,
+            Err(_) => Err(refused), // (it parsed before)
+        },
         planned => planned,
     };
     let plan = planned.map_err(|e| {
@@ -908,6 +914,14 @@ pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
     said.span.map(|s| (s.start.line, s.start.column)).filter(|&(line, column)| line > 0 && column > 0)
 }
 
+/// `sql` as `state`'s parser reads it, held as each parse of the front's is (`balanced`), for a text whose parse nothing
+/// handed on: another dialect's, an EXPLAIN, one the front keeps no parse of. A tree too deep to plan is refused here.
+pub(crate) fn statement_of(state: &datafusion::execution::SessionState, sql: &str) -> Result<datafusion::sql::parser::Statement> {
+    let mut stmt = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect)?;
+    crate::balanced::settle_theirs(&mut stmt)?;
+    Ok(stmt)
+}
+
 /// `kept`, the front's parse of `sql`, is the statement DataFusion parses `sql` to with the session's settings: an error
 /// that names the text and both statements when it isn't (`parsed_query` would then be taking a text it must not). The
 /// statements are compared, not their plans: DataFusion's planner gives one statement plans that differ run to run where
@@ -915,7 +929,7 @@ pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
 fn datafusions_parse(state: &datafusion::execution::SessionState, sql: &str, kept: &datafusion::sql::parser::Statement) -> anyhow::Result<()> {
     let mut theirs = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect);
     if let Ok(datafusion::sql::parser::Statement::Statement(s)) = &mut theirs {
-        crate::parsed::signed(s.as_mut()); // (as the front's parse has it: `parsed::signed`)
+        crate::parsed::settle(std::slice::from_mut(s.as_mut()))?; // (as the front's parse has it)
     }
     anyhow::ensure!(theirs.as_ref().is_ok_and(|t| t == kept), "one parse: the front's parse of the text is not DataFusion's, for {sql}\nthe front's: {kept}\nDataFusion's: {theirs:?}");
     Ok(())
