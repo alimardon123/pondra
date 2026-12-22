@@ -2319,6 +2319,96 @@ mod tests {
         wire.close();
     }
 
+    /// A SHOW's and an EXPLAIN's rows end in their word alone, as Postgres's, by either protocol; and an error and a notice say
+    /// how grave they are in the field no server translates too (`V`), which postgres.js reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_ends_and_an_error_is_graded_as_postgress() {
+        let mut wire = Wire::open().await;
+        for (sql, tag) in [("SHOW standard_conforming_strings", "SHOW"), ("show search_path;", "SHOW"), ("EXPLAIN SELECT 1", "EXPLAIN"), ("SELECT 1", "SELECT 1")] {
+            for sent in [vec![query(sql)], vec![parse("", sql, &[]), bind("", ""), execute("", 0), SYNC]] {
+                let said = line(&wire.ask(&sent).await);
+                assert!(said.ends_with(&format!(", C {tag}")), "{sql}: {said}");
+            }
+        }
+        let said = wire.ask(&[query("SELECT 1/0")]).await;
+        let error = &said.iter().find(|(kind, _)| *kind == 'E').expect("an error").1;
+        assert_eq!((field(error, "S"), field(error, "V")), ("ERROR".to_string(), "ERROR".to_string()));
+        let said = wire.ask(&[query("COMMIT")]).await;
+        let notice = &said.iter().find(|(kind, _)| *kind == 'N').expect("a warning").1;
+        assert_eq!(field(notice, "V"), "WARNING");
+        wire.close();
+    }
+
+    /// VACUUM and DISCARD ALL, which Postgres runs in no transaction block, are refused among several statements sent as one
+    /// Query, wherever they stand; alone they run, a comment around them or not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_runs_in_no_block_is_refused_among_several_statements() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![query("SELECT 1; DISCARD ALL")], "T, D 1, C SELECT 1, E 25001, Z I"),
+            (vec![query("/* a */ vacuum; SELECT 1")], "E 25001, Z I"),
+            (vec![query("DISCARD ALL;")], "C DISCARD ALL, Z I"),
+            (vec![query("/* a */ VACUUM; -- b")], "C VACUUM, Z I"),
+            (vec![query("DISCARD PLANS; SELECT 1")], "C DISCARD PLANS, T, D 1, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A first message of a protocol there is none of, and a password from a client that has signed in, are each told so before
+    /// their connection ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_out_of_its_place_is_told_why_it_ends_its_connection() {
+        let mut wire = Wire::open().await;
+        let mut newer = Wire::knock(wire.door.clone(), wire.marks.clone(), b"\0\x04\0\0user\0u\0\0").await;
+        let said = newer.until('Z').await;
+        assert_eq!((line(&said).as_str(), field(&said[0].1, "M").as_str()), ("FATAL 0A000, end", "unsupported frontend protocol 4.0: server supports 3.0 to 3.2"));
+        for kind in ['p', 'F'] {
+            let mut late = wire.beside("u").await;
+            late.send(&[(kind, b"password\0".to_vec())]).await;
+            let said = late.until('Z').await;
+            assert_eq!((line(&said).as_str(), field(&said[0].1, "M")), ("FATAL 08P01, end", format!("invalid frontend message type {}", kind as u8)));
+        }
+        wire.sql("SELECT 1").await;
+        wire.close();
+    }
+
+    /// The door has the system ask whether a client on TCP that went quiet is still there (SO_KEEPALIVE): one whose machine went
+    /// without a word would hold its transaction's locks, and its place, for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_gone_without_a_word_is_asked_after() {
+        let wire = Wire::open().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let handle = std::os::fd::AsFd::as_fd(&socket).try_clone_to_owned().unwrap();
+        wire.door.take(socket);
+        assert!(tokio::net::TcpSocket::from_std_stream(handle.into()).keepalive().unwrap());
+        wire.close();
+    }
+
+    /// A transaction its idle time ended ends its connection in Postgres's words, with what was dropped as the detail: it says
+    /// nothing of a ROLLBACK, which this connection takes no more.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_transactions_end_is_said_as_the_connections() {
+        let mut wire = Wire::open().await;
+        let mut idle = wire.beside("u").await;
+        idle.sql("BEGIN; SET idle_in_transaction_session_timeout = '100ms'").await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        idle.send(&[query("SELECT 1")]).await;
+        let said = idle.until('Z').await;
+        assert_eq!(line(&said), "FATAL 25P03, end");
+        assert_eq!(field(&said[0].1, "M"), "terminating connection due to idle-in-transaction timeout");
+        let detail = field(&said[0].1, "D");
+        assert!(detail.contains("its writes were dropped") && !detail.contains("ROLLBACK"), "{detail}");
+        wire.sql("SELECT 1").await;
+        wire.close();
+    }
+
     /// What pg_dump writes of a serial column and of an identity (its sequence made alone and given to the column, the DEFAULT set
     /// from `nextval('…'::regclass)`, ADD GENERATED with its SEQUENCE NAME) makes columns that number on from its `setval`.
     #[cfg(unix)]

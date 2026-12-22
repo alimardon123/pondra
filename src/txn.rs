@@ -427,6 +427,10 @@ impl Opened {
     /// Whether what runs next was sent as several statements, or as one, whose SET LOCAL is warned of (`lone`).
     pub fn several(&self, yes: bool) { self.block.several.store(yes, Ordering::Relaxed); }
 
+    /// Was it said to be several (`several`)?
+    #[cfg(feature = "doors")]
+    pub fn is_of_several(&self) -> bool { self.block.several.load(Ordering::Relaxed) }
+
     /// How many times the session's settings have changed since it was opened: a door that tells its client what changed looks
     /// no further while it stands (`pg::Backend::report`), whatever other sessions set.
     #[cfg(feature = "doors")]

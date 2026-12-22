@@ -73,6 +73,16 @@ pub(super) struct Rest {
 /// An error that ends the connection, for a client that can't be followed (08P01, protocol_violation).
 fn broken(why: String) -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "08P01".into(), why))) }
 
+/// The error of a message pgwire can't read, which ends the connection, in Postgres's words for a kind there is none of.
+fn unreadable(e: PgWireError) -> PgWireError {
+    match e {
+        PgWireError::InvalidMessageType(kind) => no_such_message(kind),
+        e => broken(e.to_string()),
+    }
+}
+
+fn no_such_message(kind: u8) -> PgWireError { broken(format!("invalid frontend message type {kind}")) }
+
 /// What a client is told as its connection is ended for it (`pg_terminate_backend`), in Postgres's words.
 fn terminated() -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "57P01".into(), "terminating connection due to administrator command".into()))) }
 
@@ -108,7 +118,7 @@ fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
     };
     if unread.len() < whole {
         let unfit = client.codec_mut().decode(unread).err()?; // (it reads no further than the length of one that isn't whole)
-        return Some((kind, Err(broken(unfit.to_string()))));
+        return Some((kind, Err(unreadable(unfit))));
     }
     let mut message = unread.split_to(whole);
     let least = match kind { // (pgwire reads a string that isn't there as an empty one)
@@ -118,6 +128,7 @@ fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
     };
     let short = message.len() < at + 4 + least;
     let mut unfit = misread(kind, &message[at + 4..]);
+    let version = if first { message.get(4..8).map(|v| (u16::from_be_bytes([v[0], v[1]]), u16::from_be_bytes([v[2], v[3]]))) } else { None };
     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| client.codec_mut().decode(&mut message))); // (it panics past its end)
     let message = match read {
         Ok(Ok(Some(_))) if short => Err(error("08P01", "insufficient data left in message")),
@@ -126,7 +137,10 @@ fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
         Ok(Ok(Some(_))) => Err(error("08P01", "invalid message format")),
         Ok(Ok(None)) => Err(broken("invalid length of startup packet".into())),
         Err(_) | Ok(Err(PgWireError::InvalidElementCount(..))) => Err(error("08P01", "insufficient data left in message")),
-        Ok(Err(e)) => Err(broken(e.to_string())),
+        Ok(Err(e)) => Err(match version {
+            Some((major, minor)) if major != 3 => PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "0A000".into(), format!("unsupported frontend protocol {major}.{minor}: server supports 3.0 to 3.2")))),
+            _ => unreadable(e),
+        }),
     };
     Some((kind, message))
 }
@@ -263,7 +277,7 @@ impl Pg {
                     Err(e) => {
                         let mut info = ErrorInfo::from(e);
                         info.severity = "FATAL".into();
-                        client.send(PgWireBackendMessage::ErrorResponse(info.into())).await?;
+                        client.send(PgWireBackendMessage::ErrorResponse(graded(info))).await?;
                         break;
                     }
                 }
@@ -337,6 +351,7 @@ impl Pg {
                 M::Sync(_) | M::Flush(_) => {} // (libpq sends one after its Execute, before the rows)
                 _ => return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "08P01".into(), "unexpected message during COPY from stdin".into())))),
             },
+            (_, M::PasswordMessageFamily(_)) => return Err(no_such_message(b'p')), // (it has signed in)
             (_, M::Sync(_)) => backend.ready(client).await?,
             (State::AwaitingSync, _) => {} // (what came after an error in the extended protocol, dropped until its Sync)
             (_, m) => {
@@ -376,7 +391,7 @@ impl Pg {
         }
         if backend.connection.get().is_some_and(|c| c.is_ending()) {
             // (what it ran was stopped for that. A client that reads nothing any more isn't waited for: it is what this is for)
-            let told = client.send(PgWireBackendMessage::ErrorResponse(ErrorInfo::from(terminated()).into()));
+            let told = client.send(PgWireBackendMessage::ErrorResponse(graded(ErrorInfo::from(terminated()))));
             let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
             return Ok(false);
         }
@@ -385,7 +400,7 @@ impl Pg {
             info.severity = "FATAL".into();
         }
         let ends = info.is_fatal();
-        client.feed(PgWireBackendMessage::ErrorResponse(info.into())).await?;
+        client.feed(PgWireBackendMessage::ErrorResponse(graded(info))).await?;
         if ends {
             client.flush().await?;
         } else if extended {
@@ -500,7 +515,7 @@ impl Backend {
                 let fields = rows.row_schema();
                 client.feed(PgWireBackendMessage::RowDescription(RowDescription::new(fields.iter().map(Into::into).collect()))).await?;
                 let n = rows_out(client, &mut rows, ended, 0).await?.unwrap_or_default();
-                PgWireBackendMessage::CommandComplete(Tag::new(rows.command_tag()).with_rows(n).into())
+                rows_end(rows.command_tag(), n)
             }
             Response::Execution(tag) | Response::TransactionStart(tag) | Response::TransactionEnd(tag) => PgWireBackendMessage::CommandComplete(tag.into()),
             Response::CopyOut(rows) => PgWireBackendMessage::CommandComplete(copied_out(client, rows, ended).await?.into()),

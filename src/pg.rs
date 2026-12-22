@@ -69,6 +69,17 @@ pub async fn serve(app: App, listener: tokio::net::TcpListener, tls: Option<toki
     }
 }
 
+/// Has the system ask, once `socket` has been quiet for long, whether its client's machine is still there (SO_KEEPALIVE, as Postgres
+/// sets it): a connection whose client went without a word ends, and lets go of its transaction's locks. (Set by a second handle,
+/// as tokio sets it on no stream: it is the socket's, not a handle's.)
+pub(crate) fn keep_alive(socket: &tokio::net::TcpStream) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let handle = std::os::fd::AsFd::as_fd(socket).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let handle = std::os::windows::io::AsSocket::as_socket(socket).try_clone_to_owned()?;
+    tokio::net::TcpSocket::from_std_stream(handle.into()).set_keepalive(true)
+}
+
 /// A node's Postgres door: what each connection to it is handed, whether it came to the node's own port (`serve`) or a
 /// host that keeps the node in its process passed it on (a lakes server's database, `dbserver.rs`). Its connections share
 /// one registry, where a cancel request finds its connection by its key.
@@ -119,6 +130,7 @@ impl Door {
 
     fn take_from(&self, socket: tokio::net::TcpStream, peer: Option<Peer>) {
         let Some((pg, session)) = self.handlers(peer) else { return };
+        let _ = keep_alive(&socket); // (one it can't be set on is served as it is)
         let tls = if peer.is_some() { None } else { self.tls.clone() }; // (a passed one's TLS ended at its host)
         self.serve_one(session, async move { pg.tcp(socket, tls).await });
     }
@@ -201,6 +213,17 @@ enum Forget {
     All,         // DEALLOCATE ALL
     Everything,  // DISCARD ALL: the portals too
     Portals(usize), // a transaction's end: every portal (0); a ROLLBACK TO: those made with this many savepoints or more
+}
+
+/// Refuses, among several statements sent as one Query, what Postgres runs in no transaction block (25001): there they are one.
+fn runs_alone(sql: &str) -> PgWireResult<()> {
+    let words = crate::text::first_words(sql, 2);
+    let what = match (words.first().map(String::as_str), words.get(1).map(String::as_str)) {
+        (Some("VACUUM"), _) => "VACUUM",
+        (Some("DISCARD"), Some("ALL")) => "DISCARD ALL",
+        _ => return Ok(()),
+    };
+    Err(error("25001", format!("{what} cannot run inside a transaction block")))
 }
 
 /// The statements and portals `sql` drops from pgwire's store once it has run (`Backend::forgotten`), as Postgres's
@@ -622,11 +645,16 @@ fn in_one(info: &ErrorInfo) -> String {
 
 /// An error as a client reads it: the SQLSTATE and words every door gives, a routine's code quoted in them only for a
 /// caller who may see code (`shows_code`: the connection's sign-in's, `Backend::err`). A transaction the idle timeout ended
-/// (25P03) is FATAL, so the connection closes with it, as Postgres closes one (pgwire closes after a FATAL error).
+/// (25P03) is FATAL, so the connection closes with it, as Postgres closes one, and in its words: a session of HTTP's goes on
+/// after a ROLLBACK, this one doesn't.
 fn worded(e: anyhow::Error, shows_code: bool) -> PgWireError {
     let (_, code, words) = crate::codes::answer(&e, shows_code);
-    let severity = if code == "25P03" { "FATAL" } else { "ERROR" };
-    let mut info = ErrorInfo::new(severity.into(), code.into(), words);
+    let mut info = ErrorInfo::new("ERROR".into(), code.into(), words);
+    if code == "25P03" {
+        let why = std::mem::replace(&mut info.message, "terminating connection due to idle-in-transaction timeout".into());
+        info.detail = Some(why.trim_end_matches("; ROLLBACK to go on").to_string());
+        info.severity = "FATAL".into();
+    }
     if let Some(about) = crate::codes::about(&e) {
         informed(&mut info, about);
     }
@@ -840,6 +868,9 @@ impl Backend {
     /// wait for. What it drops of pgwire's store, once it ran (`forgets`). (Its future is copied as `caught` boxes it, so
     /// each branch here is kept a few KB: a heavy, rare one is boxed where it is made.)
     async fn run(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
+        if self.block.as_ref().is_some_and(crate::txn::Opened::is_of_several) {
+            runs_alone(sql)?;
+        }
         let forget = forgets(sql);
         let out = if let Some(r) = session_command(sql) {
             self.guarded(sql, async move { Ok(r) }).await
@@ -989,8 +1020,8 @@ impl Backend {
         let shape = self.shape_of(sql).await;
         let schema = self.as_told(crate::pg_types::typed(&schema, &shape));
         let mut answer = rows(&schema, &shape.places, batches, format)?;
-        if let Some(prefix) = rows_tag(status.kind.as_ref()) {
-            answer.command_tag = prefix;
+        if let Some(tag) = rows_tag(status.kind.as_ref()).or_else(|| uncounted(sql).map(String::from)) {
+            answer.command_tag = tag;
         }
         if status.kind.is_some() {
             // (its kind and a count of its own, a RETURNING's rows written, kept as its End: the door's writer tags it so
@@ -1384,7 +1415,7 @@ impl Backend {
                 let Some(note) = crate::txn::on_branch("COPY", &placed, &self.scope()).map_err(self.err())? else {
                     return Err(self.err()(crate::codes::coded("0A000", format!("COPY into another database's table ({placed}) runs outside a transaction for now: run it with autocommit on"))));
                 };
-                let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
+                let _ = client.feed(PgWireBackendMessage::NoticeResponse(graded(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into())))).await; // (written with CopyInResponse: `told`)
             }
             let writer = copy_writer(&self.app, self.who(), &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
             let n = c.fills(&placed, writer.rules(), &self.scope()).map_err(self.err())?.len();
@@ -1392,7 +1423,7 @@ impl Backend {
         }
         // (into a table this transaction renamed: its renames at once first, and the COPY kept as into any table: T3c)
         if let Some(note) = Box::pin(crate::txn::renamed_first(&self.app, &table)).await.map_err(self.err())? {
-            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await;
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(graded(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into())))).await;
         }
         let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
         if kept.is_none() && crate::txn::open() {
@@ -1405,7 +1436,7 @@ impl Backend {
             if let Some(ran) = ran {
                 note += &format!(". So did {ran} before it in this transaction");
             }
-            let _ = client.feed(PgWireBackendMessage::NoticeResponse(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into()).into())).await; // (written with CopyInResponse: `told`)
+            let _ = client.feed(PgWireBackendMessage::NoticeResponse(graded(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into())))).await; // (written with CopyInResponse: `told`)
         }
         // (the caller's rights first, as every row door asks them (`writer::may`), and again for each chunk (`load`): a
         // keyed table's rows replace their keys', UPDATE too; a `_deleted` column named may delete them: S11)
@@ -1609,6 +1640,24 @@ fn says_nothing(sql: &str) -> bool {
 /// RETURNING's `INSERT 0`, `UPDATE`, `DELETE`, `MERGE`. None: pgwire's SELECT.
 fn rows_tag(kind: Option<&Kind>) -> Option<String> { kind.filter(|k| k.counts() && k.words() != "SELECT").map(Kind::prefix) }
 
+/// The commands whose rows Postgres sends under their word alone, with no count.
+const UNCOUNTED: [&str; 2] = ["SHOW", "EXPLAIN"];
+
+/// Which of `UNCOUNTED` the statement `sql` is, if one.
+fn uncounted(sql: &str) -> Option<&'static str> {
+    let word = crate::text::first_word(sql);
+    UNCOUNTED.into_iter().find(|u| word.get(..u.len()).is_some_and(|w| w.eq_ignore_ascii_case(u)))
+}
+
+/// The end of rows sent under `tag`, `sent` of them.
+fn rows_end(tag: &str, sent: usize) -> PgWireBackendMessage {
+    let end = match UNCOUNTED.contains(&tag) {
+        true => Tag::new(tag),
+        false => Tag::new(tag).with_rows(sent),
+    };
+    PgWireBackendMessage::CommandComplete(end.into())
+}
+
 /// How many values `sql` takes: its highest `$n`, one in a string or a comment not counted. None for a PREPARE's and a routine's,
 /// whose `$n` are their body's own: a Bind may bring any number, and brings none.
 fn takes(sql: &str) -> Option<usize> {
@@ -1669,7 +1718,9 @@ fn session_command(sql: &str) -> Option<Response> {
     let field = Arc::new(vec![FieldInfo::new(column, None, None, Type::VARCHAR, FieldFormat::Text)]);
     let mut row = DataRowEncoder::new(field.clone());
     row.encode_field(&now.unwrap_or_default()).ok()?;
-    Some(Response::Query(QueryResponse::new(field, stream::iter([Ok(row.take_row())]))))
+    let mut answer = QueryResponse::new(field, stream::iter([Ok(row.take_row())]));
+    answer.set_command_tag("SHOW");
+    Some(Response::Query(answer))
 }
 
 /// Is `sql` a `SHOW CREATE …` (`objects::show_create`'s, which the front answers)? Two words read, nothing allocated.
@@ -2877,7 +2928,14 @@ fn counted(status: &crate::answer::Status, sent: usize) -> usize {
 }
 
 /// A notice as Postgres sends it, with its own severity and code.
-fn notice(n: crate::answer::Notice) -> PgWireBackendMessage { PgWireBackendMessage::NoticeResponse(ErrorInfo::new(n.severity.word().into(), n.code.into(), n.text).into()) }
+fn notice(n: crate::answer::Notice) -> PgWireBackendMessage { PgWireBackendMessage::NoticeResponse(graded(ErrorInfo::new(n.severity.word().into(), n.code.into(), n.text))) }
+
+/// An error, or a notice, as it is sent: how grave it is said twice, as Postgres says it, for the drivers that read only the one
+/// no server translates (`V`: postgres.js's `severity`).
+fn graded<M: From<ErrorInfo>>(mut info: ErrorInfo) -> M {
+    info.severity_nonlocalized = Some(info.severity.clone());
+    info.into()
+}
 
 #[async_trait]
 impl ExtendedQueryHandler for Backend {
@@ -3167,11 +3225,11 @@ impl Backend {
         };
         let last = match rows_out(client, &mut rows, ended.clone(), most).await? {
             Some(n) => {
-                let tag = Tag::new(rows.command_tag()).with_rows(n);
+                let end = rows_end(rows.command_tag(), n);
                 let mut none = QueryResponse::new(rows.row_schema(), stream::empty());
                 none.set_command_tag(rows.command_tag());
                 *state = PortalExecutionState::Suspended(none);
-                PgWireBackendMessage::CommandComplete(tag.into())
+                end
             }
             // (JDBC's fetchSize: what its statement says after its rows is written once they are all sent, `on_execute`: 12-01
             // audit L8)

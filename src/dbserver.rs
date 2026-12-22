@@ -339,6 +339,7 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Opt
             loop {
                 let Ok((socket, _)) = listener.accept().await else { continue };
                 let _ = socket.set_nodelay(true);
+                let _ = crate::pg::keep_alive(&socket);
                 let s2 = s.clone();
                 s.tasks.spawn_as(crate::auth::Door, async move {
                     let s = s2;
