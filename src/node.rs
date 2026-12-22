@@ -1070,7 +1070,7 @@ mod tests {
     /// path escapes is read back as it was written.
     #[tokio::test]
     async fn a_copy_to_a_folder_escapes_a_name_once() {
-        async {
+        crate::ext::scope(true, async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let dir = std::env::temp_dir().join(format!("pondra-copy~{}", uuid::Uuid::new_v4().simple()));
@@ -1082,7 +1082,7 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
-        }
+        })
         .await
     }
 

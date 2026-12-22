@@ -27,8 +27,14 @@ async fn count(c: &Cluster, m: usize, table: &str) -> Option<i64> {
 }
 
 /// Three members, each started, and the leader hearing both: where most scenarios begin.
-async fn three(seed: u64) -> Cluster {
+async fn three(seed: u64) -> Cluster { three_of(seed, false).await }
+
+/// `three`, started by a program with a key when `owned`: they may write on their own disk.
+async fn three_of(seed: u64, owned: bool) -> Cluster {
     let c = Cluster::new(seed, 3);
+    if owned {
+        c.owned();
+    }
     for m in 0..3 {
         c.start(m).await.unwrap();
     }
@@ -2728,8 +2734,8 @@ async fn a_spread_grouping_set_or_count_of_copies_is_one_nodes() {
             "SELECT total, count(*) AS groups, sum(n) AS n FROM (SELECT grouping(t.k) AS total, t.k, count(*) AS n FROM t JOIN w USING (k) GROUP BY ROLLUP (t.k)) g GROUP BY total ORDER BY total",
             "SELECT t.k, t.v, count(*) AS n FROM t JOIN w USING (k) WHERE t.k % 500 = 3 GROUP BY CUBE (t.k, t.v) ORDER BY 1, 2, 3",
             "SELECT t.k, t.v, sum(w.v) AS n FROM t JOIN w USING (k) WHERE t.k % 500 = 3 GROUP BY GROUPING SETS ((t.k), (t.v), ()) ORDER BY 1, 2, 3",
-            "SELECT v, count(*) AS n FROM (SELECT t.v FROM t JOIN (SELECT k FROM u WHERE k + v < 6) x ON t.v = x.k EXCEPT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
-            "SELECT v, count(*) AS n FROM (SELECT t.v FROM t JOIN (SELECT k FROM u WHERE k + v < 6) x ON t.v = x.k INTERSECT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
+            "SELECT v, count(*) AS n FROM (SELECT u.v FROM u LEFT JOIN (SELECT k FROM t WHERE k + v < 6) x ON u.v = x.k EXCEPT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
+            "SELECT v, count(*) AS n FROM (SELECT u.v FROM u LEFT JOIN (SELECT k FROM t WHERE k + v < 6) x ON u.v = x.k INTERSECT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
         ].into_iter().enumerate() {
             alike(&c, seed, q, i < 3).await;
         }
@@ -2774,13 +2780,9 @@ impl Drop for Folder {
 #[tokio::test(start_paused = true)]
 async fn a_spread_copy_writes_what_its_session_reads() {
     for seed in seeds() {
-        let c = three(seed).await;
-        c.owned();
-        for m in 0..3 {
-            c.restart(m).await.unwrap(); // (each with the owner's key: it may write on its own disk)
-        }
+        let c = three_of(seed, true).await;
         dealt_t(&c, seed).await;
-        let session = [("x-pondra-session".to_string(), "s1".to_string())];
+        let session = [("x-pondra-session".to_string(), "session-1".to_string())];
         let run = async |sql: String| {
             let (status, _, body) = c.ask_with(0, "POST", "/sql?spread=1", &session, sql.clone().into_bytes()).await.unwrap();
             assert_eq!(status, 200, "seed {seed}: {sql}: {}", String::from_utf8_lossy(&body));
@@ -2802,11 +2804,7 @@ async fn a_spread_copy_writes_what_its_session_reads() {
 #[tokio::test(start_paused = true)]
 async fn a_spread_copy_that_starts_over_leaves_anothers_files() {
     for seed in seeds() {
-        let c = three(seed).await;
-        c.owned();
-        for m in 0..3 {
-            c.restart(m).await.unwrap(); // (each with the owner's key: it may write on its own disk)
-        }
+        let c = three_of(seed, true).await;
         dealt_t(&c, seed).await;
         let folder = Folder::new();
         let copy = format!("COPY t TO '{}/' (FORMAT csv, HEADER true, APPEND true)", folder.0.display());
@@ -2822,11 +2820,7 @@ async fn a_spread_copy_that_starts_over_leaves_anothers_files() {
 #[tokio::test(start_paused = true)]
 async fn a_spread_copy_ends_unsure_when_a_member_stops_answering() {
     for seed in seeds() {
-        let c = three(seed).await;
-        c.owned();
-        for m in 0..3 {
-            c.restart(m).await.unwrap();
-        }
+        let c = three_of(seed, true).await;
         dealt_t(&c, seed).await;
         let folder = Folder::new();
         c.faults(2).freeze();
