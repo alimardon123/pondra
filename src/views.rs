@@ -670,7 +670,7 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
     if let Some(c) = n.key.iter().chain(n.sequence_by.iter()).find(|c| !has(c)) {
         bail!("{c}: {} name columns the view's query gives", said());
     }
-    if let Some(c) = [crate::rerun::CHANGED, "__newest", DELETE].into_iter().find(|c| has(c)) {
+    if let Some(c) = columns.iter().find(|c| [crate::rerun::CHANGED, "__newest", DELETE].contains(&c.as_str()) || c.starts_with(crate::rerun::PLACED)) {
         bail!("{c} is a name a view of each key's newest row keeps for itself: name your column something else");
     }
     if let Some(v) = versions {
@@ -690,8 +690,8 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
         crate::engine::sql(&ctx, &planned).await.ok().map(|_| q)
     };
     if n.sequence_by.is_none() {
-        if let Some(changed) = crate::rerun::with_changed(sql) {
-            if let Some(q) = plans(n.query(sql, &columns, Some(&changed))).await {
+        if let Some((changed, tables)) = crate::rerun::with_changed(sql) {
+            if let Some(q) = plans(n.query(sql, &columns, Some((&changed, tables)))).await {
                 return Ok(q);
             }
         }

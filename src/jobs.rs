@@ -553,17 +553,18 @@ pub(crate) async fn changed(lake: &crate::store::Lake, input: &Input) -> anyhow:
 }
 
 /// `wrote` as frames for a view's run (`rerun`): the rows its commits wrote, and those they took away (None: none), each in
-/// the table's columns and the commit that wrote it (`_version`, which a view of each key's newest row orders them by:
-/// `rerun::CHANGED`). A range past `few`'s line is read from the table's files by version instead (`scanned`).
+/// the table's columns and its system columns (`_version`, the commit that wrote it, which a view of each key's newest row
+/// orders them by: `rerun::CHANGED`; a row taken away has its own `_row_id` and `_created_at`, and the version and time of
+/// the commit that took it). A range past `few`'s line is read from the table's files by version instead (`scanned`).
 pub(crate) async fn change(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<(datafusion::prelude::DataFrame, Option<datafusion::prelude::DataFrame>)> {
-    use datafusion::prelude::{cast, ident};
+    use datafusion::prelude::ident;
     if !few(lake, input).await? {
         return scanned(lake, input).await;
     }
     let Wrote { added, gone, schema, meta } = wrote(lake, input).await?;
     let ctx = datafusion::prelude::SessionContext::new();
     let mut columns: Vec<_> = meta.logical_columns().iter().map(|(c, _)| ident(c)).collect();
-    columns.push(cast(ident(crate::text::VERSION), datafusion::arrow::datatypes::DataType::Int64).alias(crate::text::VERSION));
+    columns.extend(system_columns(&schema)?);
     let frame = |rows: Vec<RecordBatch>| -> anyhow::Result<datafusion::prelude::DataFrame> {
         let rows = datafusion::datasource::MemTable::try_new(schema.clone(), vec![rows])?;
         Ok(ctx.read_table(Arc::new(rows))?.select(columns.clone())?)
@@ -612,20 +613,40 @@ pub(crate) async fn few(lake: &crate::store::Lake, input: &Input) -> anyhow::Res
     Ok(filed <= logged) // (mostly in files its commits added: by version, the plan's columns of them alone)
 }
 
-/// `change` read from the table's files by version, `_version` in (after, upto] (a commit's rows are those it wrote), with the
-/// old versions its commits put in `{table}$deleted` and the rows file commits took out: lazily, as the plan reads them.
+/// The system columns as `schema`'s rows have them, each NULL where they have none.
+fn system_columns(schema: &datafusion::arrow::datatypes::Schema) -> anyhow::Result<Vec<datafusion::logical_expr::Expr>> {
+    use datafusion::prelude::{cast, ident, lit};
+    crate::sys::columns().into_iter().map(|(c, t)| {
+        let t = crate::answer::dtype(&t)?;
+        Ok(match schema.column_with_name(&c) {
+            Some(_) => cast(ident(&c), t).alias(&c),
+            None => lit(datafusion::common::ScalarValue::try_from(&t)?).alias(&c),
+        })
+    }).collect()
+}
+
+/// `change` read from the table's files by version, as the node reads them (its own work).
 async fn scanned(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<(datafusion::prelude::DataFrame, Option<datafusion::prelude::DataFrame>)> {
+    let Input { table, after, upto, by: By::Commits } = input;
+    let node = crate::auth::Principal::node().scope;
+    let ctx = crate::query::session_for(lake, &version_of(table), "", Some(*upto), &node).await?;
+    by_version(lake, &ctx, table, *after, *upto, &node).await
+}
+
+/// What a session that `by_version` reads `table` in is made for.
+pub(crate) fn version_of(table: &str) -> String { format!("SELECT {} FROM {}", crate::text::VERSION, crate::write::sql_name(table)) }
+
+/// `change`'s rows of `source`, as `ctx` (a session for `version_of` it, as of `upto`, in `scope`) reads the table: those of
+/// `_version` in (after, upto] (a commit's rows are those it wrote), with the old versions its commits put in
+/// `{table}$deleted` and the rows file commits took out: lazily, as the plan reads them.
+pub(crate) async fn by_version(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, source: &str, after: u64, upto: u64, scope: &crate::rights::Scope) -> anyhow::Result<(datafusion::prelude::DataFrame, Option<datafusion::prelude::DataFrame>)> {
     use crate::store::{table_key, TableMeta};
     use crate::text::VERSION;
     use anyhow::Context;
     use datafusion::arrow::datatypes::DataType;
     use datafusion::common::ScalarValue;
     use datafusion::prelude::{cast, ident, lit, DataFrame};
-    let Input { table: source, after, upto, by: By::Commits } = input;
-    let (after, upto) = (*after, *upto);
     let meta: TableMeta = lake.cat.get(&table_key(source)).await?.with_context(|| format!("no table {source}"))?;
-    let node = crate::auth::Principal::node().scope; // (the node's own work)
-    let ctx = crate::query::session_for(lake, &format!("SELECT {VERSION} FROM {}", crate::write::sql_name(source)), "", Some(upto), &node).await?;
     let within = |df: DataFrame| df.filter(ident(VERSION).gt(lit(after as i64)).and(ident(VERSION).lt_eq(lit(upto as i64))));
     let new = within(ctx.table(crate::query::table_ref(source)).await?)?;
     let columns: Vec<(String, DataType)> = meta.logical_columns().iter().map(|(c, _)| Ok((c.clone(), new.schema().field_with_unqualified_name(c)?.data_type().clone()))).collect::<anyhow::Result<_>>()?;
@@ -634,11 +655,7 @@ async fn scanned(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<(da
             true => Ok(cast(ident(c), t.clone()).alias(c)),
             false => Ok(lit(ScalarValue::try_from(t)?).alias(c)), // (a column added since)
         }).collect::<anyhow::Result<Vec<_>>>()?;
-        // (the commit that wrote each row, which a view of each key's newest row orders them by: `rerun::CHANGED`)
-        exprs.push(match df.schema().has_column_with_unqualified_name(VERSION) {
-            true => cast(ident(VERSION), DataType::Int64).alias(VERSION),
-            false => lit(ScalarValue::Int64(None)).alias(VERSION),
-        });
+        exprs.extend(system_columns(df.schema().as_arrow())?);
         Ok(df.select(exprs)?)
     };
     let wrote = pick(new)?;
@@ -652,8 +669,8 @@ async fn scanned(lake: &crate::store::Lake, input: &Input) -> anyhow::Result<(da
     };
     let deleted = crate::sys::deleted(source);
     if let (true, Some(dmeta)) = (meta.changed, lake.cat.get::<TableMeta>(&table_key(&deleted)).await?) {
-        let t = crate::query::table_view_once(lake, &ctx, &deleted, Arc::new(crate::sys::with_sys(&dmeta)), Some(upto), &node).await?;
-        add(pick(within(ctx.read_table(crate::query::named(&ctx, t, &dmeta, false)?)?)?)?)?;
+        let t = crate::query::table_view_once(lake, ctx, &deleted, Arc::new(crate::sys::with_sys(&dmeta)), Some(upto), scope).await?;
+        add(pick(within(ctx.read_table(crate::query::named(ctx, t, &dmeta, false)?)?)?)?)?;
     }
     let out = crate::change::taken_out(lake, source, after, Some(upto)).await?;
     if out.iter().any(|b| b.num_rows() > 0) {

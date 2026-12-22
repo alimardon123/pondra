@@ -1492,12 +1492,25 @@ mod tests {
             assert_eq!(put, [(2, "x".to_string(), versions[0])], "the second run: the update's new version, with its commit");
             assert_eq!(gone, [(2, "b".to_string(), versions[0]), (5, "e".to_string(), versions[1])], "the old version it replaced, and the deleted row, each with the commit that took it away");
             assert_eq!(two.added.iter().chain(&two.gone).map(|b| b.num_rows()).sum::<usize>(), 3, "no other row of the tiered file is read");
-            // (a view's run reads the same rows as frames, in the table's columns and their commit)
+            // (a view's run reads the same rows as frames, in the table's columns and its system ones)
             let (frame, taken) = crate::jobs::change(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap();
             let frame = frame.collect().await.unwrap();
-            assert_eq!(frame[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["id", "v", crate::text::VERSION]);
+            assert_eq!(frame[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), [&["id", "v"][..], &crate::text::NAMES].concat());
             assert_eq!(rows(&frame), put);
-            assert_eq!(rows(&taken.expect("rows taken away").collect().await.unwrap()), gone);
+            let taken = taken.expect("rows taken away").collect().await.unwrap();
+            assert_eq!(rows(&taken), gone);
+            // (a row's own id and first moment, on both sides: what a view groups or cuts by)
+            let own = |b: &[RecordBatch]| -> Vec<(i64, i64, i64)> {
+                let mut all: Vec<_> = b.iter().flat_map(|b| {
+                    let c = |n: &str| cast(b.column_by_name(n).expect(n), &DataType::Int64).unwrap();
+                    let (id, row, made) = (c("id"), c(crate::text::ROW_ID), c(crate::text::CREATED));
+                    (0..b.num_rows()).map(move |i| (id.as_primitive::<Int64Type>().value(i), row.as_primitive::<Int64Type>().value(i), made.as_primitive::<Int64Type>().value(i))).collect::<Vec<_>>()
+                }).collect();
+                all.sort();
+                all
+            };
+            assert_eq!(own(&frame)[0], own(&taken)[0], "the update's row, new and old, is one row");
+            assert!(own(&taken).iter().all(|(_, row, made)| *row > 0 && *made > 0), "{:?}", own(&taken));
             // (a streaming task's shard reads the new rows alone, as the log's readers take them)
             let new = crate::jobs::added(&app.lake, &crate::jobs::Input::commits("t", first, second)).await.unwrap();
             assert_eq!(new.iter().flat_map(|b| b.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>()).collect::<std::collections::BTreeSet<_>>(), ["id".to_string(), "v".to_string()].into());
