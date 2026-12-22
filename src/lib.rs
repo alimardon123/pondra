@@ -112,6 +112,7 @@ mod duck_types;
 mod asks;
 mod friendly;
 mod join_using;
+mod sort_names;
 mod meant;
 mod matcher;
 mod pattern;

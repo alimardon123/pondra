@@ -63,12 +63,10 @@ pub(crate) fn outside(outer: &mut ast::Query) -> bool {
     if !alias.columns.is_empty() {
         return false; // (its columns renamed: q's names aren't the statement's)
     }
-    let Some((keys, hidden)) = keys(inner, &alias.name) else { return false };
+    let Some((keys, hidden)) = keys(inner, Some(&alias.name), false) else { return false };
     if !hidden.is_empty() {
-        let ast::SetExpr::Select(s) = inner.body.as_mut() else { return false };
-        s.projection.extend(hidden.iter().map(|(name, expr)| ast::SelectItem::ExprWithAlias { expr: expr.clone(), alias: ast::Ident::new(name) }));
         let [ast::SelectItem::Wildcard(w)] = select.projection.as_mut_slice() else { return false };
-        w.opt_exclude = Some(ast::ExcludeSelectItem::Multiple(hidden.iter().map(|(name, _)| ast::ObjectName::from(vec![ast::Ident::new(name)])).collect()));
+        w.opt_exclude = hide(inner, hidden);
     }
     outer.order_by = Some(ast::OrderBy { kind: keys, interpolate: None });
     true
@@ -85,9 +83,26 @@ fn bare(s: &ast::Select) -> bool {
         && s.value_table_mode.is_none()
 }
 
-/// q's ORDER BY said over its columns (each key qualified by the derived table's `alias`), and the keys to select under a
-/// name of their own. None: it has none, or one can't be said outside (the module's doc).
-fn keys(q: &ast::Query, alias: &ast::Ident) -> Option<(ast::OrderByKind, Vec<(String, ast::Expr)>)> {
+/// A key without the parentheses around it: `ORDER BY (x)` is `ORDER BY x`.
+pub(crate) fn bare_key(mut e: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Nested(x) = e {
+        e = x;
+    }
+    e
+}
+
+/// `hidden` (`keys`) selected by q too, each under its name: what a `*` over q leaves out.
+pub(crate) fn hide(q: &mut ast::Query, hidden: Vec<(String, ast::Expr)>) -> Option<ast::ExcludeSelectItem> {
+    let ast::SetExpr::Select(s) = q.body.as_mut() else { return None };
+    let names = hidden.iter().map(|(name, _)| ast::ObjectName::from(vec![ast::Ident::new(name)])).collect();
+    s.projection.extend(hidden.into_iter().map(|(name, expr)| ast::SelectItem::ExprWithAlias { expr, alias: ast::Ident::new(name) }));
+    Some(ast::ExcludeSelectItem::Multiple(names))
+}
+
+/// q's ORDER BY said over its columns (each key qualified by the derived table's `alias`, if it has one), and the keys to
+/// select under a name of their own. None: it has none, or one can't be said outside (the module's doc). `list_reads_aliases`:
+/// an item of q's list may still read the alias of one before it (`friendly.rewrite` is yet to come), so a key may too.
+pub(crate) fn keys(q: &ast::Query, alias: Option<&ast::Ident>, list_reads_aliases: bool) -> Option<(ast::OrderByKind, Vec<(String, ast::Expr)>)> {
     let order = q.order_by.as_ref()?;
     if order.interpolate.is_some() {
         return None;
@@ -115,15 +130,21 @@ fn keys(q: &ast::Query, alias: &ast::Ident) -> Option<(ast::OrderByKind, Vec<(St
         ast::SelectItem::ExprWithAlias { alias, .. } => Some(alias),
         _ => None,
     }).collect());
-    // (a hidden key may be selected only beside the rows as q makes them: no DISTINCT, no set operation)
-    let can_hide = select.is_some_and(|s| s.distinct.is_none());
+    // (a hidden key may be selected only beside the rows as q makes them: no DISTINCT, no set operation, no GROUP BY ALL,
+    // which would group by it)
+    let can_hide = select.is_some_and(|s| s.distinct.is_none() && !matches!(s.group_by, ast::GroupByExpr::All(_)));
     let same = |a: &ast::Ident, b: &ast::Ident| crate::text::ident(a) == crate::text::ident(b);
-    let column = |name: &ast::Ident| ast::Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]);
+    let column = |name: &ast::Ident| match alias {
+        Some(alias) => ast::Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]),
+        None => ast::Expr::Identifier(name.clone()),
+    };
     let (mut said, mut hidden) = (vec![], vec![]);
     for item in items {
-        let expr = match &item.expr {
+        let expr = match bare_key(&item.expr) {
             // (a position: the same column outside, since the hidden keys come after q's own)
             e @ ast::Expr::Value(v) if matches!(v.value, ast::Value::Number(..)) => e.clone(),
+            // (DuckDB's `#2`, which `friendly.rewrite` makes one)
+            e if crate::friendly::position(e).is_some() => crate::friendly::number(crate::friendly::position(e)?),
             ast::Expr::Identifier(i) if named.iter().any(|(n, _)| same(n, i)) => column(i),
             // (DuckDB's `ORDER BY ALL`, as GenericDialect reads it: a word, which a pass of its own may take; left as it is)
             ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("all") => return None,
@@ -140,7 +161,7 @@ fn keys(q: &ast::Query, alias: &ast::Ident) -> Option<(ast::OrderByKind, Vec<(St
                         });
                         found
                     };
-                    if !can_hide || shadows(e) {
+                    if !can_hide || !list_reads_aliases && shadows(e) {
                         return None;
                     }
                     let name = format!("{HIDDEN}_{}", hidden.len());

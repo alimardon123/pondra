@@ -197,6 +197,7 @@ columnar base
 interval_math base
 interval_text base
 join_using engine
+sort_names engine
 meant engine
 pg_arrays engine
 pg_matches engine
