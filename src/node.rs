@@ -17364,6 +17364,47 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// SET CONSTRAINTS, as Postgres 16 answers it over constraints none of which is DEFERRABLE: IMMEDIATE is done already, DEFERRED
+    /// by name is refused, and so is a name none has. ALL DEFERRED says that nothing is.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_constraints_says_what_is_true_of_each() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        client.ask(r#"CREATE TABLE t (a INT, CONSTRAINT positive CHECK (a > 0), CONSTRAINT "One" UNIQUE (a))"#).await;
+        let outside = "N 25P01 SET CONSTRAINTS can only be used in transaction blocks";
+        assert_eq!(client.ask("SET CONSTRAINTS ALL IMMEDIATE").await, [outside, "C SET CONSTRAINTS", "Z I"]);
+        assert_eq!(client.ask("SET CONSTRAINTS ALL DEFERRED").await, [outside, "C SET CONSTRAINTS", "Z I"]);
+        client.ask("BEGIN").await;
+        for sql in ["SET CONSTRAINTS ALL IMMEDIATE", r#"set constraints positive, public."One" immediate;"#] {
+            assert_eq!(client.ask(sql).await, ["C SET CONSTRAINTS", "Z T"], "{sql}");
+            assert!(client.prepared(sql).await.iter().any(|m| m == "C SET CONSTRAINTS"), "{sql}, prepared");
+        }
+        let said = client.ask("SET CONSTRAINTS ALL DEFERRED").await;
+        assert!(said[0].starts_with("N 00000 SET CONSTRAINTS ALL DEFERRED: no constraint here is DEFERRABLE") && said[1..] == ["C SET CONSTRAINTS", "Z T"], "{said:?}");
+        client.ask("CREATE TABLE own (a INT, CONSTRAINT its_own UNIQUE (a))").await;
+        assert_eq!(client.ask("SET CONSTRAINTS its_own IMMEDIATE").await, ["C SET CONSTRAINTS", "Z T"], "a table of its transaction");
+        client.ask("ROLLBACK").await;
+        for (sql, refused) in [
+            ("SET CONSTRAINTS nope IMMEDIATE", r#"E 42704 constraint "nope" does not exist"#),
+            ("SET CONSTRAINTS positive, nope IMMEDIATE", r#"E 42704 constraint "nope" does not exist"#),
+            ("SET CONSTRAINTS one IMMEDIATE", r#"E 42704 constraint "one" does not exist"#),
+            ("SET CONSTRAINTS its_own IMMEDIATE", r#"E 42704 constraint "its_own" does not exist"#),
+            (r#"SET CONSTRAINTS "One" DEFERRED"#, r#"E 42809 constraint "One" is not deferrable"#),
+            ("SET CONSTRAINTS nosuch.positive IMMEDIATE", r#"E 3F000 schema "nosuch" does not exist"#),
+            ("SET CONSTRAINTS ALL", "E 42601 "),
+            ("SET CONSTRAINTS ALL, positive IMMEDIATE", "E 42601 "),
+        ] {
+            client.ask("BEGIN").await;
+            let said = client.ask(sql).await;
+            assert!(said[0].starts_with(refused), "{sql}: {said:?}");
+            client.ask("ROLLBACK").await;
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// A name no setting has is refused everywhere one is named (42704), and one with a dot is a setting of the client's own,
     /// kept as given: what row-level security in Postgres reads its tenant by.
     #[cfg(unix)]

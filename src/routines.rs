@@ -1498,6 +1498,10 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
                 Box::pin(crate::txn::lock_tables(app, &tables, nowait)).await?;
                 Ok(Answer::done(j!({"command": "LOCK TABLE"})).kinded(crate::answer::Kind::new("LOCK TABLE"), None))
             }
+            crate::set::Done::Constraints { names, deferred } => {
+                Box::pin(crate::txn::constraints_set(app, &names, deferred, &who.scope)).await?;
+                Ok(Answer::done(j!({"command": "SET CONSTRAINTS"})).kinded(crate::answer::Kind::new("SET CONSTRAINTS"), None))
+            }
             crate::set::Done::Run(sql) => {
                 let sql = expand(&app.lake, &sql, &who.scope).await?; // (as if sent: a `pondra.diff_steps` call its PREPARE left is answered in this statement, `diff::rewrite`)
                 // (the statement it runs meets the transaction's gate as one sent does, which saw only the EXECUTE: READ

@@ -1576,7 +1576,6 @@ follow this table, as the node lists them.
 | a `FOREIGN KEY` or `REFERENCES` without `NOT ENFORCED` | refused: a reference is checked by the child's writes (`NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]`), never enforced on its parent |
 | `UNIQUE NULLS NOT DISTINCT` | a parser error: `Expected: ',' or ')' after column definition, found: NULLS` |
 | `DEFERRABLE` | refused: `DEFERRABLE: a constraint is checked at each statement; leave it out, as it is by default` |
-| `ALTER TABLE … ADD PRIMARY KEY` | refused: `a table's key is made with it (CREATE TABLE … PRIMARY KEY)`; `PRIMARY KEY (…) NOT ENFORCED` adds it as a fact |
 | `POST /append`, `COPY … FROM STDIN`, Kafka, Flight or another engine's commit into a table with a `UNIQUE` | refused, by name: only SQL's writes are checked on the leader |
 | `CREATE UNIQUE INDEX` on an expression, or with `WHERE` or `INCLUDE`; `CREATE INDEX … USING hnsw \| ivfflat \| bm25` | refused by name ([Indexes](#indexes): a unique index on columns is a `UNIQUE` constraint; any other index is kept, nothing is built) |
 | `SAVEPOINT` or `RELEASE` outside a transaction | refused (`25P01`): `SAVEPOINT can only be used in transaction blocks` |

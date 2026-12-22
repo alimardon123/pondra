@@ -3220,6 +3220,28 @@ pub fn mark_locked() {
     with_txn(|t| t.locked = true);
 }
 
+/// The constraints a `SET CONSTRAINTS` names (`set::constraints`), as Postgres asks for them: each is there (42704), in its schema
+/// or in one of the session's path, and none is deferred, as none here is DEFERRABLE (42809; `rules::create` refuses one that says
+/// so). IMMEDIATE is what each is already. Read from Postgres's catalog, which has this transaction's own tables too.
+pub async fn constraints_set(app: &crate::app::App, names: &[ObjectName], deferred: bool, scope: &crate::rights::Scope) -> Result<()> {
+    use crate::text::plain_lit;
+    for name in names {
+        let full = crate::text::object(name);
+        let (within, short) = match full.rsplit_once('.') {
+            Some((schema, short)) => (format!("connamespace = {}::regnamespace", plain_lit(&crate::objects::ident(schema))), short),
+            None => ("pg_table_is_visible(conrelid)".to_string(), full.as_str()),
+        };
+        let found = app.query(&format!("SELECT 1 FROM pg_constraint WHERE conname = {} AND {within}", plain_lit(short)), None, scope).await?;
+        if !found.iter().any(|b| b.num_rows() > 0) {
+            return Err(crate::codes::coded("42704", format!("constraint \"{short}\" does not exist")));
+        }
+        if deferred {
+            return Err(crate::codes::coded("42809", format!("constraint \"{short}\" is not deferrable")));
+        }
+    }
+    Ok(())
+}
+
 /// `LOCK TABLE` in a mode that keeps itself out (`set::lock`): each table's name is locked for this session's transaction, as a
 /// row's is (`locks::resources`: a row's lock names its key too), until it ends. So another session's LOCK of the table in such
 /// a mode waits, as `lock_timeout` or NOWAIT says; its reads and writes ask no such lock, which the notice says. A Query of

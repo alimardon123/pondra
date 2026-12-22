@@ -1105,6 +1105,9 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), crate::text::list_of(&exprs.iter().flat_map(cluster_names).collect::<Vec<_>>()))], false),
             // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`)
             [ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if !crate::constraints::informational(&p.characteristics) => {
+                if let Err(e) = crate::rules::create::deferred(&p.characteristics) {
+                    return Some(Stmt::of_error(&e, format!("{e:#}")));
+                }
                 match p.columns.iter().map(|i| match &i.column.expr { ast::Expr::Identifier(c) => Some(ident(c)), _ => None }).collect::<Option<Vec<_>>>() {
                     Some(key) if !key.is_empty() => Stmt::AddKey(object(&a.name), key, p.name.as_ref().map(ident).unwrap_or_default()),
                     _ => Stmt::Invalid("ADD PRIMARY KEY: a key is on columns, named".into()),

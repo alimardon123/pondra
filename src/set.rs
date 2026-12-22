@@ -32,7 +32,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::logical_expr::{LogicalPlan, SetVariable, Statement as Plan};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, Reset, Set, Statement, Value, VisitorMut};
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
+use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
 use std::ops::ControlFlow;
 
 pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: a Postgres connection's, the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _), or a script's (send it with the statements that use it)";
@@ -144,6 +144,29 @@ async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Resul
     Ok(names)
 }
 
+/// `SET CONSTRAINTS ALL | name [, …] DEFERRED | IMMEDIATE`, which sqlparser doesn't read: the constraints it names (none: ALL), and
+/// whether it defers them. Django sends ALL IMMEDIATE, then ALL DEFERRED, to have what waits checked now: nothing waits here. None:
+/// another statement.
+fn constraints(sql: &str) -> Result<Option<(Vec<ast::ObjectName>, bool)>> {
+    if !crate::text::begins(&crate::text::first_words(sql, 2), &["SET", "CONSTRAINTS"]) {
+        return Ok(None);
+    }
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
+    p.next_token();
+    p.next_token();
+    if matches!(p.peek_token().token, Token::Eq) || p.peek_keyword(Keyword::TO) {
+        return Ok(None); // (`SET constraints = …`: a setting's, which no one has)
+    }
+    let names = match p.parse_keyword(Keyword::ALL) {
+        true => vec![],
+        false => p.parse_comma_separated(|p| p.parse_object_name(false))?,
+    };
+    let mode = p.expect_one_of_keywords(&[Keyword::DEFERRED, Keyword::IMMEDIATE])?;
+    let _ = p.consume_token(&Token::SemiColon);
+    p.expect_token(&Token::EOF)?;
+    Ok(Some((names, mode == Keyword::DEFERRED)))
+}
+
 /// What a VACUUM says it did (`statement`).
 const VACUUMED: &str = "VACUUM: nothing to do here, as each table's upkeep (compaction, tiering) runs on its own; CHECKPOINT writes every table's log into Parquet now";
 
@@ -209,6 +232,7 @@ fn listed(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
 pub enum Done {
     Said(Kind), // (its command tag)
     Lock { tables: Vec<String>, nowait: bool }, // a `LOCK TABLE` whose tables' names the transaction is to lock (`txn::lock_tables`)
+    Constraints { names: Vec<ast::ObjectName>, deferred: bool }, // a `SET CONSTRAINTS`, whose names are looked for (`txn::constraints_set`)
     Run(String),        // an `EXECUTE`: this statement, run as if sent (the front reads it: a diff call its PREPARE left is answered there)
 }
 
@@ -250,6 +274,14 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     if crate::text::head(sql) == "unlisten" {
         Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql)?;
         return Ok(Done::Said(Kind::new("UNLISTEN")));
+    }
+    if let Some((names, deferred)) = constraints(sql)? {
+        if crate::temp::here().is_none_or(|n| crate::txn::lone(&n)) {
+            crate::routines::heard(crate::answer::Notice { code: "25P01", ..crate::answer::Notice::warning("SET CONSTRAINTS can only be used in transaction blocks") });
+        } else if deferred && names.is_empty() {
+            crate::routines::heard(crate::answer::Notice::notice("SET CONSTRAINTS ALL DEFERRED: no constraint here is DEFERRABLE, so each is checked at its statement, as before"));
+        }
+        return Ok(Done::Constraints { names, deferred });
     }
     // (sqlparser reads it as the PREPARE of a statement named so; what would end one, COMMIT PREPARED, is refused by name too)
     if crate::text::head(sql) == "prepare" && matches!(&crate::text::first_words(sql, 3)[..], [_, transaction, id] if transaction == "TRANSACTION" && id.starts_with('\'')) {
