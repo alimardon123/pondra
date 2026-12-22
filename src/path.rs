@@ -902,6 +902,16 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// A column a table is made with, or is given: its type, and the table it REFERENCES.
+    fn column(&mut self, col: &mut ast::ColumnDef) {
+        self.ty(&mut col.data_type);
+        for o in col.options.iter_mut() {
+            if let ast::ColumnOption::ForeignKey(f) = &mut o.option {
+                self.name(&mut f.foreign_table, Fam::Relation, false); // (the parent is placed as a table's name is)
+            }
+        }
+    }
+
     /// `GRANT … ON TABLE t` and the sequences, which are relations too.
     fn grants(&mut self, objects: Option<&mut GrantObjects>) {
         if let Some(GrantObjects::Tables(names) | GrantObjects::Sequences(names)) = objects {
@@ -1031,14 +1041,7 @@ impl VisitorMut for Walk<'_> {
                 if !c.temporary {
                     self.name(&mut c.name, Fam::Relation, true);
                 }
-                for col in c.columns.iter_mut() {
-                    self.ty(&mut col.data_type);
-                    for o in col.options.iter_mut() {
-                        if let ast::ColumnOption::ForeignKey(f) = &mut o.option {
-                            self.name(&mut f.foreign_table, Fam::Relation, false); // (REFERENCES p: the parent is placed as a table's name is)
-                        }
-                    }
-                }
+                c.columns.iter_mut().for_each(|col| self.column(col));
                 for k in c.constraints.iter_mut() {
                     if let ast::TableConstraint::ForeignKey(f) = k {
                         self.name(&mut f.foreign_table, Fam::Relation, false);
@@ -1091,8 +1094,13 @@ impl VisitorMut for Walk<'_> {
             Statement::AlterTable(a) => {
                 self.name(&mut a.name, Fam::Relation, false);
                 for op in a.operations.iter_mut() {
-                    if let ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::ForeignKey(f), .. } = op {
-                        self.name(&mut f.foreign_table, Fam::Relation, false); // (ADD FOREIGN KEY … REFERENCES p: the parent is placed too)
+                    match op {
+                        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::ForeignKey(f), .. } => {
+                            self.name(&mut f.foreign_table, Fam::Relation, false); // (ADD FOREIGN KEY … REFERENCES p: the parent is placed too)
+                        }
+                        ast::AlterTableOperation::AddColumn { column_def, .. } => self.column(column_def),
+                        ast::AlterTableOperation::AlterColumn { op: ast::AlterColumnOperation::SetDataType { data_type, .. }, .. } => self.ty(data_type),
+                        _ => {}
                     }
                 }
             }
@@ -1492,6 +1500,12 @@ mod tests {
         assert!(rewrite(&crm, &has, "CREATE TABLE orders (c INT REFERENCES customers NOT ENFORCED)").contains("REFERENCES crm.customers"), "a column's parent");
         assert!(rewrite(&crm, &has, "CREATE TABLE orders (c INT, FOREIGN KEY (c) REFERENCES customers (id) NOT ENFORCED)").contains("REFERENCES crm.customers"), "a table's parent");
         assert!(rewrite(&crm, &has, "ALTER TABLE orders ADD FOREIGN KEY (c) REFERENCES customers (id) NOT ENFORCED").contains("REFERENCES crm.customers"), "ALTER's parent");
+        assert!(rewrite(&crm, &has, "ALTER TABLE orders ADD COLUMN d INT REFERENCES customers NOT ENFORCED").contains("REFERENCES crm.customers"), "an added column's parent");
+        // (and a column's type, made with its table, added to it or changed)
+        let has = world(&[(Fam::Type, "lake", "crm.mood")], &[]);
+        for sql in ["CREATE TABLE t (m mood)", "ALTER TABLE t ADD COLUMN m mood", "ALTER TABLE t ALTER COLUMN m TYPE mood"] {
+            assert_eq!(rewrite(&crm, &has, sql), sql.replace("TABLE t", "TABLE crm.t").replace(" mood", " crm.mood"), "{sql}");
+        }
     }
 
     #[test]
