@@ -12,8 +12,8 @@
 //! memory is read from Parquet as before, instead of being churned through the cache. The loads a scan
 //! starts wait for its query: the files the scan's plan reads carry a gate (`gated`), and the loads start
 //! when the last copy of those files goes, with the query's plan, so no query pays for the loads it
-//! starts, and a concurrent scan of the same file starts no second load (`busy`). A column of whole numbers takes the
-//! bytes each batch's values need, not its type's (`narrow`), so the same memory holds two to sixteen times the rows.
+//! starts, and a concurrent scan of the same file starts no second load (`busy`). A column of numbers takes the bytes each
+//! batch's values need, not its type's (`narrow`), so the same memory holds two to sixteen times the rows.
 //!
 //! A lake held in memory (`memory://`) is different: its files are in memory already, so it loads a file on its
 //! first read, not its second. Once the first query's loads have started and run, every file it holds
@@ -88,6 +88,7 @@ struct Col {
 struct Column {
     of: DataType,
     arrays: Vec<ArrayRef>,
+    from: Vec<crate::narrow::Base>, // (what each batch's values are from)
     ranges: Option<crate::scan::Bounds>,
     sizes: Sizes,
 }
@@ -96,13 +97,14 @@ impl Column {
     /// The column of type `of` whose batches are `arrays`, all of that type.
     fn new(of: &DataType, arrays: Vec<ArrayRef>) -> Column {
         let ranges = crate::scan::bounds(&arrays);
-        let arrays = whole(crate::narrow::narrow(arrays, ranges.as_ref()));
+        let (arrays, from) = crate::narrow::narrow(arrays, ranges.as_ref());
+        let arrays = whole(arrays);
         let sizes = Sizes::of(&arrays, of);
-        Column { of: of.clone(), arrays, ranges, sizes }
+        Column { of: of.clone(), arrays, from, ranges, sizes }
     }
 
     /// Its `i`-th batch, as a query reads it.
-    fn batch(&self, i: usize) -> Result<ArrayRef, datafusion::arrow::error::ArrowError> { crate::narrow::wide(&self.arrays[i], &self.of, self.ranges.as_ref(), i) }
+    fn batch(&self, i: usize) -> Result<ArrayRef, datafusion::arrow::error::ArrowError> { crate::narrow::wide(&self.arrays[i], &self.of, self.from[i]) }
 
     fn bytes(&self) -> usize { self.sizes.total() }
 }
@@ -1775,7 +1777,7 @@ mod tests {
     #[test]
     fn a_take_back_leaves_the_columns_a_query_holds() {
         let column = |t: DataType, from: i64| datafusion::arrow::compute::cast(&(Arc::new(Int64Array::from_iter_values(from..from + 10_000)) as ArrayRef), &t).unwrap();
-        for (t, narrow) in [(DataType::Float64, false), (DataType::Int64, true)] {
+        for (t, narrow) in [(DataType::Float32, false), (DataType::Int64, true)] {
             let hot = Hot { max: 1 << 30, own: false, memory: false, state: Default::default(), slot: tokio::sync::Semaphore::new(1) };
             let fields: Vec<FieldRef> = vec![Arc::new(Field::new("i", t.clone(), true))];
             for (file, from) in [("data/t/a.parquet", 0i64), ("data/t/b.parquet", 10_000)] {
@@ -1783,7 +1785,7 @@ mod tests {
             }
             let schema = Arc::new(Schema::new(vec![fields[0].as_ref().clone()]));
             let each = hot.usage().0 / 2;
-            assert!(each > 0 && narrow == (each < 40_000), "{t}: two bytes a number held narrow, eight a float: {each}");
+            assert!(each > 0 && narrow == (each < 40_000), "{t}: two bytes a number held narrow, four a float: {each}");
             let held = hot.get("data/t/a.parquet", &schema).expect("held"); // (a scan of a, running)
             assert_eq!(hot.trim(usize::MAX), each, "{t}: b's column alone");
             assert_eq!(hot.usage().0, each);

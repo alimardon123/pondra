@@ -107,7 +107,7 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
 /// The log's segments with rows of a table, before any row is read: by number, oldest first, the newest segment the look
 /// saw (`tail_segments`), and the table's entry.
 struct Listed {
-    segs: Vec<(u64, Arc<crate::log::Segment>)>,
+    segs: Vec<(u64, Arc<crate::store::Segment>)>,
     seen: u64,
     meta: Option<Arc<TableMeta>>,
 }
@@ -328,7 +328,8 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
     loop {
         let of = (after, (keyed, sys, s.fields().clone()));
         let (kept, most) = {
-            let mut tails = tails_of(lake).lock().unwrap();
+            let tails = tails_of(lake);
+            let mut tails = tails.lock().unwrap();
             (tails.get(table).and_then(|forms| forms.iter().find(|t| t.of == of).cloned()), tails.most())
         };
         if let (Some(t), Some(u)) = (&kept, upto) {

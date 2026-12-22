@@ -180,7 +180,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 533. **A held batch reads as it was, at every width** (`narrow::narrow`, `wide`; ADR-091): a batch of whole numbers (integers,
    dates, times, decimals) is held as distances from its least value in one, two or four bytes, by its own `scan::bounds`,
    and made wide as a scan gives it out. A distance is taken in the type's own width, unsigned, so the ends of a type
-   don't wrap to a small one, and a batch that needs more than four bytes stays as it was. The statistics count the wide
+   don't wrap to a small one, and a batch that needs more than four bytes stays as it was. A batch of doubles is held as counts
+   (`PARTS`) only where every one of them reads back bit for bit: a NaN, a -0.0 or a double beside its decimal leaves it as it
+   was (`doubles_that_are_decimals_are_held_as_counts`). The statistics count the wide
    bytes (`hot::Sizes::more`): the planner's sides are what a query holds. `narrow::tests::a_batch_held_narrow_is_read_as_it_was`
    (i64's and u64's ends, a decimal's distance of 2^64), `hot::tests::statistics_count_from_the_held_sizes_what_the_listed_batches_hold`.
 534. **Log rows read in some of their columns are never kept as the table's rows** (`query::tail_bounded`, `Lake::segment_columns`).
