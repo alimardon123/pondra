@@ -7,7 +7,7 @@
 use crate::text::{ident, object};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Column, Table};
 
@@ -29,10 +29,10 @@ pub fn informational(c: &Option<ast::ConstraintCharacteristics>) -> bool { match
 /// (columns by SQL's names), named as Postgres names them when they aren't: `{table}_{columns}_key`,
 /// `{table}_pkey`, `{table}_{columns}_fkey`. `links`: each FOREIGN KEY's ON VIOLATION by its name, as `listed` read it
 /// (`carried`); one not among them is Keep (counted).
-pub fn constraints_of(c: &ast::CreateTable, table: &str, links: &[(String, crate::rules::OnViolation)]) -> Result<Vec<Constraint>> { constraints_beside(c, table, links, vec![]) }
+pub fn constraints_of(c: &ast::CreateTable, table: &str, links: &[(String, crate::rules::OnViolation)]) -> Result<Vec<Constraint>> { constraints_beside(c, table, links, HashMap::new()) }
 
 /// `constraints_of`, beside the table's checks and its key, whose `names` they can't take, each with whether it is an index's.
-fn constraints_beside(c: &ast::CreateTable, table: &str, links: &[(String, crate::rules::OnViolation)], mut names: Vec<(String, bool)>) -> Result<Vec<Constraint>> {
+fn constraints_beside(c: &ast::CreateTable, table: &str, links: &[(String, crate::rules::OnViolation)], mut names: HashMap<String, bool>) -> Result<Vec<Constraint>> {
     let mut out: Vec<(bool, Constraint)> = vec![]; // (whether the statement names it, and it)
     for col in &c.columns {
         let one = vec![crate::text::ident(&col.name)];
@@ -58,15 +58,15 @@ fn constraints_beside(c: &ast::CreateTable, table: &str, links: &[(String, crate
     let keys = c.columns.iter().flat_map(|c| &c.options).filter(|o| matches!(o.option, ast::ColumnOption::PrimaryKey(_))).count() + c.constraints.iter().filter(|k| matches!(k, ast::TableConstraint::PrimaryKey(_))).count();
     ensure!(keys <= 1, "multiple primary keys for table \"{table}\" are not allowed"); // (two columns' PRIMARY KEYs made one key of both)
     // (one named here goes past the FOREIGN KEYs' given names too: `listed` writes a name for each said ON VIOLATION)
-    let written: Vec<String> = out.iter().filter(|(named, k)| *named && k.kind == Kind::ForeignKey).map(|(_, k)| k.name.clone()).collect();
+    let written: HashSet<String> = out.iter().filter(|(named, k)| *named && k.kind == Kind::ForeignKey).map(|(_, k)| k.name.clone()).collect();
     for (named, k) in out.iter_mut() {
         let index = an_index(k);
-        match (*named, names.iter().find(|(n, _)| *n == k.name)) {
-            (true, Some((_, other))) => return Err(name_taken(table, &k.name, index && *other)),
+        match (*named, names.get(&k.name)) {
+            (true, Some(other)) => return Err(name_taken(table, &k.name, index && *other)),
             (true, None) => {}
-            (false, _) => k.name = crate::rules::free_name(&k.name, &|n| written.iter().any(|w| w == n) || names.iter().any(|(m, _)| m == n)),
+            (false, _) => k.name = crate::rules::free_name(&k.name, &|n| written.contains(n) || names.contains_key(n)),
         }
-        names.push((k.name.clone(), index));
+        names.insert(k.name.clone(), index);
     }
     Ok(out.into_iter().map(|(_, k)| k).collect())
 }
@@ -735,17 +735,18 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     }
     let mut d = Declared { key, key_name, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
     d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.rsplit_once(':')).map(|(c, f)| (crate::text::unquoted(c), f.into())).collect(); // (the last `:`: a column's name may hold one, a function's never)
-    // (the key is named after the checks, and the rest after both, as Postgres does: one it names itself goes past the names taken)
-    let mut names: Vec<(String, bool)> = d.checks.iter().map(|(n, _)| (n.clone(), false)).collect();
+    // (the key is named after the checks, those that keep or leave out a row among them, and the rest after both, as Postgres
+    // does: one it names itself goes past the names taken)
+    let mut names: HashMap<String, bool> = d.checks.iter().map(|(n, _)| n).chain(d.expect.iter().map(|e| &e.name)).map(|n| (n.clone(), false)).collect();
     if !d.key.is_empty() {
         let called = crate::table_record::pkey(&d.key_name, &table);
-        if names.iter().any(|(n, _)| *n == called) {
+        if names.contains_key(&called) {
             if !d.key_name.is_empty() {
                 return Err(name_taken(&table, &called, false));
             }
-            d.key_name = crate::rules::free_name(&called, &|n| names.iter().any(|(m, _)| m == n));
+            d.key_name = crate::rules::free_name(&called, &|n| names.contains_key(n));
         }
-        names.push((crate::table_record::pkey(&d.key_name, &table), true));
+        names.insert(crate::table_record::pkey(&d.key_name, &table), true);
     }
     d.constraints = constraints_beside(c, &table, &links, names).map_err(definition)?;
     Ok(d)
@@ -1314,7 +1315,7 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 32] = [
+    const REFUSED: [(&str, &str, &str); 33] = [
         ("CREATE TABLE t (a INT) ON COMMIT DELETE ROWS", "42P16", "ON COMMIT can only be used on temporary tables"),
         ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a FOREIGN KEY is taken NOT ENFORCED"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
@@ -1345,6 +1346,7 @@ mod tests {
         ("CREATE TABLE t (a INT, b INT, CONSTRAINT x UNIQUE (b), CONSTRAINT x CHECK (a > 1))", "42710", "constraint \"x\" for relation \"t\" already exists"),
         ("CREATE TABLE t (a INT, b INT, CONSTRAINT x PRIMARY KEY (b), CONSTRAINT x CHECK (a > 1))", "42710", "constraint \"x\" for relation \"t\" already exists"),
         ("CREATE TABLE t (a INT, b INT, CONSTRAINT x UNIQUE (a), CONSTRAINT x FOREIGN KEY (b) REFERENCES s (x) NOT ENFORCED)", "42710", "constraint \"x\" for relation \"t\" already exists"),
+        ("CREATE TABLE t (a INT, b INT, CONSTRAINT x PRIMARY KEY (b), CONSTRAINT x EXPECT (a > 1))", "42710", "constraint \"x\" for relation \"t\" already exists"),
         // (MySQL's index in the list was dropped, and nothing said)
         ("CREATE TABLE t (a INT, b INT, INDEX (a, b))", "0A000", "INDEX (a, b) is MySQL's: write CREATE INDEX ON t (a, b)"),
         ("CREATE TABLE t (a INT, KEY k USING BTREE (a))", "0A000", "write CREATE INDEX k ON t (a)"),
@@ -1473,6 +1475,9 @@ mod tests {
         // (the key and a UNIQUE too, past the names the checks have: both had a name one of those was given)
         let d = declared(&create("CREATE TABLE t (a INT PRIMARY KEY, b INT UNIQUE, CONSTRAINT t_pkey CHECK (b > 0), CONSTRAINT t_b_key CHECK (b > 1))")).unwrap();
         assert_eq!((d.key_name.as_str(), d.constraints[0].name.as_str()), ("t_pkey1", "t_b_key1"));
+        // (one that keeps or leaves out a row has its name as a CHECK does: the key and it had one name, and the UNIQUE was refused)
+        let d = declared(&create("CREATE TABLE t (a INT PRIMARY KEY, b INT UNIQUE, CONSTRAINT t_pkey EXPECT (b > 0), CONSTRAINT t_b_key CHECK (b > 1) ON VIOLATION DROP ROW)")).unwrap();
+        assert_eq!((d.key_name.as_str(), d.constraints[0].name.as_str(), d.expect.len()), ("t_pkey1", "t_b_key1", 2));
     }
 
     /// A table's checks as its leader takes them: each holds of one row, those that keep or leave out a row are named apart
