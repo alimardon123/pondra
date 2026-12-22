@@ -3,7 +3,7 @@
 //! `Attempt`, which owns what each door did by copy before:
 //! - the lock: past ten failures a minute for an address and a name, that pair is refused at once, the right password
 //!   too (`auth::guessing`);
-//! - whom it signs in (`users::who_at`; a token as the password signs in the token's principal, whatever the name);
+//! - whom it signs in (`users::who_or_why`; a token as the password signs in the token's principal, whatever the name);
 //! - a refused password counted against that address and name (a token sent as the password is no guess at one, as it is
 //!   never checked as one: not counted, invariant 381);
 //! - 400 ms before every refusal, so a guess costs time at every door alike;
