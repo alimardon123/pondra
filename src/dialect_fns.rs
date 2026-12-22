@@ -45,7 +45,6 @@ pub(crate) static OURS: &[RefusedName] = &[
     ours("stuff", "{} is SQL Server's: write overlay(s PLACING x FROM start FOR n)"),
     ours("patindex", "{} is SQL Server's: write regexp_instr(s, re), a regular expression in place of LIKE's % and _"),
     ours("datename", "{} is SQL Server's: write to_char(d, '%B') for a month's name, or dayname(d) for a weekday's"),
-    ours("regexp_substr", "{} is Snowflake's: write regexp_extract(s, re)"),
 ];
 
 /// A planning error that names a function the session hasn't, with Pondra's hint in place of DataFusion's (pcli1202 C3):
@@ -122,7 +121,7 @@ pub const NAMES: &[&str] = &[
     "days_in_month", "make_timestamptz", "current_localtime", "get_current_time", "current_localtimestamp",
     "get_current_timestamp", "transaction_timestamp", "statement_timestamp", "ago", "add", "subtract", "multiply", "fdiv",
     "fmod", "hive_partition_component", "from_hex", "bin", "encode", "decode", "generate_subscripts",
-    "regexp_split_to_table", "map_contains_value", "map_contains_entry", "array_construct", "array_size",
+    "regexp_split_to_table", "map_contains_value", "map_contains_entry", "array_construct", "array_fill", "array_size",
     "object_construct", "isnull", "ifnull", "nvl", "nvl2", "charindex", "try_convert", "getdate", "sysdatetime", "eomonth", "date_part",
     "datepart", "date_trunc", "datetrunc", "date_diff", "datediff", "date_sub", "datesub", "curdate",
     "unix_timestamp", "unix_seconds", "timestamp_seconds", "str_to_date", "date_format", "format", "timestampdiff",
@@ -251,6 +250,11 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             format!("CASE {}{other} END", pairs.join(" "))
         }
         ("array_construct", _) => format!("make_array({})", list(a)),
+        // (Postgres's array of an array's dimensions, each an argument: how deep the answer nests is in the call)
+        ("array_fill", 2) => match a[1] {
+            Expr::Array(d) if !d.elem.is_empty() => format!("pondra_array_fill({}, {})", t[0], list(&d.elem.iter().collect::<Vec<_>>())),
+            _ => format!("pondra_array_fill({}, {})", t[0], t[1]),
+        },
         ("array_size", 1) => format!("array_length({})", t[0]),
         // (a pair whose value is NULL is left out, as Snowflake leaves it)
         ("object_construct", n) if n % 2 == 0 => format!("json_strip_nulls(json_build_object({}))", list(a)),

@@ -20,7 +20,7 @@ use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The functions whose second argument (index 1) is a pattern.
-const PATTERN_AT_1: &[&str] = &["regexp_like", "regexp_match", "regexp_replace", "regexp_count", "regexp_instr", "regexp_extract_all", "regexp_split_to_array", "string_split_regex", "pondra_substring"];
+const PATTERN_AT_1: &[&str] = &["regexp_like", "regexp_match", "regexp_replace", "regexp_count", "regexp_instr", "regexp_substr", "regexp_extract_all", "regexp_split_to_array", "string_split_regex", "pondra_substring"];
 
 /// `pondra_substring(x, p)`: Postgres's `substring(x FROM p)` with a text `p`, a regular expression (engine.rs's
 /// `plan_substring` plans to it, and `engine::own` registers it): the text of the first match's first group, or of the whole

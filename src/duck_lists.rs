@@ -142,7 +142,8 @@ enum Kind {
     Contains,
     /// The list (or the bytes) given n times, empty for n of 0 or less, NULL where either is NULL; a text's `inner`.
     Repeated,
-    /// Each byte of a text (as UTF-8) or of bytes as two uppercase hex digits; a number's `inner`.
+    /// Each byte of a text (as UTF-8) or of bytes as two uppercase hex digits; an INTEGER's 32 bits or a BIGINT's 64 as
+    /// Postgres writes them (`pg_numbers::hex`).
     Hex,
     /// `inner`'s answer, refused past `MOST` before it is built (`fits`).
     Sized,
@@ -162,7 +163,7 @@ fn listed(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::Larg
 fn texted(t: &DataType) -> bool { matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) }
 
 /// `udf`'s argument types for these types.
-fn coerced(udf: &ScalarUDF, types: &[DataType]) -> Result<Vec<DataType>> {
+pub(crate) fn coerced(udf: &ScalarUDF, types: &[DataType]) -> Result<Vec<DataType>> {
     let fields: Vec<_> = types.iter().map(|t| Arc::new(Field::new("a", t.clone(), true))).collect();
     Ok(fields_with_udf(&fields, udf)?.iter().map(|f| f.data_type().clone()).collect())
 }
@@ -187,7 +188,7 @@ impl Lists {
             Kind::Element => types.first().is_some_and(texted),
             Kind::Contains => types.first().is_some_and(listed),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
-            Kind::Hex => types.first().is_some_and(|t| texted(t) || matches!(t, DataType::Binary)),
+            Kind::Hex => types.first().is_some_and(|t| texted(t) || t.is_integer() || matches!(t, DataType::Binary)),
             Kind::NoNulls | Kind::Same | Kind::Sized | Kind::Has => false,
         }
     }
@@ -472,7 +473,12 @@ impl ScalarUDFImpl for Lists {
             Kind::Items | Kind::Joined => Ok(types.to_vec()),
             Kind::Int | Kind::Big => self.inner_types(types),
             Kind::Element => Ok(vec![DataType::Utf8, DataType::Int64]),
-            Kind::Hex => Ok(vec![DataType::Binary]),
+            Kind::Hex => Ok(vec![match &types[0] {
+                t @ (DataType::Int64 | DataType::UInt64) => t.clone(),
+                DataType::UInt32 => DataType::Int64,
+                t if t.is_integer() => DataType::Int32,
+                _ => DataType::Binary,
+            }]),
             Kind::Contains => coerced(datafusion::functions_nested::array_has::array_has_udf().as_ref(), types),
             Kind::Repeated => Ok(vec![match item(&types[0]) { Some(f) => DataType::List(f), None => types[0].clone() }, DataType::Int64]),
             // (an untyped NULL list takes the other list's type, and two of them take a list of integers)
@@ -564,7 +570,8 @@ impl ScalarUDFImpl for Lists {
                 Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
                 Kind::Contains if self.ours(&types) => self.contains(args)?,
                 Kind::Repeated if self.ours(&types) => self.repeated(&args.args, args.number_rows, &types[0])?,
-                Kind::Hex if self.ours(&types) => hex(&args.args[0].to_array(args.number_rows)?)?,
+                Kind::Hex if types[0].is_signed_integer() => pondra_base::pg_numbers::hex(&args.args[0].to_array(args.number_rows)?)?,
+                Kind::Hex if texted(&types[0]) || types[0] == DataType::Binary => hex(&args.args[0].to_array(args.number_rows)?)?,
                 Kind::Items if self.ours(&types) => {
                     let [l] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
                     let l = l.to_array(args.number_rows)?;

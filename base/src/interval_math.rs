@@ -201,6 +201,9 @@ pub fn of_duration(a: &ArrayRef) -> Result<ArrayRef> {
     Ok(Arc::new(out))
 }
 
+/// `pondra_elapsed(duration)`: `of_duration`, as a function.
+pub fn elapsed() -> ScalarUDF { columnar::function("pondra_elapsed", Signature::any(1, Volatility::Immutable), |_| interval_type(), |a, _| of_duration(&a[0])) }
+
 /// Each duration of `T` (`per` nanoseconds a unit) as an interval (`split`).
 fn durations<T: ArrowPrimitiveType<Native = i64>>(a: &ArrayRef, per: i128) -> Result<IntervalMonthDayNanoArray> {
     a.as_primitive::<T>().iter().map(|v| v.map(|v| split(v as i128 * per)).transpose()).collect()

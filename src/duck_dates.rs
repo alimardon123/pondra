@@ -454,8 +454,9 @@ pub(crate) fn epoch_of(x: &ColumnarValue, rows: usize, unit_ns: i128) -> Result<
 
 /// `date_part('second', x)` and `extract(second FROM x)`: the seconds with their fraction, a DOUBLE (`… 00:00:01.5` is 1.5), as
 /// Postgres and Spark answer them (his pick on 12-07, of the five cases where Postgres and DuckDB differ); DataFusion's, and
-/// DuckDB's, are whole (1), and DuckDB's `second(x)` stays whole (`Part`). Every other part is DataFusion's `date_part`,
-/// wrapped here under its names.
+/// DuckDB's, are whole (1), and DuckDB's `second(x)` stays whole (`Part`). The parts of an interval, and of the difference of
+/// two timestamps (which reads as the interval Postgres makes of it, whole days and a time), are Postgres's
+/// (`interval_math::part_of`). Every other part is DataFusion's `date_part`, wrapped here under its names.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Seconds(Arc<ScalarUDF>);
 
@@ -476,14 +477,19 @@ pub(crate) fn extracts() -> Arc<dyn datafusion::logical_expr::planner::ExprPlann
 }
 
 impl Seconds {
-    /// Whether the call's part (its first argument, a constant) names the seconds: `second`, `seconds`, `sec`, `s`…, as
-    /// DataFusion reads a part.
-    fn of(part: Option<&ScalarValue>) -> bool {
+    /// The part a call names (its first argument, a constant), as written in it.
+    fn named(part: Option<&ScalarValue>) -> Option<String> {
+        part.and_then(|p| p.try_as_str().flatten()).map(|p| p.trim_matches(|c| c == '\'' || c == '"').to_lowercase())
+    }
+    /// Whether `part` names the seconds: `second`, `seconds`, `sec`, `s`…, as DataFusion reads a part.
+    fn seconds(part: &str) -> bool {
         use datafusion::arrow::compute::kernels::cast_utils::IntervalUnit as Unit;
         use std::str::FromStr;
-        let text = part.and_then(|p| p.try_as_str().flatten()).map(|p| p.trim_matches(|c| c == '\'' || c == '"').to_string());
-        text.is_some_and(|t| matches!(Unit::from_str(&t), Ok(Unit::Second)))
+        matches!(Unit::from_str(part), Ok(Unit::Second))
     }
+    /// Whether this module works out `part` of an interval, or of the difference of two timestamps: every one but nanoseconds,
+    /// which Postgres hasn't.
+    fn of_a_span(part: &str, x: &DataType) -> bool { matches!(x, DataType::Interval(_) | DataType::Duration(_)) && !part.starts_with("ns") && !part.starts_with("nano") }
 }
 
 impl ScalarUDFImpl for Seconds {
@@ -492,34 +498,34 @@ impl ScalarUDFImpl for Seconds {
     fn signature(&self) -> &Signature { self.0.signature() }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.0.inner().return_type(types) }
     fn return_field_from_args(&self, args: datafusion::logical_expr::ReturnFieldArgs) -> Result<FieldRef> {
-        match Self::of(args.scalar_arguments.first().copied().flatten()) {
-            true => Ok(Arc::new(Field::new(self.name(), DataType::Float64, args.arg_fields.get(1).is_none_or(|f| f.is_nullable())))),
-            false => self.0.return_field_from_args(args),
-        }
+        let (part, x) = (Self::named(args.scalar_arguments.first().copied().flatten()).unwrap_or_default(), args.arg_fields.get(1));
+        let to = match x.is_some_and(|x| Self::of_a_span(&part, x.data_type())) {
+            _ if Self::seconds(&part) => DataType::Float64,
+            true if part == "epoch" => DataType::Float64,
+            true => DataType::Int32,
+            false => return self.0.return_field_from_args(args),
+        };
+        Ok(Arc::new(Field::new(self.name(), to, x.is_none_or(|f| f.is_nullable()))))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let part = match args.args.first() {
-            Some(ColumnarValue::Scalar(p)) => Some(p.clone()),
-            _ => None,
+            Some(ColumnarValue::Scalar(p)) => Self::named(Some(p)).unwrap_or_default(),
+            _ => String::new(),
         };
-        if !Self::of(part.as_ref()) {
+        let Some(x) = args.args.get(1).map(|x| x.data_type()) else { return self.0.invoke_with_args(args) };
+        if Self::of_a_span(&part, &x) {
+            return columnar::answered(args, |args| Ok(cast(&pondra_base::interval_math::part_of(&part, &args.args[1].to_array(args.number_rows)?)?, args.return_field.data_type())?));
+        }
+        if !Self::seconds(&part) {
             return self.0.invoke_with_args(args);
         }
         columnar::answered(args, |args| {
-            let x = &args.args[1];
-            let a = x.to_array(args.number_rows)?;
-            let out: datafusion::arrow::array::Float64Array = match a.data_type() {
-                // (an interval's seconds past its whole minutes, fraction and sign kept: '1 minute 2.5 seconds' is 2.5, as Postgres)
-                DataType::Interval(IntervalUnit::MonthDayNano) => a.as_primitive::<IntervalMonthDayNanoType>().unary(|d| (d.nanoseconds % 60_000_000_000) as f64 / 1e9),
-                DataType::Interval(IntervalUnit::DayTime) => a.as_primitive::<datafusion::arrow::datatypes::IntervalDayTimeType>().unary(|d| (d.milliseconds % 60_000) as f64 / 1e3),
-                _ => {
-                    let (secs, subsecs) = (date_part(&a, DatePart::Second)?, date_part(&a, DatePart::Nanosecond)?);
-                    let (secs, subsecs) = (secs.as_primitive::<Int32Type>(), subsecs.as_primitive::<Int32Type>());
-                    // (the nanoseconds past the whole second; a NULL there, where they overflow, as none: DataFusion's `seconds`)
-                    secs.iter().zip(subsecs.iter()).map(|(s, n)| s.map(|s| s as f64 + (n.unwrap_or(0) % 1_000_000_000) as f64 / 1e9)).collect()
-                }
-            };
-            Ok(Arc::new(out))
+            let a = args.args[1].to_array(args.number_rows)?;
+            let (secs, subsecs) = (date_part(&a, DatePart::Second)?, date_part(&a, DatePart::Nanosecond)?);
+            let (secs, subsecs) = (secs.as_primitive::<Int32Type>(), subsecs.as_primitive::<Int32Type>());
+            // (the nanoseconds past the whole second; a NULL there, where they overflow, as none: DataFusion's `seconds`)
+            let out = secs.iter().zip(subsecs.iter()).map(|(s, n)| s.map(|s| s as f64 + (n.unwrap_or(0) % 1_000_000_000) as f64 / 1e9));
+            Ok(Arc::new(out.collect::<datafusion::arrow::array::Float64Array>()))
         })
     }
     fn preimage(&self, args: &[datafusion::logical_expr::Expr], lit: &datafusion::logical_expr::Expr, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::preimage::PreimageResult> {

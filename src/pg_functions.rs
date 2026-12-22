@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 // ---------------------------------------------------------------- the builder
 // (how a function meets DataFusion: every Postgres function the core registers is made with these)
+use pondra_base::columnar;
 pub(crate) use pondra_base::columnar::{function, int_arg, text_arg, texts_out};
 
 /// The field metadata that marks an answer's column with its Postgres type (`uuid`, `json`, `jsonb`): the port reads it, other
@@ -101,13 +102,20 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(Sleep(Signature::any(1, Volatility::Volatile)))).into_scalar_udf());
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
-            ctx.register_udf(ScalarUDF::new_from_impl(Templated { inner, kind }));
+            ctx.register_udf(templated(inner, kind));
         }
     }
     // (DataFusion's `to_char` is `date_format` too, and stays so under that name alone: a session built again from this
     // one registers each function under all its names, so left as it was it took `to_char` back in some sessions)
     if let Ok(date_format) = ctx.udf("date_format") {
         ctx.register_udf(crate::duck_lists::alone(date_format, "date_format"));
+    }
+    // (over DataFusion's of the same names, under every alias they had, so a session built again from this one keeps them)
+    let whole = pondra_base::pg_arrays::functions().into_iter().chain(pondra_base::interval_math::functions()).chain(pondra_base::pg_matches::functions()).chain([pondra_base::pg_numbers::to_number()]);
+    for f in whole {
+        let aliases = ctx.udf(f.name()).map(|had| had.aliases().to_vec()).unwrap_or_default();
+        let name = f.name().to_string();
+        ctx.register_udf(crate::duck_lists::with_aliases(Arc::new(f), &name, aliases));
     }
     crate::pg_bytea::register(ctx);
     // (DataFusion's strpos goes by `instr` too, which DuckDB has as a BIGINT of its own: `pg_bytea` registers strpos with
@@ -273,19 +281,34 @@ enum Kind {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Templated {
     inner: Arc<ScalarUDF>,
+    signature: Signature,
     kind: Kind,
+}
+
+/// `inner`, reading Postgres's templates.
+fn templated(inner: Arc<ScalarUDF>, kind: Kind) -> ScalarUDF {
+    let signature = Signature::user_defined(inner.signature().volatility);
+    ScalarUDF::new_from_impl(Templated { inner, signature, kind })
 }
 
 impl ScalarUDFImpl for Templated {
     fn name(&self) -> &str { self.inner.name() }
-    fn signature(&self) -> &Signature { self.inner.signature() }
-    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { self.inner.coerce_types(types) }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [t, _] if self.kind == Kind::Char && t.is_numeric() => Ok(vec![t.clone(), DataType::Utf8]),
+            _ => crate::duck_lists::coerced(&self.inner, types),
+        }
+    }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
         let inner = self.inner.inner().with_updated_config(config)?;
-        Some(ScalarUDF::new_from_impl(Templated { inner: Arc::new(inner), kind: self.kind }))
+        Some(templated(Arc::new(inner), self.kind))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if self.kind == Kind::Char && args.args[0].data_type().is_numeric() {
+            return columnar::answered(args, |args| pondra_base::pg_numbers::to_char(&args.args[0].to_array(args.number_rows)?, &args.args[1].to_array(args.number_rows)?));
+        }
         // (Postgres's signatures: `to_char(timestamp, text)`, `to_date(text, text)`, `to_timestamp(text, text)`;
         // a number, or a format that isn't text, is DataFusion's call: `to_timestamp(123.5, name)` ignores
         // its format there, and `to_date(x, 12345)` is refused)

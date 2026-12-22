@@ -30,35 +30,33 @@ impl ExprPlanner for Arithmetic {
     fn plan_binary_op(&self, e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
         let interval = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Interval(_)));
         let number = |x: &Expr| x.get_type(schema).is_ok_and(|t| t.is_numeric());
+        let elapsed = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Duration(_)));
+        let span = |x: &Expr| interval(x) || elapsed(x);
         let e = on_a_date(e, schema, &interval);
         let (i, n, divide) = match e.op {
-            BinaryOperator::Multiply if interval(&e.left) && number(&e.right) => (&e.left, &e.right, false),
-            BinaryOperator::Multiply if number(&e.left) && interval(&e.right) => (&e.right, &e.left, false),
-            BinaryOperator::Divide if interval(&e.left) && number(&e.right) => (&e.left, &e.right, true),
+            BinaryOperator::Multiply if span(&e.left) && number(&e.right) => (&e.left, &e.right, false),
+            BinaryOperator::Multiply if number(&e.left) && span(&e.right) => (&e.right, &e.left, false),
+            BinaryOperator::Divide if span(&e.left) && number(&e.right) => (&e.left, &e.right, true),
             _ => return Ok(PlannerResult::Original(e)),
         };
         let factor = cast(n.clone(), DataType::Float64);
-        let i = cast(i.clone(), DataType::Interval(IntervalUnit::MonthDayNano));
+        // (the difference of two timestamps is the interval Postgres makes of it: whole days, and the time left)
+        let i = match elapsed(i) {
+            true => ELAPSED.call(vec![i.clone()]),
+            false => cast(i.clone(), DataType::Interval(IntervalUnit::MonthDayNano)),
+        };
         let udf = if divide { DIVIDE.clone() } else { SCALE.clone() }; // (`/` is `divided`, not `* (1 / n)`)
         Ok(PlannerResult::Planned(Expr::ScalarFunction(ScalarFunction::new_udf(udf, vec![i, factor]))))
     }
 }
 
-/// A DATE plus or minus an interval that names hours, minutes or seconds (a literal of one, scaled or not: `INTERVAL '1
-/// hour'`, `n * INTERVAL '30 minutes'`), with the date read as a TIMESTAMP at its midnight, as Postgres and DuckDB read it:
-/// DataFusion kept a DATE and dropped the time (`DATE '2026-01-01' + INTERVAL '25 hours'` was 2026-01-02). A DATE plus
-/// days or months stays a DATE, as before; so does one plus an interval whose time can't be seen as it is planned (a
-/// column of intervals, `INTERVAL '1 day' / 3`).
+/// A DATE plus or minus an interval that may hold hours, minutes or seconds (a literal of them, a column of intervals, a
+/// fraction of a day), with the date read as a TIMESTAMP at its midnight, as Postgres and DuckDB read it: DataFusion kept a
+/// DATE and dropped the time (`DATE '2026-01-01' + INTERVAL '25 hours'` was 2026-01-02). A DATE plus an interval that is
+/// written in days or months (`whole_days`) stays a DATE.
 fn on_a_date(mut e: RawBinaryExpr, schema: &DFSchema, interval: &dyn Fn(&Expr) -> bool) -> RawBinaryExpr {
     let date = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Date32 | DataType::Date64));
-    let time = |x: &Expr| {
-        interval(x)
-            && crate::optimize::any_in(x, &mut |y| match y {
-                Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _) => v.nanoseconds != 0,
-                Expr::Literal(ScalarValue::IntervalDayTime(Some(v)), _) => v.milliseconds != 0,
-                _ => false,
-            })
-    };
+    let time = |x: &Expr| interval(x) && !whole_days(x, schema);
     let at_midnight = |x: Expr| cast(x, DataType::Timestamp(TimeUnit::Microsecond, None)); // (microseconds, as DuckDB keeps them: every DATE has one, where nanoseconds end in 2262)
     match e.op {
         BinaryOperator::Plus | BinaryOperator::Minus if date(&e.left) && time(&e.right) => e.left = at_midnight(e.left),
@@ -68,10 +66,33 @@ fn on_a_date(mut e: RawBinaryExpr, schema: &DFSchema, interval: &dyn Fn(&Expr) -
     e
 }
 
+/// Whether an interval is written in whole days and months: a literal with no time in it, a whole number of them (`n *
+/// INTERVAL '1 day'`), and their sums.
+fn whole_days(x: &Expr, schema: &DFSchema) -> bool {
+    let days = |x: &Expr| whole_days(x, schema);
+    match x {
+        Expr::Literal(ScalarValue::IntervalMonthDayNano(v), _) => v.is_none_or(|v| v.nanoseconds == 0),
+        Expr::Literal(ScalarValue::IntervalDayTime(v), _) => v.is_none_or(|v| v.milliseconds == 0),
+        Expr::Literal(ScalarValue::IntervalYearMonth(_), _) => true,
+        Expr::Cast(c) => days(&c.expr),
+        Expr::Alias(a) => days(&a.expr),
+        Expr::Negative(x) => days(x),
+        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus) && days(&b.left) && days(&b.right),
+        Expr::ScalarFunction(f) if f.func == *SCALE => match &f.args[..] {
+            [i, Expr::Cast(n)] => days(i) && n.expr.get_type(schema).is_ok_and(|t| t.is_integer()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// `interval_mul` and `interval_div`: `scale` and `divided`, as Postgres has them (`base`'s `interval_math`; the factor's
 /// column is checked there, and a product of two scalars answers one row).
 static SCALE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(crate::interval_math::factor_udf("interval_mul", false)));
 static DIVIDE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(crate::interval_math::factor_udf("interval_div", true)));
+
+/// `pondra_elapsed(duration)`: `of_duration`.
+static ELAPSED: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(crate::interval_math::elapsed()));
 
 /// An interval's span: its months as 30 days each, its days as 24 hours each, all in nanoseconds, so that intervals
 /// compare as Postgres and DuckDB compare them (`'1 day' = '24 hours'`, `'1 month' = '30 days'`). Only `IntervalSpans`
