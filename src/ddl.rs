@@ -4191,10 +4191,17 @@ async fn published_after_move(lake: &Lake, m: &TableMeta, readers: &[String]) ->
 /// the lake keeps (or one a column's move rewrote from it), whose shape is the lake's, whoever moves the column.
 pub(crate) async fn view_outputs(lake: &Lake, sql: &str) -> Result<Vec<(String, datafusion::arrow::datatypes::DataType, bool)>> {
     let node = &crate::auth::Principal::node().scope;
-    let expanded = crate::routines::expand(lake, sql, node).await?;
-    let planned = crate::sys::planned(&expanded)?;
-    let df = crate::engine::sql(&crate::query::session_for(lake, &planned, "", None, node).await?, &planned).await?;
+    let (_, df) = plan_of(lake, &crate::routines::expand(lake, sql, node).await?, node).await?;
     Ok(df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable())).collect())
+}
+
+/// `expanded`, a query as the front leaves it, planned under `scope` as a node plans one to run it, and the session it is
+/// planned in.
+pub(crate) async fn plan_of(lake: &Lake, expanded: &str, scope: &crate::rights::Scope) -> Result<(datafusion::prelude::SessionContext, datafusion::prelude::DataFrame)> {
+    let planned = crate::sys::planned(expanded)?;
+    let ctx = crate::query::session_for(lake, &planned, "", None, scope).await?;
+    let df = crate::engine::sql(&ctx, &planned).await?;
+    Ok((ctx, df))
 }
 
 /// Where each of a view's outputs `was` goes once `column` is put at `place`, as `rules::alter::moved` takes it (the
