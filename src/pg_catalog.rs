@@ -3996,7 +3996,7 @@ mod tests {
         for (name, t) in information_schema(&l, &|_| true).unwrap() {
             ctx.register_table(name, t).unwrap();
         }
-        register_functions(&ctx, l, crate::node::native(true), true);
+        register_functions(&ctx, l, crate::node_state::NodeState::unhosted(), true);
         ctx
     }
 
