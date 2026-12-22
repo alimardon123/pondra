@@ -3226,13 +3226,13 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     if other.cat.meta(&table_key(table)).await?.is_some_and(|m| crate::log::routed(&m)) {
         return Err(crate::codes::coded("0A000", format!("{table} is another database's table with an enforced UNIQUE, GROUP BY views that join it, or views that take back the rows its keys' new rows replace: its rows go through its leader, which a row door here doesn't reach yet: write them with INSERT")));
     }
-    let mark = (!src.producer.is_empty()).then(|| producer_key(&crate::log::mark_name(&src, meta)));
+    let mark = (!src.producer.is_empty()).then(|| (producer_key(&crate::log::mark_name(&src, meta)), src.seq));
     let (ack, _) = tokio::sync::oneshot::channel();
     let rules = Some(meta.rule_ids().map(str::to_string).collect()); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
     let append = Append { table: table.into(), src, batch, ack, placed, rules, also, followed: None };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
-        Some(_) => seen_there(other, mark).await,
+        Some((key, seq)) => seen_from(other, &key, seq).await,
         None => {
             let _ = other.refresh().await; // (no mark to wait for: what this node reads of it, moved on)
         }
@@ -3246,9 +3246,16 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
 /// database counted 0 rows, once, on macOS). It waits until the view holds the write's own mark
 /// (`mark`: its job's progress, or the table made), 5 s at most.
 pub(crate) async fn seen_there(other: &Lake, mark: Option<String>) {
-    let Some(key) = mark else { return };
+    if let Some(key) = mark {
+        seen_from(other, &key, 0).await;
+    }
+}
+
+/// `seen_there`, for a producer that writes more than once: its mark is there from the first, and holds this write from `seq` on.
+async fn seen_from(other: &Lake, key: &str, seq: u64) {
     let deadline = crate::clock::Instant::now() + std::time::Duration::from_secs(5);
-    while !matches!(other.cat.get::<Value>(&key).await, Ok(Some(_))) && crate::clock::Instant::now() < deadline {
+    let holds = |v: Value| v.as_u64().is_none_or(|at| at >= seq);
+    while !other.cat.get::<Value>(key).await.is_ok_and(|v| v.is_some_and(holds)) && crate::clock::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     // (and how far this node reads it, which its refresh moves every 250 ms: a read before then
@@ -5146,6 +5153,25 @@ mod tests {
         let (dropped, why) = found.dropped.as_ref().expect("the row left out");
         let id = dropped.column_by_name("id").unwrap().as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap();
         assert_eq!((dropped.num_rows(), id.value(0), why.len()), (1, 3, 1));
+    }
+
+    /// A row door's second batch into another database is in this node's reads of it before it answers, as its first is: its
+    /// producer's mark is there from the first, and the wait took it for the second's.
+    #[tokio::test]
+    async fn a_producers_later_batch_is_waited_for_too() {
+        let lake = Lake::open(&format!("memory://seen-from-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let (key, mark) = (producer_key("door:t"), |seq: u64| vec![(producer_key("door:t"), serde_json::to_vec(&seq).unwrap())]);
+        lake.cat.commit(mark(1), &[]).await.unwrap();
+        seen_from(&lake, &key, 1).await;
+        let second = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            lake.cat.commit(mark(2), &[]).await.unwrap();
+        };
+        let waited = async {
+            seen_from(&lake, &key, 2).await;
+            assert_eq!(lake.cat.get::<u64>(&key).await.unwrap(), Some(2), "answered before it was in");
+        };
+        tokio::join!(second, waited);
     }
 
     /// `file_format` names what a table's new files are written in, in any case: Parquet goes unsaid in its entry, and a

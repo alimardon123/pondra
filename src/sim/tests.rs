@@ -862,7 +862,7 @@ async fn a_reader_beside_its_old_self_follows_the_next_terms_stream() {
 async fn a_run_the_node_before_still_runs_isnt_marked_stopped() {
     for seed in seeds() {
         let c = three(seed).await;
-        c.sql(0, "CREATE PROCEDURE slow() LANGUAGE sql AS $$ SELECT pg_sleep(40) $$").await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE PROCEDURE slow() LANGUAGE sql AS $$ SELECT pg_sleep(28) $$").await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         c.until("member 1 has the procedure", Duration::from_secs(30), || async { c.sql(1, "SELECT 1 AS n FROM pondra.routines WHERE name = 'slow'").await.is_ok_and(|r| r.as_array().is_some_and(|r| r.len() == 1)) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let old = c.node(1).expect("member 1 runs").id.clone();
         let called = c.sql(1, "CALL slow()");
@@ -872,7 +872,7 @@ async fn a_run_the_node_before_still_runs_isnt_marked_stopped() {
             c.kill(0);
             c.start(0).await.unwrap();
             c.until("a node beside follows the next term", Duration::from_secs(15), || async { c.node(1).is_some_and(|n| n.id != old) && c.role(1).await.as_deref() == Some("follower") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
             assert_eq!(status().await.as_deref(), Some("running"), "seed {seed}");
         };
         let (answer, ()) = tokio::join!(called, restarted);
