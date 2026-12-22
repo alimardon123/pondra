@@ -377,11 +377,12 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, copied: &Copied,
     let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?.at(now);
     let given: Vec<String> = writer.rules().order.iter().filter(|c| !writer.rules().marker(c) && copied.without.as_ref() != Some(*c)).cloned().collect();
     let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));
-    let order = if copied.in_order { " ORDER BY \"_row_id\"" } else { "" };
+    let order = if copied.in_order { " ORDER BY \"_created_at\", \"_row_id\"" } else { "" }; // (each node gives ids from blocks of its own: the time first)
     let sql = format!("SELECT {} FROM {}{order}", given.iter().map(q).collect::<Vec<_>>().join(", "), crate::write::sql_name(from));
     let ctx = crate::constraints::every_row(lake, &sql, copied.at).await?;
-    if writer.rules().key.is_empty() {
-        // (its files read one after another: rows that came in order of time stay so in the new files, so a filter skips as many)
+    if writer.rules().key.is_empty() && !copied.in_order {
+        // (its files read one after another: rows that came in order of time stay so in the new files, so a filter skips as many.
+        // A keyed table's rows are folded by key on their way to files, and an ORDER BY gives its own order: both read on every core)
         ctx.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
     }
     let mut stream = crate::engine::sql(&ctx, &sql).await?.execute_stream().await?;

@@ -814,10 +814,10 @@ pub fn moved(table: &str) -> String {
 }
 
 /// What the leader says of rows a node packed before their checks changed or views joined their table (`Ack::stale`,
-/// `Part::rules`: an EXPECT or a FOREIGN KEY added, dropped or changed while they were written; or a GROUP BY view that
-/// joined the table since): 40001, so they are written again, now.
+/// `Part::rules`: an EXPECT or a FOREIGN KEY added, dropped or changed while they were written, or a column added with a value
+/// for each row; or a GROUP BY view that joined the table since): 40001, so they are written again, now.
 pub fn stale(table: &str) -> String {
-    format!("could not serialize the write into {table}: its checks or the views that join it changed while its rows were written. Run it again")
+    format!("could not serialize the write into {table}: its columns, its checks or the views that join it changed while its rows were written. Run it again")
 }
 
 /// Encode the producers' batches and their views' output into one flush.
