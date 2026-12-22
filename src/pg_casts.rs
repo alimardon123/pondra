@@ -69,11 +69,7 @@ impl VisitorMut for Casts {
                     return ControlFlow::Continue(());
                 }
                 let trying = matches!(kind, ast::CastKind::TryCast | ast::CastKind::SafeCast);
-                let literal = match expr.as_ref() {
-                    ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text), .. }) => Some(text.clone()),
-                    _ => None,
-                };
-                let written = match literal.map(|text| one_way(to, &text)) {
+                let written = match crate::untyped::quoted(expr).map(|text| one_way(to, text)) {
                     // (a json literal stays a call of its type's function: a projection names `'{}'::json` and
                     // `'{}'::jsonb` apart, as Postgres does, where two equal literals would clash)
                     Some(Ok(v)) if to == "uuid" => ast::Expr::value(ast::Value::SingleQuotedString(v)),
@@ -123,13 +119,9 @@ impl VisitorMut for Casts {
                 return ControlFlow::Continue(());
             }
             let Some(labels) = self.types.get(&name) else { return ControlFlow::Continue(()) };
-            if let ast::Expr::Value(v) = expr.as_ref() {
-                if let ast::Value::SingleQuotedString(s) = &v.value {
-                    if !labels.contains(s) {
-                        self.failed = Some(crate::codes::coded("22P02", format!("invalid input value for enum {name}: \"{s}\" (its labels: {})", quoted(labels))));
-                        return ControlFlow::Break(());
-                    }
-                }
+            if let Some(s) = crate::untyped::quoted(expr).filter(|s| !labels.iter().any(|l| l == s)) {
+                self.failed = Some(crate::codes::coded("22P02", format!("invalid input value for enum {name}: \"{s}\" (its labels: {})", quoted(labels))));
+                return ControlFlow::Break(());
             }
             *data_type = ast::DataType::Varchar(None);
         }
@@ -244,7 +236,7 @@ pub(crate) fn in_postgres(s: &mut Statement) -> bool {
 /// Makes a string cast to text, `'sad'::VARCHAR`, the string alone. Whether `e` was one.
 fn bare(e: &mut ast::Expr) -> bool {
     let ast::Expr::Cast { expr, data_type: ast::DataType::Varchar(None), .. } = e else { return false };
-    if !matches!(expr.as_ref(), ast::Expr::Value(v) if matches!(v.value, ast::Value::SingleQuotedString(_))) {
+    if crate::untyped::quoted(expr).is_none() {
         return false;
     }
     *e = std::mem::replace(expr.as_mut(), ast::Expr::value(ast::Value::Null));

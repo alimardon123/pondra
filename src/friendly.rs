@@ -2635,28 +2635,38 @@ fn datatype(sql: &str) -> Result<DataType> { Ok(Parser::new(&GenericDialect {}).
 /// Arrow reads `±HH`, `±HHMM` and `±HH:MM` only; a NUMERIC's exponent is written out (`1E-7` is
 /// `0.0000001`); a bytea literal in either of Postgres's forms (`\xff00`, or `a\\b` with its escapes) is
 /// its `X'…'` (`pg_bytea`); an INTERVAL's text is the one Arrow reads as the interval Postgres reads
-/// (`interval_text::canonical`). Some(text): the whole literal is `text` instead.
-fn literal(t: &DataType, s: &mut String) -> Result<Option<String>> {
-    match t {
+/// (`interval_text::canonical`).
+fn literal(t: &DataType, s: &str) -> Result<Read> {
+    Ok(match t {
         DataType::Timestamp(..) => {
             static ZONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.*\d:\d{2}(?::\d{2}(?:\.\d+)?)?)([+-])(\d)$").expect("a regex"));
-            let fixed = ZONE.captures(s).map(|c| format!("{}{}0{}:00", &c[1], &c[2], &c[3]));
-            if let Some(f) = fixed {
-                *s = f;
-            }
+            ZONE.captures(s).map_or(Read::Same, |c| Read::Text(format!("{}{}0{}:00", &c[1], &c[2], &c[3])))
         }
-        DataType::Interval { fields: None, .. } => *s = crate::interval_text::canonical(s).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?,
-        DataType::Bytea => {
-            return crate::pg_bytea::parse(s).map(|b| Some(crate::pg_bytea::sql(&b))).map_err(|e| crate::codes::coded(e.code, e.message));
+        DataType::Interval { fields: None, .. } => Read::Text(crate::interval_text::canonical(s).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?),
+        DataType::Bytea => Read::Whole(crate::pg_bytea::parse(s).map(|b| crate::pg_bytea::sql(&b)).map_err(|e| crate::codes::coded(e.code, e.message))?),
+        _ if numeric(t) => plain_decimal(s)?.map_or(Read::Same, Read::Text),
+        _ => Read::Same,
+    })
+}
+
+/// What `literal` makes of a literal: it stays as it is, another text stands in its place, or the whole cast is this SQL.
+enum Read {
+    Same,
+    Text(String),
+    Whole(String),
+}
+
+/// `e`, a text literal (in brackets or not) read as a `t`, as `literal` reads it. Some(text): the cast is `text` instead.
+fn read_literal(e: &mut Expr, t: &DataType) -> Result<Option<String>> {
+    let Some(s) = string_of(e) else { return Ok(None) };
+    match literal(t, s)? {
+        Read::Same => Ok(None),
+        Read::Text(s) => {
+            *e = Expr::value(Value::SingleQuotedString(s));
+            Ok(None)
         }
-        _ if numeric(t) => {
-            if let Some(plain) = plain_decimal(s)? {
-                *s = plain;
-            }
-        }
-        _ => {}
+        Read::Whole(text) => Ok(Some(text)),
     }
-    Ok(None)
 }
 
 /// NUMERIC or DECIMAL, with or without its precision and scale.
@@ -2670,11 +2680,6 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
             spell(data_type)?;
             let lenient = matches!(kind, CastKind::TryCast | CastKind::SafeCast) && matches!(data_type, DataType::Interval { .. });
             match inner.as_mut() {
-                // (`TRY_CAST('abc' AS INTERVAL)`: a text that is no interval is left to the cast, which makes it NULL)
-                Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => match literal(data_type, s) {
-                    Err(_) if lenient => Ok(None),
-                    r => r,
-                },
                 // (`1E-7::numeric`: the number itself, as its plain digits)
                 Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) if numeric(data_type) => {
                     if let Some(plain) = plain_decimal(n)? {
@@ -2682,19 +2687,26 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
                     }
                     Ok(None)
                 }
-                _ => Ok(None),
+                e => match read_literal(e, data_type) {
+                    Err(_) if lenient => Ok(None), // (`TRY_CAST('abc' AS INTERVAL)`: a text that is no interval is left to the cast, which makes it NULL)
+                    r => r,
+                },
             }
         }
         Expr::TypedString(TypedString { data_type, value, .. }) => {
             spell(data_type)?;
-            let Value::SingleQuotedString(s) = &mut value.value else { return Ok(None) };
-            literal(data_type, s)
+            let Some(s) = crate::untyped::text_of(&value.value) else { return Ok(None) };
+            match literal(data_type, s)? {
+                Read::Same => Ok(None),
+                Read::Text(s) => {
+                    value.value = Value::SingleQuotedString(s);
+                    Ok(None)
+                }
+                Read::Whole(text) => Ok(Some(text)),
+            }
         }
         // (`INTERVAL '…'` with no field after it: its text as Postgres reads it, `interval_text`)
-        Expr::Interval(Interval { value, leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None }) => match value.as_mut() {
-            Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => literal(&DataType::Interval { fields: None, precision: None }, s),
-            _ => Ok(None),
-        },
+        Expr::Interval(Interval { value, leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None }) => read_literal(value, &DataType::Interval { fields: None, precision: None }),
         _ => Ok(None),
     }
 }
@@ -3142,12 +3154,7 @@ fn literal_texts(e: &Expr) -> Option<Vec<String>> {
     items.into_iter().map(|i| string_of(i).map(str::to_string)).collect()
 }
 
-pub(crate) fn string_of(e: &Expr) -> Option<&str> {
-    match e {
-        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => Some(s),
-        _ => None,
-    }
-}
+pub(crate) fn string_of(e: &Expr) -> Option<&str> { crate::untyped::quoted(e) }
 
 /// A date part as DuckDB, Snowflake and SQL Server spell it (`'day'`, `dd`, `HOURS`): its name in `date_trunc`, or
 /// None for any other expression (a column holding the part is DuckDB's, not taken). A string that isn't a part is
@@ -3624,7 +3631,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                 // arity: `sha256('\x01')` hashes the byte 0x01, and `encode('\x01', 'hex')` is `01`, as Postgres does;
                 // a column or any other expression is left as it is)
                 (fname, _) if TAKES_BYTEA.contains(&fname) => {
-                    if let Some(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. })) = a.first() {
+                    if let Some(s) = a.first().and_then(|e| string_of(e)) {
                         let bytes = crate::pg_bytea::parse(s).map_err(|e| crate::codes::coded(e.code, e.message))?;
                         let lit = expr(&crate::pg_bytea::sql(&bytes))?;
                         if let FunctionArguments::List(l) = &mut f.args {
@@ -5861,6 +5868,8 @@ mod tests {
         let bytea = |sql: &str| typed_literal(&mut expr(sql).unwrap()).unwrap();
         assert_eq!((bytea("CAST('\\xff00' AS BYTEA)"), bytea("CAST('a\\\\b' AS BYTEA)")), (Some("X'ff00'".to_string()), Some("X'615c62'".to_string())));
         assert_eq!(typed_literal(&mut expr("CAST('a\\b' AS BYTEA)").unwrap()).unwrap_err().to_string(), "invalid input syntax for type bytea");
+        // (a literal in brackets is the literal: `('\xff00')::bytea` was the text's own six bytes)
+        assert_eq!((bytea("CAST(('\\xff00') AS BYTEA)"), bytea("(('a'))::BYTEA")), (Some("X'ff00'".to_string()), Some("X'61'".to_string())));
         assert!(wanted("SELECT 'a\\\\b'::bytea"));
         // (LIKE's pattern with `/` as the escape, as backslash: `/%` is a literal %, `//` a literal /)
         assert_eq!(backslash_pattern("a/%b", Some('/')).unwrap(), "a\\%b");

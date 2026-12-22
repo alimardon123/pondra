@@ -10,6 +10,10 @@ sad
 statement error 22P02
 SELECT 'angry'::mood
 
+# (a literal in brackets is the literal)
+statement error 22P02
+SELECT ('angry')::mood
+
 statement ok
 CREATE TABLE m (name TEXT, feel mood)
 

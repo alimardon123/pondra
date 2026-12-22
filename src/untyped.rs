@@ -308,15 +308,21 @@ impl Texts {
     }
 }
 
-/// The text of a bare quoted one.
+/// The text of a bare quoted one, in any brackets round it: `'a'`, `('a')`, `E'a'`, `$$a$$`. The one place that says whether
+/// an expression is a literal a cast or a comparison may read (Django casts `('{a,b}')::varchar[]`).
 pub(crate) fn quoted(e: &ast::Expr) -> Option<&str> {
     match e {
         ast::Expr::Nested(e) => quoted(e),
-        ast::Expr::Value(v) => match &v.value {
-            ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => Some(s),
-            ast::Value::DollarQuotedString(s) => Some(&s.value),
-            _ => None,
-        },
+        ast::Expr::Value(v) => text_of(&v.value),
+        _ => None,
+    }
+}
+
+/// The text of a quoted value.
+pub(crate) fn text_of(v: &ast::Value) -> Option<&str> {
+    match v {
+        ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => Some(s),
+        ast::Value::DollarQuotedString(s) => Some(&s.value),
         _ => None,
     }
 }

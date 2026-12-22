@@ -1,0 +1,18 @@
+# Arrays as Postgres 16 answers them (every answer here is Postgres 16.15's).
+
+# A text literal in brackets is the literal, whatever it is cast to: Django's bulk_create writes the first.
+query T
+SELECT x FROM unnest(('{a,b}')::varchar[]) AS u(x) ORDER BY x
+----
+a
+b
+
+query TTT
+SELECT array_to_string(('{1,2}')::int[], '+'), array_to_string(E'{a,b}'::text[], '+'), array_to_string($${a,b}$$::text[], '+')
+----
+1+2 a+b a+b
+
+query BBT
+SELECT 1 = ANY (('{1,2}')::int[]), 3 = ANY (('{1,2}')::int[]), encode(('\x00ff')::bytea, 'hex')
+----
+true false 00ff
