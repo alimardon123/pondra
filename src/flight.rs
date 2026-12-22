@@ -265,7 +265,7 @@ fn allowed<T>(_: &App, req: &Request<T>, need: Role) -> Result<Role, Status> {
     }
 }
 
-/// Who a call is, from its `authorization`: a token, or a user's token or session (`Bearer`: `users::who_at`); or a name and
+/// Who a call is, from its `authorization`: a token, or a user's token or session (`Bearer`: `users::who_or_why`); or a name and
 /// password (`Basic`: what ADBC's and pyarrow's handshakes send), a token as the password whatever the name. Signed in as
 /// every door signs in (`signin::Attempt`: the lock, the count, 400 ms, the audit). With nothing sent, or on a node
 /// nothing locks, nothing is refused: anyone is the open node's admin, else no one (`Gate` refuses what needs a sign-in).
@@ -939,29 +939,27 @@ fn info(w: Worded, schema: &Schema, ticket: Vec<u8>, descriptor: FlightDescripto
     Ok(Response::new(info))
 }
 
-/// The token Flight's handshake hands back to sign in with from then on, for a sign-in with `password` (`Gate` signed `who`
-/// in with it): the password itself where it is a token every call checks again (a node's; a user's `pt_` or a session's
-/// `ps_` that signs in now, `signin::own_token`), or where nothing here locks; else a session for whom it signed in.
-pub(crate) async fn handed_back(app: &App, password: String, who: &crate::auth::Principal) -> Result<String, Status> {
-    let open = app.open().await;
-    // (a password set before #864 in a token's form is its user's, not a token: it gets a session, as any password does,
-    // never itself back, which no later call would sign in with; 11-28 audit M1)
-    let itself = crate::signin::own_token(app, &password).await;
-    Ok(match app.auth.token_role(&password) {
-        // (a user's token or a session is handed back as itself, which every call checks again: a session made from a token
-        // would outlive a DROP TOKEN and the token's own end by the session's hours, 11-06 audit H2; one made from a session,
-        // again and again, would never end, nor end with its identity provider's DROP, 12-21 audit M2)
-        Role::None if !open && itself => match who.role > Role::None {
-            true => password,
-            false => return Err(refused("28P01", "wrong user name or password")),
-        },
+/// The token Flight's handshake hands back to sign in with from then on, for `user`'s sign-in with `password` (`Gate`
+/// signed `who` in with it): the password itself where it is a token every call checks again (a node's; a user's `pt_` or
+/// a session's `ps_`, `signin::own_token`), or where nothing here locks; else a session for whom it signed in.
+pub(crate) async fn handed_back(app: &App, user: &str, password: String, who: &crate::auth::Principal) -> Result<String, Status> {
+    if app.auth.token_role(&password) > Role::None || app.open().await {
+        return Ok(password);
+    }
+    let wrong = || refused("28P01", "wrong user name or password");
+    if who.role == Role::None {
+        return Err(wrong());
+    }
+    // (a user's token or a session is handed back as itself, which every call checks again: a session made from a token
+    // would outlive a DROP TOKEN and the token's own end by the session's hours, 11-06 audit H2; one made from a session,
+    // again and again, would never end, nor end with its identity provider's DROP, 12-21 audit M2. One that ended since
+    // `Gate` signed it in gets nothing, 12-22 audit L1)
+    match crate::signin::own_token(app, user, &password).await {
+        Some(true) => Ok(password),
         // (a provider's token's sign-in gets a session naming the provider, ADR-074 §5; anyone else's, their user's)
-        Role::None if !open => match who.role > Role::None {
-            true => crate::signin::session_for(&app.lake, who).await.map_err(Worded::of(&who.scope).err())?.0,
-            false => return Err(refused("28P01", "wrong user name or password")),
-        },
-        _ => password,
-    })
+        Some(false) => Ok(crate::signin::session_for(&app.lake, who).await.map_err(Worded::of(&who.scope).err())?.0),
+        None => Err(wrong()),
+    }
 }
 
 /// The Flight SQL service.
@@ -975,8 +973,8 @@ impl FlightSqlService for Sql {
         // (signed in by `Gate` already; here a token is handed back: the password when it is one, a user's
         // `pt_` token included, or anything on a node nothing locks; a session when a user signed in)
         let credential = crate::auth::Credential::of_header(req.metadata().get("authorization").and_then(|v| v.to_str().ok()));
-        let crate::auth::Credential::Password { password, .. } = credential else { return Err(refused("28P01", "wrong user name or password")) };
-        let token = handed_back(&self.0, password, &caller(&req)).await?;
+        let crate::auth::Credential::Password { user, password } = credential else { return Err(refused("28P01", "wrong user name or password")) };
+        let token = handed_back(&self.0, &user, password, &caller(&req)).await?;
         let mut res: Response<Out<HandshakeResponse>> = Response::new(Box::pin(futures::stream::iter([Ok(HandshakeResponse { protocol_version: 0, payload: token.clone().into_bytes().into() })])));
         if let Ok(v) = format!("Bearer {token}").parse() {
             res.metadata_mut().insert("authorization", v);

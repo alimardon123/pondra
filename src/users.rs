@@ -2039,12 +2039,9 @@ pub async fn any(lake: &Lake) -> bool {
 pub async fn provided(lake: &Lake) -> Result<bool> { providers(lake).await.map(|p| !p.is_empty()) }
 
 /// Whom a credential signs in (`auth::Credential`, read alike at every door): a token's role, a user's token or session,
-/// or a user's name and password. None: nobody (refused where a sign-in is needed). For a request from this machine or
-/// with the nodes' authority's certificate (`vouched`) or from anyone else: the nodes' key counts as `nodes_key` says.
-pub async fn who_at(lake: &Lake, auth: &crate::auth::Auth, credential: &crate::auth::Credential, vouched: bool) -> Option<Principal> { who_or_why(lake, auth, credential, vouched).await.ok() }
-
-/// `who_at`, or why it signs nobody in when there is something to say: an identity provider's token says why (expired,
-/// another audience, no such user here). Err(None): nobody, with nothing to say.
+/// or a user's name and password. For a request from this machine or with the nodes' authority's certificate (`vouched`)
+/// or from anyone else: the nodes' key counts as `nodes_key` says. Err: nobody (refused where a sign-in is needed), and
+/// why when there is something to say: an identity provider's token says why (expired, another audience, no such user here).
 pub async fn who_or_why(lake: &Lake, auth: &crate::auth::Auth, credential: &crate::auth::Credential, vouched: bool) -> Result<Principal, Option<String>> {
     who_and_how(lake, auth, credential, vouched).await.map(|(p, _)| p)
 }

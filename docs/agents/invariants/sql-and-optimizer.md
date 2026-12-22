@@ -271,3 +271,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
    q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
    alone), before `past_names`. `cargo test --lib wrap_order`
+509. **A filter the Parquet reader takes for its own is one it can apply in every file.** It says yes from the table's
+   schema alone, and the plan then filters nowhere else; at a file, a condition it can't read a column for is left out
+   without a word (DataFusion's `build_row_filter`). It is asked where a wide top-N filters as it reads (`WideTopN`). So a
+   column adapter keeps a read of a struct's field a plain `get_field` of the file's own column (`scan::Renamed::field`:
+   whatever makes it the table's goes around it, never between the two), a map's key inside a struct stays a read of
+   its own (`optimize::MapKeys`), which the reader refuses by the schema, and a condition a file could answer a part of
+   and be left with one the reader doesn't take stays above the scan, which reads with it too (`TableFileFormat::applies`:
+   a list's element beside an `IS NULL`). `tests/forms/iceberg_rules.slt`, `wide_filters.slt`.

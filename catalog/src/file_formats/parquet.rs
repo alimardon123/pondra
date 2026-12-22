@@ -19,6 +19,10 @@ use datafusion::catalog::Session;
 use datafusion::datasource::file_format::{parquet::ParquetFormat, FileFormat};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use datafusion::common::tree_node::TreeNode;
+use datafusion::functions::core::getfield::GetFieldFunc;
+use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
+use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
 use std::sync::Arc;
 use anyhow::Result;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
@@ -57,10 +61,28 @@ impl TableFileFormat for Parquet {
         let parquet = parquet.clone().with_pushdown_filters(true).with_reorder_filters(true);
         Some(DataSourceExec::from_data_source(FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(parquet)).build()))
     }
+    /// (DataFusion's reader takes a condition that reads a list when it asks something of a list or whether anything is NULL
+    /// (`asks`), going by the table's schema. A file answers part of a condition first: with no column `extra`, `tags[1] > 5
+    /// OR extra IS NOT NULL` is `tags[1] > 5` there, which it no longer takes, and leaves out without a word.)
+    fn applies(&self, filter: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+        split_conjunction(filter).into_iter().all(|c| lists_asked(c, schema) || !c.exists(|e| Ok(asks(e))).unwrap_or(true))
+    }
     fn blocks(&self) -> Option<&dyn Blocks> { Some(self) }
     fn columns(&self) -> Option<&dyn Columns> { Some(self) }
     fn numbers(&self) -> bool { true }
     fn ranges(&self) -> bool { true }
+}
+
+/// Does `e` ask what DataFusion's reader reads a list for (its `supports_list_predicates`)?
+fn asks(e: &Arc<dyn PhysicalExpr>) -> bool {
+    e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| matches!(f.name(), "array_has" | "array_has_all" | "array_has_any"))
+}
+
+/// Is every list that `e` reads, a column or a struct's field, read inside such a question (`asks`)? Then no part of `e`
+/// a file answers first can take the question away and leave the list.
+fn lists_asked(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    let reads = e.is::<Column>() || ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(e.as_ref()).is_some();
+    asks(e) || !(reads && e.data_type(schema).map_or(true, |t| t.is_list())) && e.children().into_iter().all(|c| lists_asked(c, schema))
 }
 
 /// A file's blocks are its row groups, its index its footer: a row group's min and max say whether it may hold a key.
