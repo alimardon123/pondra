@@ -92,7 +92,7 @@ SELECT '2024-01-05 10:30:15.123456789'::timestamp_ns::text, '5 Jan 2024 10:30:15
 query TTTTTT
 SELECT '04:05:06 EST'::time, '2024-1-5 04:05'::time, '1/5/2024 04:05'::time, '2024-01-05 04:05 America/New_York'::time, '04:05:06 gmt+2'::time, '2024-01-05 24:00'::timestamp
 ----
-04:05:06 04:05:00 04:05:00 04:05:00 04:05:06 2024-01-06 00:00:00
+04:05:06 04:05:00 04:05:00 04:05:00 04:05:06 2024-01-06T00:00:00
 
 statement error 22008 date/time field value out of range
 SELECT '2024-13-01 10:30'::time
