@@ -55,6 +55,8 @@ pub mod walk;
 // Postgres's grouping where the generic dialect groups otherwise: JSON operators, IS DISTINCT FROM's right side.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its text's readers are the lake's doors; the front's regroup is every form's)
 pub mod grouping;
+// How a function over whole columns answers DataFusion: one value where every argument is one.
+pub mod udf;
 pub mod ext_spec;
 pub mod parsed;
 pub mod context;
