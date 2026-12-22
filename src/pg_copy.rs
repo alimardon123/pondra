@@ -825,7 +825,11 @@ pub(crate) fn tuples(data: &[u8], names: &[String], text: impl Fn(usize, &[u8]) 
             return Err(wrong(line, format!("row field count is {n}, expected {}", names.len())));
         }
         for (c, (column, name)) in columns.iter_mut().zip(names).enumerate() {
-            let value = r.field().and_then(|raw| raw.map(|raw| text(c, raw)).transpose());
+            let value = r.field().and_then(|raw| raw.map(|raw| text(c, raw)).transpose()).and_then(|value| match value {
+                // (a value's text may be longer than its bytes, a bytea's twice, and a message is up to 1 GB: an array holds 2)
+                Some(v) if column.values_slice().len() + v.len() > i32::MAX as usize => Err(coded("54000", "the rows of one message of COPY data are too long: send them in shorter messages")),
+                value => Ok(value),
+            });
             column.append_option(value.map_err(|error| Refused { error, line, column: Some(name.clone()), text: None })?);
         }
         line += 1;
