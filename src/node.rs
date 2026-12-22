@@ -12132,8 +12132,8 @@ mod tests {
                 "INSERT INTO plain VALUES (1), (2)",
                 "INSERT INTO altered VALUES (1), (2)",
                 "INSERT INTO dropped VALUES (1), (2)",
-                "INSERT INTO keyed VALUES (2, 20), (3, 30)",
-                "INSERT INTO shown VALUES (2, 20), (3, 30)",
+                "INSERT INTO keyed VALUES (2, 20), (3, 30) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                "INSERT INTO shown VALUES (2, 20), (3, 30) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
                 "UPDATE purged SET v = 20 WHERE id = 2",
             ] {
                 run_sql(&app, &node, sql).await.unwrap();
