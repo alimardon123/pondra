@@ -448,14 +448,14 @@ pub enum Alter {
 impl Alter {
     /// Made to table `name`'s entry `m`, as at once but not written: the puts that go with it (an added column's, `column_added`;
     /// what reads the table by position, `keep_readers`), and those readers. None: it changes nothing (a column dropped IF EXISTS
-    /// that isn't there, a type it has, a place it is at). Its `$deleted` table follows the entry the ALTERs make (`ddl::deleted_follows`).
+    /// that isn't there, a type it has, a place it is at). `carry`: with the views and grants a RENAME takes along (`column_changed`), asked alone. Its `$deleted` table follows the entry the ALTERs make (`ddl::deleted_follows`).
     /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-    fn made<'a>(&'a self, lake: &'a Lake, name: &'a str, m: &'a mut TableMeta) -> futures::future::BoxFuture<'a, Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>>> {
-        Box::pin(self.made_body(lake, name, m))
+    fn made<'a>(&'a self, lake: &'a Lake, name: &'a str, m: &'a mut TableMeta, carry: bool) -> futures::future::BoxFuture<'a, Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>>> {
+        Box::pin(self.made_body(lake, name, m, carry))
     }
 
     /// `made`'s body, as its box polls it.
-    async fn made_body(&self, lake: &Lake, name: &str, m: &mut TableMeta) -> Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
+    async fn made_body(&self, lake: &Lake, name: &str, m: &mut TableMeta, carry: bool) -> Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
         use crate::ddl::Change;
         let change = match self {
             Alter::Add { column, sql_type, place } => return Ok(Some(crate::write::column_added(lake, name, m, column, sql_type, place.as_ref()).await?)),
@@ -466,8 +466,8 @@ impl Alter {
             Alter::Drop { if_exists, .. } => Change::Drop { if_exists: *if_exists },
             Alter::Type { sql_type, .. } => Change::Type(sql_type.clone()),
         };
-        // (`false`: a kept RENAME refuses while a view names the column; `ddl_now` at once carries such views: `alter_column`)
-        Ok(crate::ddl::column_changed(lake, name, m, self.column(), change, false).await?.map(|_| Default::default()))
+        // (`carry` false: a kept RENAME refuses while a view names the column; `ddl_now` at once carries such views: `alter_column`)
+        Ok(crate::ddl::column_changed(lake, name, m, self.column(), change, carry).await?.map(|_| Default::default()))
     }
 
     /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c).
@@ -1398,9 +1398,10 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
         ensure!(if_not_exists, crate::rules::alter::has_column(&name, &column));
         return unchanged();
     }
-    let made = match alter.made(lake, &name, &mut m).await {
-        // (a view that names the renamed column: carried at once, `ddl::alter_column`, and refused while it is kept)
-        Err(e) if whole() && matches!(alter, Alter::Rename { .. }) && crate::codes::of(&e) == "2BP01" => return Err(NotKept.into()),
+    let made = match alter.made(lake, &name, &mut m, false).await {
+        // (one of a statement's several: what at once carries along and a kept one doesn't, the views and grants that name a
+        // renamed column, runs by itself; what at once refuses too is refused with nothing done)
+        Err(_) if whole() => return Err(alter.made(lake, &name, &mut (*base).clone(), true).await.err().unwrap_or_else(|| NotKept.into())),
         made => made?,
     };
     let Some((_, readers)) = made else { return unchanged() };
@@ -4207,7 +4208,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         };
         let had = m.expect.clone();
         for alter in &a.alters {
-            if let Some((puts, by_position)) = alter.made(lake, &a.name, &mut m).await.map_err(|e| altered_meanwhile(&a.name, Some(e)))? {
+            if let Some((puts, by_position)) = alter.made(lake, &a.name, &mut m, false).await.map_err(|e| altered_meanwhile(&a.name, Some(e)))? {
                 alter_puts.extend(puts);
                 readers.extend(by_position);
             }
