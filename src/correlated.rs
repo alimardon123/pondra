@@ -229,7 +229,9 @@ fn carried(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<Option<Be
             _ => None, // (a sort, a window, a union, VALUES, a function's rows)
         })
     }
-    walk(plan, asks)
+    // (it names what it carries up by the bare names: `a.id` and `b.id` were both the first of the two)
+    let names = |b: &Below| b.cols.iter().map(|c| &c.name).collect::<BTreeSet<_>>().len() == b.cols.len();
+    Ok(walk(plan, asks)?.filter(names))
 }
 
 /// Whether `p` gives a column of its own the bare name of one of `cols`, which is then ambiguous where DataFusion carries it
