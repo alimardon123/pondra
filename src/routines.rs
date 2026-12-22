@@ -1423,7 +1423,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         });
     }
     if crate::script::is(sql) {
-        return Ok(called(Box::pin(crate::script::run(app, sql, &HashMap::new(), who, job)).await?)); // (a block, a branch, a loop, PRINT…: ADR-045)
+        return Ok(called(Box::pin(crate::script::run(app, sql, &HashMap::new(), who, job, false)).await?)); // (a block, a branch, a loop, PRINT…: ADR-045)
     }
     if let Some(c) = crate::vars::change(sql) {
         let kind = c.kind();
@@ -1752,17 +1752,17 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
 /// (`{job}:{i}`): the script run again with the same job applies each write once.
 /// `params` are the values it was given (`vars.rs`): `$name` is one until something sets it, and a
 /// `DECLARE` takes one in place of its default.
-pub async fn script(app: &App, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
+pub async fn script(app: &App, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, who: Who, job: Option<String>, sent: bool) -> Result<Answer> {
     crate::dialect_stmts::refused(sql)?; // (another database's statement anywhere in it: refused by name before any of it runs, at every door that runs a script, `dialect_stmts.rs`)
-    let go = script_of(app, sql, views, who, job);
+    let go = script_of(app, sql, views, who, job, sent);
     match crate::vars::in_run() && params.is_empty() {
         true => go.await, // (a file run's cell, a lent connection's request: the run's values)
         false => crate::vars::run(params.clone(), go).await, // (with no session, a DECLARE says it needs one)
     }
 }
 
-async fn script_of(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
-    crate::script::run(app, sql, views, who, job).await // (each statement prepared and run by `one`, blocks as they say)
+async fn script_of(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>, sent: bool) -> Result<Answer> {
+    crate::script::run(app, sql, views, who, job, sent).await // (each statement prepared and run by `one`, blocks as they say)
 }
 
 /// `CALL name(…)`: the procedure's name and arguments, if `sql` is one.
