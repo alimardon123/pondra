@@ -17,6 +17,9 @@ pub fn answered(args: ScalarFunctionArgs, column: impl FnOnce(ScalarFunctionArgs
     }
 }
 
+/// Each argument as a column of the call's rows (`number_rows`).
+pub fn arrays(args: &ScalarFunctionArgs) -> Result<Vec<ArrayRef>> { args.args.iter().map(|a| a.to_array(args.number_rows)).collect() }
+
 #[cfg(test)]
 mod tests {
     use super::*;

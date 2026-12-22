@@ -23,6 +23,7 @@ use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature};
+use pondra_base::udf;
 use std::sync::Arc;
 
 /// The functions of this module, in a session. `pg_bytea` makes `length` again (Postgres's, over bytea too) after this
@@ -506,36 +507,38 @@ impl ScalarUDFImpl for Lists {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let types: Vec<DataType> = args.args.iter().map(|a| a.data_type()).collect();
-        let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let out: ArrayRef = match self.kind {
-            Kind::NoNulls => without_nulls(&self.inner.invoke_with_args(args)?.into_array(1)?)?,
-            Kind::HasAll | Kind::HasAny => self.has(args)?,
-            Kind::Shared => self.shared(args)?,
-            Kind::Resized => self.resized(args)?,
-            Kind::Int => self.narrowed(args, DataType::Int32)?,
-            Kind::Big => self.narrowed(args, DataType::Int64)?,
-            Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
-            Kind::Contains if self.ours(&types) => self.contains(args)?,
-            Kind::Repeated if self.ours(&types) => self.repeated(&args.args, args.number_rows, &types[0])?,
-            Kind::Hex if self.ours(&types) => hex(&args.args[0].to_array(args.number_rows)?)?,
-            Kind::Items if self.ours(&types) => {
-                let [l] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
-                let l = l.to_array(args.number_rows)?;
-                let l = cast(&l, &DataType::List(item(l.data_type()).expect("a list")))?;
-                let l = l.as_list::<i32>();
-                Arc::new((0..l.len()).map(|i| l.is_valid(i).then(|| l.value_length(i) as i64)).collect::<Int64Array>())
-            }
-            Kind::Joined if self.ours(&types) => joined(&args.args, args.number_rows)?,
-            Kind::Sized | Kind::Repeated => {
-                fits(&self.name, &args.args, args.number_rows)?;
-                return self.inner.invoke_with_args(args);
-            }
-            _ => return self.inner.invoke_with_args(args),
-        };
-        Ok(match one_row {
-            true => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-            false => ColumnarValue::Array(out),
+        udf::answered(args, |args| {
+            let types: Vec<DataType> = args.args.iter().map(|a| a.data_type()).collect();
+            let out: ArrayRef = match self.kind {
+                Kind::NoNulls => without_nulls(&self.inner.invoke_with_args(args)?.into_array(1)?)?,
+                Kind::HasAll | Kind::HasAny => self.has(args)?,
+                Kind::Shared => self.shared(args)?,
+                Kind::Resized => self.resized(args)?,
+                Kind::Int => self.narrowed(args, DataType::Int32)?,
+                Kind::Big => self.narrowed(args, DataType::Int64)?,
+                Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
+                Kind::Contains if self.ours(&types) => self.contains(args)?,
+                Kind::Repeated if self.ours(&types) => self.repeated(&args.args, args.number_rows, &types[0])?,
+                Kind::Hex if self.ours(&types) => hex(&args.args[0].to_array(args.number_rows)?)?,
+                Kind::Items if self.ours(&types) => {
+                    let [l] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+                    let l = l.to_array(args.number_rows)?;
+                    let l = cast(&l, &DataType::List(item(l.data_type()).expect("a list")))?;
+                    let l = l.as_list::<i32>();
+                    Arc::new((0..l.len()).map(|i| l.is_valid(i).then(|| l.value_length(i) as i64)).collect::<Int64Array>())
+                }
+                Kind::Joined if self.ours(&types) => joined(&args.args, args.number_rows)?,
+                Kind::Sized | Kind::Repeated => {
+                    fits(&self.name, &args.args, args.number_rows)?;
+                    let n = args.number_rows;
+                    self.inner.invoke_with_args(args)?.into_array(n)?
+                }
+                _ => {
+                    let n = args.number_rows;
+                    self.inner.invoke_with_args(args)?.into_array(n)?
+                }
+            };
+            Ok(out)
         })
     }
 }

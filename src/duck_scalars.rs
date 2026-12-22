@@ -7,6 +7,7 @@ use datafusion::arrow::compute::{cast, kernels::aggregate};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, Int64Type};
 use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use pondra_base::udf;
 use std::sync::Arc;
 
 /// The functions of this module, in a session (`list_sum` in place of DataFusion's).
@@ -34,17 +35,16 @@ impl ScalarUDFImpl for ListSum {
         summed(&item).ok_or_else(|| refused("42883", format!("list_sum takes a list of numbers, not of {item}")))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [l] = &args.args[..] else { return exec_err!("list_sum takes one list") };
         let to = args.return_field.data_type().clone();
-        let lists = l.to_array(args.number_rows)?;
-        let item = item_of(lists.data_type()).unwrap_or(DataType::Null);
-        let lists = cast(&lists, &DataType::List(Arc::new(Field::new_list_field(item, true))))?; // (a LargeList's, a FixedSizeList's)
-        let lists = lists.as_list::<i32>();
-        let sums = (0..lists.len()).map(|i| if lists.is_null(i) { ScalarValue::try_from(&to) } else { sum_of(&lists.value(i), &to) }).collect::<Result<Vec<_>>>()?;
-        let out = if sums.is_empty() { new_empty_array(&to) } else { ScalarValue::iter_to_array(sums)? };
-        Ok(match l {
-            ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-            ColumnarValue::Array(_) => ColumnarValue::Array(out),
+        udf::answered(args, |args| {
+            let [l] = &args.args[..] else { return exec_err!("list_sum takes one list") };
+            let lists = l.to_array(args.number_rows)?;
+            let item = item_of(lists.data_type()).unwrap_or(DataType::Null);
+            let lists = cast(&lists, &DataType::List(Arc::new(Field::new_list_field(item, true))))?; // (a LargeList's, a FixedSizeList's)
+            let lists = lists.as_list::<i32>();
+            let sums = (0..lists.len()).map(|i| if lists.is_null(i) { ScalarValue::try_from(&to) } else { sum_of(&lists.value(i), &to) }).collect::<Result<Vec<_>>>()?;
+            let out = if sums.is_empty() { new_empty_array(&to) } else { ScalarValue::iter_to_array(sums)? };
+            Ok(out)
         })
     }
 }
@@ -96,13 +96,11 @@ impl ScalarUDFImpl for Url {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [s] = &args.args[..] else { return exec_err!("{} takes one string", self.name()) };
-        let texts = s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?;
-        let out: StringArray = texts.as_string::<i32>().iter().map(|t| t.map(|t| if self.decode { decoded(t) } else { Ok(encoded(t)) }).transpose()).collect::<Result<_>>()?;
-        let out: ArrayRef = Arc::new(out);
-        Ok(match s {
-            ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-            ColumnarValue::Array(_) => ColumnarValue::Array(out),
+        udf::answered(args, |args| {
+            let [s] = &args.args[..] else { return exec_err!("{} takes one string", self.name()) };
+            let texts = s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?;
+            let out: StringArray = texts.as_string::<i32>().iter().map(|t| t.map(|t| if self.decode { decoded(t) } else { Ok(encoded(t)) }).transpose()).collect::<Result<_>>()?;
+            Ok(Arc::new(out))
         })
     }
 }

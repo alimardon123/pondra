@@ -843,6 +843,7 @@ mod duck {
     use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
     use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
     use std::sync::Arc;
+    use pondra_base::udf;
 
     pub(super) fn len() -> ScalarUDF { ScalarUDF::new_from_impl(Len(Signature::any(1, Volatility::Immutable))) }
 
@@ -914,15 +915,17 @@ mod duck {
             }
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            let [x] = &args.args[..] else { return exec_err!("epoch_ms takes one value") };
-            let ms = |zone| DataType::Timestamp(TimeUnit::Millisecond, zone);
-            match x.data_type() {
-                DataType::Timestamp(_, zone) => x.cast_to(&ms(zone), None)?.cast_to(&DataType::Int64, None),
-                // (a TIME's and an INTERVAL's milliseconds: `duck_dates::epoch_of`)
-                DataType::Time64(_) | DataType::Interval(_) => crate::duck_dates::epoch_of(x, args.number_rows, 1_000_000),
-                t if moment(&t) => x.cast_to(&ms(None), None)?.cast_to(&DataType::Int64, None),
-                _ => x.cast_to(&DataType::Int64, None)?.cast_to(&ms(None), None)?.cast_to(args.return_field.data_type(), None),
-            }
+            udf::answered(args, |args| {
+                let [x] = &args.args[..] else { return exec_err!("epoch_ms takes one value") };
+                let ms = |zone| DataType::Timestamp(TimeUnit::Millisecond, zone);
+                match x.data_type() {
+                    DataType::Timestamp(_, zone) => x.cast_to(&ms(zone), None)?.cast_to(&DataType::Int64, None)?.into_array(args.number_rows),
+                    // (a TIME's and an INTERVAL's milliseconds: `duck_dates::epoch_of`)
+                    DataType::Time64(_) | DataType::Interval(_) => crate::duck_dates::epoch_of(x, args.number_rows, 1_000_000),
+                    t if moment(&t) => x.cast_to(&ms(None), None)?.cast_to(&DataType::Int64, None)?.into_array(args.number_rows),
+                    _ => x.cast_to(&DataType::Int64, None)?.cast_to(&ms(None), None)?.cast_to(args.return_field.data_type(), None)?.into_array(args.number_rows),
+                }
+            })
         }
     }
 
@@ -942,41 +945,39 @@ mod duck {
         fn signature(&self) -> &Signature { &self.signature }
         fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))) }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-            let [s, p] = &args.args[..] else { return exec_err!("{} takes a string and a pattern", self.name()) };
-            let (s, p) = (s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?, p.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?);
-            let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
-            let mut out = ListBuilder::new(StringBuilder::new());
-            let mut compiled: Option<(String, regex::Regex)> = None; // (the last row's pattern, compiled once for rows that share it)
-            for i in 0..s.len() {
-                if s.is_null(i) || (p.is_null(i) && self.how == How::Postgres) {
-                    out.append(false);
-                    continue;
-                }
-                let text = s.value(i);
-                let pattern = (!p.is_null(i)).then(|| p.value(i)); // (None: DuckDB's splits keep the whole string)
-                let cut = match (self.how, pattern) {
-                    (How::Text, _) => split_text(text, pattern),
-                    (_, None) => vec![text],
-                    (_, Some(pattern)) => {
-                        let re = match compiled.take() {
-                            Some((q, re)) if q == pattern => re,
-                            _ => regex::Regex::new(pattern).map_err(|e| DataFusionError::Execution(format!("{}: the pattern {pattern:?}: {e}", self.name())))?,
-                        };
-                        let cut = pieces(&re, text, self.how == How::Regex);
-                        compiled = Some((pattern.to_string(), re));
-                        cut
+            udf::answered(args, |args| {
+                let [s, p] = &args.args[..] else { return exec_err!("{} takes a string and a pattern", self.name()) };
+                let (s, p) = (s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?, p.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?);
+                let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
+                let mut out = ListBuilder::new(StringBuilder::new());
+                let mut compiled: Option<(String, regex::Regex)> = None; // (the last row's pattern, compiled once for rows that share it)
+                for i in 0..s.len() {
+                    if s.is_null(i) || (p.is_null(i) && self.how == How::Postgres) {
+                        out.append(false);
+                        continue;
                     }
-                };
-                for piece in cut {
-                    out.values().append_value(piece);
+                    let text = s.value(i);
+                    let pattern = (!p.is_null(i)).then(|| p.value(i)); // (None: DuckDB's splits keep the whole string)
+                    let cut = match (self.how, pattern) {
+                        (How::Text, _) => split_text(text, pattern),
+                        (_, None) => vec![text],
+                        (_, Some(pattern)) => {
+                            let re = match compiled.take() {
+                                Some((q, re)) if q == pattern => re,
+                                _ => regex::Regex::new(pattern).map_err(|e| DataFusionError::Execution(format!("{}: the pattern {pattern:?}: {e}", self.name())))?,
+                            };
+                            let cut = pieces(&re, text, self.how == How::Regex);
+                            compiled = Some((pattern.to_string(), re));
+                            cut
+                        }
+                    };
+                    for piece in cut {
+                        out.values().append_value(piece);
+                    }
+                    out.append(true);
                 }
-                out.append(true);
-            }
-            let array: ArrayRef = Arc::new(out.finish());
-            Ok(match one_row {
-                true => ColumnarValue::Scalar(ScalarValue::try_from_array(&array, 0)?),
-                false => ColumnarValue::Array(array),
+                let array: ArrayRef = Arc::new(out.finish());
+                Ok(array)
             })
         }
     }
@@ -1050,15 +1051,13 @@ mod duck {
             }
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-            let [a, b] = &args.args[..] else { return exec_err!("age takes two moments") };
-            let us = DataType::Timestamp(TimeUnit::Microsecond, None);
-            let (a, b) = (a.cast_to(&us, None)?.into_array(args.number_rows)?, b.cast_to(&us, None)?.into_array(args.number_rows)?);
-            let (a, b) = (a.as_primitive::<TimestampMicrosecondType>(), b.as_primitive::<TimestampMicrosecondType>());
-            let out: IntervalMonthDayNanoArray = a.iter().zip(b.iter()).map(|(a, b)| between(a?, b?)).collect();
-            Ok(match one_row {
-                true => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-                false => ColumnarValue::Array(Arc::new(out)),
+            udf::answered(args, |args| {
+                let [a, b] = &args.args[..] else { return exec_err!("age takes two moments") };
+                let us = DataType::Timestamp(TimeUnit::Microsecond, None);
+                let (a, b) = (a.cast_to(&us, None)?.into_array(args.number_rows)?, b.cast_to(&us, None)?.into_array(args.number_rows)?);
+                let (a, b) = (a.as_primitive::<TimestampMicrosecondType>(), b.as_primitive::<TimestampMicrosecondType>());
+                let out: IntervalMonthDayNanoArray = a.iter().zip(b.iter()).map(|(a, b)| between(a?, b?)).collect();
+                Ok(Arc::new(out))
             })
         }
     }
@@ -1416,16 +1415,14 @@ mod duck {
             Ok(Arc::new(Field::new(self.name(), DataType::Struct(fields.into()), true)))
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_insert's answer is a STRUCT") };
-            let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-            let arrays = args.args.iter().map(|a| a.to_array(args.number_rows)).collect::<Result<Vec<_>>>()?;
-            let s = arrays[0].as_struct();
-            let mut columns: Vec<ArrayRef> = s.columns().to_vec();
-            columns.extend(arrays.iter().skip(2).step_by(2).cloned());
-            let out: ArrayRef = Arc::new(StructArray::try_new(fields.clone(), columns, s.nulls().cloned())?);
-            Ok(match one_row {
-                true => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-                false => ColumnarValue::Array(out),
+            udf::answered(args, |args| {
+                let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_insert's answer is a STRUCT") };
+                let arrays = args.args.iter().map(|a| a.to_array(args.number_rows)).collect::<Result<Vec<_>>>()?;
+                let s = arrays[0].as_struct();
+                let mut columns: Vec<ArrayRef> = s.columns().to_vec();
+                columns.extend(arrays.iter().skip(2).step_by(2).cloned());
+                let out: ArrayRef = Arc::new(StructArray::try_new(fields.clone(), columns, s.nulls().cloned())?);
+                Ok(out)
             })
         }
     }
@@ -1480,24 +1477,23 @@ mod duck {
             }
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            use datafusion::arrow::compute::kernels::bitwise::bitwise_not;
-            use datafusion::arrow::datatypes::{Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt8Type};
-            let [x] = &args.args[..] else { return exec_err!("~ takes one value") };
-            let a = x.to_array(args.number_rows)?;
-            let out: ArrayRef = match a.data_type() {
-                DataType::Int8 => Arc::new(bitwise_not(a.as_primitive::<Int8Type>())?),
-                DataType::Int16 => Arc::new(bitwise_not(a.as_primitive::<Int16Type>())?),
-                DataType::Int32 => Arc::new(bitwise_not(a.as_primitive::<Int32Type>())?),
-                DataType::Int64 => Arc::new(bitwise_not(a.as_primitive::<Int64Type>())?),
-                DataType::UInt8 => Arc::new(bitwise_not(a.as_primitive::<UInt8Type>())?),
-                DataType::UInt16 => Arc::new(bitwise_not(a.as_primitive::<UInt16Type>())?),
-                DataType::UInt32 => Arc::new(bitwise_not(a.as_primitive::<UInt32Type>())?),
-                DataType::UInt64 => Arc::new(bitwise_not(a.as_primitive::<UInt64Type>())?),
-                _ => Arc::new(Int64Array::new_null(a.len())), // (a NULL)
-            };
-            Ok(match x {
-                ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-                ColumnarValue::Array(_) => ColumnarValue::Array(out),
+            udf::answered(args, |args| {
+                use datafusion::arrow::compute::kernels::bitwise::bitwise_not;
+                use datafusion::arrow::datatypes::{Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt8Type};
+                let [x] = &args.args[..] else { return exec_err!("~ takes one value") };
+                let a = x.to_array(args.number_rows)?;
+                let out: ArrayRef = match a.data_type() {
+                    DataType::Int8 => Arc::new(bitwise_not(a.as_primitive::<Int8Type>())?),
+                    DataType::Int16 => Arc::new(bitwise_not(a.as_primitive::<Int16Type>())?),
+                    DataType::Int32 => Arc::new(bitwise_not(a.as_primitive::<Int32Type>())?),
+                    DataType::Int64 => Arc::new(bitwise_not(a.as_primitive::<Int64Type>())?),
+                    DataType::UInt8 => Arc::new(bitwise_not(a.as_primitive::<UInt8Type>())?),
+                    DataType::UInt16 => Arc::new(bitwise_not(a.as_primitive::<UInt16Type>())?),
+                    DataType::UInt32 => Arc::new(bitwise_not(a.as_primitive::<UInt32Type>())?),
+                    DataType::UInt64 => Arc::new(bitwise_not(a.as_primitive::<UInt64Type>())?),
+                    _ => Arc::new(Int64Array::new_null(a.len())), // (a NULL)
+                };
+                Ok(out)
             })
         }
     }
@@ -1513,22 +1509,21 @@ mod duck {
         fn signature(&self) -> &Signature { &self.0 }
         fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            let [p, ColumnarValue::Scalar(e)] = &args.args[..] else { return exec_err!("pondra_like_pattern takes a pattern and its escape, written out") };
-            let esc = match e.cast_to(&DataType::Utf8)? {
-                ScalarValue::Utf8(Some(e)) => e.chars().next(),
-                _ => None,
-            };
-            let a = datafusion::arrow::compute::cast(&p.to_array(args.number_rows)?, &DataType::Utf8)?;
-            let out: datafusion::arrow::array::StringArray = a
-                .as_string::<i32>()
-                .iter()
-                .map(|v| v.map(|s| crate::friendly::backslash_pattern(s, esc)).transpose())
-                .collect::<anyhow::Result<_>>()
-                .map_err(crate::codes::for_datafusion)?;
-            let out: ArrayRef = Arc::new(out);
-            Ok(match p {
-                ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-                ColumnarValue::Array(_) => ColumnarValue::Array(out),
+            udf::answered(args, |args| {
+                let [p, ColumnarValue::Scalar(e)] = &args.args[..] else { return exec_err!("pondra_like_pattern takes a pattern and its escape, written out") };
+                let esc = match e.cast_to(&DataType::Utf8)? {
+                    ScalarValue::Utf8(Some(e)) => e.chars().next(),
+                    _ => None,
+                };
+                let a = datafusion::arrow::compute::cast(&p.to_array(args.number_rows)?, &DataType::Utf8)?;
+                let out: datafusion::arrow::array::StringArray = a
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|v| v.map(|s| crate::friendly::backslash_pattern(s, esc)).transpose())
+                    .collect::<anyhow::Result<_>>()
+                    .map_err(crate::codes::for_datafusion)?;
+                let out: ArrayRef = Arc::new(out);
+                Ok(out)
             })
         }
     }
@@ -1550,29 +1545,28 @@ mod duck {
             }
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            let [x] = &args.args[..] else { return exec_err!("len takes one value") };
-            let one_row = matches!(x, ColumnarValue::Scalar(_));
-            let a = x.to_array(args.number_rows)?;
-            let n: Int64Array = match a.data_type() {
-                DataType::List(_) => a.as_list::<i32>().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
-                DataType::LargeList(_) => a.as_list::<i64>().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
-                DataType::FixedSizeList(..) => a.as_fixed_size_list().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
-                DataType::Null => Int64Array::new_null(a.len()),
-                _ => {
-                    let s = datafusion::arrow::compute::cast(&a, &DataType::Utf8)?;
-                    s.as_string::<i32>().iter().map(|s| s.map(|s| s.chars().count() as i64)).collect()
-                }
-            };
-            Ok(match one_row {
-                true => ColumnarValue::Scalar(ScalarValue::try_from_array(&n, 0)?),
-                false => ColumnarValue::Array(Arc::new(n)),
+            udf::answered(args, |args| {
+                let [x] = &args.args[..] else { return exec_err!("len takes one value") };
+                let a = x.to_array(args.number_rows)?;
+                let n: Int64Array = match a.data_type() {
+                    DataType::List(_) => a.as_list::<i32>().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
+                    DataType::LargeList(_) => a.as_list::<i64>().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
+                    DataType::FixedSizeList(..) => a.as_fixed_size_list().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
+                    DataType::Null => Int64Array::new_null(a.len()),
+                    _ => {
+                        let s = datafusion::arrow::compute::cast(&a, &DataType::Utf8)?;
+                        s.as_string::<i32>().iter().map(|s| s.map(|s| s.chars().count() as i64)).collect()
+                    }
+                };
+                Ok(Arc::new(n))
             })
         }
     }
 }
 
 mod divide {
-    use datafusion::arrow::array::{new_null_array, AsArray};
+    use datafusion::arrow::array::{new_null_array, ArrayRef, AsArray};
+    use pondra_base::udf;
     use datafusion::arrow::compute::{cast_with_options, concat, kernels::numeric::div, nullif, CastOptions};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::error::ArrowError;
@@ -1607,31 +1601,35 @@ mod divide {
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
             let [a, b] = &args.args[..] else { return exec_err!("safe_divide takes two values") };
             let (to_a, to_b) = halves(&a.data_type(), &b.data_type())?;
-            let (a, b) = (a.cast_to(&to_a, None)?, b.cast_to(&to_b, None)?);
-            let to = args.return_field.data_type();
             if crate::divide::quotient_type(&to_a, &to_b, false).is_some() {
-                return crate::divide::divided(&a, &b, args.number_rows, to, true); // (NULL for a zero divisor and for an overflow, row by row)
+                let (a, b) = (a.cast_to(&to_a, None)?, b.cast_to(&to_b, None)?);
+                return crate::divide::divided(&a, &b, args.number_rows, args.return_field.data_type(), true); // (NULL for a zero divisor and for an overflow, row by row)
             }
-            // (`=`'s comparison, which takes -0.0 as 0 too, where arrow's kernels compare bits)
-            let zero = apply_cmp(Operator::Eq, &b, &ColumnarValue::Scalar(ScalarValue::new_zero(&to_b)?))?;
-            let b = match (b, zero) {
-                (ColumnarValue::Array(b), ColumnarValue::Array(zero)) => ColumnarValue::Array(nullif(&b, zero.as_boolean())?),
-                (ColumnarValue::Scalar(_), ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))) => ColumnarValue::Scalar(ScalarValue::try_from(&to_b)?),
-                (b, _) => b,
-            };
-            match apply(&a, &b, div) {
-                Ok(q) => q.cast_to(to, None), // (the type `/` gives: no change)
-                Err(DataFusionError::ArrowError(e, _)) if matches!(*e, ArrowError::ArithmeticOverflow(_)) => by_row(&a, &b, args.number_rows, to),
-                Err(e) => Err(e),
-            }
+            udf::answered(args, |args| {
+                let [a, b] = &args.args[..] else { return exec_err!("safe_divide takes two values") };
+                let (to_a, to_b) = halves(&a.data_type(), &b.data_type())?;
+                let (a, b) = (a.cast_to(&to_a, None)?, b.cast_to(&to_b, None)?);
+                let to = args.return_field.data_type();
+                // (`=`'s comparison, which takes -0.0 as 0 too, where arrow's kernels compare bits)
+                let zero = apply_cmp(Operator::Eq, &b, &ColumnarValue::Scalar(ScalarValue::new_zero(&to_b)?))?;
+                let b = match (b, zero) {
+                    (ColumnarValue::Array(b), ColumnarValue::Array(zero)) => ColumnarValue::Array(nullif(&b, zero.as_boolean())?),
+                    (ColumnarValue::Scalar(_), ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))) => ColumnarValue::Scalar(ScalarValue::try_from(&to_b)?),
+                    (b, _) => b,
+                };
+                match apply(&a, &b, div) {
+                    Ok(q) => q.cast_to(to, None)?.into_array(args.number_rows), // (the type `/` gives: no change)
+                    Err(DataFusionError::ArrowError(e, _)) if matches!(*e, ArrowError::ArithmeticOverflow(_)) => by_row(&a, &b, args.number_rows, to),
+                    Err(e) => Err(e),
+                }
+            })
         }
     }
 
     /// Each row's quotient on its own, NULL where it overflows: BigQuery's SAFE_ answers NULL for a row's error, where
     /// `/` fails the statement (11-06 audit L2: a NUMERIC whose quotient is past its precision failed every row).
     /// Taken only once the whole division has overflowed.
-    fn by_row(a: &ColumnarValue, b: &ColumnarValue, rows: usize, to: &DataType) -> Result<ColumnarValue> {
-        let one_row = matches!((a, b), (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_)));
+    fn by_row(a: &ColumnarValue, b: &ColumnarValue, rows: usize, to: &DataType) -> Result<ArrayRef> {
         let (a, b) = (a.to_array(rows)?, b.to_array(rows)?);
         let safe = CastOptions { safe: true, ..Default::default() };
         let parts = (0..a.len())
@@ -1642,10 +1640,7 @@ mod divide {
             })
             .collect::<Result<Vec<_>>>()?;
         let all = concat(&parts.iter().map(|p| p.as_ref()).collect::<Vec<_>>())?;
-        Ok(match one_row {
-            true => ColumnarValue::Scalar(ScalarValue::try_from_array(&all, 0)?),
-            false => ColumnarValue::Array(all),
-        })
+        Ok(all)
     }
 }
 

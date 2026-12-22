@@ -11,6 +11,7 @@ use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValu
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
+use pondra_base::udf;
 use std::sync::Arc;
 
 /// The functions of this module, in a session.
@@ -41,17 +42,6 @@ pub fn register(ctx: &SessionContext) {
 }
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
-
-/// Each argument as a column of the call's rows.
-fn per_row(args: &ScalarFunctionArgs) -> Result<Vec<ArrayRef>> { args.args.iter().map(|a| a.to_array(args.number_rows)).collect() }
-
-/// `out` as the answer: a scalar when every argument is one, as the arguments were.
-fn answer(out: ArrayRef, args: &[ColumnarValue]) -> Result<ColumnarValue> {
-    match args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
-        true => Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)),
-        false => Ok(ColumnarValue::Array(out)),
-    }
-}
 
 /// `child` with the NULLs of its struct's `parent` too: a field of a NULL struct is NULL.
 fn masked(child: &ArrayRef, parent: Option<&NullBuffer>) -> Result<ArrayRef> {
@@ -93,12 +83,14 @@ impl ScalarUDFImpl for Extract {
         Ok(Arc::new(Field::new(self.name(), fields[at].data_type().clone(), true)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let DataType::Struct(fields) = args.arg_fields[0].data_type() else { return exec_err!("{} takes a STRUCT", self.name()) };
-        let ColumnarValue::Scalar(key) = &args.args[1] else { return exec_err!("{}'s field is written in the call", self.name()) };
-        let at = field_at(fields, Some(key), self.by_name)?;
-        let s = per_row(&args)?;
-        let s = s[0].as_struct();
-        answer(masked(s.column(at), s.nulls())?, &args.args)
+        udf::answered(args, |args| {
+            let DataType::Struct(fields) = args.arg_fields[0].data_type() else { return exec_err!("{} takes a STRUCT", self.name()) };
+            let ColumnarValue::Scalar(key) = &args.args[1] else { return exec_err!("{}'s field is written in the call", self.name()) };
+            let at = field_at(fields, Some(key), self.by_name)?;
+            let s = udf::arrays(&args)?;
+            let s = s[0].as_struct();
+            Ok(masked(s.column(at), s.nulls())?)
+        })
     }
 }
 
@@ -116,16 +108,18 @@ impl ScalarUDFImpl for Keys {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let columns = per_row(&args)?;
-        let s = columns[0].as_struct();
-        let mut out = ListBuilder::new(StringBuilder::new());
-        for row in 0..s.len() {
-            if s.is_valid(row) {
-                s.fields().iter().for_each(|f| out.values().append_value(f.name()));
+        udf::answered(args, |args| {
+            let columns = udf::arrays(&args)?;
+            let s = columns[0].as_struct();
+            let mut out = ListBuilder::new(StringBuilder::new());
+            for row in 0..s.len() {
+                if s.is_valid(row) {
+                    s.fields().iter().for_each(|f| out.values().append_value(f.name()));
+                }
+                out.append(s.is_valid(row));
             }
-            out.append(s.is_valid(row));
-        }
-        answer(Arc::new(out.finish()), &args.args)
+            Ok(Arc::new(out.finish()))
+        })
     }
 }
 
@@ -143,10 +137,12 @@ impl ScalarUDFImpl for Values {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let columns = per_row(&args)?;
-        let s = columns[0].as_struct();
-        let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_values's answer is a STRUCT") };
-        answer(Arc::new(StructArray::try_new(fields.clone(), s.columns().to_vec(), s.nulls().cloned())?), &args.args)
+        udf::answered(args, |args| {
+            let columns = udf::arrays(&args)?;
+            let s = columns[0].as_struct();
+            let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_values's answer is a STRUCT") };
+            Ok(Arc::new(StructArray::try_new(fields.clone(), s.columns().to_vec(), s.nulls().cloned())?))
+        })
     }
 }
 
@@ -171,15 +167,17 @@ impl ScalarUDFImpl for Concat {
         Ok(DataType::Struct(fields.into()))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_concat's answer is a STRUCT") };
-        let mut children = Vec::new();
-        for a in per_row(&args)? {
-            let s = a.as_struct();
-            for c in s.columns() {
-                children.push(masked(c, s.nulls())?);
+        udf::answered(args, |args| {
+            let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_concat's answer is a STRUCT") };
+            let mut children = Vec::new();
+            for a in udf::arrays(&args)? {
+                let s = a.as_struct();
+                for c in s.columns() {
+                    children.push(masked(c, s.nulls())?);
+                }
             }
-        }
-        answer(Arc::new(StructArray::try_new(fields.clone(), children, None)?), &args.args)
+            Ok(Arc::new(StructArray::try_new(fields.clone(), children, None)?))
+        })
     }
 }
 
@@ -213,24 +211,26 @@ impl ScalarUDFImpl for Update {
         Ok(Arc::new(Field::new(self.name(), DataType::Struct(fields.into()), true)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_update's answer is a STRUCT") };
-        let columns = per_row(&args)?;
-        let s = columns[0].as_struct();
-        let updates = (1..columns.len())
-            .step_by(2)
-            .map(|i| match &args.args[i] {
-                ColumnarValue::Scalar(ScalarValue::Utf8(Some(n)) | ScalarValue::Utf8View(Some(n)) | ScalarValue::LargeUtf8(Some(n))) => Ok((n.as_str(), columns[i + 1].clone())),
-                _ => exec_err!("struct_update's names are written in the call"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut children = Vec::with_capacity(fields.len());
-        for f in fields.iter() {
-            children.push(match updates.iter().rev().find(|(n, _)| *n == f.name().as_str()) {
-                Some((_, a)) => a.clone(),
-                None => s.column_by_name(f.name()).expect("an answer's field is the struct's or an update's").clone(),
-            });
-        }
-        answer(Arc::new(StructArray::try_new(fields.clone(), children, s.nulls().cloned())?), &args.args)
+        udf::answered(args, |args| {
+            let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_update's answer is a STRUCT") };
+            let columns = udf::arrays(&args)?;
+            let s = columns[0].as_struct();
+            let updates = (1..columns.len())
+                .step_by(2)
+                .map(|i| match &args.args[i] {
+                    ColumnarValue::Scalar(ScalarValue::Utf8(Some(n)) | ScalarValue::Utf8View(Some(n)) | ScalarValue::LargeUtf8(Some(n))) => Ok((n.as_str(), columns[i + 1].clone())),
+                    _ => exec_err!("struct_update's names are written in the call"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut children = Vec::with_capacity(fields.len());
+            for f in fields.iter() {
+                children.push(match updates.iter().rev().find(|(n, _)| *n == f.name().as_str()) {
+                    Some((_, a)) => a.clone(),
+                    None => s.column_by_name(f.name()).expect("an answer's field is the struct's or an update's").clone(),
+                });
+            }
+            Ok(Arc::new(StructArray::try_new(fields.clone(), children, s.nulls().cloned())?))
+        })
     }
 }
 
@@ -251,27 +251,29 @@ impl ScalarUDFImpl for Find {
         Ok(if self.position { DataType::Int64 } else { DataType::Boolean })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let columns = per_row(&args)?;
-        let (s, v) = (columns[0].as_struct(), &columns[1]);
-        let typed: Vec<Option<ArrayRef>> = s.columns().iter().map(|c| cast(v, c.data_type()).ok()).collect();
-        let mut found: Vec<Option<Option<usize>>> = Vec::with_capacity(s.len());
-        let nulls = v.logical_nulls();
-        for row in 0..s.len() {
-            if !s.is_valid(row) || nulls.as_ref().is_some_and(|n| n.is_null(row)) {
-                found.push(None);
-                continue;
+        udf::answered(args, |args| {
+            let columns = udf::arrays(&args)?;
+            let (s, v) = (columns[0].as_struct(), &columns[1]);
+            let typed: Vec<Option<ArrayRef>> = s.columns().iter().map(|c| cast(v, c.data_type()).ok()).collect();
+            let mut found: Vec<Option<Option<usize>>> = Vec::with_capacity(s.len());
+            let nulls = v.logical_nulls();
+            for row in 0..s.len() {
+                if !s.is_valid(row) || nulls.as_ref().is_some_and(|n| n.is_null(row)) {
+                    found.push(None);
+                    continue;
+                }
+                let at = (0..typed.len()).find(|&j| match &typed[j] {
+                    Some(c) => !c.is_null(row) && ScalarValue::try_from_array(c, row).ok() == ScalarValue::try_from_array(s.column(j), row).ok(),
+                    None => false,
+                });
+                found.push(Some(at));
             }
-            let at = (0..typed.len()).find(|&j| match &typed[j] {
-                Some(c) => !c.is_null(row) && ScalarValue::try_from_array(c, row).ok() == ScalarValue::try_from_array(s.column(j), row).ok(),
-                None => false,
-            });
-            found.push(Some(at));
-        }
-        let out: ArrayRef = match self.position {
-            true => Arc::new(found.into_iter().map(|at| at.flatten().map(|j| j as i64 + 1)).collect::<Int64Array>()),
-            false => Arc::new(found.into_iter().map(|at| at.map(|j| j.is_some())).collect::<BooleanArray>()),
-        };
-        answer(out, &args.args)
+            let out: ArrayRef = match self.position {
+                true => Arc::new(found.into_iter().map(|at| at.flatten().map(|j| j as i64 + 1)).collect::<Int64Array>()),
+                false => Arc::new(found.into_iter().map(|at| at.map(|j| j.is_some())).collect::<BooleanArray>()),
+            };
+            Ok(out)
+        })
     }
 }
 
@@ -303,22 +305,24 @@ impl ScalarUDFImpl for MapGet {
         Ok(if self.value { kv[1].data_type().clone() } else { DataType::Boolean })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let columns = per_row(&args)?;
-        let m = columns[0].as_map();
-        let key = cast(&columns[1], m.keys().data_type())?;
-        let mut found: Vec<Option<Option<u32>>> = Vec::with_capacity(m.len());
-        for row in 0..m.len() {
-            let k = ScalarValue::try_from_array(&key, row)?;
-            found.push(match m.is_valid(row) && !k.is_null() {
-                true => Some(entry(m, row, &k)?),
-                false => None,
-            });
-        }
-        let out: ArrayRef = match self.value {
-            true => take(m.values(), &found.into_iter().map(|e| e.flatten()).collect::<UInt32Array>(), None)?,
-            false => Arc::new(found.into_iter().map(|e| e.map(|at| at.is_some())).collect::<BooleanArray>()),
-        };
-        answer(out, &args.args)
+        udf::answered(args, |args| {
+            let columns = udf::arrays(&args)?;
+            let m = columns[0].as_map();
+            let key = cast(&columns[1], m.keys().data_type())?;
+            let mut found: Vec<Option<Option<u32>>> = Vec::with_capacity(m.len());
+            for row in 0..m.len() {
+                let k = ScalarValue::try_from_array(&key, row)?;
+                found.push(match m.is_valid(row) && !k.is_null() {
+                    true => Some(entry(m, row, &k)?),
+                    false => None,
+                });
+            }
+            let out: ArrayRef = match self.value {
+                true => take(m.values(), &found.into_iter().map(|e| e.flatten()).collect::<UInt32Array>(), None)?,
+                false => Arc::new(found.into_iter().map(|e| e.map(|at| at.is_some())).collect::<BooleanArray>()),
+            };
+            Ok(out)
+        })
     }
 }
 
@@ -332,26 +336,28 @@ impl ScalarUDFImpl for Cross {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)))) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let floats = DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)));
-        let columns = per_row(&args)?;
-        let (a, b) = (cast(&columns[0], &floats)?, cast(&columns[1], &floats)?);
-        let (a, b) = (a.as_list::<i32>(), b.as_list::<i32>());
-        let mut out = ListBuilder::new(Float64Builder::new());
-        for row in 0..a.len() {
-            if a.is_null(row) || b.is_null(row) {
-                out.append(false);
-                continue;
+        udf::answered(args, |args| {
+            let floats = DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)));
+            let columns = udf::arrays(&args)?;
+            let (a, b) = (cast(&columns[0], &floats)?, cast(&columns[1], &floats)?);
+            let (a, b) = (a.as_list::<i32>(), b.as_list::<i32>());
+            let mut out = ListBuilder::new(Float64Builder::new());
+            for row in 0..a.len() {
+                if a.is_null(row) || b.is_null(row) {
+                    out.append(false);
+                    continue;
+                }
+                let (x, y) = (a.value(row), b.value(row));
+                let (x, y) = (x.as_primitive::<Float64Type>(), y.as_primitive::<Float64Type>());
+                if x.len() != 3 || y.len() != 3 {
+                    return Err(refused("22023", format!("array_cross_product takes lists of 3 numbers, not of {} and {}", x.len(), y.len())));
+                }
+                let (u, v) = ([x.value(0), x.value(1), x.value(2)], [y.value(0), y.value(1), y.value(2)]);
+                out.values().append_slice(&[u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]);
+                out.append(true);
             }
-            let (x, y) = (a.value(row), b.value(row));
-            let (x, y) = (x.as_primitive::<Float64Type>(), y.as_primitive::<Float64Type>());
-            if x.len() != 3 || y.len() != 3 {
-                return Err(refused("22023", format!("array_cross_product takes lists of 3 numbers, not of {} and {}", x.len(), y.len())));
-            }
-            let (u, v) = ([x.value(0), x.value(1), x.value(2)], [y.value(0), y.value(1), y.value(2)]);
-            out.values().append_slice(&[u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]);
-            out.append(true);
-        }
-        answer(Arc::new(out.finish()), &args.args)
+            Ok(Arc::new(out.finish()))
+        })
     }
 }
 
@@ -432,37 +438,39 @@ impl ScalarUDFImpl for ListZip {
         datafusion::functions_nested::arrays_zip::arrays_zip_udf().return_type(&inner)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
-        let (lists, flagged) = zip_lists(&types);
-        let truncate = match (flagged, args.args.last()) {
-            (false, _) => false,
-            (true, Some(ColumnarValue::Scalar(ScalarValue::Boolean(b)))) => b.unwrap_or(false),
-            _ => return exec_err!("list_zip's truncate is one value for the whole call"),
-        };
-        let n = args.number_rows;
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(lists);
-        for (value, t) in args.args[..lists].iter().zip(&types) {
-            let column = match t {
-                DataType::Null => new_null_array(&list_type(t)?, n),
-                _ => value.to_array(n)?,
+        udf::answered(args, |args| {
+            let types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
+            let (lists, flagged) = zip_lists(&types);
+            let truncate = match (flagged, args.args.last()) {
+                (false, _) => false,
+                (true, Some(ColumnarValue::Scalar(ScalarValue::Boolean(b)))) => b.unwrap_or(false),
+                _ => return exec_err!("list_zip's truncate is one value for the whole call"),
             };
-            arrays.push(emptied(&column)?);
-        }
-        let fields: Vec<FieldRef> = arrays.iter().map(|c| Arc::new(Field::new("", c.data_type().clone(), true))).collect();
-        let inner = datafusion::functions_nested::arrays_zip::arrays_zip_udf();
-        let none: Vec<Option<&ScalarValue>> = vec![None; fields.len()];
-        let return_field = inner.return_field_from_args(ReturnFieldArgs { arg_fields: &fields, scalar_arguments: &none })?;
-        let zipped = inner
-            .invoke_with_args(ScalarFunctionArgs {
-                args: arrays.iter().map(|c| ColumnarValue::Array(Arc::clone(c))).collect(),
-                arg_fields: fields,
-                number_rows: n,
-                return_field,
-                config_options: Arc::clone(&args.config_options),
-            })?
-            .to_array(n)?;
-        let zipped = if truncate { cut_to_shortest(&zipped, &arrays)? } else { zipped };
-        answer(zipped, &args.args)
+            let n = args.number_rows;
+            let mut arrays: Vec<ArrayRef> = Vec::with_capacity(lists);
+            for (value, t) in args.args[..lists].iter().zip(&types) {
+                let column = match t {
+                    DataType::Null => new_null_array(&list_type(t)?, n),
+                    _ => value.to_array(n)?,
+                };
+                arrays.push(emptied(&column)?);
+            }
+            let fields: Vec<FieldRef> = arrays.iter().map(|c| Arc::new(Field::new("", c.data_type().clone(), true))).collect();
+            let inner = datafusion::functions_nested::arrays_zip::arrays_zip_udf();
+            let none: Vec<Option<&ScalarValue>> = vec![None; fields.len()];
+            let return_field = inner.return_field_from_args(ReturnFieldArgs { arg_fields: &fields, scalar_arguments: &none })?;
+            let zipped = inner
+                .invoke_with_args(ScalarFunctionArgs {
+                    args: arrays.iter().map(|c| ColumnarValue::Array(Arc::clone(c))).collect(),
+                    arg_fields: fields,
+                    number_rows: n,
+                    return_field,
+                    config_options: Arc::clone(&args.config_options),
+                })?
+                .to_array(n)?;
+            let zipped = if truncate { cut_to_shortest(&zipped, &arrays)? } else { zipped };
+            Ok(zipped)
+        })
     }
 }
 

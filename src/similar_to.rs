@@ -8,11 +8,12 @@ use datafusion::arrow::array::{ArrayRef, AsArray, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{exec_err, Result, ScalarValue};
+use datafusion::common::{exec_err, Result};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, Like, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
+use pondra_base::udf;
 use std::sync::Arc;
 
 /// `similar_to_escape(pattern[, escape])`: the regular expression a SIMILAR TO pattern means, as Postgres makes it (its
@@ -29,24 +30,25 @@ impl ScalarUDFImpl for Escape {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))); // (a pattern written in the query: one answer)
-        let n = if scalar { 1 } else { args.number_rows };
-        let text = |a: &ColumnarValue| -> Result<Vec<Option<String>>> {
-            let c = datafusion::arrow::compute::cast(&a.to_array(n)?, &DataType::Utf8)?;
-            Ok(c.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect())
-        };
-        let patterns = text(&args.args[0])?;
-        let escapes = match args.args.get(1) {
-            Some(e) => text(e)?,
-            None => vec![Some("\\".to_string()); n],
-        };
-        let rows = (0..n).map(|i| -> Result<Option<String>> {
-            let (Some(p), Some(e)) = (&patterns[i], &escapes[i]) else { return Ok(None) };
-            let escape = escape_char(e).or_else(|m| exec_err!("similar_to_escape: {m}"))?;
-            similar_regex(p, escape).map(Some).or_else(|m| exec_err!("similar_to_escape: {m}"))
-        });
-        let out: ArrayRef = Arc::new(StringArray::from_iter(rows.collect::<Result<Vec<_>>>()?));
-        Ok(if scalar { ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?) } else { ColumnarValue::Array(out) })
+        udf::answered(args, |args| {
+            let n = args.number_rows; // (a pattern written in the query: one row, one answer)
+            let text = |a: &ColumnarValue| -> Result<Vec<Option<String>>> {
+                let c = datafusion::arrow::compute::cast(&a.to_array(n)?, &DataType::Utf8)?;
+                Ok(c.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect())
+            };
+            let patterns = text(&args.args[0])?;
+            let escapes = match args.args.get(1) {
+                Some(e) => text(e)?,
+                None => vec![Some("\\".to_string()); n],
+            };
+            let rows = (0..n).map(|i| -> Result<Option<String>> {
+                let (Some(p), Some(e)) = (&patterns[i], &escapes[i]) else { return Ok(None) };
+                let escape = escape_char(e).or_else(|m| exec_err!("similar_to_escape: {m}"))?;
+                similar_regex(p, escape).map(Some).or_else(|m| exec_err!("similar_to_escape: {m}"))
+            });
+            let out: ArrayRef = Arc::new(StringArray::from_iter(rows.collect::<Result<Vec<_>>>()?));
+            Ok(out)
+        })
     }
 }
 
