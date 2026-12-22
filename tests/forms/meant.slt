@@ -183,3 +183,24 @@ query T
 SELECT array_to_string(array_agg(g * 2 ORDER BY g DESC), ',') FROM generate_series(1, 3) AS g
 ----
 6,4,2
+
+# A number in an aggregate's own ORDER BY is a constant, no position; `every` is `bool_and`.
+query TTTBB
+SELECT g, string_agg(s, ',' ORDER BY 1, s) AS a, string_agg(s, ',' ORDER BY s DESC, 2) AS b, every(n > 1) AS c, every(n > 1) FILTER (WHERE n < 3) AS d FROM (VALUES (3, 'b', 'x'), (1, 'c', 'x'), (2, 'a', 'x'), (2, NULL, 'y')) AS t(n, s, g) GROUP BY g ORDER BY 1
+----
+x a,b,c c,b,a false false
+y NULL NULL true true
+
+query I
+SELECT (array_agg(n ORDER BY 5))[1] AS a FROM (VALUES (7)) AS t(n)
+----
+7
+
+query BI
+SELECT every(b) OVER (ORDER BY n) AS e, n FROM (VALUES (1, true), (2, NULL), (3, false), (4, true)) AS t(n, b) ORDER BY n
+----
+true 1
+true 2
+false 3
+false 4
+

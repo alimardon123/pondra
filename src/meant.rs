@@ -2,9 +2,11 @@
 //! (`named_windows`), row values compared (`row_values`) and `ARRAY(SELECT …)` (`array_query`). Each is a rewrite of the
 //! statement's tree in the base crate; this module is where the front runs them: after the casts (a JSON call's rows are an
 //! `unnest` by then) and before DuckDB's forms. One DataFusion refuses is here too: an ORDER BY position of an item with an
-//! aggregate inside it (`placed`).
+//! aggregate inside it (`placed`). And two in an aggregate's call: `every`, Postgres's name for `bool_and`, and a number in
+//! its own ORDER BY, which is a constant there and no position (`string_agg(name, ',' ORDER BY 1)` was in the order of the
+//! table's first column).
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{Expr, GroupByExpr, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, Value, VisitorMut};
+use datafusion::sql::sqlparser::ast::{Expr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, Value, VisitorMut};
 use regex::Regex;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -14,7 +16,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass {
         name: "meant.forms",
         order: 32,
-        words: vec!["window", "array", "row", "group"],
+        words: vec!["window", "array", "row", "group", "order", "every"],
         // (a row compared, with a row or a query on the other side, and one that `IS NULL`)
         marks: vec![&[")", "="], &[")", "<"], &[")", ">"], &[")", "!"], &[")", "is"], &[")", "in"], &[")", "not"], &[")", "between"]],
         literals: false,
@@ -29,6 +31,8 @@ fn wants(sql: &str) -> bool {
             r"(?i)\bwindow\b|\brow\s*\(|\barray\s*\(\s*(?:select|with|values|table|from|\()",
             r"|\)\s*(?:<>|!=|[<>]=?|=|is\s+(?:not\s+)?distinct\s+from\b|(?:not\s+)?between\b)\s*\(",
             r"|\)\s*(?:not\s+)?in\s*\(\s*(?:\(|(?:select|with|values|table|from)\b)",
+            r"|\bevery\s*\(",
+            r"|\border\s+by\b(?:[^()]*,)?\s*\d+(?:\s+(?:asc|desc)\b)?(?:\s+nulls\s+\w+)?\s*(?:,(?:[^()]|\([^()]*\))*)?\)",
             r"|\bgroup\s+by\b[\s\S]*\border\s+by\b(?:[^()]*,)?\s*\d+\s*(?:$|[,);]|(?:asc|desc|nulls|limit|offset|fetch|for)\b)",
         ))
         .expect("a regex")
@@ -58,6 +62,23 @@ struct Placed(bool);
 
 impl VisitorMut for Placed {
     type Break = ();
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
+        if crate::text::object(&f.name) == "every" {
+            f.name = ObjectName::from(vec![Ident::new("bool_and")]);
+            self.0 = true;
+        }
+        let FunctionArguments::List(args) = &mut f.args else { return ControlFlow::Continue(()) };
+        for clause in args.clauses.iter_mut() {
+            let FunctionArgumentClause::OrderBy(keys) = clause else { continue };
+            let before = keys.len();
+            keys.retain(|k| !matches!(&k.expr, Expr::Value(v) if matches!(v.value, Value::Number(..))));
+            self.0 |= keys.len() < before;
+        }
+        args.clauses.retain(|c| !matches!(c, FunctionArgumentClause::OrderBy(keys) if keys.is_empty()));
+        ControlFlow::Continue(())
+    }
 
     fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
         let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) = (&*q.body, &mut q.order_by) else { return ControlFlow::Continue(()) };
@@ -137,6 +158,9 @@ mod tests {
             "SELECT ARRAY(SELECT x FROM t)",
             "SELECT array ( (SELECT 1) UNION SELECT 2)",
             "SELECT g, round(avg(x), 2) FROM t GROUP BY g ORDER BY g, 2 DESC LIMIT 3",
+            "SELECT every (x > 1) FROM t",
+            "SELECT string_agg(s, ',' ORDER BY 1) FROM t",
+            "SELECT array_agg(s ORDER BY s, 2 DESC NULLS LAST, lower(u)) FROM t",
         ] {
             assert!(wants(sql), "{sql}");
         }
@@ -150,6 +174,13 @@ mod tests {
         let mut stmts = crate::parsed::generic("SELECT (1, 2) = (x, 3), ARRAY(SELECT y FROM u) AS l FROM t").expect("parses");
         assert!(rewrite(&mut stmts[0]).expect("rewritten"));
         assert_eq!(crate::text::sql(&stmts[0]), "SELECT (1 = x AND 2 = 3) AS \"(1, 2) = (x, 3)\", coalesce((SELECT array_agg(y) FROM u), make_array()) AS l FROM t");
+    }
+
+    #[test]
+    fn a_number_in_an_aggregates_order_is_no_position() {
+        let mut stmts = crate::parsed::generic("SELECT string_agg(s, ',' ORDER BY 1) AS a, array_agg(s ORDER BY s DESC, 2) AS b, every(x > 1) AS c FROM t ORDER BY 1").expect("parses");
+        assert!(rewrite(&mut stmts[0]).expect("rewritten"));
+        assert_eq!(crate::text::sql(&stmts[0]), "SELECT string_agg(s, ',') AS a, array_agg(s ORDER BY s DESC) AS b, bool_and(x > 1) AS c FROM t ORDER BY 1");
     }
 
     #[test]
