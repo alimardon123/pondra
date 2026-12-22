@@ -1294,7 +1294,15 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
     let _ = tokio::time::timeout(Duration::from_secs(60), run.ended(app, status, error, heard)).await; // (in the log before the tick is done)
     let mut done = Tick { at: tick.at, done: true, ended: crate::log::now_ms(), status: Some(status.into()), result, params: tick.params, asked: tick.asked, owner: None };
     done.owner = crate::ext::owner().then(|| signed(&app.lake, &done.what(name))).flatten(); // (the run is in its owner's scope only when it was the owner's: `as_owner`)
-    if let Err(e) = app.lake.cat.commit(vec![(tick_key(name), json(&done))], &[]).await {
+    // (written only while this run's own tick is still running there: a task dropped meanwhile, or made again under the
+    // name, has a tick of its own, and this run's end isn't its)
+    let key = tick_key(name);
+    let marked = app.lake.cat.amend(&key, |old| {
+        let Some(old) = old else { return Ok(None) };
+        let now: Tick = serde_json::from_slice(old)?;
+        Ok((now.at == tick.at && !now.done).then(|| json(&done)))
+    }).await;
+    if let Err(e) = marked {
         eprintln!("task {name}: tick {} ran, and couldn't be marked done ({e:#}): a new leader runs it again, with the same job", tick.at);
     }
 }
