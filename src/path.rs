@@ -54,8 +54,8 @@ pub(crate) enum Fam {
     Task,
 }
 
-/// What exists, in each place the path has it: (family, database, name in the lake), and the schemas of the path's database
-/// and of this lake (for `s.t` in another database). Built for the names one statement uses.
+/// What exists, in each place the path has it: (family, database, name in the lake), and, in another database, which of the
+/// schemas its `s.t`s say that database has, or else this lake. Built for the names one statement uses.
 #[derive(Default)]
 struct World {
     names: HashSet<(Fam, String, String)>,
@@ -572,14 +572,6 @@ fn parse_text(sql: &str) -> Option<(Vec<Statement>, Places)> {
     crate::parsed::read(&passed).ok().map(|stmts| (stmts, places))
 }
 
-/// A name's parts, one place for one name: the family's own, when the name is one part.
-fn one_name(fam: Fam, parts: &[String]) -> Vec<(Fam, String)> {
-    match parts {
-        [n] => vec![(fam, n.clone())],
-        _ => vec![],
-    }
-}
-
 /// `name` (dotted, one place or more) with the parts the path puts in front of it, when it goes
 /// somewhere else; None when it stays.
 fn placed(path: &Path, w: &World, fam: Fam, name: &str, creating: bool) -> Option<String> {
@@ -671,7 +663,7 @@ async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head], scope: &Scope
         if matches!(parts.as_slice(), [v] if matches!(v.as_str(), "select" | "from" | "with")) {
             return Ok(Some(sql.to_string())); // (SUMMARIZE SELECT …: a query, not a name)
         }
-        let w = world(lake, path, &one_name(*fam, &parts), scope).await?;
+        let w = world(lake, path, &[(*fam, parts.clone())], scope).await?;
         return Ok(Some(match resolve(path, &w, *fam, &parts, *creating).filter(|p| !p.is_empty()) {
             Some(prefix) => format!("{}{}.{}{}", &sql[..g.start()], qualified(&prefix), g.as_str(), &sql[g.end()..]),
             None => sql.to_string(),
@@ -698,13 +690,9 @@ async fn create_task(lake: &Lake, path: &Path, skip: &HashSet<String>, sql: &str
         let (name, task) = crate::runs::task(&mut p, sql)?;
         (replace, quiet, name, task)
     };
-    let mut wanted = one_name(Fam::Task, &name_parts_dotted(&name));
-    for a in &task.after {
-        wanted.extend(one_name(Fam::Task, &name_parts_dotted(a)));
-    }
-    if let Some(f) = &task.with.on_failure {
-        wanted.extend(one_name(Fam::Routine, &name_parts_dotted(f)));
-    }
+    let mut wanted = vec![(Fam::Task, name_parts_dotted(&name))];
+    wanted.extend(task.after.iter().map(|a| (Fam::Task, name_parts_dotted(a))));
+    wanted.extend(task.with.on_failure.iter().map(|f| (Fam::Routine, name_parts_dotted(f))));
     let w = world(lake, path, &wanted, scope).await?;
     let place = |fam, n: &str, creating| placed(path, &w, fam, n, creating).unwrap_or_else(|| n.to_string());
     let full = place(Fam::Task, &name, true);
@@ -727,13 +715,13 @@ async fn expr(lake: &Lake, skip: &HashSet<String>, e: &str, scope: &Scope) -> Re
     Ok(q.strip_prefix("SELECT ").map_or_else(|| e.to_string(), str::to_string))
 }
 
-/// The names a statement uses that the path may mean, each once: what `world` must look up.
-fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement], scope: &Scope) -> Vec<(Fam, String)> {
+/// The names a statement uses, each once in its parts: what `world` must look up.
+fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement], scope: &Scope) -> Vec<(Fam, Vec<String>)> {
     let mut walk = Walk::new(path, skip, None, scope);
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
-    let mut wanted: Vec<(Fam, String)> = walk.wanted.into_iter().filter(|(_, parts)| parts.len() == 1).flat_map(|(fam, parts)| parts.into_iter().map(move |n| (fam, n))).collect();
+    let mut wanted = walk.wanted;
     wanted.sort();
     wanted.dedup();
     wanted
@@ -749,27 +737,34 @@ fn apply(path: &Path, skip: &HashSet<String>, w: &World, stmts: &mut [Statement]
 }
 
 /// What exists of `wanted`, in each place the path has it. A name in one place is looked up only
-/// when there is more than one (a table is that place whether it exists or not).
+/// when there is more than one (a table is that place whether it exists or not). In another database, so are the schemas
+/// its two-part names say, each by its key.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
-fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, String)], scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<World>> {
+fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, Vec<String>)], scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<World>> {
     Box::pin(world_body(lake, path, wanted, scope))
 }
 
 /// `world`'s body, as its box polls it.
-async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, String)], scope: &Scope) -> Result<World> {
+async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, Vec<String>)], scope: &Scope) -> Result<World> {
     let mut w = World::default();
     if path.database() != path.here {
-        match ddl::database(lake, path.database()).await? {
-            Some(db) => w.schemas = ddl::schemas(&db).await?.into_iter().map(|s| (path.database().to_string(), s)).collect(),
-            None if !wanted.is_empty() => return Err(unattached(path.database(), scope)), // (its names would be placed in a database that isn't here)
-            None => {}
+        let theirs = ddl::database(lake, path.database()).await?;
+        for (fam, parts) in wanted {
+            let place = match (parts.as_slice(), &theirs) {
+                ([_], Some(_)) => continue,
+                ([_], None) => return Err(unattached(path.database(), scope)), // (it would be placed in a database that isn't here)
+                ([s, _], Some(db)) if ddl::has_schema(db, s).await? => (path.database().to_string(), s.clone()),
+                ([s, _], _) if *fam == Fam::Relation && ddl::has_schema(lake, s).await? => (path.here.clone(), s.clone()),
+                _ => continue,
+            };
+            w.schemas.insert(place);
         }
-        w.schemas.extend(ddl::schemas(lake).await?.into_iter().map(|s| (path.here.clone(), s)));
     }
     let single = path.entries.len() == 1;
     for (db, schema) in &path.entries {
         let Some(l) = ddl::database(lake, db).await? else { continue };
-        for (fam, n) in wanted {
+        for (fam, parts) in wanted {
+            let [n] = parts.as_slice() else { continue };
             if single && matches!(fam, Fam::Relation | Fam::Task) {
                 continue;
             }
