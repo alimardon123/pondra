@@ -731,8 +731,8 @@ one script's (statements sent together over HTTP).
 - `measure_checks` is how a query that likely counts wrong is told in this session: `notice`, `error` (it is refused
   before it runs, `42000`) or `off`. The stricter of it and the role's `MEASURE_CHECKS` holds, so a session tightens what its
   role says and never loosens it; where neither says, `notice`.
-- The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout` and `statement_timeout`
-  (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
+- The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout`, `statement_timeout`,
+  `idle_session_timeout` and `idle_in_transaction_session_timeout` (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
   `default_transaction_isolation`, `client_encoding`, `standard_conforming_strings`, `autocommit`, `role`,
   `timezone`, `threads`, `language`, `measure_checks`. A value not of its kind is refused (`22023`), naming what it takes, and so is
   one Pondra does another way (`SET client_encoding = 'LATIN1'`: text is UTF-8 here). `SET name TO DEFAULT` is as

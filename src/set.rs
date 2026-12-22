@@ -485,6 +485,8 @@ const SESSION: &[Setting] = &[
         .on(Topic::Session, r#"how long a statement waits for a lock before it is refused, as Postgres writes a time (`500ms`, `2s`, `1min`); 0 is none"#),     // (`locks::lock_wait`)
     own("idle_in_transaction_session_timeout", Time, Is("0"))
         .on(Topic::Session, r#"how long a session may sit idle in a transaction before it ends: the shorter of this and `PONDRA_TXN_IDLE_SECS`; 0 is the node's"#), // (`txn::Idle`: the shorter of it and PONDRA_TXN_IDLE_SECS; 0 is the node's)
+    own("idle_session_timeout", Time, Is("0"))
+        .on(Topic::Session, r#"how long a session may stay quiet out of a transaction before its Postgres connection ends, as Postgres writes a time; 0 is none"#), // (`pg::Backend::idle_limit`)
     own("default_transaction_read_only", Bool, Is("off"))
         .on(Topic::Session, r#"whether a new transaction is read-only (`on` or `off`), as `SET SESSION CHARACTERISTICS` sets it"#), // (`txn.rs`, as SET SESSION CHARACTERISTICS sets it)
     own("default_transaction_isolation", Text, Is("read committed")).only(LEVELS, "0A000", SERIALIZABLE)
@@ -1426,14 +1428,14 @@ mod tests {
         }
         let (c, why) = code("Cache_MB", "512").expect("a name a setting had");
         assert!(c == "42704" && why == "cache_mb is now memory_cache_mb: a setting's old name is refused, not read", "{why}");
-        for (n, v, what) in [("statement_timeout", "soon", "a number and its unit"), ("lock_timeout", "-1", "a number and its unit"), ("idle_in_transaction_session_timeout", "a while", "a number and its unit"), ("default_transaction_read_only", "maybe", "on or off")] {
+        for (n, v, what) in [("statement_timeout", "soon", "a number and its unit"), ("lock_timeout", "-1", "a number and its unit"), ("idle_in_transaction_session_timeout", "a while", "a number and its unit"), ("idle_session_timeout", "soon", "a number and its unit"), ("default_transaction_read_only", "maybe", "on or off")] {
             let (c, why) = code(n, v).unwrap_or_else(|| panic!("{n} = {v} is refused"));
             assert!(c == "22023" && why.starts_with(&format!("invalid value for parameter \"{n}\": \"{v}\": it takes")) && why.contains(what), "{why}");
         }
         for (n, v, c) in [("client_encoding", "LATIN1", "22023"), ("standard_conforming_strings", "off", "22023"), ("autocommit", "off", "22023"), ("default_transaction_isolation", "serializable", "0A000"), ("transaction_isolation", "SERIALIZABLE", "0A000"), ("DateStyle", "SQL, DMY", "22023")] {
             assert_eq!(code(n, v).map(|c| c.0), Some(c), "{n} = {v}");
         }
-        for (n, v) in [("statement_timeout", "1.5s"), ("lock_timeout", "200ms"), ("idle_in_transaction_session_timeout", "5min"), ("default_transaction_read_only", "ON"), ("client_encoding", "utf8"), ("autocommit", "yes"), ("search_path", "crm, public"),
+        for (n, v) in [("statement_timeout", "1.5s"), ("lock_timeout", "200ms"), ("idle_in_transaction_session_timeout", "5min"), ("idle_session_timeout", "10min"), ("default_transaction_read_only", "ON"), ("client_encoding", "utf8"), ("autocommit", "yes"), ("search_path", "crm, public"),
             ("default_transaction_isolation", "repeatable read"), ("DateStyle", "ISO, DMY"), ("extra_float_digits", "3"), ("application_name", "psql"), ("statement_timeout", "DEFAULT")] {
             assert!(code(n, v).is_none(), "{n} = {v} keeps");
         }
