@@ -17234,6 +17234,44 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// A write into a session's own temporary table answers its RETURNING as a lake table's does, whatever table of the lake has
+    /// its name, and one refused by an item or a key keeps nothing. `RETURNING *` beside a FROM, both tables' columns in
+    /// Postgres, is refused, never answered with one's (Postgres 16's answers).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_temporary_tables_write_answers_its_returning() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        c.ask("CREATE TABLE w(other TEXT)").await;
+        c.ask("CREATE TEMP TABLE w(id INT PRIMARY KEY, v TEXT DEFAULT 'd', n INT)").await;
+        let answers: [(&str, &[&str]); 12] = [
+            ("INSERT INTO w(id, n) VALUES (1, 10), (2, 20) RETURNING id, v, n + 1", &["D 1|d|11", "D 2|d|21", "C INSERT 0 2"]),
+            ("INSERT INTO w VALUES (3, 'c', 30) RETURNING *", &["D 3|c|30", "C INSERT 0 1"]),
+            ("UPDATE w SET n = n * 2 WHERE id < 3 RETURNING id, n, w.v", &["D 1|20|d", "D 2|40|d", "C UPDATE 2"]),
+            ("UPDATE w SET v = 'x' WHERE id = 9 RETURNING id", &["C UPDATE 0"]),
+            ("INSERT INTO w VALUES (3, 'z', 1), (4, 'e', 40) ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *", &["D 3|z|30", "D 4|e|40", "C INSERT 0 2"]),
+            ("INSERT INTO w VALUES (3, 'q', 1) ON CONFLICT (id) DO NOTHING RETURNING *", &["C INSERT 0 0"]),
+            ("INSERT INTO w VALUES (5, 'abc', 1) RETURNING CAST(v AS INT)", &["E 22P02"]),
+            ("INSERT INTO w VALUES (1, 'abc', 1) RETURNING id", &["E 23505"]),
+            ("DELETE FROM w x WHERE id IN (1, 4) RETURNING x.*", &["D 1|d|20", "D 4|e|40", "C DELETE 2"]),
+            ("UPDATE w SET n = s.y FROM (VALUES (2, 7)) s(x, y) WHERE id = s.x RETURNING id, n", &["D 2|7", "C UPDATE 1"]),
+            ("UPDATE w SET n = s.y FROM (VALUES (2, 8)) s(x, y) WHERE id = s.x RETURNING *", &["E 0A000"]),
+            ("SELECT * FROM w ORDER BY id", &["D 2|d|7", "D 3|z|30", "C SELECT 2"]),
+        ];
+        for (sql, answer) in answers {
+            let mut told: Vec<String> = c.ask(sql).await.iter().map(|m| if m.starts_with("E ") { m[..7].to_string() } else { m.clone() }).collect();
+            assert_eq!(told.pop().as_deref(), Some("Z I"), "{sql}");
+            told.sort_by_key(|m| (!m.starts_with("D "), m.clone())); // (an upsert's rows come in no order said)
+            assert_eq!(told, answer, "{sql}");
+        }
+        c.ask("BEGIN").await;
+        assert_eq!(c.prepared("INSERT INTO w VALUES (7, 'p', 1) RETURNING id").await, ["D 7", "C INSERT 0 1", "Z T"]);
+        c.ask("COMMIT").await;
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// Each parameter a Postgres client sends as it connects is its session's setting from its first statement, said back to it
     /// as the connection opens by the one spelling Postgres has, and what a RESET goes back to; one that is no setting, or has
     /// a value none takes, ends the connection by name, and a protocol option is said to be one this server hasn't.
