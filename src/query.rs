@@ -3281,16 +3281,24 @@ pub async fn over_ctx(lake: &Lake, source: &str, s: SchemaRef, rows: Vec<RecordB
 /// or the table a distributed query slices.
 pub fn first_table(sql: &str) -> Result<String> {
     use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
-    fn first(q: &Query) -> Option<String> {
-        let SetExpr::Select(s) = q.body.as_ref() else { return None };
-        match &s.from.first()?.relation {
-            TableFactor::Table { name, .. } => Some(crate::text::object(name)),
-            TableFactor::Derived { subquery, .. } => first(subquery),
+    fn first(q: &Query) -> Option<String> { body(&q.body) }
+    // (a UNION, EXCEPT or INTERSECT's first table is its left side's: `views::reads_apart` runs a view whole that reads
+    // its table through one, as the other side's rows would be added at every write)
+    fn body(b: &SetExpr) -> Option<String> {
+        match b {
+            SetExpr::Select(s) => match &s.from.first()?.relation {
+                TableFactor::Table { name, .. } => Some(crate::text::object(name)),
+                TableFactor::Derived { subquery, .. } => first(subquery),
+                _ => None,
+            },
+            SetExpr::SetOperation { left, .. } => body(left),
+            SetExpr::Query(q) => first(q),
             _ => None,
         }
     }
     match &Parser::parse_sql(&GenericDialect {}, sql)?[..] {
-        [Statement::Query(q)] => first(q).ok_or_else(|| anyhow::anyhow!("a view is one SELECT … FROM <table> …")),
+        // (a query with no table at all: nothing for its changes to come from, so it is refused whole)
+        [Statement::Query(q)] => first(q).ok_or_else(|| crate::codes::coded("0A000", "a materialized view follows a table: its query reads none (CREATE TABLE … AS keeps an answer once)")),
         _ => bail!("a view is one SELECT … FROM <table> …"),
     }
 }

@@ -905,6 +905,10 @@ pub(crate) fn apart(name: &str) -> Option<Apart> {
 /// rows as they come, or reads such beside them whose rows move (a join of `changes(t)`, of `t AT (OFFSET => …)`).
 async fn reads_apart(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Option<String> {
     let first = first_table(sql).ok()?;
+    // (a first table read through a set operation: the other side's rows are not its rows, and would be added at every write)
+    if through_set(sql) {
+        return Some(format!("it reads {first} through a UNION, EXCEPT or INTERSECT, whose other side's rows are not {first}'s"));
+    }
     for n in crate::spmd::tables(sql)? {
         let Some(a) = apart(&n) else { continue };
         if n == first || a.moves(lake, scope).await {
@@ -912,6 +916,24 @@ async fn reads_apart(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Op
         }
     }
     None
+}
+
+/// Whether a view's first table (`first_table`) is read through a set operation on its way, at any depth: a derived table
+/// `(SELECT x FROM a UNION ALL SELECT 1) s` too. Such a view runs whole (`reads_apart`).
+fn through_set(sql: &str) -> bool {
+    use datafusion::sql::sqlparser::{ast::{SetExpr, Statement, TableFactor}, dialect::GenericDialect, parser::Parser};
+    fn body(b: &SetExpr) -> bool {
+        match b {
+            SetExpr::SetOperation { .. } => true,
+            SetExpr::Query(q) => body(&q.body),
+            SetExpr::Select(s) => match s.from.first().map(|f| &f.relation) {
+                Some(TableFactor::Derived { subquery, .. }) => body(&subquery.body),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    matches!(Parser::parse_sql(&GenericDialect {}, sql).ok().as_deref(), Some([Statement::Query(q)]) if body(&q.body))
 }
 
 /// A view's feed (ADR-026): the record a materialized view over another Kafka cluster's topic keeps beside its table

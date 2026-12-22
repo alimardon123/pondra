@@ -493,3 +493,91 @@ SELECT q, r FROM d2
 ----
 3 3
 5 5
+
+# (a view of a set operation follows its left side's table, and runs whole: the other side's rows are added at every write
+# by no rule of its own, and a view that refused them at CREATE (0A000) is what a query with no table gets)
+statement ok
+CREATE TABLE ta (x INT)
+
+statement ok
+CREATE TABLE tb (x INT)
+
+statement ok
+INSERT INTO ta VALUES (1), (2)
+
+statement ok
+INSERT INTO tb VALUES (2), (3)
+
+statement error 0A000 follows a table
+CREATE MATERIALIZED VIEW u_none AS SELECT 1 AS x
+
+statement ok
+CREATE MATERIALIZED VIEW u_all AS SELECT x FROM ta UNION ALL SELECT x FROM tb
+
+statement ok
+CREATE MATERIALIZED VIEW u_once AS SELECT x FROM ta UNION SELECT x FROM ta
+
+statement ok
+CREATE MATERIALIZED VIEW u_minus AS SELECT x FROM ta EXCEPT SELECT x FROM tb
+
+statement ok
+CREATE MATERIALIZED VIEW u_deep AS SELECT x FROM (SELECT x FROM ta UNION ALL SELECT 9) AS s
+
+statement ok
+SHOW CREATE MATERIALIZED VIEW u_all
+
+query TI rowsort
+SELECT 'all', x FROM u_all UNION ALL SELECT 'once', x FROM u_once UNION ALL SELECT 'minus', x FROM u_minus UNION ALL SELECT 'deep', x FROM u_deep
+----
+all 1
+all 2
+all 2
+all 3
+deep 1
+deep 2
+deep 9
+minus 1
+once 1
+once 2
+
+# (a change of the second table reaches the union's rows, and the first table's rows not at all)
+statement ok
+INSERT INTO tb VALUES (1)
+
+query TI rowsort
+SELECT 'all', x FROM u_all UNION ALL SELECT 'once', x FROM u_once UNION ALL SELECT 'minus', x FROM u_minus UNION ALL SELECT 'deep', x FROM u_deep
+----
+all 1
+all 1
+all 2
+all 2
+all 3
+deep 1
+deep 2
+deep 9
+once 1
+once 2
+
+statement ok
+INSERT INTO ta VALUES (5)
+
+statement ok
+SHOW CREATE MATERIALIZED VIEW u_minus
+
+query TI rowsort
+SELECT 'all', x FROM u_all UNION ALL SELECT 'once', x FROM u_once UNION ALL SELECT 'minus', x FROM u_minus UNION ALL SELECT 'deep', x FROM u_deep
+----
+all 1
+all 1
+all 2
+all 2
+all 3
+all 5
+deep 1
+deep 2
+deep 5
+deep 9
+minus 5
+once 1
+once 2
+once 5

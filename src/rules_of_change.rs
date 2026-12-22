@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(across(rules(), &planned("SELECT id FROM o ORDER BY id LIMIT 3").await?, &of), Some("ORDER BY or LIMIT over o looks across its rows".to_string()));
         assert_eq!(across(rules(), &planned("SELECT id FROM o WHERE amount > (SELECT avg(amount) FROM o)").await?, &of), Some("it reads o twice".to_string()));
         assert_eq!(across(rules(), &planned("SELECT o.id, m.who FROM o JOIN m ON o.g = m.g").await?, &of), None);
-        let p = planned("SELECT g FROM o UNION ALL SELECT g FROM m").await?; // (a view whose FROM is a UNION ALL is refused before planning, `query::first_table`, so the union's rule is pinned on the walk)
+        let p = planned("SELECT g FROM o UNION ALL SELECT g FROM m").await?; // (a view of a UNION ALL follows its left side's table, and `views::reads_apart` runs such a view whole: here the union's rule is pinned on the walk)
         assert!(shape(&p, &of).contains(&s("union", Rule::OnChange, true)), "{:?}", shape(&p, &of));
         assert!(shape(&p, &of).contains(&s("scan", Rule::OnChange, false)), "m's scan reads not o");
         assert_eq!(across(rules(), &p, &of), None);
