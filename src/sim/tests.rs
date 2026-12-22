@@ -2417,6 +2417,42 @@ async fn a_sessions_time_zone_goes_with_its_spread_queries_and_writes() {
     }
 }
 
+/// A change a follower sends its leader is planned in its session's time zone (`write::change_for`): a DELETE, an UPDATE, a
+/// MERGE and an upsert of a session in Karachi leave the same rows from the follower as from the leader, and what Postgres
+/// 16.15 leaves. Planned in UTC, the follower's DELETE kept a row of the zone's day, and each time it set was five hours late.
+#[tokio::test(start_paused = true)]
+async fn a_followers_changes_are_planned_in_its_sessions_time_zone() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        for m in 0..2 {
+            c.start(m).await.unwrap();
+        }
+        for m in 0..2 {
+            c.sql(0, &format!("CREATE TABLE e{m} (k BIGINT, tz TIMESTAMPTZ)")).await.unwrap();
+            c.sql(0, &format!("CREATE TABLE u{m} (k BIGINT PRIMARY KEY, tz TIMESTAMPTZ)")).await.unwrap();
+            c.sql(0, &format!("INSERT INTO e{m} VALUES (1, '2024-01-01 18:00:00Z'), (2, '2024-01-01 19:30:00Z'), (3, '2024-01-02 00:30:00Z'), (4, '2024-01-01 12:00:00Z')")).await.unwrap();
+            c.sql(0, &format!("INSERT INTO u{m} VALUES (1, '2024-01-01 00:00:00Z')")).await.unwrap();
+        }
+        crate::format::set(&c.lake(0).unwrap(), crate::format::AUTHORS).await.unwrap(); // (whose every leader reads the zone)
+        let ready = || async { c.known(0).await == 2 && count(&c, 1, "u1").await == Some(1) && crate::format::at_authors(&c.lake(1).unwrap().cat).await };
+        c.until("the follower sees the rows and the format", Duration::from_secs(30), ready).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for m in 0..2 {
+            for sql in [
+                "SET TIME ZONE 'Asia/Karachi'".to_string(),
+                format!("DELETE FROM e{m} WHERE tz >= TIMESTAMPTZ '2024-01-02 00:00:00'"),
+                format!("UPDATE e{m} SET tz = TIMESTAMPTZ '2024-03-01 00:00:00' WHERE k = 1"),
+                format!("MERGE INTO e{m} USING (VALUES (4, '2024-05-01 00:00:00'), (6, '2024-06-01 00:00:00')) AS s (k, at) ON e{m}.k = s.k WHEN MATCHED THEN UPDATE SET tz = CAST(s.at AS TIMESTAMPTZ) WHEN NOT MATCHED THEN INSERT (k, tz) VALUES (s.k, CAST(s.at AS TIMESTAMPTZ))"),
+                format!("INSERT INTO u{m} VALUES (1, TIMESTAMPTZ '2024-07-01 00:00:00'), (2, TIMESTAMPTZ '2024-08-01 00:00:00') ON CONFLICT (k) DO UPDATE SET tz = excluded.tz"),
+            ] {
+                assert_eq!(c.code_in(m, &format!("a-session-in-a-zone-{m}"), &sql).await, "ok", "seed {seed}, member {m}: {sql}");
+            }
+            let held = |t: &str| format!("SELECT k, CAST(extract(epoch FROM tz) AS BIGINT) AS s FROM {t}{m} ORDER BY k");
+            assert_eq!(c.sql(0, &held("e")).await.unwrap(), serde_json::json!([{"k": 1, "s": 1709233200}, {"k": 4, "s": 1714503600}, {"k": 6, "s": 1717182000}]), "seed {seed}, member {m}: as Postgres");
+            assert_eq!(c.sql(0, &held("u")).await.unwrap(), serde_json::json!([{"k": 1, "s": 1719774000}, {"k": 2, "s": 1722452400}]), "seed {seed}, member {m}: as Postgres");
+        }
+    }
+}
+
 /// An `INSERT … SELECT … GROUP BY` spread over three members (`/sql?spread=1`) is shuffled, and each member writes its
 /// last step's rows into the table's folder itself (`spmd::shuffled_insert`, B1c): the leader records every member's files
 /// in one commit, each row with an id of its own. A member stopped once its files are written, before it answers, is

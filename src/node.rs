@@ -3716,6 +3716,58 @@ mod tests {
         .await
     }
 
+    /// A change for the leader says its session's time zone once the lake is at `format::AUTHORS` (`write::change_for`). Before,
+    /// where the leader would plan it in UTC, one that may read the zone is refused (0A000): by its words, a TIMESTAMPTZ column
+    /// or a default of its table, or a relation that isn't a table. Any other goes as it always did, and so does every change
+    /// of a session in the node's own zone.
+    #[tokio::test]
+    async fn a_change_says_its_sessions_time_zone_or_is_refused_before_the_leader_can_read_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+            for sql in [
+                "CREATE TABLE plain (k BIGINT, note TEXT, made TIMESTAMP)",
+                "CREATE TABLE clocked (k BIGINT, tz TIMESTAMPTZ)",
+                "CREATE TABLE daily (k BIGINT, day DATE DEFAULT current_date)",
+                "CREATE VIEW seen AS SELECT k FROM clocked",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let told = |zone: Option<&str>, sql: &str| {
+                let (lake, zone, sql) = (lake.clone(), zone.map(str::to_string), sql.to_string());
+                async move {
+                    match crate::set::in_zone(zone, crate::write::change_for(&lake, sql, "j", vec![], None)).await {
+                        Ok(crate::write::Request::Change(.., zone)) => zone.unwrap_or_else(|| "none".into()),
+                        Ok(_) => panic!("a change"),
+                        Err(e) => crate::codes::of(&e).to_string(),
+                    }
+                }
+            };
+            let karachi = Some("Asia/Karachi");
+            let reads = [
+                "DELETE FROM clocked WHERE k = 1",
+                "UPDATE plain SET made = now() WHERE k = 1",
+                "DELETE FROM plain WHERE made < TIMESTAMPTZ '2024-01-02 00:00'",
+                "MERGE INTO daily USING plain ON daily.k = plain.k WHEN NOT MATCHED THEN INSERT (k) VALUES (plain.k)",
+                "UPDATE plain SET note = 'x' WHERE k IN (SELECT k FROM seen)",
+            ];
+            let not = "UPDATE plain SET note = 'x' WHERE k = 1";
+            for sql in reads {
+                assert_eq!(told(karachi, sql).await, "0A000", "{sql}");
+                assert_eq!(told(None, sql).await, "none", "{sql}: in the node's own zone");
+            }
+            assert_eq!(told(karachi, not).await, "none", "{not}: reads alike in any zone");
+            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
+            for sql in reads.into_iter().chain([not]) {
+                assert_eq!(told(karachi, sql).await, "Asia/Karachi", "{sql}");
+                assert_eq!(told(None, sql).await, "none", "{sql}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
     async fn object_id_start_steps() {
         crate::auth::as_node(async {
             let (app, marks) = lake_app().await;

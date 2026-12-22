@@ -1401,7 +1401,7 @@ fn stays_here(lake: &Lake, sql: &str, forced: bool) -> bool { !forced && crate::
 /// Whether the current session's settings keep what it runs to its node: DataFusion's own, which no slice carries
 /// (`set::any`), and its time zone (`Slice::zone`) until the lake is at `format::AUTHORS`, whose every node reads it there.
 pub async fn keeps_session(lake: &Lake) -> bool {
-    crate::set::any() || (crate::set::zone().is_some() && !crate::format::of(&lake.cat).await.is_ok_and(|s| s.format >= crate::format::AUTHORS))
+    crate::set::any() || (crate::set::zone().is_some() && !crate::format::at_authors(&lake.cat).await)
 }
 
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:

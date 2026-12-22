@@ -485,12 +485,15 @@ async fn txn(State(app): State<App>, body: Bytes) -> Result<Json<Value>, E> {
     Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, crate::txn::Commit::sent(&body)?).await?))
 }
 
-/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job, sent]`, with who made its rows fourth (W1).
+/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`), as `write::ChangeBody` reads it: planned in the time
+/// zone of the session it was asked in.
 async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(b): Json<crate::write::ChangeBody>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;
     let sent = Arc::new(crate::change::unpack(&b.sent)?); // (what it reads that this node can't: `change::for_leader`)
-    Ok(Json(crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &b.sql, None, &b.job, &scope_of(who), b.by.as_ref())).await?))
+    let scope = scope_of(who);
+    let run = crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &b.sql, None, &b.job, &scope, b.by.as_ref()));
+    Ok(Json(crate::set::in_zone(b.zone, run).await?))
 }
 
 /// A `CREATE`/`DROP` of a schema, view or table that a follower's SQL asked for (`ddl.rs`), and a
