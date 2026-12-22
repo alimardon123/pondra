@@ -570,7 +570,7 @@ window.sort("id").select("id", "prev", "running", "rank").show()
 | `len_chars()`, `len_bytes()` | length |
 | `contains(pattern, literal=False)` | a regular expression matches; `literal=True` for plain text |
 | `starts_with(prefix)`, `ends_with(suffix)` | test |
-| `replace(pattern, value, literal=False)`, `replace_all(...)` | replace the first match, or every match |
+| `replace(pattern, value, literal=False)`, `replace_all(...)` | replace the first match, or every match; in `value`, `$1` or `${1}` is a group, `$0` the whole match and `$$` a dollar sign |
 | `slice(offset, length=None)` | part of the text, from 0 |
 | `strip_chars(characters=None)` | trim whitespace, or the given characters |
 | `split(by)` | split into a list |

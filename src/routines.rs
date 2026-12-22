@@ -1378,8 +1378,10 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
 /// says). Every statement `one` runs, and a read `statement::run` runs in a transaction.
 pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, shows: bool, sql: &str, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     let out = crate::audit::statement(app, by, sql, async move {
-        let busy = crate::txn::next(app, sql).await?; // (the guard keeps the transaction busy while this runs)
-        crate::txn::began(busy.id(), f).await
+        let busy = crate::txn::next(app, sql).await?; // (the guard keeps the transaction busy while this runs, and fails it if this never ends)
+        let out = crate::txn::began(busy.id(), f).await;
+        busy.done();
+        out
     })
     .await;
     if let Err(e) = &out {
@@ -2652,6 +2654,17 @@ mod tests {
         assert_eq!(named_apart("SELECT id + 1, id + 1, id + 1 FROM t").unwrap(), "SELECT id + 1, id + 1 AS \"id + 1\", id + 1 AS \"id + 1_1\" FROM t");
         assert_eq!(named_apart("INSERT INTO t SELECT value, NULL, NULL FROM r").unwrap(), "INSERT INTO t SELECT value, NULL, NULL AS \"NULL_1\" FROM r");
         assert_eq!(named_apart("SELECT count(*), count(*) FROM t").unwrap(), "SELECT count(*), count(*) AS \"count(*)_1\" FROM t");
+    }
+
+    /// A column beside a `*` that has it is named apart (`id_1`); one the `*`'s EXCLUDE takes out isn't there twice, and keeps
+    /// its name: a table made of a join's `*` (`using.rs`) has the column `k`.
+    #[test]
+    fn a_column_a_star_excludes_keeps_its_name() {
+        assert_eq!(named_apart("SELECT id, * FROM t").unwrap(), "SELECT id AS \"id_1\", * FROM t");
+        assert_eq!(named_apart("SELECT t.id, t.* EXCLUDE (v), * EXCLUDE (id) FROM t").unwrap(), "SELECT t.id AS \"id_1\", t.* EXCLUDE (v), * EXCLUDE (id) FROM t");
+        for apart in ["SELECT id, * EXCLUDE (id) FROM t", "SELECT id, * EXCLUDE id FROM t", "SELECT l.k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l JOIN r USING (k)"] {
+            assert_eq!(named_apart(apart), None, "{apart}");
+        }
     }
 
     /// SHOW TABLES is the current schema's tables and views by name, as DuckDB answers it; SHOW ALL TABLES every schema's.

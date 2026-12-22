@@ -959,6 +959,59 @@ pub fn function(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
     })
 }
 
+/// A query of only a body: `SELECT …`, `VALUES …`.
+pub fn query_of(body: SetExpr) -> Query {
+    Query {
+        with: None,
+        body: Box::new(body),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: vec![],
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: vec![],
+    }
+}
+
+/// `SELECT list FROM from WHERE selection`, and no other clause.
+pub fn select_of(projection: Vec<SelectItem>, from: Vec<ast::TableWithJoins>, selection: Option<Expr>) -> SetExpr {
+    SetExpr::Select(Box::new(ast::Select {
+        select_token: ast::helpers::attached_token::AttachedToken::empty(),
+        optimizer_hints: vec![],
+        distinct: None,
+        select_modifiers: None,
+        top: None,
+        top_before_distinct: false,
+        projection,
+        exclude: None,
+        into: None,
+        from,
+        lateral_views: vec![],
+        prewhere: None,
+        selection,
+        connect_by: vec![],
+        group_by: ast::GroupByExpr::Expressions(vec![], vec![]),
+        cluster_by: vec![],
+        distribute_by: vec![],
+        sort_by: vec![],
+        having: None,
+        named_window: vec![],
+        qualify: None,
+        window_before_qualify: false,
+        value_table_mode: None,
+        flavor: ast::SelectFlavor::Standard,
+    }))
+}
+
+/// `(q) AS name (columns…)` as a FROM has it.
+pub fn derived(q: Query, name: &str, columns: Vec<ast::Ident>) -> ast::TableWithJoins {
+    let columns = columns.into_iter().map(|name| ast::TableAliasColumnDef { name, data_type: None }).collect();
+    let alias = Some(ast::TableAlias { explicit: true, name: ast::Ident::new(name), columns, at: None });
+    ast::TableWithJoins { relation: ast::TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None }, joins: vec![] }
+}
+
 /// `s` is a uuid as Postgres writes one, the only way a uuid column holds it: 36 characters, lower
 /// case, hyphens after the 8th, 12th, 16th and 20th digits.
 pub fn is_uuid(s: &str) -> bool {
@@ -1000,8 +1053,36 @@ pub fn calls_measure(sql: &str) -> bool {
 /// An expression's place in its statement, which tells it from another of the same text.
 pub fn at(e: &Expr) -> usize { std::ptr::from_ref(e) as usize }
 
+/// The most characters a type's texts have: the `n` of a `VARCHAR(n)` under each of its names, and of a `CHAR(n)` where `fixed`
+/// asks for those too. None for a type with none; 0 is refused, as Postgres refuses it.
+pub fn length_of(t: &ast::DataType, fixed: bool) -> Result<Option<u64>> {
+    use ast::{CharacterLength::IntegerLength, DataType as D};
+    let (D::Varchar(n) | D::CharacterVarying(n) | D::CharVarying(n) | D::Nvarchar(n) | D::Char(n) | D::Character(n)) = t else { return Ok(None) };
+    match n {
+        Some(IntegerLength { length, .. }) if fixed || !matches!(t, D::Char(_) | D::Character(_)) => {
+            ensure!(*length > 0, crate::codes::coded("22023", format!("{t}: a length is at least 1")));
+            Ok(Some(*length))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The name a column goes by that is `e`, where a change writes `e` otherwise: a column's own under any casts (`id::varchar(3)`
+/// is `id`, as in Postgres), else `e` as it is written.
+fn named(e: &Expr) -> String {
+    let mut at = e;
+    while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = at {
+        at = inner;
+    }
+    match at {
+        Expr::Identifier(i) => ident(i),
+        Expr::CompoundIdentifier(parts) => parts.last().map(ident).unwrap_or_default(),
+        _ => e.to_string(),
+    }
+}
+
 /// Runs `change` over `stmt`, then gives each item it changed that has no alias (in a SELECT, or a RETURNING)
-/// its text as written for a name, so a change made where SQL comes in never renames a column:
+/// its name before (`named`), so a change made where SQL comes in never renames a column:
 /// `SELECT json_agg(t) FROM t` still answers `json_agg(t)`. Items are found by their places, so `change` must
 /// change expressions where they are (moving a query is fine; a query it clones is new to it). Whether
 /// `change` changed anything.
@@ -1009,7 +1090,7 @@ pub fn names_kept(stmt: &mut Statement, change: impl FnOnce(&mut Statement) -> b
     let mut written = HashMap::new();
     let _ = crate::walk::visit_mut(stmt, &mut Items(|item: &mut SelectItem| {
         if let SelectItem::UnnamedExpr(e) = item {
-            written.insert(at(e), e.to_string());
+            written.insert(at(e), (e.to_string(), named(e)));
         }
     }));
     if !change(stmt) {
@@ -1017,9 +1098,9 @@ pub fn names_kept(stmt: &mut Statement, change: impl FnOnce(&mut Statement) -> b
     }
     let _ = crate::walk::visit_mut(stmt, &mut Items(|item: &mut SelectItem| {
         if let SelectItem::UnnamedExpr(e) = item {
-            if let Some(text) = written.get(&at(e)).filter(|text| **text != e.to_string()) {
+            if let Some((_, name)) = written.get(&at(e)).filter(|(text, _)| *text != e.to_string()) {
                 let expr = std::mem::replace(e, Expr::value(Value::Null));
-                *item = SelectItem::ExprWithAlias { expr, alias: ast::Ident::with_quote('"', text.clone()) };
+                *item = SelectItem::ExprWithAlias { expr, alias: ast::Ident::with_quote('"', name.clone()) };
             }
         }
     }));

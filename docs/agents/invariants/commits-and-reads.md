@@ -47,6 +47,23 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    leader started again looks for the next term meanwhile (`Cluster::next`), so its new node starts while that leader opens
    the lake. `cargo test --lib a_node_beside_follows_the_term_found`, `cargo test --lib a_follower_finds_the_next_term`,
    `tools/resilience_check.py restart` (the longest wait).
+524. **What only a leader does, it does for its own term's nodes alone** (`calls::TERM`, `server::its_term`). A node that found
+   a newer term goes on running what it had (`kept::retire`), its reads standing where its own term's stream ended, while the
+   next leader may answer at the old one's address: an UPDATE of the old node, sent there, would be worked out again or
+   committed over rows it never saw, and an INSERT's key checked against a catalog that lacks the newest. So each call to the
+   leader a node follows names that term, and a leader of another refuses it (421) before anything runs, which the client
+   hears as never run (57P03, `log::led`). A guest (`pondra sql`) names its leader's too. A call that names none (an older
+   release's, another lake's) is taken as it comes, and one asks for any term's leader (`Call::any_term`): the drop of the
+   table a failed CREATE TABLE … AS made, which the term that refused its rows holds. `cargo test --lib what_an_old_node_runs`,
+   `cargo test --lib a_table_made_as_its_leader_restarts`.
+525. **A write's failure says "it never ran" only when that is sure** (`log::Refusal::told`, `log::ask_leader`,
+   `calls::unsent`). Sent and not answered, it is told as an answer lost: 08006 when sent again it lands once (its client
+   named the job or the producer), 40003 when it may land twice. A script's later statement refused as never run is 40003
+   too once an earlier one wrote, or may have (`log::stands`), a write whose durable wait broke off (`statement::durably`), and a
+   request left in the bucket (`inbox::send`). And once a commit is in, what fails after it is a warning beside its answer
+   (`write::landed`), never the statement's error. Sent again under its job, a write is answered from the job's mark before
+   anything is read: a DELETE's rows are gone, a TRUNCATE's other tables may hold new ones, a CREATE TABLE … AS's table may
+   be gone. `cargo test --lib sent_again`.
 11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed,
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
    level-0 file; flushing on every tiering call stalled writes for 9 s at a time (round 6). The WAL
@@ -268,3 +285,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+531. **Whoever takes the lake's lock reads the lake with every write asked for under it before, though its asker went away**
+   (`lake_lock::Left`, `LakeLock::settled`; the sequencer's own loop too, `Catalog::settled`). A caller's future may be
+   dropped at any await (a follower died, a timeout, a client closed its connection): its guards go at once, and a flush in the
+   sequencer's queue or a catalog write on its way lands a moment later. So a write's answer is an `Answer`, which counts the
+   write as left when it is dropped unheard, and the next holder waits for those first; nobody waits where every asker heard.
+   The next holder read the entry as it was, and wrote it over the first's: files said to be recorded went. For the same reason
+   a step that is neither done nor undone when left halfway runs to its end (`Tasks::to_its_end`: `Catalog::ordered`).
+   A statement left before its end in a session's transaction fails that transaction (`txn::Busy`, 25P02 until it is rolled
+   back, as a cancelled one's does): it may have kept its rows there, and its client sends it again.
+   Test: `sim::tests::a_caller_gone_mid_commit_loses_nobodys_rows`, `lake_lock`'s, `a_write_left_halfway_is_whole_or_nothing`,
+   `a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing`.
+532. **A new leader recovers no follower's copy from before the term that last listed the members** (`mt`, written with `m`;
+   `replica::recover`), its own folder's neither, and none at all where no member is listed: that leader took over whatever
+   such a copy could be needed for. A node that was away for a term, then led, committed what it held of the one before over it.
+   Test: `replica::tests::a_copy_from_before_the_last_leader_is_not_recovered`.

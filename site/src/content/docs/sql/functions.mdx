@@ -743,6 +743,32 @@ Postgres's answer stands: `'\xAABB'` is two bytes, where DuckDB's are four.
 Other string functions don't take bytes: `CAST(b AS VARCHAR)` first, then use the string function.
 </Aside>
 
+## Postgres's patterns, numbers, arrays and intervals
+
+These answer as Postgres 16 answers them, NULLs, refusals and error codes included:
+
+| Kind | Functions |
+|---|---|
+| Patterns | `regexp_like`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_replace`, `regexp_match`, `regexp_split_to_array`, each with the start, the occurrence, the flags and the group Postgres lets a call name |
+| Numbers | `to_char(number, template)`, `to_number(text, template)`, `to_hex` |
+| Arrays | `array_remove`, `array_replace`, `array_append`, `array_prepend`, `array_length`, `array_ndims`, `array_dims`, `array_fill`, `trim_array`, `cardinality` |
+| Intervals | `justify_hours`, `justify_days`, `justify_interval`, `avg`, `sum`, and `*`, `/` and `-` of an interval |
+
+```sql
+SELECT regexp_substr('order A12, order B7', '[A-Z][0-9]+', 1, 2) AS code,
+       to_char(1234567.891, 'FM9,999,990.00') AS price,
+       array_replace(ARRAY[1, 2, 5, 2], 2, 9) AS replaced,
+       CAST(justify_hours(INTERVAL '27 hours') AS VARCHAR) AS waited;
+```
+
+```text
+code  price         replaced      waited
+B7    1,234,567.89  [1, 9, 5, 9]  1 day 03:00:00
+```
+
+In a pattern's flags, `g` replaces every match, `i` ignores case, and `n` keeps `.` from matching a newline and lets `^`
+and `$` match at each line. A pattern can't look ahead or refer back (`(?=…)`, `\1` inside the pattern): it is refused.
+
 ## Dates and times
 
 DataFusion's `to_timestamp` turns text or a number into a time. It answers a `TIMESTAMP`, a wall-clock time

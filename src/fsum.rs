@@ -5,11 +5,12 @@
 //!
 //! Here each addition's rounding error is kept in a second double (the two-sum trick) and added
 //! back at the end: the answer is the true sum rounded once, in any order and on any number of
-//! nodes (short of a sum within about n·2⁻¹⁰⁶ of a rounding tie). Integers, decimals and
+//! nodes (short of a sum within about n·2⁻¹⁰⁶ of a rounding tie). An interval's sum is Postgres's
+//! (`interval_math::sum`), refused past its fields where DataFusion's wraps round. Integers, decimals and
 //! `sum(DISTINCT …)` stay DataFusion's own `sum`, a BIGINT's checked (`checked::sum`).
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array};
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, IntervalUnit};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::functions_aggregate::sum::Sum;
 use datafusion::logical_expr::expr::AggregateFunction;
@@ -66,17 +67,30 @@ fn float(args: &AccumulatorArgs) -> bool {
     !args.is_distinct && args.return_field.data_type() == &DataType::Float64
 }
 
+/// Postgres's sum of intervals, where these are what is summed (and not DISTINCT ones); None for anything else.
+fn of_intervals(distinct: bool, answer: &DataType) -> Option<&'static AggregateUDF> {
+    static OF_INTERVALS: std::sync::LazyLock<AggregateUDF> = std::sync::LazyLock::new(pondra_base::interval_math::sum);
+    (!distinct && matches!(answer, DataType::Interval(IntervalUnit::MonthDayNano))).then(|| &*OF_INTERVALS)
+}
+
 impl AggregateUDFImpl for ExactSum {
     fn name(&self) -> &str { "sum" }
     fn signature(&self) -> &Signature { self.0.signature() }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.0.return_type(types) }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        if float(&args) { Ok(Box::<Exact>::default()) } else { self.0.accumulator(args) }
+        match of_intervals(args.is_distinct, args.return_field.data_type()) {
+            _ if float(&args) => Ok(Box::<Exact>::default()),
+            Some(intervals) => intervals.accumulator(args),
+            None => self.0.accumulator(args),
+        }
     }
 
     /// A float sum's state is two columns: the sum, and its rounding error.
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        if let Some(intervals) = of_intervals(args.is_distinct, args.return_type()) {
+            return intervals.state_fields(args);
+        }
         if args.is_distinct || args.return_type() != &DataType::Float64 {
             return self.0.state_fields(args);
         }
@@ -87,11 +101,19 @@ impl AggregateUDFImpl for ExactSum {
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool { !args.is_distinct }
 
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
-        if float(&args) { Ok(Box::<Groups>::default()) } else { self.0.create_groups_accumulator(args) }
+        match of_intervals(args.is_distinct, args.return_field.data_type()) {
+            _ if float(&args) => Ok(Box::<Groups>::default()),
+            Some(intervals) => intervals.create_groups_accumulator(args),
+            None => self.0.create_groups_accumulator(args),
+        }
     }
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        if float(&args) { Ok(Box::<Exact>::default()) } else { self.0.create_sliding_accumulator(args) }
+        match of_intervals(args.is_distinct, args.return_field.data_type()) {
+            _ if float(&args) => Ok(Box::<Exact>::default()),
+            Some(intervals) => intervals.accumulator(args), // (it takes values back out)
+            None => self.0.create_sliding_accumulator(args),
+        }
     }
 
     // The rest as DataFusion's `sum`.

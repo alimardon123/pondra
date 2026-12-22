@@ -30,6 +30,7 @@ mod hll;
 mod held_states;
 mod quantile_sketch;
 mod string_agg;
+mod ordered_aggs;
 pub mod casts;
 pub mod intervals;
 pub mod xlsx;
@@ -49,6 +50,7 @@ pub use pondra_base::column;
 pub use pondra_base::memo;
 use pondra_base::walk;
 use pondra_base::grouping;
+use pondra_base::{array_query, interval_math, row_values};
 use pondra_base::balanced;
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
@@ -107,7 +109,10 @@ mod duck_misc;
 mod dialect_stmts;
 mod duck_text;
 mod duck_types;
+mod asks;
 mod friendly;
+mod join_using;
+mod meant;
 mod matcher;
 mod pattern;
 mod lateral;
@@ -266,6 +271,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod constraints;
 #[cfg(feature = "lake")] mod layout;
 #[cfg(feature = "lake")] mod learned;
+#[cfg(feature = "lake")] mod log_rows;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
 #[cfg(feature = "lake")] mod read_by; // (who read a column lately: Q4, a protected database's DROP or RENAME COLUMN waits for them, step 12)
 #[cfg(feature = "lake")] mod table_metrics; // (`pondra.table_metrics`: each table's versions as its files tell them, step 12)
