@@ -126,6 +126,7 @@ pub const NAMES: &[TypeName] = &[
     TypeName { name: "timestamp without time zone", oid: 1114 },
     TypeName { name: "timestamp with time zone", oid: 1184 },
     TypeName { name: "interval", oid: 1186 },
+    TypeName { name: "inet", oid: INET },
     // (Postgres lacks these: DuckDB's names, sent as the Postgres type that holds their values)
     TypeName { name: "tinyint", oid: 21 },
     TypeName { name: "utinyint", oid: 21 },
@@ -316,7 +317,7 @@ mod tests {
         for (t, oid) in [
             (D::Boolean, 16), (D::Int8, 21), (D::Int16, 21), (D::UInt8, 21), (D::Int32, 23), (D::UInt16, 23), (D::Int64, 20), (D::UInt64, 20),
             (D::UInt32, 26), (D::Float16, 700), (D::Float32, 700), (D::Float64, 701), (D::Decimal128(10, 2), 1700), (D::Utf8View, 25),
-            (D::Binary, 17), (D::FixedSizeBinary(16), 17), (D::Date32, 1082), (D::Time64(TimeUnit::Microsecond), 1083),
+            (D::Binary, 17), (D::FixedSizeBinary(16), 17), (D::FixedSizeBinary(INET_BYTES), 869), (D::Date32, 1082), (D::Time64(TimeUnit::Microsecond), 1083),
             (D::Timestamp(TimeUnit::Microsecond, None), 1114), (D::Timestamp(TimeUnit::Millisecond, Some("UTC".into())), 1184),
             (D::Interval(IntervalUnit::MonthDayNano), 1186), (D::Duration(TimeUnit::Second), 1186), (list(D::Int64), 1016), (list(D::Utf8), 1009),
             (D::Struct(vec![Field::new("a", D::Int32, true)].into()), 1043), (D::Null, 1043), (D::Dictionary(Box::new(D::Int32), Box::new(D::Utf8)), 1043),
@@ -365,7 +366,7 @@ mod tests {
         assert_eq!(said.len(), NAMES.len(), "a name names two rows");
         // (Postgres's own rows, first, are its catalog's words)
         let postgres = NAMES.iter().take_while(|n| n.name != "tinyint").collect::<Vec<_>>();
-        assert_eq!(postgres.len(), 14);
+        assert_eq!(postgres.len(), 15);
         for n in postgres {
             assert_eq!(format_type(n.oid, -1).as_deref(), Some(n.name), "{}", n.name);
         }
