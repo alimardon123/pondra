@@ -1663,6 +1663,22 @@ mod tests {
         wire.close();
     }
 
+    /// Text that can begin no statement is refused at its Parse, as Postgres refuses it, so what a client sent behind it is
+    /// dropped. A comment ahead of a statement, a query in parentheses and no text at all are taken.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_that_begins_no_statement_is_refused_at_its_parse() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![parse("", "1", &[]), bind("", ""), execute("", 0), SYNC], "E 42601, Z I"),
+            (vec![parse("", " -- one\n = 1", &[]), SYNC], "E 42601, Z I"),
+            (vec![parse("", "'SELECT 1'", &[]), SYNC], "E 42601, Z I"),
+            (vec![parse("", "/* one */ (SELECT 1)", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, D 1, C SELECT 1, Z I"),
+            (vec![parse("", "", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, I, Z I"),
+        ]).await;
+        wire.close();
+    }
+
     /// A message whose turn panics ends in an error (XX000), and in a sign-in with the connection, as any error there does:
     /// its task goes on to say so, and to let its session go. (An empty password message: pgwire's SASL reader takes its
     /// fields unseen.)

@@ -1,10 +1,11 @@
 //! A connection's messages, from its first to its last (`Pg::serve`). pgwire reads their fields and writes the answers (its
 //! codec, its TLS negotiation); the extended protocol's are answered by its `ExtendedQueryHandler`, `pg.rs`'s. Each is cut out
-//! of what came by its own length (`cut`), and its turn ends in an answer or an error, a panic too (`caught`). One place holds
-//! what a cancel request says to what runs (`cancel`, in `Pg::messages`). What the connection is between two messages is said here, once: not signed in yet (`Socket`), in a transaction or out of one (`Backend::ready`: a ReadyForQuery's status
-//! is the session's own transaction's, `txn::failing`), after an error (`Pg::refused`: it fails that transaction, whatever
-//! message it answers), or in a COPY … FROM STDIN, which its client's rows, its timeout or a cancel request ends
-//! (`Pg::quiet`).
+//! of what came by its own length (`cut`), and its turn ends in an answer or an error, a panic too (`caught`). What the
+//! connection is between two messages is said here, once: not signed in yet (`Socket`), in a transaction or out of one
+//! (`Backend::ready`: a ReadyForQuery's status is the session's own transaction's, `txn::failing`), after an error
+//! (`Pg::refused`: it fails that transaction, whatever message it answers), or in a COPY … FROM STDIN, which its client's rows,
+//! its timeout or a cancel request ends (`Pg::quiet`). What a cancel request says is heard in one place too, across the
+//! messages a COPY takes (`cancel`, in `Pg::messages`).
 use super::*;
 use bytes::BytesMut;
 use futures::channel::oneshot::Receiver;

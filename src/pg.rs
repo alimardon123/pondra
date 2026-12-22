@@ -657,6 +657,18 @@ fn error(code: &str, why: impl Into<String>) -> PgWireError { PgWireError::UserE
 /// caller, said as to one who may not see code.
 fn plain(e: anyhow::Error) -> PgWireError { worded(e, false) }
 
+/// Refuses text that begins with a number, a string or a sign no statement begins with, as Postgres's Parse does (42601): what
+/// can be told from its first character. A Parse reads no more of it, as its Describe or its run does, so a wrong word is refused
+/// there: read here, a statement would be parsed twice.
+fn begins_a_statement(sql: &str) -> PgWireResult<()> {
+    let text = crate::text::first_word(sql);
+    if !text.starts_with(|c: char| c.is_ascii_digit() || "'+-*/%=<>,.)".contains(c)) {
+        return Ok(());
+    }
+    let near = text.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or(text);
+    Err(error("42601", format!("syntax error at or near \"{near}\"")))
+}
+
 /// `e` with where it stood in the text the client sent, as `position` says from the spot it has (Postgres's `P`: from 1,
 /// in characters; psql draws its `LINE 1:` and caret from it, E1). None leaves it at no spot.
 fn positioned(e: PgWireError, position: impl FnOnce(Option<usize>) -> Option<usize>) -> PgWireError {
@@ -2640,6 +2652,7 @@ impl ExtendedQueryHandler for Backend {
         let mut message = message;
         let read = self.in_language(self.language(), &message.query)?; // (its `$1`s are placeholders in the language's grammar too)
         let translated = read != message.query;
+        self.noted(&message.query, begins_a_statement(&read)).await?;
         message.query = read;
         match StoredStatement::parse(client, &message, self.query_parser()).await? {
             Some(mut stmt) => {
