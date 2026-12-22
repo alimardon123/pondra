@@ -1891,10 +1891,9 @@ mod store {
         let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
         let at = reader.cat.version().expect("a streamed reader holds the whole catalog");
         let kept = reader.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version");
-        // A commit that never arrived: what it changed is unknown, so nothing read before it is kept.
-        let n = writer.cat.committed();
-        reader.cat.apply(&Delta { id: n + 2, puts: vec![("c".into(), Bytes::from(json(&(n + 2))))], deletes: vec![] });
-        assert!(!reader.cat.still(&kept), "a gap in the stream keeps nothing");
+        let n = writer.cat.committed() + 1;
+        reader.cat.apply(&Delta { id: n, puts: vec![("q/v".into(), Bytes::from_static(b"{}")), ("c".into(), Bytes::from(json(&n)))], deletes: vec![] });
+        assert!(!reader.cat.still(&kept), "a view's record streamed to it does too"); // (a gap in the stream: `a_gap_in_the_stream_takes_no_read_back`)
         reader.cat.close().await?;
         writer.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;

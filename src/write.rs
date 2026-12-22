@@ -3118,7 +3118,7 @@ pub(crate) async fn holds(lake: &Lake, c: u64, cap: std::time::Duration) -> bool
         if crate::clock::Instant::now() >= deadline {
             return false;
         }
-        let _ = lake.cat.settle().await; // (the mirror's: nothing to do)
+        let _ = lake.cat.look().await; // (where the stream brings it: nothing to do)
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
