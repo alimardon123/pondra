@@ -2380,6 +2380,7 @@ pub async fn together(app: &crate::app::App) -> Result<()> {
         }
         land(app).await?;
         b.stays.store(b.nth.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+        crate::landing::goes_on().await; // (that was the ones before it: a stop that waited for it stops this one here)
         if !b.begins.load(Ordering::SeqCst) {
             return Ok(()); // (the last of them: by itself)
         }
@@ -2429,6 +2430,7 @@ pub fn apart(app: &crate::app::App) -> futures::future::BoxFuture<'_, Result<()>
                 b.stays.store(b.nth.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
             }
         }
+        crate::landing::goes_on().await; // (as in `together`)
         Ok(())
     })
 }
@@ -4407,8 +4409,8 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
             crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await
         }
     };
-    if sent.is_err() {
-        release_txn(&t);
+    if sent.as_ref().is_err_and(|e| !crate::log::unanswered(e)) {
+        release_txn(&t); // (no answer came: its commit may still be under way there, so its locks wait for their lease)
     }
     let sent = sent?;
     noted(app, std::mem::take(&mut t.kept.fed)).await;
@@ -4507,10 +4509,28 @@ where
     out
 }
 
+/// A transaction's row locks at its leader while its COMMIT is there: let go as this drops, once it is answered, or once it was
+/// given up before its commit was queued (a cancel or a timeout while it waits for the lake's lock, `landing`; a follower's stop,
+/// `peers::named`): nothing of it is written then, and its client's next try writes the same rows. One dropped or unanswered
+/// with its commit in the queue keeps them till their lease ends: who took them before it lands would change rows it hasn't read.
+struct Locks<'a> {
+    lake: &'a Lake,
+    id: String,
+    done: Done,
+}
+
+impl Drop for Locks<'_> {
+    fn drop(&mut self) {
+        if !self.done.queued {
+            crate::locks::release(self.lake, &self.id); // (the transaction is over here, and its locks with it: ADR-067 §4)
+        }
+    }
+}
+
 /// Leader: checks the transaction against what committed since the points it read at, and writes it as one flush (a
-/// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer.
+/// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer (`Locks`).
 pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, c: Commit) -> Result<Value> {
-    let id = c.id.clone();
+    let mut locks = Locks { lake, id: c.id.clone(), done: Done::default() };
     let tables: Vec<String> = c.tables.iter().map(|(name, _, _)| name.clone()).collect();
     let moved: Vec<String> = c.own.iter().map(|p| p.table.clone()).collect(); // (taken before `write_changes` takes `c`)
     // (ADR-067 §7: autocommitted appends to these tables land before this commit reads them, or after it: never between)
@@ -4523,19 +4543,20 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         true => {
             let mut turn = lock.turn().await;
             match crate::locks::close(lake, &tables).await {
-                Ok(_gate) => write_changes(lake, seq, c, Some(&mut turn)).await,
+                Ok(_gate) => write_changes(lake, seq, c, Some(&mut turn), &mut locks.done).await,
                 Err(e) => Err(e),
             }
         }
         false => {
             let _guard = lock.lock().await;
             match crate::locks::close(lake, &tables).await {
-                Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None)).await, // (its views' reworks: `views::derive`)
+                Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None, &mut locks.done)).await, // (its views' reworks: `views::derive`)
                 Err(e) => Err(e),
             }
         }
     };
-    crate::locks::release(lake, &id); // (the transaction is over here, and its locks with it: ADR-067 §4)
+    locks.done.queued &= out.as_ref().is_err_and(crate::log::unanswered);
+    drop(locks);
     if out.is_ok() {
         for name in &moved {
             crate::table_formats::hint_own(lake, name);
@@ -4549,16 +4570,15 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
 /// didn't: `write::entry_for`) are dropped again when it fails before its commit is in, so a failed COMMIT leaves none behind and
 /// the COMMIT sent again makes them.
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-fn write_changes<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, turn: Option<&'a mut crate::lake_lock::Turn<'_>>) -> futures::future::BoxFuture<'a, Result<Value>> {
-    Box::pin(write_changes_body(lake, seq, c, turn))
+fn write_changes<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, turn: Option<&'a mut crate::lake_lock::Turn<'_>>, done: &'a mut Done) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(write_changes_body(lake, seq, c, turn, done))
 }
 
 /// `write_changes`'s body, as its box polls it.
-async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>) -> Result<Value> {
+async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>, done: &mut Done) -> Result<Value> {
     let mark = made_by(c.job.as_ref().unwrap_or(&c.id));
     let by = user_of(c.by.as_ref()).to_string();
-    let mut done = Done::default();
-    let out = write_changes_in(lake, seq, c, turn, &mut done).await;
+    let out = write_changes_in(lake, seq, c, turn, done).await;
     if out.is_err() && !done.landed {
         for name in &done.made {
             // (only the table this commit made, `made_by`; under the lake's lock still, which `commit_here` holds)
@@ -4571,10 +4591,12 @@ async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit,
 }
 
 /// What `write_changes_in` did that its commit's flush doesn't undo when it fails: the tables it made at once (`made`), and
-/// whether its commit is in (`landed`), after which nothing is undone.
+/// whether its commit was handed to the log (`queued`: it may land from then on, whoever waits for it) and is in (`landed`),
+/// after which nothing is undone.
 #[derive(Default)]
 struct Done {
     made: Vec<String>,
+    queued: bool,
     landed: bool,
 }
 
@@ -4619,7 +4641,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
                 return Err(moved_away(r));
             }
         }
-        write_changes(lake, seq, early, None).await?; // (the whole lock is held: a commit with a CREATE is never rows alone)
+        write_changes(lake, seq, early, None, &mut Done::default()).await?; // (the whole lock is held: a commit with a CREATE is never rows alone)
     }
     // The tables it dropped (step 10, T2), next: each still the table its DROP read (40001 otherwise), worked out as a DROP TABLE
     // outside a transaction is (its checks again, its rows into files and held there), and written in the commit below, so its
@@ -4900,6 +4922,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     let beside = (&puts[..], &deletes[..], &swaps[..]);
     // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
     let entries: Vec<(String, Arc<TableMeta>)> = defined.iter().chain(&altered).cloned().collect();
+    done.queued = true; // (or about to be: `Locks`)
     let outcome = match turn {
         // (its flush queued in its turn, the next transaction's checks start, and its own flush is waited for outside them, in
         // flight meanwhile: what a turn checks after this reads it once it lands, `Turn::wait_rows`. Rows alone: no entries,

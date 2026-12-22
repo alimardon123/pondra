@@ -76,10 +76,16 @@ async fn acked(app: &App, sql: &str) -> Result<()> {
 }
 
 /// A write just answered, once every write acknowledged so far is in the bucket, when its session asked for durable acks
-/// (`set::durable`); in a transaction, nothing until its COMMIT.
+/// (`set::durable`); in a transaction, nothing until its COMMIT. Where the bucket can't say so, or a cancel or a timeout ends
+/// the wait, the write stands: that is 40003, never "canceled" (57014) or a code a client sends its statement again on.
 pub(crate) async fn durably(app: &App) -> Result<()> {
     if crate::set::durable() && !crate::txn::open() {
-        app.durable().await.map_err(|e| e.context("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable')"))?;
+        let known = tokio::select! {
+            biased; // (what is known by then is no longer asked)
+            known = app.durable() => known,
+            () = crate::landing::asked() => Err(anyhow::anyhow!("the wait was stopped, by a cancel request or a timeout")),
+        };
+        known.map_err(|e| crate::codes::coded("40003", format!("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable'): {e:#}")))?;
     }
     Ok(())
 }

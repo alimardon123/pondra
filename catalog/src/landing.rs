@@ -77,6 +77,13 @@ impl Landing {
     /// Does whoever stops it, or one it runs inside, wait for a commit of it?
     fn asked(&self) -> bool { self.all().any(|m| m.at.load(SeqCst) & ASKED != 0) }
 
+    /// Ends once it is `asked`.
+    async fn heard(&self) {
+        while !self.asked() {
+            tokio::time::sleep(LOOK * 10).await;
+        }
+    }
+
     /// It, and those it runs inside.
     fn all(&self) -> impl Iterator<Item = &Landing> { std::iter::successors(Some(self), |m| m.of.as_deref()) }
 
@@ -210,6 +217,15 @@ pub async fn goes_on() {
     }
 }
 
+/// Ends once whoever stops the running statement waits for a commit of it; never where nobody may. For a wait that comes after
+/// its commit, which no stop takes back: the statement then says itself what it is that stands (`statement::durably`).
+pub async fn asked() {
+    match this() {
+        Some(mark) => mark.heard().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The running statement ended well: with a commit of it in, whoever stops it now is too late, however long its client takes
 /// to read what it answers.
 pub fn ended() {
@@ -251,9 +267,7 @@ pub async fn post(node: &NodeState, to: &str, call: Call) -> Result<Reply> {
 /// Once whoever stops the statement marked `mark` waits, tells the leader at `to` to stop the post named `name`: true once it
 /// heard it. False where it can't be told: a release from before this, or a sign-in that may not (a joined page's).
 async fn tell(node: &NodeState, to: &str, mark: &Landing, name: &str) -> bool {
-    while !mark.asked() {
-        tokio::time::sleep(LOOK * 10).await;
-    }
+    mark.heard().await;
     loop {
         let call = Call::post(format!("/cluster/stop/{name}"), bytes::Bytes::new()).timeout(MOMENT);
         if let Ok(r) = calls::call(node, to, call).await {
@@ -311,6 +325,23 @@ mod tests {
         };
         assert!(stopped(two).await.is_none(), "between two: stopped once the first is in");
         assert_eq!(handed.load(SeqCst), 1);
+    }
+
+    /// What a statement waits for after its commit ends as soon as a stop waits for it, so that it says itself what stands; one
+    /// nobody stops hears nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_after_a_commit_hears_a_stop() {
+        let t = Instant::now();
+        let run = async {
+            commit(1, 100).await?;
+            tokio::select! {
+                () = ms(600_000) => Ok("known"),
+                () = asked() => anyhow::Ok("asked"),
+            }
+        };
+        assert_eq!(stopped(run).await.expect("not stopped: its commit is in").unwrap(), "asked");
+        assert!(t.elapsed() < MOMENT, "{:?}", t.elapsed());
+        assert!(tokio::time::timeout(Duration::from_secs(60), asked()).await.is_err(), "no statement's");
     }
 
     /// A statement whose commit is in is given a moment to answer; once it ended, all the time its client takes to read. One

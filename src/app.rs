@@ -202,10 +202,14 @@ impl Turns {
         Turns { turns: tokio::sync::Semaphore::new(most), most, wait: crate::env::secs("PONDRA_QUEUE_SECS") }
     }
 
-    /// A turn for one query, once it is its turn (in line, counted as waiting), or 53300.
-    async fn turn(&'static self) -> anyhow::Result<Taken> {
+    /// A turn for one query, once it is its turn (in line, counted as waiting), or 53300 past `most`. The line is in the order
+    /// they came, so one that waits for as long as it takes (None) isn't kept out by those that come after it.
+    async fn turn(&'static self, most: Option<Duration>) -> anyhow::Result<Taken> {
         let waiting = crate::metrics::Now::new(&crate::metrics::WAITING);
-        let got = tokio::time::timeout(self.wait, self.turns.acquire()).await;
+        let got = match most {
+            Some(most) => tokio::time::timeout(most, self.turns.acquire()).await,
+            None => Ok(self.turns.acquire().await),
+        };
         drop(waiting);
         match got {
             Ok(Ok(permit)) => Ok((permit, crate::metrics::Now::new(&crate::metrics::RUNNING))),
@@ -241,10 +245,11 @@ pub async fn rests<T>(wait: impl std::future::Future<Output = T>) -> T {
 }
 
 /// Takes a turn again for the query this task runs, where it let go of its own (`rests`): in line as any other, before more
-/// of its plan runs.
+/// of its plan runs, but never refused one: its client has rows of it, and its own timeout, a cancel or its client's going
+/// ends the wait.
 pub async fn goes_on() -> anyhow::Result<()> {
     if let Ok(Some(turns)) = TURN.try_with(|t| t.taken().is_none().then_some(t.of)) {
-        let taken = turns.turn().await?;
+        let taken = turns.turn(None).await?;
         TURN.with(|t| *t.taken() = Some(taken));
     }
     Ok(())
@@ -470,7 +475,7 @@ impl App {
         if TURN.try_with(|_| ()).is_ok() {
             return self.run_query(query, tree, params, spread, files, false, scope).await; // (a query inside another one: never the door's answer)
         }
-        let taken = std::sync::Mutex::new(Some(self.turns.turn().await?));
+        let taken = std::sync::Mutex::new(Some(self.turns.turn(Some(self.turns.wait)).await?));
         TURN.scope(Turn { of: self.turns, taken }, self.run_query(query, tree, params, spread, files, true, scope)).await
     }
 
@@ -1188,7 +1193,29 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::moves;
+    use super::{moves, Turns};
+    use std::time::Duration;
+
+    /// A query that has begun waits for its turn again for as long as it takes, and gets it before those that came after it; one
+    /// that hasn't is refused past its wait (a slow client's read, begun, was refused after some of its rows).
+    #[tokio::test(start_paused = true)]
+    async fn a_query_that_has_begun_is_never_refused_its_turn() {
+        let turns: &'static Turns = Box::leak(Box::new(Turns::new(1)));
+        let short = Some(Duration::from_secs(1));
+        let held = turns.turn(short).await.unwrap();
+        let again = tokio::spawn(turns.turn(None));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(!again.is_finished());
+        assert_eq!(crate::codes::of(&turns.turn(short).await.err().expect("refused")), "53300");
+        let later = tokio::spawn(turns.turn(None));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(held);
+        let begun = again.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!later.is_finished(), "in the order they came");
+        drop(begun);
+        later.await.unwrap().unwrap();
+    }
 
     /// Each word is found where a word starts, and only there: `now()` in `now()` and `NOW()`, `pondra.history` in a
     /// table's name, `uuid(` after a space but not in `pondra_uuid(`.

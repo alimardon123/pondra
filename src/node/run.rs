@@ -2191,6 +2191,56 @@ mod tests {
         wire.close();
     }
 
+    /// What lands statements sent as one, and a COMMIT, waits for the lake's lock where another change holds it: a cancel
+    /// request ends that wait, with nothing written, and lets go of the row locks, which the client's next try asks for (they
+    /// stood for a lease's 60 s).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_request_ends_a_landings_wait_and_lets_go_of_its_rows() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE TABLE t (a INT)", "CREATE TABLE k (id INT PRIMARY KEY, v INT)", "INSERT INTO k VALUES (1, 0)"] {
+            wire.sql(sql).await;
+        }
+        let app = wire.door.app().clone();
+        let one = |sql: &str| [parse("", sql, &[]), bind("", ""), execute("", 0)];
+        let pipeline = || [&one("INSERT INTO t VALUES (1)")[..], &one("UPDATE k SET v = v + 1 WHERE id = 1"), &[SYNC]].concat();
+        let sent = [
+            (vec![query("INSERT INTO t VALUES (1); UPDATE k SET v = v + 1 WHERE id = 1")], "C INSERT 0 1, E 57014, Z I"),
+            (pipeline(), "1, 2, C INSERT 0 1, 1, 2, C UPDATE 1, E 57014, Z I"),
+            (vec![query("BEGIN; UPDATE k SET v = v + 1 WHERE id = 1; COMMIT")], "C BEGIN, C UPDATE 1, E 57014, Z I"),
+        ];
+        let mut other = wire.beside("u").await;
+        other.sql("SET lock_timeout = '5s'").await;
+        for (n, (messages, said)) in sent.into_iter().enumerate() {
+            let busy = app.lock.lock().await; // (as a long change of another table holds it)
+            wire.send(&messages).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            wire.cancel().await;
+            assert_eq!(wire.heard('Z').await, said);
+            drop(busy);
+            assert_eq!(other.sql("UPDATE k SET v = v + 10 WHERE id = 1 RETURNING v").await, [(10 * (n + 1)).to_string()], "{said}: nothing written, its row free");
+        }
+        assert_eq!(wire.sql("SELECT count(*) FROM t").await, ["0"]);
+        wire.close();
+    }
+
+    /// A timeout stops a statement that runs by itself among others as soon as one sent alone: what landed before it, as it
+    /// began, was the others' (a stop waited 5 s for it to answer for them).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_statement_by_itself_among_others_is_stopped_at_once() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE TABLE t (a INT)", "SET statement_timeout = '300ms'"] {
+            wire.sql(sql).await;
+        }
+        let t = std::time::Instant::now();
+        wire.send(&[query("INSERT INTO t VALUES (1); CREATE TABLE s AS SELECT pg_sleep(60) AS a")]).await;
+        assert_eq!(wire.heard('Z').await, "C INSERT 0 1, E 57014, Z I");
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        assert_eq!(wire.sql("SELECT count(*) FROM t").await, ["1"], "what came before it had landed, as the error's detail says");
+        wire.close();
+    }
+
     /// A query whose answer goes in more pieces than its door has room for, so that one read in part waits for its client.
     #[cfg(unix)]
     const LONG: &str = "SELECT repeat('x', 100) FROM generate_series(1, 200000)";

@@ -401,7 +401,10 @@ impl Pg {
                 _ => return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "08P01".into(), "unexpected message during COPY from stdin".into())))),
             },
             (_, M::PasswordMessageFamily(_)) => return Err(no_such_message(b'p')), // (it has signed in)
-            (_, M::Sync(_)) => backend.ready(client).await?,
+            (_, M::Sync(_)) => {
+                backend.landed(client, cancel).await?;
+                backend.ready(client).await?
+            }
             (State::AwaitingSync, _) => {} // (what came after an error in the extended protocol, dropped until its Sync)
             (_, m) => {
                 client.set_state(State::QueryInProgress); // (until its ReadyForQuery, however long its client takes to ask for one: `quiet`)
@@ -479,10 +482,8 @@ impl Backend {
     /// The end of a message's answer: the end of its statements' implicit block (`txn::Opened`), the settings they changed
     /// (`report`), then the ReadyForQuery, whose status is the session's own transaction's (`txn::failing`), never what the
     /// messages before it would have made of it. Out of a transaction every portal ends here, as Postgres's do with theirs:
-    /// one read in part lets go of its query's turn. What those statements wrote lands first (`landed`: a pipeline's here, at its
-    /// Sync, whose error it then is).
+    /// one read in part lets go of its query's turn. What those statements wrote has landed (`landed`).
     async fn ready(&self, client: &mut Client) -> PgWireResult<()> {
-        self.landed().await?;
         let _answered = Answered(&self.taken);
         let status = match self.failing() {
             None => TransactionStatus::Idle,
@@ -504,9 +505,10 @@ impl Backend {
     }
 
     /// Lands in one commit what the statements sent as one wrote and hold (`txn::land`), before their client is told that they
-    /// are done: a Query's before its last CommandComplete, as Postgres does it, a pipeline's at its Sync. No cancel request
-    /// stops it, as none stops a COMMIT's end in Postgres. A look at a flag where they hold nothing.
-    async fn landed(&self) -> PgWireResult<()> {
+    /// are done: a Query's before its last CommandComplete, as Postgres does it, a pipeline's at its Sync, whose error it then
+    /// is. As in Postgres a cancel request stops it while it waits for what holds it up, another change of the lake's among
+    /// them, and none once its commit is on its way (`unless`); no timeout counts here. A look at a flag where they hold nothing.
+    async fn landed(&self, client: &Client, cancel: &mut Option<Receiver<()>>) -> PgWireResult<()> {
         if !self.block.as_ref().is_some_and(|b| b.open()) {
             return Ok(());
         }
@@ -514,10 +516,17 @@ impl Backend {
         Box::pin(async {
             // (the drain counts it, as an answer being written, and its transaction isn't idle meanwhile)
             let (_busy, _talking) = (self.app.lake.node.drain.busy(), crate::txn::talking(self.named()));
-            let app = self.app.clone();
-            let land = crate::temp::SESSION.scope(self.named(), Box::pin(async move { crate::txn::land(&app).await }));
-            let landed = crate::panics::work(&self.app.lake.node, true, land).await;
-            let landed = landed.unwrap_or_else(|panicked| Err(anyhow::anyhow!(panicked))).map(|_| ()).map_err(self.err());
+            if cancel.is_none() {
+                *cancel = cancel_of(client).await; // (a pipeline's: each of its Executes heard its own)
+            }
+            let land = async {
+                let app = self.app.clone();
+                let land = crate::landing::carried(crate::temp::SESSION.scope(self.named(), Box::pin(async move { crate::txn::land(&app).await })));
+                let landed = crate::panics::work(&self.app.lake.node, true, land).await;
+                landed.unwrap_or_else(|panicked| Err(anyhow::anyhow!(panicked))).map(|_| ()).map_err(self.err())
+            };
+            // (its client's going stops nothing: what it sent went through, and is written as a write sent alone is)
+            let landed = unless(&self.landing, cancel, std::future::pending(), land).await;
             self.noted("COMMIT", landed).await // (refused, it is on the record: each statement there went through)
         })
         .await
@@ -539,6 +548,7 @@ impl Backend {
         let statements = crate::routines::split(&query);
         if statements.is_empty() {
             client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?; // (nothing but comments or blanks)
+            self.landed(client, cancel).await?; // (a pipeline's before it, with no Sync between them)
             return self.ready(client).await;
         }
         let read = match statements.len() {
@@ -609,6 +619,7 @@ impl Backend {
         let _busy = self.app.lake.node.drain.busy();
         let _talking = crate::txn::talking(self.named());
         let rest = self.rest.lock().unwrap().take();
+        let mut last = None;
         if let Some(mut rest) = rest.filter(|r| r.next < r.statements.len()) { // (nothing is left to stop once a last COPY's rows are in)
             let gone = self.gone(client.get_ref().io.clone());
             let run = Box::pin(self.each(client, &mut rest));
@@ -616,10 +627,11 @@ impl Backend {
                 *self.rest.lock().unwrap() = Some(rest);
                 return Ok(());
             }
-            self.landed().await?;
-            if let Some(last) = rest.last {
-                client.feed(last).await?;
-            }
+            last = rest.last;
+        }
+        self.landed(client, cancel).await?;
+        if let Some(last) = last {
+            client.feed(last).await?;
         }
         self.ready(client).await
     }
