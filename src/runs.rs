@@ -1430,13 +1430,13 @@ async fn due(app: &App, name: &str, task: &Task, all: &[(String, Task)]) -> Resu
             if task.suspended {
                 return Ok(None);
             }
+            let after = counts_from(task).max(last.as_ref().map_or(0, |t| t.at));
+            let Some(at) = latest(&every(&task.schedule)?, after, now_ms()) else { return Ok(None) };
             if let Some(t) = last.as_ref() {
                 if graph_busy(lake, all, name, t.at).await? {
-                    return Ok(None); // (a graph has one run at a time: this tick comes while the last one still runs)
+                    return Ok(None); // (a graph has one run at a time: this tick waits for the last one's end)
                 }
             }
-            let after = counted_from(last.as_ref().map(|t| t.at), task);
-            let Some(at) = latest(&every(&task.schedule)?, after, now_ms()) else { return Ok(None) };
             let params = tokio::time::timeout(Duration::from_secs(30), crate::ext::scope(mine, values(app, task, HashMap::new(), &crate::auth::Principal::node().scope))).await.unwrap_or_default(); // (a timeout: no values, and the task's own DECLARE works them out)
             let mut tick = Tick { at, params, ..Default::default() };
             tick.owner = mine.then(|| signed(lake, &tick.what(name))).flatten();
@@ -1453,7 +1453,7 @@ async fn due(app: &App, name: &str, task: &Task, all: &[(String, Task)]) -> Resu
                     _ => before = Some(t),
                 }
             }
-            let Some(b) = before.filter(|b| b.at > task.created_ms && last.as_ref().is_none_or(|l| l.at < b.at)) else { return Ok(None) };
+            let Some(b) = before.filter(|b| b.at > counts_from(task) && last.as_ref().is_none_or(|l| l.at < b.at)) else { return Ok(None) };
             if task.suspended {
                 return Ok(None);
             }
@@ -1466,11 +1466,9 @@ async fn due(app: &App, name: &str, task: &Task, all: &[(String, Task)]) -> Resu
     Ok(Some(tick))
 }
 
-/// The time a scheduled task's ticks count from: its last tick's, else its creation; and never before its last RESUME (a tick it
-/// missed while suspended doesn't run once it's resumed). `due` and `pondra.tasks`' next tick both read it so.
-fn counted_from(last_at: Option<u64>, task: &Task) -> u64 {
-    last_at.unwrap_or(0).max(task.created_ms).max(task.resumed_ms)
-}
+/// The moment a task's ticks, or the runs of the graph it follows, count from: its making, or its last RESUME (what it missed
+/// while suspended doesn't run once it is resumed).
+fn counts_from(task: &Task) -> u64 { task.created_ms.max(task.resumed_ms) }
 
 /// Whether a graph's run at tick `at` (its root's last tick) still has a task running or to come (`going`). Read only when some
 /// task follows `name`; the others' ticks are read as they are kept.
@@ -1498,7 +1496,7 @@ fn going(at: u64, tasks: &[(String, Task)], ticks: &HashMap<String, Tick>) -> bo
         let mut grew = false;
         for (n, t) in tasks {
             let (name, last_before) = (n.as_str(), ticks.get(n).is_none_or(|l| l.at < at));
-            if t.after.is_empty() || to_come.contains(name) || running(name) || !last_before || t.suspended || t.created_ms >= at {
+            if t.after.is_empty() || to_come.contains(name) || running(name) || !last_before || t.suspended || counts_from(t) >= at {
                 continue;
             }
             if t.after.iter().all(|a| passed(a.as_str()) || running(a.as_str()) || to_come.contains(a.as_str())) {
@@ -1717,7 +1715,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
     }
     let t = |f: &dyn Fn(usize, &(String, Task)) -> Option<String>| Arc::new(all.iter().enumerate().map(|(i, x)| f(i, x)).collect::<StringArray>()) as ArrayRef;
     let at = |f: &dyn Fn(usize, &Task) -> Option<u64>| Arc::new(all.iter().enumerate().map(|(i, (_, x))| f(i, x).map(|ms| ms as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef;
-    let next = |i: usize, x: &Task| every(&x.schedule).ok().filter(|_| x.after.is_empty() && !x.suspended).map(|e| next_after(&e, counted_from(ticks[i].as_ref().map(|t| t.at), x).max(now_ms().saturating_sub(1))));
+    let next = |i: usize, x: &Task| every(&x.schedule).ok().filter(|_| x.after.is_empty() && !x.suspended).map(|e| next_after(&e, counts_from(x).max(ticks[i].as_ref().map_or(0, |t| t.at)).max(now_ms().saturating_sub(1))));
     let tasks = RecordBatch::try_from_iter(vec![
         ("name", t(&|_, (n, _)| Some(n.clone()))),
         ("schedule", t(&|_, (_, x)| Some(x.schedule.clone()).filter(|s| !s.is_empty()))),
@@ -2007,11 +2005,11 @@ mod tests {
     #[test]
     fn a_resumed_task_counts_its_ticks_from_the_resume() {
         let task = Task { created_ms: 100, ..Default::default() };
-        assert_eq!(counted_from(None, &task), 100, "never ran: from its creation");
-        assert_eq!(counted_from(Some(200), &task), 200, "its last tick");
-        let resumed = Task { created_ms: 100, resumed_ms: 500, ..Default::default() };
-        assert_eq!(counted_from(Some(200), &resumed), 500, "a tick from before the RESUME doesn't run at once");
-        assert!(latest(&every("1 second").unwrap(), counted_from(Some(200), &resumed), 800_000).is_some_and(|t| t > 500));
+        assert_eq!(counts_from(&task), 100, "never held still: from its making");
+        let resumed = Task { created_ms: 100, resumed_ms: 5_500, ..Default::default() };
+        let every = every("1 second").unwrap();
+        assert_eq!(latest(&every, counts_from(&resumed), 5_900), None, "a tick from before the RESUME doesn't run at once");
+        assert_eq!(latest(&every, counts_from(&resumed), 6_100), Some(6_000), "the next one does");
     }
 
     #[test]
@@ -2038,6 +2036,9 @@ mod tests {
         assert!(!going(10, &tasks(true, 0), &ticks(ok(), ok(), None)), "a suspended follower doesn't run");
         assert!(!going(10, &tasks(false, 10), &ticks(ok(), ok(), None)), "a follower made at the tick doesn't run in it");
         assert!(going(10, &tasks(false, 0), &ticks(ok(), ok(), None)), "both branches passed: c is to come");
+        let mut resumed = tasks(false, 0);
+        resumed[3].1.resumed_ms = 11;
+        assert!(!going(10, &resumed, &ticks(ok(), ok(), None)), "a follower resumed since the tick waits for the next one");
         assert!(!going(10, &tasks(false, 0), &ticks(ok(), ok(), ok())), "all of it ran: nothing to come");
     }
 

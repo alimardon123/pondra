@@ -279,6 +279,7 @@ pub async fn create(lake: &Lake, name: &str, task: &Task, scope: &crate::rights:
         if let Some(f) = m.kept_by() {
             return Err(TableMeta::kept_elsewhere(&task.source, f, "a task over it reads Pondra's log, which doesn't hold its rows"));
         }
+        crate::follow::refuse_grouped(lake, &task.source, &m).await?; // (its partial rows aren't its answer)
     }
     let ctx = session_for(lake, &task.sql, "", None, scope).await?;
     let df = crate::engine::sql(&ctx, &crate::sys::planned(&task.sql)?).await?;

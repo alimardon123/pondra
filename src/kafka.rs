@@ -83,7 +83,8 @@ const SASL_AUTHENTICATE: i16 = 36;
 const OFFSET_OUT_OF_RANGE: i16 = 1;
 const UNKNOWN_TOPIC: i16 = 3;
 /// A table another format keeps its versions of (`TableMeta::kept_by`): its rows go through no log, so it is no topic
-/// and has no offsets. Not retried, where a client waits for an unknown topic as if it were being made (12-13 audit L12).
+/// and has no offsets. Nor is a GROUP BY view, whose groups change as rows arrive (`no_topic`). Not retried, where a client
+/// waits for an unknown topic as if it were being made (12-13 audit L12).
 const INVALID_TOPIC: i16 = 17;
 const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
 const UNSUPPORTED_VERSION: i16 = 35;
@@ -351,6 +352,10 @@ fn api_versions(ver: i16, supported: bool) -> Vec<u8> {
 /// signed-in request of 126 MB made a node of 3.7 GB, and each name was looked for through every table: security pass 2.)
 const ASKED: i32 = 10_000;
 
+/// Whether a table is no topic (`INVALID_TOPIC`): another format keeps its rows, which go through no log, or it is a GROUP BY
+/// view (`follow::grouped`), whose partial groups a consumer would take for its answer.
+async fn no_topic(app: &App, name: &str, meta: &TableMeta) -> Result<bool> { Ok(meta.kept_by().is_some() || crate::follow::grouped(&app.lake, name, meta).await?) }
+
 /// The topics `who` knows of are the tables it holds a privilege on (`rights::Scope::knows`): another is no topic, for it.
 async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::auth::Principal) -> Result<Vec<u8>> {
     let asked: Option<Vec<String>> = match r.i32()? {
@@ -372,7 +377,7 @@ async fn metadata(app: &App, me: &Broker, ver: i16, r: &mut Rd, who: &crate::aut
             let mut topics = Vec::with_capacity(names.len());
             for n in names {
                 let code = match app.lake.cat.meta(&table_key(&n)).await? {
-                    Some(m) if shown(&n) && m.kept_by().is_some() => INVALID_TOPIC, // (as a fetch finds it)
+                    Some(m) if shown(&n) && no_topic(app, &n, &m).await? => INVALID_TOPIC, // (as a fetch finds it)
                     Some(_) if shown(&n) => 0,
                     _ => UNKNOWN_TOPIC,
                 };
@@ -1178,6 +1183,10 @@ async fn list_offsets(app: &App, ver: i16, r: &mut Rd, who: &crate::auth::Princi
         let meta = app.lake.cat.meta(&table_key(&name)).await?;
         let exists = meta.is_some() && who.scope.knows(&crate::auth::catalog_name(&name)); // (one it doesn't know of isn't, for it: `metadata`)
         let begins = meta.as_ref().map_or(0, |m| m.begins() + 1); // (the log before it was made is another table's: `read`)
+        let none = match &meta {
+            Some(m) => no_topic(app, &name, m).await?,
+            None => false,
+        };
         put_str(&mut w, &name);
         let parts = r.len()?;
         w.put_i32(parts as i32);
@@ -1195,7 +1204,7 @@ async fn list_offsets(app: &App, ver: i16, r: &mut Rd, who: &crate::auth::Princi
             w.put_i32(index);
             w.put_i16(match &meta {
                 _ if !exists || index != 0 => UNKNOWN_TOPIC,
-                Some(m) if m.kept_by().is_some() => INVALID_TOPIC, // (no offsets: `metadata`)
+                _ if none => INVALID_TOPIC, // (no offsets: `metadata`)
                 _ => 0,
             });
             w.put_i64(-1); // timestamp
@@ -1331,7 +1340,7 @@ async fn fetch(app: &App, ver: i16, req: FetchReq, who: &crate::auth::Principal,
                 let (offset, end) = (offset.max(crate::log::ord(first, 0)), crate::log::ord(visible + 1, 0));
                 let (error, records) = match &meta {
                     Some(_) if !who.scope.knows(&crate::auth::catalog_name(name)) => (UNKNOWN_TOPIC, vec![]), // (as one that isn't there: `metadata`)
-                    Some(m) if m.kept_by().is_some() => (INVALID_TOPIC, vec![]),
+                    Some(m) if no_topic(app, name, m).await? => (INVALID_TOPIC, vec![]),
                     Some(_) if crate::rights::may(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name)).is_err() => (TOPIC_AUTHORIZATION_FAILED, vec![]),
                     Some(_) if index == 0 && offset <= end && moved_now => (0, vec![]),
                     Some(meta) if index == 0 && offset <= end => (0, step(app, name, meta, offset, visible, limit.min(budget), &mut held).await?),
@@ -1979,7 +1988,7 @@ async fn offset_commit(app: &App, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
             r.nstr()?; // metadata
             let code = match (&meta, error) {
                 (_, e) if e != 0 => e,
-                (Some(meta), _) if meta.kept_by().is_some() => INVALID_TOPIC, // (no topic: `metadata`)
+                (Some(meta), _) if no_topic(app, &name, meta).await? => INVALID_TOPIC, // (no topic: `metadata`)
                 (Some(meta), _) if index == 0 && offset >= 0 => {
                     let src = Src { producer: offsets_key(&group, &name), seq: offset as u64 + 1, prev: None, door: false, for_table: None, by: None };
                     match app.log()?.append(name.clone(), src, RecordBatch::new_empty(schema(&meta.logical_columns())?)).await {
