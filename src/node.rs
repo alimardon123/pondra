@@ -21227,6 +21227,30 @@ mod tests {
         .await
     }
 
+    /// Each write of a WITH, and the one after it, by its table's alias, written with AS or not, over a quoted name or a plain one
+    /// (`friendly::unalias`), as a write alone has it. (With no alias, or by `UPDATE … FROM`, they ran already.)
+    #[tokio::test]
+    async fn a_writes_alias_in_a_with_means_its_table() {
+        async {
+            let (app, marks) = lake_app().await;
+            for (sql, answer) in [
+                (r#"CREATE TABLE "Books" ("Id" BIGINT PRIMARY KEY, "Price" INT)"#, ""),
+                (r#"INSERT INTO "Books" VALUES (1, 1), (2, 2)"#, ""),
+                ("CREATE TABLE w (id BIGINT PRIMARY KEY, v INT)", ""),
+                ("INSERT INTO w VALUES (1, 1), (2, 2), (3, 3)", ""),
+                ("WITH x AS (UPDATE w AS a SET v = a.v + 10 WHERE a.id = 1 RETURNING a.id, a.v) SELECT * FROM x", "1 11"),
+                (r#"WITH x AS (UPDATE "Books" b SET "Price" = b."Price" + 1 WHERE b."Id" = 2 RETURNING b."Id") DELETE FROM w d WHERE d.id IN (SELECT "Id" FROM x)"#, ""),
+                ("SELECT id, v FROM w ORDER BY id", "1 11\n3 3"),
+                (r#"SELECT * FROM "Books" ORDER BY "Id""#, "1 1\n2 3"),
+            ] {
+                let said = in_session_rows(&app, "s", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert!(answer.is_empty() || said == answer, "{sql}: {said}");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// `CREATE SEQUENCE` doesn't take the name of a live table's sequence (`seq::make_way`): a table dropped and made again in a
     /// transaction with an ALTER is named at once and counts in `h_id_seq1`, and `h_id_seq`, a dropped one's, still means that.
     /// It is 42P07 as in Postgres, where the name went to a sequence of its own and `setval` moved nothing of the table's; and
