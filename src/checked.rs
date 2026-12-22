@@ -75,7 +75,8 @@ pub(crate) fn physical(session: &dyn datafusion::catalog::Session, e: Expr, sche
 /// prove the checked one (a CASE's proof sees through a `NegativeExpr` only: `CASE WHEN x IS NOT NULL THEN -x ELSE 0
 /// END`), the checked one is `Proven`.
 pub(crate) fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    let t = arithmetic_checked(e)?;
+    // (and each AND's and OR's parts worked out on the rows the others leave, where one may fail)
+    let t = arithmetic_checked(e)?.transform_data(|e| crate::undecided::in_turn(e, schema))?;
     if t.transformed && !e.nullable(schema)? && t.data.nullable(schema)? {
         return Ok(Transformed::yes(Arc::new(Proven(t.data))));
     }

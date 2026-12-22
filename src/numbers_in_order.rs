@@ -49,7 +49,7 @@ fn made_once(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn Executi
     let calls = calls(&plan);
     let (mut once, mut reads): (Vec<Arc<AsyncFuncExpr>>, Vec<usize>) = (vec![], vec![]);
     for c in &calls {
-        reads.push(once.iter().position(|o| o.func == c.func).unwrap_or_else(|| {
+        reads.push(once.iter().position(|o| o.func.eq(&c.func)).unwrap_or_else(|| {
             once.push(c.clone());
             once.len() - 1
         }));
