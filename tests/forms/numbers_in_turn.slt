@@ -285,7 +285,7 @@ INSERT INTO nt_w VALUES (nextval('nt_v'), 'a', '{1,2}', '{"a": 1}'), (nextval('n
 query ITTT
 SELECT n, word, xs, j::text AS j FROM nt_w ORDER BY n
 ----
-5 a [1, 2] ["a": 1]
+5 a [1, 2] {"a": 1}
 6 b NULL NULL
 7 c [] [1]
 8 d [3] 2
