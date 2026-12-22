@@ -15738,6 +15738,32 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// A temporary table made ON COMMIT DROP goes, and one made ON COMMIT DELETE ROWS is emptied, as its transaction ends:
+    /// a statement's own where none is open, as in Postgres.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_temporary_table_does_what_its_on_commit_says() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        client.ask("BEGIN").await;
+        for sql in ["CREATE TEMP TABLE d (a INT) ON COMMIT DROP", "CREATE TEMP TABLE e ON COMMIT DELETE ROWS AS SELECT 1 AS a", "CREATE TEMP TABLE p (a INT) ON COMMIT PRESERVE ROWS", "INSERT INTO d VALUES (1)", "INSERT INTO p VALUES (1)"] {
+            let out = client.ask(sql).await;
+            assert!(out[0].starts_with("C "), "{sql}: {out:?}");
+        }
+        let counts = "SELECT (SELECT count(*) FROM d) AS d, (SELECT count(*) FROM e) AS e, (SELECT count(*) FROM p) AS p";
+        assert_eq!(client.value(counts).await, "1|1|1", "until it ends");
+        client.ask("COMMIT").await;
+        assert!(client.ask("SELECT * FROM d").await[0].starts_with("E 42P01 "), "dropped");
+        assert_eq!(client.value("SELECT (SELECT count(*) FROM e) AS e, (SELECT count(*) FROM p) AS p").await, "0|1", "emptied, and kept");
+        assert_eq!(client.ask("INSERT INTO e VALUES (1), (2)").await, ["C INSERT 0 2", "Z I"]);
+        assert_eq!(client.value("SELECT count(*) FROM e").await, "0", "a statement is its own transaction");
+        client.ask("CREATE TEMP TABLE d (a INT) ON COMMIT DROP").await;
+        assert!(client.ask("SELECT * FROM d").await[0].starts_with("E 42P01 "), "gone at once");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// A session answering its client (`txn::talking`) isn't idle in its transaction, however long it answers: the idle time
     /// starts when its last message ends, and a session that waits for its client ends as it did (25P03).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

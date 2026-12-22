@@ -966,7 +966,9 @@ and `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at [, delete_when = '…'])
 each key with its `__start_at` and `__end_at` ([history per key](/pondra/guides/flows/#history-per-key-scd-type-2)); without `sequence_by`,
 a version from each commit that changed the key's row ([versions from commits](/pondra/guides/flows/#versions-from-commits)), and with `scd = 0` its first row.
 A temporary table lives in the memory of the node a session talks to, and ends with the session (a
-Postgres connection, or a Python or JavaScript client until `close()`).
+Postgres connection, or a Python or JavaScript client until `close()`). One made `ON COMMIT DELETE ROWS` is emptied as each
+transaction ends, and one made `ON COMMIT DROP` goes with the transaction that made it; a statement outside `BEGIN … COMMIT` is
+a transaction of its own.
 
 ```sql
 CREATE VIEW tea_orders AS SELECT * FROM orders WHERE item = 'tea';

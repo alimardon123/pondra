@@ -323,6 +323,7 @@ struct Txn {
     next: i64,              // the next new row's temporary id (-1, -2, …)
     by: Option<crate::log::By>, // who made its rows: its first write's that went through (`first_author`), sent with its COMMIT (`Commit::by`, W1)
     sets: Option<Sets>,     // its session's settings around its SETs (`Sets`): None until it has one
+    tidies: bool,           // it made or wrote a temporary table with an ON COMMIT (`tidies`)
 }
 
 /// A session's settings around the SETs of its open transaction (`set`), copied as the first one comes, so a transaction
@@ -337,18 +338,20 @@ struct Sets {
 
 /// What the end of a transaction of session `s` leaves to do there, done as this drops, so a COMMIT that is cancelled while
 /// it is sent does it too: the session's settings are as the COMMIT leaves them (`committed`) or as they were before the
-/// transaction (`Sets`). Dropped outside the book's lock: it takes the sessions', and the two are never held together.
+/// transaction (`Sets`), and its temporary tables' ON COMMIT is done (`Sessions::at_end`). Dropped outside the book's lock:
+/// it takes the sessions', and the two are never held together.
 struct After<'a> {
     at: &'a crate::temp::Sessions,
     s: &'a str,
     sets: Option<Sets>,
+    tidies: bool,
     committed: bool,
 }
 
 impl<'a> After<'a> {
     /// What transaction `t` leaves, taken out of it: rolled back, until its COMMIT says otherwise.
     fn of(at: &'a crate::temp::Sessions, s: &'a str, t: &mut Txn) -> After<'a> {
-        After { at, s, sets: t.sets.take(), committed: false }
+        After { at, s, sets: t.sets.take(), tidies: std::mem::take(&mut t.tidies), committed: false }
     }
 }
 
@@ -356,6 +359,9 @@ impl Drop for After<'_> {
     fn drop(&mut self) {
         if let Some(sets) = self.sets.take() {
             self.at.set(self.s, |x| x.settings = if self.committed { sets.kept } else { sets.began });
+        }
+        if self.tidies {
+            self.at.at_end(self.s);
         }
     }
 }
@@ -1949,7 +1955,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let txn = Txn {
         id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: false, leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), idle, busy: 0, next: -1, by: None, sets: None,
+        used: Instant::now(), idle, busy: 0, next: -1, by: None, sets: None, tidies: false,
     };
     book.txns.insert(s.to_string(), txn);
     if idle.after < idle_limit() {
@@ -2010,6 +2016,9 @@ pub fn sets(at: &crate::temp::Sessions, s: &str, local: bool, f: &dyn Fn(&mut Se
     })
     .is_some()
 }
+
+/// The open transaction's end does what a temporary table it made or wrote says ON COMMIT (`temp::ends`). False: none is open.
+pub fn tidies() -> bool { with_txn(|t| t.tidies = true).is_some() }
 
 fn on_off(b: bool) -> &'static str {
     if b {
@@ -2348,7 +2357,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
             let (txns, talking) = (&mut book.txns, &book.talking);
             let mut gone = vec![];
             for (s, t) in txns.iter_mut().filter(|(s, t)| t.state == State::Open && quiet_for(t, talking.contains_key(*s)).is_some_and(|q| q >= t.idle.after)) {
-                undone.push((s.clone(), t.sets.take()));
+                undone.push((s.clone(), t.sets.take(), std::mem::take(&mut t.tidies)));
                 gone.extend(ended_now(t));
             }
             book.txns.retain(|_, t| !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
@@ -2359,7 +2368,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
             }
             (gone, holding, done)
         };
-        undone.into_iter().for_each(|(s, sets)| drop(After { at: &at, s: &s, sets, committed: false }));
+        undone.into_iter().for_each(|(s, sets, tidies)| drop(After { at: &at, s: &s, sets, tidies, committed: false }));
         drop(at);
         gone.into_iter().for_each(crate::locks::release_place);
         crate::locks::renew_places(holding);
@@ -5012,7 +5021,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, sets: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, sets: None, tidies: false,
         };
         assert_eq!((any_at_work(&a), works(&a, "ann~t")), (false, false), "no transaction");
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
@@ -5039,7 +5048,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, sets: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, sets: None, tidies: false,
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -5065,7 +5074,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, sets: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, sets: None, tidies: false,
         };
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert!(held(&a, "ann~t") && !held(&b, "ann~t"), "in a's book alone");
@@ -5113,7 +5122,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, sets: None,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, sets: None, tidies: false,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });
