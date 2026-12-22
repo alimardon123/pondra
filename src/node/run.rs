@@ -1783,8 +1783,31 @@ mod tests {
         wire.close();
     }
 
-    /// A portal goes with its transaction (34000 from then on): at its COMMIT, and at the Sync that ends the one a client out
-    /// of a transaction has. The unnamed one goes at a simple Query too.
+    /// A portal or a statement that isn't there is said as Postgres says it, and so is a Describe or a Close of neither.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_name_that_isnt_there_is_refused_as_postgres_refuses_it() {
+        let mut wire = Wire::open().await;
+        for (sent, code, words) in [
+            (execute("p", 0), "34000", "portal \"p\" does not exist"),
+            (execute("", 0), "34000", "portal \"\" does not exist"),
+            (('D', b"Pp\0".to_vec()), "34000", "portal \"p\" does not exist"),
+            (bind("", "s"), "26000", "prepared statement \"s\" does not exist"),
+            (bind("", ""), "26000", "unnamed prepared statement does not exist"),
+            (('D', b"Ss\0".to_vec()), "26000", "prepared statement \"s\" does not exist"),
+            (('D', b"Xs\0".to_vec()), "08P01", "invalid message subtype 88"),
+            (('C', b"Xs\0".to_vec()), "08P01", "invalid message subtype 88"),
+        ] {
+            let said = wire.ask(&[sent, SYNC]).await;
+            let [('E', error)] = &said[..] else { panic!("{words}: {said:?}") };
+            assert_eq!((field(error, "C").as_str(), field(error, "M").as_str()), (code, words));
+        }
+        wire.close();
+    }
+
+    /// A portal goes with its transaction (34000 from then on): at its COMMIT, whether another begins before the next
+    /// ReadyForQuery or not, and at the Sync that ends the one a client out of a transaction has. The unnamed one goes at a
+    /// simple Query too.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_portal_ends_with_its_transaction() {
@@ -1806,6 +1829,47 @@ mod tests {
             (vec![execute("", 1), SYNC], "E 34000, Z E"),
             (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
         ]).await;
+        for (ends, answered) in [
+            (vec![query("COMMIT; BEGIN")], "C COMMIT, C BEGIN, Z T"),
+            (vec![query("ROLLBACK; BEGIN")], "C ROLLBACK, C BEGIN, Z T"),
+            (vec![query("COMMIT AND CHAIN")], "C COMMIT, Z T"),
+            (vec![query("ROLLBACK AND CHAIN")], "C ROLLBACK, Z T"),
+            (vec![parse("", "COMMIT", &[]), bind("", ""), execute("", 0), parse("", "BEGIN", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, C COMMIT, 1, 2, C BEGIN, Z T"),
+        ] {
+            wire.holds([
+                (vec![query("BEGIN")], "C BEGIN, Z T"),
+                (vec![parse("", THREE, &[]), bind("p", ""), execute("p", 1), SYNC], "1, 2, D 1, s, Z T"),
+                (ends, answered),
+                (vec![execute("p", 1), SYNC], "E 34000, Z E"),
+                (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            ]).await;
+        }
+        wire.close();
+    }
+
+    /// A ROLLBACK TO a savepoint ends the portals made since it, and leaves those made before. One made since a savepoint that
+    /// was released is of the savepoint before that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rollback_to_a_savepoint_ends_the_portals_made_since() {
+        let mut wire = Wire::open().await;
+        let begun = |portal: &str| vec![parse("", THREE, &[]), bind(portal, ""), execute(portal, 1), SYNC];
+        wire.holds([
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (begun("before"), "1, 2, D 1, s, Z T"),
+            (vec![query("SAVEPOINT a")], "C SAVEPOINT, Z T"),
+            (begun("since"), "1, 2, D 1, s, Z T"),
+            (vec![query("ROLLBACK TO a")], "C ROLLBACK, Z T"),
+            (vec![execute("before", 1), SYNC], "D 2, s, Z T"),
+            (vec![execute("since", 1), SYNC], "E 34000, Z E"),
+            (vec![query("ROLLBACK TO a; SAVEPOINT b")], "C ROLLBACK, C SAVEPOINT, Z T"),
+            (begun("since"), "1, 2, D 1, s, Z T"),
+            (vec![query("RELEASE b; SAVEPOINT b; ROLLBACK TO b")], "C RELEASE, C SAVEPOINT, C ROLLBACK, Z T"),
+            (vec![execute("since", 1), SYNC], "D 2, s, Z T"),
+            (vec![query("ROLLBACK TO a")], "C ROLLBACK, Z T"),
+            (vec![execute("since", 1), SYNC], "E 34000, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
         wire.close();
     }
 
@@ -1824,30 +1888,86 @@ mod tests {
         wire.close();
     }
 
-    /// An Execute that asks for fewer rows than none is given them all.
+    /// An Execute that asks for fewer rows than none is given them all, and so is one that asks for as many as can be said
+    /// (JDBC's `setMaxRows`), which costs no memory for the rows that aren't there.
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_execute_with_a_negative_row_count_reads_every_row() {
+    async fn an_execute_for_any_number_of_rows_reads_every_row() {
         let mut wire = Wire::open().await;
-        wire.holds([(vec![parse("", THREE, &[]), bind("", ""), execute("", -1), SYNC], "1, 2, D 1, D 2, D 3, C SELECT 3, Z I")]).await;
+        for rows in [-1, i32::MAX] {
+            wire.holds([(vec![parse("", THREE, &[]), bind("", ""), execute("", rows), SYNC], "1, 2, D 1, D 2, D 3, C SELECT 3, Z I")]).await;
+        }
         wire.close();
     }
 
-    /// A message that can't be read (shorter than its fields, or of a kind there is none of) ends its connection, and its
-    /// transaction with it: a row that one had locked is another's to write. (Postgres answers the short one with an error
-    /// and goes on: it takes a message whole before it reads its fields.)
+    /// A portal is run once: read to its end it answers no more rows, and one whose statement answers none isn't run again
+    /// (55000), as in Postgres.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_is_run_once() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        wire.holds([
+            (vec![parse("", "SELECT 1", &[]), bind("", ""), execute("", 0), execute("", 0), SYNC], "1, 2, D 1, C SELECT 1, C SELECT 0, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![parse("", "INSERT INTO t VALUES (1)", &[]), bind("", ""), execute("", 0), execute("", 0), SYNC], "1, 2, C INSERT 0 1, E 55000, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A portal read in part goes no further once its transaction failed (25P02), and on from where it was after a ROLLBACK TO
+    /// a savepoint taken since.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_transactions_portal_goes_no_further() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![parse("", THREE, &[]), bind("p", ""), execute("p", 1), SYNC], "1, 2, D 1, s, Z T"),
+            (vec![query("SAVEPOINT s")], "C SAVEPOINT, Z T"),
+            (vec![query("SELECT 1/0")], "E 22012, Z E"),
+            (vec![execute("p", 1), SYNC], "E 25P02, Z E"),
+            (vec![query("ROLLBACK TO s")], "C ROLLBACK, Z T"),
+            (vec![execute("p", 1), SYNC], "D 2, s, Z T"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A cancel request stops a portal that is read on (JDBC's fetchSize, then `Statement.cancel()`), not only the Execute that
+    /// ran its query.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_request_stops_a_portal_that_is_read_on() {
+        let mut wire = Wire::open().await;
+        wire.sql("BEGIN").await;
+        let said = wire.ask(&[parse("", "SELECT * FROM generate_series(1, 5000000)", &[]), bind("p", ""), execute("p", 1), SYNC]).await;
+        assert_eq!((refused(&said), said.last().map(|(kind, _)| *kind)), (None, Some('s')));
+        wire.send(&[execute("p", 0), SYNC]).await;
+        wire.heard('D').await; // (its rows are on their way, and wait for a client that reads no more of them)
+        wire.cancel().await;
+        let rest = wire.heard('Z').await;
+        assert!(rest.ends_with(", E 57014, Z E"), "{}", &rest[rest.len().saturating_sub(100)..]);
+        wire.holds([(vec![query("ROLLBACK")], "C ROLLBACK, Z I")]).await;
+        wire.close();
+    }
+
+    /// What can't be followed (a message of a kind there is none of, a length no message has) ends its connection, and its
+    /// transaction with it: a row that one had locked is another's to write.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_message_that_cant_be_read_ends_its_connection_and_lets_its_locks_go() {
+        use tokio::io::AsyncWriteExt;
         let mut wire = Wire::open().await;
         wire.sql("CREATE TABLE r (id INT PRIMARY KEY, a INT)").await;
         wire.sql("INSERT INTO r VALUES (1, 1)").await;
-        for unread in [('E', vec![0]), ('!', vec![])] {
+        for unread in [b"!\0\0\0\x04", b"S\0\0\0\x03"] {
             let mut holder = wire.beside("u").await;
             holder.send(&[query("BEGIN; UPDATE r SET a = 2 WHERE id = 1")]).await;
             assert_eq!(holder.heard('Z').await, "C BEGIN, C UPDATE 1, Z T");
             wire.holds([(vec![query("SET lock_timeout = '100ms'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, E 55P03, Z I")]).await;
-            holder.send(&[unread]).await;
+            holder.socket.write_all(unread).await.unwrap();
             assert_eq!(holder.heard('Z').await, "FATAL 08P01, end");
             wire.holds([(vec![query("SET lock_timeout = '5s'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, C UPDATE 1, Z I")]).await;
         }
@@ -1855,7 +1975,7 @@ mod tests {
     }
 
     /// A client that hasn't signed in can't have the door gather more than 256 KB of it: the message that would is refused,
-    /// and ends the connection.
+    /// and ends the connection. So does any that is no part of its sign-in, a Query too.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_client_that_hasnt_signed_in_may_send_only_so_much() {
@@ -1864,6 +1984,39 @@ mod tests {
         let mut ann = wire.beside("ann").await;
         ann.send(&[query(&" ".repeat(300_000))]).await;
         assert_eq!(ann.heard('Z').await, "FATAL 08P01, end");
+        let mut ann = wire.beside("ann").await;
+        ann.send(&[query("SELECT 1")]).await;
+        assert_eq!(ann.heard('Z').await, "FATAL 08P01, end");
+        wire.close();
+    }
+
+    /// Text that can begin no statement is refused at its Parse, as Postgres refuses it, so what a client sent behind it is
+    /// dropped. A comment ahead of a statement, a query in parentheses and no text at all are taken.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_that_begins_no_statement_is_refused_at_its_parse() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![parse("", "1", &[]), bind("", ""), execute("", 0), SYNC], "E 42601, Z I"),
+            (vec![parse("", " -- one\n = 1", &[]), SYNC], "E 42601, Z I"),
+            (vec![parse("", "'SELECT 1'", &[]), SYNC], "E 42601, Z I"),
+            (vec![parse("", "/* one */ (SELECT 1)", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, D 1, C SELECT 1, Z I"),
+            (vec![parse("", "", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, I, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A message whose turn panics ends in an error (XX000), and in a sign-in with the connection, as any error there does:
+    /// its task goes on to say so, and to let its session go. (An empty password message: pgwire's SASL reader takes its
+    /// fields unseen.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_whose_turn_panics_is_answered_as_an_error() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE USER ann PASSWORD 'ann-password-1'").await;
+        let mut ann = wire.beside("ann").await;
+        ann.send(&[('p', vec![])]).await;
+        assert_eq!(ann.heard('Z').await, "FATAL XX000, end");
         wire.close();
     }
 
@@ -1882,8 +2035,8 @@ mod tests {
         wire.close();
     }
 
-    /// A Bind that says some of its values' formats, or some of its columns', and not all is refused (08P01): one says none,
-    /// one for them all, or each.
+    /// A Bind that says some of its values' formats, or some of its columns', and not all is refused (08P01), with a Describe
+    /// before it or not: one says none, one for them all, or each. A statement that answers no rows takes any number.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_bind_with_too_few_formats_is_refused() {
@@ -1895,7 +2048,10 @@ mod tests {
             (vec![query("BEGIN")], "C BEGIN, Z T"),
             (vec![parse("", "SELECT $1::int, $2::int, $3::int", &[]), ('B', values), execute("", 0), SYNC], "1, E 08P01, Z E"),
             (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
-            (vec![parse("", "SELECT 1, 2, 3", &[]), ('B', columns), execute("", 0), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "SELECT 1, 2, 3", &[]), ('B', columns.clone()), execute("", 0), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "SELECT 1, 2, 3", &[]), ('D', b"S\0".to_vec()), ('B', columns.clone()), SYNC], "1, t, T, E 08P01, Z I"),
+            (vec![parse("", "SELECT 1, 2", &[]), ('B', columns.clone()), execute("", 0), SYNC], "1, 2, D 1, C SELECT 1, Z I"),
+            (vec![parse("", "SET statement_timeout = 0", &[]), ('B', columns), execute("", 0), SYNC], "1, 2, C SET, Z I"),
         ]).await;
         wire.close();
     }
@@ -1913,7 +2069,7 @@ mod tests {
         wire.close();
     }
 
-    /// Each DEALLOCATE of a Query lets its own statement go.
+    /// Each DEALLOCATE of a Query lets its own statement go. So does a Close, after which a DEALLOCATE finds none.
     #[cfg(unix)]
     #[tokio::test]
     async fn every_deallocate_of_a_query_lets_its_statement_go() {
@@ -1923,6 +2079,8 @@ mod tests {
             (vec![query("DEALLOCATE a; DEALLOCATE b")], "C DEALLOCATE, C DEALLOCATE, Z I"),
             (vec![bind("", "b"), SYNC], "E 26000, Z I"),
             (vec![bind("", "a"), SYNC], "E 26000, Z I"),
+            (vec![parse("c", "SELECT 3", &[]), ('C', b"Sc\0".to_vec()), SYNC], "1, 3, Z I"),
+            (vec![query("DEALLOCATE c")], "E 26000, Z I"),
         ]).await;
         wire.close();
     }
@@ -1942,17 +2100,30 @@ mod tests {
     }
 
     /// A message shorter than its fields isn't read on into the next one, which came with it: its client is told, not left
-    /// waiting for the answer to a Sync that was read as a row count.
+    /// waiting for the answer to a Sync that was read as a row count, and the next is read as itself. One with more than its
+    /// fields is refused too, and either, once an error is told, is dropped with the rest before its Sync.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_message_shorter_than_its_fields_isnt_read_on_into_the_next() {
         let mut wire = Wire::open().await;
-        wire.send(&[('E', vec![0]), SYNC]).await;
-        assert_eq!(wire.heard('Z').await, "FATAL 08P01, end");
+        for unfit in [('E', vec![0]), ('E', vec![0; 6]), ('P', b"\0SELECT 1\0".to_vec()), ('B', b"\0\0\0\x01".to_vec()), ('D', b"S".to_vec()), ('C', vec![])] {
+            wire.holds([(vec![unfit, SYNC], "E 08P01, Z I")]).await;
+        }
+        wire.holds([
+            (vec![('Q', vec![])], "E 08P01, Z I"),
+            (vec![('Q', b"SELECT 1".to_vec())], "E 08P01, Z I"),
+            (vec![('S', vec![0])], "E 08P01, Z I"),
+            (vec![bind("", "nope"), ('E', vec![0]), SYNC], "E 26000, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![('E', vec![0]), SYNC], "E 08P01, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
         wire.close();
     }
 
-    /// COMMIT AND CHAIN commits and ROLLBACK AND CHAIN rolls back, each beginning the next transaction at once.
+    /// COMMIT AND CHAIN commits and ROLLBACK AND CHAIN rolls back, each beginning the next transaction at once, with the
+    /// access mode of the one it ends. An end that isn't built is refused, and a comment is none of its words: neither is
+    /// answered as done with nothing done.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_chained_commit_commits_and_a_chained_rollback_rolls_back() {
@@ -1965,6 +2136,15 @@ mod tests {
             (vec![query("ROLLBACK AND CHAIN")], "C ROLLBACK, Z T"),
             (vec![query("COMMIT")], "C COMMIT, Z I"),
             (vec![query("SELECT a FROM t")], "T, D 1, C SELECT 1, Z I"),
+            (vec![query("BEGIN READ ONLY; COMMIT AND CHAIN")], "C BEGIN, C COMMIT, Z T"),
+            (vec![query("INSERT INTO t VALUES (3)")], "E 25006, Z E"),
+            (vec![query("COMMIT AND CHAIN")], "C ROLLBACK, Z T"),
+            (vec![query("ROLLBACK AND NO CHAIN")], "C ROLLBACK, Z I"),
+            (vec![query("COMMIT AND CHAIN")], "E 25P01, Z I"),
+            (vec![query("ROLLBACK AND CHAIN")], "E 25P01, Z I"),
+            (vec![query("BEGIN -- the start")], "C BEGIN, Z T"),
+            (vec![query("COMMIT PREPARED 'x'")], "E 0A000, Z E"),
+            (vec![query("ROLLBACK -- the end")], "C ROLLBACK, Z I"),
         ]).await;
         wire.close();
     }
