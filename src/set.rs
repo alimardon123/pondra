@@ -1091,10 +1091,8 @@ pub const ZONE: &str = "datafusion.execution.time_zone";
 
 const DIALECT: &str = "datafusion.sql_parser.dialect";
 
-/// The node's own value of DataFusion's option `name` (`PONDRA_SQL_OPTIONS`).
-fn node_option(name: &str) -> Option<String> {
-    crate::env::get("PONDRA_SQL_OPTIONS")?.split(',').find_map(|kv| Some(kv.trim().split_once('=').filter(|(k, _)| *k == name)?.1.trim().to_string()))
-}
+/// The node's own value of DataFusion's option `name` (`optimize::options`).
+fn node_option(name: &str) -> Option<String> { crate::optimize::options().iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()) }
 
 /// The node's DataFusion dialect (`node_option`).
 fn node_dialect() -> Option<String> { node_option(DIALECT) }
