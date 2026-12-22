@@ -7047,7 +7047,7 @@ def clusters():
 def copies():
     """COPY over the Postgres protocol (ADR-021): `COPY … FROM STDIN` loads text (psycopg's
     write_row, NULLs included) and CSV with a header and quoted commas; `COPY … TO STDOUT` sends
-    text, CSV and binary, each read back as the rows went in; the ADBC Postgres driver, which reads
+    text, CSV and binary, each read back as the rows went in, and binary rows (psycopg's set_types) go in; the ADBC Postgres driver, which reads
     every result as `COPY (query) TO STDOUT (FORMAT binary)`, gets them as Arrow. `COPY FROM` reads
     the text format as Postgres 16 does (escapes, octal and hex, an escaped delimiter) and loads bytea
     in text and CSV; COPY TO piped back gives the rows; over HTTP the same COPYs are refused by name. The end marker `\\.` ends the data in any chunk, a blank CSV
@@ -7130,7 +7130,7 @@ def copies():
     text_ok = (text_rows == [(1, "01ff", "a|bAAq"), (3, "41", None), (7, "00", "x|y"), (8, "0a0b", "plain")]
                and piped == text_rows and text_refusals == ["22P02", "22021", "22P04", "0A000"] and kept_text == 4)
     # The end marker, blank lines, out-of-range values and the options, each case with Postgres 16's answer: its rows, or its
-    # SQLSTATE and no row written. (What Postgres takes and Pondra doesn't, binary, DEFAULT, latin1 and WHERE, is refused by
+    # SQLSTATE and no row written. (What Postgres takes and Pondra doesn't, DEFAULT, latin1 and WHERE, is refused by
     # name.) Then 10 rows, the marker, and 34 MB more, sent after a 32 MB chunk has been loaded.
     shapes = {"text": "COPY {t} FROM STDIN", "csv": "COPY {t} FROM STDIN WITH (FORMAT csv)", "csv header": "COPY {t} FROM STDIN WITH (FORMAT csv, HEADER true)",
               "csv null": "COPY {t} FROM STDIN WITH (FORMAT csv, NULL 'x')", "csv force": "COPY {t} FROM STDIN WITH (FORMAT csv, FORCE_NOT_NULL (A))",
@@ -7151,7 +7151,7 @@ def copies():
              ("a text", "csv", '"a""b\n,c"\n', [('a"b\n,c',)]), ("a text", "csv", '"open\n', "22P04"), ("a text", "csv null", 'x\n"x"\n\n', [(None,), ("x",), ("",)]),
              ("a text", "csv old", '|a\\|\nb|\n|x|\n"\n', [("a|\nb",), (None,), ('"',)]), ("a text", "csv force", "\nb\n", [("",), ("b",)]),
              ("a text, b text", "csv match", "a,b\n1,2\n", [("1", "2")]), ("a text, b text", "csv match", "b,a\n1,2\n", "22P04"),
-             ("a text", "binary", "", "0A000"), ("a text", "nope", "", "22023"), ("a text", "csv, DEFAULT 'd'", "", "0A000"), ("a text", "csv, ENCODING 'latin1'", "", "0A000"),
+             ("a text", "binary", b"", "22P04"), ("a text", "nope", "", "22023"), ("a text", "csv, DEFAULT 'd'", "", "0A000"), ("a text", "csv, ENCODING 'latin1'", "", "0A000"),
              ("a text", "csv, FORCE_NULL (z)", "", "42703"), ("a text", "text, QUOTE '|'", "", "0A000"), ("a text", "where", "", "0A000")]
     mismatched, edge_ok = [], True
     with psycopg.connect(dsn, autocommit=True) as c:
@@ -7202,6 +7202,16 @@ def copies():
         except psycopg.Error as e:
             context = (e.sqlstate, e.diag.context)
         named.append((context, ("22P04", 'COPY vv, line 2: "5"')))
+        # (psycopg writes each value as the type it is told, in binary, as Npgsql's importer does)
+        import datetime, uuid
+        c.execute("CREATE TABLE cb (a INT, b TEXT, n NUMERIC(6, 2), w TIMESTAMPTZ, u UUID, j JSONB, l INT[])")
+        at, u = datetime.datetime(2024, 2, 29, 12, 34, 56, 789000, tzinfo=datetime.timezone.utc), uuid.UUID(int=7)
+        rows = [(1, "a\t\\", decimal.Decimal("-12.50"), at, u, {"k": [1]}, [1, None, 3]), (2, None, None, None, None, None, None)]
+        with cur.copy("COPY cb FROM STDIN (FORMAT binary)") as cp:
+            cp.set_types(["int4", "text", "numeric", "timestamptz", "uuid", "jsonb", "int4[]"])
+            for r in rows:
+                cp.write_row([psycopg.types.json.Jsonb(v) if isinstance(v, dict) else v for v in r])
+        named.append((c.execute("SELECT * FROM cb ORDER BY a").fetchall(), rows))
         c.execute("CREATE TEMP TABLE vv (a INT, b TEXT DEFAULT 'd')")
         named.append((sent("COPY vv (a) FROM STDIN", "1\n", "SELECT * FROM vv"), [(1, "d")]))
         with c.transaction():

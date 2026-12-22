@@ -1390,8 +1390,9 @@ impl Backend {
         held.told_unseen(unseen);
         let (copy, n, kept) = begun.inspect_err(|e| held.end(Some(said(e))))?;
         let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `go_on`, `on_execute`)
-        *self.copy.lock().unwrap() = Some(Pending { ends: crate::pg_copy::RowEnds::of(&copy.lines), copy, data: vec![], rows: 0, lines: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, _talking: crate::txn::talking(self.named()), kept, kept_bytes: 0 });
-        Ok(Response::CopyIn(CopyResponse::new(0, n, stream::empty())))
+        let format = i8::from(copy.format == "binary"); // (each column's, as the client reads it before it sends its rows)
+        *self.copy.lock().unwrap() = Some(Pending { ends: crate::pg_copy::RowEnds::of(&copy.lines), copy, data: vec![], headed: false, rows: 0, lines: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, _talking: crate::txn::talking(self.named()), kept, kept_bytes: 0 });
+        Ok(Response::CopyIn(CopyResponse::new(format, n, stream::empty())))
     }
 
     /// `copy_in`'s checks: the COPY with its table resolved, how many columns it sends, and the open transaction that keeps
@@ -1464,21 +1465,37 @@ impl Backend {
             return Ok(());
         }
         let err = self.err();
-        let cut = if all { p.data.len() } else { p.ends.end(&p.data, p.copy.format == "csv") };
+        let binary = p.copy.format == "binary";
+        if binary && !p.headed {
+            let header = crate::pg_copy::header(&p.data).map_err(&err)?;
+            p.data.drain(..header);
+            p.headed = true;
+        }
+        let cut = match binary {
+            _ if all => p.data.len(),
+            true => crate::pg_copy::tuples_end(&p.data),
+            false => p.ends.end(&p.data, p.copy.format == "csv"),
+        };
         let mut chunk: Vec<u8> = p.data.drain(..cut).collect();
-        p.ends.taken(cut);
-        if let Some(end) = crate::pg_copy::data_end(&chunk, &p.copy.lines, p.ends.cr).map_err(&err)? {
-            chunk.truncate(end);
-            p.ended = true;
-            p.data.clear(); // (what comes after the marker is not read)
+        if !binary {
+            p.ends.taken(cut);
+            if let Some(end) = crate::pg_copy::data_end(&chunk, &p.copy.lines, p.ends.cr).map_err(&err)? {
+                chunk.truncate(end);
+                p.ended = true;
+                p.data.clear(); // (what comes after the marker is not read)
+            }
         }
         // (data that ends without its header line matches no HEADER MATCH: read below, and refused there)
         let unmatched = p.lines == 0 && (all || p.ended) && p.copy.lines.header == crate::pg_copy::Header::Match;
         if chunk.is_empty() && !unmatched {
             return Ok(()); // (no whole line yet, or the marker comes first)
         }
-        // (both formats read Postgres's UTF-8 only: a chunk that isn't is refused before any line is read)
-        let text = crate::pg_bytea::checked_utf8(&chunk).map_err(|b| err(crate::codes::coded(b.code, b.message)))?;
+        // (text and CSV read Postgres's UTF-8 only: a chunk that isn't is refused before any line is read. A binary one has no
+        // text of its own: each of its texts is read so, `pg_values::field_text`)
+        let text = match binary {
+            true => "",
+            false => crate::pg_bytea::checked_utf8(&chunk).map_err(|b| err(crate::codes::coded(b.code, b.message)))?,
+        };
         // Each chunk is written by the caller as it is now: signed in again once who may do what changed (`signed`: one
         // signed out ends here), its rights asked again (`writer::may`), and the table's entry as it is now.
         let who = self.signed().await?;
@@ -1496,16 +1513,26 @@ impl Backend {
         };
         let given = p.copy.fills(&table, &rules, &scope).map_err(&err)?;
         let schema = Arc::new(Schema::new(given.iter().map(|c| rules.schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>().map_err(|e| err(e.into()))?)); // (SQL's names: ADR-022)
-        // each chunk as text columns, read as its format says (`pg_copy::Chunk`); `pg_copy::typed` makes them the table's types
+        // each chunk as text columns, read as its format says (`pg_copy::Chunk`, a binary one's `pg_copy::tuples`);
+        // `pg_copy::typed` makes them the table's types
         let data = crate::pg_copy::Chunk { text, how: &p.copy.lines, first: p.lines == 0, cr: p.ends.cr };
         let before = p.lines;
         let refused = |r: crate::pg_copy::Refused| {
             let line = r.context(&table, before);
             in_line(err(r.error), line)
         };
-        let columns = data.columns(&given).map_err(refused)?;
+        let columns = match binary {
+            true => {
+                let types: Vec<Type> = schema.fields().iter().map(|f| column_type(&rules, f)).collect();
+                let (columns, ended) = crate::pg_copy::tuples(&chunk, &given, |c, raw| crate::pg_values::field_text(&types[c], raw)).map_err(refused)?;
+                p.ended = ended;
+                columns
+            }
+            false => data.columns(&given).map_err(refused)?,
+        };
         if !all {
-            p.lines += data.lines(columns.first().map_or(0, |c| c.len()));
+            let rows = columns.first().map_or(0, |c| c.len());
+            p.lines += if binary { rows } else { data.lines(rows) };
         }
         if columns.first().is_none_or(|c| c.is_empty()) {
             return Ok(()); // (a header alone is nothing to load)
@@ -1515,7 +1542,8 @@ impl Backend {
         let b = read(&columns, &schema).map_err(|e| {
             // (which value it was is asked only now: the columns are read whole)
             let one = |c: usize, values: ArrayRef| read(&[values], &Arc::new(schema.project(&[c])?)).map(|_| ());
-            data.misread(&columns, &given, one).map_or_else(|| err(e), refused)
+            let misread = if binary { crate::pg_copy::misread_tuple(&columns, &given, one) } else { data.misread(&columns, &given, one) };
+            misread.map_or_else(|| err(e), refused)
         })?;
         drop(columns); // (their text, up to 32 MB, isn't kept while the rows are written)
         let left_out = crate::rules::left_out(&rules, &given); // (the columns not given take their DEFAULT, or are null)
@@ -2445,6 +2473,7 @@ struct Pending {
     copy: Copy,
     data: Vec<u8>,
     ends: crate::pg_copy::RowEnds,
+    headed: bool, // (has a binary COPY's header been read, and left `data`)
     rows: u64,
     lines: usize, // (… and of its lines read, for an error's CONTEXT)
     seq: u64,
@@ -2475,6 +2504,8 @@ async fn copy_writer(app: &crate::app::App, who: crate::auth::Principal, table: 
 /// this and one frame.
 const LONGEST_ROW: usize = 64 << 20;
 
+fn too_long() -> anyhow::Error { crate::codes::coded("54000", "a row of COPY data is longer than 64 MB") }
+
 /// The notice of a COPY FROM in a transaction that doesn't keep its rows (`Backend::copy_begun`).
 const COPIED_AT_ONCE: &str = "COPY ran at once: it isn't part of a transaction here, and ROLLBACK won't undo it";
 
@@ -2485,11 +2516,17 @@ impl Backend {
             let mut copy = self.copy.lock().unwrap();
             let Some(p) = copy.as_mut() else { return Ok(()) };
             p.held.due::<PgWireError>()?; // (past its timeout, its client still sending: `copy_stops` looks while it is quiet)
+            if p.ended && p.copy.format == "binary" && !data.data.is_empty() {
+                let e = self.err()(crate::codes::coded("22P04", "received copy data after EOF marker")); // (as Postgres; `pg_copy::tuples` says it of one chunk)
+                return Err(in_line(e, format!("COPY {}, line {}", p.copy.table, p.lines + 1)));
+            }
             if !p.ended {
                 p.data.extend_from_slice(&data.data); // (what follows the end marker is not gathered)
+            }
+            if !p.ended && p.copy.format != "binary" {
                 let end = p.ends.end(&p.data, p.copy.format == "csv"); // (each byte is looked at once, as it comes)
                 if p.data.len() - end > LONGEST_ROW {
-                    return Err(self.err()(crate::codes::coded("54000", "a row of COPY data is longer than 64 MB")));
+                    return Err(self.err()(too_long()));
                 }
             }
             if p.data.len() < 32 << 20 {
@@ -2497,7 +2534,10 @@ impl Backend {
             }
             copy.take().expect("there")
         };
-        let loaded = self.load(&mut p, false).await.and_then(|()| p.held.due());
+        let loaded = self.load(&mut p, false).await.and_then(|()| match p.copy.format == "binary" && p.data.len() > LONGEST_ROW {
+            true => Err(self.err()(too_long())), // (a binary COPY's whole rows are loaded: what is left is of one)
+            false => p.held.due(),
+        });
         *self.copy.lock().unwrap() = Some(p); // (an error ends it there: `copy_ended`)
         loaded
     }
@@ -2764,6 +2804,15 @@ fn paired(a: &Schema, b: &Schema, are: impl Fn(&Field, &Field) -> bool) -> bool 
 
 /// The Postgres type a Describe says of `f`, whatever the format its values go in.
 fn typed_as(f: &Field) -> Type { field_type(f, FieldFormat::Text).0 }
+
+/// The type a binary COPY FROM's values of `f`, a column of the table `rules` are of, come in: what a Describe says of the
+/// column, a uuid's, a json's and a jsonb's as the table holds them.
+fn column_type(rules: &crate::rules::Table, f: &Field) -> Type {
+    match rules.columns.iter().find(|c| c.name == *f.name()).and_then(|c| c.held.clone()) {
+        Some(held) => typed_as(&f.clone().with_metadata([(crate::column_types::MARK.to_string(), held)].into())),
+        None => typed_as(f),
+    }
+}
 
 /// 1 for a column of whole numbers, 2 for one of their lists, whatever their width; 0 for any other.
 fn whole(f: &Field) -> u8 {

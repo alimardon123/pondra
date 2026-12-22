@@ -153,6 +153,60 @@ pub(crate) fn list_text(t: &Type, raw: &[u8], binary: bool) -> anyhow::Result<Op
     Ok(Some(crate::casts::array_out(&texts)?))
 }
 
+/// A field of a binary COPY FROM, whose column is told as type `t`, as the text Postgres writes its value in, which the column
+/// reads as it reads a text COPY's (`pg_copy::typed`): decoded as a Bind's value is. One of another size than its type's is
+/// refused as Postgres refuses it, too short 08P01 and too long 22P03.
+pub(crate) fn field_text(t: &Type, raw: &[u8]) -> anyhow::Result<String> {
+    let misshapen = || crate::codes::coded("22P03", "incorrect binary data format");
+    let size = match *t {
+        Type::BOOL => 1,
+        Type::INT2 => 2,
+        Type::INT4 | Type::OID | Type::FLOAT4 | Type::DATE => 4,
+        Type::INT8 | Type::FLOAT8 | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ => 8,
+        Type::UUID | Type::INTERVAL => 16,
+        _ => raw.len(),
+    };
+    if raw.len() < size {
+        return Err(crate::codes::coded("08P01", "insufficient data left in message"));
+    }
+    if raw.len() > size {
+        return Err(misshapen());
+    }
+    let text = match (t, t.kind()) {
+        (&(Type::INT2 | Type::INT4 | Type::INT8 | Type::OID), _) => integer(t, raw, true).map(|n| n.to_string()),
+        (&Type::BOOL, _) => boolean(raw, true).map(|b| if b { "t" } else { "f" }.to_string()),
+        // (with its exponent, so 1e300 isn't 301 digits; Rust writes the fewest that read back to it)
+        (&Type::FLOAT4, _) => <[u8; 4]>::try_from(raw).map(|b| brief(f32::from_be_bytes(b))).map_err(|_| misshapen()),
+        (&Type::FLOAT8, _) => <[u8; 8]>::try_from(raw).map(|b| brief(f64::from_be_bytes(b))).map_err(|_| misshapen()),
+        // (a VECTOR's column is told as real[], and pgvector's clients send it as a `vector`, whose first two bytes, how many
+        // numbers it has, are never both 0; an array's, the first half of how many dimensions it has, always are)
+        (&Type::FLOAT4_ARRAY, _) if raw.get(..2).is_some_and(|n| n != [0, 0]) => vector_text(raw),
+        (_, Kind::Array(e)) => array_text(e, raw),
+        _ => binary_text(t, raw),
+    };
+    // (a Bind's words for a malformed value are about a parameter; an inet's are Postgres's own)
+    text.map_err(|e| if crate::codes::of(&e) == "22P03" && *t != Type::INET { misshapen() } else { e })
+}
+
+/// A binary COPY's array as Postgres writes it (`{1,2,NULL}`), each element read by the type the array says it is of, as a
+/// Bind's is (`elements`), or else of `e`.
+fn array_text(e: &Type, raw: &[u8]) -> anyhow::Result<String> {
+    let (e, items) = elements(e, raw, true)?;
+    let texts = items.iter().map(|x| x.as_deref().map(|x| field_text(&e, x)).transpose()).collect::<anyhow::Result<Vec<_>>>()?;
+    let texts: ArrayRef = std::sync::Arc::new(StringArray::from(texts));
+    Ok(crate::casts::array_out(&texts)?)
+}
+
+/// A float as the shortest text that reads back to it, with an exponent.
+fn brief<F: std::fmt::LowerExp + Into<f64> + Copy>(x: F) -> String {
+    let wide: f64 = x.into();
+    match wide.is_infinite() {
+        true if wide > 0.0 => "Infinity".into(),
+        true => "-Infinity".into(),
+        false => format!("{x:e}"),
+    }
+}
+
 /// The elements of an array in Postgres's binary form, and their type's oid: its dimensions, whether it holds a NULL and
 /// the oid (an int4 each), its length and lower bound, then each element's length (-1: NULL) and bytes. One of more than
 /// one dimension is refused, as its text is (`casts::list_literal`).
@@ -719,6 +773,26 @@ mod tests {
         assert!(lit(Type::NUMERIC, "NaN").starts_with("ERR 22P02"));
         assert!(lit(Type::NUMERIC, "Infinity").starts_with("ERR 22P02"));
         assert!(lit(Type::NUMERIC, "1.2.3").starts_with("ERR 22P02"));
+    }
+
+    #[test]
+    fn a_binary_copys_field_is_its_values_text_or_refused_as_postgres_refuses_it() {
+        let text = |t: Type, raw: &[u8]| field_text(&t, raw).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e)));
+        assert_eq!(text(Type::INT4, &(-7_i32).to_be_bytes()), "-7");
+        assert_eq!(text(Type::BOOL, &[1]), "t");
+        assert_eq!(text(Type::FLOAT8, &1e300_f64.to_be_bytes()), "1e300"); // (not its 301 digits)
+        assert_eq!(text(Type::FLOAT4, &f32::NEG_INFINITY.to_be_bytes()), "-Infinity");
+        assert_eq!(text(Type::JSONB, b"\x01{}"), "{}");
+        assert_eq!(text(Type::BYTEA, &[0, 0xff]), "\\x00ff");
+        // (an array: one dimension, a NULL in it, of int4s, two of them from the first; pgvector's own form of a VECTOR's numbers)
+        let array: Vec<u8> = [1, 1, 23, 2, 1, 4, 9, -1].iter().flat_map(|n: &i32| n.to_be_bytes()).collect();
+        assert_eq!(text(Type::INT4_ARRAY, &array), "{9,NULL}");
+        assert_eq!(text(Type::FLOAT4_ARRAY, &[0, 2, 0, 0, 0x3f, 0xc0, 0, 0, 0xc0, 0, 0, 0]), "[1.5,-2]");
+        assert_eq!(text(Type::INT4, &[0, 1]), "ERR 08P01: insufficient data left in message");
+        for (t, raw) in [(Type::INT4, vec![0; 8]), (Type::NUMERIC, vec![0, 1]), (Type::JSONB, vec![2]), (Type::INT4_ARRAY, vec![0, 0])] {
+            assert_eq!(text(t.clone(), &raw), "ERR 22P03: incorrect binary data format", "{t}");
+        }
+        assert_eq!(text(Type::TEXT, &[b'a', 0]), "ERR 22021: invalid byte sequence for encoding \"UTF8\": 0x00");
     }
 
     #[test]

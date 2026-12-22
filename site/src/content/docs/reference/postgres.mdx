@@ -262,19 +262,21 @@ place there, as `pg_class` and `pg_attribute` number them: pgjdbc's updatable `R
 ## COPY
 
 `COPY … TO STDOUT` sends a table or a query, in text, CSV or binary. `COPY table FROM STDIN` loads
-text or CSV into a table, one batch at a time, through the log. `psql`'s `\copy` and psycopg's
-`cursor.copy` both work.
+the same three into a table, one batch at a time, through the log. `psql`'s `\copy`, psycopg's
+`cursor.copy` (with `set_types` too) and Npgsql's binary importer all work.
 
 | | `COPY … TO STDOUT` | `COPY … FROM STDIN` |
 |---|---|---|
 | source or target | a table, columns of it, or `(query)` | a table, your session's temporary table too, with a column list if you like |
-| `FORMAT` | `text` (default), `csv`, `binary` | `text` (default), `csv` |
+| `FORMAT` | `text` (default), `csv`, `binary` | `text` (default), `csv`, `binary` |
 | options | `HEADER`, `DELIMITER`, `NULL` | `HEADER`, `HEADER MATCH`, `DELIMITER`, `NULL` |
 | CSV's own | `QUOTE`, `ESCAPE`, `FORCE_QUOTE` | `QUOTE`, `ESCAPE`, `FORCE_NOT_NULL`, `FORCE_NULL` |
 
 The options do what they do in Postgres 16, in either spelling (`WITH (FORMAT csv, HEADER)` or `CSV HEADER`).
-In CSV, an empty field is `NULL` and `""` is an empty string. Four things Postgres's `COPY … FROM STDIN` takes are
-refused by name (`0A000`): the binary format, `DEFAULT`, `WHERE`, and an `ENCODING` other than UTF-8.
+In CSV, an empty field is `NULL` and `""` is an empty string. A binary value is read as its column's type, as
+Postgres reads it: an `int8` sent for an `INT` column is refused (`22P03`), and one sent for a `BIGINT` is taken. A
+`VECTOR(n)` column takes pgvector's `vector` or a `real[]`. Three things Postgres's `COPY … FROM STDIN` takes are
+refused by name (`0A000`): `DEFAULT`, `WHERE`, and an `ENCODING` other than UTF-8.
 
 A `COPY … FROM STDIN` commits each 32 MB of its data as it arrives. One of up to 32 MB is written
 whole or not at all, as in Postgres. A longer one that is refused partway (a value that doesn't
