@@ -620,7 +620,7 @@ pub enum Stmt {
     InsertInto(String, Vec<String>, String),             // INSERT INTO t (b, a) …: the columns it names (`whole_rows`)
     Update(String, Vec<(String, String)>, Option<String>), // table, column = expression, WHERE
     Delete(String, Option<String>),                      // table, WHERE
-    Truncate(Vec<String>),                               // TRUNCATE a, b, …: each one's every row, as its DELETE (`truncate_each`)
+    Truncate(Vec<String>, bool),                         // TRUNCATE a, b, … [RESTART IDENTITY]: each one's every row, as its DELETE (`truncate_each`)
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
     SetOptions(String, Vec<(String, String)>, bool),     // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600'); the bool: TBLPROPERTIES (a key that isn't Pondra's is another engine's, kept)
     AddKey(String, Vec<String>),                          // table, ALTER TABLE … ADD PRIMARY KEY (its columns): made again as a keyed table (`replace::add_key`)
@@ -656,7 +656,7 @@ impl Stmt {
             Stmt::Update(..) => return Kind::new("UPDATE"),
             Stmt::Delete(..) if words.first().is_some_and(|w| w == "TRUNCATE") => return Kind::new("TRUNCATE TABLE"),
             Stmt::Delete(..) => return Kind::new("DELETE"),
-            Stmt::Truncate(_) => return Kind::new("TRUNCATE TABLE"),
+            Stmt::Truncate(..) => return Kind::new("TRUNCATE TABLE"),
             Stmt::Merge(_) if words.first().is_some_and(|w| w == "MERGE") => return Kind::new("MERGE"),
             Stmt::Merge(_) if words.first().is_some_and(|w| w == "INSERT") => return Kind::new("INSERT"),
             Stmt::Merge(_) => return Kind::new(words.first().cloned().unwrap_or_default()),
@@ -686,7 +686,7 @@ impl Stmt {
             Stmt::Ddl(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) => String::new(),
             Stmt::TempView(v, ..) | Stmt::TempSecret(v, ..) | Stmt::TempRoutine(v, ..) => v.clone(),
             Stmt::Merge(m) => m.target.clone(),
-            Stmt::Truncate(ts) => ts.first().cloned().unwrap_or_default(), // (the first: each is asked and written as its own, `truncate_each`)
+            Stmt::Truncate(ts, _) => ts.first().cloned().unwrap_or_default(), // (the first: each is asked and written as its own, `truncate_each`)
         }
     }
 
@@ -944,6 +944,11 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(mut s) => s.pop()?,
         Err(_) => return crate::view_clauses::refused(sql).map(|e| Stmt::of_error(&e, format!("{e:#}"))),
     };
+    // (`SET (a, b) = …` as one assignment a column, and a word no path does refused by name: before anything reads it)
+    let mut parsed = parsed;
+    if let Err(e) = crate::rules::said::set_apart(&mut parsed).and_then(|()| crate::rules::said::unread(&parsed)) {
+        return Some(Stmt::of_error(&e, format!("{e:#}")));
+    }
     // Postgres's UPDATE … FROM and DELETE … USING read one more relation: a table or a subquery.
     let one = |f: &[ast::TableWithJoins], what: &str| match f {
         [t] if t.joins.is_empty() => Ok(t.relation.clone()),
@@ -1092,8 +1097,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             }
         }
         Statement::Truncate(t) => match &t.table_names[..] {
-            [one] => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
-            many => Stmt::Truncate(many.iter().map(|t| object(&t.name)).collect()), // (pgbench -i's: `truncate_each`)
+            [one] if t.identity != Some(ast::TruncateIdentityOption::Restart) => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
+            many => Stmt::Truncate(many.iter().map(|n| object(&n.name)).collect(), t.identity == Some(ast::TruncateIdentityOption::Restart)), // (pgbench -i's: `truncate_each`)
         },
         Statement::CreateSchema { schema_name: ast::SchemaName::Simple(n) | ast::SchemaName::NamedAuthorization(n, _), if_not_exists, with, .. } => {
             // (`WITH (default_table_format = …, default_file_format = …)`: the schema's defaults for a new table (`set::format_default`))
@@ -1832,7 +1837,7 @@ pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
             ensure!(deletes, "DELETE needs an upsert table with a Boolean _deleted column");
             Ok(select(&|c: &str| if c == "_deleted" { "true".into() } else { q(c) }, t, cond))
         }
-        Stmt::Create(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) | Stmt::Ddl(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::InsertInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) | Stmt::Truncate(_) => unreachable!("not a row write here"),
+        Stmt::Create(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) | Stmt::Ddl(_) | Stmt::Merge(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::InsertInto(..) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Theirs | Stmt::UndropFile(_) | Stmt::Truncate(..) => unreachable!("not a row write here"),
     }
 }
 
@@ -2954,6 +2959,9 @@ async fn create_on_node(app: &crate::app::App, c: &ast::CreateTable, job: &str, 
         let (app, job, by) = (app_run.clone(), job_run.clone(), by_run.clone());
         Box::pin(async move { on_node_as(&app, s, Some(job), files, &by).await })
     };
+    if c.or_replace && c.query.is_some() {
+        seen_here(app).await; // (a query of the table it replaces reads it as its leader has it: `add_key_on_node`'s reason)
+    }
     let mut undo = Undo(None);
     let out = create_as(run, &app.lake, c, job, files, &mut |table: &str| undo.0 = Some((app.clone(), table.to_string(), job.to_string(), by.clone())), &by.scope, Some((app, by))).await;
     undo.0 = None; // (answered, or refused: whatever it made is dropped by now, or is the statement's answer)
@@ -3256,8 +3264,16 @@ impl Drop for Undo {
 #[inline(never)]
 fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
-        if let Stmt::Truncate(tables) = stmt {
-            return Box::pin(truncate_each(app, tables, job, files, by)).await; // (its transaction's future on the heap: every statement's stays as it was)
+        if let Stmt::Truncate(tables, restart) = stmt {
+            return Box::pin(truncate_each(app, tables, restart, job, files, by)).await; // (its transaction's future on the heap: every statement's stays as it was)
+        }
+        if let Stmt::Ddl(several) = &stmt {
+            // (`DROP TABLE a, b`, `ALTER TABLE t DROP COLUMN a, b`: all of it or none)
+            if several.len() > 1 {
+                if let Some(out) = Box::pin(crate::txn::kept_whole(app, job.clone(), || on_node_listed(app, Stmt::Ddl(several.clone()), None, files, by))).await? {
+                    return Ok(out.unwrap_or_else(|| j!({"duplicate": true})));
+                }
+            }
         }
         let stmt = crate::protect::door(&app.lake, stmt, &by.name).await?; // (a project's objects in a protected database: an apply's only)
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
@@ -3335,8 +3351,9 @@ pub(crate) async fn defining(app: &crate::app::App, tables: Vec<&str>) -> Result
 /// its DELETE of every row, kept, so its COMMIT writes them with the rest; outside one, the same in a transaction of its own
 /// (`txn::as_one`, the job naming its commit), so `TRUNCATE a, nope` empties no table. Each DELETE goes through every door's
 /// checks (`on_node_listed`: a temporary table's, a protected one's), after the caller's rights on every table were asked
-/// (`rights::may_write`).
-async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+/// (`rights::may_write`). `restart` (RESTART IDENTITY): their identity columns number from their start again, once the rows are gone.
+async fn truncate_each(app: &crate::app::App, tables: Vec<String>, restart: bool, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let counters = if restart { counters(&app.lake, &tables).await? } else { vec![] };
     let all = || async {
         let mut rows = 0;
         for table in &tables {
@@ -3345,7 +3362,13 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<S
         Ok(j!({"rows": rows}))
     };
     if crate::txn::open() {
+        // (a counter moves at once, whatever the transaction's end: started again by one rolled back, it would give ids that are there)
+        ensure!(counters.is_empty(), crate::codes::coded("0A000", format!("TRUNCATE … RESTART IDENTITY of {} isn't taken in a transaction: TRUNCATE it there, and ALTER SEQUENCE {} RESTART after its COMMIT", tables.join(", "), counters[0])));
         return all().await;
+    }
+    if let [table] = &tables[..] {
+        let out = on_node_listed(app, Stmt::Delete(table.clone(), None), job, files, by).await?; // (one table: its DELETE's own way, as without RESTART IDENTITY)
+        return started_again(app, counters, files, by).await.map(|()| out);
     }
     // (an own table's TRUNCATE is a snapshot of its own, which `txn::as_one` can't hold beside other tables' rows)
     for table in &tables {
@@ -3353,7 +3376,40 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<S
             return Err(TableMeta::kept_elsewhere(&o.table, &o.format, "TRUNCATE of it with other tables isn't taken yet: TRUNCATE it alone"));
         }
     }
-    Ok(crate::txn::as_one(app, job, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
+    let out = crate::txn::as_one(app, job, all).await?.unwrap_or_else(|| j!({"duplicate": true}));
+    started_again(app, counters, files, by).await.map(|()| out)
+}
+
+/// The sequences that number `tables`' identity columns, for `TRUNCATE … RESTART IDENTITY`: each its table's own (a clone
+/// numbers its rows by its source's counter, which goes on: 0A000).
+async fn counters(lake: &Lake, tables: &[String]) -> Result<Vec<String>> {
+    let numbered = |m: &TableMeta| m.list().columns.iter().filter_map(|c| Some(c.identity.as_ref()?.sequence.clone())).collect::<Vec<_>>();
+    let mut out = vec![];
+    for t in tables {
+        let (other, name) = crate::ddl::resolve(lake, t).await?;
+        let Some(m) = other.as_deref().unwrap_or(lake).cat.get::<TableMeta>(&table_key(&name)).await? else { continue }; // (none, or the session's own: its DELETE says)
+        let ours = numbered(&m);
+        if ours.is_empty() {
+            continue;
+        }
+        ensure!(other.is_none(), crate::codes::coded("0A000", format!("TRUNCATE {t} RESTART IDENTITY: another database's ids start again from a node of that database")));
+        for (also, m) in crate::store::TABLES.all(&lake.cat).await? {
+            if let Some(shared) = numbered(&m).into_iter().find(|s| also != name && ours.contains(s)) {
+                return Err(crate::codes::coded("0A000", format!("TRUNCATE {t} RESTART IDENTITY: {also} takes its ids from the same counter, {shared}: TRUNCATE {t} without RESTART IDENTITY, and the ids go on")));
+            }
+        }
+        out.extend(ours);
+    }
+    Ok(out)
+}
+
+/// The counters start again, once the rows are gone (one that didn't, its node stopped between: the ids go on, as without the words).
+async fn started_again(app: &crate::app::App, counters: Vec<String>, files: bool, by: &crate::auth::Principal) -> Result<()> {
+    for name in counters {
+        let restart = crate::seq::Change::Alter { name, declared: vec![], restart: Some(None), rename: None, if_exists: true };
+        on_node_listed(app, Stmt::Ddl(vec![crate::ddl::Ddl::Sequence(restart)]), None, files, by).await?;
+    }
+    Ok(())
 }
 
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
@@ -3647,7 +3703,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let writer = crate::writer::Writer::with(app, by.clone(), &table, stored, rules, how, ask)?;
     let raw = rows_raw(lake, writer.rules(), &sql, None, files, &by.scope).await?;
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
-    crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
+    crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?;
     let n = rows.rows().num_rows();
     let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
@@ -4148,7 +4204,9 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
             let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
         }
         out = done?;
-        app.settle(&d).await?;
+        if let Err(e) = app.settle(&d).await {
+            return Err(Box::pin(crate::ddl::unmade(lake, &d, &out, job, e, move |s| sent_one(app, s, job, named, files, by))).await); // (a view its rows refuse: nothing is made)
+        }
         breaking(lake, &mut out, &by.scope).await?;
         told(&out);
     }
@@ -4684,7 +4742,7 @@ mod section {
             Some(Stmt::InsertInto(t, c, q)) => format!("insert into {t} {c:?} {q}"),
             Some(Stmt::Update(t, set, w)) => format!("update {t} {set:?} {w:?}"),
             Some(Stmt::Delete(t, w)) => format!("delete {t} {w:?}"),
-            Some(Stmt::Truncate(ts)) => format!("truncate {ts:?}"),
+            Some(Stmt::Truncate(ts, restart)) => format!("truncate {ts:?} {restart}"),
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
             Some(Stmt::AddKey(t, key)) => format!("add key {t} {key:?}"),

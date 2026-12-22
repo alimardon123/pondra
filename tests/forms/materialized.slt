@@ -83,3 +83,33 @@ SELECT name, refresh FROM pondra.flows
 gold.by_buyer incremental
 gold.by_region incremental
 silver.orders incremental
+
+# A CREATE MATERIALIZED VIEW refused by a row it is filled from makes nothing: no view of half the rows, and the table's rows
+# change as before.
+statement ok
+CREATE TABLE halves (id INT, v INT)
+
+statement ok
+INSERT INTO halves VALUES (1, 1), (2, 0), (3, 3)
+
+statement error isn't made
+CREATE MATERIALIZED VIEW by_halves AS SELECT v, sum(100 / v) AS q FROM halves GROUP BY v
+
+statement error isn't made
+CREATE MATERIALIZED VIEW IF NOT EXISTS by_halves AS SELECT v, median(100 / v) AS q FROM halves GROUP BY v
+
+statement error
+SELECT * FROM by_halves
+
+statement count 1
+UPDATE halves SET v = 5 WHERE v = 0
+
+statement ok
+CREATE MATERIALIZED VIEW by_halves AS SELECT v, sum(100 / v) AS q FROM halves GROUP BY v
+
+query II
+SELECT v, q FROM by_halves ORDER BY v
+----
+1 100
+3 33
+5 20

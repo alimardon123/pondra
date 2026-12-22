@@ -657,6 +657,38 @@ tokio::task_local! {
     static AT_ONCE: bool;
     /// The transaction a statement began in (`began`): a statement that outlived it is refused (`statement`, `keep`).
     static BEGAN: Option<String>;
+    /// Set by `kept_whole` around one statement's DDL: what can't be kept until COMMIT ends it, instead of running at once.
+    static WHOLE: ();
+}
+
+/// A statement `kept_whole` ran can't be kept until COMMIT: nothing of it was done.
+#[derive(Debug)]
+struct NotKept;
+
+impl std::fmt::Display for NotKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("runs at once, a commit of its own") }
+}
+
+impl std::error::Error for NotKept {}
+
+fn whole() -> bool { WHOLE.try_with(|_| ()).is_ok() }
+
+/// Runs `body`, the DDL of one statement that says several changes (`ALTER TABLE t DROP COLUMN a, ADD COLUMN b …`, `DROP TABLE a,
+/// b`), as one transaction of its own (`as_one`), so that a refusal of one of them changes nothing, as Postgres's one statement.
+/// None, with nothing done: one of them can't be kept until COMMIT (SET NOT NULL, a constraint, a view's DROP …), or a transaction
+/// is open, which keeps them itself; each runs by itself then.
+pub async fn kept_whole<T, F, Fut>(app: &crate::app::App, job: Option<String>, body: F) -> Result<Option<Option<T>>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    if open() || whole() || leader_needed(app).is_err() {
+        return Ok(None);
+    }
+    match WHOLE.scope((), as_one(app, job, body)).await {
+        Err(e) if e.chain().any(|c| c.is::<NotKept>()) => Ok(None),
+        out => out.map(Some),
+    }
 }
 
 /// Ended transactions are kept this long, so their sessions get the refusal (25P03) and not a new transaction.
@@ -1366,7 +1398,12 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
         ensure!(if_not_exists, crate::rules::alter::has_column(&name, &column));
         return unchanged();
     }
-    let Some((_, readers)) = alter.made(lake, &name, &mut m).await? else { return unchanged() };
+    let made = match alter.made(lake, &name, &mut m).await {
+        // (a view that names the renamed column: carried at once, `ddl::alter_column`, and refused while it is kept)
+        Err(e) if whole() && matches!(alter, Alter::Rename { .. }) && crate::codes::of(&e) == "2BP01" => return Err(NotKept.into()),
+        made => made?,
+    };
+    let Some((_, readers)) = made else { return unchanged() };
     if !readers.is_empty() {
         return Ok(None); // (they'd read its columns anew at COMMIT, and the transaction's statements read them as they are: at once)
     }
@@ -2222,7 +2259,7 @@ fn word_of(stmt: &Stmt) -> &'static str {
         Stmt::Insert(..) | Stmt::InsertInto(..) => "INSERT",
         Stmt::Update(..) => "UPDATE",
         Stmt::Delete(..) => "DELETE",
-        Stmt::Truncate(_) => "TRUNCATE TABLE",
+        Stmt::Truncate(..) => "TRUNCATE TABLE",
         Stmt::Merge(_) => "MERGE",
         Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => "ALTER TABLE",
         Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::Theirs => "COPY",
@@ -2347,6 +2384,9 @@ fn at_once_notice(word: &str) -> Result<Option<String>> {
     if once() || snapshot().is_none() {
         return Ok(None);
     }
+    if whole() {
+        return Err(NotKept.into());
+    }
     writable(word)?;
     if with_txn(|t| t.level) == Some(Level::Repeatable) {
         return Err(crate::rules::txn::ddl_repeatable());
@@ -2415,6 +2455,9 @@ pub fn on_branch(word: &str, table: &str, scope: &crate::rights::Scope) -> Resul
 /// runs as it did, and nothing is refused that ran before. What ran ("the DROP TABLE of a, the CREATE TABLE of b and the ALTER
 /// TABLE of c"), None for nothing.
 pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Option<String>> {
+    if whole() {
+        return Err(NotKept.into());
+    }
     let dropped = with_txn(|t| t.kept.dropped.clone()).unwrap_or_default();
     for d in &dropped {
         if !app.lake.cat.get::<TableMeta>(&table_key(&d.name)).await?.is_some_and(|m| d.is(&m)) {
@@ -2977,7 +3020,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
             changed
         }
     };
-    crate::returning::wrote(&old, &new);
+    crate::returning::wrote(&old, &new).await?;
     let out = tally(&old, &new);
     keep(&name, &stored, old, new, writer.rules(), at, keys, &id)?;
     Ok(Some(out))
@@ -3046,7 +3089,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
             return Ok(j!({"duplicate": true}));
         }
     }
-    crate::returning::wrote(&old, &new);
+    crate::returning::wrote(&old, &new).await?;
     let out = tally(&old, &new);
     // (the new rows `change` shaped for the table's rules, which these are: the markers go through them too, `rules::with_markers`)
     let rules = stored.rules()?;
@@ -3095,7 +3138,7 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, t
         return Ok(j!({"duplicate": true}));
     }
     crate::constraints::key_check(lake, &name, &stored, None, rows.rows(), false).await?; // (under the locks: the rows the other writer committed are here)
-    crate::returning::wrote(&[], std::slice::from_ref(rows.rows()));
+    crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?;
     let n = rows.rows().num_rows();
     pause_for_tests().await;
     let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None };
