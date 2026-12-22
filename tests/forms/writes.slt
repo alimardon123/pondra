@@ -244,3 +244,48 @@ query II
 UPDATE r SET (id, s) = (id + 10, '7') WHERE id = 2 RETURNING id, CAST(s AS INT) + 1
 ----
 12 8
+
+# A MERGE's clause that does nothing keeps its rows from the clauses of its kind after it (Postgres's and DuckDB's).
+statement ok
+CREATE TABLE idle (id INT PRIMARY KEY, v INT)
+
+statement ok
+CREATE TABLE idle_src (id INT, v INT)
+
+statement ok
+INSERT INTO idle VALUES (1, 10), (2, 20), (3, 30), (6, 60)
+
+statement ok
+INSERT INTO idle_src VALUES (1, 1), (2, NULL), (4, 4), (5, NULL), (6, 6)
+
+statement count 1
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED AND s.v = 1 THEN DO NOTHING WHEN MATCHED AND s.v IS NULL OR s.id = 1 THEN UPDATE SET v = 99 WHEN NOT MATCHED THEN DO NOTHING
+
+query II
+SELECT id, v FROM idle ORDER BY id
+----
+1 10
+2 99
+3 30
+6 60
+
+statement count 1
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED AND s.v = 4 THEN DO NOTHING WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)
+
+statement count 1
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED AND CASE WHEN s.v = 6 THEN false ELSE true END THEN DO NOTHING WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE THEN DO NOTHING
+
+statement count 0
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN DO NOTHING
+
+# (a clause after one that does nothing on every row of its kind could never run)
+statement error
+MERGE INTO idle t USING idle_src s ON t.id = s.id WHEN MATCHED THEN DO NOTHING WHEN MATCHED THEN DELETE
+
+query II
+SELECT id, v FROM idle ORDER BY id
+----
+1 10
+2 99
+3 30
+5 NULL

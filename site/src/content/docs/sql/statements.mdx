@@ -620,7 +620,7 @@ SELECT name, definition FROM pondra.objects WHERE kind = 'index';
 | The same, shorter | `INSERT OR IGNORE INTO t …` (`ON CONFLICT DO NOTHING`), `INSERT OR REPLACE INTO t …` (every column the rows give replaces the row's), as DuckDB and SQLite write them; MySQL's `INSERT IGNORE` too |
 | Update | `UPDATE t SET column = expression [, …] [FROM other o] [WHERE condition]`; several at once, `SET (a, b) = (x, y)`, `= ROW (x, y)` or `= (SELECT x, y …)`, here, in `DO UPDATE SET` and in a `MERGE` |
 | Delete | `DELETE FROM t [USING other o] [WHERE condition]` |
-| Merge | `MERGE INTO t [AS x] USING source [AS s] ON condition WHEN [NOT] MATCHED [BY SOURCE] [AND condition] THEN UPDATE SET … \| DELETE \| INSERT (…) VALUES (…)` |
+| Merge | `MERGE INTO t [AS x] USING source [AS s] ON condition WHEN [NOT] MATCHED [BY SOURCE] [AND condition] THEN UPDATE SET … \| DELETE \| INSERT (…) VALUES (…) \| DO NOTHING` |
 
 `UPDATE`, `DELETE` and `MERGE` work on every table, keyed or not. Each is one commit from one snapshot:
 it applies all or nothing, and a `job` id makes a retry a no-op. A row keeps its `_row_id` through a
