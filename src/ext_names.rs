@@ -352,13 +352,15 @@ pub(crate) fn listing_url(u: &str) -> Result<ListingTableUrl> {
     Ok(ListingTableUrl::parse(u)?) // (a path: DataFusion splits its glob, the same pattern)
 }
 
-/// A name as a plain URL, with no glob split off: a file's path (as given, or from this folder) or an address as it is.
+/// A name as a plain URL, with no glob split off: a file's path (as given, or from this folder) or an address as it is. A page has
+/// no paths: there it is an address, or refused.
 fn plain(u: &str) -> Result<ListingTableUrl> {
-    let url = match u.split_once("://") {
-        Some(_) => url::Url::parse(&address(u))?,
-        None => url::Url::from_file_path(std::path::absolute(u)?).map_err(|()| anyhow::anyhow!("{u}: not a file path"))?,
-    };
-    Ok(ListingTableUrl::try_new(url, None)?)
+    #[cfg(not(target_arch = "wasm32"))]
+    if !u.contains("://") {
+        let url = url::Url::from_file_path(std::path::absolute(u)?).map_err(|()| anyhow::anyhow!("{u}: not a file path"))?;
+        return Ok(ListingTableUrl::try_new(url, None)?);
+    }
+    Ok(ListingTableUrl::try_new(url::Url::parse(&address(u))?, None)?)
 }
 
 /// Does `sql` name a table of files (`names`)? (A cheap test, before anything is parsed.)
