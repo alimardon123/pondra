@@ -15223,8 +15223,8 @@ mod tests {
     }
 
     /// 12-22 hunt C2: a bulk write's files are recorded into the table they were written for, or not at all: one renamed,
-    /// swapped, dropped or made again meanwhile refuses them (40001), also from a node that doesn't say which table it was. They
-    /// were recorded under the name, in a folder the entry doesn't have, and the sweep took them a day later. Rows and columns
+    /// swapped, dropped or made again meanwhile refuses them (40001), also from a node that doesn't say which table it was, where
+    /// another folder shows it. They were recorded under the name, in a folder the entry doesn't have, and the sweep took them a day later. Rows and columns
     /// changed meanwhile leave it the same table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bulk_write_goes_into_the_table_it_was_written_for() {
@@ -15248,8 +15248,8 @@ mod tests {
                     for sql in meanwhile {
                         run_sql(&app, &node, sql).await.unwrap();
                     }
-                    if !said && i == 1 {
-                        continue; // (nothing has the name: `POST /insert/{t}` makes such a table, and an older node's files don't say)
+                    if !said && [1, 2, 4].contains(&i) {
+                        continue; // (nothing has the name, as before `POST /insert/{t}` makes a table, or one replaced has its folder)
                     }
                     let e = app.record_files(f).await.expect_err(&format!("{meanwhile:?}, said: {said}"));
                     assert_eq!(crate::codes::of(&e), "40001", "{meanwhile:?}, said: {said}: {e:#}");
@@ -15332,12 +15332,19 @@ mod tests {
             let bytes = object_store::ObjectStoreExt::get(&app.lake.store, &object_store::path::Path::from(meta.files[0].path.as_str())).await.unwrap().bytes().await.unwrap();
             app.lake.put(&based, bytes.to_vec()).await.unwrap();
             meta.files[0].path = based.clone();
-            app.lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await.unwrap();
+            app.lake.cat.commit(vec![(key.clone(), crate::store::json(&meta))], &[]).await.unwrap();
             put_x(&app, "data/_bases/abc/data/gone/g.parquet").await;
             app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
             crate::tier::expire(&app.lake, 0).await.unwrap();
             assert_eq!(under(&app, crate::backup::BASES).await, [based]);
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t").await.unwrap(), "7");
+            // (nor as one table's garbage: its clone names its source's folder, and reads it)
+            run_sql(&app, &node, "CREATE TABLE c CLONE t").await.unwrap();
+            let mut meta = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            meta.garbage.push((meta.files.remove(0).path, 1));
+            app.lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await.unwrap();
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM c").await.unwrap(), "7");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
@@ -15378,7 +15385,14 @@ mod tests {
             for f in &past {
                 assert!(dir.join(f).exists(), "the backup holds {f}");
             }
-            std::fs::remove_dir_all(&dir).unwrap();
+            // (one from before 12-22 names them and has none: it is restored without them)
+            past.iter().for_each(|f| std::fs::remove_file(dir.join(f)).unwrap());
+            let restored = dir.with_extension("restored");
+            crate::backup::restore(dir.to_str().unwrap(), restored.to_str().unwrap(), None, &app.lake.node).await.unwrap();
+            let lake = crate::store::Lake::open(restored.to_str().unwrap(), false, false, super::native(false)).await.unwrap();
+            assert_eq!(of(&lake).await.files.len(), of(&app.lake).await.files.len());
+            lake.cat.close().await.unwrap();
+            [dir, restored].iter().for_each(|d| std::fs::remove_dir_all(d).unwrap());
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
@@ -17974,7 +17988,7 @@ mod tests {
             assert_eq!(crate::codes::of(&e), "22023", "{e:#}");
             assert!(format!("{e:#}").contains("its past is kept from"), "{e:#}");
             // (a pin from before the table holds none of it: its reader reads no table, 12-14 audit M1)
-            let old = crate::branch::Pin { ms: before_ms, ..pin };
+            let old = crate::branch::Pin { ms: before_ms, listed_ms: Some(before_ms), ..pin }; // (kept on since)
             app.lake.cat.commit(vec![("pn/i9g".to_string(), crate::store::json(&old))], &[]).await.unwrap();
             run_sql(&app, &node, "INSERT INTO ice VALUES (5)").await.unwrap();
             let held = crate::pins::held(&app.lake).await.unwrap();

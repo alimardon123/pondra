@@ -377,21 +377,24 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
 /// the day the sweep leaves an object no entry names (`tier::collect_orphans`).
 const UNNAMED_FOR_MS: i64 = 12 * 3_600_000;
 
-/// Refuses a file commit whose write began so long ago (`FileCommit::began`) that the sweep took a file of it as no write's: its
-/// rows would be recorded, and gone (12-22 hunt C5). Under the lake's lock, as the sweep is. (54000, not 40001: run again as it
-/// is, the statement would take as long.)
-async fn still_there(lake: &Lake, c: &FileCommit) -> Result<()> {
-    if c.began.is_none_or(|at| lake.bucket_ms() - at < UNNAMED_FOR_MS) {
+/// Refuses a write into `table` that began so long ago (`began`, by the bucket's clock) that the sweep took one of the files it
+/// put (`paths`) as no write's: its rows would be recorded, and gone (12-22 hunt C5). A file commit's under the lake's lock, as
+/// the sweep is. (54000, not 40001: run again as it is, the statement would take as long.)
+pub(crate) async fn still_there(lake: &Lake, table: &str, began: Option<i64>, paths: impl Iterator<Item = String>) -> Result<()> {
+    if began.is_none_or(|at| lake.bucket_ms() - at < UNNAMED_FOR_MS) {
         return Ok(());
     }
-    let looked = futures::stream::iter(&c.added).map(|f| async move {
-        match object_store::ObjectStoreExt::head(&lake.store, &object_store::path::Path::from(f.path.as_str())).await {
-            Err(object_store::Error::NotFound { .. }) => Ok(true),
-            other => other.map(|_| false).with_context(|| format!("looking for {}", f.path)),
+    let looked = futures::stream::iter(paths.map(|p| {
+        let store = lake.store.clone();
+        async move {
+            match object_store::ObjectStoreExt::head(&store, &object_store::path::Path::from(p.as_str())).await {
+                Err(object_store::Error::NotFound { .. }) => Ok(true),
+                other => other.map(|_| false).with_context(|| format!("looking for {p}")),
+            }
         }
-    });
+    }));
     match looked.buffer_unordered(64).try_any(|gone| async move { gone }).await? {
-        true => Err(crate::codes::coded("54000", format!("the write into {} took so long that files it wrote first were let go of as no write's (a day after they were put): write its rows in parts", c.table))),
+        true => Err(crate::codes::coded("54000", format!("the write into {table} took so long that files it wrote first were let go of as no write's (a day after they were put): write its rows in parts"))),
         false => Ok(()),
     }
 }
@@ -406,7 +409,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
     use crate::log::{Append, Filing, Outcome, Src};
     let mut added = vec![];
     for c in commits {
-        still_there(lake, c).await?;
+        still_there(lake, &c.table, c.began, c.added.iter().map(|f| f.path.clone())).await?;
         added.push(with_ids(lake, seq, &c.added).await?);
     }
     loop {

@@ -176,11 +176,10 @@ pub struct Pin {
 }
 
 impl Pin {
-    /// No object written after this is one its branch reads: what it lists was there as it last read this lake's catalog, within
-    /// an hour of its pin (`snapshot` waits a minute for it once the branch's leader is up; and two clocks are read, this
-    /// leader's and the bucket's). Its `ms` is before that: a branch made or refreshed lists what is there then, not what was
-    /// at `ms`, and the sweep took a file it listed that this lake had let go of unlisted, a purged table's (12-22 hunt C1).
-    fn newest(&self) -> u64 { self.listed_ms.unwrap_or(self.at_ms).saturating_add(3_600_000).max(self.ms) }
+    /// When its branch last listed what is here. Its `ms` is before that: a branch made or refreshed lists what is there then,
+    /// not what was at `ms`, and the sweep took a file it listed that this lake had let go of unlisted, a purged table's
+    /// (12-22 hunt C1).
+    fn newest(&self) -> u64 { self.listed_ms.unwrap_or(self.at_ms).max(self.ms) }
 }
 
 /// `CLONE a [WITH (schemas = (x, y))] [WITH NO DATA]`.
@@ -628,8 +627,8 @@ pub fn readers() -> crate::pins::Pin {
     crate::pins::Pin { name: "branches", held: |l| Box::pin(pins(l)), lapse: Some(|l| Box::pin(lapse(l))), sweep: Some(|l| Box::pin(sweep(l))), floor: None }
 }
 
-/// The pins clean-up keeps files for: the oldest, and the newest its branches have listed (`Pin::newest`; None: no branch
-/// reads this lake).
+/// The pins clean-up keeps files for: the oldest, and when a branch last listed what is here (`Pin::newest`; None: no
+/// branch reads this lake).
 pub async fn pins(lake: &Lake) -> Result<Option<(u64, u64)>> {
     let all = lake.cat.scan::<Pin>("pn/", "pn0").await?;
     Ok(all.iter().map(|(_, p)| p.ms).min().zip(all.iter().map(|(_, p)| p.newest()).max()))

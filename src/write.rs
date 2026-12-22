@@ -2215,7 +2215,7 @@ pub struct Files {
     of: Option<Itself>,
     /// When its write began, by its bucket's clock (`Lake::bucket_ms`): `adopt::FileCommit::began`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    began: Option<i64>,
+    pub(crate) began: Option<i64>,
 }
 
 /// The rows a bulk write wrote into the table's folder (`write_rows_as`): their columns, stored names and types; their files;

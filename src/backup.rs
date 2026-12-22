@@ -512,6 +512,10 @@ struct Wanted {
 
 const FILE: Wanted = Wanted { bytes: 0, needed: true, log: false };
 
+/// A file of a keyed table's past (`TableMeta::versions`, 12-22 hunt C4). Not needed: a backup or a branch from before then
+/// names files of it that it never copied, and is restored or backed up without them.
+const PAST: Wanted = Wanted { needed: false, ..FILE };
+
 /// Every object `cat` names, by its path in `lake` (its manifests read through it).
 async fn paths(lake: &Lake, cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<String, Wanted>> {
     let mut out = BTreeMap::new();
@@ -559,13 +563,16 @@ async fn table_objects(lake: &Lake, name: &str, meta: &TableMeta) -> Result<Vec<
     if let Some(s) = &meta.sealed {
         out.push((s.list.clone(), FILE));
     }
-    let mut files: Vec<DataFile> = meta.files.iter().chain(&meta.versions).cloned().collect(); // (a keyed table's past with it: 12-22 hunt C4)
+    let mut files = meta.files.clone();
     for m in crate::manifest::list(lake, meta).await? {
         files.extend(crate::manifest::files(lake, &m).await?);
         out.push((m.path, FILE));
     }
     for f in &files {
         file_objects(f, FILE, &mut out);
+    }
+    for f in &meta.versions {
+        file_objects(f, PAST, &mut out);
     }
     Ok(out)
 }
@@ -684,8 +691,11 @@ async fn table_placed(source: &Lake, name: &str, mut meta: TableMeta, target: &S
         sealed.extend(crate::manifest::files(source, m).await?);
     }
     let mut objects = vec![];
-    for f in meta.files.iter().chain(&meta.versions).chain(&sealed) {
+    for f in meta.files.iter().chain(&sealed) {
         file_objects(f, FILE, &mut objects);
+    }
+    for f in &meta.versions {
+        file_objects(f, PAST, &mut objects);
     }
     let based = |p: &str| p.starts_with("_base/");
     match &meta.sealed {

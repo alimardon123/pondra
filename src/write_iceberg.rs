@@ -139,6 +139,7 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
     if let Some(s) = done(&meta, job) {
         return Ok(iceberg_duplicate(s));
     }
+    let began = lake.bucket_ms();
     let format = meta["format-version"].as_i64().unwrap_or(1);
     ensure!(format == 2, "{url}: Iceberg format v{format} tables aren't written yet (v2 are)");
     let location = meta["location"].as_str().context("a table without its location")?.trim_end_matches('/').to_string();
@@ -240,6 +241,11 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
                           "schema-id": meta["current-schema-id"], "summary": {"operation": operation, "added-data-files": written.len().to_string(), "added-records": rows.to_string(),
                           "added-files-size": written.iter().map(|w| w.bytes).sum::<u64>().to_string(), "total-records": total("total-records", rows),
                           "total-data-files": total("total-data-files", written.len() as u64), "pondra.job": job}});
+        if let Way::Own(o) = way {
+            // (its folder's sweep, `tier::own_orphans`, takes what no snapshot names a day after it was put)
+            let paths = written.iter().filter_map(|w| lake.inside(&format!("{location}/{}", w.path)));
+            crate::adopt::still_there(lake, o.table, Some(began), paths).await?;
+        }
         // (None: committed. Some: another writer's came first; an own table's pointer is named where it is now)
         let lost: Option<String> = match way {
             Way::Outside(spec) if spec.options.contains_key("namespace") => (!crate::read_iceberg::rest_commit(lake, url, &spec.options, current, &snap, scope).await?).then(String::new),
