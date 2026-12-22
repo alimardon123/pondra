@@ -800,7 +800,6 @@ async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::r
 /// The node's own work moves it too: its scope is a whole admin's (`defaults::Node::of_node`), which meets the READ ONLY
 /// transaction check like any other (a read-only transaction refuses the node's work too).
 async fn may_move(lake: &Lake, name: &str, s: &Sequence, set: bool, scope: &crate::rights::Scope) -> Result<()> {
-    use crate::rights::{Action, Object};
     let call = if set { "setval" } else { "nextval" };
     let refused = |why: &str| crate::codes::coded("42501", format!("permission denied for sequence {name}: {call} is {why}"));
     if scope.asker().is_none() {
@@ -814,29 +813,61 @@ async fn may_move(lake: &Lake, name: &str, s: &Sequence, set: bool, scope: &crat
         // (a transaction begun READ ONLY, or `default_transaction_read_only`: Postgres's 25006, whoever asks; 11-10 audit M3)
         return Err(crate::codes::coded("25006", format!("cannot execute {call}() in a read-only transaction: {call} moves sequence {name}")));
     }
-    if scope.whole() {
-        return match scope.writer() {
-            true => Ok(()),
-            false => Err(refused("a writer's: this token reads only")),
-        };
+    if moved_by(scope, set, table_of(s)) {
+        return Ok(());
     }
-    let asks: &[Action] = if set { &[Action::Update] } else { &[Action::Insert, Action::Update] };
-    let may = |t: &str| asks.iter().any(|a| crate::rights::may_scoped(scope, *a, Object::Table(t)).is_ok());
-    let owner = s.owned.as_deref().and_then(|o| o.rsplit_once('.')).map(|(t, _)| t);
-    if owner.is_some_and(may) || takers(lake, name).await?.iter().any(|t| may(t)) {
+    if scope.whole() {
+        return Err(refused("a writer's: this token reads only"));
+    }
+    if moved_by(scope, set, takers(lake, name).await?.iter().map(String::as_str)) {
         return Ok(());
     }
     let grant = if set { "UPDATE" } else { "INSERT or UPDATE" };
     Err(refused(&format!("for whoever may {grant} a table that takes values from it")))
 }
 
+/// Do `scope`'s rights let it move a sequence whose values go into `tables` (the one it belongs to and its `takers`), by `setval`
+/// where `set`, else by `nextval`? What `may_move` asks, and what `has_sequence_privilege` says (UPDATE is `setval`'s).
+pub(crate) fn moved_by<'a>(scope: &crate::rights::Scope, set: bool, tables: impl IntoIterator<Item = &'a str>) -> bool {
+    use crate::rights::{may_scoped, Action, Object};
+    if scope.whole() {
+        return scope.writer();
+    }
+    let asks: &[Action] = if set { &[Action::Update] } else { &[Action::Insert, Action::Update] };
+    tables.into_iter().any(|t| asks.iter().any(|a| may_scoped(scope, *a, Object::Table(t)).is_ok()))
+}
+
+/// The table a sequence belongs to (`OWNED BY`, an identity column's), as the catalog names it.
+pub(crate) fn table_of(s: &Sequence) -> Option<&str> { s.owned.as_deref().and_then(|o| o.rsplit_once('.')).map(|(t, _)| t) }
+
 /// The tables a sequence's values go into: one whose identity column it numbers, or whose default takes from it
-/// (`nextval('name')`), as the catalog names them. Kept as tables are committed (`Takers`), so a `nextval` by a user not
-/// granted the owner table reads only the entries committed since the last one, not every table's (11-10 audit M4).
+/// (`nextval('name')`), as the catalog names them.
 async fn takers(lake: &Lake, name: &str) -> Result<Vec<String>> {
+    let mut of: Vec<String> = in_takers(lake, |by_table| by_table.iter().filter(|(_, of)| of.iter().any(|s| s == name)).map(|(t, _)| t.clone()).collect()).await?;
+    of.sort();
+    Ok(of)
+}
+
+/// Every sequence's `takers`, by its name, for a statement that asks of many (`has_sequence_privilege`).
+pub(crate) async fn all_takers(lake: &Lake) -> Result<HashMap<String, Vec<String>>> {
+    in_takers(lake, |by_table| {
+        let mut all: HashMap<String, Vec<String>> = HashMap::new();
+        for (t, of) in by_table {
+            for s in of {
+                all.entry(s.clone()).or_default().push(t.clone());
+            }
+        }
+        all
+    })
+    .await
+}
+
+/// What `read` finds in the sequences each table takes values from. Kept as tables are committed (`Takers`), so a `nextval` by a
+/// user not granted the owner table reads only the entries committed since the last one, not every table's (11-10 audit M4).
+async fn in_takers<T>(lake: &Lake, read: impl FnOnce(&HashMap<String, Vec<String>>) -> T) -> Result<T> {
     let kept = lake.state::<Takers>()?;
     let mut by_table = kept.0.lock().await;
-    let read = async {
+    let caught_up = async {
         match lake.cat.written(TAKERS, crate::tier::SWEEP) {
             Some(tables) => {
                 for t in tables {
@@ -853,13 +884,11 @@ async fn takers(lake: &Lake, name: &str) -> Result<Vec<String>> {
         }
         anyhow::Ok(())
     };
-    if let Err(e) = read.await {
+    if let Err(e) = caught_up.await {
         lake.cat.missed(TAKERS); // (its next call reads every table)
         return Err(e);
     }
-    let mut of: Vec<String> = by_table.iter().filter(|(_, of)| of.iter().any(|s| s == name)).map(|(t, _)| t.clone()).collect();
-    of.sort();
-    Ok(of)
+    Ok(read(&by_table))
 }
 
 /// The sequences a table takes values from: its identity columns' and those its defaults name.
@@ -1047,7 +1076,12 @@ mod tests {
         let owned_by_t = Sequence { owned: Some("t.x".into()), ..s.clone() };
         let mover = |scope: &Scope, set: bool, s: &Sequence| {
             let (lake, s, scope) = (lake.clone(), s.clone(), scope.clone());
-            async move { said(super::may_move(&lake, "s", &s, set, &scope).await) }
+            async move {
+                let said = said(super::may_move(&lake, "s", &s, set, &scope).await);
+                // (`has_sequence_privilege`'s answer is the same, but for a door that reads only: it says what the rights are)
+                assert_eq!(super::moved_by(&scope, set, super::table_of(&s)), said == "ok" || scope.reads_only_door(), "{said}");
+                said
+            }
         };
         let user = |access: Access| Principal { name: "ann".into(), scope: Scope::granted(Arc::new(access)), ..Principal::of(Role::Read) }.asking();
         let grant = |privilege: &str| Grant { privilege: privilege.into(), on: On::Table("t".into()), columns: vec![], rows: None };

@@ -276,7 +276,8 @@ mod tests {
     async fn has_table_privilege_and_its_kin_say_what_a_user_may_do() {
         over_the_lake(|app| async move {
             let app = &app;
-            for sql in ["CREATE USER bob PASSWORD 'long enough'", "CREATE USER carol PASSWORD 'long enough'", "GRANT SELECT ON orders TO bob", "GRANT INSERT ON customers TO bob", "GRANT SELECT (id) ON crm.notes TO bob"] {
+            for sql in ["CREATE USER bob PASSWORD 'long enough'", "CREATE USER carol PASSWORD 'long enough'", "GRANT SELECT ON orders TO bob", "GRANT INSERT ON customers TO bob", "GRANT SELECT (id) ON crm.notes TO bob",
+                "CREATE SEQUENCE seats", "CREATE TABLE queue (n BIGINT DEFAULT nextval('seats'), what TEXT)", "GRANT UPDATE ON queue TO bob"] {
                 run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             let ask = |user: &'static str, sql: String| async move {
@@ -306,8 +307,18 @@ mod tests {
                 ("bob", "has_schema_privilege('public', 'usage')", "true"),
                 ("bob", "has_schema_privilege('public', 'create')", "false"),
                 ("bob", "has_database_privilege(current_database(), 'connect')", "true"),
-                ("bob", "has_sequence_privilege('tickets', 'usage')", "true"), // (whoever may write moves a sequence here)
-                ("carol", "has_sequence_privilege('tickets', 'usage')", "false"),
+                // (a sequence moves for whoever may write a table that takes its values: `nextval` with INSERT or UPDATE, `setval` with UPDATE)
+                ("bob", "has_sequence_privilege('customers_id_seq', 'usage')", "true"),
+                ("bob", "has_sequence_privilege('customers_id_seq', 'update')", "false"),
+                ("bob", "has_sequence_privilege('customers_id_seq', 'update, usage')", "true"),
+                ("bob", "has_sequence_privilege('seats', 'usage')", "true"),
+                ("bob", "has_sequence_privilege('seats', 'update')", "true"),
+                ("bob", "has_sequence_privilege('tickets', 'usage')", "false"),
+                ("bob", "has_sequence_privilege('tickets', 'select')", "true"),
+                ("carol", "has_sequence_privilege('seats', 'usage')", "false"),
+                ("ann", "has_sequence_privilege('tickets', 'usage, update')", "true"),
+                ("ann", "has_sequence_privilege('bob', 'tickets', 'update')", "false"),
+                ("ann", "has_sequence_privilege('bob', 'seats', 'update')", "true"),
                 ("ann", "has_table_privilege('orders', 'delete')", "true"), // (an admin)
                 ("ann", "has_table_privilege('bob', 'orders', 'select')", "true"),
                 ("ann", "has_table_privilege('bob', 'orders', 'delete')", "false"),
@@ -320,6 +331,10 @@ mod tests {
                     user => ask(user, sql).await.unwrap_or_else(|e| panic!("{user}: {call}: {e:#}")),
                 };
                 assert_eq!(said, answer, "{user}: {call}");
+            }
+            // (and the calls themselves say the same)
+            for (user, call, moves) in [("bob", "nextval('customers_id_seq')", true), ("bob", "setval('customers_id_seq', 5)", false), ("bob", "setval('seats', 5)", true), ("bob", "nextval('tickets')", false), ("carol", "nextval('seats')", false)] {
+                assert_eq!(ask(user, format!("SELECT {call}")).await.is_ok(), moves, "{user}: {call}");
             }
             for (user, call, code, said) in [
                 ("carol", "has_table_privilege('orders', 'select')", "42P01", "relation \"orders\" does not exist"), // (hidden: as if it weren't there)

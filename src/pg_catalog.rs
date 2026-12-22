@@ -303,12 +303,13 @@ fn unique_def(index: &str, r: &Rel, columns: &[String]) -> String {
 fn idents(columns: &[String]) -> Vec<String> { columns.iter().map(|c| crate::objects::ident(c)).collect() }
 
 /// A sequence of the lake (`sq/`): its oid, its lake name (what an identity column names), its
-/// schema and name, and its options as Postgres counts them.
+/// schema and name, the table it belongs to, and its options as Postgres counts them.
 struct SeqRel {
     oid: u32,
     lake_name: String,
     schema: String,
     name: String,
+    table: Option<String>,
     shape: crate::seq::Shape,
 }
 
@@ -338,10 +339,11 @@ struct Rights {
     others: BTreeMap<String, crate::rights::Scope>,
     attached: Option<String>,           // (under `USE` of a lake attached here: the name grants on its tables are by)
     unread: Vec<(u32, String, String)>, // (relations its user holds a write on but may not read, by oid, schema and name: no listing shows them)
+    taken: HashMap<u32, Vec<String>>,   // (for `has_sequence_privilege`: the tables each sequence's values go into, by its oid)
 }
 
 impl Rights {
-    fn of(own: crate::rights::Scope) -> Rights { Rights { own, others: BTreeMap::new(), attached: None, unread: vec![] } }
+    fn of(own: crate::rights::Scope) -> Rights { Rights { own, others: BTreeMap::new(), attached: None, unread: vec![], taken: HashMap::new() } }
 }
 
 /// The session's functions that aren't the lake's own (DataFusion's, Pondra's, Spark's, a Flight one), as DataFusion's own
@@ -774,7 +776,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
         let Ok(shape) = crate::seq::shape(&seq.declared) else { continue };
         let name = &k[3..];
         let (schema, short) = crate::text::split(name);
-        sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), shape });
+        sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), table: crate::seq::table_of(&seq).map(String::from), shape });
     }
     let routines = lake.cat.scan::<crate::expander::Routine>("r/", "r0").await?.into_iter().map(|(k, r)| {
         let (s, n) = crate::text::split(&k[2..]);
@@ -2043,8 +2045,9 @@ fn register_regs(ctx: &SessionContext, l: &Arc<Lakes>) -> (NamedLater, NamedLate
 enum Takes {
     Anyone,           // (Pondra asks no right for it)
     Grant(Privilege), // (a grant's on the table)
-    Writer,           // (whoever may write the lake at all)
-    Definer,          // (whoever may define it)
+    Nextval,          // (whoever may move the sequence so: `seq::moved_by`)
+    Setval,
+    Definer,          // (whoever may define the lake)
 }
 
 /// What the privilege `word` names on a `kind` of object takes, `… WITH GRANT OPTION` too: who may define the lake grants. None:
@@ -2056,7 +2059,8 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
         ("table" | "column", "select" | "insert" | "update") | ("table", "delete") => Takes::Grant(Privilege::of(word)),
         ("table", "truncate") => Takes::Grant(Privilege::Delete), // (as `rights::asks` has it)
         ("table" | "column", "references") | ("table", "trigger") | ("schema" | "database" | "tablespace", "create") => Takes::Definer,
-        ("sequence", "usage" | "update") => Takes::Writer,
+        ("sequence", "usage") => Takes::Nextval,
+        ("sequence", "update") => Takes::Setval,
         ("sequence", "select") | ("schema" | "type" | "language", "usage") | ("database", "connect" | "temporary" | "temp") | ("function", "execute") => Takes::Anyone,
         _ => return None,
     };
@@ -2064,14 +2068,14 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
 }
 
 /// Does `scope` hold what `takes` says (None: Postgres's bootstrap superuser, which holds everything)? `granted`: on what, for a
-/// grant's.
-fn held(scope: Option<&crate::rights::Scope>, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool) -> bool {
+/// grant's; `taken`: the tables a sequence's values go into.
+fn held(scope: Option<&crate::rights::Scope>, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, taken: &[String]) -> bool {
     use crate::rights::{may_scoped, Action, Object};
     let Some(scope) = scope else { return true };
     match takes {
         Takes::Anyone => true,
         Takes::Grant(p) => granted(scope, p),
-        Takes::Writer => may_scoped(scope, Action::Write, Object::Lake).is_ok(),
+        Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
         Takes::Definer => may_scoped(scope, Action::Define, Object::Lake).is_ok(),
     }
 }
@@ -2154,7 +2158,8 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                     Some((None, _)) => true, // (its session's own)
                     None => *p == Privilege::Select, // (Postgres's catalog, an index or a sequence: read by anyone, written by no one)
                 };
-                Ok(Some(asked.iter().any(|t| held(scope, t, &granted))))
+                let taken = l.rights.taken.get(&object).map_or(&[][..], Vec::as_slice);
+                Ok(Some(asked.iter().any(|t| held(scope, t, &granted, taken))))
             };
             Ok(Arc::new((0..n).map(answer).collect::<datafusion::error::Result<datafusion::arrow::array::BooleanArray>>()?))
         }));
@@ -2542,6 +2547,11 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
             }
         }
         l.rights.others.entry("public".into()).or_insert_with(crate::rights::Scope::nothing);
+    }
+    if words.contains("has_sequence_privilege") && l.rights.attached.is_none() {
+        // (an attached lake's sequence moves at a node of that lake, by the grants there: from here only a writer of everything has it)
+        let mut takers = crate::seq::all_takers(lake).await?;
+        l.rights.taken = l.sequences.iter().map(|q| (q.oid, q.table.iter().cloned().chain(takers.remove(&q.lake_name).unwrap_or_default()).collect())).collect();
     }
     let l = Arc::new(l);
     let catalog = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog");
@@ -3896,7 +3906,7 @@ mod tests {
             ("u".to_string(), User { login: true, roles: vec!["analyst".into()], grants: vec![grant("insert", On::Table("sales".into()), &[]), grant("select", On::Table("sales".into()), &["region"])], ..Default::default() }),
         ];
         let sequence = SeqRel {
-            oid: oid("sq", "sales_seq"), lake_name: "sales_seq".into(), schema: "public".into(), name: "sales_seq".into(),
+            oid: oid("sq", "sales_seq"), lake_name: "sales_seq".into(), schema: "public".into(), name: "sales_seq".into(), table: None,
             shape: crate::seq::Shape { start: 1, increment: 1, min: 1, max: i64::MAX, cache: 1, cycle: false, as_type: "BIGINT" },
         };
         Lakes {
