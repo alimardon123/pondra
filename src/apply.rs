@@ -1006,8 +1006,10 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     let list = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap_or_default() };
     let key: Vec<String> = list(&opts["key"]);
     ensure!(key == m.key, "its key is ({}) here and ({}) in the project: another key is another table (make it, and move the rows in a migration)", m.key.join(", "), key.join(", "));
-    if let Some(named) = opts["key_name"].as_str().filter(|n| *n != m.key_name) {
-        sql.push(format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", quoted(&d.name), ident(&m.key_called(&d.name)), ident(named)));
+    // (by what it is called: `t_pkey` written out, as pg_dump and Prisma do, is the name a key given none has)
+    let called = m.key_called(&d.name);
+    if let Some(named) = opts["key_name"].as_str().filter(|n| *n != called) {
+        sql.push(format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", quoted(&d.name), ident(&called), ident(named)));
     }
     let partition = opts["partition_by"].as_str().map(|p| crate::partition::renamed(p, |c| c.to_string())).filter(|p| !p.is_empty());
     let merge: BTreeMap<String, String> = serde_json::from_value(opts["merge"].clone()).unwrap_or_default();
@@ -1584,6 +1586,26 @@ mod tests {
             assert_eq!(m.partition.as_deref(), Some("Region, month(order), bucket(2, id)"));
             let d = Declared { kind: Kind::named("table"), name: "p".into(), sql: sql.into(), file: String::new(), print: String::new() };
             assert_eq!(table_change(&lake, &d, &m, &scope).await.unwrap(), Vec::<String>::new());
+        }
+        .await
+    }
+
+    /// A key's name is compared as it is called: `k_pkey` written out changes nothing of a key that was given no name (a
+    /// rename to its own name is refused, on every apply), and another name is one RENAME CONSTRAINT.
+    #[tokio::test]
+    async fn a_keys_default_name_written_out_applies_as_no_change() {
+        async {
+            let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            let scope = crate::rights::Scope::everything();
+            let made = "CREATE TABLE k (id bigint PRIMARY KEY, v text)";
+            let Some(crate::write::Stmt::Create(c)) = crate::write::parse(made) else { panic!("{made}") };
+            crate::write::create_table(&lake, "k", &crate::write::create_spec(&c, &lake, false, &scope).await.unwrap()).await.unwrap();
+            let m: TableMeta = lake.cat.get(&crate::store::table_key("k")).await.unwrap().expect("its entry");
+            for (name, changes) in [("k_pkey", vec![]), ("mine", vec!["ALTER TABLE k RENAME CONSTRAINT k_pkey TO mine".to_string()])] {
+                let sql = format!("CREATE TABLE k (id bigint, v text, CONSTRAINT {name} PRIMARY KEY (id))");
+                let d = Declared { kind: Kind::named("table"), name: "k".into(), sql, file: String::new(), print: String::new() };
+                assert_eq!(table_change(&lake, &d, &m, &scope).await.unwrap(), changes, "{name}");
+            }
         }
         .await
     }
