@@ -60,6 +60,8 @@ pub mod grouping;
 pub mod named_windows;
 // Row values compared as Postgres compares them: `(a, b) = (c, d)`, `(a, b) < (c, d)`, IN and BETWEEN over rows, as AND and OR of their items.
 pub mod row_values;
+// How a function over whole columns meets DataFusion: every Postgres function is made with it.
+pub mod udf;
 // `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
 pub mod array_query;
 pub mod ext_spec;

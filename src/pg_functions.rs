@@ -24,93 +24,34 @@ use std::sync::Arc;
 
 // ---------------------------------------------------------------- the builder
 // (how a function meets DataFusion: every Postgres function the core registers is made with these)
+pub(crate) use crate::udf::{function, int_arg, text_arg, texts_out};
 
 /// The field metadata that marks an answer's column with its Postgres type (`uuid`, `json`, `jsonb`): the port reads it, other
 /// doors pass it by. The column types section's (`column_types::MARK`).
 pub use crate::column_types::MARK;
 
-type Body = dyn Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync;
-
-/// A function Postgres's catalog queries call, any arguments; `returns` from the arguments' types.
-struct PgFn {
-    name: &'static str,
-    signature: Signature,
-    returns: fn(&[DataType]) -> DataType,
-    body: Arc<Body>,
-    marks: Option<&'static str>, // the Postgres type its answers' column is marked with (`MARK`): "json"
-    follows: bool, // (no fixed mark: the answers are JSON when the first argument is, as `->` is)
-}
-
-impl std::fmt::Debug for PgFn {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "PgFn({})", self.name) }
-}
-impl PartialEq for PgFn {
-    fn eq(&self, o: &Self) -> bool { self.name == o.name }
-}
-impl Eq for PgFn {}
-impl std::hash::Hash for PgFn {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { self.name.hash(h) }
-}
-
-impl ScalarUDFImpl for PgFn {
-    fn name(&self) -> &str { self.name }
-    fn signature(&self) -> &Signature { &self.signature }
-    fn return_type(&self, args: &[DataType]) -> datafusion::error::Result<DataType> { Ok((self.returns)(args)) }
-    // (the mark rides on the field the function returns, so a projection of it keeps it: the port sends json as json)
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::error::Result<FieldRef> {
-        let types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
-        let field = Field::new(self.name, (self.returns)(&types), true);
-        let mark = match self.marks {
-            Some(mark) => Some(mark.to_string()),
-            None if self.follows => first_json_mark(args.arg_fields),
-            None => None,
-        };
-        Ok(Arc::new(match mark.as_deref().and_then(crate::column_types::named) {
-            Some(t) => crate::column_types::mark(field, t),
-            None => field,
-        }))
-    }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> {
-        let n = args.number_rows;
-        let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<datafusion::error::Result<Vec<_>>>()?;
-        Ok(ColumnarValue::Array((self.body)(&arrays, n)?))
-    }
-}
-
-/// A function of Postgres's over whole columns: `body` gets every argument as an array of the rows' values.
-pub(crate) fn function(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    marked(name, signature, returns, None, body)
-}
-
 /// `function`, whose answers are JSON text marked `mark` ("json" or "jsonb"): the column they make is sent as that type.
-pub(crate) fn marked(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, mark: Option<&'static str>, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: mark, follows: false })
+pub(crate) fn marked(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, mark: Option<&'static str>, body: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
+    // (the mark rides on the field the function returns, so a projection of it keeps it: the port sends json as json)
+    crate::udf::with_field(name, signature, returns, move |f, _| as_marked(f, mark), body)
 }
 
 /// `function`, whose answers are JSON exactly when its first argument is (`doc -> 'a'` of a JSON column is JSON, of a
 /// text one text, as Postgres has the operator for JSON only): the mark is the first argument's, if it is JSON's.
-pub(crate) fn follows_json(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: None, follows: true })
+pub(crate) fn follows_json(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
+    crate::udf::with_field(name, signature, returns, |f, args| as_marked(f, args.first().and_then(json_mark)), body)
 }
 
-/// The JSON mark of a function's first argument, if it has one (`json` or `jsonb`).
-fn first_json_mark(arg_fields: &[FieldRef]) -> Option<String> {
-    let mark = arg_fields.first()?.metadata().get(MARK)?;
-    matches!(mark.as_str(), "json" | "jsonb").then(|| mark.clone())
+/// A field marked with a Postgres type, where it has one.
+fn as_marked(field: Field, mark: Option<&str>) -> Field {
+    match mark.and_then(crate::column_types::named) {
+        Some(t) => crate::column_types::mark(field, t),
+        None => field,
+    }
 }
 
-/// An argument as text (NULL where it is), whatever string or number type it came as.
-pub(crate) fn text_arg(a: &ArrayRef) -> datafusion::error::Result<Vec<Option<String>>> {
-    let c = datafusion::arrow::compute::cast(a, &DataType::Utf8)?;
-    Ok(c.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect())
-}
-
-pub(crate) fn int_arg(a: &ArrayRef) -> datafusion::error::Result<Vec<Option<i64>>> {
-    let c = datafusion::arrow::compute::cast(a, &DataType::Int64)?;
-    Ok(c.as_primitive::<datafusion::arrow::datatypes::Int64Type>().iter().collect())
-}
-
-pub(crate) fn texts_out(v: impl IntoIterator<Item = Option<String>>) -> ArrayRef { Arc::new(StringArray::from_iter(v)) }
+/// A field's JSON mark, if it has one (`json` or `jsonb`).
+fn json_mark(f: &FieldRef) -> Option<&str> { f.metadata().get(MARK).map(String::as_str).filter(|m| matches!(*m, "json" | "jsonb")) }
 
 /// Postgres's functions in every session, a page's too, as the `postgres` extension's function set: its JSON (operators
 /// planned ahead of the others, `pg_json::planned`), what its clients send (`format()`, `array_upper()`,
