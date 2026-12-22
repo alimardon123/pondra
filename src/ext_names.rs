@@ -663,7 +663,7 @@ async fn headers(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<V
     let how: Vec<(String, String)> = CSV_OPTIONS.iter().chain(&["compression"]).filter_map(|o| Some((o.to_string(), spec.options.get(*o)?.clone()))).collect();
     let known = |f: &Found| {
         let c = kept.get(&f.object.location).filter(|c| c.is_valid_for(&f.object) && c.meta.e_tag == f.object.e_tag)?;
-        c.file_metadata.as_any().downcast_ref::<Header>().filter(|h| h.how == how).map(|h| h.names.clone())
+        c.file_metadata.as_any().downcast_ref::<Header>().filter(|h| h.how == how && h.of == f.full()).map(|h| h.names.clone())
     };
     let mut names: Vec<Option<Vec<String>>> = found.iter().map(known).collect();
     let left: Vec<usize> = (0..found.len()).filter(|&i| names[i].is_none()).collect();
@@ -695,21 +695,23 @@ async fn headers(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<V
     let own: HashMap<usize, Vec<String>> = futures::stream::iter(each).buffered(32).try_collect().await?;
     for (i, p) in left.into_iter().zip(parsed) {
         let object = &found[i].object;
-        kept.put(&object.location, CachedFileMetadataEntry::new(object.clone(), Arc::new(Header { how: how.clone(), names: own[&p].clone() })));
+        kept.put(&object.location, CachedFileMetadataEntry::new(object.clone(), Arc::new(Header { of: found[i].full(), how: how.clone(), names: own[&p].clone() })));
         names[i] = Some(own[&p].clone());
     }
     Ok(names.into_iter().flatten().collect())
 }
 
-/// A CSV file's column names and the options they were read with, kept in the session's cache of footers until the file changes.
+/// A CSV file's column names and the options they were read with, kept in the session's cache of footers until the file changes (the
+/// cache goes by a file's path in its bucket, so the header says whose it is).
 struct Header {
+    of: String,
     how: Vec<(String, String)>,
     names: Vec<String>,
 }
 
 impl datafusion::execution::cache::cache_manager::FileMetadata for Header {
     fn as_any(&self) -> &dyn std::any::Any { self }
-    fn memory_size(&self) -> usize { self.how.iter().map(|(k, v)| 48 + k.len() + v.len()).sum::<usize>() + self.names.iter().map(|n| 24 + n.len()).sum::<usize>() }
+    fn memory_size(&self) -> usize { self.of.len() + self.how.iter().map(|(k, v)| 48 + k.len() + v.len()).sum::<usize>() + self.names.iter().map(|n| 24 + n.len()).sum::<usize>() }
     fn extra_info(&self) -> datafusion::common::HashMap<String, String> { Default::default() }
 }
 
@@ -1328,6 +1330,30 @@ mod tests {
         let schema = schema_of(&ctx.state(), &spec, &found).await.unwrap();
         assert_eq!((schema.fields().len(), schema.field(0).data_type()), (1, &DataType::Int64));
         assert!(schema.metadata().is_empty());
+    }
+
+    /// A CSV's header is read once: its names are still known with the file gone, and a file changed since is read again.
+    #[tokio::test]
+    async fn a_header_is_kept_until_its_file_changes() {
+        let (ctx, store) = (SessionContext::new(), Arc::new(InMemory::new()));
+        let names = ["h/1.csv", "h/2.csv"].map(Path::from);
+        for (at, text) in names.iter().zip(["id,x\n1,2\n", "x,id\n2,1\n"]) {
+            store.put(at, PutPayload::from(text.as_bytes().to_vec())).await.unwrap();
+        }
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store.clone());
+        let mut spec = Spec { urls: vec!["mem:///h/*.csv".to_string()], format: "csv".to_string(), options: BTreeMap::new() };
+        let mut found = listed(&ctx.state(), &spec, |_| None).await.unwrap();
+        let first = headers(&ctx.state(), &spec, &found).await.unwrap();
+        assert_eq!(first, [["id", "x"], ["x", "id"]]);
+        for at in &names {
+            store.delete(at).await.unwrap();
+        }
+        assert_eq!(headers(&ctx.state(), &spec, &found).await.unwrap(), first);
+        spec.options.insert("delim".into(), ";".into());
+        assert!(headers(&ctx.state(), &spec, &found).await.is_err(), "other options, other names");
+        spec.options.clear();
+        found[1].object.last_modified += chrono::Duration::seconds(1);
+        assert!(headers(&ctx.state(), &spec, &found).await.is_err(), "a changed file");
     }
 
     /// Arrow files of one folder with their columns in another order are read by name, as CSV's are: `(1, 2)` and `(10, 20)`.

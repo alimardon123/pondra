@@ -4,6 +4,7 @@
 //!
 //! `ext_names::read_files` reads such a column as text and takes `Number` of it. DataFusion's CSV scan gives a cell's text as it is; its
 //! JSON scan refuses a number where text is asked for, so a JSON file is read by `Json`: the same scan, with Arrow's reader told to give it.
+use bytes::Bytes;
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveBuilder, StringArray};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, SchemaRef};
 use datafusion::arrow::error::ArrowError;
@@ -20,12 +21,14 @@ use datafusion::datasource::projection::{ProjectionOpener, SplitProjection};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::object_store::path::Path;
 use datafusion::object_store::{GetResultPayload, ObjectMeta, ObjectStore, ObjectStoreExt};
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{deserialize_stream, DecoderDeserializer};
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use std::sync::Arc;
 
@@ -200,19 +203,24 @@ impl FileOpener for Opener {
             let (at, size) = (file.object_meta.location, file.object_meta.size);
             let bytes = match file.range {
                 Some(r) => AlignedBoundaryStream::new(store, at, r.start as u64, r.end as u64, size, b'\n').await?.boxed(),
-                None => match store.get(&at).await?.payload {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    GetResultPayload::File(file, _) => {
-                        let rows = reader.build(std::io::BufReader::new(compression.convert_read(file)?))?;
-                        return Ok(futures::stream::iter(rows).map_err(DataFusionError::from).boxed());
-                    }
-                    GetResultPayload::Stream(s) => s,
+                None => match store.get(&at).await? {
+                    got if matches!(got.payload, GetResultPayload::Stream(_)) => got.into_stream(),
+                    _ => pieces(store, at, size), // (a local file: its own stream comes 8 KB a step)
                 },
             };
             let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?.fuse();
             Ok(deserialize_stream(bytes, DecoderDeserializer::new(JsonDecoder::new(reader.build_decoder()?))).map_err(DataFusionError::from).boxed())
         }))
     }
+}
+
+/// A file read 4 MB at a time.
+fn pieces(store: Arc<dyn ObjectStore>, at: Path, size: u64) -> BoxStream<'static, datafusion::object_store::Result<Bytes>> {
+    const PIECE: u64 = 4 << 20;
+    futures::stream::iter((0..size).step_by(PIECE as usize)).then(move |from| {
+        let (store, at) = (store.clone(), at.clone());
+        async move { store.get_range(&at, from..size.min(from + PIECE)).await }
+    }).boxed()
 }
 
 #[cfg(test)]
