@@ -71,3 +71,7 @@ DROP VIEW long_v
 
 statement ok
 DROP TABLE long_t
+
+# A statement whose parentheses nest deeper than the parser reads is right SQL: 54001, as Postgres says past its own depth.
+statement error 54001 parentheses, CASEs or subqueries nest deeper
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('(', 400) || '1' || repeat(')', 400))
