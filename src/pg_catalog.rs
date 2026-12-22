@@ -783,10 +783,10 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
     let mut indexes = vec![];
     for (k, mut i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
         let Some(r) = rels.iter().find(|r| r.oid == oid("r", &i.table)) else { continue };
-        if hidden.get(&r.oid).is_some_and(|gone| i.keys.iter().any(|key| names_any(&key.expr, gone))) {
-            continue; // (an index over a column its reader may not read: its definition would name it, 11-09 audit M2)
-        }
         let meta = lake.cat.meta(&crate::store::table_key(&i.table)).await?;
+        if hidden.get(&r.oid).is_some_and(|gone| i.names_hidden(meta.as_deref(), |c| gone.iter().any(|g| g == c))) {
+            continue; // (its definition would name a column its reader may not read, 11-09 audit M2)
+        }
         let name = crate::text::split(&k[3..]).1.to_string();
         let at = i.keys.iter().map(|key| {
             let column = key.expr.strip_prefix('"').and_then(|e| e.strip_suffix('"')).filter(|c| !c.contains('"'));
@@ -1024,12 +1024,17 @@ fn i8(v: i64) -> ScalarValue { ScalarValue::Int64(Some(v)) }
 fn n() -> ScalarValue { ScalarValue::Null }
 /// A timestamp with time zone, as `timestamptz` columns are typed.
 fn timestamptz() -> DataType { DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())) }
-/// Columns' places in a relation, numbered from 1 (0: not one of its columns).
-/// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read)?
+/// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read; one that is no word, `"card number"`,
+/// as it is quoted)?
 fn names_any(text: &str, columns: &[String]) -> bool {
-    text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| columns.iter().any(|c| c.eq_ignore_ascii_case(w)))
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    columns.iter().any(|c| match c.chars().all(word) {
+        true => text.split(|ch: char| !word(ch)).any(|w| c.eq_ignore_ascii_case(w)),
+        false => text.contains(&crate::text::quoted(c)),
+    })
 }
 
+/// Columns' places in a relation, numbered from 1 (0: not one of its columns).
 fn at_of(r: &Rel, columns: &[String]) -> Vec<i16> { columns.iter().map(|c| r.columns.iter().position(|(n, ..)| n == c).map_or(0, |p| p as i16 + 1)).collect() }
 
 /// The oid of a key's own index.
