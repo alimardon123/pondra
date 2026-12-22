@@ -1506,12 +1506,12 @@ pub(crate) async fn unlooked(lake: &Lake, name: &str, v: &View) -> Result<Vec<(S
     Ok(puts)
 }
 
-/// How many expressions a planned query groups by: the first aggregate's on its way down (a split's partial query is a
-/// projection over its one GROUP BY), `None` where there is none.
-fn grouped_by(plan: &LogicalPlan) -> Option<usize> {
+/// Whether two of a split's `keys` are one expression once planned: the first `keys` of the first GROUP BY on the partial
+/// query's way down (a projection over it; the planner adds after them what they determine).
+fn keys_repeat(plan: &LogicalPlan, keys: usize) -> bool {
     match plan {
-        LogicalPlan::Aggregate(a) => Some(a.group_expr.len()),
-        _ => plan.inputs().first().and_then(|p| grouped_by(p)),
+        LogicalPlan::Aggregate(a) => a.group_expr.iter().take(keys).collect::<std::collections::HashSet<_>>().len() < keys,
+        _ => plan.inputs().first().is_some_and(|p| keys_repeat(p, keys)),
     }
 }
 
@@ -1530,9 +1530,9 @@ pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionCont
     }
     let planned = crate::sys::planned(&split.partial)?;
     let partial = crate::engine::sql(&session_for(lake, &planned, "", None, scope).await?, &planned).await?.logical_plan().clone();
-    // (one column written two ways (`q, b.q`; `q, Q`) is two keys of the split, which the planner groups as one: the partial
-    // rows then lack a column per key, so the view is kept whole, as a query that can't be split is)
-    if grouped_by(&partial).is_some_and(|n| n < split.keys) {
+    // (one column written two ways (`q, b.q`; `q, Q`) is two keys of the split and one value: a table with it twice would keep
+    // a hidden count and refuse every DELETE, so the view is kept whole, as a query that can't be split is)
+    if keys_repeat(&partial, split.keys) {
         return Ok(None);
     }
     let schema = std::sync::Arc::new(crate::query::run_schema(ctx, &partial)?.as_arrow().clone());
