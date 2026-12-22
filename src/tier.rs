@@ -3121,7 +3121,7 @@ mod tests {
         };
         let parquet = |meta: &TableMeta, table: &str| walk(&dir.join(format!("data/{}", meta.folder(table)))).into_iter().filter(|p| p.extension().is_some_and(|e| e == "parquet")).count();
         let merged = || lake.node.pacer.times().iter().find(|(k, _, _)| *k == "merge").map_or(0.0, |t| t.1);
-        let lock = std::sync::Arc::new(crate::lake_lock::LakeLock::default());
+        let lock = std::sync::Arc::new(crate::lake_lock::LakeLock::of(&lake));
         let maintained = |table: &'static str| {
             let (lake, lock) = (lake.clone(), lock.clone());
             tokio::spawn(async move { maintain(&lake, table, &["me".to_string()], "me", false, Some(&lock)).await })

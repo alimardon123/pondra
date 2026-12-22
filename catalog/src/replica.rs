@@ -210,7 +210,10 @@ fn keep(held: &mut BTreeMap<u64, (u64, Bytes)>, id: u64, term: u64, frame: Bytes
 
 /// A new leader (replicated mode), before it takes writes: collect what the members hold beyond
 /// the bucket's last commit, and commit it again — the longest run of consecutive changes,
-/// never one from an older term after one from a newer term. Every member is asked (a committed
+/// never one from an older term after one from a newer term, nor one from before the term that last listed the members
+/// ("mt"): that leader took over whatever such a copy could be needed for. With no members listed no copy counted, and this
+/// node's own are left out too (a node that slept through a term, then led, committed what it held of the one before over it:
+/// invariant 532). Every member is asked (a committed
 /// change is on at least `replicas - 1` of them); one that doesn't answer within 20 s is skipped,
 /// but by a claimer that isn't a member while the last leader's mark is under 30 s old: then the
 /// members can choose a leader among themselves, so it refuses (`Unreached`) and lets its term go.
@@ -231,7 +234,10 @@ pub async fn recover(lake: &Lake, me: &str, term: u64, own: Option<&ReplicaLog>)
         }
         Ok(())
     };
-    merge(&own.map(|o| o.serve(term, in_bucket)).unwrap_or_default())?;
+    let held = own.map(|o| o.serve(term, in_bucket)).unwrap_or_default(); // (asked in any case: it helps no older leader from now on)
+    if !members.is_empty() {
+        merge(&held)?;
+    }
     let deadline = Instant::now() + Duration::from_secs(20);
     for peer in members.iter().filter(|p| *p != me) {
         loop {
@@ -247,14 +253,19 @@ pub async fn recover(lake: &Lake, me: &str, term: u64, own: Option<&ReplicaLog>)
             }
         }
     }
-    let (mut next, mut term_so_far, mut done) = (in_bucket + 1, 0, None);
+    let listed: u64 = lake.cat.get("mt").await?.unwrap_or_default(); // (none said by a release before it)
+    let (mut next, mut term_so_far, mut done) = (in_bucket + 1, listed, None);
     while let Some((t, d)) = found.get(&next).filter(|(t, _)| *t >= term_so_far) {
         let puts = d.puts.iter().filter(|(k, _)| k != "c").map(|(k, v)| (k.clone(), v.to_vec())).collect();
         done = Some(lake.cat.write(puts, &d.deletes).await?); // (pipelined: one bucket round trip for all)
         (term_so_far, next) = (*t, next + 1);
     }
-    if lake.cat.replicas == 1 && !members.is_empty() {
-        done = Some(lake.cat.write(vec![("m".into(), json(&Vec::<String>::new()))], &[]).await?); // no copies count now
+    if !members.is_empty() {
+        let said = match lake.cat.replicas {
+            1 => ("m", json(&Vec::<String>::new())), // (no copies count now)
+            _ => ("mt", json(&term)),                 // (from here on, only this term's do)
+        };
+        done = Some(lake.cat.write(vec![(said.0.into(), said.1)], &[]).await?);
     }
     if let Some(done) = done {
         done.await?;
@@ -286,7 +297,10 @@ impl std::fmt::Display for Unreached {
 impl std::error::Error for Unreached {}
 
 /// The replicas' record in the catalog (`records`).
-pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "m", owner: "replica", holds: "the followers whose copies count towards a commit" }];
+pub const PREFIXES: &[crate::records::Prefix] = &[
+    crate::records::Prefix { prefix: "m", owner: "replica", holds: "the followers whose copies count towards a commit" },
+    crate::records::Prefix { prefix: "mt", owner: "replica", holds: "the term of the leader that last listed them: an older term's copies are none" },
+];
 
 /// Leader, replicated mode (and `--ack auto`): keep the list of followers whose copies count ("m") in step with
 /// the live ones (`Catalog::counted`: under auto, none until two). A follower is listed — in the bucket — before its acks count, and stops counting
@@ -307,7 +321,7 @@ pub fn members(lake: Arc<Lake>, members: Arc<dyn Members>) {
             }
             lake.cat.set_members(listed.into_iter().filter(|m| live.contains(m)).collect());
             lake.cat.wait_durable(lake.cat.committed()).await;
-            if let Err(e) = lake.cat.commit(vec![("m".into(), json(&live))], &[]).await {
+            if let Err(e) = lake.cat.commit(vec![("m".into(), json(&live)), ("mt".into(), json(&members.leader().n))], &[]).await {
                 eprintln!("listing the members: {e:#}");
                 continue;
             }
@@ -358,6 +372,30 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "term 2 deletes term 1's open file");
         assert!(!ReplicaLog::open(dir.clone()).unwrap().holds(), "a reopen loads nothing of term 1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new leader commits what its own replica folder holds only where a copy could count (invariant 532): some member
+    /// was listed ("m"), and by no leader of a later term than the copy's ("mt"). A node that was away through a term, then
+    /// led, committed what it held of the term before over the later one's writes.
+    #[tokio::test]
+    async fn a_copy_from_before_the_last_leader_is_not_recovered() -> anyhow::Result<()> {
+        for (members, listed, held, back) in [(vec!["me"], 2, 1, false), (vec!["me"], 2, 2, true), (vec!["me"], 0, 1, true), (vec![], 0, 1, false)] {
+            let said = format!("members {members:?} listed at term {listed}, a copy of term {held}");
+            let lake = crate::store::Lake::open(&format!("memory://copies-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+            let mut puts = vec![("m".to_string(), crate::store::json(&members))];
+            puts.extend((listed > 0).then(|| ("mt".to_string(), crate::store::json(&listed))));
+            lake.cat.commit(puts, &[]).await?;
+            let dir = std::env::temp_dir().join(format!("pondra-replica-stale-{}", uuid::Uuid::new_v4().simple()));
+            let own = ReplicaLog::open(dir.clone())?;
+            own.hold(held, &Arc::new(Delta { id: lake.cat.committed() + 1, puts: vec![("x/a".into(), bytes::Bytes::from_static(b"1"))], deletes: vec![] }))?;
+            let recovered = tokio::time::timeout(std::time::Duration::from_secs(60), super::recover(&lake, "me", 3, Some(&own))).await.expect("in time")?;
+            assert_eq!((recovered, lake.cat.get_raw("x/a").await?.is_some()), (u64::from(back), back), "{said}");
+            let after: Vec<String> = lake.cat.get("m").await?.unwrap_or_default();
+            assert!(after.is_empty(), "{said}: no copies count now");
+            lake.cat.close().await?;
+            std::fs::remove_dir_all(&dir).ok();
+        }
+        Ok(())
     }
 
     #[test]

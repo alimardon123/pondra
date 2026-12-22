@@ -285,3 +285,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+531. **Whoever takes the lake's lock reads the lake with every write asked for under it before, though its asker went away**
+   (`lake_lock::Left`, `LakeLock::settled`; the sequencer's own loop too, `Catalog::settled`). A caller's future may be
+   dropped at any await (a follower died, a timeout, a client closed its connection): its guards go at once, and a flush in the
+   sequencer's queue or a catalog write on its way lands a moment later. So a write's answer is an `Answer`, which counts the
+   write as left when it is dropped unheard, and the next holder waits for those first; nobody waits where every asker heard.
+   The next holder read the entry as it was, and wrote it over the first's: files said to be recorded went. For the same reason
+   a step that is neither done nor undone when left halfway runs to its end (`Tasks::to_its_end`: `Catalog::ordered`).
+   Test: `sim::tests::a_caller_gone_mid_commit_loses_nobodys_rows`, `lake_lock`'s, `a_write_left_halfway_is_whole_or_nothing`.
+532. **A new leader recovers no follower's copy from before the term that last listed the members** (`mt`, written with `m`;
+   `replica::recover`), its own folder's neither, and none at all where no member is listed: that leader took over whatever
+   such a copy could be needed for. A node that was away for a term, then led, committed what it held of the one before over it.
+   Test: `replica::tests::a_copy_from_before_the_last_leader_is_not_recovered`.

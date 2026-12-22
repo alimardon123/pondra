@@ -455,6 +455,34 @@ pub struct Tasks {
     one_runtime: bool,
 }
 
+/// A step run to its end though its caller goes away ([`Tasks::to_its_end`]).
+pub struct ToItsEnd<T: Send + 'static> {
+    f: Option<futures::future::BoxFuture<'static, T>>, // (None once it has ended)
+    tasks: Tasks,
+}
+
+impl<T: Send + 'static> Future for ToItsEnd<T> {
+    type Output = T;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<T> {
+        let mut f = self.f.take().expect("awaited once"); // (out of here while it is polled: one that panics is not gone on with)
+        let out = f.poll_unpin(cx);
+        if out.is_pending() {
+            self.f = Some(f);
+        }
+        out
+    }
+}
+
+impl<T: Send + 'static> Drop for ToItsEnd<T> {
+    fn drop(&mut self) {
+        let Some(f) = self.f.take() else { return };
+        // (off a runtime, as one shuts down, nothing goes on. A page's loop is always there, and no handle says so)
+        if cfg!(target_arch = "wasm32") || tokio::runtime::Handle::try_current().is_ok() {
+            drop(self.tasks.spawn_node(Vital::Own, f));
+        }
+    }
+}
+
 impl Tasks {
     /// What a node with this lifecycle starts: nothing yet.
     pub fn new(life: crate::lifecycle::Life) -> Tasks { Tasks { life, started: Default::default(), one_runtime: false } }
@@ -474,6 +502,10 @@ impl Tasks {
         };
         track(self.started.next(), |leaves| tokio::spawn(leaving(f, leaves)))
     }
+
+    /// `f`, polled where it is awaited, and gone on with as the node's own work when whoever awaits it goes away first (a
+    /// request's caller gone, a timeout): for a step that is neither done nor undone when it is left halfway.
+    pub fn to_its_end<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> ToItsEnd<T> { ToItsEnd { f: Some(Box::pin(f)), tasks: self.clone() } }
 
     /// The lifecycle a vital task's panic stops the node by (`stops_the_node`).
     pub fn life(&self) -> crate::lifecycle::Life { self.life.clone() }
@@ -567,6 +599,29 @@ mod tests {
         }
         assert_eq!(ran.load(SeqCst), 0, "none of them ran");
         assert!(tasks.started.lists.iter().all(|l| l.lock().unwrap().tasks.is_empty()), "an ended list keeps none");
+    }
+
+    /// A step run to its end (`Tasks::to_its_end`) goes on as the node's work when its caller goes away, holding what it holds
+    /// until it ends, and gives its caller what it made otherwise. One that panics isn't gone on with.
+    #[tokio::test]
+    async fn a_step_run_to_its_end_outlives_its_caller() {
+        let tasks = Tasks::new(crate::lifecycle::unhosted());
+        assert_eq!(tasks.to_its_end(async { 7 }).await, 7);
+        let (lock, ran) = (Arc::new(tokio::sync::Mutex::new(0)), Arc::new(AtomicUsize::new(0)));
+        let step = |held: tokio::sync::OwnedMutexGuard<i32>, ran: Arc<AtomicUsize>| async move {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            ran.fetch_add(1, SeqCst);
+            drop(held);
+        };
+        let mut left = tasks.to_its_end(step(lock.clone().lock_owned().await, ran.clone()));
+        assert!(futures::poll!(&mut left).is_pending());
+        drop(left);
+        assert_eq!(ran.load(SeqCst), 0);
+        drop(lock.lock().await); // (it holds the lock until its end)
+        assert_eq!(ran.load(SeqCst), 1, "it ran to its end");
+        let failed = AssertUnwindSafe(tasks.to_its_end(async { panic!("its own") })).catch_unwind().await;
+        assert!(failed.is_err_and(|p: Box<dyn std::any::Any + Send>| said(&*p).contains("its own")));
     }
 
     /// A task leaves its list as it ends, finished or aborted before its first poll, so the list holds the tasks running and

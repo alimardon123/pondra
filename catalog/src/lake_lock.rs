@@ -1,5 +1,10 @@
-//! The lake's lock (`App::lock`), with group commit's turns: see `LakeLock`. Row locks are `locks.rs`'s.
+//! The lake's lock (`App::lock`), with group commit's turns: see `LakeLock`. Row locks are `locks.rs`'s. And the writes whose
+//! asker went away before their answer (`Left`), which the lock waits for.
+use crate::store::Lake;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Weak};
+use tokio::sync::oneshot;
 
 /// The lake's lock (`App::lock`). What rewrites table metadata, or checks rows against what the lake holds and commits them,
 /// takes it whole (`lock`), one at a time. A transaction's COMMIT of rows alone takes a turn of it instead (`turn`, group
@@ -7,8 +12,10 @@ use std::collections::{BTreeMap, HashSet};
 /// them, so the commits of transactions that write other rows share one flush, as plain INSERTs share one in the log already.
 /// The whole lock waits for the commits in flight to land, and no turn starts while it waits, so whoever holds it sees every
 /// commit before it, as when each commit held the lock through its flush. A turn sees the commits in flight (`Turn::wait_rows`).
-#[derive(Default)]
+/// Whoever held it may have gone away with a write still on its way (a request's caller gone, a timeout): the next waits for
+/// that write too, before it reads the lake (`settled`, invariant 531).
 pub struct LakeLock {
+    lake: Weak<Lake>, // (whose it is: the lake's sequencer and catalog say which writes were left)
     whole: tokio::sync::RwLock<()>,
     checks: tokio::sync::Mutex<()>,
     flying: std::sync::Mutex<(u64, Vec<(u64, Flown)>)>, // (the last commit's number, and the commits in flight)
@@ -18,16 +25,109 @@ pub struct LakeLock {
 /// The rows a commit in flight writes: per table, the keys `txn::conflicts` checks (a keyed table's, an append table's row ids).
 pub type Flown = BTreeMap<String, HashSet<Vec<String>>>;
 
-impl LakeLock {
-    /// The whole lock: once the commits in flight have landed.
-    pub async fn lock(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> { self.whole.write().await }
+/// The writes whose asker went away before their answer came: its call dropped, as a follower died, a timeout passed or a
+/// client closed its connection. Such a write may land yet, but what its asker held for it is let go at once: the lake's lock,
+/// a hold of a table's appends. One that took the lock then read the table as it was before that write and wrote its entry over
+/// it, so files whose rows were in (and said to be, when they were sent again) went. A catalog keeps one for its writes and a
+/// sequencer one for its flushes: whoever comes next waits for them first (`settle`).
+#[derive(Default)]
+pub struct Left {
+    left: AtomicU64, // how many, since the node started
+    seen: AtomicU64, // how many of them have landed, or made nothing
+}
 
-    pub fn try_lock(&self) -> std::result::Result<tokio::sync::RwLockWriteGuard<'_, ()>, tokio::sync::TryLockError> { self.whole.try_write() }
+impl Left {
+    /// The answer to a write that `said` brings: a write left if it is dropped before.
+    pub fn answer<T>(self: &Arc<Self>, said: oneshot::Receiver<T>) -> Answer<T> { Answer { said, asked: self.asked() } }
+
+    /// An answer there already.
+    pub fn answered<T>(self: &Arc<Self>, v: T) -> Answer<T> {
+        let (tell, said) = oneshot::channel();
+        let _ = tell.send(v);
+        self.answer(said)
+    }
+
+    /// A write asked for now: left, if this is dropped before it is `heard`.
+    pub fn asked(self: &Arc<Self>) -> Asked { Asked { left: self.clone(), heard: false } }
+
+    /// How many were left that haven't been waited for.
+    #[cfg(test)]
+    pub(crate) fn unseen(&self) -> u64 { self.left.load(Relaxed) - self.seen.load(Relaxed) }
+
+    /// `landed`, waited for when a write was left since the last time: true once every write asked for before it has landed.
+    pub async fn settle(&self, landed: impl std::future::Future<Output = bool> + Send) {
+        let left = self.left.load(Relaxed); // (its asker counted it, and then let go of what this caller now holds)
+        if left > self.seen.load(Relaxed) && Box::pin(landed).await {
+            self.seen.fetch_max(left, Relaxed);
+        }
+    }
+}
+
+/// A write asked for (`Left::asked`).
+pub struct Asked {
+    left: Arc<Left>,
+    heard: bool,
+}
+
+impl Asked {
+    /// Its answer came.
+    pub fn heard(mut self) { self.heard = true }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if !self.heard {
+            self.left.left.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// A write's answer, for whoever asked for it to await (`Left::answer`).
+pub struct Answer<T> {
+    said: oneshot::Receiver<T>,
+    asked: Asked,
+}
+
+impl<T> std::future::Future for Answer<T> {
+    type Output = Result<T, oneshot::error::RecvError>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let out = std::pin::Pin::new(&mut self.said).poll(cx);
+        self.asked.heard |= out.is_ready();
+        out
+    }
+}
+
+impl LakeLock {
+    /// `lake`'s lock.
+    pub fn of(lake: &Arc<Lake>) -> LakeLock { LakeLock::on(Arc::downgrade(lake)) }
+
+    fn on(lake: Weak<Lake>) -> LakeLock { LakeLock { lake, whole: Default::default(), checks: Default::default(), flying: Default::default(), landed: Default::default() } }
+
+    /// The whole lock: once the commits in flight have landed.
+    pub async fn lock(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        let whole = self.whole.write().await;
+        self.settled().await;
+        whole
+    }
+
+    /// The writes left on their way by whoever held this lock before are in, or made nothing: the sequencer's flushes, then
+    /// the catalog's writes. At once when there are none, as there nearly always are.
+    async fn settled(&self) {
+        let Some(lake) = self.lake.upgrade() else { return }; // (its lake is closed: nothing is written)
+        if let Some(crate::log::To::Local(seq)) = lake.to.get() {
+            seq.settled().await;
+        }
+        lake.cat.settled().await;
+    }
+
+    /// The lock, if nobody holds it now: a look, for the sequencer's own waits. Whoever goes on to write under it takes `lock`.
+    pub(crate) fn try_lock(&self) -> std::result::Result<tokio::sync::RwLockWriteGuard<'_, ()>, tokio::sync::TryLockError> { self.whole.try_write() }
 
     /// A transaction's turn to check its rows and queue its flush.
     pub async fn turn(&self) -> Turn<'_> {
         let shared = self.whole.read().await;
         let checks = Some(self.checks.lock().await);
+        self.settled().await;
         Turn { lock: self, checks, _shared: shared }
     }
 
@@ -38,7 +138,7 @@ impl LakeLock {
             tokio::pin!(landed);
             landed.as_mut().enable(); // (a landing from here on wakes it: none is missed between the look and the wait)
             if !self.flying.lock().unwrap().1.iter().any(|(_, f)| meets(f)) {
-                return;
+                return self.settled().await; // (one no longer in flight as its asker went away: its flush may not have landed)
             }
             landed.await;
         }
@@ -94,14 +194,55 @@ impl Drop for Flight<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::log::{Flush, Sequencer};
     use std::time::Duration;
 
     fn flown(table: &str, keys: &[&str]) -> Flown { BTreeMap::from([(table.to_string(), keys.iter().map(|k| vec![k.to_string()]).collect())]) }
 
+    /// Whoever takes the lock, whole or a turn, reads the lake with every write asked for under it before, though its asker
+    /// went away without waiting for it: a flush still queued, a catalog write on its way (invariant 531).
+    #[tokio::test]
+    async fn a_write_whose_asker_went_away_is_in_before_the_next_holds_the_lock() -> anyhow::Result<()> {
+        let lake = Lake::open(&format!("memory://left-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let lock = LakeLock::of(&lake);
+        let put = |key: &str| vec![(key.to_string(), b"1".to_vec())];
+        for (n, turn) in [false, true, false, true].into_iter().enumerate() {
+            let (flushed, written) = (format!("x/flushed-{n}"), format!("x/written-{n}"));
+            let whole = lock.lock().await;
+            drop(seq.enqueue(Flush { puts: put(&flushed), ..Default::default() }).await?);
+            drop(lake.cat.write(put(&written), &[]).await?);
+            drop(whole);
+            let next = match turn {
+                true => Err(lock.turn().await),
+                false => Ok(lock.lock().await),
+            };
+            for key in [flushed, written] {
+                assert!(lake.cat.get_raw(&key).await?.is_some(), "{key}: in (a turn: {turn})");
+            }
+            drop(next);
+        }
+        // (a turn already checking its rows, as another's flush that writes them is left)
+        let mut a = lock.turn().await;
+        let queued = seq.enqueue(Flush { puts: put("x/flown"), ..Default::default() }).await?;
+        let flight = a.fly(flown("t", &["1"]));
+        a.checked();
+        let b = lock.turn().await;
+        let rows: HashSet<Vec<String>> = [vec!["1".to_string()]].into();
+        let mut waits = Box::pin(b.wait_rows("t", &rows));
+        assert!(futures::poll!(&mut waits).is_pending(), "a row in flight");
+        drop((queued, flight));
+        waits.await;
+        assert!(lake.cat.get_raw("x/flown").await?.is_some(), "its flush is in, though nobody waited for it");
+        drop((a, b));
+        // (and nothing is waited for where every asker heard its answer)
+        assert_eq!(seq.left_unseen() + lake.cat.left.unseen(), 0);
+        lake.cat.close().await
+    }
+
     #[tokio::test]
     async fn turns_check_one_at_a_time_and_their_flushes_fly_together() {
-        let lock = Arc::new(LakeLock::default());
+        let lock = Arc::new(LakeLock::on(Weak::new()));
         let mut a = lock.turn().await;
         let second = tokio::spawn({
             let lock = lock.clone();
@@ -117,7 +258,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_waits_for_the_flights_that_write_its_rows_or_its_table() {
-        let lock = Arc::new(LakeLock::default());
+        let lock = Arc::new(LakeLock::on(Weak::new()));
         let mut a = lock.turn().await;
         let flight = a.fly(flown("t", &["1", "2"]));
         a.checked();
@@ -141,7 +282,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_whole_lock_waits_for_the_flights_and_no_turn_passes_it() {
-        let lock = Arc::new(LakeLock::default());
+        let lock = Arc::new(LakeLock::on(Weak::new()));
         let mut a = lock.turn().await;
         let flight = a.fly(flown("t", &["1"]));
         a.checked();

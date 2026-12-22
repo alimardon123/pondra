@@ -947,6 +947,42 @@ async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_aga
     }
 }
 
+/// A caller gone at any moment of its statement (a timeout, a connection closed, a follower that died) loses no other writer's
+/// rows, nor its own, sent again with its job (invariant 531). Its flush may still be on its way as the lake's lock it held is
+/// let go: the next to take the lock read the table's entry as it was before that flush and wrote it over it, and the statement
+/// sent again was told it had landed. A rename's, likewise, let appends to the old name go, into a table no longer there.
+#[tokio::test(start_paused = true)]
+async fn a_caller_gone_mid_commit_loses_nobodys_rows() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (id BIGINT, n BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (0, 0)").await.unwrap();
+        c.faults(0).far(TRIP);
+        let mut landed = 1;
+        for ms in (0..500).step_by(20) {
+            let gone = Duration::from_millis(ms);
+            for (what, sql) in [("files", "INSERT INTO t SELECT i, 0 FROM generate_series(1, 1) AS s(i)"), ("change", "UPDATE t SET n = n + 1 WHERE id = 0")] {
+                let ask = |job: &str| { let path = format!("/sql?job={what}-{job}-{ms}"); async move { c.ask(0, "POST", &path, sql.as_bytes().to_vec()).await } };
+                let _ = tokio::time::timeout(gone, ask("gone")).await;
+                for job in ["other", "gone"] {
+                    let (status, said) = ask(job).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                    assert_eq!(status, 200, "seed {seed}: {what}, gone after {ms} ms: {}", String::from_utf8_lossy(&said));
+                }
+            }
+            landed += 2;
+            let now = c.sql(0, "SELECT count(*) AS n, sum(n) AS changed FROM t").await.unwrap();
+            assert_eq!((rows(&now)[0]["n"].as_i64(), rows(&now)[0]["changed"].as_i64()), (Some(landed), Some(landed - 1)), "seed {seed}: a caller gone after {ms} ms");
+            let (from, to) = (format!("from_{ms}"), format!("to_{ms}"));
+            c.sql(0, &format!("CREATE TABLE {from} (id BIGINT)")).await.unwrap();
+            let _ = tokio::time::timeout(gone, c.sql(0, &format!("ALTER TABLE {from} RENAME TO {to}"))).await;
+            let took = c.sql(0, &format!("INSERT INTO {from} VALUES (1)")).await.is_ok();
+            let kept = count(&c, 0, &from).await.unwrap_or(0) + count(&c, 0, &to).await.unwrap_or(0);
+            assert_eq!(kept, i64::from(took), "seed {seed}: a rename's caller gone after {ms} ms");
+        }
+    }
+}
+
 /// A statement that ends while no node leads is in the history once one does, whichever its node becomes: the one that
 /// claims the term or one that follows it. Each starts a node beside itself and halts, and its history went to the leader
 /// that was gone, then went with it (`history::hand`).

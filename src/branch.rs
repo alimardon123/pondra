@@ -758,7 +758,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
             _ if deny.iter().any(|d| k.starts_with(d)) => {}
             "u" if away => {}
             "ld" if !m.data || !loads.iter().any(|p| k.starts_with(p.as_str())) => {}
-            "c" | "n" | "b" | "m" | BASES | "format" | crate::store::QUIET | crate::backup::KEY => {} // (a clone of a backup is a database of its own)
+            "c" | "n" | "b" | "m" | "mt" | BASES | "format" | crate::store::QUIET | crate::backup::KEY => {} // (a clone of a backup is a database of its own)
             "t" if !totals.contains(k) && (name.starts_with("pondra$") || !wanted(name)) => {} // (the run log, audit, history: the branch's own)
             "t" => {
                 let mut meta: TableMeta = serde_json::from_slice(v).with_context(|| k.clone())?;

@@ -17,6 +17,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::{path::Path, prefix::PrefixStore, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::kv::{self, Kv, Written};
+use crate::lake_lock::Answer;
 use crate::lifecycle::Life;
 use crate::node_state::NodeState;
 use crate::records::Of;
@@ -25,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use crate::clock::Instant;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, OwnedMutexGuard};
 
 pub type Store = Arc<dyn ObjectStore>;
 
@@ -3669,7 +3670,9 @@ pub type Change<'a> = Box<dyn FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>> +
 /// One process holds the writer (the store fences out any other); any number can read.
 pub struct Catalog {
     pub kv: Arc<dyn Kv>,
-    pub order: tokio::sync::Mutex<u64>, // leader: next commit id; held while writing, so ids follow write order
+    pub order: Arc<tokio::sync::Mutex<u64>>, // leader: next commit id; held while writing, so ids follow write order
+    sent: Arc<AtomicU64>,           // leader: the last commit id written, on its way to commit (`settled`)
+    pub left: Arc<crate::lake_lock::Left>, // leader: the writes whose asker went away before they were committed (`settled`)
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
     snapshotted: Mutex<(Option<(u64, u64)>, Instant)>, // leader: its last snapshot's commit and term, and when it was last tried (`snapshot`)
@@ -3684,7 +3687,7 @@ pub struct Catalog {
     pending: Mutex<BTreeMap<u64, Arc<Delta>>>, // follower: changes streamed but not yet committed
     feed: broadcast::Sender<Frame>, // leader: the commit stream
     recent: Recent, // leader: its last RECENT (and their bytes), for (re)connecting followers
-    last_n: AtomicU64, // the lake's "n" (next segment) after the latest commit written / streamed to us
+    last_n: Arc<AtomicU64>, // the lake's "n" (next segment) after the latest commit written / streamed to us
     // Every commit also writes "c", its number. Follower: the leader's streamed changes (None =
     // deleted), each with its commit number, are laid over our own view of the catalog, which is
     // a few seconds behind. A read uses them only if our view isn't ahead of the stream (else
@@ -3711,6 +3714,7 @@ pub struct Catalog {
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
     life: Life,                   // what a fence restarts: its lake's (`fatal`)
     metrics: Arc<crate::metrics::Metrics>, // its node's, which count its records read and written
+    tasks: crate::spawns::Tasks,  // its node's: a write whose asker goes away is gone on with there (`ordered`)
     stages: Arc<Stages>,          // where its commits spend their time, with `PONDRA_TRACE_COMMIT` (`stage`)
     written: Mutex<Vec<(&'static str, Instant, std::collections::HashSet<String>)>>, // each round that follows the tables committed (`written`): its last read of them all, and the ones since
     pub touched: Mutex<Touched>,      // which commit last changed each table, and what else a read may see (`seen`, `still`)
@@ -4281,7 +4285,7 @@ impl Catalog {
         };
         cat.last_n.store(cat.get::<u64>("n").await?.unwrap_or(1), Relaxed);
         let c = cat.get::<u64>("c").await?.unwrap_or(0);
-        *cat.order.get_mut() = c + 1;
+        *cat.order.lock().await = c + 1;
         let (tx, rx) = mpsc::unbounded_channel();
         (cat.writes, *cat.unstarted.get_mut().unwrap()) = (Some(tx), Some(rx));
         cat.committed.store(c, Relaxed);
@@ -4336,10 +4340,10 @@ impl Catalog {
 
     fn new(kv: Arc<dyn Kv>, node: &NodeState) -> Self {
         let life = node.life.clone();
-        let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
+        let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -4442,6 +4446,19 @@ impl Catalog {
     /// Leader: wait until write `id` is in the bucket.
     pub async fn wait_durable(&self, id: u64) {
         let _ = self.durable.subscribe().wait_for(|&d| d >= id).await;
+    }
+
+    /// Leader: the writes whose asker went away before they were committed are committed: read here, and in the bucket
+    /// (`lake_lock::Left`). At once when there are none, as there nearly always are.
+    pub async fn settled(&self) {
+        let landed = async {
+            let order = self.order.lock().await; // (one being written is sent on first)
+            let sent = self.sent.load(Relaxed);
+            drop(order);
+            self.wait_durable(sent).await;
+            true
+        };
+        self.left.settle(landed).await
     }
 
     /// Leader: the last committed write.
@@ -5295,10 +5312,10 @@ impl Catalog {
     /// made starts at, if more (`made_at`).
     fn at_least(&self, format: u32) -> u32 { format.max(self.made_at.load(Relaxed)) }
 
-    /// Write puts and deletes atomically. The returned receiver fires once the write is committed;
+    /// Write puts and deletes atomically. The returned answer comes once the write is committed;
     /// writes commit in the order they were made, so a caller can make the next write without
     /// waiting (pipelined commits: one round trip no longer blocks the next).
-    pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<oneshot::Receiver<()>> {
+    pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<Answer<()>> {
         match self.write_with(puts, deletes, vec![]).await? {
             Some(done) => Ok(done),
             None => bail!("a write with no changes is always ordered"), // (`write_with` gives None only when changes made nothing)
@@ -5308,7 +5325,7 @@ impl Catalog {
     /// `write`, with keyed changes as well (`Change`): each gives its record's value as the write order has it by then (a write
     /// still in flight included), and its put is made in this write. None when there were changes, and none of them nor any put
     /// or delete made anything: nothing is ordered then, and no commit number is taken.
-    pub async fn write_with<'a>(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String], changes: Vec<(String, Change<'a>)>) -> Result<Option<oneshot::Receiver<()>>> {
+    pub async fn write_with<'a>(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String], changes: Vec<(String, Change<'a>)>) -> Result<Option<Answer<()>>> {
         let keyed = !changes.is_empty();
         if let Some(dry) = DRY.try_with(|kept| kept.clone()).ok() {
             // (made nothing, on any node: `DRY`. A change reads its record as a node reads it: `get_raw`, not the store's copy)
@@ -5328,9 +5345,7 @@ impl Catalog {
                 return Ok(None);
             }
             dry.lock().unwrap().extend(puts.into_iter().chain(made));
-            let (done, said) = oneshot::channel();
-            let _ = done.send(());
-            return Ok(Some(said));
+            return Ok(Some(self.left.answered(())));
         }
         let (true, Some(writes)) = (self.kv.is_writer(), &self.writes) else { bail!("read-only node") };
         crate::metrics::add(&self.metrics.catalog_writes, (puts.len() + deletes.len()) as u64); // (records put or deleted)
@@ -5351,7 +5366,7 @@ impl Catalog {
         let puts = listed(puts, format);
         let mut puts: Vec<(String, Bytes)> = puts.into_iter().map(|(k, v)| (k, v.into())).collect();
         let mut deletes = deletes.to_vec();
-        let mut id = self.order.lock().await;
+        let id = self.order.clone().lock_owned().await;
         let mut t1 = self.stage("order", t0);
         let mut olds = Olds::new(); // (each old value this write reads, read once, in the write order)
         let mut carried = Carried::default(); // (the ids its entries carry, read if one needs them)
@@ -5381,7 +5396,7 @@ impl Catalog {
         if self.kept.load(Relaxed) {
             self.hooked(&mut puts, &mut deletes, &mut olds).await?; // (in the write order: each entry's old value is the one this replaces)
         }
-        self.ordered(&mut id, writes, puts, deletes, t1).await.map(Some)
+        Ok(Some(self.ordered(id, writes, puts, deletes, t1).await?.0))
     }
 
     /// One record changed in the write order (`write_with`): `change` gives the record's new value from the one there, or None
@@ -5455,19 +5470,34 @@ impl Catalog {
         Ok(())
     }
 
-    /// A write, in its place in the order (`id`, the order's lock held): numbered, written, and sent on to commit.
-    async fn ordered(&self, id: &mut u64, writes: &mpsc::UnboundedSender<Write>, mut puts: Vec<(String, Bytes)>, deletes: Vec<String>, t1: Instant) -> Result<oneshot::Receiver<()>> {
+    /// A write, in its place in the order (`id`, the order's lock held, which it gives back): numbered, written, and sent on
+    /// to commit. All of it, though its caller goes away meanwhile (invariant 531): left between the store's write and the
+    /// rest, the store held a write that no catalog in memory was told of, this node's or a follower's, and the next write
+    /// took its number.
+    async fn ordered(&self, mut id: OwnedMutexGuard<u64>, writes: &mpsc::UnboundedSender<Write>, mut puts: Vec<(String, Bytes)>, deletes: Vec<String>, t1: Instant) -> Result<(Answer<()>, OwnedMutexGuard<u64>)> {
         // The commit number is the last put: the store takes the puts as they are, and the `Delta` keeps the same list.
         puts.push(("c".to_string(), Bytes::from(json(&*id))));
-        let handle = self.kv.write(&puts, &deletes).await.map_err(|e| self.fenced(e))?;
-        let t2 = self.stage("kv write", t1);
-        if let Some((_, v)) = puts.iter().find(|(k, _)| k == "n") {
-            self.last_n.store(serde_json::from_slice(v)?, Relaxed);
-        }
-        let (done, rx) = oneshot::channel();
-        let _ = writes.send((handle, Arc::new(Delta { id: *id, puts, deletes }), done, t2));
-        *id += 1;
-        Ok(rx)
+        let n: Option<u64> = puts.iter().find(|(k, _)| k == "n").map(|(_, v)| serde_json::from_slice(v)).transpose()?;
+        let (kv, writes, stages) = (self.kv.clone(), writes.clone(), self.stages.clone());
+        let (sent, last_n, left) = (self.sent.clone(), self.last_n.clone(), self.left.clone());
+        let write = async move {
+            let handle = kv.write(&puts, &deletes).await?;
+            let t2 = stages.stage("kv write", t1);
+            if let Some(n) = n {
+                last_n.store(n, Relaxed);
+            }
+            let (done, said) = oneshot::channel();
+            let _ = writes.send((handle, Arc::new(Delta { id: *id, puts, deletes }), done, t2));
+            sent.store(*id, Relaxed);
+            *id += 1;
+            Ok((left.answer(said), id))
+        };
+        // (one that ends with nobody waiting for it drops its answer, which counts it as left. Its asker's end counts it too, at
+        // once: whoever comes next waits for the order it holds)
+        let asked = self.left.asked();
+        let wrote = self.tasks.to_its_end(write).await.map_err(|e| self.fenced(e));
+        asked.heard();
+        wrote
     }
 
     /// This write's table entries stamped with its commit `c` (`stamps::stamp`), in the write order: each entry's old value
@@ -5540,7 +5570,7 @@ impl Catalog {
         let hooks = catalog_hooks();
         let (true, Some(writes), false) = (self.kv.is_writer(), &self.writes, hooks.is_empty()) else { return Ok(()) };
         let t0 = Instant::now();
-        let mut id = self.order.lock().await;
+        let mut id = self.order.clone().lock_owned().await;
         let (mut puts, mut deletes) = (vec![], vec![]);
         for h in hooks {
             let mut all: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -5557,7 +5587,8 @@ impl Catalog {
         if !puts.is_empty() || !deletes.is_empty() {
             crate::metrics::add(&self.metrics.catalog_writes, (puts.len() + deletes.len()) as u64);
             let t1 = self.stage("records", t0);
-            durable = Some(self.ordered(&mut id, writes, puts, deletes, t1).await?);
+            let (said, order) = self.ordered(id, writes, puts, deletes, t1).await?;
+            (durable, id) = (Some(said), order);
         }
         self.kept.store(true, Relaxed); // (under the order's lock: every write after this one keeps them)
         drop(id);
@@ -6166,6 +6197,34 @@ pub(crate) mod tests {
     /// receiver fires once it is durable.
     async fn in_memory_writer() -> Result<Arc<Lake>> {
         Lake::open(&format!("memory://amend-{}", uuid::Uuid::new_v4().simple()), true, false, NodeState::unhosted()).await
+    }
+
+    /// A write whose caller goes away at any moment of it is made whole or not at all (invariant 531): the catalog in memory
+    /// holds what the store does, and no two writes share a number. Left between the store's write and the rest, it was in
+    /// the store alone, until this node started again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_left_halfway_is_whole_or_nothing() -> Result<()> {
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
+        let (first, mut made) = (*cat.order.lock().await, 0);
+        for polls in 0..40 {
+            let key = format!("x/{polls}");
+            let mut write = Box::pin(cat.write(vec![(key.clone(), b"1".to_vec())], &[]));
+            for _ in 0..polls {
+                if futures::poll!(&mut write).is_ready() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(write);
+            cat.settled().await;
+            let (in_store, in_memory) = (cat.kv.get(&key, false).await?, cat.get_raw(&key).await?);
+            assert_eq!(in_store, in_memory, "left after {polls} polls");
+            made += u64::from(in_store.is_some());
+            assert_eq!(*cat.order.lock().await, first + made, "a number each, after {polls} polls");
+        }
+        assert!(made > 0, "some were made");
+        cat.close().await
     }
 
     /// `amend` reads a write still in flight: the value the write order holds, not the one committed before it.
