@@ -4085,7 +4085,7 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
             let _guard = lock.lock().await;
             let run = crate::query::SENT.scope(Arc::new(crate::change::unpack(&sent)?), crate::change::run(lake, seq, &sql, None, &job, &by.scope, author.as_ref()));
             // (in the asker's session's zone: this process may lead for a moment within a session of its own)
-            crate::seq::telling(lake, crate::set::in_zone(zone, run)).await
+            crate::seq::telling(crate::set::in_zone(zone, run)).await
         }
         Request::Txn(c) => crate::txn::commit_here(lake, seq, lock, c).await, // (it takes the lock)
         Request::Iceberg(c) => {

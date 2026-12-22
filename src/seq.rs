@@ -576,13 +576,11 @@ impl Moved {
 const MOVED: &str = "moved";
 
 /// `change`, another node's run here at its leader: its answer with the sequences it moved, for the session that asked it there.
-/// It runs in a session of its own, which keeps them till it ends.
-pub async fn telling(lake: &Lake, change: impl std::future::Future<Output = Result<Value>>) -> Result<Value> {
-    let Some(session) = crate::temp::named(lake, Some(crate::temp::of_script(""))) else { return change.await };
-    let out = crate::temp::SESSION.scope(Some(session.clone()), change).await;
+/// It runs in a session of its own (`temp::Named::sent`), which keeps them till it ends.
+pub async fn telling(change: impl std::future::Future<Output = Result<Value>>) -> Result<Value> {
+    let session = crate::temp::Named::sent();
+    let mut out = crate::temp::SESSION.scope(Some(session.clone()), change).await?;
     let moved = session.at.peek(&session.name, |x| Some(x.moved.clone())).unwrap_or_default();
-    session.at.end(&session.name);
-    let mut out = out?;
     if let (false, Some(o)) = (moved.is_empty(), out.as_object_mut()) {
         o.insert(MOVED.into(), j!(moved));
     }
@@ -894,6 +892,27 @@ mod tests {
         assert!(mover(&inserts.scope, true, &owned_by_t).await.contains("UPDATE"), "setval needs UPDATE, not INSERT");
         assert!(mover(&user(Access::granted(vec![grant("select")])).scope, false, &owned_by_t).await.contains("INSERT or UPDATE"), "a SELECT grant moves nothing");
         assert!(mover(&inserts.scope, false, &s).await.contains("INSERT or UPDATE"), "a sequence no grant reaches");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A change another node sent moves its sequences in a session of its own, in a map of its own (`telling`): its answer says what
+    /// it moved, and the node's sessions have none of it, nor are they woken by its end, as a live query's wait on them is.
+    #[tokio::test]
+    async fn a_sent_change_is_none_of_the_nodes_sessions() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-telling-{}", uuid::Uuid::new_v4()));
+        let lake = lake_with_s(&dir).await?;
+        let nodes = crate::temp::sessions(&lake).expect("a lake keeps sessions");
+        let woken = nodes.changes();
+        let change = async {
+            let here = crate::temp::here().expect("a session");
+            assert!(!Arc::ptr_eq(&here.at, &nodes), "a map of its own");
+            super::Moved { sequence: "s".into(), id: Default::default(), value: 3 }.kept(&here);
+            Ok(serde_json::json!({"rows": 1}))
+        };
+        let said = super::telling(change).await?;
+        assert_eq!(said, serde_json::json!({"rows": 1, "moved": [{"sequence": "s", "value": 3}]}));
+        assert!(!woken.has_changed()?, "the node's sessions changed");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -79,6 +79,9 @@ pub fn current() -> Option<String> { SESSION.try_with(|s| s.as_ref().map(|n| n.n
 /// A session for one script `user` sent without one (`#`: no client names it so).
 pub fn of_script(user: &str) -> String { format!("{user}#script-{}", uuid::Uuid::new_v4()) }
 
+/// The name of the session a change another node sent runs in (`Named::sent`; `#`: no client names it so).
+pub const SENT: &str = "#sent";
+
 /// The current session's temporary tables (name, definition) and views (name, SQL), as Postgres's
 /// catalog lists them (`pg_catalog.rs`).
 pub fn listed() -> (Vec<(String, TableMeta)>, Vec<(String, String)>) {
@@ -185,6 +188,15 @@ impl crate::lake_state::LakeState for Sessions {
 pub struct Named {
     pub name: String,
     pub at: Arc<Sessions>,
+}
+
+impl Named {
+    /// A session for one change another node sent (`seq::telling`), alone in a map of its own: the node's sessions aren't
+    /// locked for it, woken by it (`changes`) or given a reaper, and it is gone with its last handle, a change dropped half way too.
+    pub fn sent() -> Named {
+        let all = Mutex::new([(SENT.to_string(), Session::default())].into_iter().collect());
+        Named { name: SENT.into(), at: Arc::new(Sessions { all, ..Default::default() }) }
+    }
 }
 
 impl std::fmt::Debug for Named {
