@@ -33,6 +33,14 @@ pub type Store = Arc<dyn ObjectStore>;
 /// replaced or removed, so no cache keeps it (ADR-034). Everything else is written once.
 pub fn replaceable(path: &str) -> bool { path.starts_with("files/") }
 
+/// Where the store keeps `path`. A user's file keeps the letters of its name (`é`, `%`), so what lists it or reads it by name says the
+/// name it was put under; until 12-22 they were escaped (`Lake::user_file` finds those). Escaped still: what a Windows disk or a
+/// page's store can't have in a name, and the names Pondra gives itself (`files/.versions/`, `.deleted/`, `.deploys/`).
+pub fn file_place(path: &str) -> Path {
+    let plain = replaceable(path) && !path.starts_with("files/.") && !path.contains(['#', '?', '\\', '*', '<', '>', '|', '"']);
+    plain.then(|| Path::parse(path).ok()).flatten().unwrap_or_else(|| Path::from(path)) // (an empty, `.` or `..` part, a control character: `parse` refuses it, `from` drops or escapes it, as before)
+}
+
 pub use crate::store_wire::lake_file;
 
 fn version_of(m: &object_store::ObjectMeta) -> String {
@@ -3319,7 +3327,7 @@ impl Lake {
         }
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
         let bytes: Bytes = bytes.into(); // (a `Vec` or `Bytes` as it is: a page's 232 MB file was held twice while it was put)
-        self.store.put_opts(&Path::from(path), bytes.clone().into(), opts).await?;
+        self.store.put_opts(&self.user_file(path).await, bytes.clone().into(), opts).await?;
         if let (Some(disk), false) = (&self.disk, published(path) || replaceable(path)) {
             disk.put(path, &bytes); // what a node writes, it keeps
         }
@@ -3333,7 +3341,7 @@ impl Lake {
         if self.cat.frozen.load(Relaxed) {
             return Err(crate::frozen::refused(Some(&self.url)));
         }
-        let up = self.store.put_multipart(&Path::from(path)).await?;
+        let up = self.store.put_multipart(&file_place(path)).await?;
         let disk = self.disk.as_ref().filter(|_| !(published(path) || replaceable(path))).and_then(|d| d.writer(path));
         Ok(Sending { path: path.into(), up: Some(up), held: vec![], parts: VecDeque::new(), disk, sent: 0 })
     }
@@ -3348,8 +3356,8 @@ impl Lake {
             }
         }
         let bytes = match base_path(path) {
-            Some((id, rest)) => self.base_store(id)?.get(&Path::from(rest)).await?.bytes().await?, // (a branch's base's: ADR-047)
-            None => self.store.get(&Path::from(path)).await?.bytes().await?,
+            Some((id, rest)) => self.base_store(id)?.get(&file_place(rest)).await?.bytes().await?, // (a branch's base's: ADR-047)
+            None => self.store.get(&self.user_file(path).await).await?.bytes().await?,
         };
         if let Some(disk) = disk {
             disk.put(path, &bytes);
@@ -3361,18 +3369,28 @@ impl Lake {
     /// backup copies through it, a piece at a time).
     pub fn reader(&self, path: &str) -> Result<(Store, Path)> {
         Ok(match base_path(path) {
-            Some((id, rest)) => (self.base_store(id)?, Path::from(rest)),
-            None => (self.store.clone(), Path::from(path)),
+            Some((id, rest)) => (self.base_store(id)?, file_place(rest)),
+            None => (self.store.clone(), file_place(path)),
         })
     }
 
     /// A user's file's version, for `If-Match` (`GET /files` gives it): its e-tag and size, or
     /// (a store without e-tags) its time and size.
-    pub async fn version(&self, path: &str) -> Result<String> { Ok(version_of(&self.store.head(&Path::from(path)).await?)) }
+    pub async fn version(&self, path: &str) -> Result<String> { Ok(version_of(&self.store.head(&self.user_file(path).await).await?)) }
+
+    /// Where a user's file is: under its name, or, when it was put before 12-22 and holds such a letter, under its escaped one. A
+    /// plain name has one spelling, and asks the store nothing.
+    async fn user_file(&self, path: &str) -> Path {
+        let (now, before) = (file_place(path), Path::from(path));
+        if now == before || self.store.head(&now).await.is_ok() || self.store.head(&before).await.is_err() {
+            return now;
+        }
+        before
+    }
 
     /// A user's file and the version of those very bytes (one request: `GET /files`).
     pub async fn file(&self, path: &str) -> Result<(Bytes, String)> {
-        let r = self.store.get(&Path::from(path)).await?;
+        let r = self.store.get(&self.user_file(path).await).await?;
         let v = version_of(&r.meta);
         Ok((r.bytes().await?, v))
     }
@@ -3387,7 +3405,7 @@ impl Lake {
         }
         static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()); // (a store with no conditional put: this node's saves one at a time)
         let _one = ONE.lock().await;
-        let at = Path::from(path);
+        let at = self.user_file(path).await;
         let m = match self.store.head(&at).await {
             Ok(m) => m,
             Err(object_store::Error::NotFound { .. }) => return Err(Changed.into()), // (no file is not the version the caller read: 412)
@@ -3419,8 +3437,9 @@ impl Lake {
         if self.cat.frozen.load(Relaxed) {
             return Err(crate::frozen::refused(Some(&self.url))); // (ADR-070)
         }
-        self.store.head(&Path::from(path)).await?; // (not there: an error that says so)
-        self.store.delete(&Path::from(path)).await?;
+        let at = self.user_file(path).await;
+        self.store.head(&at).await?; // (not there: an error that says so)
+        self.store.delete(&at).await?;
         Ok(())
     }
 

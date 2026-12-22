@@ -785,7 +785,9 @@ async fn folder_of(from: &Lake, to: &Store, folder: &str) -> Result<(u64, u64)> 
     }
     let theirs: BTreeSet<String> = theirs.iter().map(|o| o.location.to_string()).collect();
     for gone in mine.keys().filter(|p| !theirs.contains(*p)) {
-        let _ = to.delete(&Path::from(gone.as_str())).await;
+        if let Ok(at) = Path::parse(gone) {
+            let _ = to.delete(&at).await;
+        }
     }
     Ok((copied, bytes))
 }

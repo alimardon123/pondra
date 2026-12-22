@@ -32,7 +32,7 @@ that no longer comes (take it out of forms.json). It also fails when src/lib.rs 
 that forms.json's `server_only` doesn't list with the reason a page lacks it, or lists one that every form builds.
 Exit 1 on a failure.
 """
-import argparse, http.client, json, os, re, shutil, subprocess, sys, tempfile, time, uuid
+import argparse, http.client, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.parse, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -67,7 +67,7 @@ class Nodes:
 
     def put(self, path, data, session):
         """A file a client over the network gives: `PUT /files/<path>`, read from the lake's files/."""
-        status, head, body = self.request("PUT", "/files/" + path, session, data)
+        status, head, body = self.request("PUT", "/files/" + urllib.parse.quote(path, safe="/="), session, data) # (the name as written, on every form)
         said = body.decode(errors="replace")
         return None if status < 300 else (f"PUT /files/{path}: {status} {said[:300]}", head.get("x-pondra-sqlstate"), said)
 

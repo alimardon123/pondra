@@ -112,7 +112,7 @@ async fn latest(app: &App, notebook: &str) -> Result<String> {
     if app.lake.version(&format!("{notebook}.ipynb")).await.is_ok() {
         return Ok(format!("{notebook}.ipynb"));
     }
-    let found: Vec<object_store::ObjectMeta> = app.lake.store.list(Some(&object_store::path::Path::from(format!("{notebook}/")))).try_collect().await?;
+    let found: Vec<object_store::ObjectMeta> = app.lake.store.list(Some(&crate::store::file_place(&format!("{notebook}/")))).try_collect().await?;
     found.into_iter().map(|m| m.location.to_string()).filter(|p| p.ends_with(".ipynb")).max().with_context(|| format!("run: no notebook {notebook} (none saved)"))
 }
 
