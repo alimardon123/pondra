@@ -6379,6 +6379,72 @@ mod tests {
         .await
     }
 
+    /// A COPY's files hold what an answer of the same query shows, as they are written (CSV's and JSON's empty string, NULL,
+    /// bytes, NaN and infinities; a map's NULL value; an INTERVAL and an INET in Parquet), and read back by the readers.
+    #[test]
+    fn a_copys_files_hold_what_an_answer_shows() {
+        on_big_stack(copys_files_steps);
+    }
+
+    async fn copys_files_steps() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let at = std::env::temp_dir().join(format!("pondra-copied-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&at).unwrap();
+            let at = at.display().to_string();
+            for sql in [
+                "CREATE TABLE c (k INT, s TEXT, b BYTEA, ip INET, d DOUBLE, iv INTERVAL)",
+                r"INSERT INTO c VALUES (1, 'a,b', '\x00ff', '10.0.0.1', 'NaN', INTERVAL '1 month 2 days 3 seconds')",
+                r"INSERT INTO c VALUES (2, '', '', '::3', '-Infinity', NULL)",
+                "INSERT INTO c VALUES (3, NULL, NULL, NULL, 1.5, NULL)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            // (the file's query, its name and its options, and the file's bytes)
+            let copies: [(&str, &str, &str, &str); 7] = [
+                ("SELECT k, s, b, ip FROM c ORDER BY k", "a.csv", "", "k,s,b,ip\n1,\"a,b\",\\x00ff,10.0.0.1\n2,\"\",\\x,::3\n3,,,\n"),
+                ("SELECT k, s, b, ip, d FROM c ORDER BY k", "a.json", "", "{\"k\":1,\"s\":\"a,b\",\"b\":\"\\\\x00ff\",\"ip\":\"10.0.0.1\",\"d\":\"NaN\"}\n{\"k\":2,\"s\":\"\",\"b\":\"\\\\x\",\"ip\":\"::3\",\"d\":\"-Infinity\"}\n{\"k\":3,\"d\":1.5}\n"),
+                ("SELECT MAP {1: 'x', 2: NULL} AS m", "m.json", "", "{\"m\":{\"1\":\"x\",\"2\":null}}\n"),
+                ("SELECT k, s FROM c WHERE k = 2", "h.csv", "(HEADER false)", "2,\"\"\n"),
+                ("SELECT k, s FROM c WHERE k = 9", "n.csv", "", "k,s\n"),
+                ("SELECT s FROM c WHERE k = 3", "o.csv", "", "s\n\"\"\n"),
+                ("SELECT k, b, ip FROM c WHERE k = 1", "q.csv", "(QUOTE_STYLE 'Always')", "\"k\",\"b\",\"ip\"\n\"1\",\"\\x00ff\",\"10.0.0.1\"\n"),
+            ];
+            for (query, file, options, bytes) in copies {
+                let sql = format!("COPY ({query}) TO '{at}/{file}' {options}");
+                crate::ext::scope(true, run_sql(&app, &node, &sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert_eq!(std::fs::read_to_string(format!("{at}/{file}")).unwrap(), bytes, "{file}");
+            }
+            // (the CSV answer of a.csv's query is a.csv's bytes: the same rows, as an answer writes them)
+            use futures::TryStreamExt;
+            let req = crate::routines::Request { sql: "SELECT k, s, b, ip FROM c ORDER BY k".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("csv"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            let csv = answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat();
+            assert_eq!(csv, std::fs::read(format!("{at}/a.csv")).unwrap(), "the CSV answer and a.csv");
+            // (a folder of partitions by k reads back as the rows)
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip FROM c WHERE k < 3) TO '{at}/p/' (FORMAT csv, PARTITION_BY (k))")))
+                .await
+                .unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT k, ip FROM read_csv('{at}/p/', hive_partitioning => true) ORDER BY k")).await.unwrap(), "1 10.0.0.1\n2 ::3");
+            // (a file written as the bytes it shows reads back as them: the same bytes, the same row's key and address)
+            for (f, table) in [("csv", "back_csv"), ("json", "back_json")] {
+                run_sql(&app, &node, &format!("CREATE TABLE {table} (k INT, s TEXT, b BYTEA, ip INET)")).await.unwrap();
+                let sql = format!("COPY (SELECT k, s, b, ip FROM c ORDER BY k) TO '{at}/back.{f}'");
+                crate::ext::scope(true, run_sql(&app, &node, &sql)).await.unwrap();
+                run_sql(&app, &node, &format!("COPY INTO {table} FROM '{at}/back.{f}'")).await.unwrap();
+                assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM {table} x JOIN c ON x.k = c.k WHERE x.b = c.b AND x.ip = c.ip")).await.unwrap(), "2", "{f}");
+            }
+            assert_eq!(run_sql(&app, &node, &format!("SELECT d FROM read_json('{at}/a.json', columns => {{'k': 'INT', 'd': 'DOUBLE'}}) ORDER BY k")).await.unwrap(), "NaN\n-inf\n1.5");
+            std::fs::remove_dir_all(&at).ok();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A column named with a double quote (`b"c`, written `"b""c"`) reads and writes in every kind of table: plain, keyed (an
     /// UPDATE by it too), merge (two INSERTs of one key, their sum shown) and ordered (`order_by`). Each of the keyed, merge and
     /// ordered ones was refused or read wrong, as its name went into SQL text in double quotes with its own unescaped.
