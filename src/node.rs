@@ -15365,8 +15365,8 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
             run_sql(&app, &node, "DROP TABLE t").await.unwrap();
             crate::write::create_table(&app.lake, "t", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
-            // (two segments with their rows in objects: past what one holds inline)
-            let wide = |n: i64| format!("INSERT INTO t VALUES {}", (0..n).map(|i| format!("({i}, '{}')", uuid::Uuid::new_v4().simple().to_string().repeat(8))).collect::<Vec<_>>().join(", "));
+            // (two segments with their rows in objects: past what one holds inline, 64 KB packed)
+            let wide = |n: i64| format!("INSERT INTO t VALUES {}", (0..n).map(|i| format!("({i}, '{}')", (0..12).map(|_| uuid::Uuid::new_v4().simple().to_string()).collect::<String>())).collect::<Vec<_>>().join(", "));
             run_sql(&app, &node, &wide(500)).await.unwrap();
             app.tier_all(0).await.unwrap();
             run_sql(&app, &node, &wide(400)).await.unwrap();
