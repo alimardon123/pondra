@@ -240,8 +240,7 @@ The alias of `jsonb_array_elements` is each element itself, so `WHERE item ->> '
 
 `LEFT JOIN LATERAL … ON true` keeps a row when the call gives none, for every set function here, with
 NULL in its columns. That includes `jsonb_array_elements`, `jsonb_each` and `jsonb_to_recordset`.
-A set function over a column of an outer query, in a subquery or `EXISTS`, isn't taken yet and is refused by name: join it in
-that query's `FROM` instead (`FROM t, jsonb_array_elements(t.doc) AS e`), then filter or group there.
+A set function takes a column of an outer query too: `(SELECT count(*) FROM jsonb_array_elements(t.doc))`, or an `EXISTS`.
 
 The functions below read the same documents. Each takes the document, then a path:
 
