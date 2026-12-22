@@ -564,7 +564,7 @@ async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(opt
 pub(crate) fn cluster_call(app: &App, headers: &HeaderMap) -> bool {
     match crate::auth::Credential::of_headers(headers) {
         crate::auth::Credential::None => !headers.contains_key("authorization"),
-        // (a `pn_` key counts only without an admin token, as in `users::who_at`)
+        // (a `pn_` key counts only without an admin token, as in `users::who_or_why`)
         c => c.token().is_some_and(|b| (b.starts_with("pn_") && !app.auth.admin_set()) || app.auth.token_role(b) > crate::auth::Role::None),
     }
 }
