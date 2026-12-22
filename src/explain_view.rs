@@ -343,9 +343,7 @@ mod tests {
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;
         assert!(get(&median, "kept")[0].starts_with("by key: ") && get(&median, "key")[0].starts_with("region"), "{median:?}");
         assert!(get(&median, "node").contains(&"aggregate: by key, median() needs every row of a group; per changed row, its key's rows read again".to_string()), "{median:?}");
-        for i in 0..3 {
-            crate::write::create_table(&lake, &format!("later{i}"), r#"{"columns": [["id", "Int64"]]}"#).await?; // (version 3 has gone by)
-        }
+        lake.advance(5); // (version 3 has gone by: a CREATE TABLE commits no rows, so it makes no version)
         // (a table's changes, or its past, by itself or beside a table's rows: no write's rows say what that gives next. A
         // moment that stands still beside them does nothing to that)
         for (query, read) in [
