@@ -16,7 +16,7 @@
 //! Statements sent as one with no `BEGIN` (a Query of several, a script) are in their session's implicit block (`Block`), which
 //! keeps their settings and a temporary table's ON COMMIT to their end. At the Postgres door (a Query of several, a pipeline)
 //! their writes are one transaction too, begun by the first of them (`together`) and landed at their end (`land`); one it can't
-//! hold lands what came before it and commits by itself (`apart`): ADR-084. A script's elsewhere each commit as they end.
+//! hold lands what came before it and commits by itself (`apart`): ADR-085. A script's elsewhere each commit as they end.
 //!
 //! A failed statement fails the transaction: until `ROLLBACK` (or `COMMIT`), every statement is refused with 25P02. A plain
 //! CREATE TABLE is the transaction's until COMMIT (`kept_ddl`, `Made`), the rest of DDL runs at once (`ddl_at_once`);
@@ -393,7 +393,7 @@ impl Drop for After<'_> {
 /// open, as Postgres's implicit transaction block has it. They are a simple Query's, a pipeline's up to its Sync, a script's,
 /// a DO's or a procedure's. At its end what SET LOCAL set goes back, an error's undoes the plain SETs too, and a temporary
 /// table's ON COMMIT is done (`After`); a BEGIN in it takes what it owes (`begin`), as the transaction it then is. The Postgres
-/// door's holds its statements' writes too, in a transaction the first of them begins (`together`, ADR-084); any other's each
+/// door's holds its statements' writes too, in a transaction the first of them begins (`together`, ADR-085); any other's each
 /// commit as they end. It is the request's, which carries it as it runs (`temp::Named::block`), not the session's: another
 /// request of the session at the same time has its own.
 #[derive(Default)]

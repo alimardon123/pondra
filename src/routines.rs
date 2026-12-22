@@ -1379,7 +1379,7 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
 }
 
 /// Does `sql`, sent with other statements and no BEGIN, commit as it goes, or not run in a transaction at all, whatever it writes
-/// (`txn::apart`, ADR-084)? What runs code (a CALL, a DO, a script's block), a statement taken one part at a time (`steps`),
+/// (`txn::apart`, ADR-085)? What runs code (a CALL, a DO, a script's block), a statement taken one part at a time (`steps`),
 /// CHECKPOINT, VACUUM, DISCARD ALL, INSTALL and LOAD, and an installed extension's. A write is asked as it is written
 /// (`write::together`), a prepared one as the statement it is.
 async fn by_itself(app: &App, sql: &str) -> Result<bool> {
