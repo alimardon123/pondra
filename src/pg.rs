@@ -3060,8 +3060,9 @@ impl Backend {
     }
 
     /// Refuses a Bind of `stmt` that says two or more formats of its values, or of its columns, and not each one's (08P01), as
-    /// Postgres does: none, and one for them all, fit any number. Its columns are those its client was told; a Bind that says
-    /// several with no Describe before it is rare, and they are worked out for it. A statement that answers no rows takes any.
+    /// Postgres does: none, and one for them all, fit any number. Its columns are those its client was told; for a Bind that says
+    /// several with no Describe before it (pgx's `cache_describe`) they are worked out, and kept as a Describe's are: the
+    /// portal's Describe behind it plans nothing again. A statement that answers no rows takes any.
     async fn formats_fit(&self, stmt: &StoredStatement<Prepared>, bind: &Bind) -> PgWireResult<()> {
         let (formats, values) = (bind.parameter_format_codes.len(), bind.parameters.len());
         if formats > 1 && formats != values {
@@ -3077,7 +3078,11 @@ impl Backend {
             None if statement.answers_none() => 0,
             None => {
                 let said = Box::pin(self.said_of(stmt)).await;
-                self.noted(&statement.sql, said).await?.1.len()
+                let (_, fields, columns) = self.noted(&statement.sql, said).await?;
+                if !fields.is_empty() {
+                    statement.keep(columns); // (one said to answer none is held to that only by a Describe its client sent: `unsent`)
+                }
+                fields.len()
             }
         };
         match columns == 0 || columns == formats {

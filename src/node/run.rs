@@ -1416,6 +1416,29 @@ mod tests {
         wire.close();
     }
 
+    /// A Bind that says a format for each column, with no Describe before it, finds them once: the portal's Describe behind it
+    /// (pgx's `cache_describe`: a Parse, a Bind and a Describe of its portal each run) plans no more than behind a Bind that
+    /// says one for all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bind_that_says_each_columns_format_plans_no_more() {
+        let mut wire = Wire::open().await;
+        wire.sql(TABLES[1]).await;
+        wire.sql("INSERT INTO q (i, x) VALUES (7, 1), (8, 2)").await;
+        let mut least = [u64::MAX; 2];
+        for _ in 0..3 {
+            for (formats, least) in [2u16, 1].into_iter().zip(&mut least) {
+                let bind = [&[0u8; 6][..], &formats.to_be_bytes(), &vec![0u8; 2 * usize::from(formats)]].concat();
+                let before = wire.looked_up();
+                wire.send(&[parse("", "SELECT i + 1, x FROM q ORDER BY i", &[]), ('B', bind), ('D', b"P\0".to_vec()), execute("", 0), SYNC]).await;
+                assert_eq!(wire.heard('Z').await, "1, 2, T, D 8, D 9, C SELECT 2, Z I");
+                *least = (*least).min(wire.looked_up() - before);
+            }
+        }
+        assert!(least[0] <= least[1], "looked up {} records with a format a column, {} with one", least[0], least[1]);
+        wire.close();
+    }
+
     /// Each ReadyForQuery says what the session's own transaction is: none (`I`), open (`T`), or failed (`E`), by whichever
     /// message of either protocol it failed at, and whatever the statements before it in its Query did.
     #[cfg(unix)]
