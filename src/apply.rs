@@ -696,8 +696,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     let pending: Vec<&(String, String)> = p.migrations.iter().filter(|(f, _)| !done.contains(f)).collect();
     let new = new_database(&all, &p.name, !now.keys().any(|k| p.holds(k)));
     let print = |sql: &str| fingerprint(sql, &HashMap::new(), &BTreeMap::new());
-    // (views that change while others keep rows made from them, and all that follow them: made again together, by the step at `.0`)
-    let mut together: (usize, Vec<&Declared>) = (0, vec![]);
+    let mut together: Vec<&Declared> = vec![]; // (views that change while others keep rows made from them, and all that follow them)
     for d in &p.objects {
         let k = d.key();
         if let Some(o) = owner.get(&k) {
@@ -751,24 +750,22 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         let action = |a: &str| if drift { format!("changed outside an apply: {a}") } else { a.to_string() };
         let at = steps.len();
         match d.kind.word() {
-            "view" | "materialized view" if together.1.iter().any(|t| t.key() == k) => {} // (it follows one that changes: made again with it)
+            "view" | "materialized view" if together.iter().any(|t| t.key() == k) => {} // (it follows one that changes: made again with it)
             "view" | "materialized view" => {
                 let (mark, what) = match d.kind.is("view") {
                     true => ("~", what.to_string()),
                     false => ("↻", format!("{what}, from the rows already there")),
                 };
-                let follow = followers(lake, &p.objects, &d.name).await?;
+                let (follow, other) = followers(lake, &p.objects, &d.name).await?;
+                refused.extend(other.iter().map(|n| format!("{n} follows {} and isn't in the project: declare it, or drop it first", d.name)));
                 if follow.is_empty() {
                     steps.push(step(mark, &what, vec![or_replace(&d.sql)])); // (it stands until the new one is filled: `replace::view_staged`)
                 } else {
-                    if together.1.is_empty() {
-                        together.0 = at;
-                    }
-                    together.1.push(d);
+                    together.push(d);
                     steps.push(step(mark, &what, vec![]));
                     for f in follow {
-                        if !together.1.iter().any(|t| t.key() == f.key()) {
-                            together.1.push(f);
+                        if !together.iter().any(|t| t.key() == f.key()) {
+                            together.push(f);
                             steps.push(Step { mark: "↻", change: "rebuild", kind: f.kind.word().into(), name: f.name.clone(), what: format!("made again with {}", d.name), drift: false, replaced: None, sql: vec![] });
                         }
                     }
@@ -814,15 +811,20 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             }
         }
     }
-    if !together.1.is_empty() {
-        // (a new view that reads one of them too: one of them may read it. In the project's order, what is read first)
-        for d in p.objects.iter().filter(|d| matches!(d.kind.word(), "view" | "materialized view") && !now.contains_key(&d.key())) {
-            if together.1.iter().any(|t| mentions(&d.sql, &t.name)) && !together.1.iter().any(|t| t.key() == d.key()) {
-                together.1.push(d);
-                steps.iter_mut().filter(|s| s.name == d.name && s.kind == d.kind.word()).for_each(|s| s.sql.clear());
+    if !together.is_empty() {
+        // (a view this plan makes or changes that now reads one of them too: one of them may read it. In the project's order, what is
+        // read first, and all at the last one's step, once what else they read is there)
+        let mut last = 0;
+        for d in p.objects.iter().filter(|d| matches!(d.kind.word(), "view" | "materialized view")) {
+            let Some(at) = steps.iter().position(|s| s.name == d.name && s.kind == d.kind.word()) else { continue };
+            let known = together.iter().any(|t| t.key() == d.key());
+            if known || together.iter().any(|t| mentions(&d.sql, &t.name)) {
+                steps[at].sql.clear();
+                last = last.max(at);
+                together.extend((!known).then_some(d));
             }
         }
-        steps[together.0].sql = p.objects.iter().filter(|d| together.1.iter().any(|t| t.key() == d.key())).map(|d| or_replace(&d.sql)).collect();
+        steps[last].sql = p.objects.iter().filter(|d| together.iter().any(|t| t.key() == d.key())).map(|d| or_replace(&d.sql)).collect();
     }
     let declared: Vec<String> = p.objects.iter().map(Declared::key).collect();
     let mut gone: Vec<Step> = vec![];
@@ -915,41 +917,47 @@ fn labels(sql: &str) -> Vec<String> {
     }).collect()
 }
 
-/// What the project makes again with view `name`, in the order it's made: nothing unless a materialized view follows it (reads one
-/// of its tables, or was made from its query), which a replace of `name` alone refuses for; then all that follow it, the plain views
-/// that read it too (`refusing_readers`).
-async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Result<Vec<&'a Declared>> {
-    let views: BTreeMap<String, crate::views::View> = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].trim_end_matches("$open").to_string(), v)).collect(); // (an EMIT FINAL view by its own name)
+/// What the project makes again with view `name`, in the order it's made, and what else would have to be, which it doesn't declare.
+/// Nothing unless a materialized view follows it (reads a table it keeps, or was made from its query), which a replace of `name`
+/// alone refuses for; then all that follow it, the plain views that read it too (`refusing_readers`).
+async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Result<(Vec<&'a Declared>, Vec<String>)> {
+    // (each by its own name, an EMIT FINAL view's too, whose entry is `{name}$open`, with the tables it keeps)
+    let views: BTreeMap<String, (Vec<String>, crate::views::View)> = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter()
+        .map(|(k, v)| (k[2..].trim_end_matches("$open").to_string(), (crate::ddl::view_tables(&k[2..], &v), v))).collect();
     let mut set = vec![name.to_string()];
     loop {
-        let mut more: Vec<String> = views.iter().filter(|(n, v)| !set.contains(n) && set.iter().any(|s| v.follows(s))).map(|(n, _)| n.clone()).collect();
+        let mut more: Vec<String> = vec![];
         for s in &set {
-            let plain = crate::ddl::refusing_readers(lake, s).await?.into_iter().filter(|r| r.starts_with("view "));
-            for r in plain.chain(crate::views::made_from(lake, s).await?) {
-                match crate::ddl::view_label(&r) {
-                    Some((_, v)) if !set.iter().chain(&more).any(|n| n == v) => more.push(v.to_string()),
-                    _ => {}
-                }
+            let mut kept: Vec<&String> = views.get(s).map(|(tables, _)| tables.iter().collect()).unwrap_or_default();
+            kept.extend((!kept.contains(&s)).then_some(s));
+            let mut found: Vec<String> = views.iter().filter(|(_, (_, v))| kept.iter().any(|t| v.follows(t))).map(|(n, _)| n.clone()).collect();
+            for t in kept {
+                let plain = crate::ddl::refusing_readers(lake, t).await?.into_iter().filter(|r| r.starts_with("view "));
+                let said: Vec<String> = plain.chain(crate::views::made_from(lake, t).await?).collect();
+                found.extend(said.iter().filter_map(|r| Some(crate::ddl::view_label(r)?.1.to_string())));
             }
+            more.extend(found.into_iter().filter(|n| !set.contains(n)));
         }
+        more.sort();
+        more.dedup();
         if more.is_empty() {
             break;
         }
         set.extend(more);
     }
     if !set[1..].iter().any(|n| views.contains_key(n)) {
-        return Ok(vec![]);
+        return Ok(Default::default());
     }
-    let mut out = vec![];
+    let (mut out, mut other) = (vec![], vec![]);
     for n in &set[1..] {
         match objects.iter().find(|d| d.name == *n && matches!(d.kind.word(), "materialized view" | "view")) {
             Some(d) => out.push(d),
             None if !views.contains_key(n) => {} // (a plain one reads what is there, by name)
-            None => bail!("{n} follows {name} and isn't in the project: declare it, or drop it first"),
+            None => other.push(n.clone()),
         }
     }
-    out.sort_by_key(|d| objects.iter().position(|o| o.name == d.name));
-    Ok(out)
+    out.sort_by_key(|d| objects.iter().position(|o| std::ptr::eq(o, *d)));
+    Ok((out, other))
 }
 
 /// The pruned steps in the order their drops go: each after every pruned object that reads it (a view before the table it reads,
@@ -1251,7 +1259,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
     }
     for (i, s) in steps.iter().filter(|s| s.mark != "▶" && s.mark != "!").enumerate() {
         if s.sql.len() > 1 && matches!(s.kind.as_str(), "view" | "materialized view") {
-            together(app, &s.sql, &values, &who, &format!("{job}:b{i}")).await.with_context(|| format!("{} {}", s.kind, s.name))?;
+            together(app, &s.sql, &values, &who, format!("{job}:b{i}")).await.with_context(|| format!("{} {}", s.kind, s.name))?;
         } else {
             for (j, sql) in s.sql.iter().enumerate() {
                 script(app, sql, &values, who.clone(), Some(format!("{job}:b{i}.{j}"))).await.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?;
@@ -1279,45 +1287,16 @@ async fn script(app: &App, sql: &str, values: &HashMap<String, Value>, who: Who,
     Box::pin(crate::statement::run_rows(app, req, crate::statement::How { job: job.as_deref(), ..crate::statement::How::NONE }, who)).await
 }
 
-/// Views made again together, each by its CREATE OR REPLACE, all of them or none (`Ddl::Remade`): the leader puts them back when
-/// one can't be made. One whose first run fails on the rows there is made by then: what they were is made again from here.
-async fn together(app: &App, sqls: &[String], values: &HashMap<String, Value>, who: &Who, job: &str) -> Result<()> {
-    let views = defined(app, sqls, values, who).await?;
-    let mut names: Vec<String> = views.iter().flat_map(crate::protect::objects_named).collect();
-    names.dedup(); // (a replace names its view twice)
-    let was = views_of(&app.lake, &names).await?;
-    let sent = crate::routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sqls.join(";\n"), remade(app, views, who, job.to_string())).await;
-    let Err(e) = sent else { return Ok(()) };
-    if views_of(&app.lake, &names).await? == was {
-        return Err(e);
-    }
-    let back = match defined(app, &was, &HashMap::new(), who).await {
-        Ok(views) => remade(app, views, who, format!("{job}.back")).await,
-        Err(b) => Err(b),
-    };
-    Err(match back {
-        Ok(_) => e,
-        Err(b) => e.context(format!("{} aren't back as they were ({b:#})", names.join(", "))),
-    })
-}
-
-/// The statements that make the views among `names` as they are, in that order.
-async fn views_of(lake: &Lake, names: &[String]) -> Result<Vec<String>> {
-    let now = current(lake).await?;
-    let view = |n: &String| ["view", "materialized view"].iter().find_map(|kind| now.get(&key(Kind::named(kind), n)));
-    Ok(names.iter().filter_map(view).map(|c| or_replace(&c.sql)).collect())
-}
-
-async fn defined(app: &App, sqls: &[String], values: &HashMap<String, Value>, who: &Who) -> Result<Vec<crate::ddl::Ddl>> {
+/// Views made again together, each by its CREATE OR REPLACE, all of them or none (`Ddl::Remade`): put back as they were when one
+/// can't be made, or its first run fails on the rows there.
+async fn together(app: &App, sqls: &[String], values: &HashMap<String, Value>, who: &Who, job: String) -> Result<Value> {
     let mut views = vec![];
     for sql in sqls {
-        views.push(crate::routines::defined(&app.lake, sql, values, &who.scope).await.with_context(|| first_line(sql))?);
+        let view = crate::authored::sent(sql, crate::routines::defined(&app.lake, sql, values, &who.scope)); // (kept as it is written)
+        views.push(view.await.with_context(|| first_line(sql))?);
     }
-    Ok(views)
-}
-
-async fn remade(app: &App, views: Vec<crate::ddl::Ddl>, who: &Who, job: String) -> Result<Value> {
-    crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Remade { views }]), Some(job), false, &who.asker()).await
+    let remade = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Remade { views, were: None }]);
+    crate::routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sqls.join(";\n"), crate::write::on_node_as(app, remade, Some(job), false, &who.asker())).await
 }
 
 /// The plan after the migrations ran: what remains of the one shown.

@@ -17282,8 +17282,8 @@ mod tests {
             };
             let as_is = || async {
                 let mut all: Vec<String> = crate::apply::current(&app.lake).await.unwrap().into_values().map(|c| c.sql).collect();
-                for v in ["pv", "mv", "mw", "top", "seen", "alone"] {
-                    all.push(run_sql(&app, &node, &format!("SELECT * FROM {v} ORDER BY 1")).await.unwrap());
+                for v in ["pv", "mv", "mw", "top", "seen", "alone", "each", "pondra.shares"] {
+                    all.push(run_sql(&app, &node, &format!("SELECT * FROM {v} ORDER BY 1, 2")).await.unwrap());
                 }
                 all.push(run_sql(&app, &node, "SELECT name, comment FROM pondra.objects WHERE comment IS NOT NULL ORDER BY name").await.unwrap());
                 all.push(run_sql(&app, &node, "SELECT object, name, comment FROM pondra.parts WHERE comment IS NOT NULL ORDER BY 1, 2").await.unwrap());
@@ -17291,7 +17291,8 @@ mod tests {
             };
             let first = "CREATE VIEW pv AS SELECT id, v FROM t WHERE v > 0;
                 -- what each id has
-                CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id, count(*) AS n FROM pv GROUP BY id;
+                CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id, /* its rows */ count(*) AS n FROM pv GROUP BY id;
+                CREATE MATERIALIZED VIEW each AS SELECT id, v FROM pv;
                 CREATE MATERIALIZED VIEW mw AS SELECT v, count(*) AS n FROM t GROUP BY v;
                 CREATE MATERIALIZED VIEW top AS SELECT mv.id, mv.n, mw.n AS w FROM mv JOIN mw ON mv.id = mw.v;
                 CREATE VIEW seen AS SELECT id, n FROM top;
@@ -17301,34 +17302,61 @@ mod tests {
             for said in ["MATERIALIZED VIEW mv IS 'ids'", "COLUMN mv.n IS 'rows'", "MATERIALIZED VIEW top IS 'both'", "VIEW seen IS 'shown'", "MATERIALIZED VIEW alone IS 'sums'"] {
                 run_sql(&app, &node, &format!("COMMENT ON {said}")).await.unwrap();
             }
+            for said in ["CREATE SHARE out", "ALTER SHARE out ADD TABLE each"] {
+                run_sql(&app, &node, said).await.unwrap();
+            }
             let comments = |all: &[String]| all[all.len() - 2..].to_vec();
             let was = as_is().await;
             assert!(comments(&was)[0].contains("both") && comments(&was)[1].contains("rows"), "{:?}", comments(&was));
 
-            // What can't be made changes nothing: the view changed, one that follows it, one no other follows, and one whose first run
-            // fails on a row there.
+            // What can't be made changes nothing: the view changed, one that follows it, one no other follows, one whose first run fails
+            // on a row there (with a column gone, whose comment is back too, and views made new), and the plain view others are made from.
             let more = first.replace("count(*) AS n FROM pv", "count(*) AS n, max(v) AS m FROM pv");
+            let fails = first.replace("count(*) AS n FROM pv", "count(*) AS n1, max(1 / (v - 3)) AS m FROM pv").replace("mv.n, mw.n AS w", "mv.n1 AS n, mw.n AS w");
             for (what, wrong) in [
                 ("the view", more.replace("max(v)", "max(vv)")),
                 ("what follows it", more.replace("SELECT mv.id, mv.n,", "SELECT mv.id, mv.n, mv.mm,")),
                 ("a view alone", first.replace("sum(v)", "sum(vv)")),
-                ("a row", first.replace("count(*) AS n FROM pv", "count(*) AS n, max(1 / (v - 3)) AS m FROM pv")),
+                ("a row", format!("{fails}CREATE VIEW newer AS SELECT id, m FROM mv;\nCREATE MATERIALIZED VIEW newest AS SELECT id, m FROM newer;\n")),
+                ("a row of the plain view", first.replace("SELECT id, v FROM t", "SELECT id, 1 / (v - 3) AS v FROM t")),
             ] {
                 let e = apply(&wrong).await.map(|a| a.to_string()).expect_err(what);
                 assert_eq!(as_is().await, was, "{what}: {e:#}");
             }
+
+            // Nor does what would lose rows, or what isn't in the project: one is told what to do first.
+            for (before, after, says) in [
+                ("CREATE MATERIALIZED VIEW byhand AS SELECT id FROM mv", "DROP MATERIALIZED VIEW byhand", "byhand follows mv and isn't in the project"),
+                ("ALTER MATERIALIZED VIEW top SUSPEND", "ALTER MATERIALIZED VIEW top RESUME", "ALTER MATERIALIZED VIEW top RESUME first"),
+            ] {
+                run_sql(&app, &node, before).await.unwrap();
+                let stood = as_is().await;
+                let e = format!("{:#}", apply(&more).await.map(|a| a.to_string()).expect_err(says));
+                assert!(e.contains(says), "{e}");
+                assert_eq!(as_is().await, stood, "{says}");
+                run_sql(&app, &node, after).await.unwrap();
+            }
+            assert_eq!(as_is().await, was);
 
             // A view, with a new one that reads what is new in it and one of its followers reading that.
             let more = format!("{more}CREATE VIEW newer AS SELECT id, m FROM mv;\n").replace("SELECT mv.id, mv.n,", "SELECT mv.id, newer.m, mv.n,").replace("FROM mv JOIN mw", "FROM mv JOIN newer USING (id) JOIN mw");
             let done = apply(&more).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT id, m, n, w FROM top ORDER BY id").await.unwrap(), "1 3 2 1\n2 1 1 1", "{done}");
             assert_eq!(comments(&as_is().await), comments(&was));
+            assert!(crate::apply::current(&app.lake).await.unwrap()["materialized view mv"].sql.contains("/* its rows */"), "kept as it is written");
             assert_eq!(apply(&more).await.unwrap()["steps"], serde_json::json!([]), "applied again, nothing changes");
 
             // Two views with one follower, and the plain view one of them was made from.
             let two = first.replace("count(*) AS n FROM pv", "count(*) AS n1 FROM pv").replace("SELECT v, count(*) AS n FROM t", "SELECT v, count(*) AS n2 FROM t").replace("mv.n, mw.n AS w", "mv.n1 AS n, mw.n2");
             apply(&two.replace("v > 0", "v > 2")).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT id, n, n2 FROM top ORDER BY id").await.unwrap(), "1 1 1");
+            assert_eq!(run_sql(&app, &node, "SELECT share, \"table\" FROM pondra.shares").await.unwrap(), "out each", "made again, and shared as it was");
+
+            // One made a plain view, another way round: what followed it is followed by it now.
+            let turned = first.replace("CREATE MATERIALIZED VIEW top AS SELECT mv.id, mv.n, mw.n AS w FROM mv JOIN mw ON mv.id = mw.v", "CREATE VIEW top AS SELECT id, n, 0 AS w FROM mv")
+                .replace("mv AS SELECT id, /* its rows */ count(*) AS n FROM pv", "mv AS SELECT id, count(*) AS n FROM pv WHERE v < 9");
+            apply(&turned).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM seen ORDER BY id").await.unwrap(), "1 2\n2 1");
             apply(first).await.unwrap();
             let back = as_is().await;
             assert_eq!(comments(&back)[0], comments(&was)[0]); // (mv.n's went with the column)

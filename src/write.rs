@@ -4351,17 +4351,34 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
             // told apart by their ops, `once_mark`. The staged view's steps keep the statement's, and are never marked)
             _ => sent_one(app, d.clone(), &format!("{job}#ddl{i}"), named, files, by).await,
         };
-        if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. } | crate::ddl::Ddl::Remade { .. }) {
-            let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
-        }
-        out = done?;
-        if let Err(e) = app.settle(&d).await {
-            return Err(Box::pin(crate::ddl::unmade(lake, &d, &out, job, &format!("{job}#ddl{i}"), e, move |s| sent_one(app, s, job, named, files, by))).await); // (a view its rows refuse: nothing is made)
-        }
+        out = Box::pin(made_ready(app, &d, done, Some(&format!("{job}#ddl{i}")), move |s| sent_one(app, s, job, named, files, by))).await?;
         breaking(lake, &mut out, &by.scope).await?;
         told(&out);
     }
     Ok(out)
+}
+
+/// `done`, what carrying `d` out answered, once what it made is ready (`App::settle`). Where the rows there refuse it, nothing is made:
+/// it is taken back through `send` (`ddl::unmade`; `of`: the job it was sent with). The leader does so for a statement that came to
+/// another node too (`peers::ddl_as`), as it alone knows that a view's first run fails.
+pub(crate) async fn made_ready<F, Fut>(app: &crate::app::App, d: &crate::ddl::Ddl, done: Result<Value>, of: Option<&str>, send: F) -> Result<Value>
+where
+    F: Fn(crate::ddl::Ddl) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let e = match done {
+        Ok(out) => match app.settle(d).await {
+            Ok(()) => return Ok(out),
+            Err(e) => crate::ddl::unmade(&app.lake, d, &out, of, e, send).await,
+        },
+        Err(e) => e,
+    };
+    if matches!(d, crate::ddl::Ddl::Replacing { .. } | crate::ddl::Ddl::Remade { .. }) {
+        // (a view put back is filled before the error answers, 12-09 audit H1: for a minute at most, as this node may not be told
+        // that it can't be)
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(60), app.settle(d)).await;
+    }
+    Err(e)
 }
 
 /// One DDL of a statement, carried out as `ddl_listed` says: here when this node leads, else posted to the leader, or sent through the
@@ -4471,11 +4488,12 @@ pub(crate) fn once_mark(job: Option<&str>, d: &crate::ddl::Ddl) -> Option<String
     let job = job.filter(|j| !j.is_empty())?;
     // (a refresh, a backup's or a restore's run, a location's move: `ddl_here` runs them outside the lake's lock, so a check
     // then a mark can't hold; they are records of their own. A pin, an unpin and a backup's take are renewals that never
-    // travel with a job: a frozen lake's catalog refuses their `p/` put. A staged step: its job's `sys::next` does the once)
+    // travel with a job: a frozen lake's catalog refuses their `p/` put. A staged step: its job's `sys::next` does the once.
+    // Views made again together, made once more, are as they were made; and put back, they are to be made again)
     // (a CTAS's undo, `made_drop`: `made_by` keeps it to the table its job made, so it runs again; a mark would answer a
     // retried statement's second undo as done and leave the table it made again, 12-13 audit L1)
     if matches!(d, Ddl::Refresh { .. } | Ddl::RefreshView { .. } | Ddl::SetLocation { .. } | Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. }
-        | Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Staged { .. } | Ddl::DropTable { made_by: Some(_), .. })
+        | Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Staged { .. } | Ddl::Remade { .. } | Ddl::DropTable { made_by: Some(_), .. })
     {
         return None;
     }

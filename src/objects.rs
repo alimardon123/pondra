@@ -984,6 +984,21 @@ fn moved_key(prefix: &str, rest: &str, family: &str, from: &str, to: &str) -> Op
     }
 }
 
+/// The catalog's entries beside relations `names` that go when they do (`follow`, `index::follow`): what is said of them and of
+/// their columns, and their indexes.
+pub(crate) async fn beside(lake: &Lake, names: &[String]) -> Result<Vec<(String, Value)>> {
+    let mut out = vec![];
+    for prefix in ["cm/", "ab/", "ix/"] {
+        for (k, v) in lake.cat.scan::<Value>(prefix, &format!("{}0", prefix.trim_end_matches('/'))).await? {
+            let of = |n: &String| moved_key(prefix, &k[prefix.len()..], "relation", n, n).is_some() || prefix == "ix/" && v["table"] == n.as_str();
+            if names.iter().any(of) {
+                out.push((k, v));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// After a drop or a rename (`out`: what it answered): comments follow a renamed table or view, and
 /// go with what is gone. (One commit after the statement's own; until then a comment on what
 /// went is only left over, never shown: `list` reads comments by what is there.)
