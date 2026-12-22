@@ -274,3 +274,67 @@ fn windows_in_turn(e: &Expr) -> bool {
 
 /// Whether a window function sorts its rows.
 fn sorts(e: &Expr) -> bool { matches!(unnamed(e), Expr::WindowFunction(f) if !(f.params.order_by.is_empty() && f.params.partition_by.is_empty())) }
+
+#[cfg(test)]
+mod tests {
+    use datafusion::logical_expr::LogicalPlan;
+    use datafusion::prelude::SessionContext;
+    use std::sync::Arc;
+
+    async fn tables() -> SessionContext {
+        let ctx = crate::engine::session(Default::default(), Arc::new(Default::default()));
+        ctx.sql("CREATE TABLE t (a BIGINT, b BIGINT, g TEXT) AS VALUES (3, 1, 'x'), (1, 2, 'y'), (2, 3, 'x')").await.unwrap().collect().await.unwrap();
+        ctx
+    }
+
+    async fn planned(ctx: &SessionContext, sql: &str) -> LogicalPlan { crate::engine::planned(ctx, sql).await.unwrap() }
+
+    fn sorts(plan: &LogicalPlan) -> usize { plan.display_indent().to_string().matches("Sort:").count() }
+
+    /// What reads rows in turn is given its input's order, by the column's name where the subquery selects it, by a hidden
+    /// one where it doesn't, and the sort itself goes.
+    #[tokio::test]
+    async fn what_reads_rows_in_turn_is_given_their_order() {
+        let ctx = tables().await;
+        for (sql, said) in [
+            ("SELECT array_agg(a) AS l FROM (SELECT a FROM t ORDER BY a DESC) q", "ORDER BY [q.a DESC NULLS FIRST]"),
+            ("SELECT array_agg(a) AS l FROM (SELECT a FROM t ORDER BY b) q", "ORDER BY [q.__pondra_order_0 ASC NULLS LAST]"),
+            ("SELECT g, string_agg(a::text, ',') AS l FROM (SELECT * FROM t ORDER BY a) q WHERE b > 1 GROUP BY g", "ORDER BY [q.a ASC NULLS LAST]"),
+            ("SELECT row_number() OVER () AS n FROM (SELECT a FROM t ORDER BY a) q", "row_number() ORDER BY [q.a ASC NULLS LAST]"),
+        ] {
+            let plan = planned(&ctx, sql).await;
+            assert!(plan.display_indent().to_string().contains(said), "{sql}\n{plan}");
+            // (a window's rows come out in turn themselves, so its input's sort stays for them)
+            assert_eq!(sorts(&plan), usize::from(sql.contains("OVER")), "{sql}\n{plan}");
+        }
+    }
+
+    /// A statement's columns are named as they were, whatever its aggregates and windows are given.
+    #[tokio::test]
+    async fn a_column_keeps_its_name() {
+        let ctx = tables().await;
+        for sql in ["SELECT array_agg(a), count(*), lag(count(*)) OVER () FROM (SELECT a FROM t ORDER BY b) q", "SELECT *, row_number() OVER (), sum(a) OVER () FROM (SELECT * FROM t ORDER BY b) q"] {
+            let plan = planned(&ctx, sql).await;
+            let named = ctx.state().create_logical_plan(sql).await.unwrap();
+            assert_eq!(plan.schema().field_names(), named.schema().field_names(), "{sql}");
+        }
+    }
+
+    /// An order nothing reads is dropped, as DataFusion drops it, and the statement's own answer and a LIMIT's rows keep theirs.
+    #[tokio::test]
+    async fn an_order_nothing_reads_is_dropped() {
+        let ctx = tables().await;
+        for (sql, left) in [
+            ("SELECT count(*), sum(a) FROM (SELECT a FROM t ORDER BY a) q", 0),
+            ("SELECT x.a FROM (SELECT a FROM t ORDER BY a) x JOIN (SELECT a FROM t ORDER BY a) y ON x.a = y.a", 0),
+            ("SELECT DISTINCT a FROM (SELECT a FROM t ORDER BY a) q", 0),
+            ("SELECT a FROM t WHERE a IN (SELECT a FROM t ORDER BY b)", 0),
+            ("SELECT a FROM (SELECT a FROM t ORDER BY a) q ORDER BY a DESC", 1),
+            ("SELECT a + 1 FROM (SELECT a FROM t ORDER BY a) q WHERE a > 1", 1),
+            ("SELECT sum(a) FROM (SELECT a FROM t ORDER BY a LIMIT 2) q", 1),
+        ] {
+            let plan = planned(&ctx, sql).await;
+            assert_eq!(sorts(&plan), left, "{sql}\n{plan}");
+        }
+    }
+}
