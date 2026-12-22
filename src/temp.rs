@@ -207,7 +207,7 @@ impl Named {
         let mut x = Session { settings, tuned: true, ..Default::default() }; // (a name with a dot among them is an extension's)
         (x.pinned, x.zone) = (crate::set::pins(&x), crate::set::zone_of(&x));
         let all = Mutex::new([(SENT.to_string(), x)].into_iter().collect());
-        Named { name: SENT.into(), at: Arc::new(Sessions { all, ..Default::default() }) }
+        Named::new(SENT.into(), Arc::new(Sessions { all, ..Default::default() }))
     }
 }
 

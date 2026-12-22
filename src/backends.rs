@@ -191,7 +191,7 @@ impl Connection {
     fn activity(&self, scope: &Scope, database: &impl Fn(&Scope) -> Option<String>) -> Activity {
         let (of, sessions) = (&self.of, self.of.sessions.upgrade());
         let application = sessions.as_ref().and_then(|at| crate::set::shown_by(at, &of.session, "application_name")).unwrap_or_default();
-        let named = sessions.clone().map(|at| crate::temp::Named { name: of.session.clone(), at });
+        let named = sessions.clone().map(|at| crate::temp::Named::new(of.session.clone(), at));
         let database = crate::temp::SESSION.sync_scope(named, || database(&of.scope));
         let seen = self.is_open_to(scope).then(|| {
             let wall = |at: Instant| crate::clock::wall_us() as i64 - at.elapsed().as_micros() as i64;

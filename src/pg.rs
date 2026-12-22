@@ -116,16 +116,12 @@ impl Door {
     /// A connection to the node's own port, served on a task of the node's.
     pub fn take(&self, socket: tokio::net::TcpStream) { self.take_from(socket, None) }
 
-    /// Its node, for a test's other door to it.
-    #[cfg(test)]
-    pub(crate) fn app(&self) -> App { self.app.clone() }
-
     /// Its node's lake: what the sim holds a running statement's reading of (`sim::Cluster::reading`).
     #[cfg(any(test, feature = "sim"))]
     pub(crate) fn lake(&self) -> &Arc<crate::store::Lake> { &self.app.lake }
 
     /// Its node's app, whose sequencer and lock a test holds a commit back with.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn app(&self) -> &App { &self.app }
 
     /// A connection its host passed on over this machine's loopback (Windows has no pair of sockets), `peer` its client's.

@@ -2500,7 +2500,7 @@ mod tests {
     async fn a_client_past_the_most_is_refused() {
         let first = Wire::open().await;
         let registry = pg::cancels_among(&Arc::new(crate::backends::Places::of(2)));
-        let door = Arc::new(pg::Door::new(first.door.app(), None, crate::tls::listening(), registry));
+        let door = Arc::new(pg::Door::new(first.door.app().clone(), None, crate::tls::listening(), registry));
         let (mut one, two) = (Wire::enter(door.clone(), first.marks.clone(), "a").await, Wire::enter(door.clone(), first.marks.clone(), "b").await);
         let hello = b"\0\x03\0\0user\0c\0\0";
         let said = Wire::knock(door.clone(), first.marks.clone(), hello).await.until(END).await;

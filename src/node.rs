@@ -3832,7 +3832,7 @@ mod tests {
     /// What `write::change_for` says of its session in a change for `lake`'s leader, `sets` each set there by `set_config`: the
     /// settings of the request, or the refusal's SQLSTATE and words.
     async fn change_says(lake: &crate::store::Lake, sets: &[(&str, &str)], sql: &str) -> Result<Vec<(String, String)>, (String, String)> {
-        let session = crate::temp::Named { name: "asks".into(), at: Default::default() };
+        let session = crate::temp::Named::new("asks".into(), Default::default());
         let asked = async {
             for (n, v) in sets {
                 crate::set::config(n, Some(v.to_string()), false).unwrap();
