@@ -2858,6 +2858,25 @@ mod tests {
         wire.close();
     }
 
+    /// A parameter's default that calls another function is a value like one the call gives, where the function is STRICT too,
+    /// whose own look at its arguments (is any NULL?) read it before that function was put in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_default_that_calls_a_function_is_taken_by_a_strict_one() {
+        let mut wire = Wire::open().await;
+        for sql in [
+            "CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT LANGUAGE sql AS 'select x * 2'",
+            "CREATE FUNCTION plus(x BIGINT, y BIGINT DEFAULT twice(3)) RETURNS BIGINT LANGUAGE sql STRICT AS 'select x + y'",
+            "CREATE FUNCTION again(x BIGINT DEFAULT plus(1)) RETURNS BIGINT LANGUAGE sql STRICT AS 'select x'",
+        ] {
+            wire.sql(sql).await;
+        }
+        for (sql, said) in [("SELECT plus(1)", "7"), ("SELECT plus(1, twice(1))", "3"), ("SELECT plus(NULL) IS NULL", "t"), ("SELECT plus(1, NULL) IS NULL", "t"), ("SELECT again()", "7")] {
+            assert_eq!(wire.sql(sql).await, [said], "{sql}");
+        }
+        wire.close();
+    }
+
     /// A SHOW's and an EXPLAIN's rows end in their word alone, as Postgres's, by either protocol; and an error and a notice say
     /// how grave they are in the field no server translates too (`V`), which postgres.js reads.
     #[cfg(unix)]
