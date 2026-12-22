@@ -57,6 +57,8 @@ pub struct Split {
     /// What the partial table adds up, after its keys: each column's aggregate call, its name and its merge kind
     /// (`merged`'s), in the partial query's order.
     pub columns: Vec<(String, String, &'static str)>,
+    /// How many GROUP BY keys the partial query has: its first columns, grouped by position.
+    pub keys: usize,
     finish: ast::Query,
 }
 
@@ -82,6 +84,15 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     // Each GROUP BY item: one the SELECT names (by alias, position or the same text), or a key of
     // its own, named as its column if it is one.
     let mut key = vec![all_keys; items.len()];
+    // (under DISTINCT, an item that repeats an earlier one's text is that column again: no key of its own, or the partial
+    // table would keep one value twice as two keys; its finish reads the earlier column, `twin`)
+    let mut twin: Vec<Option<usize>> = vec![None; items.len()];
+    if all_keys {
+        for i in 0..items.len() {
+            twin[i] = (0..i).find(|&j| items[j].to_string() == items[i].to_string());
+            key[i] = twin[i].is_none();
+        }
+    }
     let mut hidden: Vec<(ast::Expr, String)> = vec![];
     for g in by {
         let at = match g {
@@ -147,7 +158,12 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     let mut out = vec![];
     for (i, e) in items.iter().enumerate() {
         let shown = ast::Ident::with_quote('"', names[i].clone());
-        let expr = if key[i] { ast::Expr::Identifier(shown.clone()) } else { finish_of(e)? };
+        // (a repeated item is an aggregate-free expression of its earlier twin's column: `finish_of` is not for it)
+        let expr = match (twin[i], key[i]) {
+            (Some(j), _) => ast::Expr::Identifier(ast::Ident::with_quote('"', names[j].clone())),
+            (None, true) => ast::Expr::Identifier(shown.clone()),
+            (None, false) => finish_of(e)?,
+        };
         out.push(ast::SelectItem::ExprWithAlias { expr, alias: shown });
     }
     let having = s.having.as_ref().map(&mut finish_of).transpose()?;
@@ -178,7 +194,7 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     let ordered = q.order_by.is_some() || q.limit_clause.is_some() || q.fetch.is_some();
     let columns = parts.columns.iter().map(|(call, n, kind)| (crate::text::print(call), n.clone(), *kind)).collect();
     let parts = parts.columns.iter().any(|(_, _, kind)| [crate::fvar::MEAN_PARTS, crate::fvar::VAR_PARTS].contains(kind));
-    Ok(Some(Split { partial: crate::text::print(&partial), ordered, parts, columns, finish }))
+    Ok(Some(Split { partial: crate::text::print(&partial), ordered, parts, columns, keys, finish }))
 }
 
 /// Whether `e` calls an aggregate or a window function: a DISTINCT over it is not a GROUP BY of what it selects.
@@ -602,6 +618,19 @@ mod tests {
         assert!(split_of("SELECT DISTINCT count(*) AS n FROM o", &["n"]).is_none(), "one row: not a GROUP BY");
         assert!(split_of("SELECT DISTINCT g, row_number() OVER (ORDER BY x) AS r FROM o", &["g", "r"]).is_none());
         assert!(split_of("SELECT DISTINCT ON (g) g, x FROM o", &["g", "x"]).is_none(), "DISTINCT ON keeps one row of each: not a GROUP BY");
+    }
+
+    #[test]
+    fn a_distinct_keeps_each_value_once() {
+        // (views-4: `q AS c0, q AS c1` is one key, and the repeat reads its column; kept twice, the partial table showed a
+        // hidden `__count` to every read and refused every DELETE)
+        let (partial, finish) = split_of("SELECT DISTINCT q AS c0, q AS c1 FROM b", &["c0", "c1"]).unwrap();
+        assert_eq!(partial, "SELECT q AS \"c0\", count(*) AS \"__count\" FROM b GROUP BY 1");
+        assert_eq!(finish, "SELECT \"c0\" AS \"c0\", \"c0\" AS \"c1\" FROM __partial");
+        // (a constant and an expression, each twice: one key apiece)
+        let (partial, finish) = split_of("SELECT DISTINCT q, q + 1 AS a, q + 1 AS b, 1 AS c, 1 AS d FROM t", &["q", "a", "b", "c", "d"]).unwrap();
+        assert!(partial.ends_with("GROUP BY 1, 2, 3"), "{partial}");
+        assert!(finish.ends_with("\"a\" AS \"b\", \"c\" AS \"c\", \"c\" AS \"d\" FROM __partial"), "{finish}");
     }
 
     #[test]

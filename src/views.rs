@@ -1421,6 +1421,15 @@ pub(crate) async fn unlooked(lake: &Lake, name: &str, v: &View) -> Result<Vec<(S
     Ok(puts)
 }
 
+/// How many expressions a planned query groups by: the first aggregate's on its way down (a split's partial query is a
+/// projection over its one GROUP BY), `None` where there is none.
+fn grouped_by(plan: &LogicalPlan) -> Option<usize> {
+    match plan {
+        LogicalPlan::Aggregate(a) => Some(a.group_expr.len()),
+        _ => plan.inputs().first().and_then(|p| grouped_by(p)),
+    }
+}
+
 /// A GROUP BY query whose answers need a last step, split (`finish.rs`): the query its table keeps,
 /// planned; how reads finish it, each column as the query types it; and whether it orders or cuts
 /// its answers (ORDER BY, LIMIT).
@@ -1436,6 +1445,11 @@ pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionCont
     }
     let planned = crate::sys::planned(&split.partial)?;
     let partial = crate::engine::sql(&session_for(lake, &planned, "", None, scope).await?, &planned).await?.logical_plan().clone();
+    // (one column written two ways (`q, b.q`; `q, Q`) is two keys of the split, which the planner groups as one: the partial
+    // rows then lack a column per key, so the view is kept whole, as a query that can't be split is)
+    if grouped_by(&partial).is_some_and(|n| n < split.keys) {
+        return Ok(None);
+    }
     let schema = std::sync::Arc::new(crate::query::run_schema(ctx, &partial)?.as_arrow().clone());
     let decimal = |c: &str| schema.field_with_name(c).is_ok_and(|f| matches!(f.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..)));
     // (planned over an empty table of the partial rows: a column typed otherwise than the query's is cast)
