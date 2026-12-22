@@ -1474,7 +1474,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     }
     if takes_apart(sql) {
         // (its first word first: any other statement builds no `steps` future and clones no `Who` here, S3)
-        if let Some(steps) = Box::pin(steps(app, sql, who.clone())).await? {
+        if let Some(steps) = Box::pin(steps(app, sql, who.clone(), job.as_deref())).await? {
             return Box::pin(run_steps(app, steps, who, job)).await; // (several statements: an ALTER's actions, a DROP's views)
         }
     }
@@ -1525,11 +1525,23 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
 /// A statement Postgres does in one go that is taken one part at a time, each part a statement of its
 /// own, with its notice: `ALTER TABLE t a1, a2` and `DROP TABLE t CASCADE` (the views that read it, deepest
 /// first, then it). The parts run as one where they can (`run_steps`). None: `sql` is neither.
-async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Option<String>)>>> {
+async fn steps(app: &App, sql: &str, who: Who, job: Option<&str>) -> Result<Option<Vec<(String, Option<String>)>>> {
     let parts = match verb(sql) {
         v if v.eq_ignore_ascii_case("alter") => alter_steps(sql),
         // (a DROP SCHEMA … CASCADE with nothing outside to drop is one step, its own DROP: that one goes to `write::parse`, not here again)
-        v if v.eq_ignore_ascii_case("drop") => cascade_steps(&app.lake, sql).await?.filter(|p| p.len() > 1 || !schema_cascade(sql)),
+        v if v.eq_ignore_ascii_case("drop") => {
+            // (sent again under its job once its own DROP had run, or begun to: what read the object went before it, and what
+            // reads one of its name now was made since. So its own DROP alone, whose marks say what it did)
+            let apart = match job {
+                Some(j) => crate::write::ran_apart(&app.lake, &part_of(j, 0)).await?,
+                None => false,
+            };
+            let done = apart || match job {
+                Some(j) if schema_cascade(sql) => crate::write::ran(&app.lake, &one_part(sql)?, j).await?,
+                _ => false,
+            };
+            cascade_steps(&app.lake, sql, !done).await?.filter(|p| apart || p.len() > 1 || !schema_cascade(sql))
+        }
         _ => None,
     };
     let Some(parts) = parts else { return Ok(None) };
@@ -1601,12 +1613,13 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
 
 /// `DROP TABLE t CASCADE` / `DROP VIEW v CASCADE` / `DROP MATERIALIZED VIEW m CASCADE` / `DROP FUNCTION f CASCADE` (and
 /// PROCEDURE), of one or several: the views that read or call what it drops, each after the views that read them (Postgres's
-/// order), then what it names. A task that reads or calls it can't be dropped by this statement, and says so before anything runs.
-async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Option<String>)>>> {
+/// order), then what it names, alone where `readers` is false. A task that reads or calls it can't be dropped by this
+/// statement, and says so before anything runs.
+async fn cascade_steps(lake: &Lake, sql: &str, readers: bool) -> Result<Option<Vec<(String, Option<String>)>>> {
     let Ok(stmts) = crate::parsed::once(sql) else { return Ok(None) };
     if let [Statement::Drop { object_type: ast::ObjectType::Schema, if_exists, names, cascade: true, .. }] = &stmts[..] {
         let [name] = &names[..] else { return Ok(None) };
-        return schema_steps(lake, name, *if_exists).await;
+        return schema_steps(lake, name, *if_exists, readers).await;
     }
     // (the objects as the statement names them, `IF EXISTS`, the DROP it ends with, and whether it is of functions: their callers, not
     // their readers)
@@ -1633,6 +1646,7 @@ async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Opt
     for name in names {
         let Some(local) = crate::ddl::local(lake, &crate::text::object(name)) else { return Ok(None) }; // (another lake's: its own path)
         let readers = match function {
+            _ if !readers => vec![],
             true => crate::ddl::callers(lake, &local).await?,
             false => crate::ddl::refusing_readers(lake, &local).await?,
         };
@@ -1654,12 +1668,12 @@ async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Opt
 /// `DROP SCHEMA s CASCADE` (M13b): the views and materialized views outside `s` that read its objects (`ddl::read_from_outside`),
 /// deepest first (`views_reading`), then the schema's own DROP, which takes its objects with no refusal. A reader that isn't a
 /// view (a streaming task) refuses it before anything runs. `public` isn't taken apart: its own DROP refuses it.
-async fn schema_steps(lake: &Lake, name: &ast::ObjectName, if_exists: bool) -> Result<Option<Vec<(String, Option<String>)>>> {
+async fn schema_steps(lake: &Lake, name: &ast::ObjectName, if_exists: bool, readers: bool) -> Result<Option<Vec<(String, Option<String>)>>> {
     let s = crate::text::object(name);
     if s == crate::text::PUBLIC {
         return Ok(None);
     }
-    let readers = crate::ddl::read_from_outside(lake, &s).await?;
+    let readers = if readers { crate::ddl::read_from_outside(lake, &s).await? } else { vec![] };
     let mut out = vec![];
     views_reading(lake, &s, readers, "reads", 0, &mut out).await?;
     let ifx = if if_exists { "IF EXISTS " } else { "" };
@@ -1683,7 +1697,7 @@ pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Opt
     if !(verb(rest).eq_ignore_ascii_case("drop") && several(rest)) {
         return Ok(None);
     }
-    let Some(parts) = cascade_steps(lake, rest).await? else {
+    let Some(parts) = cascade_steps(lake, rest, true).await? else {
         return Err(crate::codes::coded("0A000", "EXPLAIN DROP … CASCADE takes tables, views, materialized views, functions or one schema of this lake"));
     };
     let (mut rows, mut object, mut hidden) = (vec![], String::new(), false);
@@ -1740,7 +1754,7 @@ async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str,
 }
 
 /// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (SET NOT NULL,
-/// a constraint, a view's DROP), one after another, each with its own job part (`{job}:{i}`). Each has its notice.
+/// a constraint, a view's DROP), one after another, each with its own job part (`part_of`). Each has its notice.
 async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Answer> {
     let mut last = None;
     let all = || async {
@@ -1762,10 +1776,14 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
         if let Some(n) = notice {
             heard(crate::answer::Notice::notice(n.as_str()));
         }
-        last = Some(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")), true).await?);
+        last = Some(one_of(app, step, who.clone(), job.as_ref().map(|j| part_of(j, steps.len() - 1 - i)), true).await?);
     }
     last.context("no statement to run")
 }
+
+/// The job of a step that `after` others follow (`run_steps`). Counted from the last, which is always the DROP the statement
+/// says: how many readers go before it is another number when the statement is sent again.
+fn part_of(job: &str, after: usize) -> String { format!("{job}:-{after}") }
 
 /// A script's statements, each in turn; the last one's outcome. With a `job`, each gets its own
 /// (`{job}:{i}`): the script run again with the same job applies each write once.
