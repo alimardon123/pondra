@@ -838,7 +838,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                     let g = Grant { privilege: p.clone(), on: on.clone(), columns: if *p == Privilege::Select { columns.clone() } else { vec![] }, rows: rows.clone() };
                     // (the newest grant of it with this filter stands, its columns replaced; one with another filter, or
                     // none, is its own grant: the rows of each are read)
-                    u.grants.retain(|x| !(x.privilege == g.privilege && x.on == g.on && x.rows == g.rows));
+                    u.grants.retain(|x| !(x.privilege == g.privilege && x.on == g.on && crate::row_filter::same(x.rows.as_deref(), g.rows.as_deref())));
                     u.grants.push(g);
                 }
                 puts.push(put(n, &u));
@@ -855,7 +855,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 for p in &privileges {
                     // (some columns: out of a grant of some columns; none named: the grant goes. `WHERE c`: only the grant
                     // whose filter is `c`, as kept; none: every grant of it, whatever its filter)
-                    u.grants.retain_mut(|x| match x.privilege == *p && x.on == on && (rows.is_none() || x.rows == rows) {
+                    u.grants.retain_mut(|x| match x.privilege == *p && x.on == on && (rows.is_none() || crate::row_filter::same(x.rows.as_deref(), rows.as_deref())) {
                         false => true,
                         true if columns.is_empty() || x.columns.is_empty() => !columns.is_empty(),
                         true => x.without_columns(&columns),
