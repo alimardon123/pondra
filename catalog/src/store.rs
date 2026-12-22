@@ -1190,6 +1190,18 @@ impl TableMeta {
     /// marks a schema of stored names by.
     pub fn held_of(&self, stored: &str) -> Option<&str> { self.list().columns.iter().find(|c| c.stored_name() == stored).and_then(|c| c.held.as_deref()) }
 
+    /// `b`, its columns under SQL's names, each of a type whose storage isn't text marked as one (`column_types::parsing`), so an answer
+    /// shows its text: a row read by its key or from the log has the table's plain schema. A table of no such type: `b` as it came.
+    pub fn marked(&self, b: RecordBatch) -> Result<RecordBatch> {
+        fn held<'a>(columns: &'a [Col], name: &str) -> Option<&'a str> { columns.iter().find(|c| !c.dropped && c.name == name).and_then(|c| c.held.as_deref()) }
+        let columns = &self.list().columns;
+        if columns.iter().all(|c| c.held.is_none()) {
+            return Ok(b);
+        }
+        let schema = crate::column_types::parsing(b.schema(), |name| held(columns, name));
+        Ok(b.with_schema(schema)?)
+    }
+
     /// The stored columns, taken out of an entry made for the purpose (`described`, `with_sys`).
     pub fn into_columns(self) -> Vec<(String, String)> { self.record.list.columns.into_iter().map(|c| (c.stored.unwrap_or(c.name), c.dtype)).collect() }
 

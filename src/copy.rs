@@ -10,9 +10,24 @@ use crate::store::{json, producer_key, table_key, Lake, TableMeta, QUIET};
 use crate::write::Stmt;
 use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::Session;
+use datafusion::common::runtime::SpawnedTask;
+use datafusion::common::Statistics;
 use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::file_format::write::demux::DemuxedStreamReceiver;
+use datafusion::datasource::file_format::write::{orchestration::spawn_writer_tasks_and_join, BatchSerializer};
+use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::datasource::physical_plan::{FileScanConfig, FileSink, FileSinkConfig, FileSource};
+use datafusion::datasource::sink::{DataSink, DataSinkExec};
+use datafusion::datasource::table_schema::TableSchema;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::object_store::{ObjectMeta, ObjectStore};
+use datafusion::physical_expr::LexRequirement;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use datafusion::prelude::DataFrame;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
@@ -74,9 +89,9 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         return copy_to(lake, df, to, options, scope).await; // (rows as records: a topic's; not retried, as records sent are sent)
     }
     ensure!(!options.contains_key("key"), "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')");
-    let format = match options.get("format") {
-        Some(f) => f.to_lowercase(),
-        None => format_of(to.trim_end_matches('/'), &formats).map(|f| f.0).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg, or a format an installed extension adds)"))?,
+    let (format, named) = match options.get("format") {
+        Some(f) => (f.to_lowercase(), BTreeMap::new()),
+        None => format_of(to.trim_end_matches('/'), &formats).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg, or a format an installed extension adds)"))?,
     };
     if crate::table_formats::is(&format) {
         crate::table_formats::may(to.trim_end_matches('/'), &format, crate::table_formats::Ability::CopyTo)?; // (11-14 audit L8)
@@ -115,6 +130,10 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     // A CSV or JSON file is compressed as COMPRESSION says, or as the name's ending says (`out.csv.gz`). Named here, before a
     // folder that holds files is emptied, so a name the writer can't take is refused with the folder as it was.
     let mut options = options.clone();
+    // (a name ending .tsv is read by tabs (`format_of`), so its file is written by them, unless the statement names a delimiter)
+    if let Some(tab) = named.get("delim").filter(|_| !to.ends_with('/') && !["partition_by", "delimiter", "delim", "sep"].iter().any(|k| options.contains_key(*k))) {
+        options.insert("delim".into(), tab.clone());
+    }
     if text {
         if let Some(c) = options.get("compression").cloned().or_else(|| compression_of(to).map(String::from)) {
             compression_named(&c)?;
@@ -240,9 +259,10 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
         let text = |c: &String| coalesce(vec![cast(ident(c), datafusion::arrow::datatypes::DataType::Utf8), lit(NULL_FOLDER)]).alias(c);
         df = df.select(names.iter().map(|c| if t.partition.contains(c) { text(c) } else { ident(c) }).collect::<Vec<_>>())?;
     }
-    let write = DataFrameWriteOptions::new().with_single_file_output(!t.folder()).with_partition_by(t.partition.clone());
     let out = match t.format.as_str() {
         "parquet" => {
+            let write = DataFrameWriteOptions::new().with_single_file_output(!t.folder()).with_partition_by(t.partition.clone());
+            let df = as_parquet(df)?;
             let mut parquet = own(datafusion::common::config::TableParquetOptions::default(), "parquet", options)?;
             if let Some(c) = options.get("compression") {
                 let level = regex::Regex::new(r"^(zstd|gzip|brotli)\(\d+\)$").expect("a regex");
@@ -263,15 +283,26 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
         "json" => {
             let mut json = own(datafusion::common::config::JsonOptions::default(), "json", options)?;
             json.compression = compression_in(options)?;
-            df.write_json(&t.to, write, Some(json)).await?
+            let level = json.compression_level;
+            let of = Arc::new(datafusion::datasource::file_format::json::JsonFormat::default().with_options(json));
+            write_as(df, Arc::new(TextFormat { of, rows: Rows::Json, level }), &t.to, !t.folder(), t.partition.clone()).await?
         }
         "csv" => {
-            let mut csv = own(datafusion::common::config::CsvOptions::default(), "csv", options)?.with_has_header(options.get("header").is_none_or(|h| !h.eq_ignore_ascii_case("false")));
+            let header = options.get("header").is_none_or(|h| !h.eq_ignore_ascii_case("false"));
+            let mut csv = own(datafusion::common::config::CsvOptions::default(), "csv", options)?.with_has_header(header);
             csv.compression = compression_in(options)?;
             if let Some(d) = options.get("delimiter").or(options.get("delim")).or(options.get("sep")) {
                 csv = csv.with_delimiter(d.bytes().next().filter(|_| d.len() == 1).context("DELIMITER is one character")?);
             }
-            df.write_csv(&t.to, write, Some(csv)).await?
+            // (the rows as an answer's are written, unless the statement gives DataFusion's CSV options: those are arrow-csv's)
+            let ours = options.keys().all(|k| KNOWN.contains(&k.as_str()) || k == "compression_level");
+            let rows = match ours {
+                true => Rows::Csv { header, delimiter: csv.delimiter },
+                false => Rows::Theirs(Box::new(datafusion::common::file_options::csv_writer::CsvWriterOptions::try_from(&csv)?.writer_options)),
+            };
+            let level = csv.compression_level;
+            let of = Arc::new(datafusion::datasource::file_format::csv::CsvFormat::default().with_options(csv));
+            write_as(df, Arc::new(TextFormat { of, rows, level }), &t.to, !t.folder(), t.partition.clone()).await?
         }
         "arrow" => {
             // (Arrow's file format, as DataFrame's write_json writes JSON)
@@ -294,8 +325,26 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
     Ok(out.iter().map(|b| b.column(0).as_primitive::<datafusion::arrow::datatypes::UInt64Type>().iter().flatten().sum::<u64>()).sum())
 }
 
+/// `df` with each column a Parquet file can't say as its text: an interval (`answer::storable_type`), and a type whose storage isn't text (an
+/// INET's 17 bytes, which no other reader knows). Nearly every query has none, and is as it was.
+fn as_parquet(df: DataFrame) -> Result<DataFrame> {
+    use datafusion::prelude::{cast, Expr};
+    let kept = |f: &datafusion::arrow::datatypes::FieldRef| match crate::column_types::show_of(f).is_some() && !f.data_type().is_nested() {
+        true => DataType::Utf8,
+        false => crate::answer::storable_type(f.data_type()),
+    };
+    if df.schema().fields().iter().all(|f| kept(f) == *f.data_type()) {
+        return Ok(df);
+    }
+    let columns: Vec<Expr> = df.schema().iter().map(|(table, f)| match kept(f) {
+        t if t == *f.data_type() => Expr::from((table, f)),
+        t => cast(Expr::from((table, f)), t).alias(f.name()),
+    }).collect();
+    Ok(df.select(columns)?)
+}
+
 /// A query's rows written to `to` in a format a session makes (an installed extension's: `ext_names::file_format`, made for
-/// the write's options), by DataFusion's COPY: one file, or a folder of them (`single`: false), in `partition` folders by value. Its
+/// the write's options, or `TextFormat`), by DataFusion's COPY: one file, or a folder of them (`single`: false), in `partition` folders by value. Its
 /// answer: how many rows, as the built-in formats' COPY gives it.
 async fn write_as(df: DataFrame, format: Arc<dyn datafusion::datasource::file_format::FileFormat>, to: &str, single: bool, partition: Vec<String>) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
     let (state, plan) = df.into_parts();
@@ -316,6 +365,92 @@ impl datafusion::datasource::file_format::FileFormatFactory for Factory {
     fn create(&self, _: &dyn datafusion::catalog::Session, _: &std::collections::HashMap<String, String>) -> datafusion::error::Result<Arc<dyn datafusion::datasource::file_format::FileFormat>> { Ok(self.0.clone()) }
 
     fn default(&self) -> Arc<dyn datafusion::datasource::file_format::FileFormat> { self.0.clone() }
+}
+
+/// How COPY writes the rows of a CSV or JSON file: as an answer's are written (`answer::json_file`, `answer::csv_rows`), or by arrow-csv with
+/// its own options, where the statement gives one (QUOTE_STYLE, DATE_FORMAT, NULL_VALUE, …).
+#[derive(Clone, Debug)]
+enum Rows {
+    Json,
+    Csv { header: bool, delimiter: u8 },
+    Theirs(Box<datafusion::arrow::csv::WriterBuilder>),
+}
+
+impl Rows {
+    /// A batch's bytes, `first` in its file or not.
+    fn written(&self, b: &RecordBatch, first: bool) -> Result<Vec<u8>> {
+        let mut out = vec![];
+        match self {
+            Rows::Json => out = crate::answer::json_file(b)?,
+            Rows::Csv { header, delimiter } => crate::answer::csv_rows(b, *delimiter, *header && first, &mut out)?,
+            Rows::Theirs(w) => (**w).clone().with_header(w.header() && first).build(&mut out).write(crate::answer::csv_columns(b)?.as_ref())?,
+        }
+        Ok(out)
+    }
+}
+
+impl BatchSerializer for Rows {
+    fn serialize(&self, b: RecordBatch, first: bool) -> datafusion::error::Result<bytes::Bytes> { Ok(self.written(&b, first).map_err(crate::codes::for_datafusion)?.into()) }
+}
+
+/// DataFusion's CSV or JSON format (`of`: its files' names and compression), with a sink that writes its rows as `rows` says
+/// (DataFusion's own writers are not used: they write an empty string and a NULL alike, bytes as bare hex, and a JSON NaN as null).
+#[derive(Debug)]
+struct TextFormat {
+    of: Arc<dyn FileFormat>,
+    rows: Rows,
+    level: Option<u32>,
+}
+
+#[async_trait::async_trait]
+impl FileFormat for TextFormat {
+    fn get_ext(&self) -> String { self.of.get_ext() }
+
+    fn get_ext_with_compression(&self, c: &FileCompressionType) -> datafusion::error::Result<String> { self.of.get_ext_with_compression(c) }
+
+    fn compression_type(&self) -> Option<FileCompressionType> { self.of.compression_type() }
+
+    async fn infer_schema(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> datafusion::error::Result<SchemaRef> { self.of.infer_schema(state, store, objects).await }
+
+    async fn infer_stats(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, table_schema: SchemaRef, object: &ObjectMeta) -> datafusion::error::Result<Statistics> { self.of.infer_stats(state, store, table_schema, object).await }
+
+    async fn create_physical_plan(&self, state: &dyn Session, conf: FileScanConfig) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { self.of.create_physical_plan(state, conf).await }
+
+    async fn create_writer_physical_plan(&self, input: Arc<dyn ExecutionPlan>, _: &dyn Session, config: FileSinkConfig, order: Option<LexRequirement>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let compression = self.of.compression_type().unwrap_or(FileCompressionType::UNCOMPRESSED);
+        Ok(Arc::new(DataSinkExec::new(input, Arc::new(TextSink { rows: self.rows.clone(), compression, level: self.level, config }), order)))
+    }
+
+    fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> { self.of.file_source(table_schema) }
+}
+
+/// A CSV or JSON file's sink: each batch's bytes from `rows`, compressed as `compression` says.
+#[derive(Debug)]
+struct TextSink {
+    rows: Rows,
+    compression: FileCompressionType,
+    level: Option<u32>,
+    config: FileSinkConfig,
+}
+
+impl DisplayAs for TextSink {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "text to {}", self.config.original_url) }
+}
+
+#[async_trait::async_trait]
+impl DataSink for TextSink {
+    fn schema(&self) -> &SchemaRef { self.config.output_schema() }
+
+    async fn write_all(&self, data: SendableRecordBatchStream, context: &Arc<TaskContext>) -> datafusion::error::Result<u64> { FileSink::write_all(self, data, context).await }
+}
+
+#[async_trait::async_trait]
+impl FileSink for TextSink {
+    fn config(&self) -> &FileSinkConfig { &self.config }
+
+    async fn spawn_writer_tasks_and_join(&self, context: &Arc<TaskContext>, demux: SpawnedTask<datafusion::error::Result<()>>, files: DemuxedStreamReceiver, store: Arc<dyn ObjectStore>) -> datafusion::error::Result<u64> {
+        spawn_writer_tasks_and_join(context, Arc::new(self.rows.clone()), self.compression, self.level, store, demux, files).await // (the free function: DataFusion's own sinks call it so)
+    }
 }
 
 // ---------------------------------------------------------------- COPY INTO: each file loaded once

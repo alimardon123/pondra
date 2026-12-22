@@ -8,6 +8,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit}
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::json as arrow_json;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::{ident, DataFrame};
@@ -203,9 +204,9 @@ impl Encoding {
             Shape::Lines => lines(b),
             Shape::Csv(delimiter) => {
                 let header = !std::mem::replace(&mut self.begun, true);
-                let mut w = datafusion::arrow::csv::WriterBuilder::new().with_header(header).with_delimiter(delimiter).build(Vec::new());
-                w.write(as_text(b, false)?.as_ref())?; // (an INET's address, a FILE's text: as a whole CSV answer shows them)
-                Ok(w.into_inner())
+                let mut out = vec![];
+                csv_rows(b, delimiter, header, &mut out)?;
+                Ok(out)
             }
             Shape::Arrow => {
                 let (mut w, schema) = match self.arrow.take() {
@@ -713,7 +714,7 @@ impl Shown {
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
 /// answer (`json`) writes as JSON itself, a struct (FILE's object). A batch with no field metadata, nearly every one, is as
 /// it was.
-fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use std::borrow::Cow;
     if b.schema_ref().fields().iter().all(|f| f.metadata().is_empty()) {
         return Ok(Cow::Borrowed(b));
@@ -741,17 +742,20 @@ fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBat
 }
 
 /// arrow-json's writer as every answer's JSON is written: a NULL as `null` (`nulls`) or left out, and a map's every entry
-/// (`Entries`).
-fn json_writer(nulls: bool) -> arrow_json::WriterBuilder {
-    arrow_json::WriterBuilder::new().with_explicit_nulls(nulls).with_encoder_factory(Arc::new(MapEntries))
+/// (`Encoders`). A file (`file`) also writes its bytes and floats as a reader reads them back (`Encoders`).
+fn json_writer(nulls: bool, file: bool) -> arrow_json::WriterBuilder {
+    arrow_json::WriterBuilder::new().with_explicit_nulls(nulls).with_encoder_factory(Arc::new(Encoders { file }))
 }
 
-/// A map written as a JSON object of its every entry (`Entries`); arrow-json's own leaves out an entry whose value is
-/// NULL, and refuses a map whose keys aren't text.
+/// The encoders of every answer's JSON: a map written as a JSON object of its every entry (`Entries`), arrow-json's own
+/// leaving out an entry whose value is NULL and refusing a map whose keys aren't text; and, for a file, bytes and floats
+/// as `Hex` and `Floats`.
 #[derive(Debug)]
-struct MapEntries;
+struct Encoders {
+    file: bool,
+}
 
-impl arrow_json::writer::EncoderFactory for MapEntries {
+impl arrow_json::writer::EncoderFactory for Encoders {
     fn make_default_encoder<'a>(
         &self,
         field: &'a datafusion::arrow::datatypes::FieldRef,
@@ -759,9 +763,56 @@ impl arrow_json::writer::EncoderFactory for MapEntries {
         options: &'a arrow_json::writer::EncoderOptions,
     ) -> std::result::Result<Option<arrow_json::writer::NullableEncoder<'a>>, datafusion::arrow::error::ArrowError> {
         use datafusion::arrow::array::{Array, AsArray};
+        // (a file's bytes and non-finite floats: the text a reader gets back. A batch with none keeps arrow-json's encoder.)
+        if self.file && (is_bytes(array.data_type()) || !finite(array)) {
+            let shown = ArrayFormatter::try_new(array, &FormatOptions::default())?;
+            let encoder: Box<dyn arrow_json::writer::Encoder + 'a> = if is_bytes(array.data_type()) { Box::new(Hex(shown)) } else { Box::new(Floats(shown, String::new())) };
+            return Ok(Some(arrow_json::writer::NullableEncoder::new(encoder, array.nulls().cloned())));
+        }
         let Some(map) = array.as_map_opt().filter(|m| m.keys().null_count() == 0 && m.entries().null_count() == 0) else { return Ok(None) }; // (a NULL key or entry: arrow-json's refusal)
         let (keys, values) = (arrow_json::writer::make_encoder(field, map.keys().as_ref(), options)?, arrow_json::writer::make_encoder(field, map.values().as_ref(), options)?);
         Ok(Some(arrow_json::writer::NullableEncoder::new(Box::new(Entries { offsets: map.offsets().clone(), keys, values, key: vec![] }), map.nulls().cloned())))
+    }
+}
+
+/// Whether a float column has no NaN or infinity, which JSON has no number for.
+fn finite(a: &dyn datafusion::arrow::array::Array) -> bool {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::{Float16Type, Float32Type, Float64Type};
+    match a.data_type() {
+        DataType::Float64 => a.as_primitive::<Float64Type>().values().iter().all(|v| v.is_finite()),
+        DataType::Float32 => a.as_primitive::<Float32Type>().values().iter().all(|v| v.is_finite()),
+        DataType::Float16 => a.as_primitive::<Float16Type>().values().iter().all(|v| v.is_finite()),
+        _ => true,
+    }
+}
+
+/// A file's bytes as `"\x00ff"`, the text a reader reads back as the bytes (a JSON answer keeps Arrow's bare hex).
+struct Hex<'a>(ArrayFormatter<'a>);
+
+impl arrow_json::writer::Encoder for Hex<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        use std::io::Write;
+        write!(out, "\"\\\\x{}\"", self.0.value(idx)).expect("bytes written to a Vec");
+    }
+}
+
+/// A file's float as its text, NaN, infinities as `"NaN"`, `"Infinity"` and `"-Infinity"` (Postgres's words, and `to_json`'s),
+/// else a JSON number. (`text` is kept between values, as `Entries`' key is.)
+struct Floats<'a>(ArrayFormatter<'a>, String);
+
+impl arrow_json::writer::Encoder for Floats<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        use std::fmt::Write;
+        self.1.clear();
+        write!(self.1, "{}", self.0.value(idx)).expect("a float written to a String");
+        let text = match self.1.as_str() {
+            "NaN" => "\"NaN\"",
+            "inf" => "\"Infinity\"",
+            "-inf" => "\"-Infinity\"",
+            t => t,
+        };
+        out.extend_from_slice(text.as_bytes());
     }
 }
 
@@ -800,7 +851,7 @@ impl arrow_json::writer::Encoder for Entries<'_> {
 
 /// Rows as a JSON array of objects, a NULL as `null` (`nulls`) or left out.
 fn json_array<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, nulls: bool) -> Result<Vec<u8>> {
-    let mut w = json_writer(nulls).build::<_, arrow_json::writer::JsonArray>(Vec::new());
+    let mut w = json_writer(nulls, false).build::<_, arrow_json::writer::JsonArray>(Vec::new());
     for b in batches {
         w.write(as_text(b, true)?.as_ref())?;
     }
@@ -809,8 +860,13 @@ fn json_array<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, nulls: boo
 }
 
 /// Rows as newline-delimited JSON, one object a line.
-pub fn json_lines<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Vec<u8>> {
-    let mut w = json_writer(false).build::<_, arrow_json::writer::LineDelimited>(Vec::new());
+pub fn json_lines<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Vec<u8>> { lines_of(batches, false) }
+
+/// A file's rows as newline-delimited JSON: as `json_lines`, but bytes and floats as a reader reads them back (`Encoders`).
+pub fn json_file(b: &RecordBatch) -> Result<Vec<u8>> { lines_of([b], true) }
+
+fn lines_of<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, file: bool) -> Result<Vec<u8>> {
+    let mut w = json_writer(false, file).build::<_, arrow_json::writer::LineDelimited>(Vec::new());
     for b in batches {
         w.write(as_text(b, true)?.as_ref())?;
     }
@@ -867,16 +923,153 @@ fn arrow_stream(batches: &[RecordBatch]) -> Result<Vec<u8>> {
 
 /// CSV (or TSV, by its delimiter), with a header.
 fn csv(batches: &[RecordBatch], delimiter: u8) -> Result<Vec<u8>> {
-    let mut w = datafusion::arrow::csv::WriterBuilder::new().with_header(true).with_delimiter(delimiter).build(Vec::new());
-    for b in batches {
-        w.write(as_text(b, false)?.as_ref())?;
+    let mut out = vec![];
+    for (i, b) in batches.iter().enumerate() {
+        csv_rows(b, delimiter, i == 0, &mut out)?;
     }
-    Ok(w.into_inner())
+    Ok(out)
+}
+
+/// A column's values for `csv_rows`: a text column's copied as they are, any other's through Arrow's formatter.
+enum Cells<'a> {
+    Utf8(&'a datafusion::arrow::array::StringArray),
+    View(&'a datafusion::arrow::array::StringViewArray),
+    Shown(ArrayFormatter<'a>),
+}
+
+/// `b`'s rows as CSV lines, added to `out`, its names' line first where `header`: as arrow-csv writes them, but for an empty string,
+/// which is `""` as Postgres writes it (a NULL is nothing, so the two were one), and bytes (`csv_columns`).
+pub fn csv_rows(b: &RecordBatch, delimiter: u8, header: bool, out: &mut Vec<u8>) -> Result<()> {
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::error::ArrowError;
+    let b = csv_columns(b)?;
+    if let Some(c) = b.columns().iter().find(|c| c.data_type().is_nested()) {
+        return Err(ArrowError::CsvError(format!("Nested type {} is not supported in CSV", c.data_type())).into()); // (arrow-csv's words, and so its SQLSTATE)
+    }
+    if header {
+        // (the names, as a row's values are below: an empty name is nothing, not `""`)
+        let start = out.len();
+        for (i, f) in b.schema_ref().fields().iter().enumerate() {
+            if i > 0 {
+                out.push(delimiter);
+            }
+            if !f.name().is_empty() {
+                csv_field(f.name(), delimiter, out);
+            }
+        }
+        csv_end(start, out);
+    }
+    let options = FormatOptions::default();
+    let columns = b
+        .columns()
+        .iter()
+        .map(|c| -> Result<_> {
+            let cells = match c.data_type() {
+                DataType::Utf8 => Cells::Utf8(c.as_string::<i32>()),
+                DataType::Utf8View => Cells::View(c.as_string_view()),
+                _ => Cells::Shown(ArrayFormatter::try_new(c.as_ref(), &options)?),
+            };
+            Ok((c.logical_nulls(), cells))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut text = String::new();
+    for row in 0..b.num_rows() {
+        let start = out.len();
+        for (i, (nulls, cells)) in columns.iter().enumerate() {
+            if i > 0 {
+                out.push(delimiter); // (three lines in the file, as its style has it)
+            }
+            match cells {
+                _ if nulls.as_ref().is_some_and(|n| n.is_null(row)) => {}
+                Cells::Utf8(c) => csv_field(c.value(row), delimiter, out),
+                Cells::View(c) => csv_field(c.value(row), delimiter, out),
+                Cells::Shown(c) => {
+                    text.clear();
+                    c.value(row).write(&mut text).map_err(|e| ArrowError::CsvError(format!("Error processing row {}, col {}: {e}", row + 1, i + 1)))?;
+                    csv_field(&text, delimiter, out);
+                }
+            }
+        }
+        csv_end(start, out);
+    }
+    Ok(())
+}
+
+/// `t` as one CSV field: empty is `""`, and a field holding the delimiter, a quote, CR or LF is quoted, its quotes doubled.
+fn csv_field(t: &str, delimiter: u8, out: &mut Vec<u8>) {
+    let t = t.as_bytes();
+    if t.is_empty() {
+        out.extend_from_slice(b"\"\"");
+        return;
+    }
+    // (no early exit: the four bytes are looked for in one pass the compiler can vectorize)
+    let quote = t.iter().fold(false, |q, &c| q | (c == delimiter) | (c == b'"') | (c == b'\r') | (c == b'\n'));
+    if !quote {
+        out.extend_from_slice(t);
+        return;
+    }
+    out.push(b'"');
+    for (i, part) in t.split(|&c| c == b'"').enumerate() {
+        if i > 0 {
+            out.extend_from_slice(b"\"\"");
+        }
+        out.extend_from_slice(part);
+    }
+    out.push(b'"');
+}
+
+/// The end of a CSV line that began at `start`: a line with nothing on it is `""`, as arrow-csv writes it.
+fn csv_end(start: usize, out: &mut Vec<u8>) {
+    if out.len() == start {
+        out.extend_from_slice(b"\"\"");
+    }
+    out.push(b'\n');
+}
+
+/// `b` as a CSV writes it: a type's whose storage isn't its text as its text (`as_text`), and bytes as Postgres writes them, `\x00ff`
+/// (bare hex, Arrow's, was read back as the bytes of its letters).
+pub fn csv_columns(b: &RecordBatch) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+    use std::borrow::Cow;
+    let b = as_text(b, false)?;
+    if !b.schema_ref().fields().iter().any(|f| is_bytes(f.data_type())) {
+        return Ok(b);
+    }
+    let fields: Vec<Field> = b.schema_ref().fields().iter().map(|f| match is_bytes(f.data_type()) {
+        true => Field::new(f.name(), DataType::LargeUtf8, f.is_nullable()),
+        false => f.as_ref().clone(),
+    }).collect();
+    let columns = b.columns().iter().map(|c| match is_bytes(c.data_type()) {
+        true => hex(c),
+        false => Ok(c.clone()),
+    }).collect::<Result<Vec<ArrayRef>>>()?;
+    let schema = Arc::new(Schema::new_with_metadata(fields, b.schema_ref().metadata().clone()));
+    Ok(Cow::Owned(RecordBatch::try_new_with_options(schema, columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?))
+}
+
+/// Whether a type's values are bytes, which a CSV or JSON file writes as `\x` and their hex.
+fn is_bytes(t: &DataType) -> bool { matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_)) }
+
+/// A bytes column as `\x` and its hex, each value a text (a NULL stays one).
+fn hex(c: &ArrayRef) -> Result<ArrayRef> {
+    use datafusion::arrow::array::{Array, LargeStringBuilder};
+    use std::fmt::Write;
+    let shown = ArrayFormatter::try_new(c.as_ref(), &FormatOptions::default())?;
+    let mut text = LargeStringBuilder::new();
+    for i in 0..c.len() {
+        match c.is_null(i) {
+            true => text.append_null(),
+            false => {
+                write!(text, "\\x{}", shown.value(i))?;
+                text.append_value(""); // (the value ends here: what was written is it)
+            }
+        }
+    }
+    Ok(Arc::new(text.finish()))
 }
 
 /// A Parquet file of the rows (intervals as text: `storable`).
 fn parquet(batches: &[RecordBatch]) -> Result<Vec<u8>> {
-    let batches = batches.iter().map(storable).collect::<Result<Vec<_>>>()?;
+    let batches = batches.iter().map(|b| storable(as_text(b, true)?.as_ref())).collect::<Result<Vec<_>>>()?; // (an INET's text; a FILE stays a struct)
     let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
     let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(Vec::new(), schema, None)?;
     for b in &batches {
@@ -1492,29 +1685,33 @@ pub fn stored(t: &DataType) -> DataType {
     }
 }
 
+/// `t` as Parquet keeps it (`storable`): an interval as its text, at any depth.
+pub fn storable_type(t: &DataType) -> DataType {
+    use datafusion::arrow::datatypes::{Field, IntervalUnit};
+    let item = |f: &std::sync::Arc<Field>| std::sync::Arc::new(f.as_ref().clone().with_data_type(storable_type(f.data_type())));
+    match t {
+        DataType::Interval(IntervalUnit::MonthDayNano) => DataType::Utf8,
+        DataType::List(f) => DataType::List(item(f)),
+        DataType::LargeList(f) => DataType::LargeList(item(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
+        DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
+        DataType::Map(f, sorted) => DataType::Map(item(f), *sorted),
+        t => t.clone(),
+    }
+}
+
 /// `batch` as Parquet can hold it. Parquet has no type for Arrow's intervals of months, days and
 /// nanoseconds (its own `INTERVAL` keeps milliseconds), so such a column is written as its text
 /// (`1 mons -2 days 3.000000004 secs`), which reads cast back to the table's type exactly. Written
 /// as it was, a table with an `INTERVAL` column never left the log, and its failing round stopped
 /// every other table's too.
 pub fn storable(batch: &RecordBatch) -> Result<RecordBatch> {
-    use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, Schema};
-    fn stored(t: &DataType) -> DataType {
-        let item = |f: &std::sync::Arc<Field>| std::sync::Arc::new(f.as_ref().clone().with_data_type(stored(f.data_type())));
-        match t {
-            DataType::Interval(IntervalUnit::MonthDayNano) => DataType::Utf8,
-            DataType::List(f) => DataType::List(item(f)),
-            DataType::LargeList(f) => DataType::LargeList(item(f)),
-            DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
-            DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
-            t => t.clone(),
-        }
-    }
+    use datafusion::arrow::datatypes::{Field, Schema};
     let schema = batch.schema();
-    if schema.fields().iter().all(|f| stored(f.data_type()) == *f.data_type()) {
+    if schema.fields().iter().all(|f| storable_type(f.data_type()) == *f.data_type()) {
         return Ok(batch.clone());
     }
-    let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone().with_data_type(stored(f.data_type()))).collect();
+    let fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone().with_data_type(storable_type(f.data_type()))).collect();
     let columns = batch.columns().iter().zip(&fields).map(|(c, f)| datafusion::arrow::compute::cast(c, f.data_type())).collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(RecordBatch::try_new(std::sync::Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?)
 }
@@ -1549,6 +1746,20 @@ mod tests {
         m.append(true).unwrap();
         let b = RecordBatch::try_from_iter([("m", Arc::new(m.finish()) as ArrayRef)]).unwrap();
         assert_eq!(text(json_lines([&b]).unwrap()), "{\"m\":{\"1\":\"x\\\"y\",\"-2\":null}}\n");
+        assert_eq!(json_file(&b).unwrap(), json_lines([&b]).unwrap());
+    }
+
+    /// A file's JSON writes bytes as `\x` text and a NaN or an infinity as its text, which a reader gets back; `json_lines`
+    /// keeps Arrow's own (bare hex, and a NaN as null).
+    #[test]
+    fn a_json_files_bytes_and_floats_read_back() {
+        use datafusion::arrow::array::BinaryArray;
+        let d = Float64Array::from(vec![Some(f64::NAN), Some(f64::NEG_INFINITY), Some(1.5), None]);
+        let bytes = BinaryArray::from(vec![Some(&[0u8, 255][..]), Some(&[][..]), None, None]);
+        let b = RecordBatch::try_from_iter([("d", Arc::new(d) as ArrayRef), ("b", Arc::new(bytes) as ArrayRef)]).unwrap();
+        let file = String::from_utf8(json_file(&b).unwrap()).unwrap();
+        assert_eq!(file, "{\"d\":\"NaN\",\"b\":\"\\\\x00ff\"}\n{\"d\":\"-Infinity\",\"b\":\"\\\\x\"}\n{\"d\":1.5}\n{}\n");
+        assert!(!String::from_utf8(json_lines([&b]).unwrap()).unwrap().contains("NaN"));
     }
 
     /// An answer's parts come back whole as they went in: rows with their schema and no `said`, or a statement's `said`
@@ -1706,6 +1917,35 @@ mod tests {
         assert_eq!(render(&[empty.clone()], Some("csv"), &|_| None).unwrap().as_ref(), b"a,b\n");
         assert_eq!(written(None, &piece_rows(&empty)), b"[]");
         assert_eq!(written(Some("csv"), &piece_rows(&empty)), b"a,b\n");
+    }
+
+    /// A CSV is arrow-csv's but for an empty string (`""`) and bytes (`\x00ff`): the same quoting, the same lines.
+    #[test]
+    fn a_csv_is_arrows_but_for_an_empty_string_and_bytes() {
+        use datafusion::arrow::array::{BinaryArray, ListArray};
+        use datafusion::arrow::datatypes::Int64Type;
+        let arrow = |b: &RecordBatch, d: u8| {
+            let mut out = vec![];
+            datafusion::arrow::csv::WriterBuilder::new().with_delimiter(d).build(&mut out).write(b).unwrap();
+            out
+        };
+        let texts = StringArray::from(vec![Some("x,y"), Some("say \"hi\""), Some("c\rd"), Some("e\nf"), Some(" g "), Some("# h"), Some("t\tu"), None]);
+        let ints = Int64Array::from(vec![Some(1), None, Some(3), Some(4), Some(5), Some(6), Some(7), Some(8)]);
+        let quoted = RecordBatch::try_from_iter([("a,b", Arc::new(texts) as ArrayRef), ("n", Arc::new(ints) as ArrayRef)]).unwrap();
+        for d in [b',', b'\t', b';'] {
+            assert_eq!(csv(&[sample(20)], d).unwrap(), arrow(&sample(20), d));
+            assert_eq!(csv(&[quoted.clone()], d).unwrap(), arrow(&quoted, d));
+        }
+        let one = RecordBatch::try_from_iter([("s", Arc::new(StringArray::from(vec![None, Some("a")])) as ArrayRef)]).unwrap();
+        assert_eq!(csv(&[one], b',').unwrap(), b"s\n\"\"\na\n");
+        let both = RecordBatch::try_from_iter([
+            ("s", Arc::new(StringArray::from(vec![Some("a"), Some(""), None])) as ArrayRef),
+            ("b", Arc::new(BinaryArray::from(vec![Some(&[0u8, 255][..]), Some(&[][..]), None])) as ArrayRef),
+        ])
+        .unwrap();
+        assert_eq!(csv(&[both], b',').unwrap(), b"s,b\na,\\x00ff\n\"\",\\x\n,\n");
+        let list = RecordBatch::try_from_iter([("l", Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1)])])) as ArrayRef)]).unwrap();
+        assert!(csv(&[list], b',').unwrap_err().to_string().contains("is not supported in CSV"));
     }
 
     fn dictionary() -> DataType { DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)) }

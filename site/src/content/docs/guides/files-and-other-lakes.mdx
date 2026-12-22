@@ -323,6 +323,7 @@ SQL
 ```
 
 - `PARTITION_BY` writes Hive-style folders (`day=2026-09-27/`).
+- In CSV a null is an empty field and an empty string `""`. Bytes are written `\x00ff` in CSV and JSON, and JSON's `NaN` and infinities as text (`"NaN"`, `"Infinity"`, `"-Infinity"`). A name ending in `.tsv` is written with tabs, and a Parquet file holds an `INTERVAL` or `INET` column as its text.
 - `COPY` takes DataFusion's words too, `STORED AS CSV PARTITIONED BY (day) OPTIONS ('format.has_header' 'false')`
   in place of the brackets: see [SQL statements](/pondra/sql/statements/#files-and-secrets). Its
   writers' own options pass through as DataFusion names them (`'format.compression' 'zstd(10)'`,
