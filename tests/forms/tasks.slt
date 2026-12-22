@@ -12,7 +12,10 @@ CREATE TASK tk_never SCHEDULE 'cron 0 0 30 2 * UTC' AS SELECT 1
 # EXECUTE TASK's values go to the whole graph: a name that no task of it uses is 42703, before any query runs (runs.rs
 # `graph_params`); one the task uses is taken.
 statement ok
-CREATE TASK tk_p SCHEDULE '1 hour' AS SELECT $day AS d
+CREATE TASK tk_p SCHEDULE '1 hour' AS BEGIN
+  DECLARE PARAMETER $day BIGINT = 0;
+  SELECT $day AS d;
+END
 
 statement error 42703 no task of its graph takes nope
 EXECUTE TASK tk_p (nope => 1)
