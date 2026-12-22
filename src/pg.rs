@@ -625,16 +625,15 @@ fn informed(info: &mut ErrorInfo, about: &crate::codes::About) {
 }
 
 /// A COPY's error, with the rows it wrote before it as its detail: each 32 MB of its data is committed as it comes (`load`), so
-/// one refused past its first chunk keeps the chunks before it (12-01 audit M3).
+/// one refused past its first chunk, or stopped there by a cancel request, keeps the chunks before it (12-01 audit M3).
 fn written_before(e: PgWireError, rows: u64) -> PgWireError {
-    match e {
-        PgWireError::UserError(mut info) if rows > 0 => {
-            let written = format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes");
-            info.detail = Some(info.detail.take().map_or(written.clone(), |d| format!("{d} {written}")));
-            PgWireError::UserError(info)
-        }
-        e => e,
+    if rows == 0 {
+        return e;
     }
+    let mut info = ErrorInfo::from(e); // (pgwire's own errors have no detail to say it in: a cancel's is one)
+    let written = format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes");
+    info.detail = Some(info.detail.take().map_or(written.clone(), |d| format!("{d} {written}")));
+    PgWireError::UserError(Box::new(info))
 }
 
 /// A COPY's error, with the line of its data that it is about as its CONTEXT, as Postgres gives it (`pg_copy::Refused`).
@@ -3815,5 +3814,14 @@ mod tests {
         let PgWireError::UserError(after) = written_before(plain(twice()), 7) else { panic!("a user's error") };
         assert_eq!(after.detail.as_deref(), Some("Key (id)=(1) already exists. 7 rows before it were written: COPY commits each 32 MB of its data as it comes"));
         assert_eq!(at(&info(coded("42P01", "relation \"t\" does not exist"))), "|||");
+    }
+
+    /// A COPY that a cancel request stops says what it wrote before, as one refused does; one that wrote nothing, nothing.
+    #[test]
+    fn a_cancelled_copy_says_what_it_wrote() {
+        let PgWireError::UserError(stopped) = written_before(PgWireError::QueryCanceled, 7) else { panic!("an error with fields") };
+        assert_eq!((stopped.severity.as_str(), stopped.code.as_str(), stopped.message.as_str()), ("ERROR", "57014", "canceling statement due to user request"));
+        assert_eq!(stopped.detail.as_deref(), Some("7 rows before it were written: COPY commits each 32 MB of its data as it comes"));
+        assert!(matches!(written_before(PgWireError::QueryCanceled, 0), PgWireError::QueryCanceled));
     }
 }
