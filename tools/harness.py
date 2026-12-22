@@ -14525,6 +14525,22 @@ def users():
     checks["describing SELECT * of a table granted in part is refused as running it is (Flight's GetFlightInfo, Postgres's Describe and its JSON plan), naming no column; ListFlights lists only tables read whole (M6)"] = \
         all(str(described[k]).startswith("ERROR") and "permission denied" in str(described[k]) and "card" not in str(described[k]) for k in ("flight *", "pg *", "pg plan *")) and "item" in described["pg plan cols"] \
         and described["flight cols"] == described["pg cols"] == ["id", "item"] and "sales.orders" not in described["flights"] and "notes" in described["flights"] or described
+    # …and every form of EXPLAIN, a planner's error and a query read at a moment name no column she may not read, at each door; a
+    # table she holds nothing on is none there; the history keeps the columns she may read of a *
+    def pg_said(q):
+        try:
+            with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=ann password=ann-password-1 dbname=lake", connect_timeout=10, autocommit=True) as c:
+                return c.execute(q).fetchall()
+        except Exception as e:
+            return f"ERROR {e}"
+    reads = ["EXPLAIN SELECT * FROM sales.orders", "EXPLAIN VERBOSE SELECT * FROM sales.orders", "EXPLAIN FORMAT PGJSON SELECT * FROM sales.orders", "EXPLAIN FORMAT GRAPHVIZ SELECT * FROM sales.orders",
+             "SELECT * FROM sales.orders GROUP BY id, item, amount", "SELECT (SELECT * FROM sales.orders)", "SELECT to_json(o) FROM sales.orders o"]
+    unsaid = {f"{door} {q}": str(ask(q)) for q in reads for door, ask in (("http", lambda q: as_(A.port, ann, q)), ("pg", pg_said))}
+    moment = [str(ask(f"DESCRIBE SELECT * FROM (SELECT * FROM {t}) AT (TIMESTAMP => now())")).replace(t, "it") for ask in (lambda q: as_(A.port, ann, q), pg_said) for t in ("hr", "hr_nope")]
+    shown_info["unsaid"] = {k: v[:200] for k, v in unsaid.items()} | {"moment": moment}
+    checks["no EXPLAIN, planner's error or refusal names a column she may not read, over HTTP and Postgres; a query read at a moment says of a table she holds nothing on what it says of none"] = \
+        all("ERROR" in v and "permission denied" in v and "card" not in v for v in unsaid.values()) and moment[0] == moment[1] and moment[2] == moment[3] and all("no table it" in m for m in moment) \
+        or shown_info["unsaid"]
     # Revoked and dropped: at once, on the leader and a follower
     ann_pg = psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=ann password=ann-password-1 dbname=lake", connect_timeout=10, autocommit=True)  # (open across the REVOKE and the DROP)
     def ann_said(q):
