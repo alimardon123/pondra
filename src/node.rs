@@ -6022,6 +6022,7 @@ mod tests {
             for (who, session, may) in [(&theirs, "s3", "true false"), (&ours, "s4", "false false")] {
                 Box::pin(in_session_as(&here, session, who, "USE shop")).await.unwrap();
                 let asked = run_sql(&here, who, "SELECT has_sequence_privilege('t_id_seq', 'USAGE'), has_sequence_privilege('t_id_seq', 'UPDATE')");
+                let asked = crate::pg_catalog::speaking_as(&who.name, true, asked); // (as the Postgres port asks it)
                 assert_eq!(Box::pin(crate::temp::SESSION.scope(crate::temp::named(&here.lake, Some(session.into())), asked)).await.unwrap(), may);
             }
 
@@ -6348,9 +6349,12 @@ mod tests {
             run("INSERT INTO t VALUES (2)").await;
             assert!(since("t", at).await && !since("quiet", at).await, "in the log");
             run("CHECKPOINT").await;
-            for _ in 0..3 {
+            for _ in 0..400 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await; // (a floor counts once it has held for the grace: here none)
                 crate::tier::expire(&app.lake, 0).await.unwrap();
+                if app.lake.segments_after(at).await.unwrap().is_empty() {
+                    break; // (a round or a few: what a node commits of its own accord meanwhile goes the same way)
+                }
             }
             assert!(app.lake.segments_after(at).await.unwrap().is_empty(), "the log let it go");
             assert!(since("t", at).await, "its row 2 is in none of the copy's");
@@ -15442,8 +15446,8 @@ mod tests {
             let (app, marks) = lake_app().await;
             let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
             const P: &str = "CREATE TABLE p (id BIGINT PRIMARY KEY)";
-            const TO_P: &str = "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1, 1";
-            const TO_Q: &str = "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES q NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1, 1";
+            const TO_P: &str = "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1 AS a, 1 AS p";
+            const TO_Q: &str = "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES q NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1 AS a, 1 AS p";
             for sql in [P, "INSERT INTO p VALUES (1)"] {
                 run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
             }
@@ -15468,7 +15472,7 @@ mod tests {
             assert_eq!(kept_constraints(&app, "c").await, Some(j!([{"name": "c_p_fkey", "kind": "foreign_key", "columns": ["p"], "references": ["p", ["id"]], "on": "fail"}])));
             assert_eq!(run_sql(&app, &node, "SELECT a FROM c").await.unwrap(), "1");
             // (a replace fills its table as a CREATE TABLE … AS does: two like items by position)
-            run("CREATE OR REPLACE TABLE c (a BIGINT, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1, 1").await.unwrap_or_else(|e| panic!("{e:#}"));
+            run("CREATE OR REPLACE TABLE c (a BIGINT, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1 AS a, 1 AS p").await.unwrap_or_else(|e| panic!("{e:#}"));
             assert_eq!(run_sql(&app, &node, "SELECT a, p FROM c").await.unwrap(), "1 1");
             marks.abort();
         }

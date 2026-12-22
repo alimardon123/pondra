@@ -1599,7 +1599,7 @@ mod tests {
         assert_eq!(types("m").await.field(0).data_type(), &DataType::Utf8, "one file's times name a zone, the other's don't");
         assert_eq!(types("f").await.field(0).data_type(), &zoned(TimeUnit::Millisecond));
 
-        let rows = read_files(&ctx, &[("mem:///z/a.csv", "")], &schema, &of("z")).await.unwrap().collect().await.unwrap();
+        let rows = read_files(&ctx, &[("mem:///z/a.csv", "", &[][..])], &schema, &of("z")).await.unwrap().collect().await.unwrap();
         let at = rows[0].column(0).as_primitive::<TimestampSecondType>();
         assert_eq!(at.iter().collect::<Vec<_>>(), [Some(1_709_251_200), None, Some(1_709_244_000)]);
     }
@@ -1619,7 +1619,7 @@ mod tests {
         for option in ["columns", "types"] {
             let options = BTreeMap::from([(option.to_string(), "\"at\" TIMESTAMP, \"day\" DATE".to_string())]);
             let spec = Spec { urls: vec!["mem:///w/a.csv".to_string()], format: "csv".to_string(), options };
-            let rows = read_files(&ctx, &[("mem:///w/a.csv", "")], &schema, &spec).await.unwrap().collect().await.unwrap();
+            let rows = read_files(&ctx, &[("mem:///w/a.csv", "", &[][..])], &schema, &spec).await.unwrap().collect().await.unwrap();
             let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
             let (at, day) = (rows.column(0).as_primitive::<TimestampMicrosecondType>(), rows.column(1).as_primitive::<Date32Type>());
             const MIDNIGHT: i64 = 1_709_251_200_000_000; // (2024-03-01 00:00:00)

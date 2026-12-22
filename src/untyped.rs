@@ -798,7 +798,7 @@ mod tests {
         agree(&ctx, &[
             (case("WHEN 1 THEN 1 WHEN 2 THEN '02' ELSE 'x'"), &["1", "02", "x"]),
             (case("WHEN 1 THEN CASE WHEN n > 1 THEN 1 ELSE 'x' END ELSE '02'"), &["x", "02", "02"]),
-            (union("SELECT 1, 1 UNION ALL SELECT 2, '2' UNION ALL SELECT 3, 'x'"), &["1", "2", "x"]),
+            (union("SELECT 1 AS k, 1 AS v UNION ALL SELECT 2, '2' UNION ALL SELECT 3, 'x'"), &["1", "2", "x"]),
         ]).await;
     }
 

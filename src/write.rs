@@ -5493,7 +5493,7 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     let (path, body) = r.http()?;
     // (a statement's drop of the table it made, `undo_made`, whose name and job the leader finds or doesn't: a leader started
     // again since the table was made is the one that has it, and refused the rows)
-    let undo = matches!(r, Request::Ddl(crate::ddl::Ddl::DropTable { made_by: Some(_), .. }, _));
+    let undo = matches!(r, Request::Ddl(crate::ddl::Ddl::DropTable { made_by: Some(_), .. }, ..));
     let mut call = crate::calls::Call::post(path.clone(), body).as_json().any_term(undo);
     if let Ok(k) = BEARER.try_with(|k| k.clone()) {
         call = call.bearer(k); // (a branch's key, sent as this request's own Authorization)

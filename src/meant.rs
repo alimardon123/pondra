@@ -34,21 +34,25 @@ fn wants(sql: &str) -> bool {
 
     // (a right side that opens a parenthesis: a comparison of rows whatever its items hold, or one with a subquery)
     static FORMS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
+        // (what may stand between: any text, and any but a parenthesis. Neither has a case to look past, and asked to, the
+        // regex crate folds every letter there is, 200 million instructions a pattern as this one)
+        let (any, no_paren) = ("(?s-i:.)*", "(?-i:[^()])");
+        let place = r"\d+\s*(?:$|[,);]|(?:asc|desc|nulls|limit|offset|fetch|for)\b)";
+        Regex::new(&[
             r"(?i)\brow\s*\(|\barray\s*\(\s*(?:select|with|values|table|from|\()",
             r"|\)\s*(?:<>|!=|[<>]=?|=|is\s+(?:not\s+)?distinct\s+from\b|(?:not\s+)?between\b)\s*(?:(?:any|all|some)\s*)?\(",
             r"|\)\s*(?:not\s+)?in\s*\(\s*(?:\(|(?:select|with|values|table|from)\b)",
             r"|\bevery\s*\(",
             r"|(?:\bas|::)\s*(?:n?varchar|char(?:acter)?(?:\s+varying)?)\s*\(",
-            r"|\border\s+by\b(?:[^()]*,)?\s*\d+(?:\s+(?:asc|desc)\b)?(?:\s+nulls\s+\w+)?\s*(?:,(?:[^()]|\([^()]*\))*)?\)",
-            r"|(?:\bgroup\s+by\b|\()[\s\S]*\border\s+by\b(?:[\s\S]*,)?\s*\d+\s*(?:$|[,);]|(?:asc|desc|nulls|limit|offset|fetch|for)\b)",
-            r"|\border\s+by\b(?:[\s\S]*,)?\s*-\s*\d+\s*(?:$|[,);]|(?:asc|desc|nulls|limit|offset|fetch|for)\b)", // (a place no select list has)
-        ))
+            &format!(r"|\border\s+by\b(?:{no_paren}*,)?\s*\d+(?:\s+(?:asc|desc)\b)?(?:\s+nulls\s+\w+)?\s*(?:,(?:{no_paren}|\({no_paren}*\))*)?\)"),
+            &format!(r"|(?:\bgroup\s+by\b|\(){any}\border\s+by\b(?:{any},)?\s*{place}"),
+            &format!(r"|\border\s+by\b(?:{any},)?\s*-\s*{place}"), // (a place no select list has)
+        ].concat())
         .expect("a regex")
     });
     // (`(a, b) IS NULL`: a test after a parenthesis, and a parenthesis that no call opens)
     static NULL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\)\s*is\s+(?:not\s+)?null\b").expect("a regex"));
-    static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:^|[^\w"\s]|\b(?:select|distinct|where|and|or|not|on|when|having|then|else|by))\s*\("#).expect("a regex"));
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:^|(?-i:[^\w"\s])|\b(?:select|distinct|where|and|or|not|on|when|having|then|else|by))\s*\("#).expect("a regex"));
     FORMS.is_match(sql) || (NULL.is_match(sql) && OPEN.is_match(sql))
 }
 

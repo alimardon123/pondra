@@ -90,11 +90,12 @@ mod dialect {
         assert!(read > 4000, "the corpus's texts generic reads: {read}");
     }
 
-    /// Whether a CREATE TABLE or an ALTER TABLE of `sql` has a column named as MySQL's INDEX or KEY, which the front's parse
-    /// and the fallback read as Postgres does (`dialect::columns_named`): its own test holds what they read.
+    /// Whether a CREATE TABLE or an ALTER TABLE of `sql` has a column named as MySQL's INDEX or KEY, or renames a constraint,
+    /// which the front's parse and the fallback read as Postgres does (`dialect::columns_named`): its own test holds what they read.
     fn names_a_column(sql: &str) -> bool {
         let one = regex::Regex::new(r#"(?i)[(,]\s*"(?:index|key|fulltext|spatial)"|\b(?:add|drop)\s+"(?:index|key|fulltext|spatial)""#).expect("a regex");
-        let ddl = |s: &Statement| matches!(s, Statement::CreateTable(_) | Statement::AlterTable(_)) && one.is_match(&crate::text::print(s));
+        let renames = |s: &Statement| matches!(s, Statement::AlterTable(a) if a.operations.iter().any(|o| matches!(o, sqlparser::ast::AlterTableOperation::RenameConstraint { .. })));
+        let ddl = |s: &Statement| matches!(s, Statement::CreateTable(_) | Statement::AlterTable(_)) && (renames(s) || one.is_match(&crate::text::print(s)));
         Parser::parse_sql(&Generic, sql).is_ok_and(|stmts| stmts.iter().any(ddl))
     }
 
