@@ -6647,6 +6647,36 @@ mod tests {
     }
 
     /// One statement's answer on `app` as `texts` gives it (one line per row, the columns joined by spaces).
+    /// Rows still in the log leave what a query's plan knows of the table's columns: every join of a star expects all of the
+    /// big table's rows and holds a dimension in memory, with one row of the big table in the log, with all of them there, and
+    /// with a changed row. A single row there had each join expect the dimension's 100 rows, and hold the big side.
+    #[tokio::test]
+    async fn a_star_over_rows_in_the_log_expects_every_row() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let made = ["filed", "logged", "changed"].map(|t| format!("CREATE TABLE {t} (id BIGINT, a BIGINT, b BIGINT, c BIGINT)"));
+            let filled = ["filed", "changed"].map(|t| format!("INSERT INTO {t} SELECT x, x * 3 % 100, x * 7 % 100, x * 9 % 100 FROM range(5000) r(x)"));
+            let dims = ["d", "e", "g"].iter().flat_map(|t| [format!("CREATE TABLE {t} (id BIGINT, name VARCHAR)"), format!("INSERT INTO {t} SELECT x, 'n' || x FROM range(100) r(x)")]);
+            for sql in made.into_iter().chain(dims).chain(filled) {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            app.tier_all(0).await.unwrap();
+            let rows = (0..5000).map(|x| format!("({x}, {}, {}, {})", x * 3 % 100, x * 7 % 100, x * 9 % 100)).collect::<Vec<_>>();
+            for sql in ["INSERT INTO filed VALUES (5000, 1, 2, 3)", &format!("INSERT INTO logged VALUES {}", rows.join(", ")), "INSERT INTO logged VALUES (5000, 1, 2, 3)", "UPDATE changed SET a = 4 WHERE id = 7"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for t in ["filed", "logged", "changed"] {
+                let star = format!("SELECT max(d.name) AS d, max(e.name) AS e, max(g.name) AS g, count(*) AS n FROM {t} f JOIN d ON d.id = f.a JOIN e ON e.id = f.b JOIN g ON g.id = f.c");
+                let plan = run_sql(&app, &node, &format!("EXPLAIN {star}")).await.unwrap();
+                let joins: Vec<f64> = plan.replace("\\n", "\n").lines().filter(|l| l.contains("HashJoinExec") && l.contains("Inner")).filter_map(|l| l.rsplit_once("expected_rows=")?.1.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect();
+                assert!(joins.len() == 3 && joins.iter().all(|&n| n >= 2500.0), "{t}: {joins:?} {plan}");
+                assert!(run_sql(&app, &node, &star).await.unwrap().contains(if t == "changed" { "5000" } else { "5001" }), "{t}");
+            }
+        }
+        .await
+    }
+
     async fn run_sql(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> anyhow::Result<String> {
         let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
         let who = crate::routines::Who::signed(node.clone(), node.role, false);

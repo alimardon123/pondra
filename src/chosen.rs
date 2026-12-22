@@ -91,12 +91,11 @@ fn chose(p: &Arc<dyn ExecutionPlan>) -> Option<String> {
 /// the filter pushed into it (None: none). None for any other source, which `scan` names by its operator. Shared with
 /// `idle_keys`, which asks whether a build side is a whole table.
 pub(crate) fn reads(source: &dyn DataSource) -> Option<(String, Option<String>)> {
-    use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::physical_plan::FileScanConfig;
     match (crate::hot::filter(source), source.downcast_ref::<FileScanConfig>()) {
         (Some(filter), _) => Some(("hot".to_string(), filter)),
         (None, Some(files)) => Some((files.file_source().file_type().to_string(), files.file_source().filter().map(|f| f.to_string()))),
-        (None, None) if source.downcast_ref::<MemorySourceConfig>().is_some() => Some(("memory".into(), None)),
+        (None, None) if crate::log_rows::in_memory(source).is_some() => Some(("memory".into(), None)),
         (None, None) => None,
     }
 }
