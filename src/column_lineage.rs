@@ -30,8 +30,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// `name` in public).
 pub type Sources = BTreeSet<(String, String)>;
 
-/// Functions whose answer counts values without holding any: their arguments' tags don't follow.
-const COUNTS: [&str; 2] = ["count", "approx_distinct"];
+/// Functions whose answer holds none of the values they are given (how many there are; whether a row is one of a grouping
+/// set's subtotals): their arguments' tags don't follow.
+const COUNTS: [&str; 3] = ["count", "approx_distinct", "grouping"];
 
 /// Each output column of `plan`, as SQL made it (before the optimizer: a view read is still its name, one step), with
 /// the columns its values come from. An operator it doesn't know gives each of its columns every input column's.
