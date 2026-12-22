@@ -581,3 +581,10 @@ minus 5
 once 1
 once 2
 once 5
+
+# (codes: a view that isn't there is 42P01 to SHOW CREATE, and INSERT OVERWRITE of a view is 0A000, said in words)
+statement error 42P01 no materialized view
+SHOW CREATE MATERIALIZED VIEW no_such_view
+
+statement error 0A000 INSERT OVERWRITE
+INSERT OVERWRITE TABLE bool_is VALUES (true, 1)

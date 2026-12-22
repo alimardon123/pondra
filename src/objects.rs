@@ -1208,7 +1208,7 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
             _ => false,
         }
     }).min_by_key(|o| o.lake != here); // (this lake's schema before an attached lake's name)
-    let o = found.with_context(|| format!("no {word} {name}"))?;
+    let o = found.ok_or_else(|| crate::codes::coded("42P01", format!("no {word} {name}")))?;
     if let Some((publisher, level)) = written {
         let text = (publisher.write)(lake, o, level, scope).await?;
         return Ok(Some(format!("SELECT {} AS definition", literal(&text))));
@@ -1226,16 +1226,21 @@ pub fn script<'a>(lake: &'a Lake, o: &'a Object, name: &'a str, scope: &'a Scope
 /// `script`'s body, as its box polls it.
 async fn script_body(lake: &Lake, o: &Object, name: &str, scope: &Scope) -> Result<String> {
     let here = crate::naming::lake_name(lake);
-    let def = o.definition.as_ref().with_context(|| format!("{} {name}: {}", o.kind, match o.kind {
-        _ if o.lake != here && o.family() != "relation" => "it is made by a node of its own lake: SHOW CREATE it there",
-        "secret" => "a secret's values are never shown",
-        "user" => "a user's password and tokens are never shown (CREATE USER … PASSWORD '…')",
-        "recipient" => "a recipient's token is shown once, when it is made (ALTER RECIPIENT … ROTATE TOKEN gives it another)",
-        "external table" => "its statement isn't kept as written yet (its query is in pondra.tables)",
-        _ if !scope.shows_code() && (matches!(o.family(), "routine" | "task") || matches!(o.kind, "view" | "materialized view")) => "its code is shown to an admin, a token, a superuser, or a user with APPLY or CLONE on this database",
-        _ if !scope.whole() => "its statement names every column, and you may read only some of them",
-        _ => "made with its materialized view",
-    }))?;
+    // (what a reader lacks the right to (42501) is said apart from what has no statement at all)
+    let Some(def) = o.definition.as_ref() else {
+        let (rights, why) = match o.kind {
+            _ if o.lake != here && o.family() != "relation" => (false, "it is made by a node of its own lake: SHOW CREATE it there"),
+            "secret" => (false, "a secret's values are never shown"),
+            "user" => (false, "a user's password and tokens are never shown (CREATE USER … PASSWORD '…')"),
+            "recipient" => (false, "a recipient's token is shown once, when it is made (ALTER RECIPIENT … ROTATE TOKEN gives it another)"),
+            "external table" => (false, "its statement isn't kept as written yet (its query is in pondra.tables)"),
+            _ if !scope.shows_code() && (matches!(o.family(), "routine" | "task") || matches!(o.kind, "view" | "materialized view")) => (true, "its code is shown to an admin, a token, a superuser, or a user with APPLY or CLONE on this database"),
+            _ if !scope.whole() => (true, "its statement names every column, and you may read only some of them"),
+            _ => (false, "made with its materialized view"),
+        };
+        let msg = format!("{} {name}: {why}", o.kind);
+        return Err(if rights { crate::codes::coded("42501", msg) } else { anyhow::anyhow!(msg) });
+    };
     let mut script = vec![def.clone()];
     let word = match o.family() {
         "routine" if o.kind == "procedure" => "PROCEDURE".to_string(),

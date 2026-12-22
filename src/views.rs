@@ -1200,11 +1200,15 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     let scheduled = moves.words(lag_secs).filter(|_| way.step.is_none()).map(|w| (w, crate::rules_of_change::fits_by_key(&plan, &seen), crate::rules_of_change::said(&plan, &source)));
     let cause = way.cause.clone().unwrap_or_default();
     if way.step == Some(Step::Source) {
-        ensure!(plain, "{cause}: make {name} from {source}'s own source, or let it run its query again (no windows, history or checks)");
+        if !plain {
+            return Err(coded("0A000", format!("{cause}: make {name} from {source}'s own source, or let it run its query again (no windows, history or checks)")));
+        }
         return rerun(way.view, way.reason, how).await;
     }
     if way.step == Some(Step::Keyed) {
-        ensure!(plain, "{cause}: let {name} run its query again (no windows, history or checks)");
+        if !plain {
+            return Err(coded("0A000", format!("{cause}: let {name} run its query again (no windows, history or checks)")));
+        }
         return rerun(way.view, way.reason, how).await;
     }
     let (sql, planned, plan, finish, key, merge) = match kept {
@@ -1215,7 +1219,9 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     };
     // (a query that looks across its source's rows, which each write's rows alone can't answer)
     if way.step == Some(Step::Across) {
-        ensure!(plain, "{cause}: a view kept from each write's rows can't answer it, and one that runs its query again can't have windows, EMIT FINAL, history or checks");
+        if !plain {
+            return Err(coded("0A000", format!("{cause}: a view kept from each write's rows can't answer it, and one that runs its query again can't have windows, EMIT FINAL, history or checks")));
+        }
         return rerun(way.view, way.reason, how).await;
     }
     ensure!(newest.is_none(), "{name}: a view of each key's newest row ranks its rows, so it is kept by key or run whole");
