@@ -512,7 +512,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     if let Some(r) = rewrite {
         // (after `still`: what was on its way into the table is in, and what comes now waits for this commit)
         let changed = match &old {
-            Some(m) => definition(name, m) != r.was || written_since(lake, name, r.read_at).await?,
+            Some(m) => definition(name, m) != r.was || written_since(lake, name, m, r.read_at).await?,
             None => true,
         };
         if changed {
@@ -630,11 +630,24 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     Ok(left_shares(j!({"table": name, "replaced": true}), shares))
 }
 
-/// Did a commit after `at` write rows into `name` or take rows out of it: its rows in the log, its replaced rows', or a file
-/// commit's files? Tiering and merging files write no segment (`Segment::files`), so they don't count.
-async fn written_since(lake: &Lake, name: &str, at: u64) -> Result<bool> {
+/// Did a commit after `at` write rows into `name` (its entry `m`, every row in its files: `ddl::still`) or take rows out of it:
+/// its rows in the log, its replaced rows', or a file commit's files? Tiering and merging files write no segment
+/// (`Segment::files`), so they don't count.
+///
+/// The log lets a segment go a minute after its rows are in files (`tier::expire`), and a big table's copy takes longer. It
+/// lets its oldest go first, so while one from `at` or before is there, none after `at` is gone. Where none is, the entries
+/// answer, as they do for a snapshot's read (`query::table_read`): rows from before `at` sent to files since count then too,
+/// so a long statement may be refused with nothing written meanwhile (run again, it isn't), and never loses a row.
+pub(crate) async fn written_since(lake: &Lake, name: &str, m: &TableMeta, at: u64) -> Result<bool> {
     let deleted = crate::sys::deleted(name);
-    Ok(lake.segments_after(at).await?.iter().any(|(_, s)| s.rows_of(name) > 0 || s.rows_of(&deleted) > 0 || s.files.contains_key(name)))
+    if lake.segments_after(at).await?.iter().any(|(_, s)| s.rows_of(name) > 0 || s.rows_of(&deleted) > 0 || s.files.contains_key(name)) {
+        return Ok(true);
+    }
+    if !lake.cat.scan_page(&crate::store::seg_key(0), &crate::store::seg_key(at + 1), 1, |_| true).await?.0.is_empty() {
+        return Ok(false);
+    }
+    let since = |m: &TableMeta| m.rows_at > at || m.purged() > at;
+    Ok(since(m) || lake.cat.get::<TableMeta>(&table_key(&deleted)).await?.is_some_and(|d| since(&d)))
 }
 
 /// A table's published state in `format` as the catalog holds it now (None: none).
