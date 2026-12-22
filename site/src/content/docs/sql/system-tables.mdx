@@ -309,7 +309,8 @@ SELECT kind, statements FROM pondra.kinds WHERE kind IN ('table', 'task');
 
 `pondra.depends` has a row per edge the catalog keeps: a view, materialized view, task, function, index or
 share that reads a table, view or function, a view that calls a user function, by name, or a table whose
-`FOREIGN KEY` names another table (one row per child and parent).
+`FOREIGN KEY` names another table (one row per child and parent). A materialized view made from a view reads the
+view, not the tables under it.
 
 | Column | Meaning |
 |---|---|

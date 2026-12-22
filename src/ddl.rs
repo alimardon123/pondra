@@ -3466,13 +3466,31 @@ pub(crate) struct SeenEdge {
     pub(crate) how: String,
 }
 
-/// The edges `edges` gives, each as `kind_of` names it, and only those `scope` may see (`depends_seen`): `pondra.depends`' rows,
-/// and the catalog's part of `pondra.lineage` (`lineage.rs`).
+/// `edges`, with each materialized view made from plain views reading what its query names, as SQL wrote it. It runs those views'
+/// queries, written in (`View::from`), so the records, which say whose rows move it, have the tables under them.
+async fn written_edges(lake: &Lake) -> Result<Vec<Edge>> {
+    let mut all = edges(lake).await?;
+    let mut read: std::collections::HashMap<String, (bool, std::collections::HashSet<String>)> = std::collections::HashMap::new(); // (by entry: whether its query says so, and what it reads)
+    for (name, v) in crate::views::VIEWS.all(&lake.cat).await?.into_iter().filter(|(_, v)| !v.from.is_empty()) {
+        let named: std::collections::HashSet<String> = crate::spmd::relations(v.query()).into_iter().flatten().filter_map(|t| stored_name(&t)).collect();
+        let said = v.from.iter().any(|f| named.contains(f)); // (a view that keeps each group once keeps its query its own way)
+        all.extend(v.from.into_iter().filter(|f| !said || named.contains(f)).map(|f| Edge { name: Some(f), space: Space::Relation, entry: crate::views::view_key(&name), how: "reads".into() }));
+        read.insert(crate::views::view_key(&name), (said, named));
+    }
+    all.retain(|e| match (&e.name, read.get(&e.entry)) {
+        (Some(name), Some((true, named))) if e.space == Space::Relation => named.contains(name),
+        _ => true,
+    });
+    Ok(all)
+}
+
+/// The edges `written_edges` gives, each as `kind_of` names it, and only those `scope` may see (`depends_seen`): `pondra.depends`'
+/// rows, and the catalog's part of `pondra.lineage` (`lineage.rs`).
 pub(crate) async fn seen_edges(lake: &Lake, scope: &crate::rights::Scope) -> Result<Vec<SeenEdge>> {
     let mut rows = vec![];
     let mut kinds: std::collections::HashMap<(Option<String>, Space), Option<&'static str>> = std::collections::HashMap::new(); // (a name read by many: looked up once)
     let labels = reader_labels(crate::registry::get());
-    for e in edges(lake).await? {
+    for e in written_edges(lake).await? {
         let Some((reader_kind, reader)) = labels.iter().copied().find(|(p, _)| e.entry.starts_with(*p)).map(|(p, what)| (what, &e.entry[p.len()..])) else { continue };
         let kind = match kinds.get(&(e.name.clone(), e.space)) {
             Some(k) => *k,

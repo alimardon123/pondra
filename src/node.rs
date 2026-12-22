@@ -8866,6 +8866,7 @@ mod tests {
             run("CREATE TABLE t (x BIGINT)").await;
             run("CREATE VIEW v AS SELECT * FROM t").await;
             run("CREATE MATERIALIZED VIEW mv AS SELECT x, count(*) AS n FROM t GROUP BY x").await;
+            run("CREATE MATERIALIZED VIEW mv_v AS SELECT x, sum(x) AS s FROM v GROUP BY x").await; // (made of v's query, written in)
             crate::tasks::create(&lake, "feed", &serde_json::from_value(serde_json::json!({"source": "t", "target": "feed_out", "sql": "SELECT * FROM t"})).unwrap(), &node.scope).await.unwrap();
             run("CREATE MACRO m(a) AS (SELECT count(*) FROM t)").await;
             run("CREATE MACRO m_call(a) AS (a + 1)").await;
@@ -8878,6 +8879,7 @@ mod tests {
                 (Some("t"), Some("table"), "m", "function", "reads"),
                 (Some("t"), Some("table"), "ix_t", "index", "indexes"),
                 (Some("t"), Some("table"), "mv", "materialized view", "source"),
+                (Some("v"), Some("view"), "mv_v", "materialized view", "reads"),
                 (Some("t"), Some("table"), "s", "share", "shares"),
                 (Some("t"), Some("table"), "feed", "task", "source"),
                 (Some("feed_out"), Some("table"), "feed", "task", "target"), // (a streaming task makes its target)
@@ -8900,7 +8902,7 @@ mod tests {
             assert!(lake.cat.records_kept());
             assert_eq!(ask("records", node.scope.clone()).await, want, "a lake that keeps its records: the same rows");
             let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }])));
-            assert_eq!(ask("ann", ann).await, [all[0], all[1], all[4]].into_iter().map(row).collect::<Vec<_>>(), "SELECT on t: the macro's read, the index on t and the task's source, no view or materialized view, no share, no target she isn't granted");
+            assert_eq!(ask("ann", ann).await, [all[0], all[1], all[5]].into_iter().map(row).collect::<Vec<_>>(), "SELECT on t: the macro's read, the index on t and the task's source, no view or materialized view, no share, no target she isn't granted");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         }
