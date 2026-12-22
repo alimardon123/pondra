@@ -254,7 +254,9 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             if let Some(e) = args.wrong {
                 bail!(e);
             }
-            Done::Run(crate::text::sql(&statement)) // (`text::sql`: a value's `''` and `\'` read back as written)
+            let run = crate::text::sql(&statement); // (`text::sql`: a value's `''` and `\'` read back as written)
+            written_as_read(&run)?; // (its PREPARE was asked in the dialect the session had then)
+            Done::Run(run)
         }
         Statement::Execute { .. } => bail!("EXECUTE statement requires a name (EXECUTE name, or EXECUTE name(1, 'a') with its values)"),
         Statement::Deallocate { name, .. } => {
@@ -737,19 +739,20 @@ fn dialect_name() -> Option<String> {
 /// Pondra's reader does: MySQL's `"bob"` a string where Pondra's is a column, its `'a\\b'` the value `a\b` where Pondra's
 /// is `a\\b`. The session's queries plan in its dialect and a write's
 /// rows are picked by Pondra's reading (`write::parse`, `query::for_printed`), so the one condition would pick other rows
-/// in a write than in a query (12-21 audit M1). Asked once, of the text a door sent (`statement::run`): the texts Pondra
-/// writes and runs are its own SQL (`statement::run_rows`), and none of them is asked. A text none of whose statements
-/// begins as a row write does is not parsed for it (`begins_a_write`), and in a session with no dialect none is.
+/// in a write than in a query (12-21 audit M1). Asked of the text a door sent (`statement::run`) before any of it runs, of
+/// each statement of a script a door sent as it is about to (`script::Runner`: a SET before it may have changed the dialect),
+/// and of what an EXECUTE runs: the texts Pondra writes and runs are its own SQL (`statement::run_rows`), a stored body
+/// too, and none of them is asked. A text that holds no row write by its words is not parsed for it (`may_write`), and in a
+/// session with no dialect none is.
 pub fn written_as_read(sql: &str) -> Result<()> {
     use datafusion::sql::sqlparser::dialect::dialect_from_str;
     let Some(name) = dialect_name().filter(|n| !n.eq_ignore_ascii_case("generic")) else { return Ok(()) };
-    if !begins_a_write(sql) {
+    if !may_write(sql) {
         return Ok(());
     }
     let Some(theirs) = dialect_from_str(&name) else { return Ok(()) };
     let Ok(ours) = crate::parsed::read(sql) else { return Ok(()) }; // (Pondra's reader refuses it: the write path reads it in the session's dialect)
-    let rows = |s: &Statement| matches!(s, Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_));
-    if !ours.iter().any(rows) {
+    if !ours.iter().any(writes_rows) {
         return Ok(());
     }
     match read_in(theirs.as_ref(), sql) {
@@ -758,16 +761,42 @@ pub fn written_as_read(sql: &str) -> Result<()> {
     }
 }
 
-/// Whether a statement of `sql` begins with the word of a row write (REPLACE is read as an INSERT): the first, or one after
-/// a `;` of code (`text::stretches`: not one in a string or a comment). One inside a body (a procedure's) counts too, and
-/// costs `written_as_read` its parse alone.
-fn begins_a_write(sql: &str) -> bool {
-    let writes = |from: usize| ["insert", "update", "delete", "merge", "replace"].contains(&crate::text::head(&sql[from..]).as_str());
-    let mut any = writes(0);
-    if !any && sql.contains(';') {
-        crate::text::stretches(sql, |s, r| any = any || s == crate::text::Stretch::Code && sql[r.clone()].match_indices(';').any(|(i, _)| writes(r.start + i + 1)));
+/// Does `stmt` write rows, itself or in a statement it holds: a WITH's (`WITH … DELETE`, `WITH d AS (DELETE …)`), a PREPARE's,
+/// an EXPLAIN's?
+fn writes_rows(stmt: &Statement) -> bool {
+    struct Write;
+    impl ast::Visitor for Write {
+        type Break = ();
+        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+            match s {
+                Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
     }
-    any
+    crate::walk::visit(stmt, &mut Write).is_break()
+}
+
+/// Whether a statement of `sql` begins with the word of a row write (REPLACE is read as an INSERT), or with that of one that
+/// may hold one and has such a word in it: the first, or one after a `;` of code (`text::stretches`: not one in a string or
+/// a comment). One inside a body (a procedure's) counts too, and costs `written_as_read` its parse alone.
+fn may_write(sql: &str) -> bool {
+    const WRITES: [&str; 5] = ["insert", "update", "delete", "merge", "replace"];
+    let (mut first, mut holds) = (false, false);
+    let mut look = |from: usize| {
+        let head = crate::text::head(&sql[from..]);
+        first |= WRITES.contains(&head.as_str());
+        holds |= ["with", "prepare", "explain"].contains(&head.as_str());
+    };
+    look(0);
+    if sql.contains(';') {
+        crate::text::stretches(sql, |s, r| {
+            if s == crate::text::Stretch::Code {
+                sql[r.clone()].match_indices(';').for_each(|(i, _)| look(r.start + i + 1));
+            }
+        });
+    }
+    first || holds && crate::text::has_word_ci(sql, &WRITES)
 }
 
 /// `sql` as `theirs` reads it, but for its placeholders, read as Pondra reads them: MySQL, Hive and Teradata begin a name
@@ -1310,7 +1339,11 @@ mod tests {
                     assert!(crate::parsed::already(sql).is_none(), "{sql}: parsed for nothing");
                 });
             }
-            for write in [r#"DELETE FROM t WHERE name = "a""#, r#"update t SET name = "a""#, r#"INSERT INTO t VALUES ("a")"#, r#"REPLACE INTO t VALUES ("a")"#, r#"MERGE INTO t USING u ON t.name = "a" WHEN MATCHED THEN DELETE"#] {
+            for sql in ["WITH x AS (SELECT 1 AS a) SELECT a FROM x", "PREPARE p AS SELECT name FROM t WHERE updated = $1", "EXPLAIN SELECT name FROM t"] {
+                assert!(!may_write(sql), "{sql}");
+            }
+            for write in [r#"DELETE FROM t WHERE name = "a""#, r#"update t SET name = "a""#, r#"INSERT INTO t VALUES ("a")"#, r#"REPLACE INTO t VALUES ("a")"#, r#"MERGE INTO t USING u ON t.name = "a" WHEN MATCHED THEN DELETE"#,
+                r"WITH x AS (SELECT 1) DELETE FROM t WHERE name = 'a\\b'", r#"WITH d AS (DELETE FROM t WHERE name = "a" RETURNING *) SELECT * FROM d"#, r#"PREPARE p AS DELETE FROM t WHERE name = "a""#, r"EXPLAIN DELETE FROM t WHERE name = 'a\\b'"] {
                 for sql in [write.to_string(), format!("SELECT 1; {write}"), format!("SELECT ';'; /* b; c */ {write};"), format!("; -- b\n{write}")] {
                     assert_eq!(crate::codes::of(&written_as_read(&sql).expect_err(&sql)), "0A000", "{sql}");
                 }

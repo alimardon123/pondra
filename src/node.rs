@@ -11400,8 +11400,16 @@ mod tests {
             // (MySQL's query reads `"a"` as a string, and `'a\\b'` as `a\b`, which no row holds)
             assert_eq!(sent(&app, "my", r#"SELECT name FROM t WHERE name = "a""#).await.unwrap(), ["a"]);
             assert!(sent(&app, "my", r"SELECT name FROM t WHERE name = 'a\\b'").await.unwrap().is_empty());
-            for sql in [r#"DELETE FROM t WHERE name = "a""#, r"UPDATE t SET name = 'c' WHERE name = 'a\\b'", r#"INSERT INTO t VALUES ("d")"#, r"SELECT 1; DELETE FROM t WHERE name = 'a\\b'"] {
+            for sql in [r#"DELETE FROM t WHERE name = "a""#, r"UPDATE t SET name = 'c' WHERE name = 'a\\b'", r#"INSERT INTO t VALUES ("d")"#, r"SELECT 1; DELETE FROM t WHERE name = 'a\\b'",
+                r"WITH x AS (SELECT 1) DELETE FROM t WHERE name = 'a\\b'", r"WITH d AS (DELETE FROM t WHERE name = 'a\\b' RETURNING name) SELECT name FROM d", r"PREPARE q AS DELETE FROM t WHERE name = 'a\\b'",
+                r#"EXECUTE IMMEDIATE 'DELETE FROM t WHERE name = "a"'"#] {
                 let e = sent(&app, "my", sql).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+            }
+            // (a write prepared, or sent, before its session, or its own script, took the dialect: asked as it is about to run)
+            sent(&app, "late", r"PREPARE p AS DELETE FROM t WHERE name = 'a\\b'").await.unwrap();
+            for sql in ["SET datafusion.sql_parser.dialect = 'mysql'; EXECUTE p", r"RESET datafusion.sql_parser.dialect; SET datafusion.sql_parser.dialect = 'mysql'; DELETE FROM t WHERE name = 'a\\b'"] {
+                let e = sent(&app, "late", sql).await.expect_err(sql);
                 assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
             }
             assert_eq!(sent(&app, "my", all).await.unwrap(), ["a", r"a\\b", "b"], "nothing was written");
