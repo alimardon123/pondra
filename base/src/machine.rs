@@ -44,6 +44,12 @@ pub trait Machine: Send + Sync {
 
     /// The free and the whole bytes of the disk that holds `dir` (its nearest ancestor that exists), if the OS says.
     fn space(&self, dir: &Path) -> Option<(u64, u64)>;
+
+    /// How many files this process may hold open at once, its sockets among them (`ulimit -n`). None where nothing limits
+    /// them, or the machine doesn't say.
+    fn files(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// A machine as a node's state holds it.

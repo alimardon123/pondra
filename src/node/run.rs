@@ -588,7 +588,7 @@ impl Node {
             false => None,
         };
         // (a folder's server asks each of its nodes for a cancel's connection, `dbserver.rs`: a start's own registry is enough)
-        let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening(), pg::cancels()))); // (its host hands it the connections: `Node::pg`)
+        let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening(), pg::cancels_among(&start.clients)))); // (its host hands it the connections: `Node::pg`)
         let flight_door = routed.then(|| flight::door(app.clone())); // (and the Flight calls naming it: `Node::flight`)
         // (likewise its Kafka door, when its server serves Kafka: `Options::database`; a Kafka door's address is the server's)
         let kafka_door = match (routed, &kafka_advertise) {
@@ -2184,6 +2184,33 @@ mod tests {
             (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
         ]).await;
         wire.close();
+    }
+
+    /// A client past `max_connections` is told so and let go before it is asked who it is, and the next is served once one has
+    /// gone; a cancel request takes no place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_past_the_most_is_refused() {
+        let first = Wire::open().await;
+        let registry = pg::cancels_among(&Arc::new(crate::backends::Places::of(2)));
+        let door = Arc::new(pg::Door::new(first.door.app(), None, crate::tls::listening(), registry));
+        let (mut one, two) = (Wire::enter(door.clone(), first.marks.clone(), "a").await, Wire::enter(door.clone(), first.marks.clone(), "b").await);
+        let hello = b"\0\x03\0\0user\0c\0\0";
+        let said = Wire::knock(door.clone(), first.marks.clone(), hello).await.until(END).await;
+        let [('E', error), (END, _)] = &said[..] else { panic!("{said:?}") };
+        assert_eq!((field(error, "S"), field(error, "C"), field(error, "M")), ("FATAL".into(), "53300".into(), "sorry, too many clients already".into()));
+        two.cancel().await;
+        assert_eq!(one.sql("SELECT 1").await, ["1"], "those who are in go on");
+        drop(two);
+        while !Wire::knock(door.clone(), first.marks.clone(), hello).await.heard('Z').await.ends_with("Z I") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let most = crate::env::text("PONDRA_MAX_CONNECTIONS");
+        for sql in ["SHOW max_connections", "SELECT current_setting('max_connections')", "SELECT setting FROM pg_settings WHERE name = 'max_connections'"] {
+            assert_eq!(one.sql(sql).await, [most.as_str()], "{sql}");
+        }
+        assert_eq!(refused(&one.ask(&[query("SET max_connections = 10")]).await).as_deref(), Some("55P02"));
+        first.close();
     }
 
     /// A Parse of two statements is refused, and neither runs: what is put behind a `;` in a text runs nothing. A lone one's own

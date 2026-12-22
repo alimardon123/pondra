@@ -40,6 +40,11 @@ Postgres, only a superuser and the connection's own user see those. They may als
 with `pg_cancel_backend(pid)`, or end the connection with `pg_terminate_backend(pid)`. Each node of a
 cluster lists and stops its own connections.
 
+A node serves `max_connections` clients at once, a quarter of the files its process may open unless
+[`PONDRA_MAX_CONNECTIONS`](/pondra/reference/environment/) says another number. One more is refused with `53300`
+(`sorry, too many clients already`), and the last 3 places are kept for superusers, as in Postgres. The files are the
+operating system's limit (`ulimit -n`, often 1,024 in a shell or a container, so 256 clients): raise it to serve more.
+
 The roles are the same as for [HTTP](/pondra/reference/http/#roles): `reader` may query, `writer` may
 also insert, update, delete and copy in, and `admin` may also create tables and other objects.
 

@@ -2,24 +2,67 @@
 //! its backends. Each has a number no other here has: the pid its client is told, that `pg_backend_pid()` says and
 //! `pg_stat_activity` lists. A cancel request finds its connection by that number and its key (`cancel`); `pg_cancel_backend`
 //! and `pg_terminate_backend` find it by the number, for who may (`signal`). SQL reaches the registry through its node's
-//! sessions (`temp::Sessions::backends`).
+//! sessions (`temp::Sessions::backends`). A client takes one of its server's places before it is asked who it is (`Places`).
 #![cfg_attr(not(feature = "doors"), allow(dead_code))] // (a page has no such door: nobody is ever in it)
 use crate::clock::Instant;
 use crate::rights::Scope;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 /// How much of a statement `pg_stat_activity` says, in bytes: Postgres's `track_activity_query_size`, less its last one.
 const TEXT: usize = 1023;
 
 #[derive(Default)]
-pub struct Backends(RwLock<Open>);
+pub struct Backends {
+    open: RwLock<Open>,
+    pub places: Arc<Places>,
+}
 
 #[derive(Default)]
 struct Open {
     by_pid: HashMap<i32, Arc<Connection>>,
     last: i32, // (the number given last: 0 before the first)
+}
+
+/// How many clients a server's Postgres port serves at once (`max_connections`), and how many it does: a node's, or those of a
+/// folder of databases together, since their nodes open the files of one process (`node::Start::clients`).
+#[derive(Default)]
+pub struct Places {
+    most: OnceLock<usize>, // (`PONDRA_MAX_CONNECTIONS`, read as the first client comes)
+    taken: AtomicUsize,
+}
+
+/// A client's place, from its first message until it is dropped.
+pub struct Place(Arc<Places>);
+
+/// How many of the places are kept for superusers (`superuser_reserved_connections`: Postgres's default).
+pub const RESERVED: usize = 3;
+
+impl Drop for Place {
+    fn drop(&mut self) { self.0.taken.fetch_sub(1, Ordering::Relaxed); }
+}
+
+impl Places {
+    /// `most` places, whatever the setting says.
+    #[cfg(test)]
+    pub fn of(most: usize) -> Places { Places { most: most.into(), ..Places::default() } }
+
+    fn most(&self) -> usize { *self.most.get_or_init(|| crate::env::value::<usize>("PONDRA_MAX_CONNECTIONS").max(1)) }
+
+    /// A place for one client more. None: all are taken.
+    pub fn take(self: &Arc<Self>) -> Option<Place> {
+        let most = self.most();
+        self.taken.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).ok().map(|_| Place(self.clone()))
+    }
+}
+
+impl Place {
+    /// Is it one of those kept for superusers? As Postgres counts them: where fewer than `RESERVED` are left beside it.
+    pub fn is_reserved(&self) -> bool {
+        let most = self.0.most();
+        most.saturating_sub(self.0.taken.load(Ordering::Relaxed)) < RESERVED.min(most - 1)
+    }
 }
 
 /// One connection, signed in.
@@ -64,14 +107,17 @@ pub struct Seen {
 pub struct Held(Arc<Backends>, i32);
 
 impl Drop for Held {
-    fn drop(&mut self) { self.0.0.write().unwrap().by_pid.remove(&self.1); }
+    fn drop(&mut self) { self.0.open.write().unwrap().by_pid.remove(&self.1); }
 }
 
 impl Backends {
+    /// A registry whose clients take `places`.
+    pub fn among(places: Arc<Places>) -> Backends { Backends { places, ..Backends::default() } }
+
     /// A connection signed in: it is given its number. They go up from a random one, so a number is seldom another node's
     /// too, where a client's next connection may come.
     pub fn open(self: &Arc<Self>, of: Of, key: Vec<u8>, stop: impl Fn() + Send + Sync + 'static) -> (Arc<Connection>, Held) {
-        let mut open = self.0.write().unwrap();
+        let mut open = self.open.write().unwrap();
         loop {
             open.last = match open.last {
                 0 => (uuid::Uuid::new_v4().as_u128() as i32 & i32::MAX).max(1),
@@ -87,7 +133,7 @@ impl Backends {
         (it, Held(self.clone(), pid))
     }
 
-    fn numbered(&self, pid: i32) -> Option<Arc<Connection>> { self.0.read().unwrap().by_pid.get(&pid).cloned() }
+    fn numbered(&self, pid: i32) -> Option<Arc<Connection>> { self.open.read().unwrap().by_pid.get(&pid).cloned() }
 
     /// A cancel request: stops what connection `pid` runs, where `key` is its own. Whether it is one of these.
     pub fn cancel(&self, pid: i32, key: &[u8]) -> bool { self.numbered(pid).filter(|c| c.key == key).inspect(|c| (c.stop)()).is_some() }
@@ -112,12 +158,12 @@ impl Backends {
     }
 
     /// The number of the connection whose session `session` is.
-    pub fn of_session(&self, session: &str) -> Option<i32> { self.0.read().unwrap().by_pid.values().find(|c| c.of.session == session).map(|c| c.pid) }
+    pub fn of_session(&self, session: &str) -> Option<i32> { self.open.read().unwrap().by_pid.values().find(|c| c.of.session == session).map(|c| c.pid) }
 
     /// Each connection as `pg_stat_activity` lists it for `scope`, by number, its session's database worked out by
     /// `database`, which runs in that session.
     pub fn activity(&self, scope: &Scope, database: impl Fn(&Scope) -> Option<String>) -> Vec<Activity> {
-        let mut all: Vec<Arc<Connection>> = self.0.read().unwrap().by_pid.values().cloned().collect();
+        let mut all: Vec<Arc<Connection>> = self.open.read().unwrap().by_pid.values().cloned().collect();
         all.sort_by_key(|c| c.pid);
         all.iter().map(|c| c.activity(scope, &database)).collect()
     }
@@ -163,6 +209,23 @@ mod tests {
     use super::*;
     use crate::auth::{Principal, Role};
     use std::sync::atomic::AtomicUsize;
+
+    /// A client more than the places there are has none, until one is let go; the last three are a superuser's, but never all.
+    #[test]
+    fn places_are_as_many_as_there_are() {
+        let places = Arc::new(Places::of(5));
+        let mut held: Vec<Place> = vec![];
+        for reserved in [false, false, true, true, true] {
+            held.push(places.take().unwrap());
+            assert_eq!(held.last().unwrap().is_reserved(), reserved, "{} of 5", held.len());
+        }
+        assert!(places.take().is_none());
+        held.pop();
+        assert!(places.take().is_some_and(|p| p.is_reserved()));
+        for few in 1..4 {
+            assert!(!Arc::new(Places::of(few)).take().unwrap().is_reserved(), "the first of {few}");
+        }
+    }
 
     /// Stopped by its number, a connection is its own user's and a superuser's; by its number and its key, anyone's who has
     /// both. Another user is refused, and sees whose it is but not what it runs.

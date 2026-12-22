@@ -368,6 +368,9 @@ fn blocking_threads() -> String { // (tokio's own on Windows, where a child's pi
     if cfg!(windows) { 512 } else { 16.max(4 * crate::env::cores()) }.to_string()
 }
 fn cores() -> String { crate::env::cores().to_string() }
+// (a quarter of the files the process may open: a client of a folder of databases takes three of them, `dbserver.rs`, and the
+// node needs the rest for its lake's files and its calls. At most what Postgres takes)
+fn max_connections() -> String { (crate::machine::process().files().unwrap_or(usize::MAX) / 4).clamp(1, 262_143).to_string() }
 fn procedures() -> String { (4 * crate::env::cores()).to_string() } // (`python.rs`)
 fn queries() -> String { (4 * crate::env::cores()).max(16).to_string() } // (`app.rs`)
 fn view_runs() -> String { (crate::env::cores() / 2).max(2).to_string() } // (`views.rs`)
@@ -533,6 +536,9 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Memory, r#"the most rows one key's open search may hold in a `MATCH_RECOGNIZE` view with `EMIT FINAL`: past it the view stops with 54000, and a `WITHIN` on the pattern bounds it"#),
     node("PONDRA_MATCH_RUN_ROWS", Int, Is("1000000"))
         .on(Topic::Memory, r#"about the most new rows one run of a `MATCH_RECOGNIZE` view with `EMIT FINAL` reads: past it the run decides up to an earlier time and the next run goes on from there, so catching up a long backlog takes bounded memory"#),
+    node("PONDRA_MAX_CONNECTIONS", Int, Of(max_connections)).process()
+        .on(Topic::Memory, r#"how many clients the Postgres port serves at once, as Postgres's `max_connections` (`SHOW max_connections`), the last 3 places kept for superusers. One more is refused with SQLSTATE `53300`. All the databases of a [folder of lakes](/pondra/guides/server/) share them"#)
+        .says_default(r#"a quarter of the files the process may open (`ulimit -n`), 262143 at most"#), // (`backends::Places`)
     node("PONDRA_MEMORY_GB", Gb, No).flag("task-ms", "Memory for queries and every cache together, in GB (also \
         PONDRA_MEMORY_GB; default: 72% of the machine's, the caches giving way to queries), except a cache given its own budget (PONDRA_HOT_GB, \
         PONDRA_MEMORY_CACHE_MB, PONDRA_PAGES_MB, PONDRA_FILES_CACHE_MB, PONDRA_FUNCTION_CACHE_MB). A query that needs more takes it from the caches, then sorts, joins and aggregations spill.")

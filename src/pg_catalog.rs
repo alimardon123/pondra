@@ -1229,9 +1229,10 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     })).collect();
     add!("pg_auth_members", &[("oid", OID), ("roleid", OID), ("member", OID), ("grantor", OID), ("admin_option", BOOL), ("inherit_option", BOOL), ("set_option", BOOL)], memberships);
     // (boot_val and reset_val are the setting: nothing here changes it from its default)
+    let clients = crate::env::text("PONDRA_MAX_CONNECTIONS"); // (the one of them that is worked out)
     add!("pg_settings", &[("name", TEXT), ("setting", TEXT), ("unit", TEXT), ("category", TEXT), ("short_desc", TEXT), ("extra_desc", TEXT), ("context", TEXT), ("vartype", TEXT),
         ("source", TEXT), ("min_val", TEXT), ("max_val", TEXT), ("enumvals", list(TEXT)), ("boot_val", TEXT), ("reset_val", TEXT), ("sourcefile", TEXT), ("sourceline", INT4), ("pending_restart", BOOL)],
-        SETTINGS.iter().map(|(k, v)| vec![s(*k), s(*v), n(), s("Pondra"), s(""), n(), s("user"), s("string"), s("default"), n(), n(), n(), s(*v), s(*v), n(), n(), b(false)]).collect());
+        SETTINGS.iter().copied().chain([("max_connections", clients.as_str())]).map(|(k, v)| vec![s(k), s(v), n(), s("Pondra"), s(""), n(), s("user"), s("string"), s("default"), n(), n(), n(), s(v), s(v), n(), n(), b(false)]).collect());
     add!("pg_am", &[("oid", OID), ("amname", TEXT), ("amhandler", TEXT), ("amtype", TEXT)], vec![vec![o(2), s("heap"), s("heap_tableam_handler"), s("t")], vec![o(403), s("btree"), s("bthandler"), s("i")]]);
     add!("pg_tablespace", &[("oid", OID), ("spcname", TEXT), ("spcowner", OID), ("spcacl", list(TEXT)), ("spcoptions", list(TEXT))], vec![vec![o(1663), s("pg_default"), o(owner), n(), n()]]);
     // (no validator or inline handler here, and no privileges set: their OIDs are 0 and the list NULL)
@@ -1286,6 +1287,7 @@ pub const SETTINGS: &[(&str, &str)] = &[("server_version", "16.0"), ("server_ver
     ("standard_conforming_strings", "on"), ("integer_datetimes", "on"), ("TimeZone", "UTC"), ("DateStyle", "ISO, MDY"), ("IntervalStyle", "postgres"),
     ("max_identifier_length", "63"), ("default_transaction_isolation", "read committed"), ("transaction_isolation", "read committed"), ("search_path", "\"$user\", public"),
     ("is_superuser", "off"), ("application_name", ""), ("default_transaction_read_only", "off"), ("lc_collate", "C.UTF-8"), ("lc_ctype", "C.UTF-8"),
+    ("superuser_reserved_connections", "3"), // (`backends::RESERVED`)
     ("jit", "off")]; // (no JIT here: asyncpg reads it, and turns it off while it reads the catalog)
 
 /// A setting's value in the current session: the open transaction's or the session's own (`SET`, `set_config`), else

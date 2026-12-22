@@ -45,6 +45,9 @@ pub(crate) type Cancels = Arc<crate::backends::Backends>;
 /// A new registry for a node's doors (`node::Ports`).
 pub(crate) fn cancels() -> Cancels { Cancels::default() }
 
+/// A new registry for the door of a folder's database, whose clients take `places` with the other databases' (`node::Start`).
+pub(crate) fn cancels_among(places: &Arc<crate::backends::Places>) -> Cancels { Arc::new(crate::backends::Backends::among(places.clone())) }
+
 /// Accept Postgres clients on `listener`, with the TLS its host hands it (`Door::new`). The loop ends when the node's door
 /// closes: the socket may be its host's (`node::Ports`), and the next start's loop must be the only one taking from it.
 pub async fn serve(app: App, listener: tokio::net::TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> anyhow::Result<()> {
@@ -100,6 +103,10 @@ impl Door {
 
     /// A connection to the node's own port, served on a task of the node's.
     pub fn take(&self, socket: tokio::net::TcpStream) { self.take_from(socket, None) }
+
+    /// Its node, for a test's other door to it.
+    #[cfg(test)]
+    pub(crate) fn app(&self) -> App { self.app.clone() }
 
     /// Its node's lake: what the sim holds a running statement's reading of (`sim::Cluster::reading`).
     #[cfg(any(test, feature = "sim"))]
@@ -387,6 +394,9 @@ impl Startup {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let lake = &self.backend.app.lake;
+        if !self.backend.scope().superuser() && client.session_extensions().get::<crate::backends::Place>().is_some_and(|p| p.is_reserved()) {
+            return Err(error("53300", "remaining connection slots are reserved for roles with the SUPERUSER attribute"));
+        }
         let said = |e: anyhow::Error| {
             let (_, code, words) = crate::codes::answer(&e, false);
             PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), code.into(), words)))
@@ -508,6 +518,9 @@ impl StartupHandler for Startup {
                     return Err(fatal(crate::net::PLAIN.into()));
                 }
                 negotiated(client, startup).await?;
+                // (its place, taken before it is asked who it is, as Postgres's: `max_connections`)
+                let place = self.cancels.places.take().ok_or_else(|| error("53300", "sorry, too many clients already"))?;
+                client.session_extensions().insert(place);
                 pgwire::api::auth::save_startup_parameters_to_metadata(client, startup);
                 let epoch = app.lake.cat.rights_version(); // (before it is asked: a user made after it moves the version past it)
                 if app.open().await {

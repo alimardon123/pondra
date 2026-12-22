@@ -860,8 +860,9 @@ fn defaults_kept(n: String, value: String) -> Result<(String, String)> {
 
 /// What setting `n` is now in the current session, as `SHOW n` says it and `pondra.settings`' `value`: the open
 /// transaction's level and mode (`txn::shown`), what the session set, else the node's for a node setting a session may
-/// set over it, else the setting's default. (No lake here: the node's as the process was given it, `env::get`.) None: a
-/// node's own setting, or a name no setting has that the session didn't set.
+/// set over it, else the setting's default. (No lake here: the node's as the process was given it, `env::get`.) One of the
+/// node's that Postgres has by the same name (`max_connections`) is said too, as Postgres says it to anyone. None: another of
+/// the node's own, or a name no setting has that the session didn't set.
 pub fn now(n: &str) -> Option<String> {
     let n = n.to_lowercase();
     if n == "language" {
@@ -873,7 +874,7 @@ pub fn now(n: &str) -> Option<String> {
     if let Some(d) = named(&n) {
         return resolved(d, None, None, None, crate::env::get(d.var).as_deref()).ok().map(|(v, _)| v); // (Pondra's own, for a node's bad one: SHOW isn't CREATE)
     }
-    let s = crate::settings::named(&n).filter(|s| s.session)?;
+    let s = crate::settings::named(&n).filter(|s| s.session || listed(POSTGRES_SERVERS, &n))?;
     (s.scope != Scope::Session).then(|| crate::env::get(s.var)).flatten().or_else(|| s.default())
 }
 
