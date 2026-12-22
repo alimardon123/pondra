@@ -216,7 +216,8 @@ impl ExecutionPlan for FreshExec {
     fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> { Ok(TreeNodeRecursion::Continue) }
     fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { Ok(self) }
     fn execute(&self, _: usize, _: Arc<TaskContext>) -> datafusion::error::Result<SendableRecordBatchStream> {
-        Ok(Box::pin(MemoryStream::try_new(self.rows.clone(), self.schema.clone(), self.projection.clone())?))
+        // The stream projects each row, so it takes the projected schema (the plan's own), not the table's whole one.
+        Ok(Box::pin(MemoryStream::try_new(self.rows.clone(), self.schema(), self.projection.clone())?))
     }
 }
 

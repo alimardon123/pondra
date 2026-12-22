@@ -367,3 +367,45 @@ over 1 30
 over 2 20
 under 1 30
 under 2 20
+
+# (a GROUP BY by a boolean expression over a table whose rows the view reads without the column before it: the table
+# took every write as a type error, since the view's rows were narrowed to one column and given the table's whole schema)
+statement ok
+CREATE TABLE bools (id INT, b BOOLEAN)
+
+statement ok
+CREATE MATERIALIZED VIEW bool_is AS SELECT b IS TRUE AS g, count(*) AS n FROM bools GROUP BY 1
+
+statement ok
+CREATE MATERIALIZED VIEW bool_co AS SELECT coalesce(b, false) AS g, count(*) AS n FROM bools GROUP BY 1
+
+statement ok
+INSERT INTO bools VALUES (1, true), (2, NULL), (3, false)
+
+query TTI rowsort
+SELECT 'is', g, n FROM bool_is UNION ALL SELECT 'coalesce', g, n FROM bool_co
+----
+coalesce false 2
+coalesce true 1
+is false 2
+is true 1
+
+statement ok
+UPDATE bools SET b = true WHERE id = 2
+
+query TTI rowsort
+SELECT 'is', g, n FROM bool_is UNION ALL SELECT 'coalesce', g, n FROM bool_co
+----
+coalesce false 1
+coalesce true 2
+is false 1
+is true 2
+
+statement ok
+DELETE FROM bools WHERE id = 3
+
+query TTI rowsort
+SELECT 'is', g, n FROM bool_is UNION ALL SELECT 'coalesce', g, n FROM bool_co
+----
+coalesce true 2
+is true 2
