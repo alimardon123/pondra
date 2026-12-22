@@ -9,6 +9,9 @@
 answer base
 nested base
 united base
+any_of base
+order_keys base
+extremes base
 codes base
 needs base
 column base
@@ -213,6 +216,7 @@ tried engine
 list_reduce engine
 leaves engine
 narrowed engine
+quoted engine
 sort_by engine
 late_rows engine
 layout engine
@@ -310,6 +314,7 @@ write_outside engine
 writer engine
 struct_nulls engine
 zeros_in engine
+sql_order engine
 zones engine
 
 # engine: Postgres's SQL, which every session speaks, a page's too (lib.rs builds it without the doors): its functions, JSON,

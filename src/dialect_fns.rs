@@ -1152,7 +1152,7 @@ mod duck {
     impl Counted {
         /// Each value of `values`, `times` of its place more; -0.0 and 0.0 are one, as `=` has them.
         fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> u64) -> Result<()> {
-            let values = crate::zeros_in::zeroed(values);
+            let values = crate::order_keys::zeroed(values);
             for i in (0..values.len()).filter(|&i| values.is_valid(i)) {
                 *self.counts.entry(ScalarValue::try_from_array(&values, i)?).or_default() += times(i);
             }

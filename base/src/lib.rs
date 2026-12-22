@@ -61,6 +61,10 @@ pub mod row_values;
 pub mod interval_math;
 // How a function over whole columns meets DataFusion, and answers one value where every argument is one.
 pub mod columnar;
+// The keys whose order is SQL's where DataFusion's differs (a NULL in a nested value, an interval's span, a float's zeros and NaNs).
+pub mod order_keys;
+// `max` and `min` that order as SQL does, over `order_keys`: per group, in one answer, and over a moving frame.
+pub mod extremes;
 // Postgres's number templates (`to_char`, `to_number`) and `to_hex`, as Postgres 16 formats and reads them.
 pub mod pg_numbers;
 // Postgres's regular expression functions over whole columns: regexp_like, regexp_match, regexp_replace and the rest, as Postgres answers.
@@ -78,6 +82,9 @@ pub mod languages;
 pub mod dialect;
 pub mod passes;
 pub mod united;
+// `x op ANY(list)` and `x op ALL(list)` with Postgres's NULLs.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))]
+pub mod any_of;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 pub mod codes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page's refusals call it; a node's statements and Python too)

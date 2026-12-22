@@ -136,7 +136,7 @@ fn by_place(file: &DataType, table: &DataType) -> bool {
     match (file, table) {
         (DataType::Struct(fs), DataType::Struct(ts)) => ts.iter().any(|t| fs.iter().any(|f| f.name() == t.name() && by_place(f.data_type(), t.data_type()))),
         (DataType::List(f), DataType::List(t)) => by_place(f.data_type(), t.data_type()),
-        _ => pondra_base::nested::holds_struct(table),
+        _ => pondra_base::nested::holds(table, &|t| matches!(t, DataType::Struct(_))),
     }
 }
 

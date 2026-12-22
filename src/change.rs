@@ -712,8 +712,8 @@ fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
 /// conflict): what DO NOTHING keeps of rows that give a key twice (`merge`).
 fn first_of_each(rows: &RecordBatch, on: &[String]) -> Result<RecordBatch> {
     use datafusion::arrow::row::{RowConverter, SortField};
-    // (-0.0 as 0.0, the one key `=` makes them: `zeros_in::zeroed`; the rows kept keep their own)
-    let columns = on.iter().map(|c| rows.column_by_name(c).map(crate::zeros_in::zeroed).with_context(|| format!("no column {c}"))).collect::<Result<Vec<_>>>()?;
+    // (-0.0 as 0.0, the one key `=` makes them: `order_keys::zeroed`; the rows kept keep their own)
+    let columns = on.iter().map(|c| rows.column_by_name(c).map(crate::order_keys::zeroed).with_context(|| format!("no column {c}"))).collect::<Result<Vec<_>>>()?;
     let keys = RowConverter::new(columns.iter().map(|c| SortField::new(c.data_type().clone())).collect())?.convert_columns(&columns)?;
     let mut seen = std::collections::HashSet::new();
     let keep: BooleanArray = (0..rows.num_rows()).map(|i| Some(columns.iter().any(|c| c.is_null(i)) || seen.insert(keys.row(i)))).collect();

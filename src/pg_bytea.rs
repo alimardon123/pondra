@@ -362,6 +362,7 @@ pub(crate) fn may_meet(e: &Expr) -> bool {
         Expr::InList(l) => escaped(&l.expr) || l.list.iter().any(escaped),
         Expr::Between(b) => escaped(&b.low) || escaped(&b.high),
         Expr::Case(c) => c.when_then_expr.iter().any(|(w, t)| escaped(w) || escaped(t)) || c.else_expr.as_deref().is_some_and(escaped),
+        Expr::ScalarFunction(f) => f.args.iter().any(escaped) && matches!(f.name(), "coalesce" | "nullif" | "greatest" | "least"),
         _ => false,
     }
 }
@@ -379,19 +380,8 @@ pub(crate) fn beside(mut e: Expr, schema: &DFSchema) -> DfResult<Transformed<Exp
     if !may_meet(&e) {
         return Ok(Transformed::no(e));
     }
-    let groups: Vec<Vec<&mut Expr>> = match &mut e {
-        Expr::BinaryExpr(b) => vec![vec![&mut b.left, &mut b.right]],
-        Expr::InList(l) => vec![std::iter::once(l.expr.as_mut()).chain(&mut l.list).collect()],
-        Expr::Between(b) => vec![vec![&mut b.expr, &mut b.low, &mut b.high]],
-        Expr::Case(c) => {
-            let (whens, mut answers): (Vec<&mut Expr>, Vec<&mut Expr>) = c.when_then_expr.iter_mut().map(|(w, t)| (w.as_mut(), t.as_mut())).unzip();
-            answers.extend(c.else_expr.as_deref_mut());
-            vec![c.expr.as_deref_mut().into_iter().chain(whens).collect(), answers]
-        }
-        _ => vec![],
-    };
     let mut changed = false;
-    for group in groups {
+    for group in crate::quoted::alike(&mut e) {
         if !group.iter().any(|e| e.get_type(schema).is_ok_and(|t| is_binary(&t))) {
             continue;
         }

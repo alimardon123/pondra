@@ -3945,7 +3945,7 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     // (one converter per pair, so the rows of old and new compare)
     let pair = |cols: &[usize], new: &RecordBatch| -> Result<(datafusion::arrow::row::Rows, datafusion::arrow::row::Rows)> {
         let c = RowConverter::new(cols.iter().map(|&i| SortField::new(s.field(i).data_type().clone())).collect())?;
-        let get = |b: &RecordBatch| cols.iter().map(|&i| crate::zeros_in::zeroed(b.column(i))).collect::<Vec<ArrayRef>>(); // (-0.0 is 0.0, as `=` has it)
+        let get = |b: &RecordBatch| cols.iter().map(|&i| crate::order_keys::zeroed(b.column(i))).collect::<Vec<ArrayRef>>(); // (-0.0 is 0.0, as `=` has it)
         Ok((c.convert_columns(&get(&old))?, c.convert_columns(&get(new))?))
     };
     let (old_key, new_key) = pair(&at, &new)?;
