@@ -19483,6 +19483,17 @@ mod tests {
                 let e = run(sql).await.expect_err(sql);
                 assert_eq!((crate::codes::of(&e), crate::codes::about(&e)), (code, Some(&about)), "{sql}: {e:#}");
             }
+            // (a transaction's CREATE TABLE … AS is made under another name first, and says it of its own: `replace::named`)
+            for (sql, code, about) in [
+                ("CREATE TABLE s.x (id BIGINT NOT NULL) AS SELECT CAST(NULL AS BIGINT) AS id", "23502", About::column("s.x", "id")),
+                ("CREATE TABLE s.x (id BIGINT, CONSTRAINT big CHECK (id > 5)) AS SELECT CAST(1 AS BIGINT) AS id", "23514", About::constraint("s.x", "big")),
+            ] {
+                Box::pin(in_session(&app, "s1", "BEGIN")).await.unwrap();
+                let e = Box::pin(in_session(&app, "s1", sql)).await.expect_err(sql);
+                assert_eq!((crate::codes::of(&e), crate::codes::about(&e)), (code, Some(&about)), "{sql}: {e:#}");
+                assert!(!format!("{e:#}").contains("$new-"), "{e:#}");
+                Box::pin(in_session(&app, "s1", "ROLLBACK")).await.unwrap();
+            }
             marks.abort();
         })
         .await

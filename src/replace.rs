@@ -272,15 +272,21 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
 const REWRITE_SET: usize = 16 << 20;
 
 /// An error of a replace's steps (or a transaction's CREATE TABLE … AS's, `txn::made_as`), said of the table the statement named: the staged name (`t$new-…`) becomes `t`, and its code
-/// stays. An error that doesn't name the staged table goes on as it is.
+/// and what it is about (`codes::About`) stay. An error that doesn't name the staged table goes on as it is.
 pub(crate) fn named(e: anyhow::Error, staged: &str, name: &str) -> anyhow::Error {
-    if !format!("{e:#}").contains(staged) {
-        return e;
-    }
-    let text = format!("{e:#}").replace(staged, name);
-    match crate::codes::of(&e) {
-        "XX000" => anyhow::anyhow!(text),
-        code => crate::codes::coded(code, text),
+    // (by the names' last parts, so that a key's name, which has no schema, is said of the table too: `t$new-…_pkey`)
+    let [staged, name] = [staged, name].map(|n| crate::text::split(n).1);
+    let said = |text: &str| text.replace(staged, name);
+    let about = crate::codes::about(&e).map(|a| crate::codes::About { table: said(&a.table), column: a.column.clone(), constraint: a.constraint.as_deref().map(said) });
+    let text = format!("{e:#}");
+    let e = match (text.contains(staged), crate::codes::of(&e)) {
+        (false, _) => e,
+        (true, "XX000") => anyhow::anyhow!(said(&text)),
+        (true, code) => crate::codes::coded(code, said(&text)),
+    };
+    match about {
+        Some(about) => about.on(e),
+        None => e,
     }
 }
 
@@ -535,5 +541,17 @@ mod tests {
         old.object_id = crate::store::ObjectId("its-id".into());
         assert_eq!(carried(&old).map(|id| id.0), Some("its-id".into()), "its own, where it has one");
         assert!(carried(&TableMeta::default()).is_none(), "neither (made before 12-01): the write gives one");
+    }
+
+    /// A staged table's error is said of the table the statement named, and so is what it is about (`codes::About`): its key's
+    /// name has no schema. One that names no staged table goes on as it is.
+    #[test]
+    fn a_staged_tables_error_is_about_the_table_it_is_for() {
+        use crate::codes::{about, coded, of, About};
+        let (staged, key) = ("s.t$new-0a1b2c3d", "t$new-0a1b2c3d_pkey");
+        let e = named(About::constraint(staged, key).on(coded("23505", format!("\"{key}\" is given twice"))), staged, "s.t");
+        assert_eq!((of(&e), about(&e), format!("{e:#}")), ("23505", Some(&About::constraint("s.t", "t_pkey")), "\"t_pkey\" is given twice".to_string()));
+        let e = named(About::column("s.u", "id").on(coded("23502", "no value for id")), staged, "s.t");
+        assert_eq!((of(&e), about(&e), format!("{e:#}")), ("23502", Some(&About::column("s.u", "id")), "no value for id".to_string()));
     }
 }
