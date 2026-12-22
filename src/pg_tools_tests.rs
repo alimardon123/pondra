@@ -342,6 +342,23 @@ mod tests {
         .await
     }
 
+    /// A statement over the user's own tables that says one thing of Postgres's (`current_user`, a name with `pg_` in it) answers
+    /// as Postgres answers it: a list column named as the catalog's are named is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_users_own_tables_answer_beside_the_catalogs_words() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE products (id BIGINT, owner TEXT, options TEXT[])", "INSERT INTO products VALUES (1, 'ann', ARRAY['abc', 'def']), (2, 'ann', NULL), (3, 'bob', ARRAY['x'])"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let lists = "SELECT p.id, (SELECT count(*) FROM unnest(p.options) o), ARRAY(SELECT upper(o) FROM unnest(p.options) o) FROM products p WHERE p.owner = current_user ORDER BY 1";
+            assert_eq!(rows(app, lists, &[]).await, ["1|2|[ABC, DEF]", "2|0|[]"]);
+            let refused = "SELECT o::int FROM products p, unnest(p.options) o WHERE p.owner = current_user AND p.owner <> 'pg_nobody'";
+            assert!(asked(app, refused).await.is_err(), "a run's error is never an answer of no rows");
+        })
+        .await
+    }
+
     /// An int2vector is shown as Postgres prints it, through a derived table too, and is a list inside a query, whose subscripts
     /// count from 0 under any name; an array's count from 1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

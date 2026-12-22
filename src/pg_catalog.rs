@@ -3078,12 +3078,32 @@ const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_s
     "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions", "pg_operator", "pg_opfamily", "pg_amop", "pg_amproc",
     "pg_transform", "pg_ts_config", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_subscription", "pg_init_privs", "pg_seclabel", "pg_seclabels", "pg_largeobject_metadata", "pg_user_mappings"];
 
-/// Does a FROM item give no row, whatever the query: an always-empty catalog table, or the elements of a column of options,
-/// privileges or settings, which no object here has (psql's `FROM unnest(c.reloptions) x`)?
+/// The catalog's columns of options, privileges and settings, lists no object here has, each with the table it is of. Whole
+/// names: a user's own column may end as one of these does (`products.options`).
+const UNSET: &[(&str, &str)] = &[("reloptions", "pg_class"), ("relacl", "pg_class"), ("attoptions", "pg_attribute"), ("attfdwoptions", "pg_attribute"), ("attacl", "pg_attribute"),
+    ("nspacl", "pg_namespace"), ("typacl", "pg_type"), ("proacl", "pg_proc"), ("proconfig", "pg_proc"), ("lanacl", "pg_language"), ("datacl", "pg_database"), ("rolconfig", "pg_roles"),
+    ("useconfig", "pg_user"), ("spcoptions", "pg_tablespace"), ("spcacl", "pg_tablespace"), ("setconfig", "pg_db_role_setting"), ("defaclacl", "pg_default_acl"), ("extconfig", "pg_extension"),
+    ("fdwoptions", "pg_foreign_data_wrapper"), ("fdwacl", "pg_foreign_data_wrapper"), ("srvoptions", "pg_foreign_server"), ("srvacl", "pg_foreign_server"), ("ftoptions", "pg_foreign_table"),
+    ("umoptions", "pg_user_mappings"), ("lomacl", "pg_largeobject_metadata")];
+
+/// The table of the catalog that `name` is, lower-cased: `pg_catalog`'s, by its schema or bare (Postgres reads it before the
+/// search path), or `information_schema`'s, as written or as `Rewriter` names it. None: one of the lake's, whatever it is called.
+fn catalog_table(name: &ast::ObjectName) -> Option<String> {
+    let parts: Vec<String> = name.0.iter().filter_map(|p| p.as_ident().map(|i| i.value.to_lowercase())).collect();
+    let catalogs = match parts.as_slice() {
+        [] => false,
+        [table] => is_pg_table(table),
+        [.., schema, _] => ["pg_catalog", "information_schema", PG_INFO].contains(&schema.as_str()),
+    };
+    parts.last().filter(|_| catalogs).cloned()
+}
+
+/// Does a FROM item give no row, whatever the query: an always-empty catalog table (`EMPTY`), or the elements of a list no
+/// object here has (`UNSET`: psql's `FROM unnest(c.reloptions) x`)?
 fn gives_nothing(f: &ast::TableFactor) -> bool {
-    let unset = |e: &ast::Expr| column_name(e).is_some_and(|c| ["options", "acl", "config"].iter().any(|end| c.ends_with(end)));
+    let unset = |e: &ast::Expr| column_name(e).is_some_and(|c| UNSET.iter().any(|(column, _)| *column == c));
     match f {
-        ast::TableFactor::Table { name, args: None, .. } => EMPTY.contains(&last_name(name).as_str()),
+        ast::TableFactor::Table { name, args: None, .. } => catalog_table(name).is_some_and(|t| EMPTY.contains(&t.as_str())),
         ast::TableFactor::Table { name, args: Some(args), .. } => {
             ["unnest", "pg_options_to_table"].contains(&last_name(name).as_str()) && args.args.iter().all(|a| matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) if unset(e)))
         }
@@ -3762,6 +3782,42 @@ mod tests {
         ] {
             let r = rewrite(sql, "ann", "public");
             assert!(r.contains(form) && r.contains("'a''''b'"), "{sql}: {r}");
+        }
+    }
+
+    /// A user's own column or table named as the catalog's are is read, never answered as if it held nothing: only a list the
+    /// catalog has, and holds nothing in (`UNSET`), is, by its whole name.
+    #[test]
+    fn a_users_own_column_or_table_is_never_taken_for_an_empty_one() {
+        let r = |s: &str| rewrite(s, "ann", "public");
+        for column in ["options", "p.options", "p.acl", "p.config", "p.my_reloptions"] {
+            for sql in [format!("SELECT (SELECT count(*) FROM unnest({column}) o) FROM products p WHERE p.owner = current_user"),
+                format!("SELECT ARRAY(SELECT upper(o) FROM unnest({column}) o) FROM products p WHERE p.owner = current_user")] {
+                assert!(r(&sql).to_lowercase().contains(&format!("unnest({column})")), "{sql}: {}", r(&sql));
+            }
+            assert_eq!(empty_answer(&format!("SELECT CAST(o AS INT) FROM products p, unnest({column}) o")), None, "{column}: its run's error is the answer");
+        }
+        assert!(r("SELECT (SELECT count(*) FROM crm.pg_policy), current_user").contains("crm.pg_policy"));
+        assert_eq!(empty_answer("SELECT id FROM crm.pg_policy"), None);
+        assert_eq!(r("SELECT (SELECT count(*) FROM unnest(c.reloptions) x), ARRAY(SELECT 'toast.' || x FROM unnest(c.reloptions) x) FROM pg_class c"),
+            "SELECT 0, CAST(make_array() AS VARCHAR[]) FROM pg_catalog.pg_class c");
+        for sql in ["SELECT x FROM pg_class c, unnest(c.reloptions) x", "SELECT polname AS x FROM pg_policy", "SELECT polname AS x FROM pg_catalog.pg_policy"] {
+            assert_eq!(empty_answer(sql), Some(vec!["x".to_string()]), "{sql}");
+        }
+    }
+
+    /// `UNSET` names each of the catalog's own columns of options, privileges and settings, and none of them holds a list.
+    #[tokio::test]
+    async fn the_catalogs_unset_lists_hold_nothing() {
+        let mut listed: Vec<(String, &str)> = UNSET.iter().map(|(column, table)| (column.to_string(), *table)).collect();
+        let named = |c: &String| ["options", "acl", "config"].iter().any(|end| c.ends_with(end));
+        let mut theirs: Vec<(String, &str)> = shapes().0.iter().flat_map(|(table, columns)| columns.iter().filter(|c| named(c)).map(move |c| (c.clone(), *table))).collect();
+        listed.sort();
+        theirs.sort();
+        assert_eq!(listed, theirs);
+        let ctx = catalog().await;
+        for (list, table) in UNSET {
+            assert_eq!(column(&ctx, &format!("SELECT count({list}) FROM pg_catalog.{table}")).await, ["0"], "{table}.{list}");
         }
     }
 
