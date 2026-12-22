@@ -353,6 +353,12 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
         let format = f["file_format"].as_str().unwrap_or("PARQUET");
         ensure!(format.eq_ignore_ascii_case("parquet"), "{at}: {} is {format} (Pondra reads Iceberg's Parquet files)", f["file_path"]);
     }
+    // Each equality delete with the partition it is for (None: every one).
+    let equality = equality.into_iter().map(|(seq, spec, f): (i64, i64, Value)| -> Result<(i64, Option<String>, Value)> {
+        let fields = specs.get(&spec).with_context(|| format!("{at}: an equality delete of partition spec {spec}, which the table's metadata doesn't have"))?;
+        Ok((seq, partition(&f, spec, fields), f))
+    }).collect::<Result<Vec<_>>>()?;
+    let parted = equality.iter().any(|(_, part, _)| part.is_some());
     let mut files = vec![];
     for (seq, first, spec, f) in &data {
         let written = f["file_path"].as_str().context("a data file without its path")?; // (as its deletes name it)
@@ -397,10 +403,12 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
                 other => bail!("{at}: position deletes in {other}, which aren't read"),
             });
         }
-        for (dseq, _, e) in &equality {
-            if *dseq > *seq {
+        // (an equality delete of a partition applies in that partition only, and one of a spec that partitions by nothing in all)
+        let own = if parted { partition(f, *spec, fields) } else { None };
+        for (dseq, part, e) in &equality {
+            if *dseq > *seq && (part.is_none() || *part == own) {
                 let names = e["equality_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|id| ids.get(&id).map(|(n, _)| n.clone()).with_context(|| format!("{at}: an equality delete on field {id}, not in the schema"))).collect::<Result<Vec<_>>>()?;
-                deletes.push(Delete::Equality { path: place(e["file_path"].as_str().context("a delete file without its path")?), columns: names, seq: *dseq });
+                deletes.push(Delete::Equality { path: place(e["file_path"].as_str().context("a delete file without its path")?), columns: names, seq: *dseq, part: part.clone() });
             }
         }
         // Rows deleted by position: its count is no longer exact, just an upper bound.
@@ -879,6 +887,12 @@ fn partition_value<'a>(f: &'a Value, p: &Value, i: usize) -> Option<&'a Value> {
     values.get(p["name"].as_str()?).or_else(|| values.values().nth(i)).filter(|v| !v.is_null())
 }
 
+/// The partition of a manifest entry `f` of spec `spec` (its `fields`), as text to compare; None: the spec partitions by nothing.
+fn partition(f: &Value, spec: i64, fields: &[Value]) -> Option<String> {
+    let values: Vec<Option<&Value>> = fields.iter().enumerate().map(|(i, p)| partition_value(f, p, i)).collect();
+    fields.iter().any(|p| p["transform"] != "void").then(|| format!("{spec}:{}", serde_json::json!(values)))
+}
+
 /// A partition's value, as `avro::records` gives it, in Iceberg's single-value form for a column of type `t` (`bounds::decode`).
 fn single(v: &Value, t: &DataType) -> Option<Vec<u8>> {
     Some(match t {
@@ -919,7 +933,7 @@ fn in_bounds(delete: &Value, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{hinted_file, partition_value, single, under};
+    use super::{hinted_file, partition, partition_value, single, under};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::common::ScalarValue;
     use serde_json::json;
@@ -953,6 +967,17 @@ mod tests {
         assert_eq!(partition_value(&f, &json!({"name": "p"}), 1), Some(&json!(2)), "by its name");
         assert_eq!(partition_value(&f, &json!({"name": "zz"}), 0), Some(&json!(2)), "by its place");
         assert_eq!(partition_value(&f, &json!({"name": "q"}), 1), None, "NULL");
+    }
+
+    /// An equality delete is for the partition its manifest entry names: the spec's id and the values, and none where the spec
+    /// partitions by nothing (void fields only, or none).
+    #[test]
+    fn an_equality_delete_is_for_the_partition_it_names() {
+        let fields = [json!({"name": "b", "transform": "identity"})];
+        assert_eq!(partition(&json!({"partition": {"b": "p"}}), 1, &fields), Some("1:[\"p\"]".to_string()));
+        assert_ne!(partition(&json!({"partition": {"b": "p"}}), 1, &fields), partition(&json!({"partition": {"b": "p"}}), 2, &fields), "its spec's id is part of it");
+        assert_eq!(partition(&json!({"partition": {"b": "p"}}), 1, &[json!({"name": "b", "transform": "void"})]), None, "void only");
+        assert_eq!(partition(&json!({"partition": {}}), 0, &[]), None, "no fields");
     }
 
     #[test]

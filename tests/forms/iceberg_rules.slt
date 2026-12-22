@@ -39,3 +39,9 @@ SELECT p, count(*) FROM iceberg_scan('hive', allow_moved_paths => true) GROUP BY
 1 1
 2 1
 NULL 1
+
+query ITT
+SELECT id, a, b FROM iceberg_scan('parts', allow_moved_paths => true) ORDER BY id
+----
+2 x q
+3 y p

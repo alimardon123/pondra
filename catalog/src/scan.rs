@@ -168,8 +168,14 @@ pub enum Delete {
         bytes: u64,
     },
     /// An Iceberg equality-delete file (data sequence number `seq`): a row equal to one of its
-    /// rows in these columns is deleted (NULL equal to NULL).
-    Equality { path: String, columns: Vec<String>, seq: i64 },
+    /// rows in these columns is deleted (NULL equal to NULL), in the files of its partition `part`, or of every one.
+    Equality {
+        path: String,
+        columns: Vec<String>,
+        seq: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<String>, // the partition it is for (its spec and values, as text: only compared); None: every one
+    },
 }
 
 /// A file's place as a URL: a path on this machine first, as `ListingTableUrl::parse` does
@@ -251,6 +257,7 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     let file_schema = Arc::new(Schema::new(schema.fields().iter().filter(|f| !partition.contains(f.name())).map(with_id).collect::<Vec<_>>()));
     let mut partition_fields = partition.iter().map(|p| field(p)).collect::<Result<Vec<_>>>()?;
     let equality = files.iter().any(|f| f.outside.iter().flat_map(|o| o.deletes.iter()).any(|d| matches!(d, Delete::Equality { .. })));
+    let parted = equality && files.iter().any(|f| part_of(f).is_some());
     // Iceberg v3's row lineage, where `schema` has its columns (`LINEAGE_IDS`): a row's `_row_id` as stored, or where it
     // stores none its file's first id plus its place there; its last update's sequence number as stored, or its file's.
     let lineage = |f: &FieldRef| ids.get(f.name()).and_then(|id| LINEAGE_IDS.iter().position(|l| l == id));
@@ -260,6 +267,9 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     }
     if lineaged {
         partition_fields.push(crate::scan::field(FIRST, DataType::Int64));
+    }
+    if parted {
+        partition_fields.push(crate::scan::field(PART, DataType::Utf8));
     }
     let lists: Vec<Vec<Delete>> = files.iter().map(|f| f.outside.as_ref().map(|o| o.deletes.clone()).unwrap_or_default()).collect();
     let gone = gone(ctx, &lists).await?;
@@ -274,6 +284,9 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
         }
         if lineaged {
             partition.push(ScalarValue::Int64(f.outside.as_ref().and_then(|o| o.first_row)));
+        }
+        if parted {
+            partition.push(ScalarValue::Utf8(Some(part_of(f).cloned().unwrap_or_default()))); // ("" never NULL: see `Files::plan`)
         }
         let (rows, counted) = match (&gone, f.outside.as_ref().and_then(|o| o.rows)) {
             (Some(_), None) => (footer_rows(ctx, &store, &key, f.bytes).await?, true),
@@ -318,6 +331,12 @@ const SEQ: &str = "__pondra_seq";
 // (Iceberg v3's row lineage: each file's first row id, each row's place in its file)
 const FIRST: &str = "__pondra_first_row";
 const ROW: &str = "__pondra_row";
+const PART: &str = "__pondra_part"; // (an equality delete's partition, and each file's)
+
+/// The partition the equality deletes of `f` that are for one partition name (`Delete::Equality::part`): `f`'s own.
+fn part_of(f: &crate::data_file::DataFile) -> Option<&String> {
+    f.outside.iter().flat_map(|o| o.deletes.iter()).find_map(|d| match d { Delete::Equality { part, .. } => part.as_ref(), _ => None })
+}
 
 /// `files` as `own` lists them from `of` (in its order), each file `cuts` names read by its byte ranges there instead of
 /// whole (a spread query's share of a big file of the lake's own: `spmd::deal`), each range with its share of the file's
@@ -395,31 +414,38 @@ pub(crate) fn statistics(f: &crate::data_file::DataFile, rows: u64, counted: boo
 }
 
 /// Rows left by Iceberg's equality deletes: a delete file's row removes the equal rows (NULL
-/// equal to NULL) of the files older than it (a smaller data sequence number).
+/// equal to NULL) of the files older than it (a smaller data sequence number), and of its partition's (`Delete::Equality::part`).
 async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafusion::prelude::DataFrame, files: &[&crate::data_file::DataFile]) -> Result<datafusion::prelude::DataFrame> {
     use datafusion::prelude::{col, lit};
-    let mut by_columns: std::collections::BTreeMap<Vec<String>, Vec<(String, i64)>> = Default::default();
+    let mut by_columns: std::collections::BTreeMap<Vec<String>, Vec<(String, i64, String)>> = Default::default();
     for d in files.iter().flat_map(|f| f.outside.iter().flat_map(|o| o.deletes.iter())) {
-        if let Delete::Equality { path, columns, seq } = d {
+        if let Delete::Equality { path, columns, seq, part } = d {
             let list = by_columns.entry(columns.clone()).or_default();
-            if !list.iter().any(|(p, _)| p == path) {
-                list.push((path.clone(), *seq));
+            if !list.iter().any(|(p, ..)| p == path) {
+                list.push((path.clone(), *seq, part.clone().unwrap_or_default()));
             }
         }
     }
+    let partitioned = by_columns.values().flatten().any(|(.., part)| !part.is_empty()); // (then each file has its partition's column)
     for (i, (columns, deletes)) in by_columns.into_iter().enumerate() {
         let mut gone: Option<datafusion::prelude::DataFrame> = None;
-        for (path, seq) in deletes {
-            let rows = ctx.read_parquet(path, Default::default()).await?.select(columns.iter().map(|c| col(crate::text::quoted(c))).chain([lit(seq).alias("__pondra_dseq")]).collect::<Vec<_>>())?;
+        let parted = deletes.iter().any(|(.., part)| !part.is_empty()); // (only a set with a partitioned delete asks the partition)
+        for (path, seq, part) in deletes {
+            let mut extra = vec![lit(seq).alias("__pondra_dseq")];
+            if partitioned {
+                extra.push(lit(part).alias(PART));
+            }
+            let rows = ctx.read_parquet(path, Default::default()).await?.select(columns.iter().map(|c| col(crate::text::quoted(c))).chain(extra).collect::<Vec<_>>())?;
             gone = Some(match gone { Some(g) => g.union(rows)?, None => rows });
         }
         let (data, dels) = (format!("__pondra_d{i}"), format!("__pondra_e{i}"));
+        let part = if parted { format!(" AND (e.{PART} = '' OR e.{PART} = d.{PART})") } else { String::new() }; // (a delete of no partition is every one's)
         let aux = datafusion::prelude::SessionContext::new_with_state(ctx.state());
         aux.register_table(data.as_str(), df.into_view())?;
         aux.register_table(dels.as_str(), gone.context("no deletes")?.into_view())?;
         let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));
         let on = columns.iter().map(|c| format!("(e.{0} IS NOT DISTINCT FROM d.{0})", q(c))).collect::<Vec<_>>().join(" AND ");
-        df = aux.sql(&format!("SELECT d.* FROM \"{data}\" d WHERE NOT EXISTS (SELECT 1 FROM \"{dels}\" e WHERE {on} AND d.{SEQ} < e.__pondra_dseq)")).await?;
+        df = aux.sql(&format!("SELECT d.* FROM \"{data}\" d WHERE NOT EXISTS (SELECT 1 FROM \"{dels}\" e WHERE {on} AND d.{SEQ} < e.__pondra_dseq{part})")).await?;
     }
     Ok(df)
 }
