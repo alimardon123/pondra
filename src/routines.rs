@@ -1408,9 +1408,11 @@ async fn by_itself(app: &App, sql: &str) -> Result<bool> {
 pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, shows: bool, sql: &str, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     let mut began = None;
     let out = crate::audit::statement(app, by, sql, async {
-        let busy = crate::txn::next(app, sql).await?; // (the guard keeps the transaction busy while this runs)
+        let busy = crate::txn::next(app, sql).await?; // (the guard keeps the transaction busy while this runs, and fails it if this never ends)
         began = busy.id();
-        crate::txn::began(began.clone(), f).await
+        let out = crate::txn::began(began.clone(), f).await;
+        busy.done();
+        out
     })
     .await;
     if let Err(e) = &out {

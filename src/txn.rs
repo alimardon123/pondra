@@ -2288,7 +2288,9 @@ fn take(at: &crate::temp::Sessions, s: &str) -> Option<Txn> { at.book.lock().unw
 /// running when its rows come to be kept: `keep`).
 pub fn failed(message: &str) {
     with_txn(|t| {
-        t.failed.get_or_insert_with(|| message.to_string());
+        if t.failed.as_deref().is_none_or(|why| why == LEFT) {
+            t.failed = Some(message.to_string());
+        }
     });
 }
 
@@ -2396,7 +2398,7 @@ async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str) -> Resul
         }
         "ROLLBACK" => {
             end(&at, s); // (what the statements sent before it wrote is undone, as Postgres undoes it)
-            crate::statement::durably(app).await?; // (what came before it is written, and may have asked it in the block that ends here)
+            crate::statement::durably(app, None).await?; // (what came before it is written, and may have asked it in the block that ends here)
             settled(false);
             Ok(("ROLLBACK", Some(crate::rules::txn::NONE_OPEN.into())))
         }
@@ -2784,7 +2786,7 @@ pub async fn land(app: &crate::app::App) -> Result<bool> {
     let wrote = !only_read(&t);
     send(app, t).await?;
     if wrote {
-        crate::statement::durably(app).await?; // (as each would have asked it, sent alone)
+        crate::statement::durably(app, None).await?; // (as each would have asked it, sent alone)
     }
     crate::cursors::sweep(); // (as after a COMMIT)
     Ok(wrote)
@@ -2829,7 +2831,7 @@ pub fn in_block<'a, T: 'a>(app: &'a crate::app::App, work: impl Future<Output = 
         mine.several(true);
         let out = match crate::temp::SESSION.scope(Some(mine.named()), work).await {
             // (as its own SET LOCAL ack = 'durable' asks, which goes with it: `commit`)
-            Ok(out) if mine.block.owes.load(Ordering::Acquire) => crate::statement::durably(app).await.map(|()| out),
+            Ok(out) if mine.block.owes.load(Ordering::Acquire) => crate::statement::durably(app, None).await.map(|()| out),
             out => out,
         };
         mine.end(out.is_ok());
@@ -2876,16 +2878,25 @@ fn default_read_only() -> bool {
 
 /// A statement in progress in a session's transaction (`next`): while it lives, the transaction isn't idle, and when it
 /// ends the idle time starts again. It names the transaction it began in, so a statement that outlived its transaction
-/// doesn't count against the next one.
+/// doesn't count against the next one. One dropped before its statement ended (`done`) fails the transaction, as an error does
+/// and as Postgres's cancel: its client went away (a timeout, Ctrl-C), or the node stopped it. It may have kept its rows, and
+/// its client, which heard no answer, sends it again: an UPDATE counted twice.
 pub struct Busy {
     of: Option<(Arc<crate::temp::Sessions>, String, String)>,
     begun: bool, // (its client began that transaction: `id`)
+    left: bool,  // (dropped now, it fails it)
 }
+
+/// Why a transaction failed that a statement was left in (`Busy`), until who stopped it says more (`failed`).
+const LEFT: &str = "a statement in it was stopped before its end: its client went away or cancelled it, or its node was stopping";
 
 impl Busy {
     /// The transaction this statement began in, if its client had one open (`began`). None in one the statements sent with it
     /// began (`together`): that may land before this one runs (`apart`), which then runs by itself.
     pub fn id(&self) -> Option<String> { self.of.as_ref().filter(|_| self.begun).map(|(_, _, id)| id.clone()) }
+
+    /// Its statement ended, whatever it answered.
+    pub fn done(mut self) { self.left = false }
 }
 
 impl Drop for Busy {
@@ -2895,6 +2906,9 @@ impl Drop for Busy {
         let mut book = at.book.lock().unwrap();
         let Some(t) = book.txns.get_mut(&s).filter(|t| t.id == id) else { return };
         t.busy -= 1; // (given back whatever ended the transaction meanwhile: `next` took it)
+        if self.left {
+            t.failed.get_or_insert_with(|| LEFT.to_string());
+        }
         idle_from_now(&mut book, &s, idle);
     }
 }
@@ -3074,8 +3088,9 @@ pub async fn next(app: &crate::app::App, sql: &str) -> Result<Busy> {
         })?;
         Some((n.at, n.name, id))
     });
-    let busy = Busy { of, begun };
+    let mut busy = Busy { of, begun, left: false };
     gate(&app.lake, sql)?;
+    busy.left = true; // (from here until it is `done`)
     Ok(busy)
 }
 
@@ -4267,6 +4282,19 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     Ok(Some(out))
 }
 
+/// An autocommitted statement's job, and whether it may have been sent before: its client `named` it. (One made here for a
+/// statement sent with none is new, and no catalog read is spent looking for its mark.)
+#[derive(Clone, Copy)]
+pub struct Job<'a> {
+    pub id: &'a str,
+    pub named: bool,
+}
+
+impl Job<'_> {
+    /// Is its append in already (`write::sent`)?
+    async fn sent(self, lake: &Lake) -> Result<bool> { Ok(self.named && crate::write::sent(lake, self.id).await?) }
+}
+
 /// A keyed table's UPDATE or DELETE, or a plain INSERT into a table whose key is checked, outside a transaction (ADR-067 §7):
 /// a transaction of its own that is this one statement, READ COMMITTED. Its rows are worked out and their keys locked under an
 /// owner of its own (`auto-…`, never a session's transaction), and worked out again if they moved; then its change is appended
@@ -4275,7 +4303,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
 /// takes no lake lock and no session state. The producer is the job's (`sql:{job}`), so a retried one is a duplicate. MERGE and
 /// a MERGE comes here only as a one-row upsert of one key (`change::Merge::point_upsert`), and tables with an enforced UNIQUE
 /// don't (`write::changes`, `write::run_listed`).
-pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: &str, by: &crate::auth::Principal) -> Result<Value> {
+pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, by: &crate::auth::Principal) -> Result<Value> {
     let owner = format!("auto-{}", uuid::Uuid::new_v4().simple());
     let taken = AtomicBool::new(false);
     let mut hold = Hold::new((Arc::downgrade(&app.lake), leader_of(app), owner.clone()));
@@ -4285,22 +4313,23 @@ pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: &str, by: &crat
     out
 }
 
-async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
+async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
+    let (lake, scope) = (&app.lake, &by.scope);
+    // (a job whose append is in is a duplicate, found before anything is worked out: an INSERT would meet its own keys, a
+    // DELETE find no row and say 0, and a table changed since refuse what is done: `change::run`)
+    if job.sent(lake).await? {
+        return Ok(j!({"duplicate": true}));
+    }
     if matches!(stmt, Stmt::Insert(..)) {
         return insert_as(app, stmt, job, owner, taken, hold, by).await;
     }
-    let scope = &by.scope;
-    let lake = &app.lake;
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
     let meta = stored.logical_ref();
-    // (a one-row upsert of one key is checked as an INSERT's job is, and as `change::run` checks a MERGE: its view refused by
-    // that name, and what follows the table asked once its rows are known, `change::run`'s order)
+    // (a one-row upsert of one key is checked as `change::run` checks a MERGE: its view refused by that name, and what follows
+    // the table asked once its rows are known, `change::run`'s order)
     let upsert = matches!(stmt, Stmt::Merge(_));
     if upsert {
-        if crate::write::sent(lake, job).await? {
-            return Ok(j!({"duplicate": true}));
-        }
         ensure!(lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?.is_none(), "{name} is a view's: change the table it follows");
     } else {
         refuse_change(lake, &name, &meta, stmt).await?;
@@ -4326,7 +4355,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
             }
         }
         // (the lock's grant brought the job's own append in, if it landed while this waited: as `insert_as` checks it)
-        if crate::write::sent(lake, job).await? {
+        if job.sent(lake).await? {
             return Ok(j!({"duplicate": true}));
         }
     }
@@ -4335,11 +4364,14 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     // (the new rows `change` shaped for the table's rules, which these are: the markers go through them too, `rules::with_markers`)
     let rules = stored.rules()?;
     let Some(rows) = crate::change::upserts_shaped(&stored, &rules, &old, &new, found)? else {
+        if job.sent(lake).await? {
+            return Ok(j!({"duplicate": true})); // (it landed while this waited for its locks: that is why no row matches)
+        }
         // (no row matched: a MERGE's answer is `change::run`'s, which has no counts; an UPDATE or DELETE's has them)
         return Ok(if upsert { j!({"rows": 0}) } else { j!({"rows": 0, "updated": 0, "deleted": 0, "inserted": 0}) });
     };
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None };
+    let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: None, by: None };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     let ack = match sent.await {
@@ -4355,16 +4387,12 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
 }
 
 /// A plain INSERT outside a transaction (`autocommit`). Its rows are worked out and their keys locked as an UPDATE's are, so two
-/// nodes inserting one new key at once wait for each other, and the second is refused (23505) once the first has committed. A
-/// job whose append is in is a duplicate, found before anything is worked out: its rows are in, and they would meet their own
-/// keys. An INSERT takes rows back from no one, so none of an UPDATE's or DELETE's checks apply (`refuse_change`,
+/// nodes inserting one new key at once wait for each other, and the second is refused (23505) once the first has committed. An
+/// INSERT takes rows back from no one, so none of an UPDATE's or DELETE's checks apply (`refuse_change`,
 /// `views::can_follow`, `views::filling`). `key_check` runs under the locks; over `LOCK_MAX` keys no lock is taken, and the check
 /// still runs (the documented limit).
-async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
+async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
     let (lake, scope) = (&app.lake, &by.scope);
-    if crate::write::sent(lake, job).await? {
-        return Ok(j!({"duplicate": true}));
-    }
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
     let meta = stored.logical_ref();
@@ -4375,14 +4403,14 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, t
     let (rows, _, _) = insert_rows(&l, &writer, &sql, lake.visible(), files).await?;
     // (the lock's grant brought this node up to its leader's commit, so a retry whose append landed while it waited is seen
     // here: the check before the locks can't see it, and the key check would meet the job's own rows)
-    if crate::write::sent(lake, job).await? {
+    if job.sent(lake).await? {
         return Ok(j!({"duplicate": true}));
     }
     crate::constraints::key_check(lake, &name, &stored, None, rows.rows(), false).await?; // (under the locks: the rows the other writer committed are here)
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?;
     let n = rows.rows().num_rows();
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None };
+    let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: None, by: None };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     let ack = match sent.await {
@@ -5126,7 +5154,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     let none = || Ok(("COMMIT", Some(crate::rules::txn::NONE_OPEN.into()), j!({})));
     let Some(at) = crate::temp::sessions(&app.lake) else { return none() };
     let Some(mut t) = take(&at, s) else {
-        crate::statement::durably(app).await?; // (as below: what came before it in its script is written)
+        crate::statement::durably(app, None).await?; // (as below: what came before it in its script is written)
         settled(true);
         return none();
     };
@@ -5134,7 +5162,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     let out = send(app, t).await?;
     after.committed = out.0 == "COMMIT"; // (a failed transaction's is a ROLLBACK)
     if after.committed && after.owed.sets.is_some() {
-        crate::statement::durably(app).await?; // (as its own SET LOCAL ack = 'durable' asks, which goes with it)
+        crate::statement::durably(app, None).await?; // (as its own SET LOCAL ack = 'durable' asks, which goes with it)
     }
     Ok(out)
 }
@@ -5314,7 +5342,7 @@ where
                     })?;
                     Some((at, s.clone(), id))
                 });
-                let _busy = Busy { of, begun: false };
+                let _busy = Busy { of, begun: false, left: false }; // (left halfway, the transaction begun here is rolled back: `Ends`)
                 began(Some(ends.id.clone()), body()).await?
             };
             let sent = match commit(app, &s).await {
@@ -5886,15 +5914,15 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         crate::seq::followed(lake, &swaps, acks).await;
     }
     for d in drops {
-        d.dropped(lake, &swaps).await?; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
+        d.dropped(lake, &swaps).await; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
     }
-    for (_, m) in &dropped_columns {
-        crate::seq::drop_owned(lake, m, &swaps).await?; // (a dropped column's sequence goes with it, as at once: `ddl::alter_column`)
+    for (name, m) in &dropped_columns {
+        crate::write::landed(&format!("dropping the sequence of {name}'s dropped column"), crate::seq::drop_owned(lake, m, &swaps).await); // (it goes with it, as at once: `ddl::alter_column`)
     }
     // (other engines read the new columns once its commit is in, as after an ALTER at once: `table_def_as`)
     let changed = |n: &str| c.altered.iter().any(|a| a.name == n && a.alters.iter().any(Alter::shown));
     let shown = altered.iter().find(|(n, m)| changed(n) && !m.publish.is_empty()).map(|(_, m)| m.clone());
-    crate::write::published(lake, &shown.unwrap_or_default(), &readers).await?;
+    crate::write::landed("telling the other engines that read its tables", crate::write::published(lake, &shown.unwrap_or_default(), &readers).await);
     Ok(j!({"committed": true, "duplicate": matches!(outcome, crate::log::Outcome::Acks(a) if a.iter().any(|a| a.duplicate))}))
 }
 

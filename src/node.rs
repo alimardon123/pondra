@@ -492,7 +492,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         None => {}
     }
     lake.node.trace("followers' changes recovered");
-    let lock: Arc<crate::lake_lock::LakeLock> = Default::default(); // (the lake's: everything that rewrites table metadata)
+    let lock = Arc::new(crate::lake_lock::LakeLock::of(&lake)); // (the lake's: everything that rewrites table metadata)
     let pace = (s.tier_secs > 0.0).then(|| log::Pace { rows: s.backlog, lock: lock.clone() }); // rows waiting to be tiered
     if leader && lives {
         lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them)
@@ -1465,6 +1465,83 @@ mod tests {
             assert_eq!(once_mark(Some("j9#ddl0"), &unmade).as_deref(), Some("ddl:j9#ddl0:drop_table"));
         }
         .await
+    }
+
+    /// A CREATE TABLE … AS sent again under its job, whose first try's table went after its rows were in (its answer was lost,
+    /// and its undo dropped it), is refused, and leaves no table: its job's mark answered the rows as written, and the table
+    /// it made again stood there empty. As the leader writes it alone, and through the log (VALUES).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ctas_sent_again_after_its_table_went_leaves_no_empty_table() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for (t, query) in [("a", "SELECT 1 AS id"), ("b", "VALUES (1), (2)")] {
+            let make = |job: &str| {
+                let stmt = crate::write::parse(&format!("CREATE TABLE {t} AS {query}")).unwrap();
+                crate::write::on_node(&app, stmt, Some(job.to_string()), &node)
+            };
+            make(&format!("{t}1")).await.unwrap();
+            run_sql(&app, &node, &format!("DROP TABLE {t}")).await.unwrap();
+            let again = make(&format!("{t}1")).await.unwrap_err();
+            assert!(format!("{again:#}").contains("run the statement again with a new job"), "{t}: {again:#}");
+            let gone = run_sql(&app, &node, &format!("SELECT * FROM {t}")).await.err().unwrap();
+            assert_eq!(crate::codes::of(&gone), "42P01", "{t}: {gone:#}");
+            make(&format!("{t}2")).await.unwrap();
+            assert!(run_sql(&app, &node, &format!("SELECT * FROM {t}")).await.is_ok());
+        }
+    }
+
+    /// Sent again by a node that doesn't hold the table its first try made yet, a CREATE TABLE … AS is a duplicate, and the table
+    /// stays, one with no rows too: its INSERT is a duplicate there as well, and the table was taken for one made again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ctas_sent_again_keeps_the_table_its_first_try_made() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for (t, query, rows) in [("a", "SELECT 1 AS id WHERE 1 = 0", 0), ("b", "SELECT 1 AS id", 1)] {
+            let Some(crate::write::Stmt::Create(c)) = crate::write::parse(&format!("CREATE TABLE {t} AS {query}")) else { panic!("{t}") };
+            let first = crate::write::create_on_node(&app, &c, &format!("{t}1"), false, &node).await.unwrap();
+            assert_ne!(first["duplicate"], true, "{t}: {first}");
+            let again = crate::write::create_on_node(&app, &c, &format!("{t}1"), false, &node).await.unwrap();
+            assert_eq!(again["duplicate"], true, "{t}: {again}");
+            assert!(run_sql(&app, &node, &format!("SELECT 'rows: ' || count(*) AS n FROM {t}")).await.unwrap().contains(&format!("rows: {rows}")), "{t}");
+        }
+    }
+
+    /// `TRUNCATE a, b` sent again under its job is a duplicate whole, though its first try found rows in `a` alone: `b`'s,
+    /// written since, stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_truncate_of_two_tables_sent_again_takes_no_row_written_since() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "INSERT INTO a VALUES (1)"] {
+            run_sql(&app, &node, sql).await.unwrap();
+        }
+        let both = || crate::write::on_node(&app, crate::write::parse("TRUNCATE a, b").unwrap(), Some("nightly".into()), &node);
+        assert_eq!(both().await.unwrap()["rows"], 1);
+        run_sql(&app, &node, "INSERT INTO b VALUES (2)").await.unwrap();
+        assert_eq!(both().await.unwrap(), serde_json::json!({"duplicate": true}));
+        assert!(run_sql(&app, &node, "SELECT 'kept' AS it FROM b").await.unwrap().contains("kept"));
+    }
+
+    /// An UPDATE or a DELETE sent again under its job is a duplicate, on a table with a key and one without: the rows it took are
+    /// gone, so it must not answer that it changed none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_sent_again_is_a_duplicate_though_it_finds_no_row_now() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for (table, columns) in [("k", "id BIGINT PRIMARY KEY, n BIGINT"), ("a", "id BIGINT, n BIGINT")] {
+            for sql in [format!("CREATE TABLE {table} ({columns})"), format!("INSERT INTO {table} VALUES (1, 1), (2, 2)")] {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            let change = |sql: String, job: String| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(&sql).unwrap(), Some(job), node).await }
+            };
+            for (i, sql) in [format!("UPDATE {table} SET n = 5 WHERE n = 1"), format!("DELETE FROM {table} WHERE id = 1")].into_iter().enumerate() {
+                let first = change(sql.clone(), format!("{table}-{i}")).await.unwrap();
+                assert_eq!(first["rows"], 1, "{sql}: {first}");
+                assert_eq!(change(sql.clone(), format!("{table}-{i}")).await.unwrap(), serde_json::json!({"duplicate": true}), "{sql}");
+            }
+        }
     }
 
     /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
@@ -7498,6 +7575,36 @@ mod tests {
     }
 
     /// One statement's answer on `app` as `texts` gives it (one line per row, the columns joined by spaces).
+    /// Rows still in the log leave what a query's plan knows of the table's columns: every join of a star expects all of the
+    /// big table's rows and holds a dimension in memory, with one row of the big table in the log, with all of them there, and
+    /// with a changed row. A single row there had each join expect the dimension's 100 rows, and hold the big side.
+    #[tokio::test]
+    async fn a_star_over_rows_in_the_log_expects_every_row() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let made = ["filed", "logged", "changed"].map(|t| format!("CREATE TABLE {t} (id BIGINT, a BIGINT, b BIGINT, c BIGINT)"));
+            let filled = ["filed", "changed"].map(|t| format!("INSERT INTO {t} SELECT x, x * 3 % 100, x * 7 % 100, x * 9 % 100 FROM range(5000) r(x)"));
+            let dims = ["d", "e", "g"].iter().flat_map(|t| [format!("CREATE TABLE {t} (id BIGINT, name VARCHAR)"), format!("INSERT INTO {t} SELECT x, 'n' || x FROM range(100) r(x)")]);
+            for sql in made.into_iter().chain(dims).chain(filled) {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            app.tier_all(0).await.unwrap();
+            let rows = (0..5000).map(|x| format!("({x}, {}, {}, {})", x * 3 % 100, x * 7 % 100, x * 9 % 100)).collect::<Vec<_>>();
+            for sql in ["INSERT INTO filed VALUES (5000, 1, 2, 3)", &format!("INSERT INTO logged VALUES {}", rows.join(", ")), "INSERT INTO logged VALUES (5000, 1, 2, 3)", "UPDATE changed SET a = 4 WHERE id = 7"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for t in ["filed", "logged", "changed"] {
+                let star = format!("SELECT max(d.name) AS d, max(e.name) AS e, max(g.name) AS g, count(*) AS n FROM {t} f JOIN d ON d.id = f.a JOIN e ON e.id = f.b JOIN g ON g.id = f.c");
+                let plan = run_sql(&app, &node, &format!("EXPLAIN {star}")).await.unwrap();
+                let joins: Vec<f64> = plan.replace("\\n", "\n").lines().filter(|l| l.contains("HashJoinExec") && l.contains("Inner")).filter_map(|l| l.rsplit_once("expected_rows=")?.1.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect();
+                assert!(joins.len() == 3 && joins.iter().all(|&n| n >= 2500.0), "{t}: {joins:?} {plan}");
+                assert!(run_sql(&app, &node, &star).await.unwrap().contains(if t == "changed" { "5000" } else { "5001" }), "{t}");
+            }
+        }
+        .await
+    }
+
     async fn run_sql(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> anyhow::Result<String> {
         let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
         let who = crate::routines::Who::signed(node.clone(), node.role, false);
