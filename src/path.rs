@@ -33,9 +33,11 @@ impl Path {
     pub fn database(&self) -> &str { &self.entries[0].0 }
     pub fn schema(&self) -> &str { &self.entries[0].1 }
     /// The parts a name of `e` gets in front: none for this lake's public (the name is as it was),
-    /// its schema for another schema here, the database and schema for another lake's.
+    /// its schema for another schema here, the database and schema for another lake's. On a path that starts in another
+    /// database this lake's are said in full too: `crm.t` is that database's there (`resolve`), and a placed text may be
+    /// placed again (the Postgres door's, by the front).
     fn prefix(&self, e: &(String, String)) -> Vec<String> {
-        match (e.0 == self.here, e.1 == PUBLIC) {
+        match (e.0 == self.here && self.database() == self.here, e.1 == PUBLIC) {
             (true, true) => vec![],
             (true, false) => vec![e.1.clone()],
             (false, _) => vec![e.0.clone(), e.1.clone()],
@@ -52,8 +54,8 @@ pub(crate) enum Fam {
     Task,
 }
 
-/// What exists, in each place the path has it: (family, database, name in the lake), and the schemas of the path's database
-/// and of this lake (for `s.t` in another database). Built for the names one statement uses.
+/// What exists, in each place the path has it: (family, database, name in the lake), and, in another database, which of the
+/// schemas its `s.t`s say that database has, or else this lake. Built for the names one statement uses.
 #[derive(Default)]
 struct World {
     names: HashSet<(Fam, String, String)>,
@@ -570,14 +572,6 @@ fn parse_text(sql: &str) -> Option<(Vec<Statement>, Places)> {
     crate::parsed::read(&passed).ok().map(|stmts| (stmts, places))
 }
 
-/// A name's parts, one place for one name: the family's own, when the name is one part.
-fn one_name(fam: Fam, parts: &[String]) -> Vec<(Fam, String)> {
-    match parts {
-        [n] => vec![(fam, n.clone())],
-        _ => vec![],
-    }
-}
-
 /// `name` (dotted, one place or more) with the parts the path puts in front of it, when it goes
 /// somewhere else; None when it stays.
 fn placed(path: &Path, w: &World, fam: Fam, name: &str, creating: bool) -> Option<String> {
@@ -590,13 +584,15 @@ fn placed(path: &Path, w: &World, fam: Fam, name: &str, creating: bool) -> Optio
 /// is not a name the path places (a routine or a type nothing on the path has stays as written, so
 /// `run` and the others are never taken for a function of the session's). In another database `s.t` is its own, where it has the
 /// schema and, of a relation, where only this lake does too: it isn't there then, as Postgres says, and never this lake's of the
-/// name, which a dump's `CREATE TABLE crm.t` would else make. Any other `s.t` stays: `s` may be a database.
+/// name, which a dump's `CREATE TABLE crm.t` would else make, unless the path names that schema of this lake (`lake.crm`). Any
+/// other `s.t` stays: `s` may be a database.
 fn resolve(path: &Path, w: &World, fam: Fam, parts: &[String], creating: bool) -> Option<Vec<String>> {
     match parts {
         [n] => pick(path, w, fam, n, creating).map(|e| path.prefix(e)),
         [s, _] if path.database() != path.here => {
             let has = |db: &str| w.schemas.contains(&(db.to_string(), s.clone()));
-            (has(path.database()) || fam == Fam::Relation && has(&path.here)).then(|| vec![path.database().to_string()])
+            let ours = || path.entries.iter().any(|(db, schema)| *db == path.here && schema == s);
+            (has(path.database()) || fam == Fam::Relation && has(&path.here) && !ours()).then(|| vec![path.database().to_string()])
         }
         _ => None,
     }
@@ -667,7 +663,7 @@ async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head], scope: &Scope
         if matches!(parts.as_slice(), [v] if matches!(v.as_str(), "select" | "from" | "with")) {
             return Ok(Some(sql.to_string())); // (SUMMARIZE SELECT …: a query, not a name)
         }
-        let w = world(lake, path, &one_name(*fam, &parts), scope).await?;
+        let w = world(lake, path, &[(*fam, parts.clone())], scope).await?;
         return Ok(Some(match resolve(path, &w, *fam, &parts, *creating).filter(|p| !p.is_empty()) {
             Some(prefix) => format!("{}{}.{}{}", &sql[..g.start()], qualified(&prefix), g.as_str(), &sql[g.end()..]),
             None => sql.to_string(),
@@ -694,13 +690,9 @@ async fn create_task(lake: &Lake, path: &Path, skip: &HashSet<String>, sql: &str
         let (name, task) = crate::runs::task(&mut p, sql)?;
         (replace, quiet, name, task)
     };
-    let mut wanted = one_name(Fam::Task, &name_parts_dotted(&name));
-    for a in &task.after {
-        wanted.extend(one_name(Fam::Task, &name_parts_dotted(a)));
-    }
-    if let Some(f) = &task.with.on_failure {
-        wanted.extend(one_name(Fam::Routine, &name_parts_dotted(f)));
-    }
+    let mut wanted = vec![(Fam::Task, name_parts_dotted(&name))];
+    wanted.extend(task.after.iter().map(|a| (Fam::Task, name_parts_dotted(a))));
+    wanted.extend(task.with.on_failure.iter().map(|f| (Fam::Routine, name_parts_dotted(f))));
     let w = world(lake, path, &wanted, scope).await?;
     let place = |fam, n: &str, creating| placed(path, &w, fam, n, creating).unwrap_or_else(|| n.to_string());
     let full = place(Fam::Task, &name, true);
@@ -723,13 +715,13 @@ async fn expr(lake: &Lake, skip: &HashSet<String>, e: &str, scope: &Scope) -> Re
     Ok(q.strip_prefix("SELECT ").map_or_else(|| e.to_string(), str::to_string))
 }
 
-/// The names a statement uses that the path may mean, each once: what `world` must look up.
-fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement], scope: &Scope) -> Vec<(Fam, String)> {
+/// The names a statement uses, each once in its parts: what `world` must look up.
+fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement], scope: &Scope) -> Vec<(Fam, Vec<String>)> {
     let mut walk = Walk::new(path, skip, None, scope);
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
-    let mut wanted: Vec<(Fam, String)> = walk.wanted.into_iter().filter(|(_, parts)| parts.len() == 1).flat_map(|(fam, parts)| parts.into_iter().map(move |n| (fam, n))).collect();
+    let mut wanted = walk.wanted;
     wanted.sort();
     wanted.dedup();
     wanted
@@ -745,27 +737,34 @@ fn apply(path: &Path, skip: &HashSet<String>, w: &World, stmts: &mut [Statement]
 }
 
 /// What exists of `wanted`, in each place the path has it. A name in one place is looked up only
-/// when there is more than one (a table is that place whether it exists or not).
+/// when there is more than one (a table is that place whether it exists or not). In another database, so are the schemas
+/// its two-part names say, each by its key.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
-fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, String)], scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<World>> {
+fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, Vec<String>)], scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<World>> {
     Box::pin(world_body(lake, path, wanted, scope))
 }
 
 /// `world`'s body, as its box polls it.
-async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, String)], scope: &Scope) -> Result<World> {
+async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, Vec<String>)], scope: &Scope) -> Result<World> {
     let mut w = World::default();
     if path.database() != path.here {
-        match ddl::database(lake, path.database()).await? {
-            Some(db) => w.schemas = ddl::schemas(&db).await?.into_iter().map(|s| (path.database().to_string(), s)).collect(),
-            None if !wanted.is_empty() => return Err(unattached(path.database(), scope)), // (its names would be placed in a database that isn't here)
-            None => {}
+        let theirs = ddl::database(lake, path.database()).await?;
+        for (fam, parts) in wanted {
+            let place = match (parts.as_slice(), &theirs) {
+                ([_], Some(_)) => continue,
+                ([_], None) => return Err(unattached(path.database(), scope)), // (it would be placed in a database that isn't here)
+                ([s, _], Some(db)) if ddl::has_schema(db, s).await? => (path.database().to_string(), s.clone()),
+                ([s, _], _) if *fam == Fam::Relation && ddl::has_schema(lake, s).await? => (path.here.clone(), s.clone()),
+                _ => continue,
+            };
+            w.schemas.insert(place);
         }
-        w.schemas.extend(ddl::schemas(lake).await?.into_iter().map(|s| (path.here.clone(), s)));
     }
     let single = path.entries.len() == 1;
     for (db, schema) in &path.entries {
         let Some(l) = ddl::database(lake, db).await? else { continue };
-        for (fam, n) in wanted {
+        for (fam, parts) in wanted {
+            let [n] = parts.as_slice() else { continue };
             if single && matches!(fam, Fam::Relation | Fam::Task) {
                 continue;
             }
@@ -1024,7 +1023,7 @@ impl VisitorMut for Walk<'_> {
             return ControlFlow::Continue(());
         }
         match e {
-            Expr::Function(f) if matches!(one_part(&f.name).as_deref(), Some("nextval" | "currval" | "setval")) => self.sequence_arg(f),
+            Expr::Function(f) if of_a_sequence(&f.name) => self.sequence_arg(f),
             Expr::Function(f) => {
                 self.name(&mut f.name, Fam::Routine, false);
             }
@@ -1194,6 +1193,16 @@ fn one_part(name: &ObjectName) -> Option<String> {
         [p] => p.as_ident().map(crate::text::ident),
         _ => None,
     }
+}
+
+/// Is it `nextval`, `currval` or `setval`, `pg_catalog.` said or not (a dump sets its sequences by `pg_catalog.setval`)?
+fn of_a_sequence(name: &ObjectName) -> bool {
+    let own = match name.0.as_slice() {
+        [own] => own,
+        [schema, own] if schema.as_ident().is_some_and(|s| crate::text::ident(s) == "pg_catalog") => own,
+        _ => return false,
+    };
+    own.as_ident().is_some_and(|f| matches!(crate::text::ident(f).as_str(), "nextval" | "currval" | "setval"))
 }
 
 /// The text a call names a relation by: `'s'`, or `'s'::regclass`, as Postgres writes a sequence.
@@ -1366,6 +1375,22 @@ mod tests {
         }
     }
 
+    /// On a path of two databases a name is said in full wherever it is found, so a text placed twice (the Postgres door's, by the
+    /// front) is as it was placed once, though the session's database has a schema of the name, as a clone of this lake has them all.
+    #[test]
+    fn a_text_placed_twice_is_as_placed_once() {
+        let path = super::parse("lake", "dev", "app, lake.crm, lake.public");
+        let has = [(Fam::Relation, "dev", "app.t"), (Fam::Relation, "lake", "crm.u"), (Fam::Relation, "lake", "v"), (Fam::Routine, "lake", "f")];
+        for schemas in [&[("dev", "app"), ("lake", "crm")][..], &[("dev", "app"), ("dev", "crm"), ("lake", "crm")]] {
+            let w = world(&has, schemas);
+            let once = rewrite(&path, &w, "SELECT f(t.id) FROM t, u, v");
+            assert_eq!(once, "SELECT lake.public.f(t.id) FROM dev.app.t, lake.crm.u, lake.public.v");
+            assert_eq!(rewrite(&path, &w, &once), once);
+        }
+        // (a schema of this lake's that the path itself names is read by its name, where the session's database has none)
+        assert_eq!(rewrite(&path, &world(&has, &[("dev", "app"), ("lake", "crm")]), "SELECT * FROM crm.u"), "SELECT * FROM crm.u");
+    }
+
     #[test]
     fn prefixes() {
         let p = parse("lake", "crm, public");
@@ -1453,6 +1478,7 @@ mod tests {
             ("SELECT * FROM bigs(3) AS b, others(1, 2)", "SELECT * FROM crm.bigs(3) AS b, others(1, 2)"),
             ("SELECT * FROM t WHERE a IN (SELECT id FROM bigs(3))", "SELECT * FROM crm.t WHERE a IN (SELECT id FROM crm.bigs(3))"),
             ("SELECT nextval('s'::regclass), currval('s')", "SELECT nextval('crm.s'::REGCLASS), currval('crm.s')"),
+            ("SELECT pg_catalog.setval('s', 3, true)", "SELECT pg_catalog.setval('crm.s', 3, true)"), // (as a dump says it)
             ("SELECT id FROM changes(t), changes('u'), changes(public.t)", "SELECT id FROM changes(crm.t), changes('crm.u'), changes(public.t)"),
         ] {
             assert_eq!(rewrite(&crm, &has, sql), said);
