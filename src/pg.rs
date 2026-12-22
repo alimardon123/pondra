@@ -1245,8 +1245,8 @@ impl Backend {
     }
 
     fn err(&self) -> impl Fn(anyhow::Error) -> PgWireError + Send + Sync + 'static {
-        let shows = self.scope().shows_code();
-        move |e| worded(e, shows)
+        let scope = self.scope();
+        move |e| worded(crate::rights::broken(&scope, e), scope.shows_code())
     }
 
     /// The name this connection's statements run under, as `current_user` and the catalog say it: the name it gave, or, when

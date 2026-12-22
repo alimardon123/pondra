@@ -245,6 +245,25 @@ pub fn said_to(scope: &Scope, e: datafusion::error::DataFusionError) -> datafusi
     }
 }
 
+/// `e`, as `scope` is told it. Where a write broke a constraint, what stands after the constraint's name (a key's columns and the
+/// row's values of them, a CHECK's condition) is for one who may read what it names, as Postgres gives its DETAIL: a key's
+/// columns, and the table a FOREIGN KEY asks one it knows is there; every column, for a condition.
+pub fn broken(scope: &Scope, e: anyhow::Error) -> anyhow::Error {
+    let Some(about) = crate::codes::about(&e).filter(|_| !scope.whole()).cloned() else { return e };
+    let Some(named) = about.constraint.as_ref().map(|c| format!("\"{c}\"")) else { return e };
+    let said = crate::codes::words(&e);
+    let Some((before, why)) = said.split_once(&format!("{named}: ")) else { return e };
+    let parent = why.rsplit_once("is not present in table \"").and_then(|(_, t)| t.strip_suffix('"'));
+    let reads = match why.strip_prefix("Key (").and_then(|key| key.split_once(")=(")) {
+        Some((key, _)) => scope.reads(&about.table, key.split(", ")) && parent.is_none_or(|t| scope.knows(t)),
+        None => why.starts_with("MATCH FULL") || scope.reads_all(&about.table),
+    };
+    match reads {
+        true => e,
+        false => about.on(crate::codes::coded(crate::codes::of(&e), format!("{before}{named}"))),
+    }
+}
+
 /// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read; one that is no word, `"card number"`,
 /// as it is quoted)?
 pub fn names_any(text: &str, columns: &[String]) -> bool {
