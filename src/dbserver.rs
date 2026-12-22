@@ -170,6 +170,14 @@ impl Server {
         name == self.default.as_deref().unwrap_or("lake") && databases(&self.folder).await.is_empty() // (with none there, `default_db`'s answer)
     }
 
+    /// A cancel request, as a client sends it (the number of a connection, then its key): it names no database, so each
+    /// database's node here is asked whether the connection is its own (`backends::Backends::cancel`).
+    async fn cancel(&self, asked: &[u8]) {
+        let Some((pid, key)) = asked.split_first_chunk::<4>() else { return };
+        let doors: Vec<_> = self.nodes.lock().await.values().filter_map(|n| n.doors().ok()?.pg).collect();
+        let _ = doors.iter().any(|d| d.cancels.cancel(i32::from_be_bytes(*pid), key));
+    }
+
     /// The node of database `name`, started if it isn't running: its doors (or why it has none for now: it is starting
     /// again in place), and the mark of this use (it isn't stopped until that is dropped).
     /// `create`: make the lake if there is none (the default database, on first use).
@@ -580,7 +588,10 @@ async fn postgres(s: &Server, tcp: tokio::net::TcpStream) -> Result<()> {
                 client = crate::tls::Conn::Tls(Box::new(tls.accept(tcp).await?));
             }
             (80_877_103 | 80_877_104, _, _) => client.write_all(b"N").await?, // (GSS: not here)
-            (80_877_102, _, _) => return Ok(()),                              // (a cancel: its node is unknown here)
+            (80_877_102, _, _) => {
+                s.cancel(&body[4..]).await; // (all its connection is for)
+                return Ok(());
+            }
             _ => break [(len as i32).to_be_bytes().to_vec(), body].concat(),
         }
     };

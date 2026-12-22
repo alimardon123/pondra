@@ -13452,6 +13452,15 @@ def server():
     until(lambda: _try(lambda: sql(port, "SELECT 1")) is None, True, 10)
     srv = start(["--lakes", folder])  # (named so, nothing guessed: for services)
     checks["killed and started again, the server serves the same databases"] = sorted(running()) == ["hr", "lake", "sales"] and pq("sales", "SELECT count(*) FROM orders") == [(3,)]
+    # A cancel request names no database, only its connection: the server finds whose it is.
+    with psycopg.connect(dsn("sales"), autocommit=True) as c:
+        threading.Timer(0.5, c.cancel).start()
+        t0 = time.time()
+        try:
+            stopped = c.execute("SELECT pg_sleep(20)").fetchall()
+        except psycopg.errors.QueryCanceled:
+            stopped = "canceled"
+        checks["a cancel request stops the statement of the connection it names, whichever database's that is"] = stopped == "canceled" and time.time() - t0 < 10
     # Flight on a folder of lakes (S4): a call's `database` header picks its database, as Postgres's startup message does;
     # a call naming none gets the default one; one naming no database there is refused with Postgres's code.
     import pyarrow.flight as fl

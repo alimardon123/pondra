@@ -2336,6 +2336,17 @@ pub fn failing(at: &crate::temp::Sessions, s: &str) -> Option<bool> {
     at.book.lock().unwrap().txns.get(s).map(|t| t.failed.is_some() || t.state != State::Open)
 }
 
+/// What session `s` is doing, as `pg_stat_activity` says it, and since when, where it waits in its transaction.
+pub fn state_of(at: &crate::temp::Sessions, s: &str) -> (&'static str, Option<Instant>) {
+    let book = at.book.lock().unwrap();
+    match book.txns.get(s) {
+        _ if book.talking.contains_key(s) => ("active", None),
+        None => ("idle", None),
+        Some(t) if t.failed.is_some() || t.state != State::Open => ("idle in transaction (aborted)", Some(t.used)),
+        Some(t) => ("idle in transaction", Some(t.used)),
+    }
+}
+
 /// How many savepoints session `s`'s transaction has: none out of one.
 #[cfg(feature = "doors")]
 pub fn marks(at: &crate::temp::Sessions, s: &str) -> usize { at.book.lock().unwrap().txns.get(s).map_or(0, |t| t.marks.len()) }

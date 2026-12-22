@@ -9,7 +9,7 @@
 use super::*;
 use bytes::BytesMut;
 use futures::channel::oneshot::Receiver;
-use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
+use pgwire::api::{DefaultClient, PgWireConnectionState as State};
 use pgwire::messages::response::ReadyForQuery;
 use pgwire::tokio::server::{negotiate_tls, MaybeTls, PgWireMessageServerCodec};
 use std::future::Future;
@@ -72,6 +72,9 @@ pub(super) struct Rest {
 
 /// An error that ends the connection, for a client that can't be followed (08P01, protocol_violation).
 fn broken(why: String) -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "08P01".into(), why))) }
+
+/// What a client is told as its connection is ended for it (`pg_terminate_backend`), in Postgres's words.
+fn terminated() -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "57P01".into(), "terminating connection due to administrator command".into()))) }
 
 /// The client's next message, once all of it is in `unread`, where what came after it stays. None: the client went.
 async fn read(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
@@ -241,7 +244,7 @@ impl Pg {
             let answered = match message {
                 Ok(PgWireFrontendMessage::Terminate(_)) => break,
                 Ok(PgWireFrontendMessage::CancelRequest(asked)) => {
-                    self.2.on_cancel_request(asked).await; // (all its connection is for)
+                    self.2.cancel(asked.pid, &asked.secret_key.to_bytes()); // (all its connection is for)
                     break;
                 }
                 Ok(m) => {
@@ -275,11 +278,16 @@ impl Pg {
     /// The client's next message (`read`), or what its wait ends with instead (`quiet`). None: the client went, or never
     /// signed in.
     async fn next(&self, client: &mut Client, unread: &mut BytesMut, by: Instant, cancel: &mut Option<Receiver<()>>) -> Option<Read> {
+        let connection = self.0.connection.get();
+        if connection.is_some_and(|c| c.is_ending()) {
+            return Some((0, Err(terminated())));
+        }
         let quiet = self.quiet(client.state(), by, cancel);
         tokio::select! {
             biased; // (a client that never stops sending is stopped too)
             why = quiet => why.map(|e| (0, Err(e))),
             message = read(client, unread) => message,
+            () = async { connection.expect("signed in").ended().await }, if connection.is_some() => Some((0, Err(terminated()))), // (heard only while it waits for its client)
         }
     }
 
@@ -365,6 +373,12 @@ impl Pg {
         crate::temp::SESSION.sync_scope(backend.named(), || crate::txn::failed(&said(&e)));
         if let Some(b) = &backend.block {
             b.end(false); // (what the statements sent with it SET goes back)
+        }
+        if backend.connection.get().is_some_and(|c| c.is_ending()) {
+            // (what it ran was stopped for that. A client that reads nothing any more isn't waited for: it is what this is for)
+            let told = client.send(PgWireBackendMessage::ErrorResponse(ErrorInfo::from(terminated()).into()));
+            let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
+            return Ok(false);
         }
         let mut info = ErrorInfo::from(e);
         if client.get_ref().left.is_some() {

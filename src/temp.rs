@@ -152,6 +152,8 @@ pub struct Sessions {
     pub(crate) book: Mutex<crate::txn::Book>,
     /// Its sessions' cursors, by session and name (`cursors.rs`): their answers are held within one budget, the node's.
     pub(crate) cursors: Mutex<HashMap<String, HashMap<String, crate::cursors::Cursor>>>,
+    /// The connections to its node's Postgres door, set as the door is made (`pg::Door::new`; `backends.rs`).
+    pub(crate) backends: std::sync::OnceLock<Arc<crate::backends::Backends>>,
     /// The leases its procedures' code was lent, by token (`auth::lend`): a token is good at this node alone.
     pub(crate) leases: Mutex<HashMap<String, crate::auth::Lent>>,
     /// Who keeps something of its sessions' (`Keeps`): weak, gone with them.
@@ -170,7 +172,7 @@ pub trait Keeps: Send + Sync {
 
 impl Default for Sessions {
     fn default() -> Self {
-        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, book: Default::default(), cursors: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
+        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, book: Default::default(), cursors: Default::default(), backends: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
     }
 }
 

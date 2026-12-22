@@ -125,6 +125,7 @@ change_feed engine
 cluster engine
 follow engine
 constraints engine
+backends engine
 copy engine
 cursors engine
 ddl engine

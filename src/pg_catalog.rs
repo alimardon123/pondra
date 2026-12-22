@@ -128,12 +128,13 @@ fn spoken<'a>(sql: &'a str, scope: &crate::rights::Scope, schema: impl FnOnce() 
 /// same answer while the lake's catalog, the databases attached, the speaker and the session's path are (`kept_under`).
 /// Not while the session has temporary tables or views (`pg_temp`'s, made without a commit), nor for a statement that
 /// sizes tables by the log's rows (`n_live_tup`, `reltuples`, `pg_stat_…`: written with no new catalog version) or asks
-/// for the connection's own; nor for one that lists columns while a view reads files (`columns_from_files`).
+/// for the connection's own or stops another's (`pg_cancel_backend`); nor for one that lists columns while a view reads
+/// files (`columns_from_files`).
 async fn rememberable(lake: &Lake, sql: &str) -> bool {
     let (tables, views) = crate::temp::listed();
     let q = sql.to_lowercase();
     let columns = ["pg_attribute", "pg_constraint", "pg_description", "columns", "column_privileges", "pondra.parts"].iter().any(|w| q.contains(w));
-    tables.is_empty() && views.is_empty() && !["n_live_tup", "reltuples", "pg_stat", "pg_backend_pid", "inet_client", "inet_server"].iter().any(|w| q.contains(w))
+    tables.is_empty() && views.is_empty() && !["n_live_tup", "reltuples", "pg_stat", "_backend", "inet_client", "inet_server"].iter().any(|w| q.contains(w))
         && !(columns && columns_from_files(lake).await)
 }
 
@@ -292,6 +293,7 @@ struct Lakes {
     code: bool, // (the caller may see code: a routine's body, `Scope::shows_code`)
     others: Vec<Other>, // (the other databases the session reads by name, for information_schema: `others`)
     functions: Arc<Functions>, // (the session's other functions, for `routines`, `parameters` and `pg_proc`: `functions`)
+    activity: Vec<Vec<ScalarValue>>, // (`pg_stat_activity`'s rows: `activity`)
 }
 
 /// The session's functions that aren't the lake's own (DataFusion's, Pondra's, Spark's, a Flight one), as DataFusion's own
@@ -434,6 +436,9 @@ impl Lakes {
             false => name.to_string(),
         }
     }
+
+    /// A database's oid, as `pg_database` lists it: the session's own is 16384.
+    fn database_oid(&self, name: &str) -> u32 { if name == self.database { 16384 } else { oid("db", name) } }
 
     fn enum_type(&self, oid: u32) -> Option<&EnumType> { self.types.iter().find(|t| t.oid == oid) }
 
@@ -733,7 +738,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake, scope), members, code: scope.shows_code(), others: vec![], functions: Arc::default() })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake, scope), members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![] })
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -1211,7 +1216,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     add!("pg_database", &[("oid", OID), ("datname", TEXT), ("datdba", OID), ("encoding", INT4), ("datlocprovider", TEXT), ("datistemplate", BOOL), ("datallowconn", BOOL),
         ("datconnlimit", INT4), ("datfrozenxid", OID), ("datminmxid", OID), ("dattablespace", OID), ("datcollate", TEXT), ("datctype", TEXT), ("daticulocale", TEXT), ("daticurules", TEXT),
         ("datcollversion", TEXT), ("datacl", list(TEXT))],
-        l.databases.iter().map(|d| vec![o(if *d == l.database { 16384 } else { oid("db", d) }), s(d.clone()), o(owner), i4(6), s("c"), b(false), b(true), i4(-1), o(0), o(0), o(1663), s("C.UTF-8"), s("C.UTF-8"), n(), n(), n(), n()]).collect());
+        l.databases.iter().map(|d| vec![o(l.database_oid(d)), s(d.clone()), o(owner), i4(6), s("c"), b(false), b(true), i4(-1), o(0), o(0), o(1663), s("C.UTF-8"), s("C.UTF-8"), n(), n(), n(), n()]).collect());
     let roles = role_rows(l);
     add!("pg_roles", &[("oid", OID), ("rolname", TEXT), ("rolsuper", BOOL), ("rolinherit", BOOL), ("rolcreaterole", BOOL), ("rolcreatedb", BOOL), ("rolcanlogin", BOOL),
         ("rolreplication", BOOL), ("rolconnlimit", INT4), ("rolpassword", TEXT), ("rolvaliduntil", TEXT), ("rolbypassrls", BOOL), ("rolconfig", list(TEXT))],
@@ -1234,6 +1239,10 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("lanvalidator", OID), ("lanacl", list(TEXT))],
         vec![vec![o(12), s("internal"), o(owner), b(false), b(false), o(0), o(0), o(0), n()], vec![o(14), s("sql"), o(owner), b(false), b(true), o(0), o(0), o(0), n()],
             vec![o(13_000), s("python"), o(owner), b(true), b(false), o(0), o(0), o(0), n()]]);
+    add!("pg_stat_activity", &[("datid", OID), ("datname", TEXT), ("pid", INT4), ("leader_pid", INT4), ("usesysid", OID), ("usename", TEXT), ("application_name", TEXT),
+        ("client_addr", TEXT), ("client_hostname", TEXT), ("client_port", INT4), ("backend_start", timestamptz()), ("xact_start", timestamptz()), ("query_start", timestamptz()),
+        ("state_change", timestamptz()), ("wait_event_type", TEXT), ("wait_event", TEXT), ("state", TEXT), ("backend_xid", OID), ("backend_xmin", OID), ("query_id", INT8),
+        ("query", TEXT), ("backend_type", TEXT)], l.activity.clone());
     // Present, and empty: nothing in Pondra is one of these.
     for (name, cols) in [
         ("pg_shdescription", vec![("objoid", OID), ("classoid", OID), ("description", TEXT)]),
@@ -1255,10 +1264,6 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("pg_event_trigger", vec![("oid", OID), ("evtname", TEXT), ("evtevent", TEXT), ("evtowner", OID), ("evtfoid", OID), ("evtenabled", TEXT), ("evttags", list(TEXT))]),
         ("pg_cast", vec![("oid", OID), ("castsource", OID), ("casttarget", OID), ("castfunc", OID), ("castcontext", TEXT), ("castmethod", TEXT)]),
         ("pg_opclass", vec![("oid", OID), ("opcmethod", OID), ("opcname", TEXT), ("opcnamespace", OID), ("opcowner", OID), ("opcfamily", OID), ("opcintype", OID), ("opcdefault", BOOL), ("opckeytype", OID)]),
-        ("pg_stat_activity", vec![("datid", OID), ("datname", TEXT), ("pid", INT4), ("leader_pid", INT4), ("usesysid", OID), ("usename", TEXT), ("application_name", TEXT),
-            ("client_addr", TEXT), ("client_hostname", TEXT), ("client_port", INT4), ("backend_start", timestamptz()), ("xact_start", timestamptz()), ("query_start", timestamptz()),
-            ("state_change", timestamptz()), ("wait_event_type", TEXT), ("wait_event", TEXT), ("state", TEXT), ("backend_xid", OID), ("backend_xmin", OID), ("query_id", INT8),
-            ("query", TEXT), ("backend_type", TEXT)]),
         ("pg_policies", vec![("schemaname", TEXT), ("tablename", TEXT), ("policyname", TEXT), ("permissive", TEXT), ("roles", list(TEXT)), ("cmd", TEXT), ("qual", TEXT), ("with_check", TEXT)]),
         ("pg_default_acl", vec![("oid", OID), ("defaclrole", OID), ("defaclnamespace", OID), ("defaclobjtype", TEXT), ("defaclacl", list(TEXT))]),
         ("pg_db_role_setting", vec![("setdatabase", OID), ("setrole", OID), ("setconfig", list(TEXT))]),
@@ -1743,7 +1748,6 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
     ctx.register_udf(udf("pg_encoding_to_char", to_text, |_, n| Ok(texts_out((0..n).map(|_| Some("UTF8".to_string()))))));
     // (every database here is UTF8, as `pg_encoding_to_char` says of each: DBDelve reads it for a column's collation)
     ctx.register_udf(udf("getdatabaseencoding", to_text, |_, n| Ok(texts_out((0..n.max(1)).map(|_| Some("UTF8".to_string()))))));
-    ctx.register_udf(udf("pg_backend_pid", |_| DataType::Int32, |_, n| Ok(Arc::new(datafusion::arrow::array::Int32Array::from(vec![std::process::id() as i32; n.max(1)])))));
     // (a function runs wherever the query's stream is polled: each keeps the session the query was planned in)
     let here = crate::temp::here();
     let session = here.clone();
@@ -1988,6 +1992,9 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         l.functions = functions(ctx, lake, &l).await?;
         crate::query::mark("catalog's functions listed");
     }
+    if words.contains("pg_stat_activity") {
+        l.activity = activity(lake, &l, &scope);
+    }
     let l = Arc::new(l);
     let catalog = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog");
     let pg = Arc::new(MemorySchemaProvider::new());
@@ -2002,7 +2009,52 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     }
     catalog.register_schema(PG_INFO, info)?;
     register_functions(ctx, l);
+    register_signals(ctx, lake, scope);
     Ok(())
+}
+
+/// `pg_stat_activity`'s rows: the connections to the node's Postgres door (`backends.rs`), as Postgres 16 shows each: to a
+/// superuser and its own user whole, to anyone else only whose it is, where and in which application.
+fn activity(lake: &Lake, l: &Lakes, scope: &crate::rights::Scope) -> Vec<Vec<ScalarValue>> {
+    let sessions = crate::temp::sessions(lake);
+    let Some(backends) = sessions.as_ref().and_then(|at| at.backends.get()) else { return vec![] };
+    let time = |us: i64| ScalarValue::TimestampMicrosecond(Some(us), Some("UTC".into()));
+    let database = |of: &crate::rights::Scope| crate::path::current(lake, of).map(|p| p.database().to_string());
+    backends.activity(scope, database).into_iter().map(|a| {
+        let db = a.database.unwrap_or_else(|| crate::ddl::lake_name(lake));
+        let mut row = vec![o(l.database_oid(&db)), s(db), i4(a.pid), n(), o(role_oid(&a.user)), s(a.user), s(a.application)];
+        match a.seen {
+            None => row.extend((0..13).map(|_| n()).chain([s("<insufficient privilege>"), n()])),
+            Some(a) => {
+                let (began, text) = a.query.map_or_else(|| (n(), s("")), |(at, text)| (time(at), s(text)));
+                let active = a.state == "active";
+                let waits = |for_: &str| if active { n() } else { s(for_) };
+                row.extend([s(a.from.ip().to_string()), n(), i4(a.from.port().into()), time(a.since), if active { began.clone() } else { n() }, began, a.changed.map_or_else(n, time),
+                    waits("Client"), waits("ClientRead"), s(a.state), n(), n(), n(), s(text), s("client backend")]);
+            }
+        }
+        row
+    }).collect()
+}
+
+/// `pg_backend_pid()`, `pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`, over the connections to the node's Postgres
+/// door (`backends.rs`), for whoever `scope` is for. A session that has none, HTTP's, has the process's pid.
+fn register_signals(ctx: &SessionContext, lake: &Lake, scope: crate::rights::Scope) {
+    let (here, sessions) = (crate::temp::here(), crate::temp::sessions(lake));
+    ctx.register_udf(udf("pg_backend_pid", |_| DataType::Int32, move |_, n| {
+        let own = here.as_ref().and_then(|h| h.at.backends.get()?.of_session(&h.name));
+        Ok(Arc::new(datafusion::arrow::array::Int32Array::from(vec![own.unwrap_or(std::process::id() as i32); n.max(1)])))
+    }));
+    for (name, ends) in [("pg_cancel_backend", false), ("pg_terminate_backend", true)] {
+        let (sessions, scope) = (sessions.clone(), scope.clone());
+        let takes = (1..=1 + usize::from(ends)).map(TypeSignature::Any).collect(); // (and how long to wait for its end, which isn't waited for)
+        ctx.register_udf(crate::pg_functions::function(name, Signature::one_of(takes, Volatility::Volatile), |_| DataType::Boolean, move |a, _| {
+            let nobody = Arc::default(); // (no Postgres door: every number is nobody's)
+            let backends = sessions.as_ref().and_then(|at| at.backends.get()).unwrap_or(&nobody);
+            let sent = int_arg(&a[0])?.into_iter().map(|pid| pid.map(|pid| backends.signal(&scope, pid, ends)).transpose()).collect::<anyhow::Result<Vec<Option<bool>>>>();
+            Ok(Arc::new(datafusion::arrow::array::BooleanArray::from(sent.map_err(crate::codes::for_datafusion)?)))
+        }));
+    }
 }
 
 const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information_schema` to itself)
@@ -2237,7 +2289,7 @@ fn regproc(e: &ast::Expr) -> bool {
 #[allow(clippy::type_complexity)]
 fn shapes() -> &'static (HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>) {
     static SHAPES: std::sync::LazyLock<(HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>)> = std::sync::LazyLock::new(|| {
-        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![], functions: Arc::default() };
+        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![] };
         let schemas = |made: Result<Vec<(&'static str, Arc<MemTable>)>>| made.unwrap_or_default().into_iter().map(|(n, t)| (n, datafusion::datasource::TableProvider::schema(t.as_ref()))).collect::<Vec<_>>();
         let names = |s: &[(&'static str, datafusion::arrow::datatypes::SchemaRef)]| s.iter().map(|(n, t)| (*n, t.fields().iter().map(|f| f.name().clone()).collect())).collect();
         let (pg, info) = (schemas(tables(&empty, &|_| true)), schemas(information_schema(&empty, &|_| true)));
@@ -2312,7 +2364,7 @@ fn vector_as_text(item: &mut ast::SelectItem) {
 
 /// Catalog tables that are always empty here: a subquery that joins one gives no row.
 const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_depend", "pg_rewrite", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
-    "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_opclass", "pg_stat_activity", "pg_policies",
+    "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_opclass", "pg_policies",
     "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions"];
 
 /// A scalar subquery DataFusion can't decorrelate as Postgres writes it, said another way: NULL if
@@ -2912,7 +2964,7 @@ mod tests {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
             schemas: vec![(2200, "public".into()), (oid("n", "crm"), "crm".into())],
             rels: vec![rel("sales", 'r', 20000), rel("crm.customers", 'r', 2), rel("sales_by_region", 'v', 0), rel("mv", 'm', 4)],
-            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(),
+            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![],
         }
     }
 

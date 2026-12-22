@@ -59,8 +59,8 @@ pub(crate) struct Ports {
     /// though its supervisor keeps a copy of the options for a restart (audit 12-20 L6).
     bound: std::sync::Mutex<Option<Bound>>,
     /// The Postgres cancel registry every start's Postgres door shares. Postgres sends a cancel on a new connection to the
-    /// same port, and the node that takes it after a handover must find a session still running on the old one. Pids and
-    /// keys are random, so two doors share one registry.
+    /// same port, and the node that takes it after a handover must find a session still running on the old one, whose pid is
+    /// no other's there.
     pg_cancels: pg::Cancels,
 }
 
@@ -587,7 +587,7 @@ impl Node {
             }),
             false => None,
         };
-        // (a folder's server drops a cancel, its node unknown there: dbserver.rs; so a start's own registry is enough)
+        // (a folder's server asks each of its nodes for a cancel's connection, `dbserver.rs`: a start's own registry is enough)
         let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening(), pg::cancels()))); // (its host hands it the connections: `Node::pg`)
         let flight_door = routed.then(|| flight::door(app.clone())); // (and the Flight calls naming it: `Node::flight`)
         // (likewise its Kafka door, when its server serves Kafka: `Options::database`; a Kafka door's address is the server's)
@@ -849,11 +849,11 @@ pub(crate) async fn lead_once(dir: &str, values: &crate::settings::Values, reach
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pgwire::messages::startup::SecretKey;
 
     /// Two Postgres doors made with one registry share it: a cancel that comes to the second finds the connection the first
     /// registered. After a handover the old node's session is still running, and the new node must find it. A door made with
     /// a registry of its own doesn't.
+    #[cfg(unix)]
     #[tokio::test]
     async fn doors_sharing_a_registry_find_each_others_connections() {
         let url = format!("memory://pg-cancels-{}", uuid::Uuid::new_v4().simple());
@@ -865,11 +865,12 @@ mod tests {
         let a = pg::Door::new(app.clone(), None, crate::tls::listening(), shared.clone());
         let b = pg::Door::new(app.clone(), None, crate::tls::listening(), shared.clone());
         assert!(Arc::ptr_eq(&a.cancels, &b.cancels), "one registry");
-        let _held = a.cancels.register(7, SecretKey::I32(42));
-        assert!(b.cancels.cancel(7, &SecretKey::I32(42)).await, "the second door finds the first's connection");
         let apart = pg::Door::new(app.clone(), None, crate::tls::listening(), pg::cancels());
-        assert!(!apart.cancels.cancel(7, &SecretKey::I32(42)).await, "a registry of its own finds nothing");
-        marks.abort();
+        let one = Wire::enter(Arc::new(a), Arc::new(marks), "u").await;
+        assert!(b.cancels.cancel(one.pid(), &one.key[4..]), "the second door finds the first's connection");
+        assert!(!b.cancels.cancel(one.pid(), b"not its key"), "by its own key alone");
+        assert!(!apart.cancels.cancel(one.pid(), &one.key[4..]), "a registry of its own finds nothing");
+        one.close();
     }
 
     /// A connection to the Postgres door of a lake of its own, spoken to in the protocol's own messages, as a driver sends them.
@@ -926,6 +927,9 @@ mod tests {
 
         /// Another connection to the same door.
         async fn beside(&self, user: &str) -> Wire { Wire::enter(self.door.clone(), self.marks.clone(), user).await }
+
+        /// Its number, as its BackendKeyData said it.
+        fn pid(&self) -> i32 { i32::from_be_bytes(self.key[..4].try_into().unwrap()) }
 
         /// Asks the door to stop what this connection runs, as psql's Ctrl-C does: on a connection of its own, by this one's
         /// key. The door has passed it on once that connection ends.
@@ -1933,6 +1937,67 @@ mod tests {
             (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
         ]).await;
         wire.close();
+    }
+
+    /// Each connection has a number of its own: the one its client is told, `pg_backend_pid()` says, and `pg_stat_activity`
+    /// lists it by, with whose it is and what it does, until it ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_connection_is_listed_by_its_own_number() {
+        let mut one = Wire::open().await;
+        let mut two = one.beside("ann").await;
+        let (own, other) = (one.pid(), two.pid());
+        assert_ne!(own, other);
+        for (wire, pid) in [(&mut one, own), (&mut two, other)] {
+            assert_eq!(wire.sql("SELECT pg_backend_pid()").await, [pid.to_string()]);
+        }
+        for sql in ["SET application_name = 'till'", "BEGIN", "SELECT 7"] {
+            two.sql(sql).await;
+        }
+        let of = |what: &str| format!("SELECT {what} FROM pg_stat_activity WHERE pid = {other}");
+        assert_eq!(one.sql(&of("usename || '|' || application_name || '|' || client_addr || '|' || state || '|' || query")).await, ["ann|till|127.0.0.1|idle in transaction|SELECT 7"]);
+        assert_eq!(one.sql(&of("datname = current_database() AND backend_start <= query_start AND query_start <= state_change")).await, ["t"]);
+        two.ask(&[query("SELECT 1/0")]).await;
+        assert_eq!(one.sql(&of("state")).await, ["idle in transaction (aborted)"]);
+        two.sql("ROLLBACK").await;
+        assert_eq!(one.sql(&of("state")).await, ["idle"]);
+        assert_eq!(one.sql("SELECT state || '|' || query FROM pg_stat_activity WHERE pid = pg_backend_pid()").await, ["active|SELECT state || '|' || query FROM pg_stat_activity WHERE pid = pg_backend_pid()"]);
+        two.send(&[('X', vec![])]).await;
+        while !one.sql(&of("pid")).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        one.close();
+    }
+
+    /// `pg_cancel_backend` stops what the connection of that number runs, and `pg_terminate_backend` ends the connection, at
+    /// work or idle, its client told so, and its transaction with it. A number no connection has is warned of.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_is_stopped_and_ended_by_its_number() {
+        let mut one = Wire::open().await;
+        one.sql("CREATE TABLE t (id INT PRIMARY KEY)").await;
+        one.sql("INSERT INTO t VALUES (1)").await;
+        for (stops, end, said) in [("pg_cancel_backend", 'Z', "E 57014, Z I"), ("pg_terminate_backend", END, "FATAL 57P01, end")] {
+            let mut two = one.beside("u").await;
+            two.send(&[query("SELECT pg_sleep(60)")]).await;
+            let state = format!("SELECT state FROM pg_stat_activity WHERE pid = {}", two.pid());
+            while one.sql(&state).await != ["active"] {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(one.sql(&format!("SELECT {stops}({})", two.pid())).await, ["t"]);
+            assert_eq!(two.heard(end).await, said, "{stops}");
+        }
+        let mut idle = one.beside("u").await;
+        for sql in ["BEGIN", "DELETE FROM t"] {
+            idle.sql(sql).await;
+        }
+        assert_eq!(one.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state LIKE 'idle in%'").await, ["t"]);
+        assert_eq!(idle.heard(END).await, "FATAL 57P01, end");
+        assert_eq!(one.sql("DELETE FROM t WHERE id = 1 RETURNING id").await, ["1"], "the row its transaction held is another's to write");
+        let said = one.ask(&[query("SELECT pg_terminate_backend(0)")]).await;
+        assert_eq!(line(&said), "T, D f, C SELECT 1");
+        assert!(said.iter().any(|(kind, body)| *kind == 'N' && field(body, "M") == "PID 0 is not a PostgreSQL backend process"));
+        one.close();
     }
 
     /// A cancel request stops a portal that is read on (JDBC's fetchSize, then `Statement.cancel()`), not only the Execute that

@@ -25,9 +25,8 @@ use pgwire::api::portal::{Format, Portal, PortalExecutionState};
 use pgwire::api::query::ExtendedQueryHandler;
 use pgwire::api::results::{CopyEncoder, CopyResponse, DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag};
 use pgwire::api::stmt::{QueryParser, StoredStatement};
-use pgwire::api::cancel::{CancelHandler, DefaultCancelHandler};
 use pgwire::api::store::{Entry, PortalStore};
-use pgwire::api::{ClientInfo, ClientPortalStore, ConnectionManager, Type};
+use pgwire::api::{ClientInfo, ClientPortalStore, ConnectionHandle, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::extendedquery::{Bind, BindComplete, Close, CloseComplete, Describe, Execute, Parse, ParseComplete, PortalSuspended, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
@@ -40,11 +39,11 @@ use std::sync::Arc;
 
 mod messages;
 
-/// The registry a door's connections are kept in, by the key a cancel request names (`Door::new`).
-pub(crate) type Cancels = Arc<ConnectionManager>;
+/// The registry a door's connections are kept in, by the number and the key a cancel request names (`Door::new`).
+pub(crate) type Cancels = Arc<crate::backends::Backends>;
 
 /// A new registry for a node's doors (`node::Ports`).
-pub(crate) fn cancels() -> Cancels { Arc::new(ConnectionManager::new()) }
+pub(crate) fn cancels() -> Cancels { Cancels::default() }
 
 /// Accept Postgres clients on `listener`, with the TLS its host hands it (`Door::new`). The loop ends when the node's door
 /// closes: the socket may be its host's (`node::Ports`), and the next start's loop must be the only one taking from it.
@@ -75,14 +74,16 @@ pub struct Door {
     listening: crate::net::Listening, // (what a plain connection may carry: `tls::listening`)
     parser: Arc<Parser>,
     pub(crate) cancels: Cancels,
-    cancel: Arc<DefaultCancelHandler>,
 }
 
 impl Door {
     /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by. Its
-    /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`).
+    /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`), and its SQL lists them there.
     pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> Door {
-        Door { app, tls, listening, parser: Arc::new(Parser), cancel: Arc::new(DefaultCancelHandler::new(cancels.clone())), cancels }
+        if let Some(at) = crate::temp::sessions(&app.lake) {
+            let _ = at.backends.set(cancels.clone()); // (its lake's first door's: a node's doors share one)
+        }
+        Door { app, tls, listening, parser: Arc::new(Parser), cancels }
     }
 
     /// A new connection's handlers, and its session: a connection is a session, whose temporary tables end with it
@@ -92,9 +93,9 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::new(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::new(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), connection: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
-        Some((Pg(backend, startup, self.cancel.clone()), session))
+        Some((Pg(backend, startup, self.cancels.clone()), session))
     }
 
     /// A connection to the node's own port, served on a task of the node's.
@@ -138,7 +139,7 @@ impl Door {
 
 /// A connection's handlers: the statements' (`Backend`), the sign-in (`Startup`), and the cancel
 /// requests' (one for the server: `serve`). Its messages go through them in `messages.rs`.
-struct Pg(Arc<Backend>, Startup, Arc<DefaultCancelHandler>);
+struct Pg(Arc<Backend>, Startup, Cancels);
 
 struct Backend {
     app: App,
@@ -163,6 +164,7 @@ struct Backend {
     told: std::sync::Mutex<[Option<String>; REPORTED.len()]>, // (what it was told each of `REPORTED` is)
     marks: std::sync::atomic::AtomicUsize, // (the savepoints its transaction has, as its last word left them: `after_word`)
     under: std::sync::Mutex<std::collections::HashMap<String, usize>>, // (the portals made since a savepoint, each with how many there were: a ROLLBACK TO ends them. Empty where `marks` is 0)
+    connection: std::sync::OnceLock<Arc<crate::backends::Connection>>, // (it in the node's registry, once signed in: `Startup::finish`)
     stored: std::sync::atomic::AtomicBool, // (pgwire's store ever held a statement or a portal of its: a client that sends only Queries takes none of the store's locks)
 }
 
@@ -240,7 +242,7 @@ struct Startup {
     scram: tokio::sync::Mutex<Option<(crate::users::Scram, String)>>, // (the exchange so far, and whose)
     plain: tokio::sync::Mutex<bool>, // (a token asked for as a plain password)
     oauth: tokio::sync::Mutex<Option<Bearer>>, // (a token asked for by OAUTHBEARER, psql 18's)
-    cancels: Cancels, // (the server's connections, by the key a cancel request names)
+    cancels: Cancels, // (the node's connections: `Cancels`)
     peer: Option<Peer>, // (a client its host passed on: `peer`)
     listening: crate::net::Listening, // (its door's: `Door::new`)
 }
@@ -400,7 +402,31 @@ impl Startup {
         let settings = startup_settings(client.metadata()).map_err(said)?;
         let set = crate::set::at_start(lake, &settings);
         crate::temp::SESSION.scope(self.backend.named(), set).await.map_err(said)?;
-        finish(client, &self.cancels, Opening(self.backend.untold())).await
+        self.finish(client, Opening(self.backend.untold())).await
+    }
+
+    /// Signed in: Postgres's parameters, a number and a key to cancel with, ready for queries.
+    async fn finish<C>(&self, client: &mut C, params: Opening) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        use futures::FutureExt;
+        use pgwire::api::PidSecretKeyGenerator;
+        let backend = &self.backend;
+        let (_, key) = pgwire::api::RandomPidSecretKeyGenerator::default().generate(client); // (as long as the client's protocol has one)
+        // The connection in the node's registry, with what stops the statement it runs (`messages::cancel_of`), until it ends.
+        let handle = Arc::new(ConnectionHandle::new());
+        let stop = { let handle = handle.clone(); move || while handle.cancel().now_or_never().is_none() { std::thread::yield_now() } }; // (its lock is held only as a statement starts)
+        let sessions = backend.sessions.as_ref().map(Arc::downgrade).unwrap_or_default();
+        let of = crate::backends::Of { scope: backend.scope(), user: backend.user_of(client), from: self.peer(client).0, session: backend.session.clone(), sessions };
+        let (connection, held) = self.cancels.open(of, key.to_bytes().to_vec(), stop);
+        client.set_pid_and_secret_key(connection.pid, key);
+        client.session_extensions().insert(handle);
+        client.session_extensions().insert(held);
+        let _ = backend.connection.set(connection);
+        pgwire::api::auth::finish_authentication(client, &params).await
     }
 
     /// OAUTHBEARER asked for (true), when a provider that says `POSTGRES 'oauth'` would sign this user in: one
@@ -558,24 +584,6 @@ impl StartupHandler for Startup {
         }
         Ok(())
     }
-}
-
-/// Signed in: Postgres's parameters, a key to cancel with, ready for queries.
-async fn finish<C>(client: &mut C, cancels: &Arc<ConnectionManager>, params: Opening) -> PgWireResult<()>
-where
-    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-    C::Error: Debug,
-    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-{
-    use pgwire::api::PidSecretKeyGenerator;
-    let (pid, key) = pgwire::api::RandomPidSecretKeyGenerator::default().generate(client);
-    client.set_pid_and_secret_key(pid, key.clone());
-    // The connection's cancel handle, under its key: a cancel request fires the statement running now
-    // (pgwire races each query with it). The guard unregisters the key when the connection ends.
-    let (handle, guard) = cancels.register(pid, key);
-    client.session_extensions().insert(handle);
-    client.session_extensions().insert(guard);
-    pgwire::api::auth::finish_authentication(client, &params).await
 }
 
 impl Debug for App {
@@ -1023,6 +1031,7 @@ impl Backend {
     async fn told<C: Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, user: &str, sql: &str, values: Values, format: &Format, streams: bool) -> PgWireResult<Response> {
         let t0 = crate::clock::Instant::now();
         *self.ended.lock().unwrap() = None; // (an earlier statement's End: none. A collected answer's own count sets one, `response`)
+        self.runs(t0, sql);
         let me = self.me.upgrade().expect("its connection holds it");
         let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
         self.signed().await?; // (`caught` reads who it is: `who`)
@@ -1055,6 +1064,13 @@ impl Backend {
             eprintln!("pg told: {} µs: {}", t0.elapsed().as_micros(), sql.chars().take(60).collect::<String>());
         }
         out
+    }
+
+    /// Its connection runs `sql` from `at` on (`pg_stat_activity`).
+    fn runs(&self, at: crate::clock::Instant, sql: &str) {
+        if let Some(c) = self.connection.get() {
+            c.runs(at, sql);
+        }
     }
 
     /// An answer handed to `told` as its plan makes it: its rows as DataRows, encoded a batch at a time as the client takes
@@ -1271,6 +1287,7 @@ impl Backend {
 
     /// `copy_in`, in the connection's session, as whoever signs in now.
     async fn copy_from<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, sql: &str, c: Copy) -> PgWireResult<Response> {
+        self.runs(crate::clock::now(), sql);
         self.signed().await?;
         crate::temp::SESSION.scope(self.named(), self.copy_in(client, sql, c)).await
     }
