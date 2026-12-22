@@ -452,6 +452,9 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         for (column, about) in &abouts {
             m.set_about(column, about.clone()); // (a rewrite's columns are stored under their names in SQL)
         }
+        if let (Some(_), Some(old)) = (rewrite, &old) {
+            m.about = old.about.clone(); // (what the table itself means, likewise)
+        }
     };
     let (moved, mut gone) = move_entry(lake, staged, name, stamp).await?;
     puts.extend(moved);

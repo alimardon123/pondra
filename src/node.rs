@@ -6016,6 +6016,7 @@ mod tests {
             run("COMMENT ON COLUMN t.v IS 'what it says'").await.unwrap();
             crate::format::require(&app.lake, crate::format::LISTS, "a table's columns").await.unwrap(); // (a column's meaning needs format 6)
             run("ALTER TABLE t ALTER COLUMN v SET (label = 'Value')").await.unwrap();
+            run("ALTER TABLE t SET (label = 'Things')").await.unwrap();
             run("INSERT INTO t (k, v) VALUES (1, 'a'), (2, 'b'), (2, 'c')").await.unwrap();
             let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (k)").await);
             assert_eq!(c, "23505", "{said}");
@@ -6036,6 +6037,7 @@ mod tests {
             let id = |m: &crate::store::TableMeta| m.list().columns.iter().find(|c| c.name == "id").and_then(|c| c.identity.clone()).map(|i| (i.always, i.sequence));
             assert_eq!(id(&m), id(&was), "its identity, ALWAYS, by the same sequence");
             assert!(m.list().columns.iter().find(|c| c.name == "v").is_some_and(|c| c.about.is_some()), "its column's label kept");
+            assert_eq!(m.about.get("label"), Some(&serde_json::json!("Things")), "and its own");
             let comment = app.lake.cat.get::<String>(&crate::objects::comment_key("column", "t/v")).await.unwrap();
             assert_eq!(comment.as_deref(), Some("what it says"), "its renamed column's comment, under the name it is stored by now");
             // (a table named with the schema it is in, as one is under another search path)
