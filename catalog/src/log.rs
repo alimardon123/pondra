@@ -8,6 +8,7 @@
 //!   numbers every flush as a log segment and commits them all, with the producers' seqs, in ONE
 //!   catalog write. Producers are acked only after that.
 use crate::calls;
+use crate::landing::{Answer, UnderWay};
 use crate::store::*;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -255,6 +256,14 @@ impl Flush {
     fn barrier(&self) -> bool {
         self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty()
     }
+
+    /// Its statement's commit on its way (`landing::under_way`), where it writes something a statement answers for: not where
+    /// it only takes numbers, ids or a sequence's values, or is a barrier, which a stopped statement leaves behind unused.
+    fn under_way(&self) -> Result<Option<UnderWay>> {
+        let takes = self.sequence.as_ref().is_none_or(|op| matches!(op, crate::sequencer::Op::Take { .. }));
+        let nothing = takes && self.parts.is_empty() && self.filed.is_empty() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty();
+        if nothing { Ok(None) } else { crate::landing::under_way().map(Some) }
+    }
 }
 
 /// One table's part of a file commit: the table as it is to be, the files it takes out already
@@ -469,10 +478,15 @@ impl To {
     async fn ask(&self, f: Flush) -> Result<Reserved> { reserved(self.outcome(f).await?) }
 
     async fn outcome(&self, f: Flush) -> Result<Outcome> {
-        Ok(match self {
-            To::Local(seq) => seq.submit(f).await?,
-            To::Leader(addr, untaken, node) => led(addr, calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?)).await.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await?,
-        })
+        match self {
+            To::Local(seq) => seq.submit(f).await,
+            To::Leader(addr, untaken, node) => {
+                let way = f.under_way()?;
+                let outcome = led(addr, calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?)).await.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await?;
+                way.into_iter().for_each(UnderWay::landed);
+                Ok(outcome)
+            }
+        }
     }
 }
 
@@ -605,6 +619,7 @@ impl Log {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
                     // change follow: the rows its batch replaces handed back to them there, B3)
+                    // (its commit is marked on its way where it is made: `landing`)
                     return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, Some(ids))?));
                 }
                 (batch, ids)
@@ -615,9 +630,11 @@ impl Log {
         crate::metrics::add(&self.lake.node.metrics.rows_in, batch.num_rows() as u64);
         let placed = placed_for(&table);
         let producer = src.producer.clone(); // (what its producer hears of an answer lost: `Refusal::told`)
-        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(rules), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
+        let place = self.tx.reserve().await.map_err(|_| anyhow!("log closed"))?;
+        let answer = Answer::new(rx, Some(crate::landing::under_way()?)); // (once queued, it lands whoever waits for it)
+        place.send(Append { table, src, batch, ack, placed, rules: Some(rules), also, followed: None });
         Ok(Either::Left(async move {
-            match rx.await {
+            match answer.await {
                 Ok(answer) => answer.map_err(|r| r.told(&producer)),
                 // (the batcher ended before it answered: the append may have gone to the sequencer. A follower that restarts in
                 // place as its leader comes back at its own address ends its flushes so: L3, #1929's resilience run, 12-20)
@@ -1016,10 +1033,12 @@ impl Sequencer {
     }
 
     /// Queue a flush; its outcome comes once it's committed.
-    pub async fn enqueue(&self, f: Flush) -> Result<oneshot::Receiver<Outcome>> {
+    pub async fn enqueue(&self, f: Flush) -> Result<Answer<Outcome>> {
         let (reply, rx) = oneshot::channel();
-        self.tx.send((f, reply)).await.map_err(|_| anyhow!("sequencer stopped"))?;
-        Ok(rx)
+        let place = self.tx.reserve().await.map_err(|_| anyhow!("sequencer stopped"))?;
+        let answer = Answer::new(rx, f.under_way()?); // (once queued, it lands whoever waits for it)
+        place.send((f, reply));
+        Ok(answer)
     }
 }
 
@@ -1286,7 +1305,7 @@ impl Producers {
 /// carries only its own marks, where it carried other producers' expiries too, up to PER_COMMIT of them (141 reads and
 /// 267 writes in one INSERT's commit after 100,000 tables were made: step 5, piece 10g).
 /// Returns what fires once its commit is (None: nothing to write); the sequencer doesn't wait for it.
-pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<oneshot::Receiver<()>>> {
+pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<Answer<()>>> {
     if crate::frozen::frozen(lake) {
         producers.rest(); // (a backup takes none of its sequencer's commits: `commit`)
         return Ok(None);
@@ -1635,7 +1654,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         None => {
             let (done, said) = oneshot::channel(); // (nothing to write: durable already)
             let _ = done.send(());
-            said
+            Answer::new(said, None)
         }
     };
     // (the job marks this commit deleted: forgotten once the delete is written, so the cache holds

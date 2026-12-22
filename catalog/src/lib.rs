@@ -35,6 +35,7 @@ pub mod table_record;
 #[cfg(feature = "lake")] pub mod format;
 #[cfg(feature = "lake")] pub mod lake_scan;
 #[cfg(feature = "lake")] pub mod lake_lock;
+#[cfg(feature = "lake")] pub mod landing; // (a statement's commits on their way: what a cancel or a timeout waits for)
 #[cfg(feature = "lake")] pub mod log;
 #[cfg(feature = "lake")] pub mod manifest;
 #[cfg(feature = "lake")] pub mod memory_lake;

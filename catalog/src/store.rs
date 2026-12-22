@@ -5251,10 +5251,10 @@ impl Catalog {
     /// made starts at, if more (`made_at`).
     fn at_least(&self, format: u32) -> u32 { format.max(self.made_at.load(Relaxed)) }
 
-    /// Write puts and deletes atomically. The returned receiver fires once the write is committed;
+    /// Write puts and deletes atomically. The returned answer comes once the write is committed;
     /// writes commit in the order they were made, so a caller can make the next write without
     /// waiting (pipelined commits: one round trip no longer blocks the next).
-    pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<oneshot::Receiver<()>> {
+    pub async fn write(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String]) -> Result<Answer<()>> {
         match self.write_with(puts, deletes, vec![]).await? {
             Some(done) => Ok(done),
             None => bail!("a write with no changes is always ordered"), // (`write_with` gives None only when changes made nothing)
@@ -5264,7 +5264,7 @@ impl Catalog {
     /// `write`, with keyed changes as well (`Change`): each gives its record's value as the write order has it by then (a write
     /// still in flight included), and its put is made in this write. None when there were changes, and none of them nor any put
     /// or delete made anything: nothing is ordered then, and no commit number is taken.
-    pub async fn write_with<'a>(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String], changes: Vec<(String, Change<'a>)>) -> Result<Option<oneshot::Receiver<()>>> {
+    pub async fn write_with<'a>(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String], changes: Vec<(String, Change<'a>)>) -> Result<Option<Answer<()>>> {
         let keyed = !changes.is_empty();
         if let Some(dry) = DRY.try_with(|kept| kept.clone()).ok() {
             // (made nothing, on any node: `DRY`. A change reads its record as a node reads it: `get_raw`, not the store's copy)
@@ -5286,7 +5286,7 @@ impl Catalog {
             dry.lock().unwrap().extend(puts.into_iter().chain(made));
             let (done, said) = oneshot::channel();
             let _ = done.send(());
-            return Ok(Some(said));
+            return Ok(Some(Answer::new(said, None)));
         }
         let (true, Some(writes)) = (self.kv.is_writer(), &self.writes) else { bail!("read-only node") };
         crate::metrics::add(&self.metrics.catalog_writes, (puts.len() + deletes.len()) as u64); // (records put or deleted)
@@ -5337,7 +5337,9 @@ impl Catalog {
         if self.kept.load(Relaxed) {
             self.hooked(&mut puts, &mut deletes, &mut olds).await?; // (in the write order: each entry's old value is the one this replaces)
         }
-        self.ordered(&mut id, writes, puts, deletes, t1).await.map(Some)
+        let way = crate::landing::under_way()?; // (once in the order, it lands whoever waits for it)
+        let done = self.ordered(&mut id, writes, puts, deletes, t1).await?;
+        Ok(Some(Answer::new(done, Some(way))))
     }
 
     /// One record changed in the write order (`write_with`): `change` gives the record's new value from the one there, or None
