@@ -268,6 +268,14 @@ mod dialect {
             ("SELECT * SIMILAR TO '(id|k)' FROM t", "SELECT COLUMNS('(?:(id|k))') FROM t"),
             ("SELECT x, * NOT SIMILAR TO 'id' FROM t", "SELECT x, COLUMNS(pondra_unlike('(?:id)')) FROM t"),
             ("SELECT * SIMILAR TO '(' FROM t", "SELECT COLUMNS('(?:()') FROM t"),
+            // (Postgres's INSERT … AS x: its conflict's and RETURNING's `x.` the table's name; the rows' own names as they are)
+            ("INSERT INTO s.t AS x (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = x.x + excluded.x WHERE X.x > 1 RETURNING x.*, id", "INSERT INTO s.t (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = t.x + excluded.x WHERE t.x > 1 RETURNING t.*, id"),
+            ("INSERT INTO \"T t\" AS x VALUES (1) RETURNING x.id", "INSERT INTO \"T t\" VALUES (1) RETURNING \"T t\".id"),
+            ("INSERT INTO t AS x VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = x.id)", "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = t.id)"),
+            // (its USING on a change of type, where it is TYPE's own cast: Knex writes one each time)
+            ("ALTER TABLE \"t\" ALTER COLUMN \"c\" TYPE bigint USING (\"c\"::bigint)", "ALTER TABLE \"t\" ALTER COLUMN \"c\" TYPE bigint"),
+            ("ALTER TABLE t ALTER c SET DATA TYPE NUMERIC(10, 2) USING CAST((c) AS numeric(10, 2))", "ALTER TABLE t ALTER c SET DATA TYPE NUMERIC(10, 2)"),
+            ("ALTER TABLE t ALTER COLUMN type TYPE INT USING ((type))", "ALTER TABLE t ALTER COLUMN type TYPE INT"),
             // (two forms in one, and SQL Server's TOP beside a name)
             ("SELECT count(*) FILTER (x > 1) AS n FROM t TABLESAMPLE 10% LIMIT 50%", "SELECT count(*) FILTER (WHERE x > 1) AS n FROM t TABLESAMPLE 10 PERCENT LIMIT pondra_limit_percent(50)"),
             ("SELECT DISTINCT TOP (2) top.x FROM t AS top TABLESAMPLE 10%", "SELECT DISTINCT TOP (2) \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"),
@@ -294,6 +302,13 @@ mod dialect {
             assert_eq!(parse(sql), (generic(sql), Vec::new()), "{sql}");
         }
         assert!(parse("ALTER TABLE t SET TBLPROPERTIES (a. b = 1)").0.is_err(), "a key with a space in it is no dotted key");
+        // (an alias a subquery of the conflict's could mean otherwise, `excluded`, and none after AS, are left for generic to refuse)
+        for sql in [
+            "INSERT INTO t AS x VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(x.n) FROM u AS x)", "INSERT INTO t AS x VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(t.n) FROM t WHERE t.id = x.id)",
+            "INSERT INTO t AS excluded VALUES (1) ON CONFLICT (id) DO UPDATE SET n = excluded.n", "INSERT INTO t AS SELECT 1", "INSERT INTO t x VALUES (1)", "ALTER TABLE t ALTER COLUMN c TYPE INT USING length(c)",
+        ] {
+            assert!(parse(sql).0.is_err(), "{sql}");
+        }
         assert!(parse("SELECT * LIKE 'a!%' ESCAPE '!' FROM t").0.is_err(), "a star's pattern with an ESCAPE is left for generic to refuse");
         // (an error stands in the text as sent: its BY at column 49, not 56 where the written `10 PERCENT` would put it)
         let e = crate::parsed::read("SELECT x FROM t TABLESAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
@@ -318,6 +333,17 @@ mod dialect {
         }
         let deep = format!("SELECT {}x * 2{} AS v", "[".repeat(16), " FOR x IN l]".repeat(16)); // (each one's body the next)
         assert!(parse(&deep).0.is_ok(), "{deep}");
+    }
+
+    /// The parentheses of an `ALTER … USING (c::type)` are taken off in time that doesn't grow with them, however many there are:
+    /// past a few the statement is refused as it stands.
+    #[test]
+    fn a_usings_parentheses_are_taken_off_a_few_at_most() {
+        let using = |n: usize| format!("ALTER TABLE t ALTER COLUMN c TYPE INT USING {}c::INT{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&using(20)).0.is_ok());
+        let t = std::time::Instant::now();
+        assert!(parse(&using(20_000)).0.is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     /// When both refuse, the error is the one of the parse that read further: a missing `]` after a comprehension points

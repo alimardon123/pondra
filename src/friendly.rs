@@ -33,7 +33,7 @@ use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan};
 use datafusion::sql::sqlparser::keywords::Keyword;
-use pondra_base::dialect::{spliced, Piece, Rest};
+use pondra_base::dialect::{spliced, Piece, Rest, Splice};
 use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -137,7 +137,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.spelled",
             order: 7,
-            words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar", "value"],
+            words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar", "value", "insert", "using"],
             marks: vec![&["%"]],
             literals: true,
             run: Run::Parse(Parse {
@@ -152,6 +152,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "SELECT top.amount FROM t AS top",
                     "SELECT x, * NOT ILIKE 'a%' FROM t",
                     "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
+                    "INSERT INTO t AS x (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n",
+                    "ALTER TABLE t ALTER COLUMN c TYPE BIGINT USING (c::BIGINT)",
                 ],
                 hook: Hook::Statement(respelled),
             }),
@@ -1222,6 +1224,8 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   `coalesce(NOT value IS NULL, false)`; `range()` and `generate_series()` name their column `value`): generic reads
 ///   `CASE VALUE …` there as a named argument, JSON's `key VALUE value`, and fails at what follows. Quoted, as the name
 ///   it is.
+/// - Postgres's `INSERT INTO t AS x …` (`insert_alias`), and its `ALTER COLUMN c TYPE type USING (c::type)`, which says what
+///   TYPE does by itself (`own_cast`): USING left out.
 ///
 /// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
 /// generic reads as its tokens stand is left as generic reads it (`Rest::generic_reads`), whatever the forms in it: that
@@ -1326,6 +1330,15 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
                 }
             }
         }
+        if r.is(i, K::INSERT) && r.is(i + 1, K::INTO) {
+            edits.extend(insert_alias(&r, i + 2));
+        }
+        if r.is(i, K::USING) && r.is(0, K::ALTER) && r.is(1, K::TABLE) {
+            let all: Vec<Token> = (0..r.len()).map(|k| r.token(k).clone()).collect();
+            if let Some(end) = own_cast(&all, i) {
+                edits.push(r.splice(i, end, vec![]));
+            }
+        }
         // (`CASE value` and `NOT value`: the column, not a named argument's VALUE)
         if (r.is(i, K::CASE) || r.is(i, K::NOT)) && r.is(i + 1, K::VALUE) {
             edits.push(r.splice(i + 1, i + 2, vec![Piece::Text("\"value\"".into())]));
@@ -1345,6 +1358,81 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
         return None;
     }
     spliced(d, p, edits)
+}
+
+/// A word as SQL reads a name: in lower case unless quoted.
+fn name_read(t: &Token) -> Option<String> {
+    match t {
+        Token::Word(w) if w.quote_style.is_some() => Some(w.value.clone()),
+        Token::Word(w) => Some(w.value.to_lowercase()),
+        _ => None,
+    }
+}
+
+/// `INSERT INTO t AS x …`, its table's name from the token `from` on: the alias left out, and each `x.c` of its ON CONFLICT and
+/// RETURNING written `t.c`, as the row is called there with no alias. No edit, so the syntax error it was, where that could
+/// mean another row: an alias `excluded`, or a subquery there that has an `x` or a `t` of its own.
+fn insert_alias(r: &Rest, from: usize) -> Vec<Splice> {
+    use Keyword as K;
+    let mut table = from + r.is(from, K::TABLE) as usize;
+    while matches!(r.token(table + 1), Token::Period) {
+        table += 2;
+    }
+    let taken = [K::SELECT, K::WITH, K::VALUES, K::TABLE, K::DEFAULT].iter().any(|&k| r.is(table + 2, k)); // (`INSERT INTO t AS SELECT …`: no alias)
+    let (Some(t), true, false, Some(x)) = (name_read(r.token(table)), r.is(table + 1, K::AS), taken, name_read(r.token(table + 2)).filter(|x| x != "excluded")) else { return vec![] };
+    let mut edits = vec![r.splice(table + 1, table + 3, vec![])];
+    let Some(after) = r.level(table + 3).find(|&k| r.is(k, K::RETURNING) || (r.is(k, K::ON) && r.is(k + 1, K::CONFLICT))) else { return edits };
+    let subquery = (after..r.len()).any(|k| r.is(k, K::SELECT));
+    for k in after..r.len() {
+        let Some(word) = name_read(r.token(k)) else { continue };
+        let qualifies = matches!(r.token(k + 1), Token::Period) && !matches!(r.token(k - 1), Token::Period);
+        if subquery && (word == t || (word == x && !qualifies)) {
+            return vec![];
+        }
+        if word == x && qualifies {
+            edits.push(r.splice(k, k + 1, vec![Piece::Same(table, table + 1)]));
+        }
+    }
+    edits
+}
+
+/// Where the value of `ALTER TABLE t ALTER COLUMN c TYPE type USING value` ends (a comma, or the statement's end), `using` the
+/// place of USING among the statement's tokens `s`, when the value is what TYPE makes by itself: the column, or its cast to that
+/// type (`("c"::type)`, which Knex writes on each). None: another one, which `dialect_stmts::clauses` refuses by name.
+pub(crate) fn own_cast(s: &[Token], using: usize) -> Option<usize> {
+    let word = |t: Option<&Token>, w: &str| matches!(t, Some(Token::Word(t)) if t.quote_style.is_none() && t.value.eq_ignore_ascii_case(w));
+    let alike = |a: &[Token], b: &[Token]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| if let Token::Word(_) = a { name_read(a) == name_read(b) } else { a == b });
+    let kind = (0..using).rev().find(|&i| word(s.get(i), "type"))?;
+    let column = if word(s.get(kind - 1), "data") && word(s.get(kind - 2), "set") { kind - 3 } else { kind - 1 };
+    let (column, kind) = (&s[column..=column], &s[kind + 1..using]);
+    let mut depth = 0i32;
+    let end = (using + 1..s.len()).find(|&i| {
+        depth += match s[i] { Token::LParen => 1, Token::RParen => -1, _ => 0 };
+        depth == 0 && s[i] == Token::Comma
+    }).unwrap_or(s.len());
+    let value = unwrapped(&s[using + 1..end]);
+    let cast = match value {
+        [f, Token::LParen, inside @ .., Token::RParen] if word(Some(f), "cast") => inside.iter().position(|t| word(Some(t), "as")).map(|a| (&inside[..a], &inside[a + 1..])),
+        _ => value.iter().rposition(|t| *t == Token::DoubleColon).map(|a| (&value[..a], &value[a + 1..])),
+    };
+    let own = alike(value, column) || cast.is_some_and(|(v, to)| alike(unwrapped(v), column) && alike(to, kind));
+    own.then_some(end)
+}
+
+/// `s` out of the parentheses that hold all of it (a few of them: a long value is left as it is).
+fn unwrapped(mut s: &[Token]) -> &[Token] {
+    while let (true, [Token::LParen, inside @ .., Token::RParen]) = (s.len() < 64, s) {
+        let mut depth = 0i32;
+        let whole = inside.iter().all(|t| {
+            depth += match t { Token::LParen => 1, Token::RParen => -1, _ => 0 };
+            depth >= 0
+        });
+        if !whole {
+            break;
+        }
+        s = inside;
+    }
+    s
 }
 
 /// Postgres's weaker row locks, `FOR NO KEY UPDATE` and `FOR KEY SHARE`, read as the `FOR UPDATE` and `FOR SHARE` generic
