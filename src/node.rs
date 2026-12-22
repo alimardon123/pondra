@@ -1467,29 +1467,95 @@ mod tests {
         .await
     }
 
-    /// `DROP TABLE a, b` is two DDLs under one statement job: each leaves its own mark, so a run again with the same job
-    /// answers both as duplicates, and neither answers the other. A statement whose client named no job leaves none.
+    /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
+    /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP VIEW v, w` can't be kept until a
+    /// commit, so each of its DDLs leaves its own mark, and neither answers the other; so do an ALTER's actions where one of them
+    /// can't. A statement whose client named no job leaves none.
     #[tokio::test]
     async fn each_ddl_of_a_statement_has_its_own_mark() {
         async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)"] {
+            let made = ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE VIEW v AS SELECT 1 AS id", "CREATE VIEW w AS SELECT 2 AS id"];
+            for sql in made {
                 run_sql(&app, &node, sql).await.unwrap();
             }
-            let drop_both = || crate::write::parse("DROP TABLE a, b").unwrap();
-            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
-            assert!(run_sql(&app, &node, "SELECT id FROM a").await.is_err());
-            assert!(run_sql(&app, &node, "SELECT id FROM b").await.is_err());
-            crate::write::on_node(&app, drop_both(), Some("j-drop".into()), &node).await.unwrap();
-            for i in 0..2 {
-                let key = crate::store::producer_key(&format!("ddl:j-drop#ddl{i}:drop_table"));
-                assert_eq!(app.lake.cat.get::<u64>(&key).await.unwrap(), Some(1), "{key}");
+            for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+                crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap();
+            }
+            for gone in ["a", "b", "v", "w"] {
+                assert!(run_sql(&app, &node, &format!("SELECT id FROM {gone}")).await.is_err(), "{gone}");
+            }
+            // (sent again at once, and late: made again by another client meanwhile, they are left there)
+            let again = async || {
+                for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+                    let out = crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    assert_eq!(out["duplicate"], true, "{sql}: {out}");
+                }
+            };
+            again().await;
+            for sql in made {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            again().await;
+            for there in ["a", "b", "v", "w"] {
+                run_sql(&app, &node, &format!("SELECT id FROM {there}")).await.unwrap();
             }
             // (no job named, on its leader: the job made here is never sent again, so its DDL commits no mark)
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE c (id BIGINT)").unwrap(), None, &node).await.unwrap();
             let marks = app.lake.cat.scan::<u64>("p/ddl:", "p/ddl;").await.unwrap();
-            assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-drop#ddl0:drop_table", "p/ddl:j-drop#ddl1:drop_table"]);
+            assert_eq!(marks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["p/ddl:j-views#ddl0:drop_view", "p/ddl:j-views#ddl1:drop_view"]);
+            // (an ALTER's actions, kept as one and, with a SET NOT NULL among them, one by one)
+            for (t, second, job) in [("d", "ADD COLUMN c BIGINT", "j-one"), ("e", "ALTER COLUMN b SET NOT NULL", "j-each")] {
+                run_sql(&app, &node, &format!("CREATE TABLE {t} (a BIGINT, b BIGINT)")).await.unwrap();
+                for _ in 0..2 {
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let req = crate::routines::Request { sql: format!("ALTER TABLE {t} DROP COLUMN a, {second}"), ..Default::default() };
+                    let how = crate::statement::How { job: Some(job), ..crate::statement::How::NONE };
+                    crate::statement::run(&app, req, how, who, crate::answer::Takes::Rows).await.unwrap_or_else(|e| panic!("{second}: {e:#}"));
+                }
+            }
+        }
+        .await
+    }
+
+    /// A statement its client sends again with its job, when the first sending didn't end as done: a plain CREATE MATERIALIZED
+    /// VIEW that a row refused left nothing, no mark either, so it is refused again and, the row mended, made; and a TRUNCATE …
+    /// RESTART IDENTITY that did its work leaves the ids given since.
+    #[tokio::test]
+    async fn a_statement_sent_again_is_answered_by_what_stands() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let sent = async |sql: &str, job: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await;
+            let count = async |t: &str| crate::write::on_node(&app, crate::write::parse(&format!("DELETE FROM {t} WHERE id = 1")).unwrap(), None, &node).await.unwrap()["rows"].clone();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, v TEXT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, '7'), (2, 'x')").await.unwrap();
+            for made in ["CREATE MATERIALIZED VIEW m AS SELECT id, CAST(v AS INT) AS v FROM t", "CREATE MATERIALIZED VIEW IF NOT EXISTS m AS SELECT id, CAST(v AS INT) AS v FROM t"] {
+                run_sql(&app, &node, "UPDATE t SET v = 'x' WHERE id = 2").await.unwrap();
+                let job = &made[..32];
+                for _ in 0..2 {
+                    let e = sent(made, job).await.expect_err("a row refuses it");
+                    assert!(format!("{e:#}").contains("m isn't made"), "{e:#}");
+                    assert!(run_sql(&app, &node, "SELECT id FROM m").await.is_err());
+                }
+                run_sql(&app, &node, "UPDATE t SET v = '8' WHERE id = 2").await.unwrap();
+                sent(made, job).await.unwrap();
+                run_sql(&app, &node, "SELECT id FROM m").await.unwrap();
+                assert_eq!(sent(made, job).await.unwrap()["duplicate"], true);
+                run_sql(&app, &node, "DROP MATERIALIZED VIEW m").await.unwrap();
+            }
+            for (tables, job) in [("n", "j-one"), ("n, t", "j-two")] {
+                run_sql(&app, &node, "DROP TABLE IF EXISTS n").await.unwrap();
+                run_sql(&app, &node, "CREATE TABLE n (id BIGINT GENERATED ALWAYS AS IDENTITY, v INT)").await.unwrap();
+                run_sql(&app, &node, "INSERT INTO n (v) VALUES (1), (2)").await.unwrap();
+                let truncate = format!("TRUNCATE {tables} RESTART IDENTITY");
+                sent(&truncate, job).await.unwrap();
+                run_sql(&app, &node, "INSERT INTO n (v) VALUES (3)").await.unwrap(); // (id 1 again)
+                assert_eq!(sent(&truncate, job).await.unwrap()["duplicate"], true, "{truncate}");
+                run_sql(&app, &node, "INSERT INTO n (v) VALUES (4)").await.unwrap(); // (id 2)
+                assert_eq!(count("n").await, 1, "{truncate}: one row has id 1");
+            }
         }
         .await
     }
@@ -14354,6 +14420,57 @@ mod tests {
         .await
     }
 
+    /// A table made again from its own rows keeps every write answered: one that lands while the query runs isn't in what it
+    /// read, and the replace is refused (40001), the table as the write left it. With no writer, or one of another table,
+    /// it lands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_replaced_from_itself_loses_no_write_beside_it() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await }
+            };
+            let ok = |sql: &'static str| async move { run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            const AGAIN: &str = "CREATE OR REPLACE TABLE t AS SELECT id, v + 100 AS v FROM t WHERE pg_sleep(1) IS NOT NULL";
+            const OTHER: &str = "CREATE OR REPLACE TABLE t AS SELECT id, v + 100 AS v FROM u WHERE pg_sleep(1) IS NOT NULL";
+            for (replace, beside, left) in [
+                (AGAIN, Some("INSERT INTO t VALUES (3, 3)"), Err("1:1,2:2,3:3")),
+                (AGAIN, Some("UPDATE t SET v = 7 WHERE id = 1"), Err("1:7,2:2")),
+                (AGAIN, Some("INSERT INTO u VALUES (3, 3)"), Ok("1:101,2:102")),
+                (AGAIN, None, Ok("1:101,2:102")),
+                (OTHER, Some("INSERT INTO t VALUES (3, 3)"), Ok("1:101")), // (it reads another table's rows: t's are replaced, whichever came first)
+            ] {
+                for sql in ["CREATE TABLE t (id BIGINT, v BIGINT)", "CREATE TABLE u (id BIGINT, v BIGINT)", "INSERT INTO t VALUES (1, 1), (2, 2)", "INSERT INTO u VALUES (1, 1)"] {
+                    ok(sql).await;
+                }
+                let write = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    if let Some(sql) = beside {
+                        ok(sql).await;
+                    }
+                };
+                let (made, ()) = tokio::join!(run(replace), write);
+                let rows = ok("SELECT string_agg(id || ':' || v, ',' ORDER BY id, v) FROM t").await;
+                match (made, left) {
+                    (Ok(_), Ok(left)) => assert_eq!(rows, left, "{replace}, beside {beside:?}"),
+                    (Err(e), Err(left)) => {
+                        assert_eq!(crate::codes::of(&e), "40001", "beside {beside:?}: {e:#}");
+                        assert_eq!(rows, left, "beside {beside:?}");
+                    }
+                    (Ok(_), Err(_)) => panic!("{replace}, beside {beside:?}, was taken, and t is {rows}"),
+                    (Err(e), Ok(_)) => panic!("{replace}, beside {beside:?}: {e:#}"),
+                }
+                for sql in ["DROP TABLE t", "DROP TABLE u"] {
+                    ok(sql).await;
+                }
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A READ COMMITTED transaction's statement that took no locks (an INSERT into a table without a key, one that found no row,
     /// any on an enforced UNIQUE) holds no row that a later one read to the commit it read at itself: another session's change
     /// of that row between them is one the later statement saw, and COMMIT takes it (12-22: 40001). A row both changed is held
@@ -18661,8 +18778,15 @@ mod tests {
                 crate::write::on_node(&app, crate::write::parse("TRUNCATE ice").unwrap(), None, &node).await.unwrap();
                 run_sql(&app, &node, &format!("INSERT INTO ice VALUES ({i})")).await.unwrap();
                 upkeep().await.unwrap();
-                let_go().await;
-                counts.push(under(&app, &folder).await.len());
+                let mut left = usize::MAX;
+                for _ in 0..20 {
+                    let_go().await; // (again until they go: below)
+                    left = under(&app, &folder).await.len();
+                    if left <= 6 {
+                        break;
+                    }
+                }
+                counts.push(left);
             }
             assert!(counts.iter().all(|c| *c == counts[0]) && counts[0] <= 6, "{counts:?}");
             assert_eq!(run_sql(&app, &node, "SELECT a FROM ice").await.unwrap(), "49");
@@ -20973,37 +21097,31 @@ mod tests {
         .await
     }
 
-    /// `TRUNCATE … RESTART IDENTITY` is refused by name where a table has an identity, before any table is emptied: the words were
-    /// dropped, so the next row's number went on where Postgres starts again. What it says to write instead starts again, and
-    /// where there is nothing to restart it is the TRUNCATE without them.
+    /// `TRUNCATE … RESTART IDENTITY` where others are written with it: in a client's transaction it is refused by name with nothing
+    /// emptied, and sent with others and no BEGIN it lands them and runs by itself, so that no error after it brings back rows
+    /// whose ids are given again. Of a table with no identity the words ask nothing, and it is held with the rest.
     #[tokio::test]
-    async fn a_truncate_that_would_restart_an_identity_is_refused_by_name() {
+    async fn a_truncate_that_restarts_ids_is_in_no_transaction_of_others() {
         async {
             let (app, marks) = lake_app().await;
             let run = |sql: &'static str| Box::pin(in_session_rows(&app, "s1", sql));
             let all = |sqls: Vec<&'static str>| async move {
                 for sql in sqls {
-                    run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+                    run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                 }
             };
             all(vec!["CREATE TABLE t (id BIGINT GENERATED BY DEFAULT AS IDENTITY, v INT)", "CREATE TABLE plain (v INT)", "INSERT INTO t (v) VALUES (1), (2)", "INSERT INTO plain VALUES (1)"]).await;
-            for (begun, sql) in [(false, "TRUNCATE t RESTART IDENTITY"), (false, "TRUNCATE plain, t RESTART IDENTITY CASCADE"), (true, "TRUNCATE TABLE t RESTART IDENTITY")] {
-                if begun {
-                    all(vec!["BEGIN"]).await;
-                }
+            for sql in ["TRUNCATE TABLE t RESTART IDENTITY", "TRUNCATE plain, t RESTART IDENTITY"] {
+                all(vec!["BEGIN"]).await;
                 let e = run(sql).await.expect_err(sql);
                 assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains("ALTER SEQUENCE t_id_seq RESTART"), "{sql}: {e:#}");
-                if begun {
-                    all(vec!["ROLLBACK"]).await;
-                }
+                all(vec!["ROLLBACK"]).await;
             }
             assert_eq!((run("SELECT count(*) FROM t").await.unwrap(), run("SELECT count(*) FROM plain").await.unwrap()), ("2".into(), "1".into()), "nothing emptied");
-            all(vec!["TRUNCATE plain RESTART IDENTITY", "TRUNCATE t CONTINUE IDENTITY", "INSERT INTO t (v) VALUES (3)"]).await;
-            assert_eq!((run("SELECT id FROM t").await.unwrap(), run("SELECT count(*) FROM plain").await.unwrap()), ("3".into(), "0".into()));
-            all(vec!["TRUNCATE t", "ALTER SEQUENCE t_id_seq RESTART", "INSERT INTO t (v) VALUES (4)"]).await;
+            all(vec!["BEGIN", "TRUNCATE plain RESTART IDENTITY", "ROLLBACK"]).await;
+            assert_eq!(run("SELECT count(*) FROM plain").await.unwrap(), "1", "no identity: held with the rest");
+            all(vec!["TRUNCATE plain, t RESTART IDENTITY", "INSERT INTO t (v) VALUES (4)"]).await;
             assert_eq!(run("SELECT id FROM t").await.unwrap(), "1");
-            all(vec!["ALTER TABLE t DROP COLUMN id", "TRUNCATE t, plain RESTART IDENTITY"]).await; // (no identity now)
-            assert_eq!(run("SELECT count(*) FROM t").await.unwrap(), "0");
             marks.abort();
         }
         .await

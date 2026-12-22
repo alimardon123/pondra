@@ -719,7 +719,7 @@ impl<'a> Expander<'a> {
         if crate::text::mentions(&r.body, "from") {
             let theirs = names_in(&body);
             for v in values.values_mut() {
-                self.qualify(v).map_err(|e| e.context(format!("{name}'s argument {v}")))?;
+                self.qualify(v).map_err(|e| e.context(format!("{name}'s argument {}", crate::text::print(&*v))))?;
                 // A column named by a relation the body names too would be read as the body's.
                 let mut clash = None;
                 let _ = crate::walk::visit_expressions(v, |x| {
@@ -729,7 +729,7 @@ impl<'a> Expander<'a> {
                     ControlFlow::<()>::Continue(())
                 });
                 if let Some(q) = clash.filter(|_| !queries_in(v)) {
-                    bail!("{name}'s argument {v} is a column of {q}, and {name} reads {q} too: name it otherwise in the query (FROM {q} AS x)");
+                    bail!("{name}'s argument {} is a column of {q}, and {name} reads {q} too: name it otherwise in the query (FROM {q} AS x)", crate::text::print(&*v));
                 }
             }
         }

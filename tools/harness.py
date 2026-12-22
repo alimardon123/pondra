@@ -1851,7 +1851,13 @@ def tiering():
         if r == 3:
             sql(A.port, "UPDATE spans SET i = i + INTERVAL '1 day' WHERE k = 2")
         call(A.port, "POST", "/tier", timeout=600)
-    untiered = call(A.port, "GET", "/stats")["untiered_rows"]
+    # (the node's own rows, its audit and history, may land beside the last round: they go with the next ones)
+    for _ in range(20):
+        untiered = call(A.port, "GET", "/stats")["untiered_rows"]
+        if not untiered:
+            break
+        time.sleep(0.5)
+        call(A.port, "POST", "/tier", timeout=600)
     # (an interval's text as Postgres writes it: 12 months are `1 year`, the time `+hh:mm:ss.f`)
     year_mons = lambda r: " ".join(p for p in [f"{r // 12} year{'s' * (r // 12 != 1)}" * (r >= 12), f"{r % 12} mon{'s' * (r % 12 != 1)}" * (r % 12 != 0)] if p)
     want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
@@ -3710,9 +3716,10 @@ def outbox():
     # (2) the leader killed while transactions commit: both tables' rows of each, or neither
     import itertools
     rounds, ids, acked, inflight, decided = [], itertools.count(1001), set(), set(), set()  # (`next` of a count is one step under the GIL)
-    for kind in ("kill -9", "kill -9", "after_commit", "after_commit", "after_commit"):
+    for kind in ("kill -9", "kill -9", *["after_commit"] * 10):
         if kind == "after_commit" and any(r["kind"] == kind and r["acked"] for r in rounds):
-            continue  # (one round with answered commits is enough; another only when the node aborted before any)
+            continue  # (one round with answered commits is enough; another only when the node aborted before any, which three
+            #            rounds in a row have done: CI's run 51055668426)
         stop, phase, before = threading.Event(), {}, len(acked)
         if kind == "after_commit":
             node.kill()
@@ -7738,8 +7745,8 @@ def fills():
             checks[f"per_user{n} == its query (:{port})"] = until(lambda: q(f"SELECT user, n, s FROM per_user{n} ORDER BY user", port), source(port), secs=20) == source(port)
             checks[f"evens{n} == its query (:{port})"] = until(lambda: q(f"SELECT count(*) AS n, sum(a2) AS s FROM evens{n}", port), evens(port), secs=20) == evens(port)
     count = q("SELECT count(*) AS n FROM events")[0]["n"]
-    # A view whose filling fails (a row its query can't cast) is refused by name in seconds, its error in pondra.flows, not
-    # waited for (it was 10 minutes); its source's rows can't change while it waits to be filled, and can once it is dropped.
+    # A view whose filling fails (a row its query can't cast) is refused by name in seconds, not waited for (it was 10
+    # minutes), and nothing of it is left: its source's rows change right after, and the view is made once they can be cast.
     q("CREATE TABLE notes (s VARCHAR)")
     q("INSERT INTO notes VALUES ('7'), ('x')")
     t0 = time.time()
@@ -7750,18 +7757,13 @@ def fills():
         said = str(e)
     took = round(time.time() - t0, 1)
     flow = q("SELECT error FROM pondra.flows WHERE name = 'bad_fill'")
-    try:
-        q("UPDATE notes SET s = '8' WHERE s = 'x'")
-        held = "(changed)"
-    except RuntimeError as e:
-        held = str(e)
-    q("DROP MATERIALIZED VIEW bad_fill")
     q("UPDATE notes SET s = '8' WHERE s = 'x'")
-    after = q("SELECT s FROM notes ORDER BY s")
-    bad_fill = {"said": said[:300], "seconds": took, "flow": flow, "held": held[:200], "after": after}
-    checks["a view whose filling fails: CREATE says so within 10 s, pondra.flows has its error, its source changes once it is dropped"] = (
-        "is made, but filling it from" in said and "notes" in said and took < 10 and len(flow) == 1 and bool(flow[0].get("error"))
-        and "still being filled" in held and held.startswith("409") and after == [{"s": "7"}, {"s": "8"}])
+    q("CREATE MATERIALIZED VIEW bad_fill AS SELECT CAST(s AS INT) AS n FROM notes")
+    after = q("SELECT n FROM bad_fill ORDER BY n")
+    q("DROP MATERIALIZED VIEW bad_fill")
+    bad_fill = {"said": said[:300], "seconds": took, "flow": flow, "after": after}
+    checks["a view whose filling fails: CREATE says so within 10 s, and nothing of it is left"] = (
+        "filling it from notes's rows fails" in said and "isn't made" in said and took < 10 and flow == [] and after == [{"n": 7}, {"n": 8}])
     # A view made from a plain view keeps what it was made from (audit 11-01 M5): the plain view's query was written into
     # its own, so the plain view can't be replaced, renamed or dropped while it is read (2BP01, naming the view), and SHOW
     # CREATE shows the query as it was written. Once the view is dropped, so can the plain view be.

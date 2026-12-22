@@ -106,8 +106,9 @@ the row, as a load does, and `MERGE` does the same jobs and more. Two rows of on
 
 `TRUNCATE t` deletes every row and keeps the table, its columns and its options. To remove the table
 too, use `DROP TABLE`. `TRUNCATE a, b` empties several tables in one commit: all of them or none, as in
-Postgres. An identity column goes on counting. To start it again, run `ALTER SEQUENCE t_id_seq RESTART`
-after the `TRUNCATE`: `TRUNCATE t RESTART IDENTITY` isn't supported yet, and is refused.
+Postgres. `TRUNCATE t CASCADE` empties the tables that reference `t` by a `FOREIGN KEY` too, and those that
+reference them; without `CASCADE`, or with `RESTRICT`, they keep their rows, where Postgres refuses. `TRUNCATE t RESTART IDENTITY`
+starts the ids of an identity column again too, in a commit after the one that takes the rows.
 
 ```sql
 CREATE TABLE scratch (a BIGINT);

@@ -272,6 +272,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
    q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
    alone), before `past_names`. `cargo test --lib wrap_order`
+502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
+   and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
+   widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN
+   out); a list, a struct or an interval makes none. Both filters ask it, DataFusion's own (`same_names::Unmixed`) and the shuffled
+   one (`Keys::filter`). DataFusion isn't patched: a rule of its that goes wrong on such a join, or on `IS NOT DISTINCT FROM`
+   beside `=`, runs with those joins set aside (`apart.rs`). `cargo test --lib a_filter_of_floats`,
+   `cargo test --lib a_join_on_floats`, `cargo test --lib apart::`, `tests/forms/join_keys.slt`
 509. **A filter the Parquet reader takes for its own is one it can apply in every file.** It says yes from the table's
    schema alone, and the plan then filters nowhere else; at a file, a condition it can't read a column for is left out
    without a word (DataFusion's `build_row_filter`). It is asked where a wide top-N filters as it reads (`WideTopN`). So a

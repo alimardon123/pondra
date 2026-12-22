@@ -1,0 +1,286 @@
+//! What a write's words say: each is done, or refused by its name, never read and dropped (`unread`): `DELETE … LIMIT 1`
+//! deleted every row its WHERE holds. Each statement's fields are named one by one, with no `..`, so a word the parser learns
+//! doesn't build until it is given its place here. And several columns set at once, `SET (a, b) = (x, y)`, as one assignment a
+//! column (`set_apart`), so whatever reads an assignment after it (an UPDATE's, an ON CONFLICT's, a MERGE's) meets one column.
+use crate::text::{ident, object, print};
+use anyhow::{ensure, Result};
+use datafusion::sql::sqlparser::ast::{self, Assignment, AssignmentTarget, Expr, Statement};
+
+/// Several tables or a join where a write takes one, and how it is written instead.
+fn joined<'a>(tables: &'a [ast::TableWithJoins], named: &[ast::ObjectName], what: &str, clause: &str) -> Result<&'a ast::TableFactor> {
+    let [one] = tables else { return Err(no(format!("{what} takes one table: {}", tables.iter().map(|t| print(&t.relation)).collect::<Vec<_>>().join(", ")))) };
+    ensure!(one.joins.is_empty() && named.is_empty(), no(format!("{what} … JOIN is MySQL's: write {what}{} {} {clause} other WHERE … (the join's condition in the WHERE)", if what == "DELETE" { " FROM" } else { "" }, one.relation)));
+    Ok(&one.relation)
+}
+
+fn no(said: String) -> anyhow::Error { crate::codes::coded("0A000", said) }
+
+/// `what … LIMIT n`: MySQL's and SQLite's batches. Which rows it means, written so that each is changed once.
+fn cut(what: &str, table: &ast::TableFactor, order_by: &[ast::OrderByExpr], limit: &Option<Expr>) -> Result<()> {
+    if order_by.is_empty() && limit.is_none() {
+        return Ok(());
+    }
+    let said = if limit.is_some() { "LIMIT" } else { "ORDER BY" };
+    Err(no(format!("{what} … {said} isn't taken: name the rows in the WHERE, {} WHERE id IN (SELECT id FROM {table} WHERE … ORDER BY … LIMIT n)", if what == "DELETE" { format!("DELETE FROM {table}") } else { format!("UPDATE {table} SET …") })))
+}
+
+fn output(what: &str, o: &Option<ast::OutputClause>) -> Result<()> {
+    match o {
+        None => Ok(()),
+        Some(ast::OutputClause::Returning { .. }) => Err(no(format!("{what} … RETURNING isn't taken: read the rows with a SELECT after it"))),
+        Some(_) => Err(no(format!("{what} … OUTPUT is SQL Server's: write RETURNING, or read the rows with a SELECT after it"))),
+    }
+}
+
+/// The columns a SET names are the target's own: `SET u.v = 1` set `t.v`, and a struct's field, `SET s.a = 1`, a column `a`.
+fn ours(what: &str, table: &ast::TableFactor, set: &[Assignment]) -> Result<()> {
+    let ast::TableFactor::Table { name, alias, .. } = table else { return Ok(()) };
+    let own = |q: &[ast::ObjectNamePart]| {
+        let q = object(&ast::ObjectName(q.to_vec()));
+        let name = object(name);
+        q == name || name.ends_with(&format!(".{q}")) || alias.as_ref().is_some_and(|a| ident(&a.name) == q)
+    };
+    for a in set {
+        let AssignmentTarget::ColumnName(ast::ObjectName(parts)) = &a.target else { continue };
+        if let [q @ .., column] = &parts[..] {
+            ensure!(q.is_empty() || own(q), no(format!("{what} … SET {}: only {}'s own columns are set, each whole ({column} = …)", a.target, name)));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a write that says something no path of ours does (0A000), naming it and what to write instead. (`INSERT OVERWRITE`,
+/// RETURNING, ON DUPLICATE KEY and a MERGE's own clauses are refused where they are read: `write::parse`, `change::merge_refused`.)
+pub fn unread(s: &Statement) -> Result<()> {
+    match s {
+        Statement::Update(ast::Update { update_token: _, optimizer_hints: _, table, assignments, from, selection: _, returning: _, output: o, or, order_by, limit }) => {
+            let t = match from {
+                Some(_) => &table.relation, // (its joins are refused with its FROM, `write::parse`)
+                None => joined(std::slice::from_ref(table), &[], "UPDATE", "SET … FROM")?,
+            };
+            ensure!(or.is_none(), no(format!("UPDATE OR … is SQLite's: write UPDATE {t} SET … (a row that breaks a rule refuses the statement)")));
+            output("UPDATE", o)?;
+            cut("UPDATE", t, order_by, limit)?;
+            ours("UPDATE", t, assignments)
+        }
+        Statement::Delete(ast::Delete { delete_token: _, optimizer_hints: _, tables, from, using: _, selection: _, returning: _, output: o, order_by, limit }) => {
+            let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = from;
+            let t = joined(from, tables, "DELETE", "USING")?;
+            output("DELETE", o)?;
+            cut("DELETE", t, order_by, limit)
+        }
+        Statement::Truncate(ast::Truncate { table_names, partitions, table: _, if_exists: _, identity: _, cascade: _, on_cluster }) => {
+            let t = table_names.iter().map(|t| object(&t.name)).collect::<Vec<_>>().join(", ");
+            ensure!(partitions.is_none(), no(format!("TRUNCATE … PARTITION is Hive's: write DELETE FROM {t} WHERE …, naming the partition's values")));
+            ensure!(on_cluster.is_none(), no(format!("TRUNCATE … ON CLUSTER is ClickHouse's: write TRUNCATE {t}, which empties it for every node")));
+            Ok(()) // (IF EXISTS, RESTART IDENTITY, CASCADE: `write::Emptied`)
+        }
+        Statement::Insert(ast::Insert {
+            insert_token: _, optimizer_hints: _, or: _, ignore: _, into: _, table, table_alias: _, columns: _, overwrite: _, source: _, assignments: _, partitioned, after_columns: _,
+            has_table_keyword: _, on, returning: _, output: o, replace_into, priority: _, insert_alias: _, settings: _, format_clause: _, multi_table_insert_type, multi_table_into_clauses,
+            multi_table_when_clauses, multi_table_else_clause,
+        }) => {
+            ensure!(partitioned.is_none(), no(format!("INSERT … PARTITION (…) is Hive's: give the partition's column its value in the rows, INSERT INTO {table} (…, day) SELECT …, DATE '2026-01-01' …")));
+            ensure!(!replace_into, no(format!("REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO {table} …, or INSERT INTO {table} … ON CONFLICT (key) DO UPDATE SET …")));
+            let several = multi_table_insert_type.is_some() || !multi_table_into_clauses.is_empty() || !multi_table_when_clauses.is_empty() || multi_table_else_clause.is_some();
+            ensure!(!several, no("INSERT ALL and INSERT FIRST are Snowflake's and Oracle's: write one INSERT a table, in BEGIN … COMMIT for all of them or none".into()));
+            output("INSERT", o)?;
+            match (table, on) {
+                (ast::TableObject::TableName(name), Some(ast::OnInsert::OnConflict(ast::OnConflict { action: ast::OnConflictAction::DoUpdate(u), .. }))) => {
+                    for a in &u.assignments {
+                        let AssignmentTarget::ColumnName(ast::ObjectName(parts)) = &a.target else { continue };
+                        ensure!(parts.len() < 2, no(format!("ON CONFLICT … DO UPDATE SET {}: only {name}'s own columns are set, each whole and by its name alone", a.target)));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        Statement::Merge(ast::Merge { merge_token: _, optimizer_hints: _, into: _, table: _, source: _, on: _, clauses: _, output: o }) => output("MERGE", o),
+        _ => Ok(()),
+    }
+}
+
+/// The name of the one column that each query of a `(a, b) = (SELECT x, y …)` gives.
+pub const ONE_OF: &str = "__one_of";
+
+/// Each `(a, b) = …` of a write's SET as one assignment a column. Its values are a row, `(x, y)` or `ROW (x, y)`, or a query's
+/// one row, `(SELECT x, y …)`, read once a column.
+pub fn set_apart(s: &mut Statement) -> Result<()> {
+    match s {
+        Statement::Update(u) => apart(&mut u.assignments),
+        Statement::Insert(ast::Insert { on: Some(ast::OnInsert::OnConflict(ast::OnConflict { action: ast::OnConflictAction::DoUpdate(u), .. })), .. }) => apart(&mut u.assignments),
+        Statement::Merge(m) => m.clauses.iter_mut().try_for_each(|c| match &mut c.action {
+            ast::MergeAction::Update(u) => apart(&mut u.assignments),
+            _ => Ok(()),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn apart(set: &mut Vec<Assignment>) -> Result<()> {
+    if !set.iter().any(|a| matches!(a.target, AssignmentTarget::Tuple(_))) {
+        return Ok(());
+    }
+    for a in std::mem::take(set) {
+        match a.target {
+            AssignmentTarget::ColumnName(_) => set.push(a),
+            AssignmentTarget::Tuple(columns) => {
+                let values = values(a.value, columns.len())?;
+                set.extend(columns.into_iter().zip(values).map(|(c, value)| Assignment { target: AssignmentTarget::ColumnName(c), value }));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `n` values of `(a, b) = value`, one a column.
+fn values(value: Expr, n: usize) -> Result<Vec<Expr>> {
+    let count = |given: usize| match given == n {
+        true => Ok(()),
+        false => Err(crate::codes::coded("42601", format!("SET ({n} columns) = ({given} values): number of columns does not match number of values"))),
+    };
+    match value {
+        Expr::Tuple(v) => count(v.len()).map(|()| v),
+        Expr::Nested(e) if n == 1 => Ok(vec![*e]),
+        Expr::Function(f) if object(&f.name) == "row" => {
+            let ast::FunctionArguments::List(l) = f.args else { return count(0).map(|()| vec![]) };
+            count(l.args.len())?;
+            l.args.into_iter().map(|a| match a {
+                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Ok(e),
+                a => Err(crate::codes::coded("42601", format!("SET (…) = ROW (…, {a}): a value for each column"))),
+            }).collect()
+        }
+        Expr::Subquery(q) => (0..n).map(|i| Ok(Expr::Subquery(Box::new(column(&q, i, n)?)))).collect(),
+        e => Err(crate::codes::coded("42601", format!("SET (…) = {}: a value for each column, (x, y), ROW (x, y) or (SELECT x, y …)", print(&e)))),
+    }
+}
+
+/// Column `i` of the `n` that query `q` gives, as a query of it alone. A plain SELECT gives its `i`th item, so that a query of
+/// the row being changed (`WHERE u.id = t.id`) stays one; any other is read whole, and its `i`th column picked. Cut to some
+/// rows (LIMIT), it is put in the order of all its columns last, so that every column is of the same row. Its column is named
+/// `ONE_OF`, by which its plan refuses a value drawn anew for each (`change::draws_apart`).
+fn column(q: &ast::Query, i: usize, n: usize) -> Result<ast::Query> {
+    let mut q = q.clone();
+    let cut = q.limit_clause.is_some() || q.fetch.is_some();
+    let place = |e: &Expr| matches!(e, Expr::Value(_)); // (`ORDER BY 2`: the query's second column)
+    let sorted = match &q.order_by {
+        None => true,
+        Some(o) => matches!(&o.kind, ast::OrderByKind::Expressions(e) if !e.iter().any(|e| place(&e.expr))),
+    };
+    if let (true, ast::SetExpr::Select(s)) = (sorted, q.body.as_mut()) {
+        // (an item named, a DISTINCT or a place reads the other items: read whole)
+        let items: Option<Vec<Expr>> = s.projection.iter().map(|p| match p {
+            ast::SelectItem::UnnamedExpr(e) => Some(e.clone()),
+            _ => None,
+        }).collect();
+        let grouped = matches!(&s.group_by, ast::GroupByExpr::Expressions(g, m) if m.is_empty() && !g.iter().any(place));
+        if let (Some(items), true) = (items, grouped && s.distinct.is_none() && s.top.is_none() && s.exclude.is_none()) {
+            ensure!(items.len() == n, crate::codes::coded("42601", format!("SET ({n} columns) = (SELECT {} …): number of columns does not match number of values", items.len())));
+            s.projection = vec![ast::SelectItem::ExprWithAlias { expr: items[i].clone(), alias: ast::Ident::new(ONE_OF) }];
+            if cut {
+                let last = items.into_iter().filter(|e| !place(e)).map(|expr| ast::OrderByExpr { expr, options: ast::OrderByOptions::default(), with_fill: None });
+                let first = q.order_by.take().map(|o| o.kind);
+                let mut order = if let Some(ast::OrderByKind::Expressions(e)) = first { e } else { vec![] };
+                order.extend(last);
+                q.order_by = (!order.is_empty()).then_some(ast::OrderBy { kind: ast::OrderByKind::Expressions(order), interpolate: None });
+            }
+            return Ok(q);
+        }
+    }
+    if cut {
+        let first = match q.order_by.as_ref().map(|o| &o.kind) {
+            Some(ast::OrderByKind::Expressions(e)) => e.iter().map(print).collect(),
+            _ => vec![], // (ORDER BY ALL: by its columns, as the places are)
+        };
+        let order = first.into_iter().chain((1..=n).map(|p| p.to_string())).collect::<Vec<_>>().join(", ");
+        q.order_by = parsed(&format!("SELECT 1 ORDER BY {order}"))?.order_by;
+    }
+    let names = (0..n).map(|c| format!("c{c}")).collect::<Vec<_>>().join(", ");
+    parsed(&format!("SELECT c{i} AS {ONE_OF} FROM ({}) AS __row({names})", print(&q)))
+}
+
+fn parsed(sql: &str) -> Result<ast::Query> {
+    match crate::parsed::read(sql)?.pop() {
+        Some(Statement::Query(q)) => Ok(*q),
+        _ => anyhow::bail!("not a query: {sql}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(sql: &str) -> Statement { crate::parsed::read(sql).unwrap().pop().unwrap() }
+
+    /// What a write says beside its table, its values and its WHERE is done or refused, never dropped.
+    #[test]
+    fn a_word_no_path_does_is_refused_by_name() {
+        for (sql, said) in [
+            ("DELETE FROM t WHERE id > 1 ORDER BY id LIMIT 1", "DELETE … LIMIT isn't taken: name the rows in the WHERE, DELETE FROM t WHERE id IN (SELECT id FROM t"),
+            ("DELETE FROM t LIMIT 0", "DELETE … LIMIT"),
+            ("DELETE FROM t ORDER BY id", "DELETE … ORDER BY"),
+            ("DELETE FROM t USING u WHERE t.id = u.id LIMIT 1", "DELETE … LIMIT"),
+            ("DELETE FROM t JOIN u ON t.id = u.id", "write DELETE FROM t USING other WHERE"),
+            ("DELETE FROM t, u WHERE t.id = u.id", "DELETE takes one table: t, u"),
+            ("UPDATE t SET v = 0 WHERE id > 1 ORDER BY id LIMIT 1", "UPDATE … LIMIT"),
+            ("UPDATE t SET v = 0 FROM u WHERE t.id = u.id LIMIT 1", "UPDATE … LIMIT"),
+            ("UPDATE t JOIN u ON t.id = u.id SET v = 0", "write UPDATE t SET … FROM other WHERE"),
+            ("UPDATE OR REPLACE t SET v = 0", "UPDATE OR … is SQLite's"),
+            ("UPDATE t SET u.v = 1", "only t's own columns are set"),
+            ("UPDATE t SET s.a = 1", "only t's own columns are set"),
+            ("UPDATE t AS x SET t2.v = 1", "only t's own columns are set"),
+            ("TRUNCATE TABLE t PARTITION (id = 1)", "write DELETE FROM t WHERE"),
+            ("TRUNCATE TABLE t ON CLUSTER c", "write TRUNCATE t, which empties it for every node"),
+            ("INSERT INTO t PARTITION (id = 7) VALUES (9)", "INSERT … PARTITION"),
+            ("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET t.v = 1", "by its name alone"),
+            ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE RETURNING t.id", "MERGE … RETURNING"),
+        ] {
+            let e = unread(&one(sql)).expect_err(sql);
+            assert!(e.to_string().contains(said), "{sql}: {e}");
+            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
+        }
+        for sql in [
+            "DELETE FROM t WHERE id IN (SELECT id FROM t ORDER BY id LIMIT 1)", "DELETE FROM s.t AS x WHERE x.id = 1", "UPDATE t SET t.v = 1, v = 2", "UPDATE s.t AS x SET x.v = 1, t.v = 2, s.t.w = 3",
+            "UPDATE \"T\" SET \"T\".v = 1", "TRUNCATE a, b RESTART IDENTITY CASCADE", "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 1", "INSERT INTO TABLE t SELECT 1",
+            "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET t.v = 1",
+        ] {
+            unread(&one(sql)).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+
+    /// `SET (a, b) = …` is one assignment a column, in an UPDATE, an ON CONFLICT and a MERGE.
+    #[test]
+    fn several_columns_set_at_once_are_set_one_by_one() {
+        for (sql, apart) in [
+            ("UPDATE t SET x = 9, (v, w) = (1, 2) WHERE id = 5", "UPDATE t SET x = 9, v = 1, w = 2 WHERE id = 5"),
+            ("UPDATE t SET (v, w) = ROW(1, w + 1)", "UPDATE t SET v = 1, w = w + 1"),
+            ("UPDATE t SET (v) = (1)", "UPDATE t SET v = 1"),
+            ("UPDATE t SET (v, w) = (SELECT u.v, max(u.w) FROM u WHERE u.id = t.id)", "UPDATE t SET v = (SELECT u.v AS __one_of FROM u WHERE u.id = t.id), w = (SELECT max(u.w) AS __one_of FROM u WHERE u.id = t.id)"),
+            ("UPDATE t SET (v, w) = (SELECT * FROM u)", "UPDATE t SET v = (SELECT c0 AS __one_of FROM (SELECT * FROM u) AS __row (c0, c1)), w = (SELECT c1 AS __one_of FROM (SELECT * FROM u) AS __row (c0, c1))"),
+            (
+                "UPDATE t SET (v, w) = (SELECT u.a, u.b FROM u WHERE u.id = t.id ORDER BY u.z DESC LIMIT 1)",
+                "UPDATE t SET v = (SELECT u.a AS __one_of FROM u WHERE u.id = t.id ORDER BY u.z DESC, u.a, u.b LIMIT 1), w = (SELECT u.b AS __one_of FROM u WHERE u.id = t.id ORDER BY u.z DESC, u.a, u.b LIMIT 1)",
+            ),
+            (
+                "UPDATE t SET (v, w) = (SELECT a, b AS z FROM u ORDER BY 2 DESC LIMIT 1)",
+                "UPDATE t SET v = (SELECT c0 AS __one_of FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __row (c0, c1)), w = (SELECT c1 AS __one_of FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __row (c0, c1))",
+            ),
+            ("INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET (v, w) = (excluded.v, 0)", "INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET v = excluded.v, w = 0"),
+            ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET (v, w) = (u.v, u.w)", "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET v = u.v, w = u.w"),
+        ] {
+            let mut s = one(sql);
+            set_apart(&mut s).unwrap();
+            assert_eq!(s.to_string(), one(apart).to_string(), "{sql}");
+        }
+        for (sql, said) in [
+            ("UPDATE t SET (v, w) = (1, 2, 3)", "number of columns does not match"),
+            ("UPDATE t SET (v, w) = (SELECT 1)", "number of columns does not match"),
+            ("UPDATE t SET (v, w) = 1", "a value for each column"),
+        ] {
+            let e = set_apart(&mut one(sql)).expect_err(sql);
+            assert!(e.to_string().contains(said), "{sql}: {e}");
+            assert_eq!(crate::codes::of(&e), "42601", "{sql}");
+        }
+    }
+}

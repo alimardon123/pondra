@@ -139,7 +139,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::Replacing { name, then } => std::iter::once(Touch::Object(name.clone())).chain(ddl_touches(then)).collect(),
         Ddl::Staged { name, step, .. } => std::iter::once(Touch::Object(name.clone())).chain(match step { // (a swap or a drop changes `name`'s view, as a replace does)
             crate::ddl::Step::Make(then) => ddl_touches(then),
-            crate::ddl::Step::Swap | crate::ddl::Step::Drop => vec![],
+            crate::ddl::Step::Swap | crate::ddl::Step::Drop | crate::ddl::Step::Unmake { .. } => vec![],
         }).collect(),
         Ddl::Unless { then, .. } => ddl_touches(then),
         Ddl::Object(crate::objects::Op::OrAlterTable { name, .. }) => object(name),

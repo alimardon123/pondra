@@ -573,21 +573,6 @@ pub async fn droppable(lake: &Lake, name: &str, m: &TableMeta, column: &str) -> 
     }
 }
 
-/// `TRUNCATE … RESTART IDENTITY` of `table`, as the statement names it: refused (0A000) where it has an identity, whose numbers
-/// went on as if the words weren't there. A restart has to land in the commit that takes the rows out, and the INSERTs after it in
-/// its transaction to count anew before that, which numbers handed out by the block on every node don't do.
-pub(crate) async fn restartable(lake: &Lake, table: &str) -> Result<()> {
-    if crate::temp::own(&Stmt::Delete(table.to_string(), None)) {
-        return Ok(()); // (the session's own: it has no identity, and hides a table of the lake by its name)
-    }
-    let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { return Ok(()) }; // (the TRUNCATE says why)
-    let Some(m) = crate::write::entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) };
-    let Some((column, sequence)) = columns(&m).find_map(|c| Some((&c.name, &c.identity.as_ref()?.sequence))) else { return Ok(()) };
-    let there = if other.is_some() { " on a node of its own database" } else { "" };
-    let restart = format!("ALTER SEQUENCE {} RESTART", crate::text::name_text(sequence));
-    Err(crate::codes::coded("0A000", format!("TRUNCATE … RESTART IDENTITY of {table} is not supported yet: the numbers of its column {column} would go on. Run the TRUNCATE without RESTART IDENTITY, then {restart}{there}")))
-}
-
 /// Does `sql` call `nextval` or `setval`? (A materialized view can't: its fill and every write
 /// would number its rows again.)
 pub fn calls(sql: &str) -> bool {

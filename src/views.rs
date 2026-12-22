@@ -1140,6 +1140,14 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         let (key, merge) = merges(&plan, partial.then_some((source.as_str(), &src)))?;
         Ok::<_, anyhow::Error>((sql, planned, plan, finish, key, merge))
     }.await;
+    // (a keyed table's read folds each key's rows into its newest (`query::upsert_view`), out of its files and its log once
+    // it has both, which is the table's own: how the view is kept is read off the query over the table's rows as they are
+    // (B2), or a view made after the table's first flush ran whole, and one made before it didn't. A query that reads a
+    // column of the system's isn't planned over those: read as it is)
+    let plain_read = match (&kept, crate::rerun::unfollow(&src)) {
+        (Ok((sql, ..)), Some(crate::rerun::Unfollow::Keyed)) if upstream.is_none() => over_plain(lake, sql, &source, &src, scope).await.ok(),
+        _ => None,
+    };
     // (its way: from a walk of its plan and what it reads of its source, kept from each change, by key or run whole, and
     // why, `rules_of_change::way`; made refuses an option where the check that picked it says)
     let mut seen = crate::rules_of_change::Source {
@@ -1147,7 +1155,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.map(|_| ()).map_err(|e| format!("{e:#}")),
         ticks: moves.words(lag_secs).is_some(),
         apart,
-        kept: kept.as_ref().map(|(_, _, p, _, _, m)| (p.clone(), m.clone())).map_err(|e| e.to_string()),
+        kept: kept.as_ref().map(|(_, _, p, _, _, m)| (plain_read.as_ref().unwrap_or(p).clone(), m.clone())).map_err(|e| e.to_string()),
     };
     // (a GROUP BY over joins kept by key at its ticks needs every node to know format::JOINED_KEYS (`rerun::create`): until
     // then it runs whole at each tick, as it did before #1651, and CREATE says so; 12-13 audit L11)
@@ -1207,17 +1215,8 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         bail!("{c} is a system column of the view's own table: name it something else ({c} AS source{c})");
     }
     // (row by row over a table, or over a view that is, or one kept by key, or a row view of the tables it joins (M18c),
-    // whose rows change: then a row keeps its first source row's id. A keyed table's read folds each key's rows into its
-    // newest (`query::upsert_view`), which is the table's own: read off the query over its rows as they are, B2)
-    let plain_read;
-    let read = match crate::rerun::unfollow(&src) {
-        Some(crate::rerun::Unfollow::Keyed) if upstream.is_none() && merge.is_empty() => {
-            plain_read = over_plain(lake, sql, &source, &src, scope).await?;
-            &plain_read
-        }
-        _ => &plan,
-    };
-    let ids = keeps_ids(read, &merge, upstream.as_ref(), &src);
+    // whose rows change: then a row keeps its first source row's id)
+    let ids = keeps_ids(plain_read.as_ref().unwrap_or(&plan), &merge, upstream.as_ref(), &src);
     // (its rows are replaced as their groups are worked out again: what follows must take them back: `way`'s
     // Step::Replaced when it can't)
     if let Some(k) = &replaced_by {
