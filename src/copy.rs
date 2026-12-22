@@ -89,9 +89,9 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         return copy_to(lake, df, to, options, scope).await; // (rows as records: a topic's; not retried, as records sent are sent)
     }
     ensure!(!options.contains_key("key"), "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')");
-    let format = match options.get("format") {
-        Some(f) => f.to_lowercase(),
-        None => format_of(to.trim_end_matches('/'), &formats).map(|f| f.0).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg, or a format an installed extension adds)"))?,
+    let (format, named) = match options.get("format") {
+        Some(f) => (f.to_lowercase(), BTreeMap::new()),
+        None => format_of(to.trim_end_matches('/'), &formats).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg, or a format an installed extension adds)"))?,
     };
     if crate::table_formats::is(&format) {
         crate::table_formats::may(to.trim_end_matches('/'), &format, crate::table_formats::Ability::CopyTo)?; // (11-14 audit L8)
@@ -130,6 +130,10 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     // A CSV or JSON file is compressed as COMPRESSION says, or as the name's ending says (`out.csv.gz`). Named here, before a
     // folder that holds files is emptied, so a name the writer can't take is refused with the folder as it was.
     let mut options = options.clone();
+    // (a name ending .tsv is read by tabs (`format_of`), so its file is written by them, unless the statement names a delimiter)
+    if let Some(tab) = named.get("delim").filter(|_| !to.ends_with('/') && !["partition_by", "delimiter", "delim", "sep"].iter().any(|k| options.contains_key(*k))) {
+        options.insert("delim".into(), tab.clone());
+    }
     if text {
         if let Some(c) = options.get("compression").cloned().or_else(|| compression_of(to).map(String::from)) {
             compression_named(&c)?;

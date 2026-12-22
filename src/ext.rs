@@ -1603,7 +1603,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
             }
             while !p.consume_token(&Token::RParen) {
                 let (Ok(k), Ok(v)) = (p.parse_literal_string(), p.parse_value()) else { return invalid("OPTIONS ('key' 'value', …)".into()) };
-                let v = match v.value { Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s, v => v.to_string() };
+                let v = match v.value { Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) | Value::EscapedStringLiteral(s) => s, v => v.to_string() };
                 let k = k.to_lowercase();
                 let k = match k.strip_prefix("format.").unwrap_or(&k) {
                     "has_header" => "header",
@@ -1627,7 +1627,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
                     Err(e) => return invalid(e.to_string()),
                 },
                 _ => match p.next_token().token {
-                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::Number(s, _) => s,
                     Token::Word(w) => w.value,
                     t => return invalid(format!("{}: a value, not {t}", k.value)),
                 },
@@ -1714,7 +1714,7 @@ fn copy_into_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Op
             let v = match p.peek_token().token {
                 Token::Comma | Token::RParen => "true".to_string(),
                 _ => match p.next_token().token {
-                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::Number(s, _) => s,
                     Token::Word(w) => w.value,
                     t => return invalid(format!("{}: a value, not {t}", k.value)),
                 },
@@ -2279,6 +2279,22 @@ mod tests {
         assert!(said("COPY orders (id, amount) FROM STDIN").1.contains("COPY INTO orders FROM 'path or URL' loads files, and POST /append/orders"));
         assert!(said("COPY orders FROM '/srv/orders.csv'").1.starts_with("COPY orders FROM a file reads a file of Postgres's own server"));
         assert!(matches!(copy("COPY orders TO 's3://b/o.parquet' (FORMAT parquet)"), Ok(crate::write::Stmt::CopyTo(..))), "a COPY to a file is as it was");
+    }
+
+    /// `E'\t'` is a tab in a COPY's options (the tokenizer has read its escape; the option's value was refused), in `OPTIONS`
+    /// and in `COPY INTO`'s too.
+    #[test]
+    fn a_copys_escaped_tab_is_a_tab() {
+        let options = |sql: &str| match copy(sql) {
+            Ok(crate::write::Stmt::CopyTo(_, _, o)) => o,
+            _ => panic!("{sql}: not a COPY TO"),
+        };
+        assert_eq!(options(r"COPY t TO 'x.csv' (DELIMITER E'\t')")["delimiter"], "\t");
+        assert_eq!(options(r"COPY t TO 'x.csv' OPTIONS ('format.delimiter' E'\t')")["delimiter"], "\t");
+        match copy_into(r"COPY INTO t FROM 'x.txt' (FORMAT csv, DELIM E'\t')") {
+            Ok(crate::write::Stmt::CopyInto(_, _, o)) => assert_eq!(o["delim"], "\t"),
+            _ => panic!("COPY INTO with E'\\t' is not a COPY INTO"),
+        }
     }
 
     #[test]

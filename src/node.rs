@@ -6433,6 +6433,15 @@ mod tests {
             let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
             std::fs::write(format!("{at}/b.parquet"), answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
             assert_eq!(run_sql(&app, &node, &format!("SELECT ip FROM read_parquet('{at}/b.parquet')")).await.unwrap(), "10.0.0.1");
+            // (a name ending .tsv is written with tabs, unless the statement names another delimiter or a format; the bare name reads tabs)
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/t.tsv'"))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/u.csv' (DELIMITER E'\\t')"))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/v.tsv' (FORMAT csv)"))).await.unwrap();
+            assert_eq!(std::fs::read_to_string(format!("{at}/t.tsv")).unwrap(), "k\ts\n1\ta,b\n", "t.tsv");
+            assert_eq!(std::fs::read_to_string(format!("{at}/u.csv")).unwrap(), "k\ts\n1\ta,b\n", "u.csv");
+            assert_eq!(std::fs::read_to_string(format!("{at}/v.tsv")).unwrap(), "k,s\n1,\"a,b\"\n", "v.tsv");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT s FROM '{at}/t.tsv'")).await.unwrap(), "a,b");
+            // (a folder of partitions by k reads back as the rows)
             // (a folder of partitions by k reads back as the rows)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip FROM c WHERE k < 3) TO '{at}/p/' (FORMAT csv, PARTITION_BY (k))")))
                 .await
