@@ -538,7 +538,7 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapterFactory for ById {
                 renames.insert(f.name().clone(), name.clone());
             }
             let of_table = f.as_ref().clone().with_name(&name);
-            let Ok(file) = physical.field_with_name(&name) else { return of_table };
+            let Some(file) = f.data_type().is_nested().then(|| physical.field_with_name(&name).ok()).flatten() else { return of_table };
             // (its nested fields as the file names them, read under the table's names: `Nested`)
             let mut fields = vec![];
             nested_fields(f.data_type(), &mut fields);
@@ -547,7 +547,7 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapterFactory for ById {
                 None => f.data_type().clone(),
             };
             let push = loosened(file.data_type(), file.is_nullable(), &named);
-            if !push && &named == f.data_type() && !by_place(file.data_type(), &named) {
+            if !push && &named == f.data_type() && (file.data_type() == &named || !by_place(file.data_type(), &named)) {
                 return of_table;
             }
             nested.insert(name, Under { named, to: f.clone(), push });
