@@ -1503,6 +1503,28 @@ mod tests {
         assert!(run_sql(&app, &node, "SELECT 'kept' AS it FROM b").await.unwrap().contains("kept"));
     }
 
+    /// An UPDATE or a DELETE sent again under its job is a duplicate, on a table with a key and one without: the rows it took are
+    /// gone, so it must not answer that it changed none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_sent_again_is_a_duplicate_though_it_finds_no_row_now() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for (table, columns) in [("k", "id BIGINT PRIMARY KEY, n BIGINT"), ("a", "id BIGINT, n BIGINT")] {
+            for sql in [format!("CREATE TABLE {table} ({columns})"), format!("INSERT INTO {table} VALUES (1, 1), (2, 2)")] {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            let change = |sql: String, job: String| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(&sql).unwrap(), Some(job), node).await }
+            };
+            for (i, sql) in [format!("UPDATE {table} SET n = 5 WHERE n = 1"), format!("DELETE FROM {table} WHERE id = 1")].into_iter().enumerate() {
+                let first = change(sql.clone(), format!("{table}-{i}")).await.unwrap();
+                assert_eq!(first["rows"], 1, "{sql}: {first}");
+                assert_eq!(change(sql.clone(), format!("{table}-{i}")).await.unwrap(), serde_json::json!({"duplicate": true}), "{sql}");
+            }
+        }
+    }
+
     /// `DROP TABLE a, b` is two DDLs under one statement job: each leaves its own mark, so a run again with the same job
     /// answers both as duplicates, and neither answers the other. A statement whose client named no job leaves none.
     #[tokio::test]

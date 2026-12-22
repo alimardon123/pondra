@@ -3023,21 +3023,22 @@ pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: &str, by: &crat
 }
 
 async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
+    let (lake, scope) = (&app.lake, &by.scope);
+    // (a job whose append is in is a duplicate, found before anything is worked out: an INSERT would meet its own keys, a
+    // DELETE find no row and say 0, and a table changed since refuse what is done: `change::run`)
+    if crate::write::sent(lake, job).await? {
+        return Ok(j!({"duplicate": true}));
+    }
     if matches!(stmt, Stmt::Insert(..)) {
         return insert_as(app, stmt, job, owner, taken, hold, by).await;
     }
-    let scope = &by.scope;
-    let lake = &app.lake;
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
     let meta = stored.logical_ref();
-    // (a one-row upsert of one key is checked as an INSERT's job is, and as `change::run` checks a MERGE: its view refused by
-    // that name, and what follows the table asked once its rows are known, `change::run`'s order)
+    // (a one-row upsert of one key is checked as `change::run` checks a MERGE: its view refused by that name, and what follows
+    // the table asked once its rows are known, `change::run`'s order)
     let upsert = matches!(stmt, Stmt::Merge(_));
     if upsert {
-        if crate::write::sent(lake, job).await? {
-            return Ok(j!({"duplicate": true}));
-        }
         ensure!(lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?.is_none(), "{name} is a view's: change the table it follows");
     } else {
         refuse_change(lake, &name, &meta, stmt).await?;
@@ -3072,6 +3073,9 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     // (the new rows `change` shaped for the table's rules, which these are: the markers go through them too, `rules::with_markers`)
     let rules = stored.rules()?;
     let Some(rows) = crate::change::upserts_shaped(&stored, &rules, &old, &new, found)? else {
+        if crate::write::sent(lake, job).await? {
+            return Ok(j!({"duplicate": true})); // (it landed while this waited for its locks: that is why no row matches)
+        }
         // (no row matched: a MERGE's answer is `change::run`'s, which has no counts; an UPDATE or DELETE's has them)
         return Ok(if upsert { j!({"rows": 0}) } else { j!({"rows": 0, "updated": 0, "deleted": 0, "inserted": 0}) });
     };
@@ -3092,16 +3096,12 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
 }
 
 /// A plain INSERT outside a transaction (`autocommit`). Its rows are worked out and their keys locked as an UPDATE's are, so two
-/// nodes inserting one new key at once wait for each other, and the second is refused (23505) once the first has committed. A
-/// job whose append is in is a duplicate, found before anything is worked out: its rows are in, and they would meet their own
-/// keys. An INSERT takes rows back from no one, so none of an UPDATE's or DELETE's checks apply (`refuse_change`,
+/// nodes inserting one new key at once wait for each other, and the second is refused (23505) once the first has committed. An
+/// INSERT takes rows back from no one, so none of an UPDATE's or DELETE's checks apply (`refuse_change`,
 /// `views::can_follow`, `views::filling`). `key_check` runs under the locks; over `LOCK_MAX` keys no lock is taken, and the check
 /// still runs (the documented limit).
 async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
     let (lake, scope) = (&app.lake, &by.scope);
-    if crate::write::sent(lake, job).await? {
-        return Ok(j!({"duplicate": true}));
-    }
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
     let meta = stored.logical_ref();

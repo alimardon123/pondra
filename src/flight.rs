@@ -1038,7 +1038,7 @@ impl FlightSqlService for Sql {
         let out = worked(w, app.lake.clone(), Some(session.clone()), Box::pin(async move {
             let ended = statement::end_transaction(&app, word).await.map_err(w.err())?;
             if word == "COMMIT" {
-                crate::statement::durably(&app).await.map_err(w.err())?; // (a session that asked for durable acks)
+                crate::statement::durably(&app, None).await.map_err(w.err())?; // (a session that asked for durable acks)
             }
             Ok(ended)
         }))

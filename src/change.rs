@@ -720,6 +720,11 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
         Some(stmt) => stmt,
         None => crate::write::parse(sql).context("not an UPDATE, DELETE or MERGE")?,
     };
+    // (a retried job is answered before anything is read: its own change is in, so a DELETE sent again would find no row and
+    // say 0, an INSERT meet its own keys, and a table changed since refuse what is done)
+    if !job.is_empty() && crate::write::sent(lake, job).await? {
+        return Ok(j!({"duplicate": true}));
+    }
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
         let name = lake.attached.read().unwrap().iter().find(|(_, o)| std::sync::Arc::ptr_eq(o, &other)).map(|(n, _)| n.clone());
@@ -749,10 +754,6 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
         _ => None,
     };
     let insert = matches!(stmt, crate::write::Stmt::Insert(..) | crate::write::Stmt::InsertInto(..));
-    // (a retried INSERT's job is answered before its rows are worked out again: they would meet its own rows)
-    if insert && !job.is_empty() && crate::write::sent(lake, job).await? {
-        return Ok(j!({"duplicate": true}));
-    }
     let rules = stored.rules()?;
     let (old, new, found, made_for) = match (point, &stmt) {
         (None, crate::write::Stmt::Insert(_, query)) => {
@@ -1431,17 +1432,11 @@ async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[Stri
 /// The change as one commit: new versions and new rows into the table; the old versions into
 /// `{t}$deleted` (an append table) or as delete markers (a keyed one). `meta` as stored; the rows
 /// are under their SQL names (the log takes them so: `log::pack`). `plain`: a plain INSERT's rows.
-/// `shaped`: the rows are a plain INSERT's that `run` shaped for `meta`, its job found new first.
-#[allow(clippy::too_many_arguments)]
+/// `shaped`: the rows are a plain INSERT's that `run` shaped for `meta`. `job` was found new first (`run_locked_body`).
 /// `found`: what the change's checks that keep or leave out a row found (`decided`, `inserted`), committed with its rows, and
 /// the rules its new rows were checked for (`appends`' `made_for`).
 #[allow(clippy::too_many_arguments)]
 async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, shaped: bool, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
-    // A retried job's change is in already: say so before the key check, which would find the
-    // change's own rows and refuse a retried plain INSERT (23505) where the job is a duplicate.
-    if !shaped && !job.is_empty() && lake.cat.get::<u64>(&producer_key(&format!("sql:{job}"))).await?.unwrap_or(0) > 0 {
-        return Ok(j!({"duplicate": true}));
-    }
     let producer = format!("sql:{job}");
     let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, shaped, made_for, by).await?;
     carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?, by)?;

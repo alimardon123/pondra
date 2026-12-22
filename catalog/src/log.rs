@@ -705,7 +705,10 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                     let request = calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
                     drop(done.take()); // (sent in order; over HTTP they may still arrive out of order, rarely)
                     unanswered = true;
-                    let response = request.await.inspect_err(|_| untaken.notify_one())?; // (its follow loop looks now: `cluster.rs`)
+                    let response = request.await.inspect_err(|e| {
+                        unanswered = !calls::unsent(node, e); // (a leader never reached took nothing: `ask_leader`)
+                        untaken.notify_one(); // (its follow loop looks now: `cluster.rs`)
+                    })?;
                     // (a 4xx is the leader's refusal, made before its sequencer took the flush; a 5xx, or a body lost on the
                     // way, may come after it did, so the rows may still commit: lost, as a dropped reply is here)
                     unanswered = !(400..500).contains(&response.status);
