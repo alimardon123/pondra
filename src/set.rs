@@ -1738,6 +1738,20 @@ mod tests {
         assert!(!is("-- DISCARD ALL\nSELECT 1"));
     }
 
+    /// A session's door looks at its settings again once they changed (`pg::Backend::report`), by what their end put back too,
+    /// and never for what another session set.
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_door_looks_again_for_its_own_sessions_settings_alone() {
+        let at = std::sync::Arc::new(crate::temp::Sessions::default());
+        let (a, b) = (crate::txn::Opened::new(&at, "ann~a"), crate::txn::Opened::new(&at, "ann~b"));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: "ann~a".into(), at: at.clone() }), || set("ann~a", "lock_timeout", "2s".into(), false)).unwrap();
+        let set = a.changes();
+        a.end(false);
+        assert_eq!((set > 0, a.changes() > set, b.changes()), (true, true, 0));
+        at.end("ann~a");
+    }
+
     /// A session may ask for durable acks alone (`SET ack = 'durable'`), each of its writes then answered once it is in the
     /// bucket (`statement::run`), whatever its node's `--ack`: `SHOW ack` says so, the other modes are refused saying what
     /// a session may ask, and RESET leaves it to the node's again (`SHOW ack` then reads the node's metric).

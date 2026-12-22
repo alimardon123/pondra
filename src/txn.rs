@@ -44,7 +44,7 @@ use serde_json::{json as j, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use crate::clock::Instant;
 use std::time::Duration;
@@ -386,6 +386,7 @@ struct Block {
     owed: std::sync::Mutex<Owed>,
     owes: AtomicBool,    // `owed` has something: an end that leaves nothing to do reads this alone
     several: AtomicBool, // several statements run in it: a SET LOCAL among them is no mistake (`lone`)
+    changes: AtomicU64,  // how many times its session's settings changed (`changed`)
 }
 
 impl Block {
@@ -425,6 +426,11 @@ impl Opened {
 
     /// Whether what runs next was sent as several statements, or as one, whose SET LOCAL is warned of (`lone`).
     pub fn several(&self, yes: bool) { self.block.several.store(yes, Ordering::Relaxed); }
+
+    /// How many times the session's settings have changed since it was opened: a door that tells its client what changed looks
+    /// no further while it stands (`pg::Backend::report`), whatever other sessions set.
+    #[cfg(feature = "doors")]
+    pub fn changes(&self) -> u64 { self.block.changes.load(Ordering::Acquire) }
 
     /// Its statements are over, `done` or ended by an error: what they left is done (`Block::end`). One that left nothing pays
     /// a load and a compare.
@@ -2144,6 +2150,13 @@ fn block(at: &crate::temp::Sessions, s: &str) -> Option<Arc<Block>> { at.book.lo
 pub fn settled(at: &crate::temp::Sessions, s: &str, done: bool) {
     if let Some(b) = block(at, s) {
         b.end(at, s, done);
+    }
+}
+
+/// Session `s`'s settings changed (`Sessions::set`): counted where its door, if it has one, looks (`Opened::changes`).
+pub fn changed(at: &crate::temp::Sessions, s: &str) {
+    if let Some(b) = block(at, s) {
+        b.changes.fetch_add(1, Ordering::Release);
     }
 }
 
