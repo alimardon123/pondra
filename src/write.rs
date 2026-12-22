@@ -3463,6 +3463,43 @@ async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
     Ok(other.as_deref().unwrap_or(lake).cat.get::<TableMeta>(&table_key(&name)).await?.is_some())
 }
 
+/// Refuses a write of rows read before its run (the Postgres door's Parse) whose table there is none of, or that gives a value to a
+/// column the table hasn't, as its run does. What only the run can say (a view's, another engine's table) is left to it, as is a
+/// write `by` has no right to, which is told nothing of the table.
+#[cfg(feature = "doors")]
+pub(crate) async fn names_there(app: &crate::app::App, sql: &str, by: &crate::auth::Principal) -> Result<()> {
+    let Some(stmt @ (Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))) = parse(sql) else { return Ok(()) };
+    if crate::temp::own(&stmt) || crate::rights::may_write(by, &stmt).is_err() {
+        return Ok(());
+    }
+    let (lake, table) = (&app.lake, stmt.table());
+    let mut there = is_there(lake, &table).await?;
+    if !there {
+        seen_here(app).await; // (as its run waits for a table just made through another node)
+        there = is_there(lake, &table).await?;
+    }
+    let Ok((None, name)) = crate::ddl::resolve(lake, &table).await else { return Ok(()) };
+    if !there {
+        let view = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.is_some();
+        return match stmt {
+            _ if view => Ok(()),
+            Stmt::Insert(..) | Stmt::InsertInto(..) => Err(no_table(&table)),
+            _ => Err(crate::codes::coded("42P01", format!("no table {table}"))),
+        };
+    }
+    let meta = match crate::txn::own_in(lake, &name) {
+        Some(own) => own,
+        None => lake.cat.meta(&table_key(&name)).await?,
+    };
+    let Some(meta) = meta else { return Ok(()) };
+    let columns = |names: &[String]| crate::rules::rows::row_columns(meta.logical_columns().into_iter().map(|(c, _)| c), names);
+    match &stmt {
+        Stmt::InsertInto(_, names, _) => crate::rules::rows::named(&table, &columns(names), names, &by.scope),
+        Stmt::Update(_, set, _) => crate::change::set_there(&table, &columns(&[]), set, &by.scope),
+        _ => Ok(()),
+    }
+}
+
 /// SQL's INSERT into a name no table has: refused, as Postgres and DuckDB refuse it (42P01).
 /// `CREATE TABLE … AS SELECT` makes a table of a query (`POST /insert/{t}`, the bulk door, still
 /// makes one).

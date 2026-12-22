@@ -17145,6 +17145,57 @@ mod tests {
     #[cfg(unix)]
     fn door(app: &crate::app::App) -> crate::pg::Door { crate::pg::Door::new(app.clone(), None, crate::tls::listening(), crate::pg::cancels()) }
 
+    /// A statement that can't be read, or that names a table, a column or a function there is none of, is refused at its Parse, as
+    /// Postgres's analysis refuses it: a client that only prepares it is told, and its transaction has failed. A right one is
+    /// taken as before, its answer its run's, and a table its own transaction or session made is there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_with_a_wrong_name_is_refused_at_its_parse() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        for sql in ["CREATE TABLE t(a INT PRIMARY KEY, b INT)", "CREATE VIEW v AS SELECT a FROM t", "CREATE TEMP TABLE w(a INT)"] {
+            let told = c.ask(sql).await;
+            assert!(!told.iter().any(|m| m.starts_with("E ")), "{sql}: {told:?}");
+        }
+        let wrong = [
+            ("SELEC 1", "42601"), ("SELECT 1 +", "42601"), ("INSERT INTO t VALUES (1", "42601"),
+            ("SELECT * FROM nope WHERE a = $1", "42P01"), ("SELECT nope FROM t", "42703"), ("SELECT a FROM t WHERE nope = $1", "42703"), ("SELECT nope(1)", "42883"),
+            ("INSERT INTO nope VALUES ($1)", "42P01"), ("UPDATE nope SET a = $1", "42P01"), ("DELETE FROM nope", "42P01"),
+            ("INSERT INTO t(a, nope) VALUES ($1, $2)", "42703"), ("INSERT INTO t(a, a) VALUES (1, 2)", "42701"), ("UPDATE t SET nope = $1 WHERE a = $2", "42703"),
+            ("INSERT INTO t VALUES (1, 2) RETURNING nope", "42703"),
+        ];
+        for (sql, code) in wrong {
+            for (begun, status) in [(false, "Z I"), (true, "Z E")] {
+                if begun {
+                    c.ask("BEGIN").await;
+                }
+                c.write(Some(b'P'), &[&[0u8][..], sql.as_bytes(), &[0, 0, 0]].concat()).await;
+                c.write(Some(b'S'), &[]).await;
+                let told = c.answered().await;
+                assert!(told.len() == 2 && told[0].starts_with(&format!("E {code} ")) && told[1] == status, "{sql}: {told:?}");
+                if begun {
+                    let told = c.ask("SELECT 1").await;
+                    assert!(told[0].starts_with("E 25P02 "), "{sql}, then a SELECT: {told:?}");
+                    c.ask("ROLLBACK").await;
+                }
+            }
+        }
+        for _ in 0..2 { // (the second Parse of a text is taken unread)
+            assert_eq!(c.prepared("SELECT 1 + 1").await, ["D 2", "C SELECT 1", "Z I"]);
+            assert_eq!(c.prepared("INSERT INTO w VALUES (1)").await, ["C INSERT 0 1", "Z I"]);
+        }
+        c.ask("BEGIN").await;
+        c.ask("CREATE TABLE m(a INT)").await;
+        assert_eq!(c.prepared("INSERT INTO m(a) VALUES (1)").await, ["C INSERT 0 1", "Z T"]);
+        assert_eq!(c.prepared("SELECT a FROM m").await, ["D 1", "C SELECT 1", "Z T"]);
+        c.ask("ROLLBACK").await;
+        let told = c.prepared("INSERT INTO v VALUES (1)").await;
+        assert!(told[0].starts_with("E ") && told[0].contains("v is a view"), "{told:?}"); // (its run's words)
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// Each parameter a Postgres client sends as it connects is its session's setting from its first statement, said back to it
     /// as the connection opens by the one spelling Postgres has, and what a RESET goes back to; one that is no setting, or has
     /// a value none takes, ends the connection by name, and a protocol option is said to be one this server hasn't.

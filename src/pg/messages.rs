@@ -596,8 +596,7 @@ impl Backend {
             return None;
         }
         let refused = crate::parsed::pondra(q).err()?;
-        let word = crate::text::first_word(q);
-        let reads = ["select", "with", "values"].iter().any(|w| word.eq_ignore_ascii_case(w)) || crate::statement::writes_rows(q);
+        let reads = is_query(q) || crate::statement::writes_rows(q);
         if !reads && !refused.to_string().contains("Expected: an SQL statement") || session_command(q).is_some() || Copy::of(q).is_some() {
             return None;
         }

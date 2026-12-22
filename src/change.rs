@@ -1000,9 +1000,15 @@ fn from(table: &str) -> String { format!("{} AS {}", crate::write::sql_name(tabl
 
 fn filter(cond: &Option<String>) -> String { cond.as_ref().map(|w| format!("WHERE {w}")).unwrap_or_default() }
 
-async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    ensure!(set.iter().all(|(c, _)| meta.columns().any(|(n, _)| n == c) && c != "_deleted"), "UPDATE sets the table's own columns");
+/// Refuses a SET of a column that `columns`, `table`'s, haven't (42703), and one of its delete marker or a system column.
+pub(crate) fn set_there(table: &str, columns: &[String], set: &[(String, String)], scope: &crate::rights::Scope) -> Result<()> {
     ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "system columns can't be set");
+    ensure!(set.iter().all(|(c, _)| c != "_deleted"), "UPDATE sets the table's own columns");
+    set.iter().try_for_each(|(c, _)| crate::rules::rows::named(table, columns, std::slice::from_ref(c), scope))
+}
+
+async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    set_there(table, &meta.columns().map(|(n, _)| n.to_string()).collect::<Vec<_>>(), set, scope)?;
     select(lake, table, meta, set, &format!("FROM {} {}", from(table), filter(cond)), upto, scope).await
 }
 
@@ -1318,7 +1324,10 @@ fn writes<'c>(meta: &TableMeta, what: &str, c: &'c Clause) -> Result<Writes<'c>>
         (Action::Insert(..), Kind::Matched | Kind::NotMatchedBySource) => bail!("MERGE: INSERT goes with WHEN NOT MATCHED"),
         (Action::Update(_) | Action::Delete, Kind::NotMatched) => bail!("MERGE: WHEN NOT MATCHED takes an INSERT"),
         (Action::Update(set), _) => {
-            ensure!(set.iter().all(|(c, _)| meta.columns().any(|(n, _)| n == c) && !crate::text::NAMES.contains(&c.as_str())), "{}: UPDATE sets the table's own columns", what);
+            if let Some((c, _)) = set.iter().find(|(c, _)| !meta.columns().any(|(n, _)| n == c)) {
+                return Err(crate::codes::coded("42703", format!("{what}: column \"{c}\" of its table does not exist")));
+            }
+            ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "{}: UPDATE sets the table's own columns", what);
             Ok(Writes::Set(set))
         }
         (Action::Delete, _) => Ok(Writes::Delete),
