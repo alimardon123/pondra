@@ -644,6 +644,7 @@ impl Page {
             }
         };
         let content = crate::answer::content_type(format.as_deref());
+        let held = said.held(&paged.app.lake); // (asked before its reply is taken apart below)
         let mut answer = match said.reply {
             Ok(crate::answer::Settled::Whole(b)) => Answer::ok(content, b),
             Ok(crate::answer::Settled::Pieces(h)) => collected(h, content).await,
@@ -654,7 +655,7 @@ impl Page {
             },
             Err(e) => failed(e),
         };
-        if said.session.as_deref().is_some_and(|s| crate::temp::sessions(&paged.app.lake).is_some_and(|at| at.holds(s))) {
+        if held {
             let (name, value) = crate::statement::HELD_SESSION;
             answer = answer.with(name, value.to_string());
         }

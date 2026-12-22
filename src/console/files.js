@@ -238,7 +238,8 @@ export const lastStatement = sql => statements(sql).at(-1) || sql;
 // ------------------------------------------------------------------ the core's kinds of file, as an extension would register them
 export function registerFiles(register) {
   const text = (Cls, kind) => async path => { if (!path) return new Cls({}); const f = await readFile(path); return new Cls({ path, text: f.text, version: f.version, kind }); };
-  register.doc({ id: 'notebook', label: 'Notebook', icon: 'notebook', match: p => /\.ipynb$/i.test(p) && !/^notebooks\/[^/]+\//.test(p), open: openPlain }); // (one file, saved in place, its versions kept by the node; notebooks/<name>/<time>.ipynb: saved before that)
+  // (one file, saved in place, its versions kept by the node; notebooks/<name>/<time>.ipynb: saved before that)
+  register.doc({ id: 'notebook', label: 'Notebook', icon: 'notebook', match: p => /\.ipynb$/i.test(p) && !/^notebooks\/[^/]+\//.test(p), open: openPlain });
   register.doc({ id: 'sql', label: 'SQL file', icon: 'filesql', order: 20, match: p => /\.sql$/i.test(p), open: async path => { const { SqlDoc } = await import('./sqlfile.js'); return text(SqlDoc)(path); } }); // (loaded when a SQL file first opens)
   register.doc({ id: 'python', label: 'Python file', icon: 'filepy', order: 30, match: p => /\.py$/i.test(p), open: async path => { const { PythonDoc } = await import('./pyfile.js'); return text(PythonDoc)(path); } }); // (loaded when a Python file first opens)
   register.doc({ id: 'data', label: 'Data file', icon: 'filedata', order: 40, match: p => DATA.test(p), open: async path => {

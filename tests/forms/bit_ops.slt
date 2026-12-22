@@ -195,3 +195,54 @@ SELECT 5 + x || 'x' FROM bits ORDER BY x NULLS LAST
 6x
 7x
 NULL
+
+# A mix keeps its grouping where it is stored: a view, a materialized view, a macro, a CHECK, a DEFAULT and an UPDATE.
+statement ok
+CREATE VIEW mixed_view AS SELECT x, x + 7 >> 1 & 3 AS y FROM bits
+
+statement ok
+CREATE MATERIALIZED VIEW mixed_kept AS SELECT x, x + 7 >> 1 & 3 AS y FROM bits
+
+statement ok
+CREATE MACRO mixed(a) AS a >> 1 & 3
+
+statement ok
+CREATE TABLE mixed_table (x INT, y INT DEFAULT (10 >> 1 & 3), CHECK (x >> 1 & 3 = 0))
+
+statement ok
+INSERT INTO bits VALUES (3)
+
+statement ok
+INSERT INTO mixed_table (x) VALUES (8)
+
+statement error
+INSERT INTO mixed_table (x) VALUES (2)
+
+query II
+SELECT x, y FROM mixed_view ORDER BY x NULLS LAST
+----
+1 0
+2 0
+3 1
+NULL NULL
+
+query II
+SELECT x, y FROM mixed_kept ORDER BY x NULLS LAST
+----
+1 0
+2 0
+3 1
+NULL NULL
+
+query III
+SELECT x, y, mixed(x + 2) FROM mixed_table
+----
+8 1 1
+
+statement ok
+UPDATE mixed_table SET y = 9 >> 1 & 6 WHERE x >> 3 & 1 = 1
+
+query I
+SELECT y FROM mixed_table
+----
+4

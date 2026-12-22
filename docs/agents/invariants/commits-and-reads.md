@@ -26,6 +26,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and lost rows (round 6). Gaps are judged against what the mirror holds (`streamed`), not the
    view. Seeding is one attempt per refresh, off the startup path — never a retry loop (a busy
    lake on slow storage kept one from ever finishing, so a restarted node never came up).
+499. **A gap in the commit stream costs a follower freshness, never a step back** (`Catalog::apply`, `pass_gap`). Commits
+   that never reached it (its stream cut for longer than the leader's `recent` keeps, or a new leader at the same address
+   going on after commits this node was never told of) lay nothing: its reads stay where the stream was, what follows waits
+   (`Overlay::past`, 64 MB at most), and all of it goes in under one lock once its own view has the missing ones. It dropped
+   its mirror and read its view at once, up to a flush (5 s) old: a writer's batch 714, then 707 (12-21, resilience's
+   `restart`). A read of its own write waits for it by name (`Catalog::holds`), and the mirror isn't seeded while a gap is
+   open. `cargo test -p pondra-catalog store::tests::`
+   (`a_gap_in_the_stream_takes_no_read_back`, `reads_go_forward_through_every_gap`).
 11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed,
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
    level-0 file; flushing on every tiering call stalled writes for 9 s at a time (round 6). The WAL

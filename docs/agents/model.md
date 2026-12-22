@@ -29,8 +29,8 @@
   `Change`, `Committed`, `Durable`; a change takes effect at its `Committed`). They seed an in-memory
   copy of the whole catalog from their own view and keep it current from the stream (the
   "mirror"), so they see a commit within milliseconds and never ask the bucket for metadata.
-  After a gap in the stream they fall back to their view plus the streamed commits (the ADR-005
-  rules) until they can seed again.
+  At a gap in the stream their reads stay where they were until their own view has what is
+  missing; then they go on from it, and seed again (ADR-083).
 - **Native first, open formats on request:** Pondra's readers use the catalog directly. Tables
   with `publish` get a Delta log (`data/{table}/_delta_log/`, `delta.rs`) and/or Iceberg metadata
   (`data/{table}/metadata/`, `iceberg.rs`) every tiering round, for engines that don't know

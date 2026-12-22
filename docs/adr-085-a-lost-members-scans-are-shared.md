@@ -1,6 +1,6 @@
 # ADR-085: A lost member's scans are shared by the live members
 
-**Date:** 2026-12-22 · **Status:** built (step 11a, branch `claude/l7-shares`); the measure below is not yet taken ·
+**Date:** 2026-12-22 · **Status:** accepted and built (step 11a), measured on three local nodes; the 12 s bar on GCP not yet run again ·
 **Builds on:** ADR-005 (every node writes), the stand-in of step 11.5 (`Hosts::stand_in`, `Coordinator::rerun`), the
 dealing of a table's parts by ranges and by size (`ranges.rs`, `deal`, step 11.9). **Replaces:** nothing; it changes only
 what a member gone's part costs after its loss.
@@ -62,10 +62,18 @@ meets the new fields.
 
 ## Consequences
 
-- The stand-in's share of a lost third is two halves on two members, its files read warm on both: TPC-H q9 with a member
-  killed at 0.3, expected 1.8 + 0.8 s on the three local nodes (×1.3, from ×1.7), and 6.5 + 4.1 s = 10.6 s on GCP (from 14.7 s).
-  **These are the design's expectations, not measurements.** The measure: the kit at `/tmp/l7/q9`, the leader and a follower
-  killed at 0.3 and 0.7, five runs each, old and new binary, in both orders; then a GCP kill run.
+- Measured on 12-22: TPC-H q9 over 6 GB (SF1, its orders and lineitem six times), three nodes pinned to a core each on a simulated
+  bucket, a member killed at 0.3 of the query. Ten kills each way, five of the leader and five of a follower, on fresh nodes warmed by
+  five runs, the old and the new program in turn; every answer the same as with none killed. Means:
+
+  | | none killed | one killed | the lost part, played again |
+  |---|---|---|---|
+  | one stand-in | 1.69 s | 3.83 s (×2.27) | 2.69 s |
+  | shared by the live members | 1.76 s | 2.96 s (×1.74) | 1.79 s |
+
+  Not half: the simulated bucket is one process, so two members reading cold files from it at once wait for each other. On GCP
+  (three machines, SF10) one stand-in took 14.7 to 19.7 s against 6.4 to 7.2 s; the shares have not run there.
+- A plan with more steps gains less: only the scans are shared (`PONDRA_DEBUG_SPREAD=1` prints a run's steps).
 - If the bar is still missed, the next step (not built) starts the shares when the death is seen (0.25 s after it), beside the
   survivors' own work, instead of when every other step has ended. That helps where the time goes to waiting on the bucket, as
   on GCP, not where every core is busy.
