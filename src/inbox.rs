@@ -18,7 +18,8 @@ use std::time::Duration;
 /// Writer: leave a request and wait for the answer. None if no leader is alive any more (the
 /// caller then leads itself; the request is withdrawn, and a retry of it would be a duplicate).
 /// `wake`: nobody leads the lake at that place, so once the request is in, a process of its own
-/// leads it for a moment and answers it (`Lifecycle::lead_elsewhere`, of the node that asks). `holder`: the term whose leader is to answer,
+/// leads it for a moment and answers it (`Lifecycle::lead_elsewhere`, of the node that asks); one that couldn't fails the
+/// write with why. `holder`: the term whose leader is to answer,
 /// which is gone if it doesn't mark itself when the bell rings (`terms::Ear`).
 pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_state::NodeState)>, holder: Option<&crate::terms::Term>, node: Option<crate::node_state::At<'_>>) -> Result<Option<Value>> {
     let (kind, body) = r.inbox()?;
@@ -32,6 +33,10 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
     });
     for tick in 1.. {
         tokio::time::sleep(Duration::from_millis(500)).await;
+        // (while the process woken for it runs, the lake is its own. Asked before the answer is looked for: a leader that let
+        // go has left its answer by then.)
+        let look = woke.as_ref().map_or(tick % 10 == 0, |w| w.is_finished());
+        let free = look && matches!(crate::terms::holder(store, node).await?, crate::terms::Holder::Free(_));
         match store.get(&out).await {
             Ok(r) => {
                 let answer: Value = serde_json::from_slice(&r.bytes().await?)?;
@@ -57,8 +62,11 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
                 None => {}
             }
         }
-        if tick % 10 == 0 && matches!(crate::terms::holder(store, node).await?, crate::terms::Holder::Free(_)) {
+        if free {
             let _ = store.delete(&req).await;
+            if let Some(w) = woke {
+                w.await??; // (it couldn't lead the lake: sent again, the write would wake another as far, and wait for ever)
+            }
             return Ok(None);
         }
     }
@@ -144,6 +152,20 @@ pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process woken to lead the lake that can't says why, and the write fails with it, its request withdrawn. (Its error
+    /// was dropped: the write woke one after another, every five seconds, and never ended.)
+    #[tokio::test]
+    async fn a_write_whose_woken_leader_fails_says_why() {
+        let url = format!("memory://inbox-{}", uuid::Uuid::new_v4().simple());
+        let (store, node) = (crate::memory_lake::store(&url), crate::node_state::NodeState::new(crate::lifecycle::unhosted()));
+        let r = Request::Table("t".into(), "a bigint".into());
+        let sent = send(&store, &r, Some((&url, &node)), None, None);
+        let e = tokio::time::timeout(Duration::from_secs(20), sent).await.expect("the write ends").unwrap_err();
+        assert!(format!("{e:#}").contains("leads no other lake"), "{e:#}");
+        let left: Vec<_> = store.list(Some(&Path::from("inbox"))).try_collect().await.unwrap();
+        assert!(left.iter().all(|o| !o.location.as_ref().ends_with(".table")), "withdrawn: {left:?}");
+    }
 
     #[test]
     fn a_refusal_through_the_inbox_keeps_the_leaders_code() {
