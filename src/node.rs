@@ -14237,6 +14237,35 @@ mod tests {
         .await
     }
 
+    /// A FOREIGN KEY's maker reads all of its parent (`constraints::may_reference_in`), in a transaction as outside one: a
+    /// CREATE TABLE there made its link unasked, and its writes told which keys the parent holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_foreign_key_made_in_a_transaction_asks_its_maker_to_read_its_parent() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let blind = crate::auth::Principal { scope: crate::rights::Scope::nothing(), ..crate::auth::Principal::node() };
+            run_sql(&app, &node, "CREATE TABLE parent (id BIGINT PRIMARY KEY)").await.unwrap();
+            for begun in [false, true] {
+                if begun {
+                    in_session(&app, "txn-1", "BEGIN").await.unwrap();
+                }
+                let made = |by: &'static str| {
+                    let stmt = crate::write::parse(&format!("CREATE TABLE by_{by} (id BIGINT PRIMARY KEY, p BIGINT REFERENCES parent (id))")).unwrap();
+                    let (app, who) = (&app, if by == "blind" { &blind } else { &node });
+                    crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("txn-1".into())), crate::write::on_node(app, stmt, None, who))
+                };
+                let e = made("blind").await.expect_err("it reads no row of the parent");
+                assert_eq!(crate::codes::of(&e), "42501", "begun: {begun}: {e:#}");
+                assert!(format!("{e:#}").contains("a FOREIGN KEY reads every key it holds"), "begun: {begun}: {e:#}");
+                made("node").await.unwrap_or_else(|e| panic!("begun: {begun}: {e:#}"));
+                run_sql(&app, &node, "DROP TABLE IF EXISTS by_node").await.unwrap();
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A statement begun outside a transaction writes nothing in one its session began while it ran (another request of the
     /// session's): it is refused (25000) by every way in, and the transaction goes on to its COMMIT without it. A write that
     /// runs as a transaction of its own (`txn::as_one`) neither joins that one nor commits it.
