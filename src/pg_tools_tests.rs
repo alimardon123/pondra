@@ -191,6 +191,14 @@ mod tests {
                 let sql = if call.starts_with("SELECT") { call.to_string() } else { said(app, call).await };
                 assert_eq!(rows(app, &sql, &[]).await, answer, "{call}");
             }
+            // (a foreign key is shown at both its ends, as Postgres 16 says one that rows already there may break; a table with none is asked for none)
+            assert_eq!(rows(app, "SELECT relname, relhastriggers, hastriggers FROM pg_class JOIN pg_tables ON tablename = relname WHERE relkind = 'r' ORDER BY 1", &[]).await,
+                ["customers|true|true", "notes|false|false", "orders|true|true"]);
+            assert_eq!(answers(app, r"psql \d of a table", &["relkind", "relhastriggers", "relhasindex"]).await, ["r|true|true"]);
+            let key = "orders_customer_id_fkey|FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID|orders";
+            assert_eq!(answers(app, r"psql \d of a table, its foreign keys", &["conname", "condef", "ontable"]).await, [key]);
+            assert_eq!(answers(app, r"psql \d of a table, the foreign keys to it", &["conname", "condef", "ontable"]).await, [key]);
+            assert_eq!(answers(app, r"psql \d of a table, its triggers", &[]).await, Vec::<String>::new());
             assert_eq!(answers(app, r"psql \d of an index, by name", &["nspname", "relname"]).await, ["public|orders_by_customer"]);
             assert_eq!(answers(app, r"psql \d of an index", &["relkind", "amname"]).await, ["i|btree"]);
             let function = rows(app, "SELECT pg_catalog.pg_get_functiondef('plus1'::pg_catalog.regproc::pg_catalog.oid)", &[]).await.concat();
@@ -223,7 +231,7 @@ mod tests {
                 ("access methods", &["tableoid", "amname", "amhandler"], &["2601|heap|heap_tableam_handler", "2601|btree|bthandler"]),
                 ("defaults", &["tableoid", "adnum", "adsrc"], &["2604|4|'north'::text"]),
                 ("checks", &["conname", "consrc"], &["customers_credit_check|CHECK ((credit >= 0))"]),
-                ("foreign keys", &["conname", "condef"], &["orders_customer_id_fkey|FOREIGN KEY (customer_id) REFERENCES customers(id) NOT ENFORCED"]),
+                ("foreign keys", &["conname", "condef"], &["orders_customer_id_fkey|FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID"]),
                 ("comments", &["description", "objsubid"], &["the orders|0", "what was sold|3"]),
             ];
             for (call, columns, said) in calls {

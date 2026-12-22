@@ -301,6 +301,36 @@ fn unique_def(index: &str, r: &Rel, columns: &[String]) -> String {
     format!("CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})", name(index), name(&r.schema), name(&r.name), idents(columns).join(", "))
 }
 
+/// A table's constraint as `pg_get_constraintdef` says it. A foreign key as Postgres 16 does, so that a dump restores: its table named
+/// as the session's path reads it, and NOT VALID, Postgres's word for a key that rows already there may break, as they may here
+/// (a parent's DELETE asks nobody, a link may KEEP them, and one that is only a fact is never checked: `Constraint::on`).
+/// `convalidated` says the same.
+/// A UNIQUE or a key that is only a fact keeps NOT ENFORCED: it has no index, so pg_dump never asks for it.
+fn constraint_def(l: &Lakes, c: &crate::constraints::Constraint) -> String {
+    let ident = |n: &str| crate::objects::ident(n);
+    if c.kind != crate::constraints::Kind::ForeignKey {
+        return c.def(&ident);
+    }
+    let mut c = c.clone();
+    if let Some((table, _)) = &mut c.references {
+        let (schema, name) = crate::text::split(table);
+        *table = l.shown_name(schema, name);
+    }
+    format!("{}{}", c.clause(&ident), if c.enforced { "" } else { " NOT VALID" })
+}
+
+/// The tables a foreign key starts or ends at, by oid. Postgres checks one by triggers on both, and psql and pg_dump ask for a
+/// table's foreign keys only where it says that it has some (`relhastriggers`).
+fn linked(l: &Lakes) -> BTreeSet<u32> {
+    let mut on = BTreeSet::new();
+    for r in l.rels.iter().filter(|r| r.kind == 'r') {
+        for (table, _) in r.constraints.iter().filter_map(|c| c.references.as_ref()) {
+            on.extend([Some(r.oid), referred(&l.rels, table).filter(|t| t.kind == 'r').map(|t| t.oid)].into_iter().flatten());
+        }
+    }
+    on
+}
+
 /// Columns' names as SQL writes them.
 fn idents(columns: &[String]) -> Vec<String> { columns.iter().map(|c| crate::objects::ident(c)).collect() }
 
@@ -1145,10 +1175,11 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     // rows before, 20,000 of them on a lake of 1,000 tables of 20 columns)
     let mut classes = vec![];
     if want("pg_class") {
+        let linked = linked(l);
         for r in &l.rels {
             classes.push(vec![o(r.oid), s(r.name.clone()), o(ns(&r.schema)), o(0), o(0), o(owner), o(if r.kind == 'v' { 0 } else { 2 }), o(r.oid), o(0), i4((r.bytes / 8192) as i32),
                 f4(match r.rows { Some(rows) if r.kind != 'v' => rows as f32, _ => -1.0 }), i4(0), o(0), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(false), s(if r.schema == TEMP { "t" } else { "p" }), s(r.kind.to_string()), i2(r.columns.len() as i16), i2(r.checks.len() as i16),
-                b(r.kind == 'v'), b(false), b(false), b(false), b(false), b(true), s("d"), b(false), o(0), o(0), o(0), n(), n(), n()]);
+                b(r.kind == 'v'), b(linked.contains(&r.oid)), b(false), b(false), b(false), b(true), s("d"), b(false), o(0), o(0), o(0), n(), n(), n()]);
             if !r.key.is_empty() {
                 classes.push(vec![o(oid("i", &format!("{}.{}", r.schema, r.name))), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), o(0), o(0), o(owner), o(403), o(0), o(0), i4(1), f4(r.rows.map_or(-1.0, |rows| rows as f32)),
                     i4(0), o(0), b(false), b(false), s("p"), s("i"), i2(r.key.len() as i16), i2(0), b(false), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
@@ -1324,7 +1355,10 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     // The views Postgres builds over those.
     let rel_rows = |kind: char| l.rels.iter().filter(move |r| r.kind == kind);
     add!("pg_tables", &[("schemaname", TEXT), ("tablename", TEXT), ("tableowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("hasrules", BOOL), ("hastriggers", BOOL), ("rowsecurity", BOOL)],
-        rel_rows('r').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty()), b(false), b(false), b(false)]).collect());
+        {
+            let linked = linked(l);
+            rel_rows('r').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty()), b(false), b(linked.contains(&r.oid)), b(false)]).collect()
+        });
     let mut listed: Vec<Vec<ScalarValue>> = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| {
         let index = format!("{}_pkey", r.name);
         vec![s(r.schema.clone()), s(r.name.clone()), s(index.clone()), n(), s(unique_def(&index, r, &r.key))]
@@ -2349,6 +2383,8 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
     for name in ["shobj_description", "pg_get_function_sqlbody", "pg_get_triggerdef", "pg_get_ruledef", "pg_get_partkeydef", "pg_get_statisticsobjdef"] {
         ctx.register_udf(udf(name, to_text, move |_, n| Ok(nulls(n))));
     }
+    // (no table is a partition: psql asks it for the tables whose foreign keys a table's would be)
+    ctx.register_udf(udf("pg_partition_ancestors", |_| OID, |_, n| Ok(new_null_array(&OID, n))));
     // A role's oid names it (10 the session's user, every object's owner: `Lakes::role_oid`), and one of none is Postgres's
     // "unknown".
     let names: BTreeMap<u32, String> = role_rows(&l).into_iter().map(|(id, name, ..)| (id, name)).collect();
@@ -2441,9 +2477,10 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         };
         Ok(texts_out((0..n).map(|i| oids[i].and_then(|o| views.get(&o).cloned()))))
     }));
+    let lakes: &Lakes = &l;
     let declared: BTreeMap<u32, String> = l.rels.iter().flat_map(|r| {
         let key = (!r.key.is_empty()).then(|| (key_oid(r), format!("PRIMARY KEY ({})", idents(&r.key).join(", "))));
-        let constraints = r.constraints.iter().map(move |c| (constraint_oid(r, c), c.def(&|n| crate::objects::ident(n))));
+        let constraints = r.constraints.iter().map(move |c| (constraint_oid(r, c), constraint_def(lakes, c)));
         let checks = r.checks.iter().map(move |(name, cond)| (check_oid(r, name), format!("CHECK (({cond}))")));
         key.into_iter().chain(constraints).chain(checks)
     }).collect();

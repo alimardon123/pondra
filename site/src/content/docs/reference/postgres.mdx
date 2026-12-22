@@ -386,6 +386,8 @@ lake's tables, views, schemas, functions and keys. It also has the enum types (`
 (`pg_sequence`), `CHECK` constraints and identity columns, so a tool shows them as it would for Postgres.
 `pg_proc` and `information_schema.routines` list the built-in functions too, under `pg_catalog`, so psql's
 `\dfS` and a tool's function list show every function a query can call.
+A foreign key is said as Postgres 16 can read it, `FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID`: rows
+that break it may be there, as only the child's writes are checked.
 That is what psql's backslash commands, SQLAlchemy, JDBC, ODBC and dbt read:
 
 ```bash
