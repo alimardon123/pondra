@@ -17,6 +17,7 @@
 //! one new key at once wait for each other and the second is refused. A change keeps the keys it
 //! replaces or deletes, so an UPDATE or an upsert of a key still replaces its row, and the loading
 //! doors keep doing so, which is what a keyed stream is.
+use crate::codes::About;
 use crate::text::quoted;
 use crate::log::{Ack, Append, Outcome, Sequencer, Src, To};
 use crate::rules::keys::{once, pkey, shown, twice, violated};
@@ -66,10 +67,10 @@ pub async fn check(lake: &Lake, table: &str, meta: &TableMeta, old: Option<&Reco
     }
     for c in named.constraints.iter().filter(|c| c.enforced && c.kind == Kind::Unique) {
         if let Some(key) = twice(new, &c.columns, &named.key)? {
-            return Err(violated(&c.name, &c.columns, key));
+            return Err(violated(table, &c.name, &c.columns, key));
         }
         if let Some(key) = kept(lake, table, &named, &c.columns, old, new, plain).await? {
-            return Err(violated(&c.name, &c.columns, key));
+            return Err(violated(table, &c.name, &c.columns, key));
         }
     }
     Ok(())
@@ -124,14 +125,14 @@ pub async fn key_check_over(lake: &Lake, table: &str, meta: &TableMeta, new: &Re
     };
     let columns = key.iter().map(|c| new.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>()?;
     if let Some(i) = kept.iter().position(|k| *k == Some(true)) {
-        return Err(violated(&name, &key, shown(&columns, i)));
+        return Err(violated(table, &name, &key, shown(&columns, i)));
     }
     // (the key columns, in the table's key order, of the rows whose key is neither: one row per key by now, `twice`)
     let all = RecordBatch::try_from_iter(key.iter().map(String::as_str).zip(columns))?;
     let fresh = datafusion::arrow::compute::filter_record_batch(&all, &datafusion::arrow::array::BooleanArray::from(kept.iter().map(|k| Some(k.is_none())).collect::<Vec<_>>()))?;
     if fresh.num_rows() > 0 {
         if let Some(found) = held(lake, table, meta, &fresh).await? {
-            return Err(violated(&name, &key, found));
+            return Err(violated(table, &name, &key, found));
         }
     }
     Ok(())
@@ -530,7 +531,8 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 let n = found?.unwrap_or_default();
                 let (rows, have) = if n == 1 { ("row", "has") } else { ("rows", "have") };
                 let parent = c.references.as_ref().map(|(p, _)| p.as_str()).unwrap_or_default();
-                return Err(anyhow::Error::new(crate::codes::Violation(format!("insert or update on table \"{table}\" violates foreign key constraint \"{name}\": {n} {rows} already there {have} a key no row of \"{parent}\" holds (delete or fix them first, or add it without ON VIOLATION FAIL, which counts them)"), "23503")));
+                let e = crate::codes::Violation(format!("insert or update on table \"{table}\" violates foreign key constraint \"{name}\": {n} {rows} already there {have} a key no row of \"{parent}\" holds (delete or fix them first, or add it without ON VIOLATION FAIL, which counts them)"), "23503");
+                return Err(About::constraint(table, &name).on(e.into()));
             }
             if c.enforced {
                 // Kept first, so every write from here on is checked (or refused, from a node
@@ -549,7 +551,8 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 if found.is_err() || twice.is_some() {
                     lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?; // (under the lock: nothing else rewrote the entry)
                     found?;
-                    return Err(crate::codes::coded("23505", format!("could not create unique constraint \"{name}\": Key ({})=({}) is duplicated", c.columns.join(", "), twice.unwrap_or_default())));
+                    let e = crate::codes::coded("23505", format!("could not create unique constraint \"{name}\": Key ({})=({}) is duplicated", c.columns.join(", "), twice.unwrap_or_default()));
+                    return Err(About::constraint(table, &name).on(e));
                 }
                 return Ok(serde_json::json!({"table": table, "constraint": name}));
             }
@@ -569,7 +572,8 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             let sql = format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table));
             let n = counted(lake, &sql, lake.visible()).await?;
             if n > 0 {
-                return Err(anyhow::Error::new(crate::codes::Violation(format!("check constraint \"{name}\" of relation \"{table}\" is violated by {n} row{}", if n == 1 { "" } else { "s" }), "23514")));
+                let e = crate::codes::Violation(format!("check constraint \"{name}\" of relation \"{table}\" is violated by {n} row{}", if n == 1 { "" } else { "s" }), "23514");
+                return Err(About::constraint(table, &name).on(e.into()));
             }
             m.checks.push((name.clone(), cond));
             serde_json::json!({"table": table, "constraint": name})
@@ -842,11 +846,13 @@ async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src:
         return Ok(res.json().await?);
     }
     let code = res.sqlstate.as_deref().and_then(|c| ANSWERS.into_iter().find(|a| *a == c));
+    let about = res.headers.get(crate::codes::ABOUT).cloned();
     let text = res.text().await?;
-    Err(match code {
+    let e = match code {
         Some(code) => crate::codes::coded(code, text),
         None => anyhow::anyhow!(text),
-    })
+    };
+    Err(crate::codes::about_said(e, about.as_ref().map(|a| a.as_bytes())))
 }
 
 /// A checked append as the leader is sent it: u32 header length | JSON (table, src) | Arrow IPC. With rows its checks derived

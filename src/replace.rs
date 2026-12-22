@@ -191,13 +191,15 @@ async fn keyable(lake: &Lake, name: &str, key: &[String], at: u64) -> Result<()>
     let found = rows(format!("SELECT {} FROM {} WHERE {} LIMIT 1", nulls.join(", "), crate::write::sql_name(name), nulls.join(" OR "))).await?;
     if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
         let first = (0..key.len()).find(|i| b.column(*i).as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>().is_some_and(|n| n.value(0))).unwrap_or(0);
-        return Err(crate::codes::coded("23502", format!("column \"{}\" of relation \"{short}\" contains null values", key[first])));
+        let e = crate::codes::coded("23502", format!("column \"{}\" of relation \"{short}\" contains null values", key[first]));
+        return Err(crate::codes::About::column(name, &key[first]).on(e));
     }
     let cols = key.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
     let found = rows(format!("SELECT {cols} FROM {} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1", crate::write::sql_name(name))).await?;
     if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
         let twice = crate::rules::keys::shown(b.columns(), 0);
-        return Err(crate::codes::coded("23505", format!("could not create unique index \"{short}_pkey\": Key ({})=({twice}) is duplicated", key.join(", "))));
+        let e = crate::codes::coded("23505", format!("could not create unique index \"{short}_pkey\": Key ({})=({twice}) is duplicated", key.join(", ")));
+        return Err(crate::codes::About::constraint(name, &format!("{short}_pkey")).on(e));
     }
     Ok(())
 }

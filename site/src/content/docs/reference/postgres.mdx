@@ -387,6 +387,11 @@ Errors carry Postgres's codes (SQLSTATE), so a driver can tell them apart. The s
 every door: HTTP's `x-pondra-sqlstate` header, Flight SQL's metadata, `PondraError.sqlstate` in
 Python and `err.sqlstate` in JavaScript.
 
+An error that breaks a constraint or a `NOT NULL` also says which, in Postgres's own fields, so a
+driver gives an application the name (psycopg's `e.diag.constraint_name`, node-postgres's
+`err.constraint`): the schema, the table, and the constraint or the column, with what broke it as the
+error's detail (`Key (id)=(1) already exists.`).
+
 | Code | When |
 |---|---|
 | `23514` | a row breaks a `CHECK`, or a view's expectation that fails writes |

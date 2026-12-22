@@ -728,12 +728,13 @@ fn check_key(name: &str, meta: &TableMeta, rows: &[RecordBatch]) -> Result<()> {
             for (k, &i) in key.iter().zip(&at) {
                 let c = b.column(i);
                 if c.is_null(r) {
-                    return Err(crate::codes::coded("23502", format!("null value in column \"{k}\" of relation \"{name}\" violates not-null constraint")));
+                    let e = crate::codes::coded("23502", format!("null value in column \"{k}\" of relation \"{name}\" violates not-null constraint"));
+                    return Err(crate::codes::About::column(&crate::text::join("pg_temp", name), k).on(e));
                 }
                 values.push(datafusion::arrow::util::display::array_value_to_string(c, r)?);
             }
             if !seen.insert(values.clone()) {
-                return Err(crate::codes::coded("23505", format!("duplicate key value violates unique constraint \"{name}_pkey\": Key ({})=({}) already exists", key.join(", "), values.join(", "))));
+                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &crate::rules::keys::pkey(name), key, values.join(", ")));
             }
         }
     }

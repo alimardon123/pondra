@@ -217,7 +217,8 @@ async fn set_not_null(lake: &Lake, table: &str, column: &str, stored: &str, mut 
     };
     if nulls > 0 {
         lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?;
-        return Err(crate::codes::coded("23502", format!("column \"{column}\" of relation \"{table}\" contains null values ({nulls} rows): UPDATE {table} SET {column} = … WHERE {column} IS NULL first")));
+        let e = crate::codes::coded("23502", format!("column \"{column}\" of relation \"{table}\" contains null values ({nulls} rows): UPDATE {table} SET {column} = … WHERE {column} IS NULL first"));
+        return Err(crate::codes::About::column(table, column).on(e));
     }
     Ok(json!({"table": table, "column": column, "not_null": true}))
 }

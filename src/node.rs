@@ -19078,4 +19078,37 @@ mod tests {
         })
         .await
     }
+
+    /// A rule a row breaks says what it is about beside its words (`codes::about`): the table, and the key, UNIQUE, CHECK or
+    /// FOREIGN KEY, or the column that is NOT NULL. The Postgres port says each in a field of its own.
+    #[tokio::test]
+    async fn a_broken_rule_says_what_it_is_about() {
+        use crate::codes::About;
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| run_sql(&app, &node, sql);
+            for sql in [
+                "CREATE SCHEMA s",
+                "CREATE TABLE p (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE s.a (id BIGINT PRIMARY KEY, u BIGINT, n BIGINT NOT NULL, p BIGINT, CONSTRAINT one_u UNIQUE (u), CONSTRAINT small CHECK (n < 10))",
+                "ALTER TABLE s.a ADD CONSTRAINT to_p FOREIGN KEY (p) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL",
+                "INSERT INTO s.a VALUES (1, 1, 1, NULL)",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for (sql, code, about) in [
+                ("INSERT INTO s.a VALUES (1, 2, 1, NULL)", "23505", About::constraint("s.a", "a_pkey")),
+                ("INSERT INTO s.a VALUES (2, 1, 1, NULL)", "23505", About::constraint("s.a", "one_u")),
+                ("INSERT INTO s.a VALUES (2, 2, 11, NULL)", "23514", About::constraint("s.a", "small")),
+                ("INSERT INTO s.a VALUES (2, 2, 1, 7)", "23503", About::constraint("s.a", "to_p")),
+                ("INSERT INTO s.a VALUES (2, 2, NULL, NULL)", "23502", About::column("s.a", "n")),
+            ] {
+                let e = run(sql).await.expect_err(sql);
+                assert_eq!((crate::codes::of(&e), crate::codes::about(&e)), (code, Some(&about)), "{sql}: {e:#}");
+            }
+            marks.abort();
+        })
+        .await
+    }
 }
