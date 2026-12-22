@@ -1019,6 +1019,9 @@ pub async fn run(ctx: &SessionContext, plan: LogicalPlan) -> anyhow::Result<data
 /// (CREATE VIEW, SET, PREPARE…, which it runs itself); any other plan is a query, its frame on `state` (the copy it was
 /// planned with, not a second one), then `text_unions` as `run` gives it.
 async fn run_planned(ctx: &SessionContext, plan: LogicalPlan, state: datafusion::execution::SessionState) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    if let LogicalPlan::Explain(e) = &plan {
+        crate::query::may_be_told(&state, &e.plan)?; // (every door's, in each of its forms: its steps name what they read, so it is refused as its query's run is)
+    }
     match plan {
         LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) => run(ctx, plan).await,
         plan => Ok(text_unions(datafusion::dataframe::DataFrame::new(state, plan))?),

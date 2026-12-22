@@ -1096,10 +1096,7 @@ impl Backend {
             None => "SELECT 1".into(), // (a write's says no step below it)
         };
         let ctx = self.session(&sql, user).await?;
-        let plan = crate::engine::planned(&ctx, &sql).await.map_err(self.err())?;
-        if query.is_some() {
-            crate::query::described(&ctx, &plan).map_err(self.err())?; // (its steps name what they read: refused as its run is, by a column its reader may not read)
-        }
+        let plan = crate::engine::planned(&ctx, &sql).await.map_err(self.err())?; // (told already that it may be: `text` ran first, `query::may_be_told`)
         crate::explain::in_postgres_json(&ctx.state(), query.map(|_| &plan), text).await.map_err(self.err())
     }
 

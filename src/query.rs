@@ -2223,21 +2223,30 @@ pub fn run_schema(ctx: &SessionContext, plan: &datafusion::logical_expr::Logical
 /// may not read (11-08 audit M6). A
 /// statement that reads only what it may costs one optimizer pass more, and none for a caller whose scope is whole.
 pub fn described(ctx: &SessionContext, plan: &datafusion::logical_expr::LogicalPlan) -> Result<datafusion::common::DFSchemaRef> {
-    use datafusion::common::tree_node::TreeNodeRecursion;
     if !crate::rights::Scope::of_session(ctx.state_ref().read().config()).whole() { // (the session's, whose it is planned for)
-        let optimized = ctx.state().optimize(plan)?;
-        optimized.apply_with_subqueries(|node| {
-            if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
-                if let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) {
-                    if let Some(g) = p.downcast_ref::<Guarded>() {
-                        g.checked(scan.projection.as_ref(), &scan.filters)?;
-                    }
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        may_be_told(&ctx.state(), plan)?;
     }
     run_schema(ctx, plan)
+}
+
+/// May `plan`, planned in `state` and not run, be told to its asker: its columns (`described`), its steps (an EXPLAIN of any
+/// form at any door, `engine::run_planned`)? Refused as its run would be. Nothing is asked where the scope is whole.
+pub fn may_be_told(state: &SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    if crate::rights::Scope::of_session(state.config()).whole() {
+        return Ok(());
+    }
+    state.optimize(plan).map_err(|e| said(state, e))?.apply_with_subqueries(|node| {
+        if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
+            if let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) {
+                if let Some(g) = p.downcast_ref::<Guarded>() {
+                    g.checked(scan.projection.as_ref(), &scan.filters)?;
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
 }
 
 /// A table of this lake in a session: `t` in the default schema (`public`), `s.t` in schema `s`,
