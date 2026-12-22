@@ -233,3 +233,44 @@ DROP VIEW ranked
 statement ok
 DROP TABLE scores
 
+# (a DISTINCT list that says no order gives its values from the least to the greatest)
+statement ok
+CREATE TABLE dd (g INT, t TEXT, n INT, d DATE)
+
+statement ok
+INSERT INTO dd SELECT i % 3, 'v' || (i * 7 % 13), CASE WHEN i % 11 = 0 THEN NULL ELSE i * 5 % 17 END, DATE '2024-01-01' + (i * 3 % 7) FROM generate_series(1, 300) AS s(i)
+
+query T
+SELECT array_agg(DISTINCT n) FROM dd
+----
+[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, NULL]
+
+query ITIT
+SELECT g, string_agg(DISTINCT t, ',') AS ts, count(DISTINCT n) AS c, array_agg(DISTINCT d) FILTER (WHERE n < 4) AS ds FROM dd GROUP BY g ORDER BY g
+----
+0 v0,v1,v10,v11,v12,v2,v3,v4,v5,v6,v7,v8,v9 17 [2024-01-01, 2024-01-02, 2024-01-03, 2024-01-04, 2024-01-05, 2024-01-06, 2024-01-07]
+1 v0,v1,v10,v11,v12,v2,v3,v4,v5,v6,v7,v8,v9 17 [2024-01-01, 2024-01-02, 2024-01-03, 2024-01-04, 2024-01-05, 2024-01-06, 2024-01-07]
+2 v0,v1,v10,v11,v12,v2,v3,v4,v5,v6,v7,v8,v9 17 [2024-01-01, 2024-01-02, 2024-01-03, 2024-01-04, 2024-01-05, 2024-01-06, 2024-01-07]
+
+query TT
+SELECT string_agg(DISTINCT t, ',') AS some, string_agg(DISTINCT t, ',' ORDER BY t DESC) AS own FROM dd WHERE n < 5
+----
+v0,v1,v10,v11,v12,v2,v3,v4,v5,v6,v7,v8,v9 v9,v8,v7,v6,v5,v4,v3,v2,v12,v11,v10,v1,v0
+
+query T
+SELECT string_agg(DISTINCT t, ',') AS none FROM dd WHERE n > 90
+----
+NULL
+
+query T
+SELECT string_agg(DISTINCT NULLIF(t, t), ',') AS none FROM dd
+----
+NULL
+
+query I
+SELECT (array_agg(DISTINCT n))[2] AS second FROM dd HAVING count(*) > 5
+----
+1
+
+statement ok
+DROP TABLE dd

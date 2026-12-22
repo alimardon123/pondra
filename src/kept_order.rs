@@ -237,7 +237,7 @@ fn in_order(plan: &LogicalPlan) -> bool {
     }
 }
 
-fn unnamed(e: &Expr) -> &Expr {
+pub(crate) fn unnamed(e: &Expr) -> &Expr {
     match e {
         Expr::Alias(a) => unnamed(&a.expr),
         e => e,
