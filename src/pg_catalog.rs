@@ -1487,11 +1487,12 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             use crate::expander::Kind;
             let kind = match r.kind { Kind::Procedure => "p", _ => "f" };
             let lang = if r.language == "python" { 13_000 } else { 14 };
-            let rettype = match r.kind { Kind::Procedure => 2278, Kind::Table => 2249, Kind::Macro => r.returns.as_deref().map_or(25, sql_oid) };
-            let args: Vec<ScalarValue> = r.params.iter().map(|p| o(p.ty.as_deref().map_or(25, sql_oid))).collect();
-            let names: Vec<String> = r.params.iter().map(|p| p.name.clone()).collect();
-            vec![o(*oid), s(name.clone()), o(schema_oid(schema)), o(owner), o(lang), f4(100.0), f4(if r.kind == Kind::Table { 1000.0 } else { 0.0 }), o(0), s("-"), s(kind), b(false), b(false), b(false),
-                b(r.kind == Kind::Table), s("v"), s("u"), i2(r.params.len() as i16), i2(r.params.iter().filter(|p| p.default.is_some()).count() as i16), o(rettype),
+            let rettype = match r.kind { Kind::Procedure => 2278, Kind::Table => 2249, Kind::Macro => r.returns.as_deref().map_or(25, |t| sql_oid(l, t)) };
+            let args: Vec<ScalarValue> = r.params.iter().map(|p| o(p.ty.as_deref().map_or(25, |t| sql_oid(l, t)))).collect();
+            let names: Vec<String> = r.params.iter().map(|p| p.named().unwrap_or_default().to_string()).collect();
+            let volatility = match r.with.volatility.as_deref() { Some("immutable") => "i", Some("stable") => "s", _ => "v" };
+            vec![o(*oid), s(name.clone()), o(schema_oid(schema)), o(owner), o(lang), f4(100.0), f4(if r.kind == Kind::Table { 1000.0 } else { 0.0 }), o(0), s("-"), s(kind), b(false), b(false), b(r.with.strict),
+                b(r.kind == Kind::Table), s(volatility), s("u"), i2(r.params.len() as i16), i2(r.params.iter().filter(|p| p.default.is_some()).count() as i16), o(rettype),
                 ScalarValue::List(ScalarValue::new_list_nullable(&args, &OID)), n(), n(), texts(&names), n(), n(), if l.code { s(r.body.clone()) } else { n() }, n(), n(), n(), n()]
         }).chain(type_functions().into_iter().map(|f| vec![o(oid("tf", &f)), s(f.clone()), o(11), o(10), o(12), f4(1.0), f4(0.0), o(0), s("-"), s("f"), b(false), b(false), b(true),
             b(false), s("i"), s("s"), i2(1), i2(0), o(0), ScalarValue::List(ScalarValue::new_list_nullable(&[o(0)], &OID)), n(), n(), n(), n(), n(), s(f), n(), n(), n(), n()])).collect())?;
@@ -1786,7 +1787,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     if want("routines") || want("parameters") {
         use crate::expander::Kind;
         let own: std::collections::HashSet<String> = l.routines.iter().flat_map(|(_, schema, name, _)| [name.clone(), format!("{schema}.{name}")]).collect();
-        let declared = |t: &str| l.format_type(sql_oid(t), -1).map_or_else(n, s);
+        let declared = |t: &str| l.format_type(sql_oid(l, t), -1).map_or_else(n, s);
         let mut routines = vec![];
         let mut parameters = vec![];
         for (oid, schema, name, r) in &l.routines {
@@ -1930,26 +1931,41 @@ fn listed_oid(t: &str) -> u32 {
     }
 }
 
-/// A type as SQL names it (a routine's parameters and result), as a Postgres type's oid.
-fn sql_oid(t: &str) -> u32 {
-    let t = t.trim().to_lowercase();
-    let is = |w: &[&str]| w.iter().any(|w| t == *w || t.starts_with(&format!("{w}(")));
-    match () {
-        _ if t.ends_with("[]") => 1009,
-        _ if is(&["bigint", "int8", "long"]) => 20,
-        _ if is(&["int", "integer", "int4"]) => 23,
-        _ if is(&["smallint", "int2", "tinyint"]) => 21,
-        _ if is(&["double", "double precision", "float8", "float"]) => 701,
-        _ if is(&["real", "float4"]) => 700,
-        _ if is(&["boolean", "bool"]) => 16,
-        _ if is(&["date"]) => 1082,
-        _ if t.starts_with("timestamptz") || t.contains("with time zone") => 1184,
-        _ if t.starts_with("timestamp") => 1114,
-        _ if is(&["decimal", "numeric"]) => 1700,
-        _ if is(&["bytea", "binary", "varbinary", "blob", "bytes"]) => 17,
-        _ if t.starts_with("table") => 2249,
-        _ => 1043,
+/// A type as SQL names it (a routine's parameters and result), as a Postgres type's oid; text's varchar for one Postgres hasn't.
+fn sql_oid(l: &Lakes, t: &str) -> u32 { known_oid(l, t).unwrap_or(1043) }
+
+/// `sql_oid`, None for a type Postgres hasn't (`STRUCT(a INT)`): `type_named`'s, but `CHAR(3)` is SQL's `character` and not
+/// Postgres's own `"char"`, and the words of other dialects are its types too.
+fn known_oid(l: &Lakes, t: &str) -> Option<u32> {
+    let word = t.trim().to_lowercase();
+    match word.split('(').next().unwrap_or_default().trim_end() {
+        "char" => Some(1042),
+        "table" => Some(2249),
+        "long" => Some(20),
+        "tinyint" => Some(21),
+        "binary" | "varbinary" | "blob" | "bytes" => Some(17),
+        _ => type_named(l, t, &[crate::text::PUBLIC.into()]), // (a stored name with no schema is public's, whatever the path)
     }
+}
+
+/// A type as SQL names it, as Postgres says it (`format_type`), or as it is written where Postgres hasn't one.
+fn type_said(l: &Lakes, t: &str) -> String { known_oid(l, t).and_then(|oid| l.format_type(oid, -1)).unwrap_or_else(|| t.to_string()) }
+
+/// What a routine of the lake's takes and gives, in Postgres's words, as `pg_get_function_result`, `pg_get_function_arguments`, its
+/// `_identity_` one (no DEFAULTs) and `pg_get_function_sqlbody` say it: pg_dump writes the routine's CREATE of them. A procedure gives
+/// nothing, and only an expression is a `sqlbody`: any other body is a string (`prosrc`).
+fn signature(l: &Lakes, r: &crate::expander::Routine) -> [Option<String>; 4] {
+    use crate::expander::Kind;
+    let result = r.returns.as_deref().map_or_else(|| "any".to_string(), |t| match crate::expander::columns_of(t) {
+        Ok(columns) => format!("TABLE({})", columns.iter().map(|(c, t)| format!("{} {}", crate::objects::ident(c), type_said(l, t))).collect::<Vec<_>>().join(", ")),
+        Err(_) => type_said(l, t),
+    });
+    let mode = if r.kind == Kind::Procedure { "IN " } else { "" };
+    let takes = |default: Option<&str>| {
+        let ty = |p: &crate::expander::Param| p.ty.as_deref().map_or_else(|| "any".to_string(), |t| type_said(l, t));
+        r.params.iter().map(|p| format!("{mode}{}", crate::objects::param_sql(p, Some(ty(p)), default))).collect::<Vec<_>>().join(", ")
+    };
+    [(r.kind != Kind::Procedure).then_some(result), Some(takes(Some("DEFAULT"))), Some(takes(None)), (l.code && r.is_expression()).then(|| format!("RETURN {}", r.body))]
 }
 
 // ---------------------------------------------------------------- functions
@@ -2021,7 +2037,7 @@ fn reg_objects(l: &Lakes, kind: &str) -> Vec<(u32, String, String, String)> {
             }).collect();
             all.extend(type_functions().iter().map(|f| plain(oid("tf", f), "pg_catalog", f)));
             all.extend(l.routines.iter().map(|(oid, schema, name, r)| {
-                (*oid, schema.clone(), name.clone(), taking(r.params.iter().map(|p| p.ty.as_deref().map_or(25, sql_oid)).collect()))
+                (*oid, schema.clone(), name.clone(), taking(r.params.iter().map(|p| p.ty.as_deref().map_or(25, |t| sql_oid(l, t))).collect()))
             }));
             all
         }
@@ -2064,7 +2080,7 @@ impl Named {
             return Some(oid);
         }
         if self.kind == "regtype" {
-            return type_named(&self.l, text);
+            return type_named(&self.l, text, &self.l.visible.schemas);
         }
         // (`array_in(cstring,oid,integer)`: by its name, its arguments aside)
         let name = if self.kind.starts_with("regproc") { text.split('(').next().unwrap_or(text) } else { text };
@@ -2100,10 +2116,11 @@ impl Named {
 }
 
 /// The type `text` names: by either of its names (`int4`, `integer`), another of SQL's (`int`, `varchar(10)`), its array's
-/// (`int[]`, `_int4`), or an enum type of the lake's (psycopg's EnumInfo looks one up so).
-fn type_named(l: &Lakes, text: &str) -> Option<u32> {
+/// (`int[]`, `_int4`), or an enum type of the lake's (psycopg's EnumInfo looks one up so), one with no schema in the first of `path`
+/// that has it.
+fn type_named(l: &Lakes, text: &str, path: &[String]) -> Option<u32> {
     if let Some(item) = text.trim().strip_suffix("[]") {
-        let item = type_named(l, item)?;
+        let item = type_named(l, item, path)?;
         return TYPES.iter().find(|t| t.0 == item && t.5 != 0).map(|t| t.5).or_else(|| l.types.iter().find(|t| t.oid == item).map(|t| t.array));
     }
     let x = text.trim().trim_start_matches("pg_catalog.").trim_matches('"').to_lowercase();
@@ -2121,7 +2138,10 @@ fn type_named(l: &Lakes, text: &str) -> Option<u32> {
     });
     built_in.or_else(|| {
         let (schema, name) = schema_and_name(text)?;
-        let named = |name: &str| l.types.iter().find(|t| t.name == name && schema.as_ref().is_none_or(|s| *s == t.schema));
+        let named = |name: &str| {
+            let of = |schema: &String| l.types.iter().find(|t| t.name == name && t.schema == *schema);
+            schema.as_ref().map_or_else(|| path.iter().find_map(of), of)
+        };
         named(&name).map(|t| t.oid).or_else(|| named(name.strip_prefix('_')?).map(|t| t.array))
     })
 }
@@ -2496,7 +2516,7 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
             notes.get((nums[i]? as usize).checked_sub(1)?)?.clone()
         })))
     }));
-    for name in ["shobj_description", "pg_get_function_sqlbody", "pg_get_triggerdef", "pg_get_ruledef", "pg_get_partkeydef", "pg_get_statisticsobjdef"] {
+    for name in ["shobj_description", "pg_get_triggerdef", "pg_get_ruledef", "pg_get_partkeydef", "pg_get_statisticsobjdef"] {
         ctx.register_udf(udf(name, to_text, move |_, n| Ok(nulls(n))));
     }
     // (no table is a partition: psql asks it for the tables whose foreign keys a table's would be)
@@ -2622,21 +2642,19 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
             })
         })))
     }));
-    // Functions and procedures: what they take and give, as `\df` shows them.
-    let sigs: Arc<BTreeMap<u32, (String, String)>> = Arc::new(l.routines.iter().map(|(oid, _, _, r)| {
-        let args = r.params.iter().map(|p| format!("{} {}", p.name, p.ty.clone().unwrap_or_else(|| "any".into()))).collect::<Vec<_>>().join(", ");
-        let result = match r.kind {
-            crate::expander::Kind::Procedure => String::new(),
-            _ => r.returns.clone().unwrap_or_else(|| "any".into()),
-        };
-        (*oid, (result, args))
-    }).collect());
-    // (and a built-in's, as `functions` said them: `\dfS`)
-    for (name, pick) in [("pg_get_function_result", 0), ("pg_get_function_arguments", 1), ("pg_get_function_identity_arguments", 1)] {
-        let (sigs, l) = (sigs.clone(), l.clone());
+    // Functions and procedures: what they take and give, as `\df` shows them (and a built-in's, as `functions` said them: `\dfS`).
+    let said: Arc<BTreeMap<u32, [Option<String>; 4]>> = Arc::new(l.routines.iter().map(|(oid, _, _, r)| (*oid, signature(&l, r))).collect());
+    for (at, name) in ["pg_get_function_result", "pg_get_function_arguments", "pg_get_function_identity_arguments", "pg_get_function_sqlbody"].into_iter().enumerate() {
+        let (said, l) = (said.clone(), l.clone());
         ctx.register_udf(udf(name, to_text, move |a, n| {
+            let of = |oid: u32| match (said.get(&oid), l.functions.said.get(&oid)) {
+                (Some(own), _) => own[at].clone(),
+                (_, Some((result, _))) if at == 0 => Some(result.clone()),
+                (_, Some((_, arguments))) if at < 3 => Some(arguments.clone()),
+                _ => None,
+            };
             let v = int_arg(&a[0])?;
-            Ok(texts_out((0..n).map(|i| v[i].and_then(|o| sigs.get(&(o as u32)).or_else(|| l.functions.said.get(&(o as u32)))).map(|(r, a)| if pick == 0 { r.clone() } else { a.clone() }))))
+            Ok(texts_out((0..n).map(|i| of(v[i]? as u32))))
         }));
     }
     for name in ["pg_relation_size", "pg_total_relation_size", "pg_table_size"] {
@@ -4175,6 +4193,20 @@ mod tests {
         for (written, held, shown) in [("'ok'::VARCHAR", "public.mood", "'ok'::public.mood"), ("'ok'", "\"Feel\"", "'ok'::\"Feel\""), (r#"pondra_jsonb('{"a": 1}')"#, "jsonb", r#"'{"a": 1}'::jsonb"#),
             ("'[]'", "json", "'[]'::json"), ("'it''s'", "character varying", "'it''s'::character varying"), ("gen_random_uuid()", "uuid", "gen_random_uuid()"), ("'a' || 'b'", "character varying", "'a' || 'b'")] {
             assert_eq!(shown_default(written, &DataType::Utf8, Some(held.into())), shown, "{written} of {held}");
+        }
+    }
+
+    /// The type a function takes, as Postgres 16 says it of the same function: by its own word, with no length, and as it is written
+    /// where Postgres has no such type.
+    #[test]
+    fn a_functions_type_is_said_in_postgress_word() {
+        let mut l = sample();
+        let mood = |schema: &str| EnumType { oid: enum_oid(&crate::text::join(schema, "mood")), array: oid("ta", schema), schema: schema.into(), name: "mood".into(), labels: vec![] };
+        l.types = vec![mood("crm"), mood("public")];
+        for (written, said) in [("BIGINT", "bigint"), ("INT", "integer"), ("DOUBLE", "double precision"), ("REAL", "real"), ("TEXT", "text"), ("VARCHAR(5)", "character varying"), ("CHAR(3)", "character"),
+            ("DECIMAL(10, 2)", "numeric"), ("BOOLEAN", "boolean"), ("TIMESTAMP", "timestamp without time zone"), ("TIMESTAMP(3) WITH TIME ZONE", "timestamp with time zone"), ("BLOB", "bytea"), ("UUID", "uuid"),
+            ("JSONB", "jsonb"), ("INT[]", "integer[]"), ("TEXT[]", "text[]"), ("mood", "mood"), ("crm.mood", "crm.mood"), ("STRUCT(a INT)", "STRUCT(a INT)")] {
+            assert_eq!(type_said(&l, written), said, "{written}");
         }
     }
 
