@@ -2,7 +2,6 @@
 beside it (`_child`). Queries become frames (`frame.py`); writes, scripts and procedures run at once."""
 import atexit
 import base64, contextlib
-import datetime as _dt
 import importlib.util
 import io
 import itertools
@@ -21,7 +20,7 @@ import urllib.parse
 import uuid
 import warnings
 
-from .frame import Frame, _literal, _quote, sql_type, trailing_order
+from .frame import _AS_IS, Frame, _literal, _plain, _quote, sql_type, trailing_order
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -1397,21 +1396,13 @@ def _bound(frame, name, value):
 
 
 def _param(v):
-    """A parameter for the node: JSON's own values as they are; dates, times and decimals as SQL. A numpy
-    scalar (an int64 from a frame) is the Python value it stands for, known by its type's module so numpy is
-    never imported; a datetime64 or timedelta64 in microseconds first (in nanoseconds `item()` is an int). A
-    float that isn't finite is SQL, since JSON has no NaN. A time is a TIME, not text, and an aware datetime a
-    TIMESTAMPTZ, its offset kept."""
-    if type(v).__module__ == "numpy" and hasattr(v, "item") and getattr(v, "ndim", 0) == 0:
-        kind = v.dtype.kind
-        v = (v.astype("datetime64[us]" if kind == "M" else "timedelta64[us]") if kind in "Mm" else v).item()
-    if isinstance(v, float) and not math.isfinite(v):
-        return {"sql": _literal(v)}
-    if isinstance(v, _dt.time):
-        return {"sql": f"TIME '{v.isoformat()}'"}
-    if isinstance(v, _dt.datetime) and v.tzinfo is not None:
-        return {"sql": f"TIMESTAMPTZ '{v.isoformat(sep=' ')}'"}
-    return v if isinstance(v, (type(None), bool, int, float, str, list)) else {"sql": _literal(v)}
+    """A parameter for the node: JSON's own values as they are, a list by its items, anything else as the SQL `_literal`
+    writes (a float that isn't finite too: JSON has no NaN)."""
+    t = type(v)
+    if t in _AS_IS or t is float and math.isfinite(v): return v
+    if isinstance(v, (list, tuple)): return [_param(x) for x in v]
+    plain = _plain(v)
+    return {"sql": _literal(v)} if type(plain) is t else _param(plain)  # (the type, not `is`: a longdouble's item() is a new longdouble)
 
 
 def _encode(data):

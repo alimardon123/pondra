@@ -202,6 +202,9 @@ def _code_of(name):
 
 def _from_text(name):
     """How a typed JSON value of an Arrow type becomes Python's, or None to keep it as it came."""
+    if name.endswith("[]"):
+        item = _from_text(name[:-2])
+        return item and (lambda v: [None if x is None else item(x) for x in v])
     iso = lambda v: _FRACTION.sub(r"\1", v[:-1] + "+00:00" if v.endswith("Z") else v)
     if name.startswith("Decimal"):
         return decimal.Decimal

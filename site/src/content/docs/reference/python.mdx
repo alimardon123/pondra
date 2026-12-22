@@ -125,6 +125,7 @@ True True True []
 
 In `sql` and `run`, a keyword argument is a `$name` parameter in the query. A keyword whose value
 is a frame, or pandas, Polars or Arrow data, is a table by that name, written `{name}` or plain.
+A value is a number, text, `True` or `False`, `None`, bytes, a date, a time, a datetime (an aware one keeps its offset), a `Decimal`, a `UUID`, or a list or numpy array of them; anything else, a dict say, is refused.
 Pondra also finds Python names in the code that called it: a DataFrame called `extra` is the table
 `extra`. `job`: a write retried with the same job is applied once.
 

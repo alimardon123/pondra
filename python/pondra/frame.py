@@ -13,10 +13,13 @@ that `.sql` files and every other client read.
 import builtins
 import datetime as _dt
 import decimal
+import enum
 import html
 import itertools
 import math
+import pathlib
 import re
+import uuid
 
 _ids = itertools.count(1)
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
@@ -43,8 +46,28 @@ def _table_name(name):
     return ".".join(one(p) for p in re.findall(r'"(?:[^"]|"")*"|`(?:[^`]|``)*`|[^.]+', str(name)))
 
 
+_AS_IS = {type(None), bool, int, str}
+
+
+def _plain(v):
+    """The Python value `v` stands for: a numpy scalar's (known by its type's module, so numpy is never imported; a datetime64 or
+    timedelta64 in microseconds first: in nanoseconds `item()` is an int), a numpy array's list, an Enum's value, None for pandas' NA and NaT."""
+    t = type(v)
+    if t in _AS_IS:
+        return v
+    if t.__module__ == "numpy" and hasattr(v, "item"):
+        if getattr(v, "ndim", 0):
+            return list(v)  # (its items each through here again)
+        kind = v.dtype.kind
+        return (v.astype("datetime64[us]" if kind == "M" else "timedelta64[us]") if kind in "Mm" else v).item()
+    if t.__name__ in ("NAType", "NaTType") and t.__module__.startswith("pandas."):
+        return None  # (NaT is a datetime too: asked before one)
+    return _plain(v.value) if isinstance(v, enum.Enum) else v
+
+
 def _literal(v):
     """A Python value as a SQL literal."""
+    v = _plain(v)
     if v is None:
         return "NULL"
     if isinstance(v, bool):
@@ -56,16 +79,20 @@ def _literal(v):
     if isinstance(v, decimal.Decimal):
         return f"CAST('{v}' AS DECIMAL(38, {builtins.max(0, -v.as_tuple().exponent)}))"
     if isinstance(v, _dt.datetime):
-        return f"TIMESTAMP '{v.isoformat(sep=' ')}'"
+        return f"{'TIMESTAMP' if v.tzinfo is None else 'TIMESTAMPTZ'} '{v.isoformat(sep=' ')}'"
     if isinstance(v, _dt.date):
         return f"DATE '{v.isoformat()}'"
+    if isinstance(v, _dt.time):
+        return f"TIME '{v.isoformat()}'"
     if isinstance(v, _dt.timedelta):
         return f"INTERVAL '{int(v / _dt.timedelta(microseconds=1))} microseconds'"
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(_literal(x) for x in v) + "]"
-    if isinstance(v, bytes):
-        return "X'" + v.hex() + "'"
-    return "'" + str(v).replace("'", "''") + "'"
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return "X'" + bytes(v).hex() + "'"
+    if isinstance(v, (str, uuid.UUID, pathlib.PurePath)):
+        return "'" + str(v).replace("'", "''") + "'"
+    raise TypeError(f"{type(v).__name__} isn't a SQL value here: use numbers, text, True or False, None, bytes, dates, times, Decimals, UUIDs or lists")
 
 
 # ---------------------------------------------------------------- expressions
