@@ -883,7 +883,7 @@ pub async fn open_joined(node: &str, auth: &str, store: crate::store::Store, lif
                     }
                 })
             };
-            let follow = app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::members::follow(following, open, |_, _| {}, || {}, false)); // (a page relays nothing: its node's feed is its stream)
+            let follow = app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::members::follow(following, open, |_, _| Ok(()), || {}, false)); // (a page relays nothing: its node's feed is its stream)
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, crate::page_records::run(&app)); // (the page's own statements go to this node each second: `abort_all` ends it)
             app.lake.node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
                 loop {
@@ -1025,11 +1025,11 @@ mod tests {
         crate::terms::step_down(&store, first.n, &before.claims).await;
         drop(before); // (the process that led it ended)
         let start = reads();
-        let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap();
+        let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap();
         assert_eq!(again.leader.n, 2, "the next term, claimed");
         assert_eq!(reads() - start, 2, "the term's record and its mark: not `left`");
         let start = reads();
-        let back = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        let back = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
         assert_eq!(back.leader.n, 2, "its own term, taken back");
         assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
     }
