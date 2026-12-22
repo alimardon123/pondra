@@ -21,7 +21,9 @@
 //!   the index as an unsigned LEB128 varint of (index - previous index, the previous starting at 0), then the count as an
 //!   unsigned LEB128 varint.
 //!
-//! `decode` refuses every other byte string, so every state it accepts is the one `encode` writes.
+//! `decode` refuses every other byte string, so every state it accepts is the one `encode` writes. A state that is only read or
+//! passed on (`quantile_in`, `check`) costs a few of its bytes, not all: its form and its size are checked and the values that
+//! are read, not the order of the others, so a view's groups are answered at the cost of a group each.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -162,21 +164,27 @@ impl Quantiles {
         }
     }
 
-    /// The `p`-quantile of the sketch that `bytes` encode, as `decode` and then `quantile` answer it: an exact sketch's
-    /// values are checked and read where they lie.
+    /// The `p`-quantile of the sketch that `bytes` encode, as `decode` and then `quantile` answer it: an exact sketch's one or
+    /// two values are read where they lie, and refused if `encode` never writes them there.
     pub fn quantile_in(bytes: &[u8], p: f64) -> Result<Option<f64>, String> {
         let Some((&EXACT, body)) = bytes.split_first() else {
             return Ok(Self::decode(bytes)?.quantile(p));
         };
-        let values = exact(body)?;
-        let at = |k: u64| f64::from_le_bytes(values[k as usize]);
-        Ok(quantile_at(values.len() as u64, p, Rank::Cont, |k, next| (at(k), if next { at(k + 1) } else { 0.0 })))
+        let values = sized(body)?;
+        let mut fits = true;
+        let answer = quantile_at(values.len() as u64, p, Rank::Cont, |k, next| {
+            let read = &values[k as usize..][..1 + next as usize];
+            fits = written(read);
+            (f64::from_le_bytes(read[0]), read.get(1).map_or(0.0, |v| f64::from_le_bytes(*v)))
+        });
+        if fits { Ok(answer) } else { misfit(values) }
     }
 
-    /// Refuses the bytes that `decode` refuses.
+    /// Refuses bytes that are no sketch by their form or their size: what an exact one costs is the same however many values
+    /// it holds. Their order is `decode`'s to check, which every merge goes through.
     pub fn check(bytes: &[u8]) -> Result<(), String> {
         match bytes.split_first() {
-            Some((&EXACT, body)) => exact(body).map(|_| ()),
+            Some((&EXACT, body)) => sized(body).map(|_| ()),
             _ => Self::decode(bytes).map(|_| ()),
         }
     }
@@ -268,6 +276,13 @@ fn sort(values: &mut [f64], sorted: &mut bool) {
 /// The values of an exact sketch, in ascending order, from its bytes after the form byte: refused unless `encode` wrote
 /// them.
 fn exact(body: &[u8]) -> Result<&[[u8; 8]], String> {
+    let values = sized(body)?;
+    if written(values) { Ok(values) } else { misfit(values) }
+}
+
+/// The values of an exact sketch from its bytes after the form byte: refused unless there are as many as it says. What they
+/// are isn't looked at (`written`).
+fn sized(body: &[u8]) -> Result<&[[u8; 8]], String> {
     let mut r = Reader { bytes: body, at: 0 };
     let n = r.word32()? as usize;
     if n > EXACT_MAX {
@@ -275,16 +290,16 @@ fn exact(body: &[u8]) -> Result<&[[u8; 8]], String> {
     }
     let values = r.take(n * 8)?.as_chunks().0;
     r.end()?;
-    // One pass with no way out of it, which the compiler does several values at a time; `misfit` then says what is wrong.
+    Ok(values)
+}
+
+/// Whether `encode` writes these values one after another: each canonical, in ascending order. One pass with no way out of it,
+/// which the compiler does several values at a time; `misfit` then says what is wrong.
+fn written(values: &[[u8; 8]]) -> bool {
     let place = |v: &[u8; 8]| place(u64::from_le_bytes(*v));
     let (least, most, nan, minus_zero) = (place(&f64::NEG_INFINITY.to_le_bytes()), place(&f64::INFINITY.to_le_bytes()), place(&f64::NAN.to_le_bytes()), place(&(-0.0f64).to_le_bytes()));
-    let written = values.iter().map(place).fold(true, |ok, k| ok & (((k >= least) & (k <= most) & (k != minus_zero)) | (k == nan)));
-    let ordered = values.iter().zip(values.iter().skip(1)).fold(true, |ok, (a, b)| ok & (place(a) <= place(b)));
-    if written && ordered {
-        Ok(values)
-    } else {
-        misfit(values)
-    }
+    let canonical = values.iter().map(place).fold(true, |ok, k| ok & (((k >= least) & (k <= most) & (k != minus_zero)) | (k == nan)));
+    canonical & values.iter().zip(values.iter().skip(1)).fold(true, |ok, (a, b)| ok & (place(a) <= place(b)))
 }
 
 /// Where a value's bits stand in `total_cmp`'s order.
@@ -341,7 +356,7 @@ impl Rank {
 }
 
 /// The `p`-quantile at `rank`'s position among n values (`quantile_by` says how p is read), by `answer`'s `pair`.
-fn quantile_at(n: u64, p: f64, rank: Rank, pair: impl Fn(u64, bool) -> (f64, f64)) -> Option<f64> {
+fn quantile_at(n: u64, p: f64, rank: Rank, pair: impl FnOnce(u64, bool) -> (f64, f64)) -> Option<f64> {
     if n == 0 {
         return None;
     }
@@ -353,7 +368,7 @@ fn quantile_at(n: u64, p: f64, rank: Rank, pair: impl Fn(u64, bool) -> (f64, f64
 
 /// The value at rank `r` (0 <= r <= n - 1) of n order statistics, between two neighbours by r's fraction: `pair(k, next)` is
 /// the k-th smallest (0-based) and, when `next`, the (k+1)-th. Equal neighbours answer themselves; a NaN answer is `f64::NAN`.
-fn answer(n: u64, r: f64, pair: impl Fn(u64, bool) -> (f64, f64)) -> f64 {
+fn answer(n: u64, r: f64, pair: impl FnOnce(u64, bool) -> (f64, f64)) -> f64 {
     let k = r.floor() as u64;
     let f = r - k as f64;
     let v = if f == 0.0 || k.saturating_add(1) >= n {
@@ -1576,14 +1591,18 @@ mod tests {
         let _ = bytes_of(&mut merged);
     }
 
-    /// decode refuses `bytes`, and the refusal says `why` in the Pondra prefix; so do the readers that don't decode.
+    /// decode refuses `bytes`, and the refusal says `why` in the Pondra prefix; so does the median that doesn't decode, and
+    /// `check`, unless the fault is in the values of an exact sketch, which it doesn't look at.
     fn refused(bytes: &[u8], why: &str) {
         match Quantiles::decode(bytes) {
             Ok(_) => panic!("accepted, should be refused ({why}): {bytes:02x?}"),
             Err(e) => {
                 assert!(e.starts_with("not a Pondra percentile sketch: ") && e.contains(why), "{why}: {e}");
-                assert_eq!(Quantiles::check(bytes).unwrap_err(), e);
                 assert_eq!(Quantiles::quantile_in(bytes, 0.5).unwrap_err(), e);
+                match bytes.split_first() {
+                    Some((&EXACT, body)) if sized(body).is_ok() => assert_eq!(Quantiles::check(bytes), Ok(())),
+                    _ => assert_eq!(Quantiles::check(bytes).unwrap_err(), e),
+                }
             }
         }
     }
@@ -1830,8 +1849,12 @@ mod tests {
                 values[i] = bad;
                 let fits = bad == 8.5f64.to_bits() && i >= 10; // (the last but one before the NaN, or in its place)
                 let bytes = [vec![EXACT], u32_le(12), values.iter().flat_map(|v| v.to_le_bytes()).collect()].concat();
-                assert_eq!(Quantiles::check(&bytes).is_ok(), fits, "{bad:x} at {i}");
                 assert_eq!(Quantiles::decode(&bytes).is_ok(), fits, "{bad:x} at {i}");
+                assert!(Quantiles::check(&bytes).is_ok(), "{bad:x} at {i}: its size is right");
+                // (a percentile that reads the bad value and the one after it is refused; one that reads others is answered)
+                assert_eq!(Quantiles::quantile_in(&bytes, (i as f64 + 0.5) / 11.0).is_ok(), fits || i == 11 && bad == 8.5f64.to_bits(), "{bad:x} at {i}");
+                let far = (i + 5) % 11;
+                assert!(Quantiles::quantile_in(&bytes, (far as f64 + 0.5) / 11.0).is_ok(), "{bad:x} at {i}, read at {far}");
             }
         }
 
