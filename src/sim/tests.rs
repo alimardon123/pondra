@@ -2895,26 +2895,26 @@ async fn a_spread_copy_ends_unsure_when_a_member_stops_answering() {
 /// until the process ended, on the node that ran it and on the member whose share failed.
 #[tokio::test(start_paused = true)]
 async fn a_spread_query_that_fails_leaves_nothing_on_a_members_disk() {
-    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
     for seed in seeds() {
         let c = Cluster::new(seed, 3);
-        c.set_setting("PONDRA_MEMORY_GB", "0.25"); // (their own budgets: the machine's taken would empty the caches of every node in the process)
+        c.set_setting("PONDRA_SHUFFLE_MEMORY_MB", "1"); // (a batch of these rows is 1.1 MB: each goes to disk as it comes)
         let c = up(c, seed).await;
-        filled(&c, seed, "t", 3, 20_000, "i, i % 7", 3).await; // (a file for each member, read in three batches)
-        // (each member's memory is taken but for a little: the rows a share hands on go to its disk, a batch at a time)
-        let _taken: Vec<MemoryReservation> = (0..3).map(|m| {
-            let line = c.node(m).and_then(|n| n.line.get().cloned()).expect("a member's line");
-            let pool: std::sync::Arc<dyn MemoryPool> = line.pool();
-            let taken = MemoryConsumer::new("another query").register(&pool);
-            taken.grow(line.line() / 64 * 63); // (`try_grow` keeps one query to its share)
-            taken
-        }).collect();
+        let list = |f: &dyn Fn(usize) -> String| (1..17).map(f).collect::<Vec<_>>().join(", ");
+        c.sql(0, &format!("CREATE TABLE w (k BIGINT, {})", list(&|n| format!("c{n} BIGINT")))).await.unwrap();
+        for f in 0..3 {
+            // (a file for each member, read in three batches)
+            c.sql(0, &format!("INSERT INTO w SELECT i, {} FROM generate_series({}, {}) AS s(i)", list(&|n| format!("i + {n}")), f * 20_000, f * 20_000 + 19_999)).await.unwrap();
+            c.ask(0, "POST", "/tier", vec![]).await.unwrap();
+        }
+        for m in 0..3 {
+            c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "w").await == Some(60_000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
         for bad in 0..3 {
             // (a gather: each member hands on the rows its LIMIT keeps. The last row of a file can't be read: the batches
             // before it are on its member's disk by then)
             let spilled = || (0..3).filter_map(|m| c.node(m)).map(|n| n.metrics.spilled.load(std::sync::atomic::Ordering::Relaxed)).sum::<u64>();
             let before = spilled();
-            let q = format!("SELECT count(*) AS n, sum(k) AS k, sum(v) AS v FROM (SELECT k, v FROM t WHERE CAST(CASE WHEN k = {} THEN 'x' ELSE '1' END AS BIGINT) = 1 LIMIT 1000000) x", bad * 20_000 + 19_999);
+            let q = format!("SELECT sum(k) AS k, {} FROM (SELECT * FROM w WHERE CAST(CASE WHEN k = {} THEN 'x' ELSE '1' END AS BIGINT) = 1 LIMIT 1000000) x", list(&|n| format!("sum(c{n}) AS c{n}")), bad * 20_000 + 19_999);
             let (status, body) = c.ask(0, "POST", "/sql?spread=1", q.into_bytes()).await.unwrap();
             assert_ne!(status, 200, "seed {seed}: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
             assert!(spilled() > before, "seed {seed}: file {bad}: a share's rows went to disk before it failed: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
