@@ -1016,6 +1016,10 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }))
 }
 
+/// `e`, a text, without the zone it names (`local_text`): what a cast of it to a TIMESTAMP, or a DATE, reads as Postgres
+/// does, in any session.
+pub fn local(e: Expr) -> Expr { WHOLE[4].call(vec![e]) }
+
 /// Is `e` a cast to a TIMESTAMP with no zone?
 fn to_local(e: &Expr) -> bool {
     match e {
@@ -1064,10 +1068,9 @@ fn localized(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             e => e,
         }));
     }
-    let local = |v: Expr| Box::new(WHOLE[4].call(vec![v]));
     Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(local(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(local(*c.expr), c.field)),
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(local(*c.expr)), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(local(*c.expr)), c.field)),
         e => e,
     }))
 }
