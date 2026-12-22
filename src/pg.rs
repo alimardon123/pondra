@@ -817,7 +817,7 @@ impl Backend {
         *self.ended.lock().unwrap() = None; // (an earlier statement's End: none. A collected answer's own count sets one, `response`)
         let me = self.me.upgrade().expect("its connection holds it");
         let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
-        let who = self.signed().await?;
+        self.signed().await?; // (`caught` reads who it is: `who`)
         // (boxed where it is made: a statement's future is big, and the scopes around it would each move it; `query::told`
         // takes it boxed)
         let statement = Box::pin(crate::temp::SESSION.scope(me.named(), Box::pin(async move { me.caught(&u, &q, &values, &f).await })));
@@ -2576,7 +2576,7 @@ impl ExtendedQueryHandler for Backend {
             self.signed().await?; // (as whoever signs in now: `copy_in` reads `who`)
             return crate::temp::SESSION.scope(self.named(), self.copy_in(client, &statement.sql, c)).await;
         }
-        let who = self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in)
+        self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in, `scope`)
         // (its values go to the run as its request's (`piped`), which binds them typed in its plan or into its text by its
         // tree; a COPY's query and a read of Postgres's catalog read their literals in their text (`Copy::of`, `pg_said`'s
         // rewrite), so theirs are written into it first, `bound`)
@@ -2633,10 +2633,9 @@ impl ExtendedQueryHandler for Backend {
     {
         let sql = pg_dialect(&self.app.lake, &stmt.statement.sql, "", &self.scope());
         // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
-        let who = match self.signed().await {
-            Ok(who) => who,
-            Err(e) => return self.noted(&stmt.statement.sql, Err(e)).await,
-        };
+        if let Err(e) = self.signed().await {
+            return self.noted(&stmt.statement.sql, Err(e)).await;
+        }
         let described = Box::pin(async {
             let types = self.types(&stmt.statement, true).await.to_vec();
             let (fields, columns) = self.describe(&sql, &stmt.statement.sql, &Values::new(), &Format::UnifiedText, !stmt.statement.translated).await?;
@@ -2658,10 +2657,9 @@ impl ExtendedQueryHandler for Backend {
             return Ok(DescribePortalResponse::new(fields));
         }
         // (the history says the statement as its Parse sent it, its values apart, as an Execute's line does: `caught`)
-        let who = match self.signed().await {
-            Ok(who) => who,
-            Err(e) => return self.noted(&statement.sql, Err(e)).await,
-        };
+        if let Err(e) = self.signed().await {
+            return self.noted(&statement.sql, Err(e)).await;
+        }
         let described = Box::pin(async {
             let values = values_of(portal, crate::context::carried(statement.found.context.clone(), self.types(statement, false)).await)?;
             // (a text that reads its literals has them written in first, as its Execute's has: `do_query`'s `written`)

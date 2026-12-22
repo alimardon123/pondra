@@ -350,7 +350,7 @@ struct Kept {
 }
 
 /// The name a table's kept copy says dropped it (`ddl::Dropped::by`), of who did, `by`: the node's own (`auth::user_named`) for none.
-fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or("pondra", |b| b.user.as_str()) }
+fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or(crate::auth::NODE_USER, |b| b.user.as_str()) }
 
 impl Txn {
     /// Takes out of its kept DDL, and every savepoint's, what `forget` takes (`made_at_once`: what ran at once is kept no more).

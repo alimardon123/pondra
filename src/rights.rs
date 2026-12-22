@@ -537,7 +537,7 @@ impl Scope {
 
     /// Who asks, as `current_user` says it: its principal's name, or `pondra` for the node's own work, no one, or a scope
     /// made without a principal (`auth::user_named`, as a write's author is stamped).
-    pub fn user(&self) -> String { self.asker.as_ref().map_or_else(|| "pondra".into(), |a| crate::auth::user_named(&a.name, a.door)) }
+    pub fn user(&self) -> String { self.asker.as_ref().map_or_else(|| crate::auth::NODE_USER.into(), |a| crate::auth::user_named(&a.name, a.door)) }
 
     /// Whom it is for, as one string: an answer kept for it is read back only by a scope for the same (`pages.rs`), its
     /// principal's name, role and whether it runs the nodes; `node` for a scope made without a principal (the node's own work's).

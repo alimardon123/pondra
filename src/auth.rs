@@ -154,7 +154,10 @@ impl Principal {
 /// Who `name`, come in by `door`, is as `current_user` says it and a write's author or a drop's is stamped (`Principal::user`,
 /// `Scope::user`): the name, or `pondra` for the node's own work and the program's (door "node") and for no one, so a
 /// task's rows and its `current_user` don't read as a person named admin.
-pub fn user_named(name: &str, door: &str) -> String { if door == "node" || name.is_empty() { "pondra".into() } else { name.into() } }
+pub fn user_named(name: &str, door: &str) -> String { if door == "node" || name.is_empty() { NODE_USER.into() } else { name.into() } }
+
+/// The user the node's own work is (`user_named`), where no principal is at hand to ask.
+pub const NODE_USER: &str = "pondra";
 
 /// `f` as the request that makes it, for work it starts and doesn't wait for (`pondra.start`): in its session, its reads in
 /// its run's record. A spawned task keeps no task-local.
