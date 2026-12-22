@@ -444,7 +444,11 @@ mod tests {
             let bare = ["SELECT id FROM bigs(3);", "SELECT nextval('tickets') AS n;", "SELECT twice(id) AS t, crm.twice(id) AS c, plus1(id) AS p FROM orders;"];
             let uuid = "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid";
             let bigs = "n bigint|n bigint|TABLE(id bigint, amount double precision)|v|false";
-            let asks: [(&str, [&[&str]; 3]); 8] = [
+            // (and by the other tables and functions that show a stored text: `pg_catalog::TEXTS`)
+            let default = "SELECT column_default FROM information_schema.columns WHERE table_name = 'felt' AND column_name = 'm'";
+            let asks: [(&str, [&[&str]; 3]); 10] = [
+                (default, [&["'ok'::mood"], &["'ok'::public.mood"], &["'ok'::public.mood"]]),
+                ("SELECT pg_get_viewdef('public.listed'::regclass::oid)", [&[bare[0]], &["SELECT id FROM public.bigs(3);"], &[bare[0]]]),
                 (types, [&["crm.mood", "\"Feel\"", "mood"], &["crm.mood", "public.\"Feel\"", "public.mood"], &["mood", "\"Feel\"", "public.mood"]]),
                 (defaults, [&["make_array('a')", "'ok'::crm.mood", "'ok'::\"Feel\"", "'{\"a\": 1}'::jsonb", "'ok'::mood", uuid, "'x'::character varying"],
                     &["ARRAY['a']", "'ok'::crm.mood", "'ok'::public.\"Feel\"", "'{\"a\": 1}'::jsonb", "'ok'::public.mood", uuid, "'x'::character varying"],

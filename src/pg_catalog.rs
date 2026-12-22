@@ -717,15 +717,15 @@ fn held_types(l: &TableMeta) -> impl Iterator<Item = (String, (u32, i32))> + '_ 
     })
 }
 
-/// `lake`'s catalog as `scope` may see it. `attached`: the name it is attached by here (under `USE`), whose tables only
-/// grants naming them as `name.t` give.
+/// `lake`'s catalog as `scope` may see it. `texts`: its stored texts are said as the session's path reads them, for a statement that
+/// shows one (`TEXTS`). `attached`: the name it is attached by here (under `USE`), whose tables only grants naming them as `name.t` give.
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-fn lakes<'a>(lake: &'a Lake, user: &'a str, columns: bool, counts: bool, scope: &'a crate::rights::Scope, attached: Option<&'a str>) -> futures::future::BoxFuture<'a, Result<Lakes>> {
-    Box::pin(lakes_body(lake, user, columns, counts, scope, attached))
+fn lakes<'a>(lake: &'a Lake, user: &'a str, columns: bool, counts: bool, texts: bool, scope: &'a crate::rights::Scope, attached: Option<&'a str>) -> futures::future::BoxFuture<'a, Result<Lakes>> {
+    Box::pin(lakes_body(lake, user, columns, counts, texts, scope, attached))
 }
 
 /// `lakes`'s body, as its box polls it.
-async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope: &crate::rights::Scope, attached: Option<&str>) -> Result<Lakes> {
+async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts: bool, scope: &crate::rights::Scope, attached: Option<&str>) -> Result<Lakes> {
     let schemas = crate::ddl::schemas(lake).await?;
     // (a materialized view's query as it was written: `pg_matviews.definition` and `pg_get_viewdef`, as `View::definition` gives it)
     let mvs: BTreeMap<String, String> = lake.cat.scan::<serde_json::Value>("v/", "v0").await?.into_iter().map(|(k, v)| {
@@ -887,7 +887,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
     };
     let public = |schema: &str| schema == crate::text::PUBLIC;
     let functions = routines.iter().filter(|(_, schema, ..)| public(schema)).map(|(_, _, name, _)| name.clone());
-    let whole = crate::path::Whole::new(lake, &visible, functions, types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope);
+    let whole = if texts { crate::path::Whole::new(lake, &visible, functions, types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope) } else { None };
     let mut indexes = vec![];
     for (k, mut i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
         let Some(r) = rels.iter().find(|r| r.oid == oid("r", &i.table)) else { continue };
@@ -961,7 +961,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
 /// the same here or attached: its uuid a uuid, its NOT NULL kept (L1, D2a's review). Rights as a read of it: a lake attached
 /// by the grants naming its tables there (`name.t`), and none of its tables when its own sign-in refuses (`users::across`);
 /// a moment's as its database's, its tables those made by then.
-async fn others(lake: &Lake, here: &str, user: &str, columns: bool, scope: &crate::rights::Scope) -> Result<Vec<Other>> {
+async fn others(lake: &Lake, here: &str, user: &str, columns: bool, texts: bool, scope: &crate::rights::Scope) -> Result<Vec<Other>> {
     let attached: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().clone();
     let moments = crate::attach_at::all(lake).await?;
     if attached.is_empty() && moments.is_empty() {
@@ -976,11 +976,11 @@ async fn others(lake: &Lake, here: &str, user: &str, columns: bool, scope: &crat
     let home = crate::ddl::lake_name(lake);
     let mut out = vec![];
     if home != here {
-        out.push(listed(lakes(lake, user, columns, false, scope, None).await?, &home, &|_| true));
+        out.push(listed(lakes(lake, user, columns, false, texts, scope, None).await?, &home, &|_| true));
     }
     for (name, other) in attached.iter().filter(|(n, _)| n != here) {
         let open = crate::users::across(lake, other, name, scope).await.is_ok();
-        out.push(listed(lakes(other, user, columns, false, scope, Some(name)).await?, name, &|_| open));
+        out.push(listed(lakes(other, user, columns, false, texts, scope, Some(name)).await?, name, &|_| open));
     }
     // (a moment's tables and views as a read of them at it has them: the listing session registers each that was there then
     // and that its reader may read, read at the moment (`query::session_reading`, `past::table`, a view's `view_at` plan),
@@ -1005,7 +1005,7 @@ async fn others(lake: &Lake, here: &str, user: &str, columns: bool, scope: &crat
         }
         let Some(then) = read.as_ref().and_then(|c| c.catalog(name)) else { continue };
         let attached = (m.of != home).then_some(m.of.as_str());
-        let mut l = lakes(&of, user, columns, false, scope, attached).await?;
+        let mut l = lakes(&of, user, columns, false, texts, scope, attached).await?;
         let mut rels = vec![];
         for mut r in std::mem::take(&mut l.rels) {
             let Some(provider) = (match then.schema(&r.schema) {
@@ -2718,22 +2718,24 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     let columns = ["pg_attribute", "pg_constraint", "pg_description", "columns", "column_privileges"].iter().any(|w| words.contains(w));
     // (and the log's rows only for SQL that sizes tables: they cost a read of the log tail's entries)
     let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| code.contains(w));
+    // (and stored texts said as the session's path reads them only for SQL that shows one: where that hides public's names, each is parsed)
+    let texts = TEXTS.iter().any(|w| words.contains(w));
     // (under `USE` of an attached lake, its catalog is shown, as Postgres shows the connection's database's: its tables,
     // and its name as `table_catalog` and `current_database`'s row; the list of databases stays this node's)
     let (mut l, other) = match crate::path::current(lake, &scope) {
         Some(p) if p.database() != p.here => {
             let db = p.database();
             let shown = crate::ddl::database(lake, db).await?.ok_or_else(|| anyhow::anyhow!("no database {db}"))?;
-            let mut l = lakes(&shown, user, columns, counts, &scope, Some(db)).await?;
+            let mut l = lakes(&shown, user, columns, counts, texts, &scope, Some(db)).await?;
             l.database = db.to_string(); // (the name it is attached by here, not its own lake's folder's)
             l.databases = std::iter::once(crate::ddl::lake_name(lake)).chain(lake.attached.read().unwrap().iter().map(|(n, _)| n.clone())).collect();
             (l, Some(shown))
         }
-        _ => (lakes(lake, user, columns, counts, &scope, None).await?, None),
+        _ => (lakes(lake, user, columns, counts, texts, &scope, None).await?, None),
     };
     crate::query::mark("catalog's relations listed");
     if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
-        l.others = others(lake, &l.database, user, columns, &scope).await?; // (the other databases a session reads by name: `Other`)
+        l.others = others(lake, &l.database, user, columns, texts, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
     if ["pg_proc", "pondra_regproc", "pondra_regprocedure", "to_regproc", "to_regprocedure"].iter().any(|w| words.contains(w)) || (words.contains(PG_INFO) && ["routines", "parameters"].iter().any(|t| words.contains(t))) {
         l.functions = functions(ctx, lake, &l).await?;
@@ -2822,6 +2824,11 @@ fn register_signals(ctx: &SessionContext, lake: &Lake, scope: crate::rights::Sco
 }
 
 const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information_schema` to itself)
+
+/// The catalog's tables, `information_schema`'s and the functions that show a stored text: a view's query, a DEFAULT, a CHECK, an index's
+/// key, a function's body or its parameters' defaults.
+const TEXTS: [&str; 16] = ["pg_attrdef", "pg_constraint", "pg_indexes", "pg_matviews", "pg_proc", "pg_views", "columns", "parameters", "routines", "views",
+    "pg_get_constraintdef", "pg_get_function_arguments", "pg_get_function_sqlbody", "pg_get_functiondef", "pg_get_indexdef", "pg_get_viewdef"];
 
 /// The session's functions as DataFusion's own `information_schema` lists them (`Functions`): the statement's session
 /// registered every one (`engine::Calls::every`: it names `information_schema` or `pg_proc`).
