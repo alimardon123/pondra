@@ -263,3 +263,43 @@ SELECT a, (s).x AS k FROM past WHERE a > 0 ORDER BY 1
 ----
 2 8
 3 7
+
+# A key read from two of the tables joined, where one of the two is joined with the third first (by `m`): the key was no
+# join's then, and dropped, so the rows it refuses were answered (12-22; each answer is Postgres 16's).
+statement ok
+CREATE TABLE of_m (m INT, k INT)
+
+statement ok
+INSERT INTO of_m VALUES (1, 1), (3, 2), (4, 7), (NULL, NULL)
+
+statement ok
+CREATE TABLE of_k (k INT, y TEXT)
+
+statement ok
+INSERT INTO of_k VALUES (1, 'r1'), (3, 'r3'), (3, 'r3b'), (7, 'r7')
+
+statement ok
+CREATE TABLE of_both (k INT, m INT)
+
+statement ok
+INSERT INTO of_both VALUES (1, 1), (3, 3), (4, 4), (7, NULL)
+
+query IIT
+SELECT d.m, d.k, r.y FROM of_m d JOIN (of_k r JOIN of_both c ON r.k = c.k) ON d.m = c.m AND d.k = COALESCE(r.k, c.k) ORDER BY 1, 3
+----
+1 1 r1
+
+query IIT
+SELECT m, k, y FROM of_m JOIN (of_k FULL JOIN of_both USING (k)) USING (m, k) WHERE y >= 'r' ORDER BY m, y
+----
+1 1 r1
+
+query IIT
+SELECT d.m, d.k, r.y FROM of_m d, of_k r, of_both c WHERE r.k = c.k AND d.m = c.m AND d.k = r.k + c.k - c.k ORDER BY 1, 3
+----
+1 1 r1
+
+query I
+SELECT count(*) FROM (of_k r CROSS JOIN of_both c) JOIN of_m d ON d.k = r.k + c.k AND d.m = c.m
+----
+2

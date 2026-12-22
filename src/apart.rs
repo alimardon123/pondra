@@ -6,7 +6,10 @@
 //! NOT DISTINCT FROM`, `<=>`, and those `frugal` makes) beside a plain `=` then matched the other's NULLs too, or neither's:
 //! `t x JOIN t y ON x.k IS NOT DISTINCT FROM y.k WHERE x.v = y.v` paired the rows whose `v` is NULL, and a DELETE by
 //! such a query took rows it must not (12-22). Those joins are set aside while the rule runs, and it runs on each of
-//! their sides by itself.
+//! their sides by itself. The rule also joins the tables it gathered in an order of its own, and a key read from two of
+//! them (`d JOIN (r JOIN c ON r.k = c.k) ON d.m = c.m AND d.k = COALESCE(r.k, c.k)`, as a chain of FULL joins `USING (k)` has)
+//! is no join's key once one of the two is joined with a third: it was dropped, and rows it refuses were answered
+//! (12-22). Such a key is a filter of its join then, which the rule keeps.
 //!
 //! `Equals`: `extract_equijoin_predicate` makes a key of each `=` in a join's filter. A join whose NULLs match keeps that word
 //! for all its keys, so an `=` that comes down to it from a WHERE, a pass after its own keys were made, matched NULLs too:
@@ -93,8 +96,47 @@ impl OptimizerRule for CrossJoins {
             }))?.data,
             false => plan,
         };
-        around(plan, |p| nulls_match(p) == Some(true), &|p| self.0.rewrite(p, config))
+        around(plan, |p| nulls_match(p) == Some(true), &|p| {
+            let keys = keys_of_two(&p);
+            if keys.is_empty() {
+                return self.0.rewrite(p, config);
+            }
+            let out = self.0.rewrite(p.clone(), config)?;
+            let mut kept = keys_of_two(&out.data);
+            let lost: Vec<_> = keys.into_iter().filter(|(l, r)| match kept.iter().position(|(a, b)| (a, b) == (l, r) || (b, a) == (l, r)) {
+                Some(at) => { kept.swap_remove(at); false }
+                None => true,
+            }).collect();
+            if lost.is_empty() {
+                return Ok(out);
+            }
+            let filtered = plans_down(p, &mut |p| Ok(match p {
+                LogicalPlan::Join(mut j) if j.join_type == JoinType::Inner && j.on.iter().any(|key| lost.contains(key)) => {
+                    let (gone, on): (Vec<_>, Vec<_>) = std::mem::take(&mut j.on).into_iter().partition(|key| lost.contains(key));
+                    j.on = on;
+                    j.filter = gone.into_iter().map(|(l, r)| l.eq(r)).chain(j.filter.take()).reduce(Expr::and);
+                    Transformed::yes(LogicalPlan::Join(j))
+                }
+                p => Transformed::no(p),
+            }))?;
+            self.0.rewrite(filtered.data, config)
+        })
     }
+}
+
+/// The keys of `plan`'s inner joins of which a side is worked out of two columns or more.
+fn keys_of_two(plan: &LogicalPlan) -> Vec<(Expr, Expr)> {
+    let of_two = |e: &Expr| !matches!(e, Expr::Column(_)) && e.column_refs().len() > 1;
+    let mut keys = vec![];
+    any_step(plan, &mut |p| {
+        if let LogicalPlan::Join(j) = p {
+            if j.join_type == JoinType::Inner {
+                keys.extend(j.on.iter().filter(|(l, r)| of_two(l) || of_two(r)).cloned());
+            }
+        }
+        false
+    });
+    keys
 }
 
 /// Of an inner join whose NULL keys match each other, whether it has keys.
@@ -274,6 +316,23 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         }).unwrap();
         assert_eq!(keyed, 2, "{out}");
+    }
+
+    /// A key read from two of the tables joined is still asked for, whichever order the rule joins them in: `d` is joined
+    /// with `c` first here, by `m`, so no join has `r` and `c` on one side for the key.
+    #[test]
+    fn a_key_of_two_tables_is_kept() {
+        let join = |l: Arc<LogicalPlan>, r: Arc<LogicalPlan>, on| Arc::new(LogicalPlan::Join(Join::try_new(l, r, on, None, JoinType::Inner, JoinConstraint::On, NullEquality::NullEqualsNothing, false).unwrap()));
+        let of_both = col("r.k") + col("c.k");
+        let plan = join(scan("d", &["m", "k"]), join(scan("r", &["k"]), scan("c", &["k", "m"]), vec![(col("r.k"), col("c.k"))]), vec![(col("d.m"), col("c.m")), (col("d.k"), of_both.clone())]);
+        let rule = CrossJoins(Arc::new(datafusion::optimizer::eliminate_cross_join::EliminateCrossJoin::new()));
+        let out = rule.rewrite(plan.as_ref().clone(), &OptimizerContext::new()).unwrap().data;
+        let asked = any_step(&out, &mut |p| any_expr(p, &mut |e| *e == of_both));
+        assert!(asked, "{out}");
+        // (where the two are joined first, it is a key as it was)
+        let plan = join(join(scan("r", &["k"]), scan("c", &["k", "m"]), vec![(col("r.k"), col("c.k"))]), scan("d", &["m", "k"]), vec![(of_both, col("d.k"))]);
+        let out = rule.rewrite(plan.as_ref().clone(), &OptimizerContext::new()).unwrap().data;
+        assert_eq!(keys_of_two(&out).len(), 1, "{out}");
     }
 
     /// A union's side left without a column the first one has: the plan goes on as it was, and answers.
