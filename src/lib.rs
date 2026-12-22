@@ -54,6 +54,7 @@ use pondra_base::{array_query, interval_math, row_values};
 use pondra_base::balanced;
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
+mod kept_order;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
@@ -178,7 +179,6 @@ mod zeros_in;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
-mod wrap_order;
 mod held;
 mod keys_below;
 mod same_names;

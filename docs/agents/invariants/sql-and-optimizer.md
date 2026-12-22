@@ -293,13 +293,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
    sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
    so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
-486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
-   or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
-   column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because
-   DataFusion drops a derived table's ORDER BY without a LIMIT. q keeps its own, so its LIMIT takes the same rows. Left as
-   it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
-   q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
-   alone), before `past_names`. `cargo test --lib wrap_order`
+486. **A subquery's ORDER BY holds for what reads its rows in turn** (`kept_order.rs`). DataFusion's planner drops it
+   (`enable_subquery_sort_elimination`, off in `optimize::config`), and nothing below asks for an order nobody said. `kept`
+   reads each statement's and each view's plan as it is made (`engine::planned_in`): the statement's own answer through
+   projections, filters and aliases keeps its sort, and so do a LIMIT's rows; `array_agg`, `string_agg`, `first`, `row_number()
+   OVER ()`, `lag`, a `DISTINCT ON` that say no order of their own are given the subquery's keys (`carried`: one it doesn't
+   select under `__pondra_order_N`); every other sort is dropped, as before. A new aggregate that takes its rows in turn goes
+   in `IN_TURN`. `cargo test --lib kept_order::`, tests/forms/kept_order.slt
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN

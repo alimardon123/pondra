@@ -207,6 +207,7 @@ json_rows engine
 keys_below engine
 same_names engine
 kept engine
+kept_order engine
 refusals engine
 lateral engine
 lateral_join engine
@@ -304,7 +305,6 @@ versions engine
 views engine
 view_clauses engine
 with_writes engine
-wrap_order engine
 write engine
 write_outside engine
 writer engine

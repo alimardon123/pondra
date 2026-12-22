@@ -34,6 +34,7 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     let user = crate::env::get("PONDRA_SQL_OPTIONS").unwrap_or_default();
     let defaults = format!("datafusion.sql_parser.parse_float_as_decimal=true,\
         datafusion.sql_parser.collect_spans=true,\
+        datafusion.sql_parser.enable_subquery_sort_elimination=false,\
         datafusion.execution.time_zone=+00:00,\
         datafusion.optimizer.hash_join_single_partition_threshold=134217728,\
         datafusion.optimizer.hash_join_single_partition_threshold_rows=4194304,\
@@ -45,6 +46,7 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     // ambiguous name or an unknown function says where the name stood (`engine::spot`), as its error for an unknown table
     // already did. TPC-DS's 99 planned in 4.74 s without it and 4.76 s with it, each the best of 14 EXPLAINs over HTTP; the
     // largest plan, q04, took 149 to 152 ms (+2%), the rest moved both ways within noise)
+    // (enable_subquery_sort_elimination: a subquery's ORDER BY is `kept_order`'s to keep or to drop)
     // (the perfect hash join's: a join on one integer key whose build side's keys span under 262,144
     // values looks them up in an array of that span, at most 1 MB, however few they are; DataFusion's
     // 1,024 kept TPC-H q17's 204 parts, spread over 200,000 keys, in a hash table, and its 6 M probes
