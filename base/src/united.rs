@@ -1,13 +1,41 @@
 //! The one type that values of several types take where they become one column or one list, or meet in a list's search
-//! (`united`): DataFusion's, with a DOUBLE or a REAL where it meets a DECIMAL, as in Postgres and DuckDB. DataFusion took a
-//! DECIMAL(30, 15) there, which rounds a small float to 15 places and refuses NaN and a large one.
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
+//! (`united`): DataFusion's, with a DOUBLE or a REAL where it meets a DECIMAL, and a TIMESTAMP where it meets a DATE, as in
+//! Postgres and DuckDB (`won`). DataFusion took a DECIMAL(30, 15) for the first, which rounds a small float to 15 places and
+//! refuses NaN and a large one, and a TIMESTAMP in nanoseconds with no zone for the second (`moment`). `beside`: what each
+//! of them is cast to where they are compared.
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use std::sync::Arc;
 
 /// The type `types` unite as, None where they don't.
-pub fn united(types: &[DataType]) -> Option<DataType> {
-    type_union_resolution(types).map(|t| floated(&t, &types.iter().collect::<Vec<_>>()))
+pub fn united(types: &[DataType]) -> Option<DataType> { type_union_resolution(types).map(|t| widest(&t, &types.iter().collect::<Vec<_>>())) }
+
+/// The type `types` unite as where it isn't DataFusion's own.
+pub fn won(types: &[DataType]) -> Option<DataType> {
+    let theirs = type_union_resolution(types)?;
+    Some(widest(&theirs, &types.iter().collect::<Vec<_>>())).filter(|ours| *ours != theirs)
+}
+
+/// What a value of each type is cast to where it is compared with values of the others among `types`, or added to one: a
+/// DECIMAL beside a float to a DOUBLE, a DATE beside a TIMESTAMP to that (`moment`), and a list, a struct or a map to the
+/// type they are one in (`won`). None: as it is.
+pub fn beside(types: &[DataType]) -> impl Fn(&DataType) -> Option<DataType> {
+    let one = if types.iter().any(DataType::is_nested) { won(types) } else { None };
+    let float = types.iter().any(DataType::is_floating);
+    let moment = moment(types.iter());
+    move |t| match t {
+        t if one.is_some() => one.clone().filter(|one| one != t && !t.is_null()),
+        t if t.is_decimal() && float => Some(DataType::Float64),
+        DataType::Date32 | DataType::Date64 => moment.clone(),
+        _ => None,
+    }
+}
+
+/// Whether a value of type `t` wins over another's type where the two meet, or holds one that does: a float over a DECIMAL,
+/// a TIMESTAMP over a DATE.
+pub fn wins(t: &DataType) -> bool {
+    let wins = |t: &DataType| t.is_floating() || matches!(t, DataType::Timestamp(..));
+    wins(t) || t.is_nested() && crate::nested::holds(t, &wins)
 }
 
 /// A list's and a value's types where the value is one of its items, or is looked for among them: a list of the type the
@@ -25,13 +53,14 @@ pub fn items(t: &DataType) -> Option<&FieldRef> {
     }
 }
 
-/// `united`, the type `types` unite as, with each DECIMAL where a float is among `types` (or at the same place inside their
-/// lists, structs or maps) the widest of those floats.
-pub fn floated(united: &DataType, types: &[&DataType]) -> DataType {
-    let part = |f: &FieldRef, types: Vec<&DataType>| -> FieldRef { Arc::new(f.as_ref().clone().with_data_type(floated(f.data_type(), &types))) };
+/// `united`, the type DataFusion unites `types` as, with each DECIMAL where a float is among `types` (or at the same place inside
+/// their lists, structs or maps) the widest of those floats, and each TIMESTAMP where a DATE is among them their `moment`.
+pub fn widest(united: &DataType, types: &[&DataType]) -> DataType {
+    let part = |f: &FieldRef, types: Vec<&DataType>| -> FieldRef { Arc::new(f.as_ref().clone().with_data_type(widest(f.data_type(), &types))) };
     let list = |f: &FieldRef| part(f, types.iter().filter_map(|t| items(t)).map(|f| f.data_type()).collect());
     match united {
         t if t.is_decimal() => types.iter().filter(|t| t.is_floating()).max_by_key(|t| t.primitive_width()).map_or_else(|| t.clone(), |f| (*f).clone()),
+        DataType::Timestamp(..) => moment(types.iter().copied()).unwrap_or_else(|| united.clone()),
         DataType::List(f) => DataType::List(list(f)),
         DataType::LargeList(f) => DataType::LargeList(list(f)),
         DataType::FixedSizeList(f, n) => DataType::FixedSizeList(list(f), *n),
@@ -44,6 +73,15 @@ pub fn floated(united: &DataType, types: &[&DataType]) -> DataType {
     }
 }
 
+/// The type a DATE is read as beside the TIMESTAMPs of `types`: of the finest unit among them, in the zone of the one that has
+/// one. DataFusion took nanoseconds, which end at 1677 and 2262, so `valid_to > day` was refused where one is '9999-12-31',
+/// an open version's end. None where there is no DATE among them, or no TIMESTAMP.
+fn moment<'a>(types: impl Iterator<Item = &'a DataType> + Clone) -> Option<DataType> {
+    types.clone().find(|t| matches!(t, DataType::Date32 | DataType::Date64))?;
+    let stamps = types.filter_map(|t| match t { DataType::Timestamp(u, z) => Some((*u, z)), _ => None });
+    Some(DataType::Timestamp(stamps.clone().map(|(u, _)| u).max()?, stamps.into_iter().find_map(|(_, z)| z.clone())))
+}
+
 /// The type of the field of `fields` that goes with `f`, the one at `i`: the one of its name, or at its place.
 fn placed<'a>(fields: &'a Fields, f: &Field, i: usize) -> Option<&'a DataType> {
     fields.iter().find(|g| g.name() == f.name()).or_else(|| fields.get(i)).map(|g| g.data_type())
@@ -52,6 +90,26 @@ fn placed<'a>(fields: &'a Fields, f: &Field, i: usize) -> Option<&'a DataType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_date_beside_a_timestamp_takes_its_unit_and_its_zone() {
+        use DataType::Date32;
+        let at = |u, zone: Option<&str>| DataType::Timestamp(u, zone.map(Into::into));
+        let micros = at(TimeUnit::Microsecond, None);
+        let one = |types: &[DataType]| united(types).unwrap();
+        assert_eq!(one(&[micros.clone(), Date32]), micros);
+        assert_eq!(one(&[Date32, at(TimeUnit::Second, None), at(TimeUnit::Millisecond, None)]), at(TimeUnit::Millisecond, None));
+        assert_eq!(one(&[at(TimeUnit::Microsecond, Some("UTC")), Date32]), at(TimeUnit::Microsecond, Some("UTC")));
+        assert_eq!(one(&[at(TimeUnit::Nanosecond, None), Date32]), at(TimeUnit::Nanosecond, None));
+        assert_eq!(one(&[Date32, Date32]), Date32);
+        let list = |t: &DataType| DataType::new_list(t.clone(), true);
+        assert_eq!(one(&[list(&Date32), list(&micros)]), list(&micros));
+        let cast = beside(&[Date32, micros.clone(), DataType::Int64]);
+        assert_eq!([cast(&Date32), cast(&micros), cast(&DataType::Int64)], [Some(micros.clone()), None, None]);
+        assert_eq!(beside(&[Date32, DataType::Int64])(&Date32), None);
+        assert_eq!(beside(&[DataType::Float32, DataType::Decimal128(5, 2)])(&DataType::Decimal128(5, 2)), Some(DataType::Float64));
+        assert_eq!(beside(&[list(&Date32), list(&micros), DataType::Null])(&list(&Date32)), Some(list(&micros)));
+    }
 
     #[test]
     fn a_float_wins_over_a_decimal_at_any_depth() {
