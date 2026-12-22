@@ -316,7 +316,7 @@ pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
 fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     let mut rules = Analyzer::new().rules;
     let at = rules.iter().position(|r| r.name() == "type_coercion").unwrap_or(0);
-    let readers = crate::registry::get().find::<crate::casts::CastReaders>().map(|r| r.0.clone()).unwrap_or_default();
+    let readers = std::iter::once(crate::quoted::IN_LISTS).chain(crate::registry::get().find::<crate::casts::CastReaders>().into_iter().flat_map(|r| r.0.iter().copied())).collect();
     let before: Vec<Arc<dyn Looks>> = vec![
         Arc::new(WholeLiterals), // (first: FloatsWin and type coercion see whole decimals)
         Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
@@ -888,17 +888,21 @@ impl Looks for FloatsWin {
 
     // (its look finds any function or aggregate, whose type it can't tell, so it often runs and changes nothing)
     fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
+        // (a step whose columns changed type is under others: each looked at after it is typed again first, or `f = 1.5` two
+        // steps over a VALUES whose `f` became a DOUBLE still compared two decimals)
+        let mut retyped = false;
         plans_told(plan, &mut |plan| {
-            if !wants(self, &plan, config) {
-                return Ok(Transformed::no(plan)); // (most steps of most queries: no float can meet anything there)
+            let plan = if retyped && !plan.inputs().is_empty() { Transformed::yes(settled(plan)?) } else { Transformed::no(plan) };
+            if !wants(self, &plan.data, config) {
+                return Ok(plan); // (most steps of most queries: no float can meet anything there)
             }
-            let plan = match plan {
-                LogicalPlan::Union(u) => union_floats(u)?,
-                LogicalPlan::Join(j) => join_floats(j)?,
-                LogicalPlan::Values(v) => values_floats(v)?,
-                plan => Transformed::no(plan),
-            };
-            plan.transform_data(|plan| {
+            let plan = plan.transform_data(|plan| match plan {
+                LogicalPlan::Union(u) => union_floats(u),
+                LogicalPlan::Join(j) => join_floats(j),
+                LogicalPlan::Values(v) => values_floats(v),
+                plan => Ok(Transformed::no(plan)),
+            })?;
+            let plan = plan.transform_data(|plan| {
                 let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
                 if let LogicalPlan::TableScan(ts) = &plan {
                     schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?);
@@ -909,7 +913,9 @@ impl Looks for FloatsWin {
                     Ok(expr_up(e, &mut |e| expr_floats(e, &schema))?.update_data(|e| name.restore(e)))
                 })?;
                 if t.transformed { t.map_data(settled) } else { Ok(t) } // (a node above reads the types its columns have now)
-            })
+            })?;
+            retyped |= plan.transformed;
+            Ok(plan)
         })
     }
 }

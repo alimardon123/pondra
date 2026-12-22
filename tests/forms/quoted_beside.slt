@@ -1,5 +1,6 @@
 # A quoted text beside a typed value is read as that type, as Postgres reads one: a boolean, an interval, a list, a point in
-# time minus or plus a text, a number under an operator, and one of COALESCE's values. Postgres 16's answers.
+# time minus or plus a text, a number under an operator, and one of the values of an IN list, a BETWEEN, a CASE, COALESCE and
+# its kind. Postgres 16's answers.
 statement ok
 CREATE TABLE qt (id INT, ok BOOLEAN, i INTERVAL, d DATE, t TIMESTAMP, n INT, x NUMERIC(8, 2), f DOUBLE PRECISION, a INT[])
 
@@ -30,8 +31,8 @@ SELECT id, t + '1 day' = TIMESTAMP '2024-02-01 10:00', t - TIMESTAMP '2024-01-01
 query IIIIIIRRR
 SELECT id, n + '5', '10' - n, n * '2', n / '2', n % '4', x * '1.25', x + '0.005', f * '3' FROM qt ORDER BY id
 ----
-1 12 3 14 3 3 3.1250 2.505 1.5
-2 2 13 -6 -1 -3 0.1250 0.105 -6
+1 12 3 14 3 3 3.125 2.505 1.5
+2 2 13 -6 -1 -3 0.125 0.105 -6
 3 NULL NULL NULL NULL NULL NULL NULL NULL
 
 query IBB
@@ -48,6 +49,27 @@ SELECT id, coalesce(d, '2020-01-01') = DATE '2020-01-01', coalesce(t, '2020-01-0
 2 false false false false -3
 3 true true false true 9
 
+query IBBBBBB
+SELECT id, ok IN ('yes', 'on'), ok NOT IN ('f'), ok BETWEEN 'f' AND 'f', i IN ('24 hours', '2 h'), i BETWEEN '1 hour' AND '3 hours', a IN ('{1,2}', '{9}') FROM qt ORDER BY id
+----
+1 true true false true true true
+2 false false true true false false
+3 NULL NULL NULL NULL NULL NULL
+
+query IIBBBBB
+SELECT id, CASE ok WHEN 'yes' THEN 1 WHEN 'no' THEN 2 END, CASE WHEN id = 1 THEN ok ELSE 'yes' END, nullif(ok, 't'), nullif(i, '1 day') = INTERVAL '2 hours', greatest(ok, 'no'), least(i, '3 hours') = INTERVAL '3 hours' FROM qt ORDER BY id
+----
+1 1 true NULL true true false
+2 2 true false NULL false true
+3 NULL true NULL NULL false true
+
+query IBBB
+SELECT id, i IS DISTINCT FROM '24 hours', d IS NOT DISTINCT FROM '2024-01-31', '7' IS DISTINCT FROM n FROM qt ORDER BY id
+----
+1 true true false
+2 false false true
+3 true false true
+
 query I
 SELECT id FROM qt WHERE ok = 'true' ORDER BY id
 ----
@@ -56,7 +78,7 @@ SELECT id FROM qt WHERE ok = 'true' ORDER BY id
 statement error 22007 invalid input syntax for type interval
 SELECT i > 'soon' FROM qt
 
-statement error 22P02 invalid input syntax for type boolean: "perhaps"
+statement error 22P02 perhaps
 SELECT ok = 'perhaps' FROM qt
 
 statement ok

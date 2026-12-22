@@ -1,16 +1,17 @@
 //! A quoted text beside a value of a type is read as that type, as Postgres reads an `unknown` and DuckDB a string literal: `ok =
-//! 'yes'`, `took > '3 hours'`, `at + '1 day'`, `n + '5'`, `coalesce(day, '2024-01-01')`. DataFusion refuses these. What the
+//! 'yes'`, `took > '3 hours'`, `at + '1 day'`, `n + '5'`, `ok IN ('yes')`, `coalesce(day, '2024-01-01')`. DataFusion refuses these. What the
 //! other side is decides, by Postgres's rules (`meant`); a value of type text is never read so (`x::text`, a text column),
-//! but in COALESCE, whose types alone are seen (`coalesce`).
+//! but in COALESCE and its kind, whose types alone are seen (`register`).
 //!
 //! A comparison with a number, a date or a time is DataFusion's own, with an INET's `column_sql::Compared`'s, and with a bytea's
 //! `pg_bytea::beside`'s.
-use datafusion::arrow::datatypes::{DataType, IntervalUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{cast, ColumnarValue, Documentation, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
-use datafusion::arrow::datatypes::FieldRef;
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use std::sync::Arc;
 
@@ -93,21 +94,72 @@ fn decimal(s: &str) -> Option<ScalarValue> {
     Some(ScalarValue::Decimal128(Some(if s.starts_with('-') { -v } else { v }), number.len() as u8, fraction.len() as i8))
 }
 
-/// `coalesce`, a text among its values read as the type the others have, where DataFusion finds the two no type:
-/// `coalesce(day, '2024-01-01')`. (Its arguments' types are all it is told, so a text column is read so too, and a text that
-/// isn't a date is refused by its value.)
-pub fn coalesce() -> ScalarUDF {
-    ScalarUDF::new_from_impl(Coalesce { inner: datafusion::functions::core::coalesce(), signature: Signature::user_defined(Volatility::Immutable) })
+/// The values of an IN list, a BETWEEN, a CASE or a call that are of one type with each other: a CASE's answers are apart from
+/// what it compares.
+pub(crate) fn alike(e: &mut Expr) -> Vec<Vec<&mut Expr>> {
+    match e {
+        Expr::BinaryExpr(b) => vec![vec![&mut b.left, &mut b.right]],
+        Expr::InList(l) => vec![std::iter::once(l.expr.as_mut()).chain(&mut l.list).collect()],
+        Expr::Between(b) => vec![vec![&mut b.expr, &mut b.low, &mut b.high]],
+        Expr::Case(c) => {
+            let (whens, mut answers): (Vec<&mut Expr>, Vec<&mut Expr>) = c.when_then_expr.iter_mut().map(|(w, t)| (w.as_mut(), t.as_mut())).unzip();
+            answers.extend(c.else_expr.as_deref_mut());
+            vec![c.expr.as_deref_mut().into_iter().chain(whens).collect(), answers]
+        }
+        Expr::ScalarFunction(f) => vec![f.args.iter_mut().collect()], // (of one type: COALESCE and its kind)
+        _ => vec![],
+    }
+}
+
+/// A quoted text in an IN list, a BETWEEN or a CASE beside a boolean, an interval or a list: read as one before type
+/// coercion, which finds the two no type (`ok IN ('yes')`, `i BETWEEN '1 hour' AND '2 days'`). In `TextCasts`' walk.
+pub(crate) const IN_LISTS: crate::casts::CastReader = crate::casts::CastReader { takes: listed, read };
+
+fn listed(e: &Expr) -> bool {
+    match e {
+        Expr::InList(l) => l.list.iter().any(|e| quoted(e).is_some()),
+        Expr::Between(b) => quoted(&b.low).is_some() || quoted(&b.high).is_some(),
+        Expr::Case(c) => c.when_then_expr.iter().flat_map(|(w, t)| [w, t]).chain(&c.else_expr).any(|e| quoted(e).is_some()),
+        _ => false,
+    }
+}
+
+fn read(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if !listed(&e) {
+        return Ok(Transformed::no(e));
+    }
+    let mut any = false;
+    for group in alike(&mut e) {
+        let Some(t) = group.iter().filter(|e| quoted(e).is_none()).find_map(|e| e.get_type(schema).ok().filter(|t| !t.is_null())) else { continue };
+        for e in group {
+            if let Some(value) = quoted(e).and_then(|text| meant(&BinaryOperator::Eq, text, &t, false)) {
+                *e = value;
+                any = true;
+            }
+        }
+    }
+    Ok(if any { Transformed::yes(e) } else { Transformed::no(e) })
+}
+
+/// `coalesce`, `nullif`, `greatest` and `least`, a text among their values read as the type the others have, where DataFusion
+/// finds the two no type: `coalesce(day, '2024-01-01')`. (Their arguments' types are all they are told, so a text column is
+/// read so too, and a text that isn't a date is refused by its value.)
+pub fn register(ctx: &datafusion::prelude::SessionContext) {
+    use datafusion::execution::FunctionRegistry;
+    for name in ["coalesce", "nullif", "greatest", "least"] {
+        let inner = ctx.udf(name).expect("DataFusion's own");
+        ctx.register_udf(ScalarUDF::new_from_impl(Beside { inner, signature: Signature::user_defined(Volatility::Immutable) }));
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct Coalesce {
+struct Beside {
     inner: Arc<ScalarUDF>,
     signature: Signature,
 }
 
-impl ScalarUDFImpl for Coalesce {
-    fn name(&self) -> &str { "coalesce" }
+impl ScalarUDFImpl for Beside {
+    fn name(&self) -> &str { self.inner.name() }
     fn signature(&self) -> &Signature { &self.signature }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
@@ -117,7 +169,9 @@ impl ScalarUDFImpl for Coalesce {
     fn short_circuits(&self) -> bool { self.inner.short_circuits() }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { self.inner.invoke_with_args(args) }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        self.inner.coerce_types(types).or_else(|refusal| {
+        let fields: Vec<FieldRef> = types.iter().map(|t| Arc::new(Field::new("x", t.clone(), true))).collect();
+        let own = fields_with_udf(&fields, self.inner.as_ref()).map(|fields| fields.iter().map(|f| f.data_type().clone()).collect());
+        own.or_else(|refusal| {
             let others: Vec<DataType> = types.iter().filter(|t| !t.is_null() && !crate::leaves::is_text(t)).cloned().collect();
             match crate::united::united(&others) {
                 Some(t) if others.len() < types.len() => Ok(vec![t; types.len()]),

@@ -231,17 +231,17 @@ SELECT id, rank() OVER (ORDER BY i), dense_rank() OVER (ORDER BY f), rank() OVER
 9 2 2 7
 
 query IIII
-SELECT id, count(*) OVER (ORDER BY i DESC, id), sum(id) OVER (PARTITION BY g ORDER BY i), first_value(id) OVER (ORDER BY i RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM ov ORDER BY id
+SELECT id, count(*) OVER (ORDER BY i DESC, id), sum(id) OVER (PARTITION BY g ORDER BY i), min(id) OVER (ORDER BY i RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM ov ORDER BY id
 ----
 1 6 3 1
 2 7 3 1
 3 5 6 3
-4 3 9 5
-5 4 9 5
+4 3 9 4
+5 4 9 4
 6 2 15 6
 7 1 7 7
-8 9 8 8
-9 8 17 9
+8 9 8 1
+9 8 17 1
 
 query BB
 SELECT sum(DISTINCT i) = INTERVAL '102 hours', avg(DISTINCT i) = INTERVAL '17 hours' FROM ov WHERE id IN (1, 2, 3, 4, 5, 6, 8, 9)

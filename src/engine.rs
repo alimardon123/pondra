@@ -466,7 +466,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::sql_order::register(&ctx); // max and min whose order is SQL's (a NaN in a group), pondra_order_key(x): what a query compares and sorts by
     pondra_base::any_of::functions().into_iter().for_each(|f| ctx.register_udf(f)); // pondra_any(x, list, op), pondra_all: x op ANY(list) and x op ALL(list)
-    ctx.register_udf(crate::quoted::coalesce()); // coalesce, a quoted text among its values read as their type
+    crate::quoted::register(&ctx); // coalesce, nullif, greatest and least: a quoted text among their values read as their type
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
     ctx.register_udf(crate::pg_regex::substring()); // pondra_substring(x, p): substring(x FROM p), planned in Substrings below
     crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
