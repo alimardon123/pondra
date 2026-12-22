@@ -72,6 +72,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps",
+    "make_interval",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -3462,6 +3463,27 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("last", 1) => f.name = ObjectName::from(vec![Ident::new("last_value")]),
                 ("approx_count_distinct", 1) => f.name = ObjectName::from(vec![Ident::new("approx_distinct")]),
                 ("mode", 1) => f.name = ObjectName::from(vec![Ident::new("spark_mode")]), // (the most frequent value, the least of a tie)
+                // (Postgres's `make_interval(days => 5, hours => 2)`: each part in its place, 0 where it is left out)
+                ("make_interval", _) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
+                    const PARTS: [&str; 7] = ["years", "months", "weeks", "days", "hours", "mins", "secs"];
+                    let FunctionArguments::List(l) = &mut f.args else { unreachable!() };
+                    let (mut parts, mut by_name): ([Option<FunctionArgExpr>; 7], bool) = Default::default();
+                    for (i, x) in std::mem::take(&mut l.args).into_iter().enumerate() {
+                        let (place, value) = match x {
+                            FunctionArg::Named { name, arg, .. } => {
+                                by_name = true;
+                                (PARTS.iter().position(|p| *p == ident(&name)), arg)
+                            }
+                            FunctionArg::Unnamed(arg) if !by_name => (Some(i), arg),
+                            _ => (None, FunctionArgExpr::Wildcard),
+                        };
+                        match place.and_then(|i| parts.get_mut(i)).filter(|part| part.is_none()) {
+                            Some(part) => *part = Some(value),
+                            None => return Err(crate::codes::coded("42883", format!("make_interval takes its parts in order, then by name, each once: {}", PARTS.join(", ")))),
+                        }
+                    }
+                    l.args = parts.into_iter().map(|p| FunctionArg::Unnamed(p.unwrap_or_else(|| FunctionArgExpr::Expr(number(0))))).collect();
+                }
                 ("list_value" | "list_pack", _) => f.name = ObjectName::from(vec![Ident::new("make_array")]),
                 ("list_min" | "list_avg" | "list_product", 1) => f.name = ObjectName::from(vec![Ident::new(n.replacen("list_", "array_", 1))]),
                 // (DuckDB's sum and mean in floating point, a DOUBLE answer: its FILTER, OVER and DISTINCT kept)
@@ -5380,6 +5402,11 @@ mod tests {
         assert_eq!(call("strptime('01/03/2026', '%d/%m/%Y')").unwrap(), "duck_strptime('01/03/2026', '%d/%m/%Y')");
         assert_eq!(call("epoch(ts)").unwrap(), "date_part('epoch', ts)");
         assert_eq!(call("split(tags, ',')").unwrap(), "string_split(tags, ',')");
+        assert_eq!(call("make_interval(1, days => 5, \"secs\" := x)").unwrap(), "make_interval(1, 0, 0, 5, 0, 0, x)");
+        assert_eq!(call("make_interval(1, 2)").unwrap(), "make_interval(1, 2)");
+        for wrong in ["make_interval(dayz => 5)", "make_interval(1, years => 5)", "make_interval(days => 5, days => 6)", "make_interval(days => 5, 3)"] {
+            assert!(call(wrong).unwrap_err().to_string().contains("make_interval takes its parts"), "{wrong}");
+        }
         assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
         assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, ('(' || p || ')'))[1], CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
         // (DuckDB's options in the third place, and its names of groups for a struct)
