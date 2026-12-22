@@ -157,14 +157,6 @@ fn fold(e: &Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
     }
 }
 
-/// The text of a string constant, of any of DataFusion's string types.
-fn text(v: &ScalarValue) -> Option<&str> {
-    match v {
-        ScalarValue::Utf8(s) | ScalarValue::Utf8View(s) | ScalarValue::LargeUtf8(s) => s.as_deref(),
-        _ => None,
-    }
-}
-
 /// Each value cast to its column's type where the column is a DOUBLE, REAL or DECIMAL: DataFusion would
 /// otherwise give one column's values the one type it finds for them all, and `1e20` with `1e-20` made a
 /// DECIMAL(38, 20) that couldn't hold the first (`write::values_typed`). The values fill the table's columns as
