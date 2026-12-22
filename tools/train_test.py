@@ -10,6 +10,7 @@ made anyway. The git of the tests is isolated from the user's configuration.
 """
 import contextlib
 import io
+import multiprocessing
 import os
 import re
 import subprocess
@@ -317,8 +318,11 @@ class Scenario:
                                 "created_at": created or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
         self.gh.jobs[run_id] = ([{"name": name, "conclusion": "failure", "steps": [{"name": "a check", "conclusion": "failure"}]}
                                  for name in failed] + [{"name": name, "conclusion": "failure", "steps": []} for name in lost])
+        if status == "in_progress":   # (`queued`: nothing of it has a runner yet)
+            self.gh.jobs[run_id].append({"name": "linux-x64", "conclusion": None, "status": "in_progress", "steps": []})
         for i, job in enumerate(self.gh.jobs[run_id]):
             job["id"] = run_id * 100 + i
+            job.setdefault("status", "completed")
             if job["name"] in (logs or {}):
                 self.gh.logs[job["id"]] = logs[job["name"]]
 
@@ -698,6 +702,102 @@ def cars_at_most_two(path):
         with old_train():
             out = sc.step()
         expect("waiting: run going" in out and sc.train_heads() == [1, 2], out)
+
+
+@case
+def joins_a_run_waiting_for_runners(path):
+    """Past JOIN, a train whose builds have no runner yet takes a joiner; with one building, it is stacked instead."""
+    for started, line in ((False, "#2 joined the train: cutting it again"), (True, "stacked #2 on the train's run")):
+        with Scenario(os.path.join(path, str(started))) as sc:
+            sc.open_pr(1, "first", {"a.txt": "one\n"})
+            sc.step()
+            sc.add_run(9, sc.tip(), status="in_progress" if started else "queued", conclusion=None)
+            sc.gh.jobs[9] += [{"id": 1, "name": "plan", "status": "completed", "conclusion": "success", "steps": []},
+                              {"id": 2, "name": "site", "status": "completed", "conclusion": "skipped", "steps": []},
+                              {"id": 3, "name": "web", "status": "queued", "conclusion": None, "steps": []}]
+            sc.open_pr(2, "second", {"b.txt": "two\n"})
+            with old_train():
+                out = sc.step()
+            expect(line in out and sc.train_heads() == [1, 2], out)
+            expect(sc.gh.cancels == ([] if started else [9]), f"cancels {sc.gh.cancels}")
+
+
+@case
+def joins_the_stacked_car(path):
+    """PRs labelled while the stacked car's run waits for runners join that car: its run alone stops, the front's goes
+    on and lands its own, and one run lands the joined car. Nobody joins once it builds."""
+    with Scenario(path) as sc:
+        front = stacked(sc)
+        sc.gh.runs[0]["status"], sc.gh.jobs[10] = "queued", []
+        sc.open_pr(4, "fourth", {"d.txt": "four\n"})
+        sc.open_pr(5, "fifth", {"shared.txt": "five\n"})
+        with old_train():
+            out = sc.step()
+            expect("#4 #5 joined the car behind the train's: starting its run again" in out, out)
+            expect(sc.gh.cancels == [10] and sc.train_heads() == [1, 2, 3, 4, 5], f"{sc.gh.cancels} {sc.train_heads()}")
+        expect("run not listed yet" in sc.step(), "the joined car's run isn't waited for")
+        sc.add_run(11, sc.tip(), status="in_progress", conclusion=None)
+        sc.open_pr(6, "sixth", {"f.txt": "six\n"})
+        with old_train():
+            out = sc.step()
+        expect("waiting: run going" in out and sc.train_heads() == [1, 2, 3, 4, 5], out)
+        next(r for r in sc.gh.runs if r["id"] == 9).update(status="completed", conclusion="success")
+        out = sc.step()
+        expect("landed #1 #2 " in out and "#3 #4 #5 ride on" in out and sc.main_sha() == front, out)
+        sc.gh.runs[0].update(status="completed", conclusion="success")
+        out = sc.step()
+        expect("landed #3 #4 #5" in out and "cut #6" in out, out)
+
+
+@case
+def no_joiner_to_a_failed_or_full_car(path):
+    """A stacked car that failed a check that can't flake takes no joiner, however young, nor does one with six riders;
+    a joiner that conflicts leaves the car's run going."""
+    with Scenario(os.path.join(path, "failed")) as sc:
+        stacked(sc)
+        sc.gh.jobs[10] = [{"id": 1, "name": "agents", "status": "completed", "conclusion": "failure",
+                           "steps": [{"name": "a check", "conclusion": "failure"}]}]
+        sc.open_pr(4, "fourth", {"d.txt": "four\n"})
+        out = sc.step()
+        expect("joined" not in out and sc.train_heads() == [1, 2, 3], out)
+    with Scenario(os.path.join(path, "full")) as sc:
+        stacked(sc)
+        for n in range(4, 10):
+            sc.open_pr(n, f"pr {n}", {f"f{n}.txt": f"{n}\n"})
+        sc.step()
+        expect(sc.train_heads() == [1, 2, 3, 4, 5, 6, 7, 8], f"{sc.train_heads()}")
+        sc.add_run(11, sc.tip(), status="queued", conclusion=None)
+        out = sc.step()
+        expect("waiting: run going" in out and "train" in sc.labels(9) and "riding" not in sc.labels(9), out)
+    with Scenario(os.path.join(path, "conflict")) as sc:
+        stacked(sc)
+        sc.open_pr(4, "fourth", {"a.txt": "four\n"})
+        out = sc.step()
+        expect("dropped #4: conflicts" in out and sc.gh.cancels == [] and sc.train_heads() == [1, 2, 3], out)
+
+
+@case
+def a_pr_s_flaky_run_is_retried_once(path):
+    """A PR's own run red only in jobs that can flake is rerun once. Not one with a final failure, of an older head, on
+    its second attempt, or while the slots are taken."""
+    with Scenario(path) as sc:
+        for n in range(1, 6):
+            sc.open_pr(n, f"pr {n}", {f"f{n}.txt": f"{n}\n"}, labels=("ci",))
+        head = lambda n: sc.gh.bare_rev(f"refs/pull/{n}/head")
+        flaky = ("suite (harness, 3 of 6)",)
+        for n, sha, failed, attempt in ((1, head(1), flaky, 1), (2, head(2), flaky + ("unit tests",), 1),
+                                        (3, "0" * 40, flaky, 1), (4, head(4), flaky, 2), (5, head(5), ("resilience / a",), 1)):
+            sc.add_run(20 + n, sha, event="pull_request", branch=f"pr{n}", attempt=attempt, failed=failed)
+        os.environ["SLOTS"] = "0"
+        try:
+            sc.step()
+            expect(sc.gh.reruns == [], f"reruns with no slot {sc.gh.reruns}")
+        finally:
+            os.environ.pop("SLOTS")
+        out = sc.step()
+        expect(sorted(sc.gh.reruns) == [21, 25] and "rerun the failed jobs of pr1's run: suite (harness, 3 of 6)" in out, out)
+        sc.step()
+        expect(sorted(sc.gh.reruns) == [21, 25], f"reruns {sc.gh.reruns}")
 
 
 @case
@@ -1417,6 +1517,19 @@ def release_workflow_and_refused(path):
         expect(f"#7 didn't land on {RELEASE}" in out and sc.train_heads() == [1], out)
 
 
+def run_case(at):
+    """Runs one case: whether it failed, and its line."""
+    i, root = at
+    fn = CASES[i - 1]
+    name = fn.__doc__.strip()
+    try:
+        fn(os.path.join(root, f"case{i}"))
+    except Exception as e:
+        detail = getattr(e, "stderr", "") or ""
+        return True, f"FAIL {i}: {name}\n  {type(e).__name__}: {e}\n{detail}".rstrip()
+    return False, f"ok {i}: {name}"
+
+
 def main():
     os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
     with tempfile.TemporaryDirectory() as root:
@@ -1431,15 +1544,12 @@ def main():
             f.write('#!/bin/sh\necho "train_test: gh was called; the tests must not reach GitHub" >&2\nexit 99\n')
         os.chmod(gh, 0o755)
         os.environ["PATH"] = stub + os.pathsep + os.environ.get("PATH", "")
-        for i, fn in enumerate(CASES, 1):
-            name = fn.__doc__.strip()
-            try:
-                fn(os.path.join(root, f"case{i}"))
-            except Exception as e:
-                detail = getattr(e, "stderr", "") or ""
-                print(f"FAIL {i}: {name}\n  {type(e).__name__}: {e}\n{detail}".rstrip())
-                return 1
-            print(f"ok {i}: {name}")
+        # (each case has its own folder and patches its own process's `train`, so they run side by side)
+        with multiprocessing.get_context("fork").Pool(os.cpu_count()) as pool:
+            for failed, line in pool.imap(run_case, [(i, root) for i in range(1, len(CASES) + 1)]):
+                print(line)
+                if failed:
+                    return 1
     print(f"train_test: {len(CASES)} passed")
     return 0
 

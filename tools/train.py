@@ -10,9 +10,10 @@ with no rerun. A red run whose failures can flake (the suites that run nodes) is
 is halved (its first half is tested alone), so one PR can't hold the others for long. A train red only where
 main's own latest run is red waits for main's fix, and a PR labelled train that changes a file main's failure names
 is cut alone ahead of it, so main's fix never waits behind a train that waits for it. A PR labelled in the
-first minutes of a train's run (JOIN) joins it: the train is cut again with it. One labelled later rides a car
-stacked on the train: its merges go on the train's tip and get a run of their own, so it lands one run after the
-train instead of two. Each car is the train up to a merge with a run of its own; the train lands at its furthest
+first minutes of a train's run (JOIN), or while the run still waits for runners to build on, joins it: the train is
+cut again with it. One labelled later rides a car stacked on the train: its merges go on the train's tip and get a
+run of their own, so it lands one run after the train instead of two; one labelled after that joins the stacked car
+by the same rule. Each car is the train up to a merge with a run of its own; the train lands at its furthest
 green car, which tested every merge before it too. Only the front car's failures are judged (a car behind tests
 the front's merges as well), and a new train stops the runs of the old one. Two cars run at most. A push to main
 of its own (a PR that changes a workflow) means the train can't land: it is cut again on main at once. A PR that
@@ -21,6 +22,8 @@ workflow does: its merge's first parent is main, with main's workflows. Should G
 made again without the PRs whose workflows aren't main's, and they are told to merge main. `riding` marks the PRs
 in the train now; only this script adds or removes it. A lane that takes `train` off a riding PR takes it out: the train
 is cut again at once without it (its `riding` goes too), not after a run it may fail, rerun and halve.
+
+A PR's own run, red only where a failure can flake, is given the train's one rerun of its failed jobs too (`retry`).
 
 A release branch's PR (`release/0.80`) labelled train rides no train: it lands on its own, as a merge, once its own
 `ci` (or `full-ci`) run is green on the branch's head, and the branch's run is dispatched then. One without that label
@@ -93,6 +96,7 @@ class GitHub:
 
     def __init__(self, repo):
         self.repo = repo
+        self.settled = set()   # PRs' red runs a step judged already (a wait's steps share this): not read again
 
     def _gh(self, args, data=None):
         r = subprocess.run(["gh", *args], input=data or "", capture_output=True, text=True)
@@ -423,10 +427,34 @@ class Train:
         """Does the one next thing (the rules are in the module docstring), after landing the release branches' green PRs."""
         self.release()
         prs = self.open_prs()
+        self.retry(prs)
         riding = [p for p in prs if "riding" in p.labels]
         if riding:
             return self.follow(riding)
         return self.cut(self.queue(prs))
+
+    def retry(self, prs):
+        """Runs a PR's failed jobs again, once, when its own run at its head is red only in jobs that can flake. Its lane
+        can't rerun one, so it merged main for a new run: of 26 red runs from 12-19 to 12-22, 9 were followed by a run
+        with no change but that merge, a whole run more each."""
+        heads = {p.head for p in prs if p.labels & {"ci", "full-ci"}}
+        newest = {}
+        for r in self.runs():
+            if self.ours(r) and r["event"] == "pull_request" and r["conclusion"] != "skipped":
+                newest.setdefault(r["head_sha"], r)
+        for run in (r for sha, r in newest.items() if sha in heads):
+            if run["conclusion"] != "failure" or run["run_attempt"] != 1 or run["id"] in self.gh.settled:
+                continue
+            failed = self.failed_jobs(run["id"])
+            if failed and not any(failed.values()):
+                if self.slots() >= int(os.environ.get("SLOTS") or 6):
+                    return   # (a later step's, once a run ends)
+                try:
+                    self.write("POST", f"repos/{self.repo}/actions/runs/{run['id']}/rerun-failed-jobs")
+                    say(f"rerun the failed jobs of {run['head_branch']}'s run: {', '.join(failed)}")
+                except GitHubError as e:   # (one PR's refusal holds no other, nor the train)
+                    say(f"no rerun of {run['html_url']}: {e}")
+            self.gh.settled.add(run["id"])
 
     def release(self):
         """Each release branch's PR labelled train lands once its own ci run is green on the branch's head."""
@@ -502,7 +530,9 @@ class Train:
         runs = {}
         for r in self.train_runs():
             runs.setdefault(r["head_sha"], r)   # (the newest run on each commit)
-        ends = [i for i, (_, _, sha) in enumerate(merges) if sha in runs]   # each car's last merge
+        # Each car's last merge. A run stopped since PRs joined its car ends none: the car's run is the tip's.
+        ends = [i for i, (_, _, sha) in enumerate(merges) if sha in runs
+                and (runs[sha]["conclusion"] != "cancelled" or i == len(merges) - 1)]
         green = [i for i in ends if runs[merges[i][2]]["conclusion"] == "success"]
         if green:
             at = green[-1]
@@ -538,9 +568,22 @@ class Train:
             return self.mend(red, failed, set(by_number))
         return self.halve(prs, run, failed, heads)
 
+    def young(self, run, tip):
+        """Whether a car's run can still be stopped for a joiner at little cost: it is in its first minutes, or nothing
+        but its plan has had a runner yet. (On 12-22 a car's builds waited 35 minutes for runners while three green PRs
+        waited beside it for the next car, a whole run later.)"""
+        if run["status"] == "completed":
+            return False
+        jobs = self.jobs(run["id"])
+        if any(j["conclusion"] in RED and final(j) for j in jobs):
+            return False
+        return self.tip_age(tip) <= JOIN or not any(
+            j["name"] != "plan" and j["status"] in ("in_progress", "completed") and j["conclusion"] != "skipped" for j in jobs)
+
     def going(self, merges, runs, ends, by_number, first, tip):
         """The front car's run goes with nothing final failed. A car behind it with a final failure is stopped (it is
-        judged once it is the front). A PR labelled since the cut joins a young train, or rides a car stacked on it."""
+        judged once it is the front). A PR labelled since the cut joins the last car while its run is `young`, or rides a
+        car stacked on the train."""
         for i in ends[1:]:
             r = runs[merges[i][2]]
             failed = self.failed_jobs(r["id"]) if r["status"] != "completed" else {}
@@ -553,11 +596,16 @@ class Train:
         riders = [by_number[n] for n, _, _ in merges]
         joining = [p for p in self.open_prs() if "train" in p.labels and "riding" not in p.labels]
         joining = sorted(joining, key=lambda p: p.number)[:6]
-        if joining and len(ends) == 1 and len(riders) < 6 and self.tip_age(tip) <= JOIN and not self.bisecting(tip):
-            # Cut again with them after the riders: the riders lose the minutes run so far, the joiners a run's wait.
-            say(f"{' '.join(f'#{p.number}' for p in joining[:6 - len(riders)])} joined the train: cutting it again")
-            self.waiting = False
-            return self.cut(riders + joining[:6 - len(riders)])
+        last = runs[tip]
+        room = 6 - (len(riders) if len(ends) == 1 else ends[-1] - ends[-2])   # in the last car
+        if joining and room > 0 and self.young(last, tip):
+            if len(ends) > 1:
+                return self.stack(riders, joining[:room], first, tip, joined=last)
+            if not self.bisecting(tip):
+                # Cut again with them after the riders: the riders lose the minutes run so far, the joiners a run's wait.
+                say(f"{' '.join(f'#{p.number}' for p in joining[:room])} joined the train: cutting it again")
+                self.waiting = False
+                return self.cut(riders + joining[:room])
         if joining and len(ends) < CARS and self.slots() < int(os.environ.get("SLOTS") or 6):
             return self.stack(riders, joining, first, tip)
         return say("waiting: run going")
@@ -649,8 +697,9 @@ class Train:
         self.waiting = True
         say(f"cut {' '.join(f'#{n}' for n in merged)} onto {base[:7]}")
 
-    def stack(self, riders, prs, base, tip):
-        """Merges `prs` onto the train's tip as a car of their own, with its own run, while the front car's goes."""
+    def stack(self, riders, prs, base, tip, joined=None):
+        """Merges `prs` onto the train's tip as a car of their own, with its own run, while the front car's goes; or into
+        the last car, whose run `joined` stops: the new tip's run tests its merges too."""
         git("checkout", "-B", "train", tip)
         merged = [p.number for p in riders]
         for p in prs:
@@ -659,10 +708,13 @@ class Train:
             self.set_riding(merged)
             return say("waiting: run going")
         if not self.push(fresh=False):   # (a fast-forward: the front car's run goes on, on its own commit)
-            return self.stack(riders, prs, base, tip)
+            return self.stack(riders, prs, base, tip, joined)
+        if joined:
+            self.cancel(joined)
         self.set_riding(merged)
         self.dispatch("train", "train")
-        say(f"stacked {' '.join(f'#{n}' for n in merged[len(riders):])} on the train's run")
+        new = " ".join(f"#{n}" for n in merged[len(riders):])
+        say(f"{new} joined the car behind the train's: starting its run again" if joined else f"stacked {new} on the train's run")
 
     def merge(self, p, base, merged):
         """Merges a PR onto the train (its number goes to `merged`), or takes it out of the train: a conflict, or
