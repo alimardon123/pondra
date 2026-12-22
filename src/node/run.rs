@@ -2199,6 +2199,39 @@ mod tests {
         wire.close();
     }
 
+    /// A RETURNING's rows are all that is left of a write that is in: a stop that comes while they are worked out, a timeout's
+    /// here, or while their client reads them on in a portal, a cancel request's, hears them to the last, however long they take
+    /// ("canceled", its client wrote them again: 12-22). Where a transaction holds the write a cancel stops it, and nothing is in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_returnings_rows_are_heard_to_the_last_once_its_write_is_in() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE TABLE t (a INT)", "INSERT INTO t SELECT * FROM generate_series(1, 3000)", "CREATE TABLE s (a INT)", "SET statement_timeout = '500ms'"] {
+            wire.sql(sql).await;
+        }
+        // (past the 5 s that a statement whose commit is in has to end by itself, `landing::MOMENT`)
+        wire.holds([(vec![query("INSERT INTO s VALUES (1) RETURNING pg_sleep(7) IS NOT NULL")], "T, D t, C INSERT 0 1, Z I")]).await;
+        wire.sql("SET statement_timeout = 0").await;
+        for (begun, left) in [(vec![], (None, 2998)), (vec![query("BEGIN")], (Some("57014".to_string()), 0))] {
+            let update = [parse("", "UPDATE t SET a = a + 1 RETURNING repeat('x', 1000)", &[]), bind("p", ""), execute("p", 1), FLUSH];
+            wire.send(&[&begun[..], &update].concat()).await;
+            let said = wire.until('s').await;
+            assert_eq!((refused(&said), rows_in(&said)), (None, 1), "{}", line(&said));
+            wire.send(&[execute("p", 0), SYNC]).await;
+            wire.heard('D').await; // (the rest are on their way, more of them than its socket holds, to a client that reads no more yet)
+            wire.cancel().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let rest = wire.until('Z').await;
+            match &left {
+                (None, rows) => assert_eq!((refused(&rest), rows_in(&rest)), (None, *rows)),
+                (code, _) => assert_eq!(refused(&rest), *code),
+            }
+        }
+        wire.sql("ROLLBACK").await;
+        assert_eq!(wire.sql("SELECT sum(a) FROM t").await, [(3000 * 3001 / 2 + 3000).to_string()], "the first is in, the second isn't");
+        wire.close();
+    }
+
     /// What lands statements sent as one, and a COMMIT, waits for the lake's lock where another change holds it: a cancel
     /// request ends that wait, with nothing written, and lets go of the row locks, which the client's next try asks for (they
     /// stood for a lease's 60 s).

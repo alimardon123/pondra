@@ -170,6 +170,7 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
     crate::rights::may_via(by, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table), crate::rights::Via::Sql)?; // (RETURNING reads the rows it wrote: SELECT on every column, as Postgres asks; as SQL's own write, which MAX_ROWS doesn't refuse as a stream: `rights::uncut`)
     let kept = Arc::new(Mutex::new(None));
     let out = KEPT.scope(kept.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;
+    crate::landing::ended(); // (its rows are all that is left: "canceled" would be said of a write that is in, however long they take; nothing where a transaction holds it)
     if out["duplicate"] == true {
         // A job sent again writes nothing, and its first answer's rows aren't kept: no rows would read as nothing written.
         return Err(crate::codes::coded("55000", format!("{} … RETURNING with job {} was applied already, by an earlier send of it: its rows went with that answer and aren't kept, so read them with a SELECT", r.word(), job.unwrap_or_default())));

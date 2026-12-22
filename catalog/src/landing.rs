@@ -235,6 +235,12 @@ pub fn ended() {
     let _ = THIS.try_with(|m| m.set(|at| if at & LANDED != 0 { at | ENDED } else { at }));
 }
 
+/// What runs now only reads on in the answer of a statement that ended before, with a commit of it in (a portal read in parts,
+/// whose every Execute is marked anew): it stands as that one did (`ended`).
+pub fn reads_on() {
+    let _ = THIS.try_with(|m| m.set(|at| at | LANDED | ENDED));
+}
+
 /// The header a commit's post to its leader carries: a name of its own for it, by which a stop reaches it there (`post`).
 pub const NAMED: &str = "x-pondra-named";
 
