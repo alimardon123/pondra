@@ -11,6 +11,9 @@ use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::SessionState;
 use datafusion::object_store::{ObjectMeta, ObjectStore};
 use datafusion::prelude::{DataFrame, SessionContext};
+use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::datatypes::{Date32Type, Date64Type};
+use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::sql::sqlparser::ast::{Expr, TableFactor, Value};
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
@@ -789,7 +792,12 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
     let folder_keys: Vec<String> = files.first().map(|&(_, part, _)| part_keys(part).into_iter().map(|(k, _)| k).collect()).unwrap_or_default();
     let fields: Vec<FieldRef> = schema.fields().iter().filter(|f| !folder_keys.contains(f.name())).cloned().collect();
     let stored = crate::answer::schema(&fields.iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect::<Vec<_>>())?; // (as the files hold it)
-    let in_files = if spec.format == "parquet" { Arc::new(datafusion::arrow::datatypes::Schema::new(fields)) } else { stored };
+    let mut in_files = if spec.format == "parquet" { Arc::new(datafusion::arrow::datatypes::Schema::new(fields)) } else { stored };
+    // (a DATE that the sample guessed is read with its time, which `Days` refuses: Arrow's reader drops it without a word)
+    let guessed = |f: &Field| *f.data_type() == DataType::Date32 && !spec.options.get("types").is_some_and(|t| t.contains(&format!("{} ", crate::text::quoted(f.name()))));
+    if spec.format == "csv" && !spec.options.contains_key("columns") && in_files.fields().iter().any(|f| guessed(f)) {
+        in_files = Arc::new(Schema::new(in_files.fields().iter().map(|f| if guessed(f) { f.as_ref().clone().with_data_type(DataType::Date64) } else { f.as_ref().clone() }).collect::<Vec<_>>()));
+    }
     let mut by_folder: BTreeMap<(&str, &[String]), Vec<&str>> = BTreeMap::new();
     files.iter().for_each(|&(path, part, own)| by_folder.entry((part, own)).or_default().push(path));
     let state = ctx.state();
@@ -831,6 +839,7 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
         let typed = schema.fields().iter().map(|f| {
             let there = held.field_with_name(f.name()).is_ok() || part_keys(part).iter().any(|(k, _)| k == f.name());
             let value = match (there, union) {
+                (true, _) if spec.format == "csv" && held.field_with_name(f.name()).is_ok_and(|h| *h.data_type() == DataType::Date64) => ScalarUDF::from(Days::of(f.name())).call(vec![ident(f.name())]),
                 (true, _) => ident(f.name()),
                 (false, true) => lit(datafusion::common::ScalarValue::Null),
                 (false, false) => return Err(crate::codes::coded("42703", format!("{file} has no column {}, which the files beside it have: union_by_name => true gives NULL there", f.name()))),
@@ -844,6 +853,37 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
         });
     }
     out.context("no files")
+}
+
+/// `pondra_days(c)`: the DATEs of a CSV column whose sample held only dates, from its milliseconds. A value with a time of day is
+/// refused by name, never cut.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Days {
+    signature: Signature,
+    column: String,
+}
+
+impl Days {
+    fn of(column: &str) -> Days { Days { signature: Signature::exact(vec![DataType::Date64], Volatility::Immutable), column: column.to_string() } }
+}
+
+impl ScalarUDFImpl for Days {
+    fn name(&self) -> &str { "pondra_days" }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> datafusion::error::Result<DataType> { Ok(DataType::Date32) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> {
+        const DAY: i64 = 86_400_000;
+        let ms = args.args[0].to_array(args.number_rows)?;
+        let ms = ms.as_primitive::<Date64Type>();
+        if ms.values().iter().any(|t| t % DAY != 0) { // (a NULL's place may hold anything: looked at again below)
+            if let Some(at) = (0..ms.len()).find(|&i| ms.is_valid(i) && ms.value(i) % DAY != 0) {
+                let c = &self.column;
+                let words = format!("column {c} is a DATE by its first rows, and holds {}: name its type, read_csv(…, types => {{'{c}': 'TIMESTAMP'}})", ms.value_as_datetime(at).map(|t| t.to_string()).unwrap_or_default());
+                return Err(datafusion::error::DataFusionError::External(Box::new(crate::codes::Violation(words, "22007"))));
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(ms.unary::<_, Date32Type>(|t| t.div_euclid(DAY) as i32))))
+    }
 }
 
 // ---------------------------------------------------------------- one footer, one reader for a node and a page
@@ -1227,6 +1267,33 @@ mod tests {
         }
         rows.sort();
         assert_eq!(rows, [(1, 2), (10, 20)]);
+    }
+
+    /// A CSV column the sample read as DATEs holds a time of day further down: refused by name (22007, with the `types` that
+    /// would read it as a time), never cut to its day. At midnight, or empty, the value is a DATE as the rest are.
+    #[tokio::test]
+    async fn a_time_in_a_column_of_dates_is_refused_not_cut() {
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let file = |last: &str| {
+            let mut s = String::from("id,day\n");
+            (1..=1500).for_each(|i| s.push_str(&format!("{i},2024-05-01\n")));
+            s.push_str(&format!("1500,{last}\n"));
+            s
+        };
+        for (name, last) in [("time", "2024-05-02 10:00:00"), ("midnight", "2024-05-02 00:00:00"), ("empty", "")] {
+            store.put(&Path::from(format!("d/{name}.csv")), PutPayload::from(bytes::Bytes::from(file(last)))).await.unwrap();
+        }
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let spec = |name: &str| Spec { urls: vec![format!("mem:///d/{name}.csv")], format: "csv".to_string(), options: BTreeMap::new() };
+        let err = read_all(&ctx, &spec("time")).await.unwrap_err();
+        assert_eq!(crate::codes::of(&err), "22007");
+        assert!(format!("{err:#}").contains("types => {'day': 'TIMESTAMP'}"), "{err:#}");
+        for name in ["midnight", "empty"] {
+            let batches = read_all(&ctx, &spec(name)).await.unwrap();
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1501, "{name}");
+            assert!(batches.iter().all(|b| *b.column_by_name("day").unwrap().data_type() == DataType::Date32), "{name}");
+        }
     }
 
     /// The table factor of `FROM <sql>`, as the expander takes it.
