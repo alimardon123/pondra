@@ -1877,7 +1877,13 @@ def tiering():
         if r == 3:
             sql(A.port, "UPDATE spans SET i = i + INTERVAL '1 day' WHERE k = 2")
         call(A.port, "POST", "/tier", timeout=600)
-    untiered = call(A.port, "GET", "/stats")["untiered_rows"]
+    # (the node's own rows, its audit and history, may land beside the last round: they go with the next ones)
+    for _ in range(20):
+        untiered = call(A.port, "GET", "/stats")["untiered_rows"]
+        if not untiered:
+            break
+        time.sleep(0.5)
+        call(A.port, "POST", "/tier", timeout=600)
     # (an interval's text as Postgres writes it: 12 months are `1 year`, the time `+hh:mm:ss.f`)
     year_mons = lambda r: " ".join(p for p in [f"{r // 12} year{'s' * (r // 12 != 1)}" * (r >= 12), f"{r % 12} mon{'s' * (r % 12 != 1)}" * (r % 12 != 0)] if p)
     want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
@@ -3736,9 +3742,10 @@ def outbox():
     # (2) the leader killed while transactions commit: both tables' rows of each, or neither
     import itertools
     rounds, ids, acked, inflight, decided = [], itertools.count(1001), set(), set(), set()  # (`next` of a count is one step under the GIL)
-    for kind in ("kill -9", "kill -9", "after_commit", "after_commit", "after_commit"):
+    for kind in ("kill -9", "kill -9", *["after_commit"] * 10):
         if kind == "after_commit" and any(r["kind"] == kind and r["acked"] for r in rounds):
-            continue  # (one round with answered commits is enough; another only when the node aborted before any)
+            continue  # (one round with answered commits is enough; another only when the node aborted before any, which three
+            #            rounds in a row have done: CI's run 51055668426)
         stop, phase, before = threading.Event(), {}, len(acked)
         if kind == "after_commit":
             node.kill()
@@ -26513,6 +26520,7 @@ def formats():
             ("booleans and negative numbers", b"id,ok,n\n1,true,-5\n2,false,-0.25\n", {}),
             ("unicode", "id,word\n1,café\n2,東京\n3,hi 🎉\n".encode("utf-8"), {}),
             ("header only", b"id,name\n", {}),
+            ("a column blank for its first 1,100 rows", ("id,note\n" + "\n".join(f"{k}," + ("late" if k > 1100 else "") for k in range(1, 1201)) + "\n").encode(), {}),
             ("one column", b"x\n1\n2\n3\n", {}),
             ("fifty columns", (",".join(f"c{c}" for c in range(50)) + "\n" +
                                "\n".join(",".join(str(r * 50 + c) for c in range(50)) for r in range(5)) + "\n").encode(), {}),
