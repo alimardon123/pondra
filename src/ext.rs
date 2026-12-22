@@ -919,7 +919,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
     };
     Ok(match url.scheme() {
         #[cfg(all(feature = "doors", any(test, feature = "sim")))]
-        "sim" => crate::sim::store::open(&crate::buckets::At { scheme: "sim", bucket: &bucket, root: url.as_str() })?, // (as `hosted::bucket` opens a lake's)
+        "sim" => crate::buckets::get().open.context("this form opens no bucket")?(&crate::buckets::At { scheme: "sim", bucket: &bucket, root: url.as_str() }, None)?, // (as a lake's)
         "s3" => s3(None)?,
         "r2" => s3(get("account_id").map(|a| format!("https://{a}.r2.cloudflarestorage.com")))?,
         "gs" | "gcs" if get("key_id").is_some() => s3(Some("https://storage.googleapis.com".into()))?, // (HMAC keys: GCS's S3 interface)
