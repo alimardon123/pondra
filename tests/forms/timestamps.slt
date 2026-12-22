@@ -300,9 +300,9 @@ SELECT count(*) AS n FROM versions WHERE greatest(valid_to, now()) = now()
 query IT
 SELECT id, CASE WHEN id = 1 THEN valid_to ELSE TIMESTAMP '2024-01-01' END AS v FROM versions ORDER BY id
 ----
-1 9999-12-31 00:00:00
-2 2024-01-01 00:00:00
-3 2024-01-01 00:00:00
+1 9999-12-31T00:00:00
+2 2024-01-01T00:00:00
+3 2024-01-01T00:00:00
 
 query I
 SELECT id FROM versions WHERE valid_to IN (TIMESTAMP '2024-05-01', TIMESTAMP '9999-12-31') ORDER BY id
@@ -313,9 +313,9 @@ SELECT id FROM versions WHERE valid_to IN (TIMESTAMP '2024-05-01', TIMESTAMP '99
 query IT
 SELECT id, date_trunc('month', valid_to::timestamp) AS v FROM versions ORDER BY id
 ----
-1 9999-12-01 00:00:00
-2 1500-06-01 00:00:00
-3 2024-05-01 00:00:00
+1 9999-12-01T00:00:00
+2 1500-06-01T00:00:00
+3 2024-05-01T00:00:00
 
 statement ok
 DROP TABLE versions
