@@ -513,7 +513,7 @@ async fn shares(lake: &Lake, nodes: &[String], sql: &str, tree: Option<&crate::c
     let id = uuid::Uuid::new_v4().to_string(); // (the folder every node spills this query's results into)
     let learned = crate::learned::of(&m.tables); // (the facts this plan uses, sent to every node: `learned.rs`)
     let (whole, upto) = (whole(lake, &m.tables, &[&m.main], scope).await?, lake.visible());
-    let began = began();
+    let began = self::began();
     let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: m.ext.clone(), learned: learned.clone(), analyze, began, tree: tree.cloned() };
     Ok(parts.into_iter().map(|p| slice(vec![p])).collect())
 }
@@ -701,7 +701,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     let id = uuid::Uuid::new_v4().to_string();
     let learned = crate::learned::of(&tables); // (the facts this plan uses, sent to every node: `learned.rs`)
     let (whole, upto) = (whole(lake, &tables, &[&main], scope).await?, as_of.unwrap_or_else(|| lake.visible()));
-    let began = began();
+    let began = self::began();
     let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze: false, began, tree: None };
     let mut shares: Vec<(&str, Slice)> = nodes.iter().map(String::as_str).zip(deal(lake, &meta, &main, nodes.len()).await?.into_iter().map(|p| slice(vec![p]))).collect();
     let (_, plan) = plan(lake, &shares[mine].1, scope).await?;
@@ -1587,7 +1587,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
         let big: Vec<(String, TableMeta)> = appends.into_iter().filter(|(t, m)| cut(t, m)).collect();
         let id = uuid::Uuid::new_v4().to_string();
         let shuffle = |me: usize| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: Hosts::default(), share: None, write: writes[me].clone(), placed: None });
-        let began = began();
+        let began = self::began();
         let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { sql: sql.into(), parts: vec![], shuffle: shuffle(me), id: id.clone(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze, began, tree: tree.cloned() }).collect();
         for (t, meta) in &big {
             let parts = match scheme.as_ref().filter(|s| s.columns.contains_key(t)) {
