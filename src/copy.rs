@@ -371,10 +371,11 @@ pub struct Entry {
 /// A CSV file is read as `read_csv` reads it: a line `\.` is data, as DuckDB and Postgres 18 read a file (the end
 /// marker is COPY FROM STDIN's); a blank line is no row (Postgres and DuckDB read one as a NULL in a one-column file);
 /// a file with no rows loads nothing. Such a file is listed in the answer with 0 rows, and nothing is recorded for it:
-/// each later run lists it again with 0 rows, FORCE changes nothing, and `pondra.loads` doesn't show it. A CSV's text
-/// and integer columns are read as the table's types (`read_as`), as Postgres's COPY reads each value: `007` stays
-/// `007`, and `2.5` into an integer is refused, where the file's own inferred type would round it. A value that won't
-/// go into its column is refused with Postgres's words and SQLSTATE (`casts::into`, `casts::parse_refusal`).
+/// each later run lists it again with 0 rows, FORCE changes nothing, and `pondra.loads` doesn't show it. A CSV's columns
+/// and a JSON file's keys are read as the table's types (`read_as`, `json_as`), as Postgres's COPY reads each value: `007`
+/// stays `007`, `2.5` into an integer is refused, where the file's own inferred type would round it, and a DECIMAL keeps
+/// its digits. A value that won't go into its column is refused with Postgres's words and SQLSTATE (`casts::into`,
+/// `casts::parse_refusal`).
 ///
 /// Invariant 337: a file is loaded into a table once a version (`copy::copy_into`, `adopt::file`):
 /// its load is a bulk INSERT whose job names the table's folder, the file and its version, so a
@@ -412,23 +413,22 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         if !force && (done || old) {
             continue;
         }
-        let (given, names) = columns_of(lake, &p.query, positional, &cols, table, &p.url, &by.scope).await?;
+        let (given, mut names) = columns_of(lake, &p.query, positional, &cols, table, &p.url, &by.scope).await?;
         if names.is_empty() {
             // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it)
             loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": 0}));
             continue;
         }
-        // A CSV's text and integer columns are read as the table's types, so the file is read again with them (none
-        // when all_varchar reads every column as text already).
+        // A CSV's columns and a JSON file's keys are read as the table's types, so the file is read again with them (none
+        // for a CSV when all_varchar reads every column as text already). A JSON key the sample didn't show is named too.
+        let types = match &p.reader {
+            Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => typed_columns(&given, &names, &table_types),
+            Some((format, _)) if format == "json" => json_columns(&given, &mut names, &cols, &meta, &table_types),
+            _ => vec![],
+        };
+        let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
         let query = match &p.reader {
-            Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => {
-                let types = typed_columns(&given, &names, &table_types);
-                if types.is_empty() {
-                    p.query
-                } else {
-                    crate::routines::expand(lake, &reader_query(format, &p.url, reader, &types), &by.scope).await?
-                }
-            }
+            Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &p.url, reader, &types), &by.scope).await?,
             _ => p.query,
         };
         let load = Load { folder: folder.clone(), file: p.url.clone(), version: p.version.clone(), run: run.clone() };
@@ -438,7 +438,7 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         let insert = crate::write::on_node_as(app, Stmt::InsertInto(table.to_string(), names, query.clone()), Some(job_of(&load)), owner(), by);
         let out = match crate::log::placed_as(placed, insert).await {
             Ok(out) => out,
-            Err(e) => return Err(refused_at(lake, &query, &p.url, p.dialect, e, &by.scope).await),
+            Err(e) => return Err(refused_at(lake, &query, &p.url, p.dialect, &decimals, e, &by.scope).await),
         };
         if let Some(rows) = out["rows"].as_u64() {
             loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": rows}));
@@ -527,16 +527,57 @@ fn reader_query(format: &str, file: &str, reader: &BTreeMap<String, String>, typ
     format!("SELECT * FROM read_{format}('{}'{args}{types})", crate::ext_names::as_url(file).replace('\'', "''"))
 }
 
-/// The type a CSV column is read as, when its table column is text or an integer: the table's type as SQL spells it, so
-/// each value is read as Postgres's COPY reads it (`007` stays `007`; `2.5` into an integer is refused). None when the
-/// file's own inferred type is that one already, or the table's column is another type, which is read and cast as before.
+/// The type a CSV column is read as, when it isn't the one its file's sample gave: the table's, so that each value is read as
+/// Postgres's COPY reads it (`007` stays `007`; `2.5` into an integer is refused). None: as the sample has it, which INSERT casts.
 fn read_as(table_type: &str, inferred: &DataType) -> Option<String> {
-    let (want, spelled) = match crate::answer::dtype(table_type).ok()? {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => (DataType::Utf8, "VARCHAR".to_string()), // (Arrow's CSV reader can't parse LargeUtf8)
-        t if t.is_integer() => (t, crate::answer::cast_named(table_type)), // (read_csv's types, read as DataFusion's SQL reads a type)
-        _ => return None,
-    };
-    (*inferred != want).then_some(spelled)
+    use DataType as D;
+    let t = crate::answer::dtype(table_type).ok()?;
+    match &t {
+        D::Utf8 | D::LargeUtf8 | D::Utf8View => (*inferred != D::Utf8).then(|| "VARCHAR".to_string()), // (Arrow's CSV reader can't parse LargeUtf8)
+        D::Date32 => Some("DATE".into()), // (asked for by name even when it is the sample's: a value with a time is then cut to its day, as Postgres cuts it, not refused)
+        t if t.is_integer() || t.is_floating() => (inferred != t).then(|| crate::answer::cast_named(table_type)),
+        t if t.is_decimal() => matches!(inferred, D::Int64 | D::Float64).then(|| longer(t)), // (text stays text: INSERT's cast takes ` 1.5 ` and `+1`)
+        D::Timestamp(..) if matches!(inferred, D::Timestamp(..)) => None,
+        t => (inferred != t && *inferred != D::Utf8).then(|| "VARCHAR".to_string()), // (a boolean, bytes, a time…: INSERT's cast reads the text)
+    }
+}
+
+/// The DECIMAL a reader is asked for, for a decimal or integer column: one digit more than the column keeps. Arrow's readers cut the
+/// digits past the scale, and that one is all INSERT's cast needs to round as Postgres does.
+fn longer(t: &DataType) -> String {
+    use DataType as D;
+    let (p, s) = match t { D::Decimal32(p, s) | D::Decimal64(p, s) | D::Decimal128(p, s) | D::Decimal256(p, s) => (*p, (*s).max(0)), _ => (20, 0) }; // (a BIGINT UNSIGNED has 20 digits)
+    format!("DECIMAL({}, {})", if p < 38 { 38 } else { 76 }, (s + 1).min(76))
+}
+
+/// The type a JSON key is read as, for its table column: a number's as the table's (an integer or a decimal through `longer`: arrow-json reads
+/// its digits as they are, where a BIGINT cuts `1.9` to 1 and a DOUBLE rounds 2^53 + 1). `inferred` is None for a key the sample didn't show, whose
+/// type must be said. None: as inferred, or (not shown) not asked for.
+fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
+    use DataType as D;
+    let t = crate::answer::dtype(table_type).ok()?;
+    let number = matches!(inferred, None | Some(D::Int64 | D::Float64 | D::Utf8 | D::Utf8View)); // (text: a key that was null in the whole sample, or numbers in quotes, which arrow-json reads too)
+    match &t {
+        t if number && t.is_floating() => Some(crate::answer::cast_named(table_type)),
+        t if number && (t.is_integer() || t.is_decimal()) => Some(longer(t)),
+        t if inferred.is_some() || t.is_nested() => None,
+        D::Boolean => Some("BOOLEAN".into()),
+        _ => Some("VARCHAR".into()), // (a date, a uuid, bytes: JSON has them as text, which INSERT casts)
+    }
+}
+
+/// The columns a JSON file is read with (`read_json`'s `types`): the sample's keys as `json_as` has them, and each column of the table that the
+/// sample didn't show, which `names`, the INSERT's columns, gets too. Not one with a DEFAULT or an identity: named, it would be NULL in every row without the key.
+fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, cols: &[String], meta: &TableMeta, table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let mut types: Vec<(String, String)> = given.iter().filter_map(|(c, inferred)| Some((c.clone(), json_as(table_types.get(c)?, Some(inferred))?))).collect();
+    let plain = |c: &String| meta.list().columns.iter().any(|m| !m.dropped && m.name == *c && m.default.is_none() && m.identity.is_none());
+    for c in cols.iter().filter(|c| !given.iter().any(|(g, _)| g == *c) && plain(*c)) {
+        if let Some(t) = table_types.get(c).and_then(|t| json_as(t, None)) {
+            types.push((c.clone(), t)); // (after the others: `read_json` gives the keys it adds in this order, last)
+            names.push(c.clone());
+        }
+    }
+    types
 }
 
 /// A loaded file as a person reads it: the lake's own by its place in the lake (`files/d/a.csv`), another by its URL.
@@ -555,7 +596,7 @@ fn typed_columns(given: &[(String, DataType)], names: &[String], table_types: &B
 /// refusal; the later partitions are stopped there. The line is then the file's first cell of that column with that text
 /// (`line_of`), when the file's reader is one `dialect` describes. Without one, or when the bytes can't be read, the file
 /// alone: never a line that may be wrong. Any other error is kept as it is.
-async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialect>, e: anyhow::Error, scope: &crate::rights::Scope) -> anyhow::Error {
+async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialect>, decimals: &[usize], e: anyhow::Error, scope: &crate::rights::Scope) -> anyhow::Error {
     if !matches!(crate::codes::of(&e), "22P02" | "22003") {
         return e;
     }
@@ -602,14 +643,13 @@ async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialec
     };
     let Err(r) = read.await else { return e };
     let text = format!("{r:#}");
-    let Some((column, value)) = crate::casts::refused_cell(&text) else { return e };
-    let line = match dialect {
-        Some(dialect) => line_of(lake, file, dialect, column, &value, scope).await,
-        None => None,
+    let line = match (dialect, crate::casts::refused_cell(&text, decimals)) {
+        (Some(dialect), Some((columns, value))) => line_of(lake, file, dialect, columns, &value, scope).await,
+        _ => None,
     };
     let place = match line {
         Some(line) => format!("{}, line {line}", shown_file(lake, file)),
-        None => shown_file(lake, file),
+        None => shown_file(lake, file), // (a refusal with no cell still names its file)
     };
     match crate::casts::parse_refusal_in(&text, &place) {
         Some(refusal) => anyhow::Error::from(refusal),
@@ -621,13 +661,13 @@ async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialec
 /// they stream from its store; the read stops there. The reader refuses the first such cell in file order (the same text
 /// is refused wherever it is), so this is the cell it refused. None for a file that starts with a compression's magic
 /// number (the reader doesn't read those), for bytes that can't be read, and for no such cell.
-async fn line_of(lake: &Lake, file: &str, dialect: Dialect, column: usize, value: &str, scope: &crate::rights::Scope) -> Option<u64> {
+async fn line_of(lake: &Lake, file: &str, dialect: Dialect, columns: Vec<usize>, value: &str, scope: &crate::rights::Scope) -> Option<u64> {
     if value.is_empty() {
         return None; // (an empty value is read as null, never refused)
     }
     let (store, path) = crate::ext::store(lake, &crate::ext_names::as_url(file), scope).await.ok()?;
     let mut chunks = object_store_df::ObjectStoreExt::get(&store, &path).await.ok()?.into_stream();
-    let mut cells = Cells::new(dialect, column, value);
+    let mut cells = Cells::new(dialect, columns, value);
     let (mut head, mut checked) = (Vec::new(), false);
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.ok()?;
@@ -721,7 +761,7 @@ fn dialect_of(reader: &BTreeMap<String, String>) -> Option<Dialect> {
 /// so a field's line is the line its first byte is on.
 struct Cells {
     dialect: Dialect,
-    column: usize,
+    columns: Vec<usize>, // (the columns whose cell is looked for: a decimal's text names any of a file's decimal columns)
     value: Vec<u8>,
     reader: csv_core::Reader,
     out: Vec<u8>,       // the field's unquoted text, as csv-core writes it, a piece at a time
@@ -738,7 +778,7 @@ struct Cells {
 }
 
 impl Cells {
-    fn new(dialect: Dialect, column: usize, value: &str) -> Self {
+    fn new(dialect: Dialect, columns: Vec<usize>, value: &str) -> Self {
         let terminator = match dialect.terminator {
             None => csv_core::Terminator::CRLF,
             Some(t) => csv_core::Terminator::Any(t),
@@ -750,7 +790,7 @@ impl Cells {
             .comment(dialect.comment)
             .terminator(terminator)
             .build();
-        Cells { dialect, column, value: value.as_bytes().to_vec(), reader, out: vec![0; 1024], line: 1, cr: false, record_start: true, comment: false, field: 0, records: 0, fresh: true, cell_line: 1, fits: true, len: 0 }
+        Cells { dialect, columns, value: value.as_bytes().to_vec(), reader, out: vec![0; 1024], line: 1, cr: false, record_start: true, comment: false, field: 0, records: 0, fresh: true, cell_line: 1, fits: true, len: 0 }
     }
 
     /// The cell's line, once these bytes show it.
@@ -787,7 +827,7 @@ impl Cells {
                 self.fresh = false;
             }
             input = &input[nin..];
-            if self.field == self.column && self.fits {
+            if self.columns.contains(&self.field) && self.fits {
                 for &b in &out[..nout] {
                     self.text(b); // (only the column's cell's text is compared: no other field's)
                 }
@@ -867,7 +907,7 @@ impl Cells {
     /// The field's text ends: its line when it is the cell. The next field starts empty.
     fn end_field(&mut self) -> Option<u64> {
         let header = self.dialect.header && self.records == 0;
-        let hit = (self.field == self.column && !header && self.fits && self.len == self.value.len()).then_some(self.cell_line);
+        let hit = (self.columns.contains(&self.field) && !header && self.fits && self.len == self.value.len()).then_some(self.cell_line);
         self.fits = true;
         self.len = 0;
         hit
@@ -997,17 +1037,40 @@ pub async fn tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Re
 mod tests {
     use super::*;
 
-    /// A CSV column is read as the table's type when the table's is text or an integer and the file's inferred type
-    /// differs: VARCHAR for text, the integer's SQL type for an integer. Other table types are read as before.
+    /// A CSV column is read as the table's type when the file's inferred type differs: VARCHAR for text, the integer's SQL
+    /// type for an integer, one digit more than a DECIMAL keeps, DATE, DOUBLE. A timestamp the file's text can't fit is text.
     #[test]
-    fn a_csv_column_is_read_as_its_text_or_integer_table_type() {
+    fn a_csv_column_is_read_as_its_table_type() {
         assert_eq!(read_as("Utf8", &DataType::Int64), Some("VARCHAR".to_string()));
         assert_eq!(read_as("Utf8", &DataType::Utf8), None);
         assert_eq!(read_as("Int32", &DataType::Int64), Some("INT".to_string()));
         assert_eq!(read_as("Int64", &DataType::Int64), None, "the same type: the same query");
         assert_eq!(read_as("UInt8", &DataType::Float64), Some("TINYINT UNSIGNED".to_string()));
-        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Float64), None);
-        assert_eq!(read_as("Date32", &DataType::Utf8), None);
+        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Float64), Some("DECIMAL(38, 3)".to_string()), "a float's digits, all of them");
+        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Int64), Some("DECIMAL(38, 3)".to_string()));
+        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Utf8), None, "text stays text: INSERT's cast reads it");
+        assert_eq!(read_as("Decimal128(38, 0)", &DataType::Int64), Some("DECIMAL(76, 1)".to_string()));
+        assert_eq!(read_as("Date32", &DataType::Date32), Some("DATE".to_string()), "asked for by name");
+        assert_eq!(read_as("Date32", &DataType::Utf8), Some("DATE".to_string()));
+        assert_eq!(read_as("Float64", &DataType::Int64), Some("DOUBLE".to_string()));
+        assert_eq!(read_as("Boolean", &DataType::Boolean), None);
+        assert_eq!(read_as("Boolean", &DataType::Int64), Some("VARCHAR".to_string()));
+        let stamp = crate::answer::type_name(&DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None));
+        assert_eq!(read_as(&stamp, &DataType::Date32), Some("VARCHAR".to_string()));
+        assert_eq!(read_as(&stamp, &DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)), None);
+    }
+
+    /// A JSON key is read as its table's type: a number's as an integer or a decimal reads its digits (`longer`), a double
+    /// as a double; a key the sample didn't show is said, and a nested or a typed key is left as inferred.
+    #[test]
+    fn a_json_key_is_read_as_its_table_type() {
+        assert_eq!(json_as("Int64", Some(&DataType::Int64)), Some("DECIMAL(38, 1)".to_string()), "1.9 is kept, and 2^63 is not cut");
+        assert_eq!(json_as("Decimal128(38, 0)", Some(&DataType::Float64)), Some("DECIMAL(76, 1)".to_string()));
+        assert_eq!(json_as("Float64", Some(&DataType::Int64)), Some("DOUBLE".to_string()));
+        assert_eq!(json_as("Utf8", Some(&DataType::Int64)), None, "a text column of numbers: as inferred");
+        assert_eq!(json_as("Utf8", None), Some("VARCHAR".to_string()));
+        assert_eq!(json_as("Boolean", None), Some("BOOLEAN".to_string()));
+        assert_eq!(json_as("Int64[]", None), None, "a list the sample didn't show is left to the reader");
     }
 
     /// The reader's options as they were, and `read_csv`'s `types` as a struct after them when there are some.
@@ -1020,7 +1083,7 @@ mod tests {
 
     /// The line a cell starts on, as the bytes arrive in pieces of `size` bytes.
     fn cell_at(text: &[u8], size: usize, dialect: Dialect, column: usize, value: &str) -> Option<u64> {
-        let mut cells = Cells::new(dialect, column, value);
+        let mut cells = Cells::new(dialect, vec![column], value);
         text.chunks(size).find_map(|c| cells.push(c)).or_else(|| cells.finish())
     }
 

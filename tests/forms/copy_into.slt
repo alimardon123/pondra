@@ -1,0 +1,72 @@
+# COPY INTO reads a file of the lake's own by its name, once per version; a CSV's columns and a JSON file's keys are read as the
+# table's types (a DECIMAL keeps its digits, one past its scale and rounded as Postgres rounds; a BIGINT UNSIGNED is exact; a
+# column the file lacks is its DEFAULT; a value that first comes late is read too).
+put d/a.csv
+id,v
+1,x
+
+statement ok
+CREATE TABLE t (id INT, v VARCHAR)
+
+statement ok
+COPY INTO t FROM 'd/a.csv'
+
+query IT
+SELECT id, v FROM t
+----
+1 x
+
+statement ok
+COPY INTO t FROM 'd/a.csv'
+
+query I
+SELECT count(*) FROM t
+----
+1
+
+put d%41/b.csv
+id,v
+2,y
+
+statement ok
+COPY INTO t FROM 'd%41/b.csv'
+
+query I
+SELECT count(*) FROM t
+----
+2
+
+put money.csv
+id,c,d
+1,12345678901234.5678,1.005
+2,99999999999999.9999,-2.345
+3,,1e-1
+
+statement ok
+CREATE TABLE money (id INT, c DECIMAL(18,4), d DECIMAL(10,2))
+
+statement ok
+COPY INTO money FROM 'money.csv'
+
+query ITT
+SELECT id, c::varchar, d::varchar FROM money ORDER BY id
+----
+1 12345678901234.5678 1.01
+2 99999999999999.9999 -2.35
+3 NULL 0.10
+
+put big.json
+{"id": 1, "u": 18446744073709551615, "n": 99999999999999999999999999999999999999}
+{"id": 1.9, "u": 9007199254740993, "n": 1.5}
+
+statement ok
+CREATE TABLE big (id INT, u BIGINT UNSIGNED, n DECIMAL(38,0), note VARCHAR, d INT DEFAULT 7)
+
+statement ok
+COPY INTO big FROM 'big.json'
+
+query ITTTI
+SELECT id, u::varchar, n::varchar, note, d FROM big ORDER BY id
+----
+1 18446744073709551615 99999999999999999999999999999999999999 NULL 7
+2 9007199254740993 2 NULL 7

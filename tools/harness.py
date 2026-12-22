@@ -974,6 +974,18 @@ def loads():
         and as_user(boss_auth, "SELECT file FROM pondra.loads WHERE name = 'owned'") == [{"file": "files/dl/a.csv"}]
         and "files/dl/b.csv" in str(no) and str(lake) not in str(no))
 
+    # Check 17: values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line
+    write("late/a.csv", "id,a\n" + "".join(f"{i},{i if i > 1500 else ''}\n" for i in range(1, 2001)))
+    write("late/a.json", "".join(json.dumps({"id": i, **({"a": i + 0.5} if i > 1500 else {})}) + "\n" for i in range(1, 2001)))
+    write("late/bad.csv", "id,c\n" + "".join(f"{i},1.25\n" for i in range(1, 1501)) + "1501,abc\n")
+    run("CREATE TABLE late (id INT, a DOUBLE, b INT DEFAULT 7)")
+    run("CREATE TABLE cents (id INT, c DECIMAL(10,2))")
+    run(f"COPY INTO late FROM '{d}/late/a.csv' (FORMAT csv, HEADER true)")
+    run(f"COPY INTO late FROM '{d}/late/a.json' (FORMAT json)")
+    late, bad = run("SELECT count(*) AS n, count(a) AS a, sum(b) AS b FROM late"), answer(f"COPY INTO cents FROM '{d}/late/bad.csv' (FORMAT csv, HEADER true)")
+    checks["17. values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line"] = (
+        late == [{"n": 4000, "a": 1000, "b": 28000}] and bad[1] == "22P02" and 'invalid input syntax for type numeric: "abc"' in bad[2] and "bad.csv, line 1502)" in bad[2])
+
     # Check 8: a node that keeps records for two seconds (PONDRA_LOAD_RETENTION_SECS, read once): past
     # it, a load's record goes, and its old file (last changed before the window) isn't loaded again
     lake8 = new_lake()
