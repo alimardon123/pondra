@@ -3491,12 +3491,12 @@ struct Parsed<T> {
 
 const PARSED_COUNT: usize = 256;
 const PARSED_BYTES: usize = 16 << 20;
-/// The most segment entries kept parsed: more than a tiering round leaves untiered at a few thousand
-/// commits a second (`tier_secs`, 10 s). Past it a pass over every untiered segment parses each again,
-/// as it did before this cache.
-const SEGMENTS_COUNT: usize = 65_536;
-/// The most bytes they are charged, ~2 KB each for the common entry (`segment_charge`).
+/// The most bytes the segments' parses are charged, ~2 KB each for the common entry (`segment_charge`).
 const SEGMENTS_BYTES: usize = 64 << 20;
+/// The most of them kept: what the bytes above hold, so a pass over more of them (`segments_of`) keeps none, rather than each
+/// pushing out another. It is more than a tiering round leaves untiered at a few thousand commits a second (`tier_secs`,
+/// 10 s). A pass past it parses each again, as it did before this cache.
+const SEGMENTS_COUNT: usize = SEGMENTS_BYTES / 2048;
 
 /// A segment entry's bytes, raw and parsed, as it holds them: ~2 KB for one table's part and its author, ~130 raw, as a map
 /// of up to 11 entries is a node of 544 bytes and a list grows by four at once. (By the raw length alone it was charged for
@@ -3508,7 +3508,8 @@ fn segment_charge(s: &Segment, raw: usize) -> usize {
     let entry = size_of::<Segment>() + 16 + raw + size_of::<Bytes>() + 24 + 96;
     let parts = map_bytes(parts) + parts.iter().map(|(t, p)| t.capacity() + list_bytes(p)).sum::<usize>();
     let by = map_bytes(by) + by.iter().map(|(t, b)| t.capacity() + list_bytes(b)).sum::<usize>();
-    let authors = list_bytes(authors) + authors.iter().map(|a| a.user.capacity() + a.door.capacity() + a.statement.as_ref().map_or(0, String::capacity)).sum::<usize>();
+    let named = |crate::log::By { user, door, statement }: &crate::log::By| user.capacity() + door.capacity() + statement.as_ref().map_or(0, String::capacity);
+    let authors = list_bytes(authors) + authors.iter().map(named).sum::<usize>();
     let files = if files.is_empty() { 0 } else { map_bytes(files) + 4 * raw }; // (their paths and statistics: an estimate)
     entry + path.capacity() + parts + by + authors + files
 }
@@ -6648,7 +6649,7 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&swept[0].1, &second[0].1), "a kept entry is a hit");
         let held = cat.segs.lock().unwrap();
         assert_eq!(held.by_key.len(), 5000, "nothing of the sweep's own kept");
-        assert!(held.by_key.peek(&seg_key(1)).is_some() && held.by_key.peek(&seg_key(60_000)).is_none());
+        assert!(held.by_key.peek(&seg_key(1)).is_some() && held.by_key.peek(&seg_key(SEGMENTS_COUNT as u64)).is_none());
         drop(held);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
