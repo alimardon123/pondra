@@ -424,7 +424,7 @@ fn lands_once(producer: &str) -> Option<bool> {
     match producer.split_once(':') {
         _ if producer.is_empty() => None,
         Some(("sql" | "job", job)) => Some(!made_here(job)), // (`job:`, an INSERT's files)
-        Some(("txn", rest)) => Some(rest.starts_with("job-")), // (`txn:job-{job}:…` named; `txn:{id}:…` a transaction's own)
+        Some(("txn", rest)) => Some(rest.strip_prefix("job-").is_some_and(|job| !made_here(job))), // (`txn:job-{job}:…` named; `txn:{id}:…` a transaction's own)
         Some(("copy", _)) => Some(false),
         _ => Some(true),
     }
@@ -1946,6 +1946,7 @@ mod tests {
             ("job:nightly-load", "08006", once),
             (&*format!("sql:auto-{}\u{e9}", "a".repeat(31)), "08006", once), // (a letter across the 32nd byte: audit 12-22 L4)
             ("txn:fl-0a1b2c:t", "40003", unknown),
+            (&*format!("txn:job-{}:t", auto_job()), "40003", unknown), // (a transaction whose job was made here)
             ("copy:0f6c4c1e-2f5d-4b0a-9c55-0d3c2e8b1a77", "40003", unknown),
         ] {
             let e = lost(producer);

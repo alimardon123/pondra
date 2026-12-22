@@ -740,24 +740,27 @@ async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_aga
         c.sql(0, "INSERT INTO a VALUES (1, 0)").await.unwrap();
         c.until("the follower sees them", Duration::from_secs(30), || async { count(&c, 1, "a").await == Some(1) && count(&c, 1, "u").await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         for sql in ["BEGIN", "INSERT INTO a VALUES (2, 0)"] {
-            assert_eq!(c.code_in(1, "open", sql).await, "ok", "seed {seed}: {sql}");
+            assert_eq!(c.code_in(1, "follower-01", sql).await, "ok", "seed {seed}: {sql}");
         }
-        let lost = |path: &'static str, sql: &'static str, landed: &'static str| {
-            let c = &c;
-            async move {
-                c.faults(1).lose_answer(path);
-                assert_eq!(c.code_in(1, "open", sql).await, "40003", "seed {seed}: {sql}");
-                assert!(!c.faults(1).losing(), "seed {seed}: {sql} went to {path}");
-                c.until(&format!("{sql} landed"), Duration::from_secs(30), || async { c.sql(1, landed).await.is_ok_and(|a| rows(&a)[0]["n"] == 1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let mut wrong = vec![];
+        for (path, sql, landed) in [
+            ("/cluster/txn", "COMMIT", "SELECT count(*) AS n FROM a WHERE id = 2"),
+            ("/cluster/txn", "INSERT INTO a VALUES (3, 0) RETURNING id", "SELECT count(*) AS n FROM a WHERE id = 3"),
+            ("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1"),
+            ("/cluster/change", "MERGE INTO a USING (SELECT 2 AS id) s ON a.id = s.id WHEN MATCHED THEN UPDATE SET x = a.x + 1", "SELECT x AS n FROM a WHERE id = 2"),
+            ("/cluster/files", "INSERT INTO a SELECT i, 0 FROM generate_series(10, 10) AS s(i)", "SELECT count(*) AS n FROM a WHERE id = 10"),
+            ("/cluster/checked", "INSERT INTO u VALUES (1)", "SELECT count(*) AS n FROM u"),
+            ("/cluster/ddl/once", "CREATE SCHEMA s", "SELECT count(*) AS n FROM information_schema.schemata WHERE schema_name = 's'"),
+        ] {
+            c.faults(1).lose_answer(path);
+            let told = c.code_in(1, "follower-01", sql).await;
+            let went = !c.faults(1).losing();
+            let once = c.until("it landed", Duration::from_secs(30), || async { c.sql(1, landed).await.is_ok_and(|a| rows(&a)[0]["n"] == 1) }).await.is_ok();
+            if (told.as_str(), went, once) != ("40003", true, true) {
+                wrong.push(format!("{sql}: told {told}, went to {path}: {went}, landed once: {once}"));
             }
-        };
-        lost("/cluster/txn", "COMMIT", "SELECT count(*) AS n FROM a WHERE id = 2").await;
-        lost("/cluster/txn", "INSERT INTO a VALUES (3, 0) RETURNING id", "SELECT count(*) AS n FROM a WHERE id = 3").await;
-        lost("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1").await;
-        lost("/cluster/change", "MERGE INTO a USING (SELECT 2 AS id) s ON a.id = s.id WHEN MATCHED THEN UPDATE SET x = a.x + 1", "SELECT x AS n FROM a WHERE id = 2").await;
-        lost("/cluster/files", "INSERT INTO a SELECT i, 0 FROM generate_series(10, 10) AS s(i)", "SELECT count(*) AS n FROM a WHERE id = 10").await;
-        lost("/cluster/checked", "INSERT INTO u VALUES (1)", "SELECT count(*) AS n FROM u").await;
-        lost("/cluster/ddl/once", "CREATE SCHEMA s", "SELECT count(*) AS n FROM information_schema.schemata WHERE schema_name = 's'").await;
+        }
+        assert!(wrong.is_empty(), "seed {seed}: {wrong:#?}");
         for (path, sql, n) in [
             ("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1"),
             ("/cluster/files", "INSERT INTO a SELECT i, 2 FROM generate_series(20, 20) AS s(i)", "SELECT count(*) + 1 AS n FROM a WHERE id = 20"),

@@ -3042,7 +3042,8 @@ pub async fn seen_here(app: &crate::app::App) {
         }
         _ => {
             if let Ok(c) = async { r.checked()?.json::<u64>().await }.await {
-                if !holds(&app.lake, c, cap).await {
+                let behind = !holds(&app.lake, c, cap).await;
+                if !app.lake.node.behind.swap(behind, std::sync::atomic::Ordering::Relaxed) && behind {
                     eprintln!("a write is in, and this node's reads don't have it after {} s: they wait for the leader's next flush past commits its stream missed", cap.as_secs());
                 }
             }
