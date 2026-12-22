@@ -1,8 +1,10 @@
 //! Spark's `hash(…)` and `regexp_extract_all(…)`, as `spark_hash` and `spark_regexp_extract_all` (Pondra's own SQL keeps
-//! the names free; Spark SQL's `hash` and `F.hash` are these, through `Spark::names`).
+//! the names free; Spark SQL's `hash` and `F.hash` are these, through `Spark::names`), and `spark_replacement`, which its
+//! `regexp_replace` reads its third argument by.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, ListBuilder, StringBuilder, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// Spark's seed for `hash`.
@@ -252,9 +254,45 @@ impl ScalarUDFImpl for RegexpExtractAll {
     }
 }
 
+/// `spark_replacement(r)`: a replacement as Java's `replaceAll` reads it, in `regexp_replace`'s own spelling, Postgres's:
+/// `$1` is `\1`, `$0` is `\&`, and a character after a backslash stands for itself.
+pub(super) fn replacement() -> ScalarUDF {
+    columnar::function("spark_replacement", Signature::string(1, Volatility::Immutable), |_| DataType::Utf8, |a, _| {
+        let texts = columnar::text_arg(&a[0])?;
+        Ok(columnar::texts_out(texts.into_iter().map(|t| t.map(|t| of_java(&t)).transpose()).collect::<datafusion::common::Result<Vec<_>>>()?))
+    })
+}
+
+fn of_java(r: &str) -> datafusion::common::Result<String> {
+    let mut out = String::with_capacity(r.len());
+    let mut chars = r.chars();
+    while let Some(c) = chars.next() {
+        match (c, if matches!(c, '$' | '\\') { chars.next() } else { None }) {
+            ('$', Some('0')) => out.push_str("\\&"),
+            ('$', Some(d @ '1'..='9')) => out.extend(['\\', d]),
+            ('$', _) => return datafusion::common::exec_err!("regexp_replace: a $ in the replacement {r:?} names a group by its number, $1 to $9 ($0 is the whole match); write \\$ for the sign itself"),
+            ('\\', None) => return datafusion::common::exec_err!("regexp_replace: the replacement {r:?} ends in a backslash with no character after it; write \\\\ for a backslash"),
+            ('\\', Some('\\')) => out.push_str("\\\\"),
+            ('\\', Some(c)) | (c, _) => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replacement_is_java_s() {
+        let of = |r: &str| of_java(r).map_err(|e| e.to_string());
+        assert_eq!(of("<$1>-$0").unwrap(), r"<\1>-\&");
+        assert_eq!(of("$1$2x").unwrap(), r"\1\2x");
+        assert_eq!(of(r"\$5 & \\ \a é").unwrap(), r"$5 & \\ a é");
+        assert!(of("$x").unwrap_err().contains("by its number"));
+        assert!(of("cost: $").unwrap_err().contains("by its number"));
+        assert!(of("a\\").unwrap_err().contains("ends in a backslash"));
+    }
 
     #[test]
     fn a_hash_of_an_array_chains_its_elements_from_the_hash_so_far() {
