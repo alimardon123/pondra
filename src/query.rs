@@ -738,6 +738,13 @@ fn guarded(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, 
     Some(Arc::new(Guarded { inner: t, name: name.to_string(), columns: scope.columns(name), why: None, shown: false, asked: asked.clone(), rows }))
 }
 
+/// The table or view `name`, which its reader doesn't know is there (`guarded`), as the views over it are planned against it:
+/// a read of it is refused, and says neither its name nor its columns to them.
+fn beneath(name: &str, t: Arc<dyn TableProvider>) -> Arc<dyn TableProvider> {
+    let why = "permission denied: SELECT on what a view here reads: its reader needs a grant on each table and view it reads (an admin sees which)";
+    Arc::new(Guarded { inner: t, name: name.to_string(), columns: None, why: Some(why.to_string()), shown: false, asked: Arc::from(""), rows: None })
+}
+
 /// Does `guarded` hide the table `name` from `scope` (a statement or a listing of this caller's)?
 fn guard_hides(scope: &crate::rights::Scope, name: &str, listing: bool) -> bool {
     !scope.whole() && !scope.sees(crate::rights::Object::Table(name)) && (listing || !scope.knows(name))
@@ -2673,7 +2680,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                 Some(t) => {
                     ctx.register_table(table_ref(name), t)?;
                 }
-                None => unlisted.push((name.to_string(), Arc::new(Guarded { inner: t, name: name.to_string(), columns: None, why: None, shown: false, asked: asked.clone(), rows: None }) as Arc<dyn TableProvider>)),
+                None => unlisted.push((name.to_string(), beneath(name, t))),
             }
         }
     }
@@ -3187,7 +3194,7 @@ fn at_read<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, upto: Opt
         let seen = if attached { across(scope, &table, t.clone(), false, &None, asked) } else { guarded(scope, &table, t.clone(), false, asked) };
         Ok(match (seen, inside) {
             (Some(t), _) => Some(t),
-            (None, true) => Some(Arc::new(Guarded { inner: t, name: table, columns: None, why: None, shown: false, asked: asked.clone(), rows: None })),
+            (None, true) => Some(beneath(&table, t)),
             (None, false) => None,
         })
     })
@@ -3320,7 +3327,7 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
                     let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
                     let read = if own { Some(view.clone() as Arc<dyn TableProvider>) } else { guarded(scope, &name, view.clone(), listing, &asked) };
                     let read = read.unwrap_or_else(|| {
-                        let unseen: Arc<dyn TableProvider> = Arc::new(Guarded { inner: view, name: name.clone(), columns: None, why: None, shown: false, asked: asked.clone(), rows: None });
+                        let unseen = beneath(&name, view);
                         planned_only.push((table_ref(&name), unseen.clone()));
                         unseen
                     });
